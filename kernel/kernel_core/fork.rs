@@ -50,6 +50,8 @@ pub enum ForkError {
     ProcessCreationFailed,
     /// Cgroup pids.max limit exceeded
     CgroupPidsLimitExceeded,
+    /// Per-(user_ns, uid) RLIMIT_NPROC limit exceeded (`EAGAIN`)
+    NprocLimitExceeded,
     /// Cgroup files.max limit exceeded — the child's inherited fd count
     /// would exceed the cgroup's FD budget. Mapped to EAGAIN (fork(2) must never
     /// return EMFILE), matching the pids.max behavior.
@@ -81,6 +83,11 @@ pub enum ForkError {
     InvalidCloneParent,
     /// `CLONE_INTO_CGROUP` target cgroup was deleted or does not exist.
     CgroupNotFound,
+    /// Calling parent received a fatal kill signal before child commit (`EINTR`).
+    ParentKilled,
+    /// Target cgroup had an active `cgroup.kill` that did not drain within the
+    /// bounded attach-serialization spin budget (`EAGAIN`).
+    CgroupKilled,
     /// `clone3(set_tid)` requested a PID that is already in use.
     PidAlreadyExists,
     /// `clone3(set_tid)` requested an invalid or out-of-range PID.
@@ -130,6 +137,13 @@ pub(crate) struct ForkCloneConfig {
     pub new_cgroup_ns: Option<Arc<crate::cgroup_namespace::CgroupNamespace>>,
     pub new_net_ns: Option<Arc<crate::net_namespace::NetNamespace>>,
     pub new_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
+    /// Parent credential generation observed when `new_user_ns` was created,
+    /// so `fork` verifies creator metadata and child credentials match.
+    pub new_user_ns_cred_gen: Option<u64>,
+    /// Parent `ThreadGroup::nproc.limit_epoch` observed when `new_user_ns`
+    /// recorded `parent_nproc_limit`, so `fork` rejects with `EAGAIN` if a
+    /// sibling updated `RLIMIT_NPROC` before standalone admission.
+    pub new_user_ns_limit_epoch: Option<u64>,
 }
 
 impl Default for ForkCloneConfig {
@@ -154,6 +168,8 @@ impl Default for ForkCloneConfig {
             new_cgroup_ns: None,
             new_net_ns: None,
             new_user_ns: None,
+            new_user_ns_cred_gen: None,
+            new_user_ns_limit_epoch: None,
         }
     }
 }
@@ -295,7 +311,7 @@ static FILE_FORK_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 const FAULT_SHARED_SHARDS: usize = 64;
 struct FaultSharedShard {
     compact_gen: u64,
-    entries: alloc::vec::Vec<(u64, alloc::sync::Weak<crate::process::SharedFilePages>)>,
+    entries: alloc::vec::Vec<(u64, crate::process::SharedFilePagesWeak)>,
 }
 
 impl FaultSharedShard {
@@ -319,7 +335,7 @@ static FAULT_SHARED_MAPPINGS: [spin::Mutex<FaultSharedShard>; FAULT_SHARED_SHARD
     [const { spin::Mutex::new(FaultSharedShard::new()) }; FAULT_SHARED_SHARDS];
 
 pub(crate) fn register_fault_shared_pages(
-    pages: &Arc<crate::process::SharedFilePages>,
+    pages: &crate::process::SharedFilePagesArc,
     cache_id: u64,
 ) -> Result<(), ()> {
     if cache_id == 0 {
@@ -358,7 +374,7 @@ pub(crate) fn unregister_fault_shared_pages(cache_id: u64) {
 /// without skipping shifted entries.
 fn for_each_fault_shared_pages(
     cache_id: u64,
-    mut f: impl FnMut(&Arc<crate::process::SharedFilePages>),
+    mut f: impl FnMut(&crate::process::SharedFilePagesArc),
 ) -> bool {
     if cache_id == 0 {
         return true;
@@ -367,7 +383,7 @@ fn for_each_fault_shared_pages(
     let mut cursor = 0usize;
     let mut walk_gen = 0u64;
     loop {
-        let mut batch: [Option<Arc<crate::process::SharedFilePages>>; 8] =
+        let mut batch: [Option<crate::process::SharedFilePagesArc>; 8] =
             core::array::from_fn(|_| None);
         let mut batch_len = 0usize;
         {
@@ -565,6 +581,11 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         parent_ns,
         parent_exe,
         parent_mm,
+        parent_creds_arc,
+        parent_thread_group,
+        parent_user_ns,
+        child_allowed_cpus,
+        child_cpuset_id,
     ) = {
         let parent = parent_process.lock();
         // N-2: Reject fork() / non-CLONE_VM clone() while a seccomp TSYNC
@@ -609,8 +630,47 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             (child_pid_ns, child_mount_ns),
             parent.exe_path.clone(),
             Arc::clone(&parent.mm),
+            parent.shared_credentials(),
+            Arc::clone(&parent.thread_group),
+            Arc::clone(&parent.user_ns),
+            parent.allowed_cpus,
+            parent.cpuset_id,
         )
     };
+
+    // Single-snapshot credential preparation + hierarchical RLIMIT_NPROC
+    // admission strictly BEFORE PID allocation. Holds the short-lived
+    // nonblocking credential read guard across `new_user_ns_cred_gen`,
+    // credential clone, host real UID / capability check, epoch capture, and
+    // NPROC reservation so concurrent `set*uid` cannot interleave between
+    // credential snapshot and accounting reservation, then drops it before
+    // PCB allocation and PIDFD preparation.
+    let child_nproc_user_ns = clone_config
+        .new_user_ns
+        .as_ref()
+        .map(Arc::clone)
+        .unwrap_or_else(|| Arc::clone(&parent_user_ns));
+    let PreparedForkIdentity {
+        child_credentials,
+        child_host_uid,
+        parent_ctx_ids,
+        nproc_reservation,
+        inherited_rlimit_nproc,
+        parent_admission_epoch,
+    } = prepare_fork_credentials_and_nproc(
+        &parent_creds_arc,
+        &parent_thread_group,
+        &parent_user_ns,
+        child_nproc_user_ns,
+        clone_config.new_user_ns_cred_gen,
+        clone_config.new_user_ns_limit_epoch,
+    )?;
+    // Clear caller's `PF_NPROC_EXCEEDED` on every passing admission (including
+    // capability-exempt ones, matching Linux `copy_process`), guarded by
+    // `parent_admission_epoch` so a concurrent newer `set*uid` is never clobbered.
+    parent_process
+        .lock()
+        .clear_nproc_exceeded_if_epoch_matches_locked(parent_admission_epoch);
 
     // 创建子进程（此时未持有父进程锁，避免死锁），复用父进程 Arc 与命名空间快照
     let set_tid_slice = &clone_config.set_tid[..clone_config.set_tid_len];
@@ -621,6 +681,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         &parent_process,
         parent_ns,
         set_tid_slice,
+        crate::process::NprocAdmission::Reserved(nproc_reservation, 0),
     )
     .map_err(|e| match e {
         crate::process::ProcessCreateError::PidAlreadyExists => ForkError::PidAlreadyExists,
@@ -628,36 +689,84 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         _ => ForkError::ProcessCreationFailed,
     })?;
 
-    // PREPARE: policy, PID-namespace visibility, and scheduler placement
-    // inputs are snapshotted in ONE parent PCB lock before any cgroup charge or
-    // page-table mutation.
-    let (
-        parent_ctx,
-        child_ctx,
-        parent_view_pid,
-        child_credentials,
-        child_host_uid,
-        child_allowed_cpus,
-        child_cpuset_id,
-    ) = prepare_fork_identity_or_cleanup(&parent_process, child_pid)?;
-    // If a sibling changed real UID during PCB creation, align the new
-    // owner's principal with the same snapshot as the private credentials.
-    if let Some(uid) = child_host_uid {
+    // Helper to clean up an unscheduled child after publication with zero
+    // deallocation under parent PCB locks and complete waiter notifications
+    // for the original, reparented, final, and auto-attached tracer groups.
+    let cleanup_and_wake_parents =
+        |actual_parent_pid: ProcessId,
+         target_cgroup_id: Option<u64>,
+         rolled_back_tracer_group: Option<Arc<crate::process::ThreadGroup>>| {
+            if let Some(cg_id) = target_cgroup_id {
+                crate::cgroup::detach_task_by_id(cg_id, child_pid as u64);
+            }
+            // `cleanup_partial_child` atomically unlinks `child_pid` from its final
+            // live parent under `PROCESS_TABLE.lock()` via `remove_child_defer_reclaim`
+            // (dropping any retired backing outside locks).
+            let final_ppid = cleanup_partial_child(child_pid);
+            if final_ppid == 0 {
+                let retired_actual = if actual_parent_pid == parent_pid {
+                    parent_process.lock().remove_child_defer_reclaim(child_pid)
+                } else {
+                    get_process(actual_parent_pid)
+                        .and_then(|p| p.lock().remove_child_defer_reclaim(child_pid))
+                };
+                drop(retired_actual);
+                if actual_parent_pid != parent_pid {
+                    let retired_orig = parent_process.lock().remove_child_defer_reclaim(child_pid);
+                    drop(retired_orig);
+                }
+            }
+            if final_ppid != 0 {
+                crate::process::wake_parent_for_restored_wait_event(final_ppid, child_pid);
+            }
+            if actual_parent_pid != 0 && actual_parent_pid != final_ppid {
+                crate::process::wake_parent_for_restored_wait_event(actual_parent_pid, child_pid);
+            }
+            if parent_pid != 0 && parent_pid != final_ppid && parent_pid != actual_parent_pid {
+                crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+            }
+            if let Some(ref tracer_group) = rolled_back_tracer_group {
+                crate::process::wake_thread_group_for_restored_wait_event(tracer_group, child_pid);
+            }
+        };
+
+    // Align the child's heap principal with the exact snapshotted host UID used
+    // for credentials and NPROC admission.
+    {
         let owner = Arc::clone(&child_process.lock().thread_group.heap_owner);
-        if owner.try_rebind_host_uid(uid).is_err() {
-            parent_process.lock().remove_child(child_pid);
-            cleanup_partial_child(child_pid);
+        if owner.try_rebind_host_uid(child_host_uid).is_err() {
+            cleanup_and_wake_parents(parent_pid, None, None);
             return Err(ForkError::CredentialBusy);
         }
     }
+    let parent_ctx = lsm::ProcessCtx::new(
+        parent_pid,
+        parent_tgid,
+        parent_ctx_ids.0,
+        parent_ctx_ids.1,
+        parent_ctx_ids.2,
+        parent_ctx_ids.3,
+    );
+    let child_ctx = lsm::ProcessCtx::new(
+        child_pid,
+        child_pid,
+        child_credentials.uid,
+        child_credentials.gid,
+        child_credentials.euid,
+        child_credentials.egid,
+    );
+    let parent_view_pid = {
+        let parent = parent_process.lock();
+        crate::pid_namespace::owning_namespace(&parent.pid_ns_chain)
+            .map(|ns| crate::pid_namespace::pid_in_namespace(&ns, child_pid))
+            .unwrap_or(Some(child_pid))
+    };
     let Some(parent_view_pid) = parent_view_pid else {
-        parent_process.lock().remove_child(child_pid);
-        cleanup_partial_child(child_pid);
+        cleanup_and_wake_parents(parent_pid, None, None);
         return Err(ForkError::NamespaceTranslationFailed);
     };
     if lsm::hook_task_fork(&parent_ctx, &child_ctx).is_err() {
-        parent_process.lock().remove_child(child_pid);
-        cleanup_partial_child(child_pid);
+        cleanup_and_wake_parents(parent_pid, None, None);
         return Err(ForkError::SecurityDenied);
     }
 
@@ -680,8 +789,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         match crate::process::prepare_scheduler_add_process(Arc::clone(&child_process)) {
             Ok(permit) => permit,
             Err(_) => {
-                parent_process.lock().remove_child(child_pid);
-                cleanup_partial_child(child_pid);
+                cleanup_and_wake_parents(parent_pid, None, None);
                 return Err(ForkError::SchedulerAdmissionFailed);
             }
         };
@@ -692,63 +800,137 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     let mm_fork_reservation = match ForkMmReservation::acquire_waiting(Arc::clone(&parent_mm)) {
         Ok(resv) => resv,
         Err(error) => {
-            parent_process.lock().remove_child(child_pid);
             drop(scheduler_permit);
-            cleanup_partial_child(child_pid);
+            cleanup_and_wake_parents(parent_pid, None, None);
             return Err(error);
         }
     };
 
-    // 重新获取父进程锁执行真正的 fork
-    let mut parent = parent_process.lock();
-
-    // Get target cgroup_id for child attachment (`CLONE_INTO_CGROUP` or parent's cgroup).
-    let target_cgroup_id = clone_config.into_cgroup_id.unwrap_or(parent.cgroup_id);
-    // Authoritative TOCTOU re-check under the held parent PCB lock when targeting
-    // a cgroup different from `parent.cgroup_id` (matching `sys_cgroup_attach`).
-    if let Some(target_cg) = clone_config.into_cgroup_id {
-        if target_cg != parent.cgroup_id {
-            let (host_euid, is_host_root, has_cap_admin) = clone_config.into_cgroup_auth;
-            if let Err(auth_err) = crate::cgroup::authorize_cgroup_migrate(
-                parent.cgroup_id,
-                target_cg,
-                host_euid,
-                is_host_root,
-                has_cap_admin,
-            ) {
-                parent.remove_child(child_pid);
+    // Acquire the parent PCB lock and attach the child to the target cgroup
+    // serialized against any concurrent `cgroup.kill` covering the target
+    // subtree (#440 kc-cgroup-ns-3) using the shared production primitive
+    // `try_attach_once_against_kill` + `wait_for_active_kills_to_drain`.
+    let (mut parent, target_cgroup_id) = {
+        const MAX_WAIT_MS: u64 = 1_000;
+        const MAX_ATTACH_ATTEMPTS: usize = 1024;
+        let strict_cgroup = clone_config.into_cgroup_id.is_some();
+        let start_ms = crate::time::current_timestamp_ms();
+        #[cfg(test)]
+        let start_instant = {
+            extern crate std;
+            std::time::Instant::now()
+        };
+        let mut attempt = 0usize;
+        loop {
+            let mut parent = parent_process.lock();
+            if parent.pending_kill.load(Ordering::Acquire) {
                 drop(parent);
                 drop(scheduler_permit);
-                cleanup_partial_child(child_pid);
-                return Err(match auth_err {
-                    crate::cgroup::CgroupError::NotFound => ForkError::CgroupNotFound,
-                    crate::cgroup::CgroupError::OutOfMemory => ForkError::MemoryAllocationFailed,
-                    _ => ForkError::SecurityDenied,
-                });
+                cleanup_and_wake_parents(parent_pid, None, None);
+                return Err(ForkError::ParentKilled);
+            }
+            let target_cgroup_id = clone_config.into_cgroup_id.unwrap_or(parent.cgroup_id);
+            if let Some(target_cg) = clone_config.into_cgroup_id {
+                if target_cg != parent.cgroup_id {
+                    let (host_euid, is_host_root, has_cap_admin) = clone_config.into_cgroup_auth;
+                    if let Err(auth_err) = crate::cgroup::authorize_cgroup_migrate(
+                        parent.cgroup_id,
+                        target_cg,
+                        host_euid,
+                        is_host_root,
+                        has_cap_admin,
+                    ) {
+                        drop(parent);
+                        drop(scheduler_permit);
+                        cleanup_and_wake_parents(parent_pid, None, None);
+                        return Err(match auth_err {
+                            crate::cgroup::CgroupError::NotFound => ForkError::CgroupNotFound,
+                            crate::cgroup::CgroupError::OutOfMemory => {
+                                ForkError::MemoryAllocationFailed
+                            }
+                            _ => ForkError::SecurityDenied,
+                        });
+                    }
+                }
+            }
+            match crate::cgroup::try_attach_once_against_kill(
+                target_cgroup_id,
+                child_pid as u64,
+                strict_cgroup,
+            ) {
+                Ok(crate::cgroup::KillSafeAttachStep::Attached) => {
+                    break (parent, target_cgroup_id);
+                }
+                Ok(crate::cgroup::KillSafeAttachStep::NeedWaitAndRetry) => {
+                    drop(parent);
+                    let wait_res = crate::cgroup::wait_for_active_kills_to_drain(
+                        target_cgroup_id,
+                        strict_cgroup,
+                        || parent_process.lock().pending_kill.load(Ordering::Acquire),
+                    );
+                    if let Err(wait_err) = wait_res {
+                        drop(scheduler_permit);
+                        cleanup_and_wake_parents(parent_pid, None, None);
+                        return Err(match wait_err {
+                            crate::cgroup::KillSafeAttachError::ParentKilled => {
+                                ForkError::ParentKilled
+                            }
+                            crate::cgroup::KillSafeAttachError::CgroupNotFound => {
+                                ForkError::CgroupNotFound
+                            }
+                            crate::cgroup::KillSafeAttachError::PidsLimitExceeded => {
+                                ForkError::CgroupPidsLimitExceeded
+                            }
+                            crate::cgroup::KillSafeAttachError::KillActive => {
+                                ForkError::CgroupKilled
+                            }
+                        });
+                    }
+                    let now_ms = crate::time::current_timestamp_ms();
+                    let timed_out = if now_ms != start_ms {
+                        now_ms.saturating_sub(start_ms) >= MAX_WAIT_MS
+                    } else {
+                        #[cfg(test)]
+                        {
+                            extern crate std;
+                            start_instant.elapsed() >= std::time::Duration::from_millis(MAX_WAIT_MS)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            attempt + 1 >= MAX_ATTACH_ATTEMPTS
+                        }
+                    };
+                    if timed_out {
+                        drop(scheduler_permit);
+                        cleanup_and_wake_parents(parent_pid, None, None);
+                        return Err(
+                            if parent_process.lock().pending_kill.load(Ordering::Acquire) {
+                                ForkError::ParentKilled
+                            } else {
+                                ForkError::CgroupKilled
+                            },
+                        );
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+                Err(attach_err) => {
+                    drop(parent);
+                    drop(scheduler_permit);
+                    cleanup_and_wake_parents(parent_pid, None, None);
+                    return Err(match attach_err {
+                        crate::cgroup::KillSafeAttachError::ParentKilled => ForkError::ParentKilled,
+                        crate::cgroup::KillSafeAttachError::CgroupNotFound => {
+                            ForkError::CgroupNotFound
+                        }
+                        crate::cgroup::KillSafeAttachError::PidsLimitExceeded => {
+                            ForkError::CgroupPidsLimitExceeded
+                        }
+                        crate::cgroup::KillSafeAttachError::KillActive => ForkError::CgroupKilled,
+                    });
+                }
             }
         }
-    }
-    // Attach child to cgroup BEFORE the expensive fork_inner() PT copy.
-    // This eliminates the pids.max TOCTOU window where multiple concurrent forks
-    // all pass check_fork_allowed but waste kernel resources (kernel stack, PID,
-    // page table copy) before attach_task() serially rejects them.
-    let attach_res = if clone_config.into_cgroup_id.is_some() {
-        crate::cgroup::attach_task_strict(target_cgroup_id, child_pid as u64)
-    } else {
-        crate::cgroup::attach_task_by_id(target_cgroup_id, child_pid as u64)
     };
-    if let Err(cg_err) = attach_res {
-        parent.remove_child(child_pid);
-        drop(parent);
-        // READY_QUEUE -> child PCB cancellation must run with no parent
-        // PCB held (canonical scheduler lock order).
-        drop(scheduler_permit);
-        cleanup_partial_child(child_pid);
-        return Err(match cg_err {
-            crate::cgroup::CgroupError::NotFound => ForkError::CgroupNotFound,
-            _ => ForkError::CgroupPidsLimitExceeded,
-        });
-    }
 
     let (
         displaced_fs_state,
@@ -756,21 +938,27 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         child_fd_count,
         child_cpuset_id,
         fork_uprobe_snapshot,
+        mut child_set_tid_plan,
+        mut timens_vdso_guard,
+        child_mm_publish_guard,
+        child_vdso_va,
+        child_memory_space,
+        child_user_memory_space,
+        child_view_pid,
     ) = match fork_inner(
         &mut parent,
         &child_process,
         parent_root,
         child_credentials,
+        inherited_rlimit_nproc,
         &mut clone_config,
         mm_fork_reservation,
     ) {
         Ok(res) => res,
         Err(error) => {
-            parent.remove_child(child_pid);
-            crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(parent);
             drop(scheduler_permit);
-            cleanup_partial_child(child_pid);
+            cleanup_and_wake_parents(parent_pid, Some(target_cgroup_id), None);
             // P0-1 / Round-5 P0-3: Clear any `cow_readonly_flag()` left on parent's
             // uprobe PTEs if `fork_inner` failed after `copy_page_table_cow`.
             crate::probes::reclaim_parent_uprobe_cow_for_as(parent_tgid, parent_root as u64);
@@ -798,110 +986,20 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     )
     .is_err()
     {
+        drop(child_mm_publish_guard);
+        drop(timens_vdso_guard);
+        drop(child_set_tid_plan);
         drop(charge_guard);
-        parent_process.lock().remove_child(child_pid);
-        crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
         drop(scheduler_permit);
-        cleanup_partial_child(child_pid);
+        cleanup_and_wake_parents(parent_pid, Some(target_cgroup_id), None);
         crate::probes::reclaim_parent_uprobe_cow_for_as(parent_tgid, parent_root as u64);
         return Err(ForkError::MemoryAllocationFailed);
     }
 
-    // Write CLONE_PARENT_SETTID BEFORE reparenting or committing cgroup/cpuset/
-    // scheduler ownership so a faulting `parent_tid` rolls back cleanly with
-    // `EFAULT` and zero leaked cgroup memory, FD budget, or cpuset count.
-    if clone_config.parent_set_tid != 0 {
-        let tid_i32 = parent_view_pid as i32;
-        if crate::syscall::copy_to_user(
-            clone_config.parent_set_tid as *mut u8,
-            &tid_i32.to_ne_bytes(),
-        )
-        .is_err()
-        {
-            drop(charge_guard);
-            parent_process.lock().remove_child(child_pid);
-            crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
-            drop(scheduler_permit);
-            cleanup_partial_child(child_pid);
-            return Err(ForkError::InvalidChildTid);
-        }
-    }
-
-    // CLONE_PIDFD: reserve parent O_CLOEXEC FD slot + capability AFTER fork_inner
-    // (so the child's copied fd_table never inherits the parent's pidfd), create
-    // the PidFdInstance, and copy the FD number to userspace BEFORE committing
-    // CLONE_PARENT / cgroup / scheduler runnability.
-    let pidfd_cap_authority = if clone_config.pidfd_user_ptr != 0 {
-        Some(parent_process.lock().capability_table_authority())
-    } else {
-        None
-    };
-    let pidfd_staged = if clone_config.pidfd_user_ptr != 0 {
-        let child_gen = child_process.lock().generation;
-        let creds = parent_process.lock().shared_credentials();
-        let stage_res: Result<_, ForkError> = (|| {
-            let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
-                .map_err(|_| ForkError::MemoryAllocationFailed)?;
-            let fd_res = crate::syscall::FdPublicationReservation::try_new(
-                Arc::clone(&parent_process),
-                true,
-            )
-            .map_err(|e| match e {
-                crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
-                _ => ForkError::MemoryAllocationFailed,
-            })?;
-            let auth = creds.begin_authorization();
-            let cap_res = {
-                let p = parent_process.lock();
-                crate::syscall::prepare_process_cap_allocation_authorized(
-                    &p,
-                    pidfd_cap_authority.as_ref().unwrap(),
-                    auth,
-                )
-                .map_err(|e| match e {
-                    crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
-                    crate::syscall::SyscallError::EPERM => ForkError::SecurityDenied,
-                    _ => ForkError::MemoryAllocationFailed,
-                })?
-            };
-            let pfd =
-                crate::event_fd::create_pidfd(child_pid, child_gen, false).map_err(
-                    |e| match e {
-                        crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
-                        _ => ForkError::MemoryAllocationFailed,
-                    },
-                )?;
-            let fd_num = fd_res.fd();
-            if crate::syscall::copy_to_user(
-                clone_config.pidfd_user_ptr as *mut u8,
-                &fd_num.to_ne_bytes(),
-            )
-            .is_err()
-            {
-                crate::event_fd::close_pidfd(pfd.id);
-                return Err(ForkError::InvalidChildTid);
-            }
-            Ok((descriptor, fd_res, cap_res, pfd))
-        })();
-        match stage_res {
-            Ok(staged) => Some(staged),
-            Err(err) => {
-                drop(charge_guard);
-                parent_process.lock().remove_child(child_pid);
-                crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
-                drop(scheduler_permit);
-                cleanup_partial_child(child_pid);
-                return Err(err);
-            }
-        }
-    } else {
-        None
-    };
-
     // CLONE_PARENT: atomically re-parent the newly created child under
-    // `PROCESS_TABLE` (one PCB lock at a time) BEFORE making it runnable,
-    // reading live `parent.ppid`, respecting `PR_SET_CHILD_SUBREAPER` and PID
-    // namespace init, and rolling back on `children.try_push` OOM.
+    // `PROCESS_TABLE` (one PCB lock at a time) BEFORE user-visible TID/pidfd
+    // copyouts or making it runnable, reading live `parent.ppid`, respecting
+    // `PR_SET_CHILD_SUBREAPER` and PID namespace init, and rolling back cleanly.
     let mut actual_parent_pid = parent_pid;
     if clone_config.clone_parent {
         let reparent_res: Result<ProcessId, ForkError> = {
@@ -1013,39 +1111,112 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
                 chosen = Some(cand);
                 break;
             }
-            if oom {
-                Err(ForkError::MemoryAllocationFailed)
+            let retired_parent_children = if oom {
+                None
             } else if let Some(final_ppid) = chosen {
-                parent_process.lock().remove_child(child_pid);
+                let retired = parent_process.lock().remove_child_defer_reclaim(child_pid);
                 {
                     let mut child = child_process.lock();
                     child.ppid = final_ppid;
                     child.exit_signal = inherited_exit_signal;
                 }
+                retired
+            } else {
+                None
+            };
+            drop(table);
+            drop(retired_parent_children);
+            if oom {
+                Err(ForkError::MemoryAllocationFailed)
+            } else if let Some(final_ppid) = chosen {
                 Ok(final_ppid)
             } else {
                 Err(ForkError::InvalidCloneParent)
             }
         };
         match reparent_res {
-            Ok(final_ppid) => actual_parent_pid = final_ppid,
+            Ok(final_ppid) => {
+                actual_parent_pid = final_ppid;
+                // Wake any waiter in the original parent's thread group that
+                // observed the provisional child before CLONE_PARENT moved it.
+                crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+            }
             Err(err) => {
-                if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
-                    crate::event_fd::close_pidfd(pfd.id);
-                }
+                drop(child_mm_publish_guard);
+                drop(timens_vdso_guard);
+                drop(child_set_tid_plan);
                 drop(charge_guard);
-                parent_process.lock().remove_child(child_pid);
-                crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
                 drop(scheduler_permit);
-                cleanup_partial_child(child_pid);
+                cleanup_and_wake_parents(parent_pid, Some(target_cgroup_id), None);
                 return Err(err);
             }
         }
     }
 
+    // CLONE_PIDFD: reserve parent O_CLOEXEC FD slot + capability + PidFdInstance
+    // BEFORE user-visible TID/pidfd copyouts and BEFORE committing scheduler
+    // runnability so EMFILE/ENOMEM/EPERM never leaves stale TIDs in user memory.
+    let pidfd_cap_authority = if clone_config.pidfd_user_ptr != 0 {
+        Some(parent_process.lock().capability_table_authority())
+    } else {
+        None
+    };
+    let pidfd_staged = if clone_config.pidfd_user_ptr != 0 {
+        let child_gen = child_process.lock().generation;
+        let creds = parent_process.lock().shared_credentials();
+        let stage_res: Result<_, ForkError> = (|| {
+            let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            let fd_res = crate::syscall::FdPublicationReservation::try_new(
+                Arc::clone(&parent_process),
+                true,
+            )
+            .map_err(|e| match e {
+                crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                _ => ForkError::MemoryAllocationFailed,
+            })?;
+            let auth = creds.begin_authorization();
+            let cap_res = {
+                let p = parent_process.lock();
+                crate::syscall::prepare_process_cap_allocation_authorized(
+                    &p,
+                    pidfd_cap_authority.as_ref().unwrap(),
+                    auth,
+                )
+                .map_err(|e| match e {
+                    crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                    crate::syscall::SyscallError::EPERM => ForkError::SecurityDenied,
+                    _ => ForkError::MemoryAllocationFailed,
+                })?
+            };
+            let pfd =
+                crate::event_fd::create_pidfd(child_pid, child_gen, false).map_err(
+                    |e| match e {
+                        crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                        _ => ForkError::MemoryAllocationFailed,
+                    },
+                )?;
+            Ok((descriptor, fd_res, cap_res, pfd))
+        })();
+        match stage_res {
+            Ok(staged) => Some(staged),
+            Err(err) => {
+                drop(child_mm_publish_guard);
+                drop(timens_vdso_guard);
+                drop(child_set_tid_plan);
+                drop(charge_guard);
+                drop(scheduler_permit);
+                cleanup_and_wake_parents(actual_parent_pid, Some(target_cgroup_id), None);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
     // Prepare ptrace child auto-attachment (PTRACE_O_TRACEFORK/CLONE or
-    // CLONE_PTRACE) and strip parent-forced TF BEFORE irreversible commits so
-    // any tracer exit-report OOM rolls back cleanly.
+    // CLONE_PTRACE) and strip parent-forced TF BEFORE user-visible copyouts and
+    // irreversible commits so any tracer exit-report OOM rolls back cleanly.
     let ptrace_plan = match crate::syscall::ptrace::prepare_child_ptrace_auto_attach(
         &parent_process,
         &child_process,
@@ -1057,22 +1228,119 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
                 crate::event_fd::close_pidfd(pfd.id);
             }
+            drop(child_mm_publish_guard);
+            drop(timens_vdso_guard);
+            drop(child_set_tid_plan);
             drop(charge_guard);
-            if actual_parent_pid == parent_pid {
-                parent_process.lock().remove_child(child_pid);
-            } else if let Some(actual_parent) = get_process(actual_parent_pid) {
-                actual_parent.lock().remove_child(child_pid);
-            }
-            crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(scheduler_permit);
-            cleanup_partial_child(child_pid);
+            cleanup_and_wake_parents(actual_parent_pid, Some(target_cgroup_id), None);
             return Err(ForkError::MemoryAllocationFailed);
         }
     };
 
-    // All fallible operations (including CLONE_PARENT_SETTID, CLONE_PIDFD, and
-    // CLONE_PARENT) have succeeded. Commit pidfd FD/cap, cgroup memory/FD
-    // ownership, cpuset membership, and scheduler runnability atomically together.
+    // Mid-fork fatal-signal check BEFORE any user-visible TID/pidfd copyout and
+    // BEFORE freezing `time_ns`: if the parent received a fatal kill while
+    // constructing the child, roll back cleanly and return `EINTR` (matching
+    // Linux `copy_process`). Any `cgroup.kill` starting after our serialized
+    // cgroup attachment above already snapshots `child_pid` directly and
+    // delivers `SIGKILL` exactly once.
+    if parent_process.lock().pending_kill.load(Ordering::Acquire) {
+        let rolled_back_tracer_group =
+            crate::syscall::ptrace::rollback_child_ptrace_auto_attach(&child_process, ptrace_plan);
+        if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+            crate::event_fd::close_pidfd(pfd.id);
+        }
+        drop(child_mm_publish_guard);
+        drop(timens_vdso_guard);
+        drop(child_set_tid_plan);
+        drop(charge_guard);
+        drop(scheduler_permit);
+        cleanup_and_wake_parents(
+            actual_parent_pid,
+            Some(target_cgroup_id),
+            rolled_back_tracer_group,
+        );
+        return Err(ForkError::ParentKilled);
+    }
+
+    // Stage and pin ALL parent user-visible outputs (`CLONE_PARENT_SETTID`,
+    // `CLONE_PIDFD`) BEFORE writing a single byte to user memory so a faulting
+    // `CLONE_PIDFD` destination can never leave a stale `CLONE_PARENT_SETTID`
+    // store behind.
+    let parent_outputs_spec = [
+        (clone_config.parent_set_tid as usize, parent_view_pid as u32),
+        (
+            pidfd_staged
+                .as_ref()
+                .map_or(0, |_| clone_config.pidfd_user_ptr as usize),
+            pidfd_staged
+                .as_ref()
+                .map_or(0, |(_, fd_res, _, _)| fd_res.fd() as u32),
+        ),
+    ];
+    let prepared_parent_outputs =
+        match PreparedUserWordWrites::prepare(&parent_mm, parent_root, &parent_outputs_spec) {
+            Ok(plan) => plan,
+            Err(err) => {
+                let rolled_back_tracer_group =
+                    crate::syscall::ptrace::rollback_child_ptrace_auto_attach(
+                        &child_process,
+                        ptrace_plan,
+                    );
+                if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                    crate::event_fd::close_pidfd(pfd.id);
+                }
+                drop(child_mm_publish_guard);
+                drop(timens_vdso_guard);
+                drop(child_set_tid_plan);
+                drop(charge_guard);
+                drop(scheduler_permit);
+                cleanup_and_wake_parents(
+                    actual_parent_pid,
+                    Some(target_cgroup_id),
+                    rolled_back_tracer_group,
+                );
+                return Err(map_prepared_parent_output_err(err));
+            }
+        };
+
+    // All fallible operations have succeeded. Commit parent user-visible outputs
+    // infallibly (all destinations verified writable and pinned under
+    // `ForkMmReservation`), then commit child TID publication, time-namespace
+    // freeze + vDSO swap, pidfd FD/cap, cgroup memory/FD ownership, cpuset
+    // membership, and scheduler runnability atomically.
+    prepared_parent_outputs.commit_infallible();
+    drop(prepared_parent_outputs);
+    apply_child_set_tid_plan(
+        child_memory_space,
+        child_user_memory_space,
+        child_view_pid,
+        &mut child_set_tid_plan,
+    );
+    drop(child_set_tid_plan);
+    drop(child_mm_publish_guard);
+    {
+        let child = child_process.lock();
+        // Freeze the child's time namespace only once rollback is impossible so
+        // an aborted first fork after `unshare(CLONE_NEWTIME)` never freezes
+        // offsets permanently.
+        child.time_ns.freeze();
+        if child.time_ns.has_nonzero_offsets() {
+            if let Some(frame) = timens_vdso_guard.take() {
+                let swapped = unsafe {
+                    crate::vdso::switch_vdso_to_timens_in_as(
+                        child_memory_space,
+                        child_vdso_va,
+                        frame,
+                    )
+                };
+                if !swapped {
+                    let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+                }
+            }
+        }
+    }
+    drop(timens_vdso_guard);
     if let Some((descriptor, fd_res, cap_res, pfd)) = pidfd_staged {
         let cap_id = cap_res.cap_id();
         let cap_entry = cap::CapEntry::with_flags(
@@ -1087,72 +1355,86 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             .expect("CLONE_PIDFD prepared FD publication invariant failed");
         let _ = grant.audit();
     }
-    child_process.lock().files.lock().fds_charged_count = child_fd_count;
+    {
+        let mut child = child_process.lock();
+        child.files.lock().fds_charged_count = child_fd_count;
+        child.commit_pending_nproc_locked();
+    }
     charge_guard.commit();
     crate::process::notify_cpuset_task_joined(child_cpuset_id);
     scheduler_permit.commit();
     Ok((child_pid, parent_view_pid, ptrace_plan))
 }
 
-/// A published child already exists here. Credential contention and
-/// admission failure must release the parent guard before unlinking/teardown,
-/// just like the later namespace/LSM/scheduler rejection paths.
-fn prepare_fork_identity_or_cleanup(
-    parent_process: &ProcessArc,
-    child_pid: ProcessId,
-) -> Result<
-    (
-        lsm::ProcessCtx,
-        lsm::ProcessCtx,
-        Option<ProcessId>,
-        crate::process::Credentials,
-        Option<u32>,
-        u64,
-        u32,
-    ),
-    ForkError,
-> {
-    let result = (|| {
-        let parent = parent_process.lock();
-        let visible_pid = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain)
-            .map(|ns| crate::pid_namespace::pid_in_namespace(&ns, child_pid))
-            .unwrap_or(Some(child_pid));
-        let parent_creds = parent
-            .try_credentials_read()
-            .ok_or(ForkError::CredentialBusy)?;
-        let parent_ctx = lsm::ProcessCtx::new(
-            parent.pid,
-            parent.tgid,
-            parent_creds.uid,
-            parent_creds.gid,
-            parent_creds.euid,
-            parent_creds.egid,
-        );
-        let child_credentials = crate::process::Credentials::try_clone_from(&parent_creds)
-            .map_err(|_| ForkError::MemoryAllocationFailed)?;
-        let child_ctx = lsm::ProcessCtx::new(
-            child_pid,
-            child_pid,
-            child_credentials.uid,
-            child_credentials.gid,
-            child_credentials.euid,
-            child_credentials.egid,
-        );
-        Ok((
-            parent_ctx,
-            child_ctx,
-            visible_pid,
-            child_credentials,
-            parent.thread_group.heap_owner.host_uid(),
-            parent.allowed_cpus,
-            parent.cpuset_id,
-        ))
-    })();
-    if result.is_err() {
-        parent_process.lock().remove_child(child_pid);
-        cleanup_partial_child(child_pid);
+struct PreparedForkIdentity {
+    child_credentials: crate::process::Credentials,
+    child_host_uid: u32,
+    parent_ctx_ids: (u32, u32, u32, u32),
+    nproc_reservation: crate::process::NprocReservation,
+    inherited_rlimit_nproc: crate::process::RLimit,
+    parent_admission_epoch: u32,
+}
+
+/// Snapshot parent credentials and acquire the child's standalone NPROC
+/// reservation atomically under one short-lived nonblocking credential read.
+///
+/// Reads `parent_thread_group.nproc`'s authoritative `rlimit_nproc` and
+/// `uid_epoch` inside the same critical section as `NPROC_COUNTS` reservation
+/// (eliminating stale-limit races against concurrent sibling `prlimit64`), and
+/// reserves NPROC BEFORE cloning supplementary-group storage so an `EAGAIN`
+/// rejection performs zero heap allocation or deallocation under the read
+/// guard; if credential cloning subsequently fails with OOM, `parent_creds`
+/// drops BEFORE `nproc_reservation` releases outside the read guard.
+fn prepare_fork_credentials_and_nproc(
+    parent_creds_arc: &Arc<crate::process::SharedCredentials>,
+    parent_thread_group: &Arc<crate::process::ThreadGroup>,
+    parent_user_ns: &Arc<crate::user_namespace::UserNamespace>,
+    child_nproc_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    new_user_ns_cred_gen: Option<u64>,
+    new_user_ns_limit_epoch: Option<u64>,
+) -> Result<PreparedForkIdentity, ForkError> {
+    // Declared BEFORE `parent_creds` so on any early return (such as OOM in
+    // `Credentials::try_clone_from`), `parent_creds` releases FIRST and
+    // `nproc_slot` releases its reservation strictly outside the read guard.
+    let nproc_slot: crate::process::NprocReservation;
+    let parent_creds = parent_creds_arc
+        .try_read()
+        .ok_or(ForkError::CredentialBusy)?;
+    if new_user_ns_cred_gen.is_some_and(|expected| expected != parent_creds_arc.generation()) {
+        return Err(ForkError::CredentialBusy);
     }
-    result
+    let child_host_uid = parent_creds
+        .host_real_ids(parent_user_ns)
+        .0
+        .ok_or(ForkError::CredentialBusy)?;
+    let bypass = crate::process::nproc_bypass_allowed(&parent_creds, parent_user_ns);
+    let parent_ctx_ids = (
+        parent_creds.uid,
+        parent_creds.gid,
+        parent_creds.euid,
+        parent_creds.egid,
+    );
+    let nproc_identity = crate::process::NprocIdentity::new(child_nproc_user_ns, child_host_uid);
+    let (slot, inherited_rlimit_nproc, parent_admission_epoch) =
+        crate::process::NprocReservation::try_acquire_standalone_from_group(
+            parent_thread_group,
+            nproc_identity,
+            new_user_ns_limit_epoch,
+            bypass,
+        )
+        .map_err(|_| ForkError::NprocLimitExceeded)?;
+    nproc_slot = slot;
+    let child_credentials = crate::process::Credentials::try_clone_from(&parent_creds)
+        .map_err(|_| ForkError::MemoryAllocationFailed)?;
+    drop(parent_creds);
+    Ok(PreparedForkIdentity {
+        child_credentials,
+        child_host_uid,
+        parent_ctx_ids,
+        nproc_reservation: nproc_slot,
+        inherited_rlimit_nproc,
+        parent_admission_epoch,
+    })
 }
 
 #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
@@ -1235,12 +1517,232 @@ mod credential_preparation_tests {
     fn credential_lifecycle_fork_contention_cleanup() {
         let fixture = Fixture::new();
         let (_, child_pid) = fixture.pids();
-        let credentials = fixture.parent.lock().shared_credentials();
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        let iso_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
+            .expect("isolated child user_ns");
+        let iso_ns_id = iso_ns.id().raw();
+        let (credentials, parent_group) = {
+            let p = fixture.parent.lock();
+            (p.shared_credentials(), Arc::clone(&p.thread_group))
+        };
+        // 1. Exercise the real production pre-PID fork credential+NPROC gate under
+        //    pending-writer contention: rejects with CredentialBusy and leaks zero NPROC.
         let result = credentials.with_hosted_pending_writer(|| {
-            prepare_fork_identity_or_cleanup(&fixture.parent, child_pid)
+            prepare_fork_credentials_and_nproc(
+                &credentials,
+                &parent_group,
+                &root_ns,
+                Arc::clone(&iso_ns),
+                None,
+                None,
+            )
         });
         assert!(matches!(result, Err(ForkError::CredentialBusy)));
+        assert_eq!(crate::process::nproc_count_for((iso_ns_id, 0)), 0);
+
+        // 2. Exercise late rollback of a published child holding an attached
+        //    provisional standalone NPROC reservation (`cleanup_partial_child`).
+        let pending_res = crate::process::NprocReservation::try_acquire_standalone(
+            crate::process::NprocIdentity::new(Arc::clone(&iso_ns), 0),
+            crate::process::RLIM_INFINITY,
+            false,
+        )
+        .expect("standalone pending reservation");
+        {
+            let mut c = fixture.child.lock();
+            c.user_ns = Arc::clone(&iso_ns);
+            let disarmed = pending_res.attach_to_pcb_locked(&mut c, 0);
+            drop(disarmed);
+        }
+        assert_eq!(crate::process::nproc_count_for((iso_ns_id, 0)), 1);
+        assert_eq!(crate::process::nproc_committed_for((iso_ns_id, 0)), 0);
+        fixture.parent.lock().remove_child(child_pid);
+        cleanup_partial_child(child_pid);
         fixture.assert_child_removed();
+        assert_eq!(crate::process::nproc_count_for((iso_ns_id, 0)), 0);
+        assert_eq!(crate::process::nproc_committed_for((iso_ns_id, 0)), 0);
+    }
+
+    #[test]
+    fn prepared_user_word_writes_rejects_faulting_second_or_third_without_mutating_earlier() {
+        mm::publish_heap_budgets();
+        let mm = Arc::new(crate::process::MmLock::new(crate::process::MmState::new(0)));
+        let mut word1: u32 = 0xDEAD_BEEF;
+        let mut word2: u32 = 0xCAFE_BABE;
+        let ptr1 = (&mut word1 as *mut u32) as usize;
+        let ptr2 = (&mut word2 as *mut u32) as usize;
+        // In-range address (passes `validate_mappings_allowed`) rejected by the
+        // verifier so late verifier failure and exact probe ordering are tested.
+        let late_bad_ptr = ptr2.wrapping_add(0x1000);
+        assert!(
+            late_bad_ptr >= crate::usercopy::MMAP_MIN_ADDR
+                && late_bad_ptr + core::mem::size_of::<i32>() <= crate::usercopy::USER_SPACE_TOP
+        );
+
+        fn make_verifier<'a>(
+            mm_ref: &'a Arc<crate::process::MmLock>,
+            probed: &'a mut alloc::vec::Vec<usize>,
+            ptr1: usize,
+            ptr2: usize,
+        ) -> impl FnMut(usize) -> Result<(), crate::syscall::SyscallError> + 'a {
+            move |va: usize| -> Result<(), crate::syscall::SyscallError> {
+                assert!(
+                    !mm_ref.lock().fork_in_progress,
+                    "faultable resolution MUST NOT run while ForkMmReservation is held (deadlocks demand-fault Busy retries)"
+                );
+                probed.push(va);
+                if va == ptr1 || va == ptr2 {
+                    Ok(())
+                } else {
+                    Err(crate::syscall::SyscallError::EFAULT)
+                }
+            }
+        }
+        let mut probed_addrs = alloc::vec::Vec::new();
+
+        // 1. Late faulting 2nd destination (in-range): probes [ptr1, late_bad_ptr],
+        //    1st destination MUST remain untouched and `fork_in_progress` MUST be clear!
+        probed_addrs.clear();
+        let res2 = PreparedUserWordWrites::prepare_with_verifier(
+            &mm,
+            0,
+            &[(ptr1, 111), (late_bad_ptr, 222)],
+            make_verifier(&mm, &mut probed_addrs, ptr1, ptr2),
+        );
+        assert_eq!(res2.err(), Some(crate::syscall::SyscallError::EFAULT));
+        assert_eq!(probed_addrs.as_slice(), &[ptr1, late_bad_ptr]);
+        assert_eq!(word1, 0xDEAD_BEEF);
+        assert!(!mm.lock().fork_in_progress);
+
+        // 2. Late faulting 3rd destination (e.g. CLONE_PIDFD after valid parent_tid & child_tid):
+        //    probes [ptr1, ptr2, late_bad_ptr] and BOTH earlier destinations remain untouched!
+        probed_addrs.clear();
+        let res3 = PreparedUserWordWrites::prepare_with_verifier(
+            &mm,
+            0,
+            &[(ptr1, 111), (ptr2, 222), (late_bad_ptr, 333)],
+            make_verifier(&mm, &mut probed_addrs, ptr1, ptr2),
+        );
+        assert_eq!(res3.err(), Some(crate::syscall::SyscallError::EFAULT));
+        assert_eq!(probed_addrs.as_slice(), &[ptr1, ptr2, late_bad_ptr]);
+        assert_eq!(word1, 0xDEAD_BEEF);
+        assert_eq!(word2, 0xCAFE_BABE);
+        assert!(!mm.lock().fork_in_progress);
+
+        // 3. Valid multi-word preparation holds `fork_in_progress` until drop,
+        //    leaves words untouched before commit, and releases the MM pin on drop.
+        probed_addrs.clear();
+        let plan = PreparedUserWordWrites::prepare_with_verifier(
+            &mm,
+            0,
+            &[(ptr1, 111), (ptr2, 222)],
+            make_verifier(&mm, &mut probed_addrs, ptr1, ptr2),
+        )
+        .expect("valid multi-word plan");
+        assert_eq!(probed_addrs.as_slice(), &[ptr1, ptr2]);
+        assert!(mm.lock().fork_in_progress);
+        assert_eq!(word1, 0xDEAD_BEEF);
+        assert_eq!(word2, 0xCAFE_BABE);
+        assert_eq!(plan.len, 2);
+        drop(plan);
+        assert!(!mm.lock().fork_in_progress);
+
+        // 4. R4: Disallowed mappings (vvar/vDSO/secret/MMIO) MUST be rejected
+        //    BEFORE `verify_word` probes memory (zero probe invocations).
+        let page1 = ptr1 & !0xfff;
+        mm.lock().vvar_va = page1;
+        let mut probed = 0usize;
+        let res_vvar =
+            PreparedUserWordWrites::prepare_with_verifier(&mm, 0, &[(ptr1, 444)], |_va| {
+                probed += 1;
+                Ok(())
+            });
+        assert_eq!(res_vvar.err(), Some(crate::syscall::SyscallError::EFAULT));
+        assert_eq!(
+            probed, 0,
+            "excluded mapping must fail before verify_word probes memory"
+        );
+        assert!(!mm.lock().fork_in_progress);
+        mm.lock().vvar_va = 0;
+
+        // 5. Shared-file demand fault OOM classification and non-CLONE_VM
+        //    PreparedUserWordWrites error mapping preserve ENOMEM / EINTR / EAGAIN
+        //    instead of collapsing them into EFAULT.
+        assert_eq!(
+            classify_shared_file_fault_err(crate::syscall::SyscallError::ENOMEM),
+            ElfDemandFaultError::OutOfMemory
+        );
+        assert_eq!(
+            classify_shared_file_fault_err(crate::syscall::SyscallError::EAGAIN),
+            ElfDemandFaultError::Retry
+        );
+        assert_eq!(
+            classify_shared_file_fault_err(crate::syscall::SyscallError::EIO),
+            ElfDemandFaultError::Bus
+        );
+        assert_eq!(
+            classify_shared_file_map_err(mm::page_table::MapError::FrameAllocationFailed),
+            ElfDemandFaultError::OutOfMemory
+        );
+        assert_eq!(
+            classify_shared_file_map_err(mm::page_table::MapError::PageAlreadyMapped),
+            ElfDemandFaultError::Fatal
+        );
+        assert!(matches!(
+            map_prepared_parent_output_err(crate::syscall::SyscallError::ENOMEM),
+            ForkError::MemoryAllocationFailed
+        ));
+        assert!(matches!(
+            map_prepared_parent_output_err(crate::syscall::SyscallError::EINTR),
+            ForkError::ParentKilled
+        ));
+        assert!(matches!(
+            map_prepared_parent_output_err(crate::syscall::SyscallError::EAGAIN),
+            ForkError::MmapTransientState
+        ));
+        assert!(matches!(
+            map_prepared_parent_output_err(crate::syscall::SyscallError::EFAULT),
+            ForkError::InvalidChildTid
+        ));
+    }
+
+    #[test]
+    fn reclaim_streak_guard_clears_first_attempt_reclaim_failure() {
+        // Use a dedicated PID + page VA so parallel tests never collide.
+        let pid: ProcessId = 98_450;
+        let page_va: usize = 0x7123_4000;
+        clear_pf_reclaim_streak(pid, page_va);
+
+        // Drive the exact production `resolve_page_with_reclaim_guard` helper
+        // with an injected resolver that consumes the first reclaim attempt
+        // (`pf_reclaim_streak_allow` increments streak -> 1) and returns
+        // `SwPageResolve::Failed(ENOMEM)`. Reverting the production tracking
+        // order would leave the streak uncleared and fail the loop below.
+        let failed_attempt = || -> Result<(), crate::syscall::SyscallError> {
+            let mut guard = ReclaimStreakGuard::new(pid);
+            resolve_page_with_reclaim_guard(&mut guard, page_va, || {
+                assert!(
+                    pf_reclaim_streak_allow(pid, page_va),
+                    "first reclaim attempt must be permitted"
+                );
+                SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+            })
+        };
+        assert_eq!(failed_attempt(), Err(crate::syscall::SyscallError::ENOMEM));
+
+        // Guard drop MUST have cleared the streak so a subsequent independent
+        // operation gets the full `MAX_CONSECUTIVE_PF_RECLAIM_RETRIES` budget.
+        for attempt in 0..MAX_CONSECUTIVE_PF_RECLAIM_RETRIES {
+            assert!(
+                pf_reclaim_streak_allow(pid, page_va),
+                "subsequent independent reclaim attempt {attempt} must not lose budget"
+            );
+        }
+        assert!(
+            !pf_reclaim_streak_allow(pid, page_va),
+            "budget ceiling must still engage after full retry allowance"
+        );
+        clear_pf_reclaim_streak(pid, page_va);
     }
 }
 
@@ -1449,6 +1951,24 @@ struct ChildSetTidPagePlan {
 /// Pre-validated, pre-allocated plan for `CLONE_CHILD_SETTID` on a non-`CLONE_VM`
 /// fork. All validation and frame allocations happen BEFORE the COW commit point;
 /// `Drop` releases any unconsumed frames on error paths.
+/// RAII guard pinning a newly forked child's `MmState` against swap-out,
+/// THP collapse, and shared-alias revocation from address-space publication
+/// until deferred `CLONE_CHILD_SETTID` completes (or fork rolls back).
+///
+/// Uses `swap_out_inhibit` (NOT `fork_in_progress`) so fork-owned
+/// `cleanup_uprobes_on_fork_child()` -> `patch_user_uprobe_byte_cow()` runs
+/// cleanly on bare metal without self-deadlocking on `RetryFork`.
+struct ChildMmPublishGuard {
+    mm: Arc<crate::process::MmLock>,
+}
+
+impl Drop for ChildMmPublishGuard {
+    fn drop(&mut self) {
+        let mut state = self.mm.lock();
+        state.swap_out_inhibit = state.swap_out_inhibit.saturating_sub(1);
+    }
+}
+
 struct ChildSetTidPlan {
     pages: [Option<ChildSetTidPagePlan>; 2],
     /// Extra kmem bytes (4096 per `split_pt_frame`) folded into the child's
@@ -1673,6 +2193,629 @@ unsafe fn write_tid_slice_to_frame(frame_base_phys: PhysAddr, page_off: usize, b
     }
 }
 
+#[derive(Clone, Copy)]
+struct PreparedWordSpan {
+    page_va: usize,
+    phys_base: PhysAddr,
+    page_off: usize,
+    byte_start: usize,
+    byte_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedUserWord {
+    user_va: usize,
+    value: u32,
+    spans: [Option<PreparedWordSpan>; 2],
+}
+
+/// Atomic, pinned multi-word (`i32`) user-memory publication plan for
+/// `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, and `CLONE_PIDFD`.
+///
+/// Validates mappings under `ForkMmReservation`, resolves any nonresident or
+/// read-only COW pages strictly via pure-software fault handlers OUTSIDE
+/// `ForkMmReservation` (so demand fault handlers never see `fork_in_progress`
+/// and MMIO mappings never receive a hardware compare-exchange probe), then
+/// pins every destination under `ForkMmReservation` BEFORE any
+/// `CredentialAuthorization` gate or user-memory write occurs. Once all
+/// fallible checks pass, [`Self::commit_infallible`] publishes all words
+/// directly via physical direct map and marks their user PTEs dirty so
+/// `MAP_SHARED` file writeback preserves every store.
+pub(crate) struct PreparedUserWordWrites {
+    root_phys: usize,
+    words: [Option<PreparedUserWord>; 3],
+    len: usize,
+    _mm_pin: Option<ForkMmReservation>,
+}
+
+/// RAII guard clearing bounded page-fault reclaim streaks for tracked output
+/// pages on every exit path (including first-attempt reclaim failure, early
+/// validation errors, and fast-path success).
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+struct ReclaimStreakGuard {
+    pid: ProcessId,
+    pages: [usize; 6],
+    len: usize,
+}
+
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+impl ReclaimStreakGuard {
+    fn new(pid: ProcessId) -> Self {
+        Self {
+            pid,
+            pages: [0usize; 6],
+            len: 0,
+        }
+    }
+
+    fn track(&mut self, page_va: usize) {
+        let page_base = page_va & !0xfff;
+        if self.len < self.pages.len() && !self.pages[..self.len].contains(&page_base) {
+            self.pages[self.len] = page_base;
+            self.len += 1;
+        }
+    }
+
+    fn clear_page(&mut self, page_va: usize) {
+        let page_base = page_va & !0xfff;
+        if let Some(pos) = self.pages[..self.len].iter().position(|&p| p == page_base) {
+            clear_pf_reclaim_streak(self.pid, page_base);
+            self.len -= 1;
+            self.pages[pos] = self.pages[self.len];
+        }
+    }
+}
+
+impl Drop for ReclaimStreakGuard {
+    fn drop(&mut self) {
+        for &page_base in &self.pages[..self.len] {
+            clear_pf_reclaim_streak(self.pid, page_base);
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+enum SwPageResolve {
+    Progressed,
+    Retry,
+    Failed(crate::syscall::SyscallError),
+}
+
+/// Production tracking-and-resolution step shared by `PreparedUserWordWrites`
+/// and hosted unit tests: tracks `page_va` in `reclaim_guard` *before* invoking
+/// `resolve` so even a first-attempt reclaim failure clears its streak on exit.
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+fn resolve_page_with_reclaim_guard<F>(
+    reclaim_guard: &mut ReclaimStreakGuard,
+    page_va: usize,
+    resolve: F,
+) -> Result<(), crate::syscall::SyscallError>
+where
+    F: FnOnce() -> SwPageResolve,
+{
+    reclaim_guard.track(page_va);
+    match resolve() {
+        SwPageResolve::Progressed => {
+            clear_pf_reclaim_streak(reclaim_guard.pid, page_va);
+            reclaim_guard.clear_page(page_va);
+            Ok(())
+        }
+        SwPageResolve::Retry => Ok(()),
+        SwPageResolve::Failed(err) => Err(err),
+    }
+}
+
+impl PreparedUserWordWrites {
+    /// Stage up to 3 `(user_va, value)` 32-bit writes (`user_va == 0` entries
+    /// are skipped). Performs all faultable demand/COW page-in and MM pinning
+    /// up front before returning.
+    pub(crate) fn prepare(
+        mm: &Arc<crate::process::MmLock>,
+        root_phys: usize,
+        entries: &[(usize, u32)],
+    ) -> Result<Self, crate::syscall::SyscallError> {
+        Self::prepare_with_verifier(mm, root_phys, entries, |va| {
+            crate::syscall::verify_user_memory(va as *const u8, core::mem::size_of::<i32>(), true)
+        })
+    }
+
+    /// Verify every requested destination lies within valid user bounds and
+    /// does not target a secret page, vvar/vDSO mapping, or device-backed MMIO
+    /// VMA. Invoked BEFORE `verify_word` (so MMIO mappings never receive an
+    /// atomic compare-exchange probe) and re-verified under `ForkMmReservation`.
+    fn validate_mappings_allowed(
+        mm: &Arc<crate::process::MmLock>,
+        active: &[(usize, u32)],
+    ) -> Result<(), crate::syscall::SyscallError> {
+        let state = mm.lock();
+        for &(va, _) in active {
+            let Ok(spans) = compute_child_set_tid_spans(va as u64) else {
+                return Err(crate::syscall::SyscallError::EFAULT);
+            };
+            for &(page_va, _, _, byte_len) in &spans {
+                if byte_len == 0 {
+                    continue;
+                }
+                if state.is_secret_page(page_va)
+                    || (state.vvar_va != 0 && page_va == state.vvar_va)
+                    || (state.vdso_va != 0 && page_va == state.vdso_va)
+                    || state.file_regions.iter().any(|(&base, fr)| {
+                        fr.backing.mmio_phys_range().is_some()
+                            && state.mmap_regions.get(&base).is_some_and(|entry| {
+                                let end =
+                                    base.saturating_add(crate::syscall::mmap_region_len(*entry));
+                                page_va >= base && page_va < end
+                            })
+                    })
+                {
+                    return Err(crate::syscall::SyscallError::EFAULT);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_with_verifier(
+        mm: &Arc<crate::process::MmLock>,
+        root_phys: usize,
+        entries: &[(usize, u32)],
+        mut verify_word: impl FnMut(usize) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<Self, crate::syscall::SyscallError> {
+        let mut active = [(0usize, 0u32); 3];
+        let mut count = 0usize;
+        for &(va, val) in entries {
+            if va != 0 {
+                debug_assert!(
+                    count < 3,
+                    "PreparedUserWordWrites supports at most 3 outputs"
+                );
+                active[count] = (va, val);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(Self {
+                root_phys,
+                words: [None; 3],
+                len: 0,
+                _mm_pin: None,
+            });
+        }
+
+        #[cfg(target_os = "none")]
+        let _ = &mut verify_word;
+
+        #[cfg(target_os = "none")]
+        #[derive(Clone, Copy)]
+        enum UnresolvedKind {
+            NonPresent,
+            UffdWp,
+            Cow,
+        }
+
+        #[cfg(target_os = "none")]
+        fn resolve_unresolved_page_sw(
+            mm: &Arc<crate::process::MmLock>,
+            root_phys: usize,
+            pid: ProcessId,
+            page_va: usize,
+            kind: UnresolvedKind,
+        ) -> SwPageResolve {
+            let page_base = page_va & !0xfff;
+            let resolve_uffd_block = |uffd: Arc<crate::userfaultfd::UserfaultfdState>,
+                                      uffd_va: usize,
+                                      is_write: bool,
+                                      is_wp: bool|
+             -> SwPageResolve {
+                let uffd_check = Arc::clone(&uffd);
+                let mode = if is_wp {
+                    crate::userfaultfd::UFFDIO_REGISTER_MODE_WP
+                } else {
+                    crate::userfaultfd::UFFDIO_REGISTER_MODE_MISSING
+                };
+                match crate::userfaultfd::handle_userfault_block_interruptible(
+                    pid,
+                    uffd,
+                    uffd_va,
+                    is_write,
+                    is_wp,
+                    || {
+                        let mm_guard = mm.lock();
+                        let registered = mm_guard
+                            .lookup_uffd_for_fault(uffd_va, mode)
+                            .is_some_and(|live| Arc::ptr_eq(&live, &uffd_check));
+                        if !registered {
+                            return false;
+                        }
+                        let leaf = unsafe {
+                            mm::page_table::with_user_root_manager(root_phys as u64, |mgr| {
+                                mgr.inspect_user_leaf(VirtAddr::new((uffd_va & !0xfff) as u64))
+                            })
+                        }
+                        .flatten();
+                        if is_wp {
+                            matches!(
+                                leaf,
+                                Some(
+                                    mm::page_table::UserLeafEntry::Leaf4K { flags, .. }
+                                        | mm::page_table::UserLeafEntry::Huge2M { flags, .. }
+                                ) if flags.contains(
+                                    PageTableFlags::PRESENT
+                                        | PageTableFlags::USER_ACCESSIBLE
+                                        | mm::page_table::PTE_UFFD_WP
+                                ) && !flags.contains(PageTableFlags::WRITABLE)
+                            )
+                        } else {
+                            leaf.is_none()
+                        }
+                    },
+                ) {
+                    Ok(()) => SwPageResolve::Progressed,
+                    Err(err) => SwPageResolve::Failed(err),
+                }
+            };
+            match kind {
+                UnresolvedKind::UffdWp => {
+                    let uffd_opt = {
+                        let mm_guard = mm.lock();
+                        mm_guard.lookup_uffd_for_fault(
+                            page_base,
+                            crate::userfaultfd::UFFDIO_REGISTER_MODE_WP,
+                        )
+                    };
+                    let Some(uffd) = uffd_opt else {
+                        // Registration may have just been removed concurrently;
+                        // restart PTE inspection instead of spuriously faulting.
+                        return SwPageResolve::Retry;
+                    };
+                    resolve_uffd_block(uffd, page_base, true, true)
+                }
+                UnresolvedKind::NonPresent => {
+                    match unsafe { handle_demand_page_fault(pid, page_base, true, false, true) } {
+                        SharedFaultResult::Handled => SwPageResolve::Progressed,
+                        SharedFaultResult::Busy | SharedFaultResult::Reentry(_) => {
+                            crate::scheduler_hook::force_reschedule();
+                            SwPageResolve::Retry
+                        }
+                        SharedFaultResult::NeedsSwapIn(swap_pte) => {
+                            match crate::swap::handle_swap_in_fault_for_syscall(
+                                pid, page_base, swap_pte,
+                            ) {
+                                Ok(()) => SwPageResolve::Progressed,
+                                Err(crate::swap::SwapInSyscallError::Retry) => {
+                                    crate::scheduler_hook::force_reschedule();
+                                    SwPageResolve::Retry
+                                }
+                                Err(crate::swap::SwapInSyscallError::OutOfMemory) => {
+                                    SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                                }
+                                Err(crate::swap::SwapInSyscallError::Fatal) => {
+                                    SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                                }
+                            }
+                        }
+                        SharedFaultResult::NeedsElfDemand {
+                            page_base: elf_page_base,
+                            mm_exec_gen,
+                        } => match handle_elf_demand_page_fault(
+                            pid,
+                            elf_page_base,
+                            mm_exec_gen,
+                            true,
+                            false,
+                        ) {
+                            Ok(_) => SwPageResolve::Progressed,
+                            Err(ElfDemandFaultError::Retry) => {
+                                crate::scheduler_hook::force_reschedule();
+                                SwPageResolve::Retry
+                            }
+                            Err(ElfDemandFaultError::OutOfMemory) => {
+                                SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                            }
+                            Err(ElfDemandFaultError::Fatal | ElfDemandFaultError::Bus) => {
+                                SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                            }
+                        },
+                        SharedFaultResult::NeedsUserfault {
+                            uffd,
+                            page_va: uffd_va,
+                            is_write: uw,
+                            is_wp,
+                        } => resolve_uffd_block(uffd, uffd_va, uw, is_wp),
+                        SharedFaultResult::NeedsReclaim => {
+                            if reclaim_for_page_fault_bounded(pid, page_base) {
+                                SwPageResolve::Retry
+                            } else {
+                                SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                            }
+                        }
+                        SharedFaultResult::NotShared => {
+                            match crate::syscall::try_demand_grow_user_stack_outcome(pid, page_base)
+                            {
+                                crate::syscall::DemandStackGrowOutcome::Handled => {
+                                    SwPageResolve::Progressed
+                                }
+                                crate::syscall::DemandStackGrowOutcome::Retry => {
+                                    crate::scheduler_hook::force_reschedule();
+                                    SwPageResolve::Retry
+                                }
+                                crate::syscall::DemandStackGrowOutcome::NeedsReclaim => {
+                                    if reclaim_for_page_fault_bounded(pid, page_base) {
+                                        SwPageResolve::Retry
+                                    } else {
+                                        SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                                    }
+                                }
+                                crate::syscall::DemandStackGrowOutcome::Fatal(
+                                    crate::syscall::SyscallError::ENOMEM,
+                                ) => SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM),
+                                crate::syscall::DemandStackGrowOutcome::Fatal(_) => {
+                                    SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                                }
+                            }
+                        }
+                        SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory) => {
+                            SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                        }
+                        SharedFaultResult::Fatal(_) => {
+                            SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                        }
+                    }
+                }
+                UnresolvedKind::Cow => match unsafe { handle_cow_page_fault(pid, page_base) } {
+                    CowFaultResult::Handled => SwPageResolve::Progressed,
+                    CowFaultResult::Busy | CowFaultResult::SwapOutInProgress => {
+                        crate::scheduler_hook::force_reschedule();
+                        SwPageResolve::Retry
+                    }
+                    CowFaultResult::NeedsReclaim => {
+                        if reclaim_for_page_fault_bounded(pid, page_base) {
+                            SwPageResolve::Retry
+                        } else {
+                            SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                        }
+                    }
+                    CowFaultResult::Fatal(CowFaultFailure::OutOfMemory) => {
+                        SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                    }
+                    CowFaultResult::NotCow | CowFaultResult::Fatal(_) => {
+                        SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                    }
+                },
+            }
+        }
+
+        const MAX_PIN_RETRIES: usize = 32;
+        #[cfg(target_os = "none")]
+        let mut saw_transient = false;
+        #[cfg(target_os = "none")]
+        let current_pid =
+            crate::process::current_pid().ok_or(crate::syscall::SyscallError::EFAULT)?;
+        #[cfg(target_os = "none")]
+        let mut reclaim_guard = ReclaimStreakGuard::new(current_pid);
+        for _ in 0..MAX_PIN_RETRIES {
+            // Phase 1: Acquire `ForkMmReservation` to check exclusions and
+            // inspect leaf PTEs against a stable VMA layout.
+            let mm_pin = ForkMmReservation::acquire_waiting(Arc::clone(mm))
+                .map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
+
+            Self::validate_mappings_allowed(mm, &active[..count])?;
+
+            #[cfg(target_os = "none")]
+            {
+                use mm::page_table::UserLeafEntry;
+
+                let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
+                let mut unresolved: [(usize, UnresolvedKind); 6] =
+                    [(0, UnresolvedKind::NonPresent); 6];
+                let mut unresolved_len = 0usize;
+
+                for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
+                    let spans = compute_child_set_tid_spans(va as u64)
+                        .map_err(|_| crate::syscall::SyscallError::EFAULT)?;
+                    let mut resolved: [Option<PreparedWordSpan>; 2] = [None; 2];
+                    let mut slot_ok = true;
+                    for (span_idx, &(page_va, page_off, byte_start, byte_len)) in
+                        spans.iter().enumerate()
+                    {
+                        if byte_len == 0 {
+                            continue;
+                        }
+                        let leaf = unsafe {
+                            mm::page_table::with_user_root_manager(root_phys as u64, |mgr| {
+                                mgr.inspect_user_leaf(VirtAddr::new(page_va as u64))
+                            })
+                        }
+                        .flatten();
+                        let phys_base = match leaf {
+                            Some(UserLeafEntry::Leaf4K { frame, flags })
+                                if flags.contains(
+                                    PageTableFlags::PRESENT
+                                        | PageTableFlags::USER_ACCESSIBLE
+                                        | PageTableFlags::WRITABLE,
+                                ) && !flags.contains(mm::page_table::PTE_UFFD_WP)
+                                    && !crate::vdso::is_shared_frame(frame) =>
+                            {
+                                Some(frame.start_address())
+                            }
+                            Some(UserLeafEntry::Huge2M { frame, flags })
+                                if flags.contains(
+                                    PageTableFlags::PRESENT
+                                        | PageTableFlags::USER_ACCESSIBLE
+                                        | PageTableFlags::WRITABLE,
+                                ) && !flags.contains(mm::page_table::PTE_UFFD_WP) =>
+                            {
+                                let offset_in_2m = (page_va & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
+                                Some(frame.start_address() + offset_in_2m)
+                            }
+                            Some(
+                                UserLeafEntry::Leaf4K { flags, .. }
+                                | UserLeafEntry::Huge2M { flags, .. },
+                            ) if !flags.contains(PageTableFlags::USER_ACCESSIBLE) => {
+                                return Err(crate::syscall::SyscallError::EFAULT);
+                            }
+                            Some(UserLeafEntry::Leaf4K { frame, .. })
+                                if crate::vdso::is_shared_frame(frame) =>
+                            {
+                                return Err(crate::syscall::SyscallError::EFAULT);
+                            }
+                            other => {
+                                slot_ok = false;
+                                let kind = match other {
+                                    None => UnresolvedKind::NonPresent,
+                                    Some(
+                                        UserLeafEntry::Leaf4K { flags, .. }
+                                        | UserLeafEntry::Huge2M { flags, .. },
+                                    ) if flags.contains(mm::page_table::PTE_UFFD_WP) => {
+                                        UnresolvedKind::UffdWp
+                                    }
+                                    Some(_) => UnresolvedKind::Cow,
+                                };
+                                if unresolved_len < unresolved.len()
+                                    && !unresolved[..unresolved_len]
+                                        .iter()
+                                        .any(|&(p, _)| p == page_va)
+                                {
+                                    unresolved[unresolved_len] = (page_va, kind);
+                                    unresolved_len += 1;
+                                }
+                                None
+                            }
+                        };
+                        if let Some(phys_base) = phys_base {
+                            // Clear any bounded reclaim streak for this page as
+                            // soon as Phase 1 confirms it is resolved.
+                            reclaim_guard.clear_page(page_va);
+                            resolved[span_idx] = Some(PreparedWordSpan {
+                                page_va,
+                                phys_base,
+                                page_off,
+                                byte_start,
+                                byte_len,
+                            });
+                        }
+                    }
+                    if slot_ok {
+                        words[slot_idx] = Some(PreparedUserWord {
+                            user_va: va,
+                            value: val,
+                            spans: resolved,
+                        });
+                    }
+                }
+
+                // Fast path: all destinations are already mapped writable
+                // non-MMIO/non-vDSO/non-secret under `mm_pin`.
+                // (`reclaim_guard` clears any remaining tracked streaks on drop.)
+                if unresolved_len == 0 {
+                    return Ok(Self {
+                        root_phys,
+                        words,
+                        len: count,
+                        _mm_pin: Some(mm_pin),
+                    });
+                }
+
+                // Slow path: drop `ForkMmReservation` BEFORE pure-software
+                // fault resolution so demand-page and swap-in handlers never
+                // see `fork_in_progress == true` and never deadlock, while
+                // keeping ZERO hardware probes on MMIO mappings.
+                // Resolve ONLY the first unresolved page and immediately
+                // restart Phase 1 PTE inspection so any concurrent change
+                // (e.g., UFFD unprotecting multiple pages during a blocking
+                // wait) is observed live rather than acting on a stale snapshot.
+                drop(mm_pin);
+                let (page_va, kind) = unresolved[0];
+                resolve_page_with_reclaim_guard(&mut reclaim_guard, page_va, || {
+                    resolve_unresolved_page_sw(mm, root_phys, current_pid, page_va, kind)
+                })?;
+                saw_transient = true;
+                continue;
+            }
+
+            #[cfg(not(target_os = "none"))]
+            {
+                let _ = root_phys;
+                // Release `ForkMmReservation` BEFORE invoking faultable
+                // `verify_word` (mirroring bare-metal demand-fault safety),
+                // then re-acquire and re-validate exclusions before returning.
+                drop(mm_pin);
+                for &(va, _) in &active[..count] {
+                    verify_word(va)?;
+                }
+                let mm_pin = ForkMmReservation::acquire_waiting(Arc::clone(mm))
+                    .map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
+                Self::validate_mappings_allowed(mm, &active[..count])?;
+                let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
+                for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
+                    words[slot_idx] = Some(PreparedUserWord {
+                        user_va: va,
+                        value: val,
+                        spans: [None, None],
+                    });
+                }
+                return Ok(Self {
+                    root_phys,
+                    words,
+                    len: count,
+                    _mm_pin: Some(mm_pin),
+                });
+            }
+        }
+
+        #[cfg(target_os = "none")]
+        if saw_transient {
+            return Err(crate::syscall::SyscallError::EAGAIN);
+        }
+        Err(crate::syscall::SyscallError::EFAULT)
+    }
+
+    /// Mapping-stable writable preflight for a single 4-byte user word (used by
+    /// non-`CLONE_VM` `CLONE_CHILD_SETTID` / `CLONE_CHILD_CLEARTID` preflight)
+    /// so MMIO/secret/vvar/vDSO exclusions are enforced under `ForkMmReservation`
+    /// without ever issuing a hardware compare-exchange probe on MMIO mappings.
+    pub(crate) fn preflight_writable(
+        mm: &Arc<crate::process::MmLock>,
+        root_phys: usize,
+        va: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        let plan = Self::prepare(mm, root_phys, &[(va, 0)])?;
+        drop(plan);
+        Ok(())
+    }
+
+    /// Infallibly write every prepared user word while `ForkMmReservation` pins
+    /// the target mappings, marking each modified user leaf PTE dirty so
+    /// `MAP_SHARED` file writeback (`msync`/unmap) observes every store.
+    /// Never faults, allocates, or blocks.
+    pub(crate) fn commit_infallible(&self) {
+        for word in self.words[..self.len].iter().flatten() {
+            let bytes = word.value.to_ne_bytes();
+            #[cfg(target_os = "none")]
+            {
+                for span in word.spans.iter().flatten() {
+                    unsafe {
+                        write_tid_slice_to_frame(
+                            span.phys_base,
+                            span.page_off,
+                            &bytes[span.byte_start..span.byte_start + span.byte_len],
+                        );
+                        let _ =
+                            mm::page_table::with_user_root_manager(self.root_phys as u64, |mgr| {
+                                mgr.mark_present_leaf_dirty(VirtAddr::new(span.page_va as u64))
+                            });
+                    }
+                }
+            }
+            #[cfg(not(target_os = "none"))]
+            {
+                let _ = (bytes, self.root_phys);
+                let _ = crate::process::store_user_tid_word(word.user_va, word.value);
+            }
+        }
+    }
+}
+
 /// Publish `child_view_pid` to the child's own address space after COW cloning
 /// completes and before the child becomes runnable.
 ///
@@ -1698,6 +2841,29 @@ fn apply_child_set_tid_plan(
             child_memory_space as u64,
             child_user_memory_space as u64,
             |mgr| {
+                // Pre-validate every prepared span is still present (guaranteed
+                // by `ChildMmPublishGuard`) before mutating either span.
+                for slot in plan.pages.iter() {
+                    let Some(page_plan) = slot.as_ref() else {
+                        continue;
+                    };
+                    let virt = VirtAddr::new(page_plan.page_va as u64);
+                    let page = Page::containing_address(virt);
+                    let present = mgr.lookup_present_leaf_mut(page).is_ok()
+                        || matches!(
+                            mgr.inspect_user_leaf(virt),
+                            Some(UserLeafEntry::Huge2M { flags, .. })
+                                if flags.contains(PageTableFlags::WRITABLE)
+                                    || flags.contains(cow_flag())
+                        );
+                    if !present {
+                        debug_assert!(
+                            false,
+                            "prepared CLONE_CHILD_SETTID destination evicted despite ChildMmPublishGuard"
+                        );
+                        return ((), false);
+                    }
+                }
                 for (idx, slot) in plan.pages.iter_mut().enumerate() {
                     let Some(page_plan) = slot.as_mut() else {
                         continue;
@@ -1720,7 +2886,7 @@ fn apply_child_set_tid_plan(
                     let page = Page::containing_address(virt);
                     let slice =
                         &tid_bytes[page_plan.byte_start..page_plan.byte_start + page_plan.byte_len];
-                    match mgr.lookup_present_leaf_mut(page) {
+                    let mark_dirty = match mgr.lookup_present_leaf_mut(page) {
                         Ok(mut leaf) => {
                             let flags = leaf.flags();
                             let old_frame = leaf.frame();
@@ -1753,7 +2919,7 @@ fn apply_child_set_tid_plan(
                                 let mut new_flags = flags;
                                 new_flags.remove(cow_flag());
                                 new_flags.remove(cow_readonly_flag());
-                                new_flags.insert(PageTableFlags::WRITABLE);
+                                new_flags.insert(PageTableFlags::WRITABLE | PageTableFlags::DIRTY);
                                 if leaf.replace(old_frame, new_frame, new_flags).is_ok() {
                                     let old_phys = old_frame.start_address().as_u64() as usize;
                                     if PAGE_REF_COUNT.release(old_phys) == CowPageRelease::Last {
@@ -1763,12 +2929,16 @@ fn apply_child_set_tid_plan(
                                     page_plan.cow_frame = Some(new_frame);
                                     debug_assert!(false, "child_tid leaf.replace failed");
                                 }
+                                false
                             } else if flags.contains(PageTableFlags::WRITABLE) {
                                 write_tid_slice_to_frame(
                                     old_frame.start_address(),
                                     page_plan.page_off,
                                     slice,
                                 );
+                                true
+                            } else {
+                                false
                             }
                         }
                         Err(_) => {
@@ -1781,9 +2951,24 @@ fn apply_child_set_tid_plan(
                                     let sub_base = frame.start_address()
                                         + (page_plan.page_va & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
                                     write_tid_slice_to_frame(sub_base, page_plan.page_off, slice);
+                                    true
+                                } else {
+                                    false
                                 }
+                            } else {
+                                debug_assert!(
+                                    false,
+                                    "prepared CLONE_CHILD_SETTID page missing during apply"
+                                );
+                                false
                             }
                         }
+                    };
+                    if mark_dirty {
+                        // Direct-map writes bypass hardware page-table walking;
+                        // mark the child leaf DIRTY so MAP_SHARED file pages
+                        // preserve dirty state for writeback/unmap.
+                        let _ = mgr.mark_present_leaf_dirty(virt);
                     }
                 }
                 ((), false)
@@ -1826,6 +3011,7 @@ fn fork_prepare_child_state(
     child_process: &ProcessArc,
     parent_root: usize,
     child_credentials: crate::process::Credentials,
+    inherited_rlimit_nproc: crate::process::RLimit,
     clone_config: &mut ForkCloneConfig,
 ) -> Result<(PreparedForkState, Option<crate::fs_context::FsContextState>), ForkError> {
     // Snapshot shared-anonymous ranges while the parent MmState is
@@ -2091,8 +3277,12 @@ fn fork_prepare_child_state(
     }
 
     // Inherit POSIX resource limits across fork (POSIX: child inherits
-    // the parent's rlimits). `[RLimit; N]` is Copy — a trivial value copy.
+    // the parent's rlimits, using the exact authoritative `RLIMIT_NPROC` pair
+    // synchronized with standalone admission so concurrent `prlimit64` cannot
+    // cause admission/inheritance skew).
     child.rlimits = parent.rlimits;
+    child.rlimits[crate::process::RLIMIT_NPROC] = inherited_rlimit_nproc;
+    child.thread_group.set_rlimit_nproc(inherited_rlimit_nproc);
 
     // M0 item 5: inherit signal dispositions + blocked mask across fork (POSIX).
     // Child is unpublished, so use `copy_from_unpublished` (or reset caught
@@ -2637,6 +3827,7 @@ fn fork_prepare_child_state(
                 .map(Arc::clone)
                 .unwrap_or_else(|| Arc::clone(&parent_mm.user_ns)),
             elf_charged_bytes: parent_mm.elf_charged_bytes,
+            elf_unfaulted_pages: parent_mm.elf_unfaulted_pages,
             // Inherit the page-table-frame kmem charge. The child
             // builds its OWN page tables (so the value, like elf, is a copy of
             // the parent's) and its last-exit uncharges this; the matching
@@ -2694,8 +3885,8 @@ fn fork_prepare_child_state(
             fork_in_progress: false,
             fork_inhibit: 0,
             fork_waiters: 0,
-            lazy_anon_cache_valid: false,
-            lazy_anon_region_count: 0,
+            uffd_inhibit: 0,
+            lazy_anon_region_count: crate::process::LAZY_ANON_CACHE_INVALID,
             lazy_pt_bound_slots: 0,
             mdwe_flags: crate::process::inherit_mdwe_flags(u64::from(parent_mm.mdwe_flags)) as u8,
         };
@@ -2908,6 +4099,7 @@ fn fork_inner(
     child_process: &ProcessArc,
     parent_root: usize,
     child_credentials: crate::process::Credentials,
+    inherited_rlimit_nproc: crate::process::RLimit,
     clone_config: &mut ForkCloneConfig,
     _mm_fork_reservation: ForkMmReservation,
 ) -> Result<
@@ -2917,6 +4109,13 @@ fn fork_inner(
         u64,
         u32,
         crate::probes::ForkUprobeSnapshot,
+        ChildSetTidPlan,
+        TimensVdsoGuard,
+        ChildMmPublishGuard,
+        usize,
+        usize,
+        usize,
+        ProcessId,
     ),
     ForkError,
 > {
@@ -2935,8 +4134,8 @@ fn fork_inner(
             charge_guard,
             child_cpuset_id,
             child_vdso_va,
-            mut timens_vdso_guard,
-            mut child_set_tid_plan,
+            timens_vdso_guard,
+            child_set_tid_plan,
         },
         displaced_fs_state,
     ) = fork_prepare_child_state(
@@ -2944,6 +4143,7 @@ fn fork_inner(
         child_process,
         parent_root,
         child_credentials,
+        inherited_rlimit_nproc,
         clone_config,
     )?;
 
@@ -3001,9 +4201,7 @@ fn fork_inner(
     };
     drop(table_pool);
     let mut child = child_process.lock();
-    child.memory_space = child_memory_space;
-    child.user_memory_space = child_user_memory_space;
-    {
+    let child_mm_publish_guard = {
         let mut child_mm = child.mm.lock();
         if skipped_lazy_bytes > 0 {
             child_mm.lazy_anon_resident_bytes = child_mm
@@ -3022,40 +4220,24 @@ fn fork_inner(
         }
         let init_rss = child_mm.sample_hiwater_rss();
         child.thread_group.record_exit_maxrss_kb(init_rss);
-    }
-    // Publish `CLONE_CHILD_SETTID` into the child's own address space using the
-    // child's namespace-local TID (never mutating the parent's private COW page).
+        // Pin the child's address space against swap-out, THP collapse, and
+        // shared-alias revocation BEFORE publishing `child.memory_space` so the
+        // deferred `CLONE_CHILD_SETTID` plan keeps its residency guarantee
+        // without setting `fork_in_progress` (which would block child uprobe
+        // restoration in `cleanup_uprobes_on_fork_child`).
+        child_mm.swap_out_inhibit = child_mm.swap_out_inhibit.saturating_add(1);
+        ChildMmPublishGuard {
+            mm: Arc::clone(&child.mm),
+        }
+    };
+    child.memory_space = child_memory_space;
+    child.user_memory_space = child_user_memory_space;
+    // Defer `apply_child_set_tid_plan`, `child.time_ns.freeze()` + vDSO swap,
+    // `charge_guard`, `fds_charged_count`, and `notify_cpuset_task_joined` to
+    // `sys_fork_with_parent_and_clone_config_ex` so no aborted fork ever writes
+    // to shared mappings or permanently freezes a time namespace.
     let child_view_pid =
         crate::pid_namespace::pid_in_owning_namespace(&child.pid_ns_chain).unwrap_or(child.pid);
-    apply_child_set_tid_plan(
-        child_memory_space,
-        child_user_memory_space,
-        child_view_pid,
-        &mut child_set_tid_plan,
-    );
-    drop(child_set_tid_plan);
-    // Freeze the child's time namespace FIRST at the exact fork commit point so
-    // any concurrent `/proc/<parent>/timens_offsets` writer either completes
-    // before we inspect `has_nonzero_offsets()` or fails with `EACCES`.
-    child.time_ns.freeze();
-    if child.time_ns.has_nonzero_offsets() {
-        if let Some(frame) = timens_vdso_guard.take() {
-            let swapped = unsafe {
-                crate::vdso::switch_vdso_to_timens_in_as(child_memory_space, child_vdso_va, frame)
-            };
-            if !swapped {
-                let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
-            }
-        }
-    }
-    // Any unused `timens_vdso_guard` frame (zero offsets after freeze) is
-    // released automatically when `timens_vdso_guard` drops.
-    drop(timens_vdso_guard);
-
-    // Defer committing `charge_guard`, `fds_charged_count`, and
-    // `notify_cpuset_task_joined` to `sys_fork_with_parent_and_clone_config`
-    // so post-COW `CLONE_PARENT_SETTID` / `CLONE_PARENT` failures roll back
-    // cgroup memory, FD budget, and cpuset counts cleanly.
     let committed_child_pid = child.pid;
     drop(child);
     // Round-6 P0-1: Capture armed/disarming uprobes for `(parent.tgid, parent_root)`
@@ -3074,17 +4256,25 @@ fn fork_inner(
         child_fd_count,
         child_cpuset_id,
         fork_uprobe_snapshot,
+        child_set_tid_plan,
+        timens_vdso_guard,
+        child_mm_publish_guard,
+        child_vdso_va,
+        child_memory_space,
+        child_user_memory_space,
+        child_view_pid,
     ))
 }
 
 /// 清理失败的 fork 创建的部分子进程
-fn cleanup_partial_child(child_pid: ProcessId) {
+fn cleanup_partial_child(child_pid: ProcessId) -> ProcessId {
     use crate::process::PROCESS_TABLE;
 
     // 预先收集需要释放的资源，避免长时间持有 PROCESS_TABLE 锁
     // Also extract watchdog handle for unregistration
     // Also extract PID namespace chain for detachment outside lock
     let (
+        final_ppid,
         kstack,
         addr_space,
         user_addr_space,
@@ -3092,7 +4282,10 @@ fn cleanup_partial_child(child_pid: ProcessId) {
         pid_ns_chain,
         fds_to_drop,
         process_to_drop,
+        nproc_release,
+        retired_parent_children,
     ): (
+        ProcessId,
         Option<(VirtAddr, PhysFrame<Size4KiB>, crate::rcu::RcuCallbackPermit)>,
         usize,
         usize,
@@ -3100,63 +4293,97 @@ fn cleanup_partial_child(child_pid: ProcessId) {
         mm::AdmittedVec<crate::pid_namespace::PidNamespaceMembership>,
         AdmittedMap<i32, FileDescriptor>,
         Option<ProcessArc>,
+        Option<crate::process::NprocReleaseGuard>,
+        Option<mm::RetiredAdmittedVecCapacity<ProcessId>>,
     ) = {
         let mut table = PROCESS_TABLE.lock();
         if let Some(slot) = table.get_mut(child_pid) {
             if let Some(process) = slot.take() {
                 crate::process::note_process_table_remove_locked();
-                let mut proc = process.lock();
-                // Mark Terminated and clear any emergency-alloc privilege under
-                // PROCESS_TABLE + PCB locks before the PID can be recycled,
-                // serializing against any concurrent init-death cascade.
-                proc.state = crate::process::ProcessState::Terminated;
-                crate::process::unregister_emergency_alloc_pid(child_pid);
-                // Take the table contents under its own lock.
-                let extracted_fds = core::mem::replace(
-                    &mut proc.files.lock().fd_table,
-                    AdmittedMap::new(HeapClass::CoreProcess),
-                );
+                let extracted = {
+                    let mut proc = process.lock();
+                    // Mark Terminated and clear any emergency-alloc privilege under
+                    // PROCESS_TABLE + PCB locks before the PID can be recycled,
+                    // serializing against any concurrent init-death cascade.
+                    proc.state = crate::process::ProcessState::Terminated;
+                    crate::process::unregister_emergency_alloc_pid(child_pid);
+                    let nproc_release = proc.detach_nproc_for_release_locked();
+                    let final_ppid = proc.ppid;
+                    // Take the table contents under its own lock.
+                    let extracted_fds = core::mem::replace(
+                        &mut proc.files.lock().fd_table,
+                        AdmittedMap::new(HeapClass::CoreProcess),
+                    );
+                    (
+                        final_ppid,
+                        if proc.kernel_stack.as_u64() != 0 {
+                            Some((
+                                proc.kernel_stack,
+                                proc.kernel_stack_phys
+                                    .take()
+                                    .expect("live kernel stack missing physical block identity"),
+                                proc.kernel_stack_rcu
+                                    .take()
+                                    .expect("live kernel stack missing RCU reclaim permit"),
+                            ))
+                        } else {
+                            None
+                        },
+                        proc.memory_space,
+                        proc.user_memory_space, // KPTI: capture for cleanup
+                        // Take watchdog handle to unregister outside lock
+                        proc.watchdog_handle.take(),
+                        // Capture PID namespace chain for detachment outside lock.
+                        // create_process() calls assign_pid_chain(), so the chain is populated
+                        // even for partially-constructed children. Without detachment, the
+                        // namespace PID slots leak and are never reclaimed.
+                        // Cleanup is itself an OOM path. Transfer the
+                        // already-owned chain instead of cloning/allocating while
+                        // rolling back a failed fork.
+                        core::mem::replace(
+                            &mut proc.pid_ns_chain,
+                            mm::AdmittedVec::new(HeapClass::CoreProcess),
+                        ),
+                        // Take the fd_table OUT so FileDescriptor
+                        // destructors run explicitly after PROCESS_TABLE is released.
+                        extracted_fds,
+                        // defense-in-depth: retain the whole PCB across the
+                        // table unlock. Process field destructors include namespace
+                        // Arcs whose final Drop may take lifecycle/parent locks; PID
+                        // publication takes those locks before PROCESS_TABLE, so the
+                        // final PCB drop must never occur under PROCESS_TABLE.
+                        Some(Arc::clone(&process)),
+                        Some(nproc_release),
+                    )
+                };
+                // Atomically unlink `child_pid` from its final live parent while
+                // `PROCESS_TABLE.lock()` is still held without deallocating under
+                // either `PROCESS_TABLE` or the parent PCB lock.
+                let retired_parent_children = if extracted.0 != 0 {
+                    table
+                        .get(extracted.0)
+                        .and_then(|s| s.as_ref())
+                        .and_then(|parent_arc| {
+                            parent_arc.lock().remove_child_defer_reclaim(child_pid)
+                        })
+                } else {
+                    None
+                };
                 (
-                    if proc.kernel_stack.as_u64() != 0 {
-                        Some((
-                            proc.kernel_stack,
-                            proc.kernel_stack_phys
-                                .take()
-                                .expect("live kernel stack missing physical block identity"),
-                            proc.kernel_stack_rcu
-                                .take()
-                                .expect("live kernel stack missing RCU reclaim permit"),
-                        ))
-                    } else {
-                        None
-                    },
-                    proc.memory_space,
-                    proc.user_memory_space, // KPTI: capture for cleanup
-                    // Take watchdog handle to unregister outside lock
-                    proc.watchdog_handle.take(),
-                    // Capture PID namespace chain for detachment outside lock.
-                    // create_process() calls assign_pid_chain(), so the chain is populated
-                    // even for partially-constructed children. Without detachment, the
-                    // namespace PID slots leak and are never reclaimed.
-                    // Cleanup is itself an OOM path. Transfer the
-                    // already-owned chain instead of cloning/allocating while
-                    // rolling back a failed fork.
-                    core::mem::replace(
-                        &mut proc.pid_ns_chain,
-                        mm::AdmittedVec::new(HeapClass::CoreProcess),
-                    ),
-                    // Take the fd_table OUT so FileDescriptor
-                    // destructors run explicitly after PROCESS_TABLE is released.
-                    extracted_fds,
-                    // defense-in-depth: retain the whole PCB across the
-                    // table unlock. Process field destructors include namespace
-                    // Arcs whose final Drop may take lifecycle/parent locks; PID
-                    // publication takes those locks before PROCESS_TABLE, so the
-                    // final PCB drop must never occur under PROCESS_TABLE.
-                    Some(Arc::clone(&process)),
+                    extracted.0,
+                    extracted.1,
+                    extracted.2,
+                    extracted.3,
+                    extracted.4,
+                    extracted.5,
+                    extracted.6,
+                    extracted.7,
+                    extracted.8,
+                    retired_parent_children,
                 )
             } else {
                 (
+                    0,
                     None,
                     0,
                     0,
@@ -3164,10 +4391,13 @@ fn cleanup_partial_child(child_pid: ProcessId) {
                     mm::AdmittedVec::new(HeapClass::CoreProcess),
                     AdmittedMap::new(HeapClass::CoreProcess),
                     None,
+                    None,
+                    None,
                 )
             }
         } else {
             (
+                0,
                 None,
                 0,
                 0,
@@ -3175,9 +4405,16 @@ fn cleanup_partial_child(child_pid: ProcessId) {
                 mm::AdmittedVec::new(HeapClass::CoreProcess),
                 AdmittedMap::new(HeapClass::CoreProcess),
                 None,
+                None,
+                None,
             )
         }
     };
+    // Release the rolled-back child's RLIMIT_NPROC charge and retired parent
+    // child-list backing immediately outside PROCESS_TABLE and PCB locks,
+    // independent of any surviving ProcessArc.
+    drop(nproc_release);
+    drop(retired_parent_children);
     let retired_process_table = {
         let mut table = PROCESS_TABLE.lock();
         crate::process::reclaim_empty_process_table(&mut table)
@@ -3223,6 +4460,7 @@ fn cleanup_partial_child(child_pid: ProcessId) {
     drop(process_to_drop);
 
     kprintln!("Fork failed: cleaned up partial child PID {}", child_pid);
+    final_ppid
 }
 
 /// 实现写时复制(Copy-On-Write)的页表复制
@@ -4854,7 +6092,10 @@ pub enum ElfDemandFaultError {
     /// Access landed past current backing EOF (e.g. post-`mmap` truncation) or
     /// hit a backing I/O error; Ring-3 faults should receive `SIGBUS`.
     Bus,
-    /// Fatal OOM, cgroup memory limit exceeded, or invalid permission/access.
+    /// Physical frame, page-table, or cgroup memory allocation failed after
+    /// bounded reclaim; syscall callers should propagate `ENOMEM`.
+    OutOfMemory,
+    /// Non-OOM fatal error (invalid permission/access, corrupt metadata, etc.).
     Fatal,
 }
 
@@ -4953,18 +6194,45 @@ pub(crate) fn populate_locked_shared_file(
     Ok(())
 }
 
+#[inline]
+fn map_prepared_parent_output_err(err: crate::syscall::SyscallError) -> ForkError {
+    match err {
+        crate::syscall::SyscallError::EAGAIN => ForkError::MmapTransientState,
+        crate::syscall::SyscallError::ENOMEM => ForkError::MemoryAllocationFailed,
+        crate::syscall::SyscallError::EINTR => ForkError::ParentKilled,
+        _ => ForkError::InvalidChildTid,
+    }
+}
+
+#[inline]
+fn classify_shared_file_fault_err(err: crate::syscall::SyscallError) -> ElfDemandFaultError {
+    match err {
+        crate::syscall::SyscallError::ENOMEM => ElfDemandFaultError::OutOfMemory,
+        crate::syscall::SyscallError::EAGAIN => ElfDemandFaultError::Retry,
+        _ => ElfDemandFaultError::Bus,
+    }
+}
+
+#[inline]
+fn classify_shared_file_map_err(err: mm::page_table::MapError) -> ElfDemandFaultError {
+    match err {
+        mm::page_table::MapError::FrameAllocationFailed => ElfDemandFaultError::OutOfMemory,
+        _ => ElfDemandFaultError::Fatal,
+    }
+}
+
 /// Resolve a shared cache fault. The caller owns a snapshot of the mapping,
 /// never a process or MM guard. Loading the page can enter reclaim or swap I/O.
 fn fault_shared_file_page(
     process: &ProcessArc,
-    pages: &Arc<crate::process::SharedFilePages>,
+    pages: &crate::process::SharedFilePagesArc,
     va: usize,
     index: u64,
     exec_gen: u64,
     cgroup: u64,
     access: SharedCacheAccess,
 ) -> Result<bool, ElfDemandFaultError> {
-    use ElfDemandFaultError::{Bus, Fatal, Retry};
+    use ElfDemandFaultError::{Bus, Fatal, OutOfMemory, Retry};
     let slot_idx = index
         .checked_sub(pages.base_file_page)
         .map(|i| i as usize)
@@ -4977,7 +6245,9 @@ fn fault_shared_file_page(
             if index >= backing.file_size().map_err(|_| Bus)?.div_ceil(4096) {
                 return Err(Bus);
             }
-            backing.get_or_load_page(index).map_err(|_| Bus)?
+            pages
+                .get_or_load_page(index)
+                .map_err(classify_shared_file_fault_err)?
         }
     };
     let _guard = backing
@@ -4985,14 +6255,11 @@ fn fault_shared_file_page(
         .ok_or(Fatal)?
         .try_lock()
         .ok_or(Retry)?;
-    register_fault_shared_pages(pages, candidate.inode_id).map_err(|_| Fatal)?;
+    register_fault_shared_pages(pages, candidate.inode_id).map_err(|_| OutOfMemory)?;
     // Even a populated slot may have lost its storage to a hole punch.
     let newly_allocated = backing
         .prepare_shared_fault(index)
-        .map_err(|err| match err {
-            crate::syscall::SyscallError::EAGAIN => Retry,
-            _ => Bus,
-        })?;
+        .map_err(classify_shared_file_fault_err)?;
 
     let outcome: Result<bool, ElfDemandFaultError> = (|| {
         let proc = process.try_lock().ok_or(Retry)?;
@@ -5058,18 +6325,15 @@ fn fault_shared_file_page(
                     if PAGE_REF_COUNT.acquire_shared_mapping(phys).is_err() {
                         return (Err(Fatal), false);
                     }
-                    if mgr
-                        .map_page_with_rmap_flags(
-                            Page::<Size4KiB>::containing_address(virt),
-                            PhysFrame::containing_address(PhysAddr::new(phys as u64)),
-                            flags,
-                            mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
-                            &mut pt,
-                        )
-                        .is_err()
-                    {
+                    if let Err(err) = mgr.map_page_with_rmap_flags(
+                        Page::<Size4KiB>::containing_address(virt),
+                        PhysFrame::containing_address(PhysAddr::new(phys as u64)),
+                        flags,
+                        mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
+                        &mut pt,
+                    ) {
                         let _ = PAGE_REF_COUNT.release(phys);
-                        return (Err(Fatal), false);
+                        return (Err(classify_shared_file_map_err(err)), false);
                     }
                     (Ok(true), true)
                 },
@@ -5248,6 +6512,7 @@ fn revoke_shared_alias(page: &Arc<mm::PageCacheEntry>, alias: &mm::RmapEntry) ->
         return false;
     };
     if mm.fork_in_progress
+        || mm.swap_out_inhibit > 0
         || !fr.shared
         || !pages.fault_on_access
         || va - base >= fr.len
@@ -5298,6 +6563,38 @@ pub fn handle_elf_demand_page_fault(
     is_write: bool,
     is_exec: bool,
 ) -> Result<bool, ElfDemandFaultError> {
+    handle_elf_demand_page_fault_inner(pid, None, page_base, expected_exec_gen, is_write, is_exec)
+}
+
+/// Generation-pinned variant of [`handle_elf_demand_page_fault`] for remote
+/// callers (`ptrace`, `process_vm_readv`/`writev`) so PID recycling cannot
+/// fault into an unrelated process.
+pub fn handle_elf_demand_page_fault_checked(
+    pid: ProcessId,
+    expected_target_gen: u64,
+    page_base: usize,
+    expected_exec_gen: u64,
+    is_write: bool,
+    is_exec: bool,
+) -> Result<bool, ElfDemandFaultError> {
+    handle_elf_demand_page_fault_inner(
+        pid,
+        Some(expected_target_gen),
+        page_base,
+        expected_exec_gen,
+        is_write,
+        is_exec,
+    )
+}
+
+fn handle_elf_demand_page_fault_inner(
+    pid: ProcessId,
+    expected_target_gen: Option<u64>,
+    page_base: usize,
+    expected_exec_gen: u64,
+    is_write: bool,
+    is_exec: bool,
+) -> Result<bool, ElfDemandFaultError> {
     let page_base = page_base & !0xfff;
     let virt = VirtAddr::new(page_base as u64);
     let process = get_process(pid).ok_or(ElfDemandFaultError::Fatal)?;
@@ -5311,7 +6608,10 @@ pub fn handle_elf_demand_page_fault(
     }
     let (demand_source, backing, seg_vaddr, file_offset, filesz, prot_write, prot_exec, cgroup_id) = {
         let proc = process.lock();
-        if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
+        if proc.state == crate::process::ProcessState::Terminated
+            || proc.memory_space == 0
+            || expected_target_gen.is_some_and(|g| proc.generation != g)
+        {
             return Err(ElfDemandFaultError::Fatal);
         }
         let root_phys = proc.memory_space as u64;
@@ -5452,7 +6752,7 @@ pub fn handle_elf_demand_page_fault(
             if reclaim_for_page_fault() {
                 return Err(ElfDemandFaultError::Retry);
             }
-            return Err(ElfDemandFaultError::Fatal);
+            return Err(ElfDemandFaultError::OutOfMemory);
         }
     };
     let Some(frame_virt) = mm::try_phys_to_virt(frame.start_address(), 4096) else {
@@ -5516,37 +6816,30 @@ pub fn handle_elf_demand_page_fault(
     // VMA length upfront into `mm.vm_charged_bytes` during `sys_mmap` / `mprotect`
     // Path A (matching `LAZY_ANON`), so they must not double-charge per faulted page.
     let needs_per_page_charge = !matches!(demand_source, DemandSource::PrivateFile { .. });
-    if needs_per_page_charge && crate::cgroup::try_charge_memory(cgroup_id, 4096).is_err() {
-        frame_alloc.deallocate_frame(frame);
-        return Err(ElfDemandFaultError::Fatal);
-    }
-
-    // Demand-paged read-only `MAP_SHARED` file frames are classified as shared
-    // leaves during `fork()` (`stage_shared_slot` requires `PAGE_REF_COUNT >= 1`).
-    // Admit the initial refcount `0 -> 1` before publishing the PTE so concurrent
-    // `fork()` increments it cleanly (`1 -> 2`) and teardown frees the frame only
-    // when the final process unmaps it.
     let frame_phys = frame.start_address().as_u64() as usize;
     let tracked_shared = matches!(demand_source, DemandSource::SharedFile { .. });
-    if tracked_shared && PAGE_REF_COUNT.track_shared_frame(frame_phys).is_err() {
-        if needs_per_page_charge {
-            crate::cgroup::uncharge_memory(cgroup_id, 4096);
-        }
-        frame_alloc.deallocate_frame(frame);
-        return Err(ElfDemandFaultError::Fatal);
-    }
 
     // Step 3: Re-lock Process -> MmState -> AS_PT_LOCK and install the leaf PTE.
+    // Charge admission and shared-frame tracking run inside Step 3 *after*
+    // confirming the page is still absent so concurrent first faults on the
+    // same page at the exact cgroup limit serialize into `AlreadyMapped`
+    // instead of returning a spurious `Fatal`.
     enum InstallOutcome {
         Mapped(bool),
         AlreadyMapped,
         Retry,
         NeedsReclaim,
+        OutOfMemory,
         Fatal,
     }
     let outcome = {
+        let mut charged_data = false;
+        let mut tracked_shared_ref = false;
         let proc = process.lock();
-        if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
+        if proc.state == crate::process::ProcessState::Terminated
+            || proc.memory_space == 0
+            || expected_target_gen.is_some_and(|g| proc.generation != g)
+        {
             InstallOutcome::Fatal
         } else if proc.cgroup_id != cgroup_id {
             InstallOutcome::Retry
@@ -5625,92 +6918,141 @@ pub fn handle_elf_demand_page_fault(
                     }
                 }
             };
-            if !still_valid {
+            let res = if !still_valid {
                 InstallOutcome::Retry
             } else {
-                // Clear UNFAULTED before installing any demand-file PTE while
-                // `mm` is held so munmap/mprotect/IMA always observe resident pages.
-                if matches!(
-                    demand_source,
-                    DemandSource::PrivateFile { .. } | DemandSource::SharedFile { .. }
-                ) {
-                    let mut cleared_unfaulted = false;
-                    if let Some((&mb, slot)) = mm.mmap_regions.range_mut(..=page_base).next_back() {
-                        if page_base < mb.saturating_add(slot.len()) && slot.is_unfaulted() {
-                            slot.clear_unfaulted();
-                            cleared_unfaulted = true;
-                        }
-                    }
-                    if cleared_unfaulted {
-                        mm.mark_vma_dirty();
-                    }
-                }
-                let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-                if prot_write {
-                    flags |= PageTableFlags::WRITABLE;
-                }
-                if !prot_exec {
-                    flags |= PageTableFlags::NO_EXECUTE;
-                }
-                let page = Page::<Size4KiB>::containing_address(virt);
-                let mut pt_rec = ElfDemandPtRecorder::new();
-                enum MapStep {
-                    Ok,
-                    AlreadyMapped,
-                    OutOfMemory,
-                    Failed,
-                }
-                let rmap_flags = match demand_source {
-                    DemandSource::SharedFile { .. } => mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
-                    // Demand-loaded ELF and private file frames are private buddy copies
-                    // (matching eager `populate_file_private_pages`), not shared file pages.
-                    DemandSource::Elf | DemandSource::PrivateFile { .. } => mm::RMAP_FLAG_ANON,
+                let already_mapped = unsafe {
+                    mm::page_table::with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                        (mgr.translate_with_flags(virt).is_some(), false)
+                    })
                 };
-                let map_res = unsafe {
-                    mm::page_table::with_user_root_manager_sync(
-                        root_phys,
-                        user_root_phys,
-                        |mgr| -> (MapStep, bool) {
-                            if mgr.translate_with_flags(virt).is_some() {
-                                return (MapStep::AlreadyMapped, false);
-                            }
-                            match mgr.map_page_with_rmap_flags(
-                                page,
-                                frame,
-                                flags,
-                                rmap_flags,
-                                &mut pt_rec,
-                            ) {
-                                Ok(()) => (MapStep::Ok, true),
-                                Err(mm::page_table::MapError::FrameAllocationFailed) => {
-                                    (MapStep::OutOfMemory, false)
+                if already_mapped == Some(true) {
+                    InstallOutcome::AlreadyMapped
+                } else if already_mapped.is_none() {
+                    InstallOutcome::Retry
+                } else if needs_per_page_charge
+                    && crate::cgroup::try_charge_memory(cgroup_id, 4096).is_err()
+                {
+                    InstallOutcome::OutOfMemory
+                } else {
+                    charged_data = needs_per_page_charge;
+                    // Demand-paged read-only `MAP_SHARED` file frames are classified as shared
+                    // leaves during `fork()` (`stage_shared_slot` requires `PAGE_REF_COUNT >= 1`).
+                    // Admit the initial refcount `0 -> 1` before publishing the PTE so concurrent
+                    // `fork()` increments it cleanly (`1 -> 2`) and teardown frees the frame only
+                    // when the final process unmaps it.
+                    if tracked_shared && PAGE_REF_COUNT.track_shared_frame(frame_phys).is_err() {
+                        InstallOutcome::OutOfMemory
+                    } else {
+                        tracked_shared_ref = tracked_shared;
+                        // Clear UNFAULTED before installing any demand-file PTE while
+                        // `mm` is held so munmap/mprotect/IMA always observe resident pages.
+                        if matches!(
+                            demand_source,
+                            DemandSource::PrivateFile { .. } | DemandSource::SharedFile { .. }
+                        ) {
+                            let mut cleared_unfaulted = false;
+                            if let Some((&mb, slot)) =
+                                mm.mmap_regions.range_mut(..=page_base).next_back()
+                            {
+                                if page_base < mb.saturating_add(slot.len()) && slot.is_unfaulted()
+                                {
+                                    slot.clear_unfaulted();
+                                    cleared_unfaulted = true;
                                 }
-                                Err(_) => (MapStep::Failed, false),
                             }
-                        },
-                    )
-                };
-                if pt_rec.count > 0 {
-                    let pt_bytes = (pt_rec.count as u64).saturating_mul(4096);
-                    crate::cgroup::charge_memory_forced(cgroup_id, pt_bytes);
-                    mm.record_shared_fault_pt_charge(&pt_rec.used, pt_bytes);
-                }
-                match map_res {
-                    Some(MapStep::Ok) => {
-                        if needs_per_page_charge {
-                            mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_add(4096);
-                        } else if matches!(demand_source, DemandSource::PrivateFile { .. }) {
-                            mm.private_file_resident_pages =
-                                mm.private_file_resident_pages.saturating_add(1);
+                            if cleared_unfaulted {
+                                mm.mark_vma_dirty();
+                            }
                         }
-                        InstallOutcome::Mapped(is_current_as)
+                        let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+                        if prot_write {
+                            flags |= PageTableFlags::WRITABLE;
+                        }
+                        if !prot_exec {
+                            flags |= PageTableFlags::NO_EXECUTE;
+                        }
+                        let page = Page::<Size4KiB>::containing_address(virt);
+                        let mut pt_rec = ElfDemandPtRecorder::new();
+                        enum MapStep {
+                            Ok,
+                            AlreadyMapped,
+                            OutOfMemory,
+                            Failed,
+                        }
+                        let rmap_flags = match demand_source {
+                            DemandSource::SharedFile { .. } => {
+                                mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED
+                            }
+                            // Demand-loaded ELF and private file frames are private buddy copies
+                            // (matching eager `populate_file_private_pages`), not shared file pages.
+                            DemandSource::Elf | DemandSource::PrivateFile { .. } => {
+                                mm::RMAP_FLAG_ANON
+                            }
+                        };
+                        let map_res = unsafe {
+                            mm::page_table::with_user_root_manager_sync(
+                                root_phys,
+                                user_root_phys,
+                                |mgr| -> (MapStep, bool) {
+                                    if mgr.translate_with_flags(virt).is_some() {
+                                        return (MapStep::AlreadyMapped, false);
+                                    }
+                                    match mgr.map_page_with_rmap_flags(
+                                        page,
+                                        frame,
+                                        flags,
+                                        rmap_flags,
+                                        &mut pt_rec,
+                                    ) {
+                                        Ok(()) => (MapStep::Ok, true),
+                                        Err(mm::page_table::MapError::FrameAllocationFailed) => {
+                                            (MapStep::OutOfMemory, false)
+                                        }
+                                        Err(_) => (MapStep::Failed, false),
+                                    }
+                                },
+                            )
+                        };
+                        if pt_rec.count > 0 {
+                            let pt_bytes = (pt_rec.count as u64).saturating_mul(4096);
+                            crate::cgroup::charge_memory_forced(cgroup_id, pt_bytes);
+                            mm.record_shared_fault_pt_charge(&pt_rec.used, pt_bytes);
+                        }
+                        match map_res {
+                            Some(MapStep::Ok) => {
+                                if needs_per_page_charge {
+                                    mm.commit_elf_demand_page_charge(matches!(
+                                        demand_source,
+                                        DemandSource::Elf
+                                    ));
+                                } else if matches!(demand_source, DemandSource::PrivateFile { .. })
+                                {
+                                    mm.private_file_resident_pages =
+                                        mm.private_file_resident_pages.saturating_add(1);
+                                }
+                                InstallOutcome::Mapped(is_current_as)
+                            }
+                            Some(MapStep::AlreadyMapped) => InstallOutcome::AlreadyMapped,
+                            Some(MapStep::OutOfMemory) => InstallOutcome::NeedsReclaim,
+                            Some(MapStep::Failed) => InstallOutcome::Fatal,
+                            None => InstallOutcome::Retry,
+                        }
                     }
-                    Some(MapStep::AlreadyMapped) => InstallOutcome::AlreadyMapped,
-                    Some(MapStep::OutOfMemory) => InstallOutcome::NeedsReclaim,
-                    Some(MapStep::Failed) => InstallOutcome::Fatal,
-                    None => InstallOutcome::Retry,
+                }
+            };
+            // Roll back any provisional refcount / cgroup data charge BEFORE
+            // releasing `mm` so a racing fault cannot observe an absent PTE
+            // while this failed attempt's charge is still outstanding.
+            if !matches!(res, InstallOutcome::Mapped(_)) {
+                if tracked_shared_ref {
+                    let _ = PAGE_REF_COUNT.release(frame_phys);
+                }
+                if charged_data {
+                    crate::cgroup::uncharge_memory(cgroup_id, 4096);
                 }
             }
+            res
         }
     };
 
@@ -5722,46 +7064,26 @@ pub fn handle_elf_demand_page_fault(
             Ok(true)
         }
         InstallOutcome::AlreadyMapped => {
-            if tracked_shared {
-                let _ = PAGE_REF_COUNT.release(frame_phys);
-            }
-            if needs_per_page_charge {
-                crate::cgroup::uncharge_memory(cgroup_id, 4096);
-            }
             frame_alloc.deallocate_frame(frame);
             Ok(false)
         }
         InstallOutcome::Retry => {
-            if tracked_shared {
-                let _ = PAGE_REF_COUNT.release(frame_phys);
-            }
-            if needs_per_page_charge {
-                crate::cgroup::uncharge_memory(cgroup_id, 4096);
-            }
             frame_alloc.deallocate_frame(frame);
             Err(ElfDemandFaultError::Retry)
         }
         InstallOutcome::NeedsReclaim => {
-            if tracked_shared {
-                let _ = PAGE_REF_COUNT.release(frame_phys);
-            }
-            if needs_per_page_charge {
-                crate::cgroup::uncharge_memory(cgroup_id, 4096);
-            }
             frame_alloc.deallocate_frame(frame);
             if reclaim_for_page_fault() {
                 Err(ElfDemandFaultError::Retry)
             } else {
-                Err(ElfDemandFaultError::Fatal)
+                Err(ElfDemandFaultError::OutOfMemory)
             }
         }
+        InstallOutcome::OutOfMemory => {
+            frame_alloc.deallocate_frame(frame);
+            Err(ElfDemandFaultError::OutOfMemory)
+        }
         InstallOutcome::Fatal => {
-            if tracked_shared {
-                let _ = PAGE_REF_COUNT.release(frame_phys);
-            }
-            if needs_per_page_charge {
-                crate::cgroup::uncharge_memory(cgroup_id, 4096);
-            }
             frame_alloc.deallocate_frame(frame);
             Err(ElfDemandFaultError::Fatal)
         }
@@ -5997,7 +7319,7 @@ pub fn materialize_elf_demand_range(
                     Err(ElfDemandFaultError::Bus) => {
                         return Err(crate::syscall::SyscallError::EFAULT);
                     }
-                    Err(ElfDemandFaultError::Fatal) => {
+                    Err(ElfDemandFaultError::OutOfMemory | ElfDemandFaultError::Fatal) => {
                         return Err(crate::syscall::SyscallError::ENOMEM);
                     }
                 }

@@ -234,6 +234,26 @@ impl NetStats {
 // Packet Processing Result
 // ============================================================================
 
+/// Conntrack incarnation binding carried on a [`PreparedReply`] so delayed
+/// retries and queued handshake replies remain bound to the exact ingress flow
+/// that produced them and never clobber a replacement incarnation (B3-4 / B4-2 /
+/// R4-A4 / B4-4).
+#[cfg(feature = "conntrack")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparedReplyCtPolicy {
+    /// Ordinary reply not yet bound to an ingress-observed TCP incarnation
+    /// (e.g. non-TCP, deferred outbound data, or manually built test frame).
+    Unconstrained,
+    /// Explicit firewall/socket RST generated for an originally untracked
+    /// packet. Preserved across retries so it can never acquire authority over
+    /// a replacement flow created later on the same 5-tuple (B4-2).
+    StatelessUntrackedRst,
+    /// Tracked TCP reply (RST OR socket-bound handshake reply: passive SYN-ACK,
+    /// active final ACK, simultaneous-open SYN-ACK) pinned to the exact
+    /// ingress-observed flow incarnation (B3-4 / R4-A4 / B4-4).
+    PinnedIncarnation(core::num::NonZeroU64),
+}
+
 /// A complete prepared egress frame whose policy decision and conntrack
 /// publication remain bound to the eventual device-queue operation. This is
 /// used by both ingress-generated replies and outbound frames parked on ARP.
@@ -246,6 +266,10 @@ pub struct PreparedReply {
     tx_context: Option<u64>,
     tcp_binding: Option<TcpReplyBinding>,
     tcp_close: Option<crate::conntrack::TcpCloseToken>,
+    /// Explicit conntrack incarnation policy for TCP replies (tracked
+    /// incarnation pin vs originally untracked stateless RST).
+    #[cfg(feature = "conntrack")]
+    tcp_ct_policy: PreparedReplyCtPolicy,
     stat: PreparedReplyStat,
     reject_count: u8,
     retry_not_before_ms: u64,
@@ -306,6 +330,8 @@ impl PreparedReply {
             tx_context: None,
             tcp_binding: None,
             tcp_close: None,
+            #[cfg(feature = "conntrack")]
+            tcp_ct_policy: PreparedReplyCtPolicy::Unconstrained,
             stat: PreparedReplyStat::None,
             reject_count: 0,
             retry_not_before_ms: 0,
@@ -316,6 +342,30 @@ impl PreparedReply {
             nft_gen: None,
             tx_device_pin: None,
         }
+    }
+
+    /// Pin a tracked TCP reply (RST or socket-bound handshake reply) to the
+    /// exact observed conntrack incarnation so delayed retries never clobber
+    /// or attach to a replacement flow on the same 5-tuple (B3-4 / R4-A4 / B4-4).
+    #[cfg(feature = "conntrack")]
+    #[inline]
+    fn pin_tcp_incarnation(&mut self, incarnation: core::num::NonZeroU64) {
+        self.tcp_ct_policy = PreparedReplyCtPolicy::PinnedIncarnation(incarnation);
+    }
+
+    #[cfg(all(test, feature = "conntrack"))]
+    #[inline]
+    fn pin_tcp_rst_incarnation(&mut self, incarnation: core::num::NonZeroU64) {
+        self.pin_tcp_incarnation(incarnation);
+    }
+
+    /// Mark an explicit firewall/socket RST generated for an originally
+    /// untracked packet so retries remain stateless and fail closed if a new
+    /// tracked flow later occupies the same 5-tuple (B4-2).
+    #[cfg(feature = "conntrack")]
+    #[inline]
+    fn mark_stateless_untracked_rst(&mut self) {
+        self.tcp_ct_policy = PreparedReplyCtPolicy::StatelessUntrackedRst;
     }
 
     /// Pin this deferred frame to the `(device_index, ownership_gen)` token
@@ -1302,10 +1352,33 @@ fn xdp_transmit_eth_frame_pinned(
     now_ms: u64,
     tx_device_pin: Option<(u32, u64)>,
 ) -> Result<(), TxError> {
+    xdp_transmit_eth_frame_pinned_gen(net_ns_id, dst_ifindex, None, frame, now_ms, tx_device_pin)
+}
+
+fn xdp_transmit_eth_frame_pinned_gen(
+    net_ns_id: u64,
+    dst_ifindex: u32,
+    expected_gen: Option<u64>,
+    frame: &[u8],
+    now_ms: u64,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
     if frame.len() < ETH_HEADER_SIZE {
         return Err(TxError::InvalidBuffer);
     }
-    let vlan_meta = crate::vlan::lookup_vlan_by_index(net_ns_id, dst_ifindex).ok();
+    let vlan_meta = if crate::vlan::is_vlan_ifindex(dst_ifindex) {
+        Some(
+            crate::vlan::resolve_vlan_tx_gen(net_ns_id, dst_ifindex, expected_gen)
+                .ok_or(TxError::Unreachable)?,
+        )
+    } else {
+        None
+    };
+    let leaf_gen = if let Some(ref vlan) = vlan_meta {
+        Some(vlan.parent_link_gen)
+    } else {
+        expected_gen
+    };
     let target_ifindex = vlan_meta
         .as_ref()
         .map(|v| v.parent_ifindex)
@@ -1329,6 +1402,9 @@ fn xdp_transmit_eth_frame_pinned(
     let tx_frame = tagged_buf.as_deref().unwrap_or(frame);
 
     let res = if target_ifindex == crate::route::IFINDEX_ETH0 {
+        if leaf_gen.is_some_and(|g| g != 0) {
+            return Err(TxError::Unreachable);
+        }
         if let Some((pin_idx, pin_gen)) = tx_device_pin {
             if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id, pin_gen) {
                 return Err(TxError::FirewallDenied);
@@ -1354,41 +1430,84 @@ fn xdp_transmit_eth_frame_pinned(
             buf.data(),
         );
         dev.transmit(buf).map_err(|(err, _)| err)
-    } else if let Some(peer) = crate::veth::resolve_veth_tx_peer(net_ns_id, target_ifindex) {
+    } else if let Some(peer) =
+        crate::veth::resolve_veth_tx_peer_gen(net_ns_id, target_ifindex, leaf_gen)
+    {
         let (eth_hdr, vlan_tag, eth_payload) =
             crate::ethernet::parse_ethernet_vlan(tx_frame).map_err(|_| TxError::InvalidBuffer)?;
-        crate::veth::record_veth_transfer(target_ifindex, peer.peer_ifindex, tx_frame.len());
         if eth_hdr.ethertype == ETHERTYPE_IPV4 {
-            let ip_pkt =
-                WirePacket::try_copy_from_slice(eth_payload).map_err(|_| TxError::NoMemory)?;
-            deliver_veth_chain(
-                VethHop {
-                    dst_ns_id: peer.peer_ns_id,
-                    in_ifindex: peer.peer_ifindex,
-                    src_mac: eth_hdr.src,
-                    dst_mac: eth_hdr.dst,
-                    vlan_id: vlan_tag.map(|t| t.vid),
-                    ip_pkt,
-                },
-                now_ms,
-            );
-            Ok(())
+            let ip_pkt = match WirePacket::try_copy_from_slice(eth_payload) {
+                Ok(pkt) => pkt,
+                Err(_) => {
+                    record_veth_hop_drop(target_ifindex, false);
+                    return Err(TxError::NoMemory);
+                }
+            };
+            // XDP reinjection gets a fresh virtual-hop delivery pass bounded by
+            // `MAX_VETH_HOP_BUDGET` under its independent `MAX_XDP_REDIRECT_DEPTH` guard.
+            let mut queue = VirtualHopQueue::new();
+            match queue.push(VethHop {
+                dst_ns_id: peer.peer_ns_id,
+                in_ifindex: peer.peer_ifindex,
+                link_gen: Some(peer.peer_link_gen),
+                src_mac: eth_hdr.src,
+                dst_mac: eth_hdr.dst,
+                vlan_id: vlan_tag.map(|t| t.vid),
+                depth: 0,
+                ip_pkt,
+            }) {
+                Ok(()) => {
+                    crate::veth::record_veth_transfer(
+                        target_ifindex,
+                        peer.peer_ifindex,
+                        tx_frame.len(),
+                    );
+                    deliver_veth_chain_queue(&mut queue, now_ms);
+                    Ok(())
+                }
+                Err(err) => {
+                    record_veth_hop_drop(target_ifindex, true);
+                    Err(err)
+                }
+            }
         } else if eth_hdr.ethertype == ETHERTYPE_IPV6 {
-            let wire_frame =
-                WirePacket::try_copy_from_slice(tx_frame).map_err(|_| TxError::NoMemory)?;
+            let wire_frame = match WirePacket::try_copy_from_slice(tx_frame) {
+                Ok(frame) => frame,
+                Err(_) => {
+                    record_veth_hop_drop(target_ifindex, false);
+                    return Err(TxError::NoMemory);
+                }
+            };
+            // Align initial IPv6 receiving-veth depth (`1`) with `transmit_ipv6_eth_frame_on_if`
+            // (which starts egress at `0` and queues the receiving peer at `depth + 1 = 1`).
+            // XDP reinjection runs with a fresh hop budget under `MAX_XDP_REDIRECT_DEPTH`.
             let mut queue = Ipv6VirtualHopQueue::new();
-            queue.push(Ipv6VirtualHop {
+            match queue.push(Ipv6VirtualHop {
                 ns_id: peer.peer_ns_id,
                 ifindex: peer.peer_ifindex,
+                link_gen: Some(peer.peer_link_gen),
                 egress: false,
                 vlan_id: vlan_tag.map(|t| t.vid),
                 rx_mac: peer.peer_mac,
-                depth: 0,
+                depth: 1,
                 frame: wire_frame,
-            });
-            drain_ipv6_virtual_hops(&mut queue, now_ms);
-            Ok(())
+            }) {
+                Ok(()) => {
+                    crate::veth::record_veth_transfer(
+                        target_ifindex,
+                        peer.peer_ifindex,
+                        tx_frame.len(),
+                    );
+                    drain_ipv6_virtual_hops(&mut queue, now_ms);
+                    Ok(())
+                }
+                Err(err) => {
+                    record_veth_hop_drop(target_ifindex, true);
+                    Err(err)
+                }
+            }
         } else {
+            crate::veth::record_veth_transfer(target_ifindex, peer.peer_ifindex, tx_frame.len());
             // Non-IP L2 frame (ARP/etc.): tap onto peer AF_PACKET sockets.
             let pkttype = if eth_hdr.dst.is_broadcast() {
                 crate::packet_sock::PACKET_BROADCAST
@@ -1409,17 +1528,18 @@ fn xdp_transmit_eth_frame_pinned(
             Ok(())
         }
     } else if let Some((mode, _mtu, _, _)) =
-        crate::tuntap::resolve_tuntap_tx(net_ns_id, target_ifindex)
+        crate::tuntap::resolve_tuntap_tx_gen(net_ns_id, target_ifindex, leaf_gen)
     {
         if mode == crate::tuntap::TunTapMode::Tap {
             let outer_ethertype = u16::from_be_bytes([tx_frame[12], tx_frame[13]]);
-            crate::tuntap::enqueue_kernel_to_tuntap(
+            crate::tuntap::enqueue_kernel_to_tuntap_gen(
                 net_ns_id,
                 target_ifindex,
+                leaf_gen,
                 tx_frame,
                 outer_ethertype,
             )
-            .map_err(|_| TxError::QueueFull)?;
+            .map_err(tuntap_err_to_tx_error)?;
             crate::packet_sock::tap_packet_frame(
                 net_ns_id,
                 target_ifindex,
@@ -1467,6 +1587,31 @@ fn xdp_execute_redirect_pinned(
     now_ms: u64,
     ingress_pin: Option<(u32, u64)>,
 ) -> bool {
+    xdp_execute_redirect_pinned_gen(
+        target,
+        net_ns_id,
+        rx_ifindex,
+        None,
+        our_mac,
+        our_ip,
+        frame,
+        now_ms,
+        ingress_pin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn xdp_execute_redirect_pinned_gen(
+    target: crate::socket::XdpRedirectTarget,
+    net_ns_id: NamespaceId,
+    rx_ifindex: u32,
+    rx_link_gen: Option<u64>,
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    frame: &[u8],
+    now_ms: u64,
+    ingress_pin: Option<(u32, u64)>,
+) -> bool {
     let Some(_guard) = try_enter_xdp_depth() else {
         // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
         XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
@@ -1484,9 +1629,19 @@ fn xdp_execute_redirect_pinned(
     }
 
     match target {
-        crate::socket::XdpRedirectTarget::Dev(dst_ifindex) => {
-            if xdp_transmit_eth_frame_pinned(net_ns_id.0, dst_ifindex, frame, now_ms, ingress_pin)
-                .is_ok()
+        crate::socket::XdpRedirectTarget::Dev {
+            ifindex: dst_ifindex,
+            link_gen,
+        } => {
+            if xdp_transmit_eth_frame_pinned_gen(
+                net_ns_id.0,
+                dst_ifindex,
+                link_gen,
+                frame,
+                now_ms,
+                ingress_pin,
+            )
+            .is_ok()
             {
                 // lint-fetch-add: allow (monotonic XDP devmap redirect telemetry counter)
                 XDP_REDIRECT_STATS.dev_ok.fetch_add(1, Ordering::Relaxed);
@@ -1508,9 +1663,29 @@ fn xdp_execute_redirect_pinned(
                 XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
                 return false;
             };
+            let virtual_link_gen = if crate::is_virtual_ifindex(rx_ifindex) {
+                let Some(vgen) = rx_link_gen
+                    .or_else(|| crate::virtual_ifindex_generation(net_ns_id.0, rx_ifindex))
+                else {
+                    // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                    XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                };
+                if rx_link_gen.is_some()
+                    && crate::virtual_ifindex_generation(net_ns_id.0, rx_ifindex) != Some(vgen)
+                {
+                    // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                    XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                Some(vgen)
+            } else {
+                None
+            };
             let item = LoopbackBacklogItem::XdpRedirectFrame {
                 net_ns_id,
                 rx_ifindex,
+                virtual_link_gen,
                 our_mac,
                 our_ip,
                 now_ms,
@@ -1541,24 +1716,35 @@ fn xdp_execute_redirect_pinned(
 /// Execute an Ethernet-level XDP verdict (`XDP_DROP`/`XDP_ABORTED`/`XDP_TX`/`XDP_REDIRECT`).
 /// Returns `true` if XDP consumed the frame (caller must stop local RX delivery),
 /// or `false` if `XDP_PASS` should proceed up the stack.
-fn handle_xdp_eth_verdict(
+#[allow(clippy::too_many_arguments)]
+fn handle_xdp_eth_verdict_gen(
     net_ns_id: NamespaceId,
     rx_ifindex: u32,
+    rx_link_gen: Option<u64>,
     our_mac: EthAddr,
     our_ip: Ipv4Addr,
     frame: &[u8],
     now_ms: u64,
     verdict: crate::socket::XdpVerdict,
 ) -> bool {
-    handle_xdp_eth_verdict_pinned(
-        net_ns_id, rx_ifindex, our_mac, our_ip, frame, now_ms, verdict, None,
+    handle_xdp_eth_verdict_pinned_gen(
+        net_ns_id,
+        rx_ifindex,
+        rx_link_gen,
+        our_mac,
+        our_ip,
+        frame,
+        now_ms,
+        verdict,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_xdp_eth_verdict_pinned(
+fn handle_xdp_eth_verdict_pinned_gen(
     net_ns_id: NamespaceId,
     rx_ifindex: u32,
+    rx_link_gen: Option<u64>,
     our_mac: EthAddr,
     our_ip: Ipv4Addr,
     frame: &[u8],
@@ -1574,8 +1760,15 @@ fn handle_xdp_eth_verdict_pinned(
                 XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
                 return true;
             };
-            if xdp_transmit_eth_frame_pinned(net_ns_id.0, rx_ifindex, frame, now_ms, ingress_pin)
-                .is_ok()
+            if xdp_transmit_eth_frame_pinned_gen(
+                net_ns_id.0,
+                rx_ifindex,
+                rx_link_gen,
+                frame,
+                now_ms,
+                ingress_pin,
+            )
+            .is_ok()
             {
                 // lint-fetch-add: allow (monotonic XDP_TX telemetry counter)
                 XDP_REDIRECT_STATS.tx_ok.fetch_add(1, Ordering::Relaxed);
@@ -1586,10 +1779,11 @@ fn handle_xdp_eth_verdict_pinned(
             true
         }
         crate::socket::XDP_REDIRECT => {
-            let _ = xdp_execute_redirect_pinned(
+            let _ = xdp_execute_redirect_pinned_gen(
                 verdict.redirect,
                 net_ns_id,
                 rx_ifindex,
+                rx_link_gen,
                 our_mac,
                 our_ip,
                 frame,
@@ -1599,6 +1793,47 @@ fn handle_xdp_eth_verdict_pinned(
             true
         }
         _ => false,
+    }
+}
+
+/// Tap an Ethernet frame onto `AF_PACKET` sockets for `ifindex`, decapsulating
+/// the 802.1Q tag into the logical untagged Ethernet frame whenever `ifindex`
+/// is a VLAN sub-interface while keeping the tagged wire frame for non-VLAN
+/// (parent) interfaces.
+fn tap_packet_frame_logical(
+    ns_id: u64,
+    ifindex: u32,
+    pkttype: u8,
+    eth_hdr: &EthHeader,
+    l3_payload: &[u8],
+    wire_frame: &[u8],
+) {
+    if !crate::packet_sock::has_active_packet_sockets() {
+        return;
+    }
+    if crate::vlan::is_vlan_ifindex(ifindex) {
+        if let Ok(untagged) = try_build_ethernet_frame_from_parts(
+            eth_hdr.dst,
+            eth_hdr.src,
+            eth_hdr.ethertype,
+            &[l3_payload],
+        ) {
+            crate::packet_sock::tap_packet_frame(
+                ns_id,
+                ifindex,
+                crate::packet_sock::ARPHRD_ETHER,
+                pkttype,
+                untagged.as_slice(),
+            );
+        }
+    } else {
+        crate::packet_sock::tap_packet_frame(
+            ns_id,
+            ifindex,
+            crate::packet_sock::ARPHRD_ETHER,
+            pkttype,
+            wire_frame,
+        );
     }
 }
 
@@ -1663,6 +1898,35 @@ fn process_frame_inner(
     parent_ifindex: u32,
     ingress_pin: Option<(u32, u64)>,
 ) -> ProcessResult {
+    process_frame_inner_gen(
+        frame,
+        our_mac,
+        our_ip,
+        stats,
+        net_ns_id,
+        now_ms,
+        allow_xdp,
+        parent_ifindex,
+        None,
+        None,
+        ingress_pin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_frame_inner_gen(
+    frame: &[u8],
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    stats: &NetStats,
+    net_ns_id: NamespaceId,
+    now_ms: u64,
+    allow_xdp: bool,
+    parent_ifindex: u32,
+    parent_link_gen: Option<u64>,
+    expected_vlan: Option<(u32, u64)>,
+    ingress_pin: Option<(u32, u64)>,
+) -> ProcessResult {
     stats.inc_rx_packets();
 
     // Parse Ethernet header (including optional IEEE 802.1Q VLAN tag).
@@ -1673,16 +1937,22 @@ fn process_frame_inner(
             return ProcessResult::Dropped(DropReason::EthParseError);
         }
     };
-    let rx_ifindex = if let Some(tag) = vlan_tag {
-        let Some(vlan_idx) =
-            crate::vlan::lookup_vlan_by_parent_and_vid(net_ns_id.0, parent_ifindex, tag.vid)
-        else {
+    let (rx_ifindex, rx_link_gen) = if let Some(tag) = vlan_tag {
+        let Some((vlan_idx, vlan_gen)) = crate::vlan::lookup_vlan_by_parent_and_vid_checked(
+            net_ns_id.0,
+            parent_ifindex,
+            parent_link_gen,
+            tag.vid,
+            expected_vlan,
+        ) else {
             return ProcessResult::Handled;
         };
         crate::vlan::record_vlan_rx(net_ns_id.0, vlan_idx, frame.len());
-        vlan_idx
+        (vlan_idx, Some(vlan_gen))
+    } else if expected_vlan.is_some() {
+        return ProcessResult::Handled;
     } else {
-        parent_ifindex
+        (parent_ifindex, parent_link_gen)
     };
 
     // XDP ingress hook (runs at earliest L2 RX point before MAC/AF_PACKET/IP).
@@ -1690,9 +1960,10 @@ fn process_frame_inner(
         if let Some(hooks) = crate::socket::bpf_net_hooks() {
             if hooks.has_active_xdp() {
                 let verdict = hooks.run_xdp_verdict(net_ns_id.0, rx_ifindex, frame);
-                if handle_xdp_eth_verdict_pinned(
+                if handle_xdp_eth_verdict_pinned_gen(
                     net_ns_id,
                     rx_ifindex,
+                    rx_link_gen,
                     our_mac,
                     our_ip,
                     frame,
@@ -1732,11 +2003,12 @@ fn process_frame_inner(
     } else {
         crate::packet_sock::PACKET_HOST
     };
-    crate::packet_sock::tap_packet_frame(
+    tap_packet_frame_logical(
         net_ns_id.0,
         rx_ifindex,
-        crate::packet_sock::ARPHRD_ETHER,
         pkttype,
+        &eth_hdr,
+        eth_payload,
         frame,
     );
 
@@ -1867,13 +2139,14 @@ fn process_frame_inner(
                 )
             }
         }
-        ETHERTYPE_IPV6 => process_ipv6_on_if(
+        ETHERTYPE_IPV6 => process_ipv6_on_if_gen(
             eth_payload,
             &eth_hdr,
             our_mac,
             stats,
             net_ns_id,
             rx_ifindex,
+            rx_link_gen,
             now_ms,
         ),
         ETHERTYPE_ARP => {
@@ -2051,7 +2324,7 @@ enum EgressFirewallDecision {
 }
 
 #[cfg(feature = "conntrack")]
-fn egress_ct_decision(
+fn egress_ct_decision_and_observation(
     net_ns_id: u64,
     proto: Ipv4Proto,
     src_ip: Ipv4Addr,
@@ -2059,7 +2332,10 @@ fn egress_ct_decision(
     src_port: Option<u16>,
     dst_port: Option<u16>,
     egress_class: PreparedEgressClass,
-) -> Option<crate::conntrack::CtDecision> {
+) -> (
+    Option<crate::conntrack::CtDecision>,
+    crate::conntrack::CtIngressObservation,
+) {
     use crate::conntrack::{conntrack_table, CtDecision, FlowKey};
 
     let proto_u8 = match proto {
@@ -2076,9 +2352,10 @@ fn egress_ct_decision(
         src_port.unwrap_or(0),
         dst_port.unwrap_or(0),
     );
-    let entry = conntrack_table().lookup(&key);
+    let table = conntrack_table();
+    let (entry, obs) = table.lookup_with_observation(&key);
 
-    match egress_class {
+    let decision = match egress_class {
         PreparedEgressClass::IngressReply => Some(match entry {
             Some(_) => CtDecision::Established,
             None => CtDecision::Related,
@@ -2094,7 +2371,55 @@ fn egress_ct_decision(
                 CtDecision::New
             }
         }),
-    }
+    };
+    (decision, obs)
+}
+
+#[cfg(feature = "conntrack")]
+fn egress_ct_decision_and_incarnation(
+    net_ns_id: u64,
+    proto: Ipv4Proto,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+    egress_class: PreparedEgressClass,
+) -> (
+    Option<crate::conntrack::CtDecision>,
+    Option<core::num::NonZeroU64>,
+) {
+    let (decision, obs) = egress_ct_decision_and_observation(
+        net_ns_id,
+        proto,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        egress_class,
+    );
+    (decision, obs.committed_incarnation())
+}
+
+#[cfg(feature = "conntrack")]
+fn egress_ct_decision(
+    net_ns_id: u64,
+    proto: Ipv4Proto,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+    egress_class: PreparedEgressClass,
+) -> Option<crate::conntrack::CtDecision> {
+    egress_ct_decision_and_incarnation(
+        net_ns_id,
+        proto,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        egress_class,
+    )
+    .0
 }
 
 /// Evaluate a prepared frame against the egress firewall.
@@ -2505,6 +2830,29 @@ fn process_ipv6_on_if(
     stats: &NetStats,
     net_ns_id: NamespaceId,
     ingress_ifindex: u32,
+    now_ms: u64,
+) -> ProcessResult {
+    process_ipv6_on_if_gen(
+        packet,
+        eth_hdr,
+        our_mac,
+        stats,
+        net_ns_id,
+        ingress_ifindex,
+        None,
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_ipv6_on_if_gen(
+    packet: &[u8],
+    eth_hdr: &EthHeader,
+    our_mac: EthAddr,
+    stats: &NetStats,
+    net_ns_id: NamespaceId,
+    ingress_ifindex: u32,
+    ingress_link_gen: Option<u64>,
     now_ms: u64,
 ) -> ProcessResult {
     stats.inc_ipv6_rx();
@@ -3320,7 +3668,9 @@ fn process_ipv6_on_if(
             }
             let tcp_data = &upper_payload[tcp_hdr.header_len()..];
             let ingress_link = if ingress_ifindex != crate::route::IFINDEX_LO {
-                Some((ingress_ifindex, eth_hdr.src))
+                ingress_link_gen
+                    .or_else(|| crate::ifindex_link_generation(net_ns_id.0, ingress_ifindex))
+                    .map(|link_gen| (ingress_ifindex, eth_hdr.src, link_gen))
             } else {
                 None
             };
@@ -4442,23 +4792,23 @@ fn process_tcp(
     // Conntrack: Update connection tracking state (used by firewall).
     // On loopback RX, the TX side already committed this packet's conntrack
     // transition; query read-only to avoid double-updating the shared flow.
+    // Capture `CtIngressObservation` atomically during the SINGLE classification
+    // so reply-policy construction never performs a second racy lookup (R5-A4 / B5-3).
     #[cfg(feature = "conntrack")]
-    let (ct_decision, ct_exhausted) = if is_loopback {
-        (
-            egress_ct_decision(
-                net_ns_id.0,
-                Ipv4Proto::Tcp,
-                ip_hdr.src,
-                ip_hdr.dst,
-                Some(tcp_hdr.src_port),
-                Some(tcp_hdr.dst_port),
-                PreparedEgressClass::DeferredOutbound,
-            ),
-            false,
-        )
+    let (ct_decision, ct_obs, ct_exhausted) = if is_loopback {
+        let (decision, obs) = egress_ct_decision_and_observation(
+            net_ns_id.0,
+            Ipv4Proto::Tcp,
+            ip_hdr.src,
+            ip_hdr.dst,
+            Some(tcp_hdr.src_port),
+            Some(tcp_hdr.dst_port),
+            PreparedEgressClass::DeferredOutbound,
+        );
+        (decision, obs, false)
     } else {
-        use crate::conntrack::ct_process_tcp;
-        let r = ct_process_tcp(
+        use crate::conntrack::ct_process_tcp_with_observation;
+        let (r, obs) = ct_process_tcp_with_observation(
             // Include network namespace in conntrack key.
             net_ns_id.0,
             ip_hdr.src,
@@ -4469,10 +4819,16 @@ fn process_tcp(
             tcp_payload.len(),
             now_ms,
         );
-        (Some(r.decision), r.resource_exhausted)
+        (Some(r.decision), obs, r.resource_exhausted)
     };
+    #[cfg(feature = "conntrack")]
+    let ct_incarnation = ct_obs.committed_incarnation();
     #[cfg(not(feature = "conntrack"))]
-    let (ct_decision, ct_exhausted): (Option<crate::conntrack::CtDecision>, bool) = (None, false);
+    let (ct_decision, ct_incarnation, ct_exhausted): (
+        Option<crate::conntrack::CtDecision>,
+        Option<core::num::NonZeroU64>,
+        bool,
+    ) = (None, None, false);
 
     // Conntrack admission failure is fail-closed before firewall.
     if ct_exhausted {
@@ -4497,9 +4853,18 @@ fn process_tcp(
         });
     };
     let fw_verdict = fw_table.evaluate(&fw_packet);
-    if let Some(result) =
+    #[cfg_attr(not(feature = "conntrack"), allow(unused_mut))]
+    if let Some(mut result) =
         apply_firewall_verdict(&fw_verdict, &fw_packet, ip_hdr, eth_hdr, payload, now_ms)
     {
+        #[cfg(feature = "conntrack")]
+        if let ProcessResult::Reply(ref mut reply) = result {
+            if let Some(incarnation) = ct_obs.reply_pin_incarnation() {
+                reply.pin_tcp_incarnation(incarnation);
+            } else {
+                reply.mark_stateless_untracked_rst();
+            }
+        }
         return result;
     }
     if nft_has_active_hooks() {
@@ -4516,7 +4881,8 @@ fn process_tcp(
             0,
             ct_decision,
         );
-        if let Some(result) = apply_nft_ipv4_verdict(
+        #[cfg_attr(not(feature = "conntrack"), allow(unused_mut))]
+        if let Some(mut result) = apply_nft_ipv4_verdict(
             nft_v,
             Some(Ipv4Proto::Tcp),
             ip_hdr,
@@ -4525,6 +4891,14 @@ fn process_tcp(
             payload,
             now_ms,
         ) {
+            #[cfg(feature = "conntrack")]
+            if let ProcessResult::Reply(ref mut reply) = result {
+                if let Some(incarnation) = ct_obs.reply_pin_incarnation() {
+                    reply.pin_tcp_incarnation(incarnation);
+                } else {
+                    reply.mark_stateless_untracked_rst();
+                }
+            }
             return result;
         }
     }
@@ -4540,7 +4914,8 @@ fn process_tcp(
     let mut reply_binding = None;
     let mut ingress_handshake_committed = false;
     let mut ingress_closed = None;
-    let response = socket_table().process_tcp_segment(
+    let mut ct_handshake_committed = false;
+    let response = socket_table().process_tcp_segment_with_ct_binding(
         net_ns_id,
         ip_hdr.src,
         ip_hdr.dst,
@@ -4550,17 +4925,23 @@ fn process_tcp(
         &mut reply_binding,
         &mut ingress_handshake_committed,
         &mut ingress_closed,
+        &mut ct_handshake_committed,
+        crate::conntrack::CtIngressBinding::Tracked(ct_incarnation),
     );
 
     #[cfg(feature = "conntrack")]
-    if ingress_handshake_committed {
-        if !crate::conntrack::ct_commit_tcp_ingress_handshake(
-            net_ns_id.0,
-            ip_hdr.src,
-            ip_hdr.dst,
-            tcp_hdr.src_port,
-            tcp_hdr.dst_port,
-        ) {
+    if ingress_handshake_committed && !ct_handshake_committed {
+        let committed = ct_incarnation.is_some_and(|incarnation| {
+            crate::conntrack::ct_commit_tcp_ingress_handshake_for_incarnation(
+                net_ns_id.0,
+                ip_hdr.src,
+                ip_hdr.dst,
+                tcp_hdr.src_port,
+                tcp_hdr.dst_port,
+                incarnation,
+            )
+        });
+        if !committed {
             return ProcessResult::Dropped(DropReason::ConntrackInvalid);
         }
     }
@@ -4572,6 +4953,9 @@ fn process_tcp(
         if resp_seg.is_empty() {
             return ProcessResult::Handled;
         }
+        #[cfg(feature = "conntrack")]
+        let is_rst_reply = parse_tcp_header(&resp_seg)
+            .is_ok_and(|hdr| (hdr.flags & crate::tcp::TCP_FLAG_RST) != 0);
         // The completing ACK advances SynRecv→Established.
         // use parse_tcp_header instead of a fragile byte offset.
         let frame = match try_prepare_tcp_reply_frame(
@@ -4588,6 +4972,16 @@ fn process_tcp(
         let mut reply = PreparedReply::new(frame);
         reply.bind_tcp(reply_binding);
         reply.tcp_close = ingress_closed;
+        #[cfg(feature = "conntrack")]
+        if let Some(incarnation) = ct_obs.reply_pin_incarnation() {
+            // Pin EVERY tracked TCP reply (RST, passive SYN-ACK, active final
+            // ACK, simultaneous-open SYN-ACK, challenge ACK) to the exact
+            // ingress-observed conntrack incarnation without a second tuple
+            // lookup (R4-A4 / B4-4 / R5-A4 / B5-3).
+            reply.pin_tcp_incarnation(incarnation);
+        } else if is_rst_reply {
+            reply.mark_stateless_untracked_rst();
+        }
         return ProcessResult::Reply(reply);
     }
 
@@ -5729,6 +6123,21 @@ mod tx_auth {
         /// `Weak<NetNamespace>` refs). Paired with `quiesce_device_tx()` after
         /// `move_device` bumps the seqlock generation, no frame from a prior
         /// owner can be enqueued after `move_device` returns.
+        #[cfg(test)]
+        pub(super) fn from_handle_for_test(
+            dev: NetDeviceHandle,
+            device_index: u32,
+            owner_ns_id: u64,
+            ownership_gen: u64,
+        ) -> Self {
+            Self {
+                dev,
+                device_index,
+                owner_ns_id,
+                ownership_gen,
+            }
+        }
+
         pub(super) fn capabilities(&self) -> crate::DeviceCaps {
             self.dev.lock().capabilities()
         }
@@ -5761,6 +6170,21 @@ mod tx_auth {
         }
 
         pub(super) fn transmit_ref(&self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
+            self.transmit_ref_on_accept(buf, || {})
+        }
+
+        /// Transmit `buf` under `self.dev.lock()` and, strictly on `Ok(())`,
+        /// invoke `on_accept` BEFORE dropping `self.dev.lock()`. Because
+        /// `AuthorizedRxDevice::receive_one_if_owned` must acquire `self.dev.lock()`
+        /// to pop any received frame, conntrack settlement and socket
+        /// `queue_marker` publication performed inside `on_accept` are
+        /// guaranteed globally visible before any RX thread can observe a peer
+        /// response (R4-A2). On `Err(...)`, `on_accept` is never invoked.
+        pub(super) fn transmit_ref_on_accept<A: FnOnce()>(
+            &self,
+            buf: NetBuf,
+            on_accept: A,
+        ) -> Result<(), (TxError, NetBuf)> {
             let mut device = self.dev.lock();
             if !crate::socket::netns_device_ownership_matches(
                 self.device_index,
@@ -5779,7 +6203,11 @@ mod tx_auth {
             ) {
                 return Err((TxError::LinkDown, buf));
             }
-            device.transmit(buf)
+            let res = device.transmit(buf);
+            if res.is_ok() {
+                on_accept();
+            }
+            res
         }
 
         pub(super) fn transmit(self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
@@ -6044,32 +6472,125 @@ fn resolve_virtual_egress_meta(
     }
 }
 
+/// Maximum per-frame forwarding depth across virtual interfaces (prevents loops).
+const MAX_VETH_FORWARD_DEPTH: u8 = 16;
+
+/// Maximum queued/delivered hops per virtual-interface delivery pass — sized for
+/// a full `MAX_BRIDGE_PORTS` (32) bridge flood plus chained forwards/replies.
+const MAX_VETH_HOP_BUDGET: usize = 128;
+
 /// Heap-admitted FIFO queue of pending virtual interface hops (avoids large
 /// stack arrays on the 16 KiB guarded kernel stack).
+///
+/// Tracks `total_enqueued` across the entire delivery pass so every accepted
+/// hop is guaranteed to be popped and delivered within `MAX_VETH_HOP_BUDGET`
+/// steps (eliminating inflated transfer counters on budget exhaustion).
 struct VirtualHopQueue {
     hops: mm::AdmittedDeque<VethHop>,
+    total_enqueued: usize,
 }
 
 impl VirtualHopQueue {
     const fn new() -> Self {
         Self {
             hops: mm::AdmittedDeque::new(mm::HeapClass::SocketPayload),
+            total_enqueued: 0,
         }
     }
 
-    fn push(&mut self, hop: VethHop) {
-        if self.hops.len() < MAX_LOOPBACK_CHAIN {
-            let _ = self.hops.try_push_back(hop);
+    /// Pre-validate depth + cumulative pass budget and reserve heap capacity for
+    /// one hop before committing protocol/conntrack state.
+    fn try_reserve_slot(&mut self, depth: u8) -> Result<(), TxError> {
+        if depth >= MAX_VETH_FORWARD_DEPTH || self.total_enqueued >= MAX_VETH_HOP_BUDGET {
+            return Err(TxError::QueueFull);
         }
+        self.hops.try_reserve(1).map_err(|_| TxError::NoMemory)
+    }
+
+    /// Publish a hop into capacity previously reserved with `try_reserve_slot`.
+    fn push_reserved(&mut self, hop: VethHop) {
+        debug_assert!(hop.depth < MAX_VETH_FORWARD_DEPTH);
+        debug_assert!(self.total_enqueued < MAX_VETH_HOP_BUDGET);
+        if self.hops.push_back_reserved(hop).is_ok() {
+            self.total_enqueued += 1;
+        }
+    }
+
+    fn try_reserve(&mut self, additional: usize) -> Result<(), TxError> {
+        self.hops
+            .try_reserve(additional)
+            .map_err(|_| TxError::NoMemory)
+    }
+
+    /// Enqueue `hop` if its forwarding depth and cumulative delivery budget are
+    /// within bounds and memory admission succeeds. Callers MUST record transfer
+    /// stats only when this returns `Ok(())`, and record a drop on `Err`.
+    fn push(&mut self, hop: VethHop) -> Result<(), TxError> {
+        if hop.depth >= MAX_VETH_FORWARD_DEPTH || self.total_enqueued >= MAX_VETH_HOP_BUDGET {
+            return Err(TxError::QueueFull);
+        }
+        self.hops
+            .try_push_back(hop)
+            .map_err(|_| TxError::NoMemory)?;
+        self.total_enqueued += 1;
+        Ok(())
+    }
+
+    fn try_push(&mut self, hop: VethHop) -> Result<(), TxError> {
+        self.push(hop)
     }
 
     fn pop(&mut self) -> Option<VethHop> {
         self.hops.pop_front_retaining_capacity()
     }
 
+    fn back(&self) -> Option<&VethHop> {
+        self.hops.back()
+    }
+
     fn is_empty(&self) -> bool {
         self.hops.is_empty()
     }
+
+    fn len(&self) -> usize {
+        self.hops.len()
+    }
+}
+
+#[inline]
+fn record_veth_hop_drop(src_ifindex: u32, count_global: bool) {
+    crate::veth::record_veth_tx_drop(src_ifindex);
+    if count_global {
+        NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn tuntap_err_to_tx_error(err: crate::tuntap::TunTapError) -> TxError {
+    match err {
+        crate::tuntap::TunTapError::WouldBlock => TxError::QueueFull,
+        crate::tuntap::TunTapError::NoMemory => TxError::NoMemory,
+        crate::tuntap::TunTapError::InvalidPacket | crate::tuntap::TunTapError::InvalidMtu => {
+            TxError::InvalidBuffer
+        }
+        crate::tuntap::TunTapError::NotFound | crate::tuntap::TunTapError::LinkDown => {
+            TxError::LinkDown
+        }
+        _ => TxError::IoError,
+    }
+}
+
+/// Return `true` if `out_ifindex` targets a single veth hop (either direct veth
+/// or VLAN whose parent is a veth) that consumes one `VirtualHopQueue` slot.
+fn is_single_veth_hop_egress(ns_id: u64, out_ifindex: u32) -> bool {
+    if crate::veth::is_veth_ifindex(out_ifindex) {
+        return true;
+    }
+    if crate::vlan::is_vlan_ifindex(out_ifindex) {
+        return crate::vlan::resolve_vlan_tx(ns_id, out_ifindex)
+            .is_some_and(|t| crate::veth::is_veth_ifindex(t.parent_ifindex));
+    }
+    false
 }
 
 /// Build an Ethernet frame wrapping `ip_pkt` and enqueue it into a TAP device,
@@ -6080,19 +6601,39 @@ fn enqueue_ipv4_to_tap(
     src_mac: EthAddr,
     dst_mac: EthAddr,
     ip_pkt: &[u8],
-) -> Result<(), crate::tuntap::TunTapError> {
-    let (mode, mtu, _, _) = crate::tuntap::resolve_tuntap_tx(ns_id, tap_ifindex)
-        .ok_or(crate::tuntap::TunTapError::LinkDown)?;
-    if mode != crate::tuntap::TunTapMode::Tap || ip_pkt.len() > mtu as usize {
-        return Err(crate::tuntap::TunTapError::InvalidPacket);
+) -> Result<(), TxError> {
+    enqueue_ipv4_to_tap_gen(ns_id, tap_ifindex, None, src_mac, dst_mac, ip_pkt)
+}
+
+fn enqueue_ipv4_to_tap_gen(
+    ns_id: u64,
+    tap_ifindex: u32,
+    expected_gen: Option<u64>,
+    src_mac: EthAddr,
+    dst_mac: EthAddr,
+    ip_pkt: &[u8],
+) -> Result<(), TxError> {
+    let (mode, mtu, _, _) = crate::tuntap::resolve_tuntap_tx_gen(ns_id, tap_ifindex, expected_gen)
+        .ok_or(TxError::LinkDown)?;
+    if mode != crate::tuntap::TunTapMode::Tap {
+        return Err(TxError::InvalidBuffer);
+    }
+    if ip_pkt.len() > mtu as usize {
+        return Err(TxError::MessageTooLarge);
     }
     let mut eth_hdr = [0u8; ETH_HEADER_SIZE];
     eth_hdr[0..6].copy_from_slice(&dst_mac.0);
     eth_hdr[6..12].copy_from_slice(&src_mac.0);
     eth_hdr[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
-    let frame = WirePacket::try_from_slices(&[&eth_hdr, ip_pkt])
-        .map_err(|_| crate::tuntap::TunTapError::NoMemory)?;
-    crate::tuntap::enqueue_kernel_to_tuntap(ns_id, tap_ifindex, frame.as_slice(), ETHERTYPE_IPV4)?;
+    let frame = WirePacket::try_from_slices(&[&eth_hdr, ip_pkt]).map_err(|_| TxError::NoMemory)?;
+    crate::tuntap::enqueue_kernel_to_tuntap_gen(
+        ns_id,
+        tap_ifindex,
+        expected_gen,
+        frame.as_slice(),
+        ETHERTYPE_IPV4,
+    )
+    .map_err(tuntap_err_to_tx_error)?;
     crate::packet_sock::tap_packet_frame(
         ns_id,
         tap_ifindex,
@@ -6103,9 +6644,10 @@ fn enqueue_ipv4_to_tap(
     Ok(())
 }
 
-/// Dispatch an IPv4 packet out a virtual interface (`veth`, `bridge`, or `tuntap`)
-/// in `ns_id`, applying POSTROUTING NAT once, tapping `AF_PACKET`, and appending
-/// any peer `VethHop`s into `out_hops`. Returns `true` if egress succeeded.
+/// Dispatch an IPv4 packet out a virtual interface (`veth`, `bridge`, `vlan`, or
+/// `tuntap`) in `ns_id`, applying POSTROUTING NAT once, tapping `AF_PACKET` after
+/// admission succeeds, and appending any peer `VethHop`s into `out_hops`.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn dispatch_ipv4_out_virtual(
     ns_id: u64,
@@ -6115,13 +6657,12 @@ fn dispatch_ipv4_out_virtual(
     out_hops: &mut VirtualHopQueue,
     is_forwarded: bool,
     nft_checked_gen: Option<u64>,
-) -> bool {
+    next_depth: u8,
+) -> Result<(), TxError> {
     if crate::vlan::is_vlan_ifindex(out_ifindex) {
-        let Some(target) = crate::vlan::resolve_vlan_tx(ns_id, out_ifindex) else {
-            return false;
-        };
+        let target = crate::vlan::resolve_vlan_tx(ns_id, out_ifindex).ok_or(TxError::LinkDown)?;
         if ip_pkt.len() > target.mtu as usize {
-            return false;
+            return Err(TxError::MessageTooLarge);
         }
         if crate::nat::has_nat_or_forward(ns_id)
             && crate::nat::apply_postrouting_nat(
@@ -6132,114 +6673,122 @@ fn dispatch_ipv4_out_virtual(
                 now_ms,
             ) == crate::nat::NatPostroutingOutcome::Drop
         {
-            return false;
+            return Err(TxError::FirewallDenied);
         }
         let parent = target.parent_ifindex;
         if crate::veth::is_veth_ifindex(parent) {
-            let Some(peer) = crate::veth::resolve_veth_tx_peer(ns_id, parent) else {
-                return false;
-            };
+            let peer =
+                crate::veth::resolve_veth_tx_peer_gen(ns_id, parent, Some(target.parent_link_gen))
+                    .ok_or(TxError::LinkDown)?;
             if ip_pkt.len() > peer.mtu as usize {
-                return false;
+                return Err(TxError::MessageTooLarge);
             }
-            if crate::packet_sock::has_active_packet_sockets() {
-                if let Ok(tap_frame) = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
-                    peer.peer_mac,
-                    target.mac,
-                    crate::ethernet::VlanTag::new(target.vlan_id),
-                    ETHERTYPE_IPV4,
-                    &[ip_pkt.as_slice()],
-                ) {
-                    crate::packet_sock::tap_packet_frame(
-                        ns_id,
-                        out_ifindex,
-                        crate::packet_sock::ARPHRD_ETHER,
-                        crate::packet_sock::PACKET_OUTGOING,
-                        tap_frame.as_slice(),
-                    );
-                }
-            }
-            crate::vlan::record_vlan_tx(
-                ns_id,
-                out_ifindex,
-                ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN + ip_pkt.len(),
-            );
-            crate::veth::record_veth_transfer(
-                peer.src_ifindex,
-                peer.peer_ifindex,
-                ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN + ip_pkt.len(),
-            );
-            out_hops.push(VethHop {
+            let frame_bytes = ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN + ip_pkt.len();
+            match out_hops.push(VethHop {
                 dst_ns_id: peer.peer_ns_id,
                 in_ifindex: peer.peer_ifindex,
+                link_gen: Some(peer.peer_link_gen),
                 src_mac: target.mac,
                 dst_mac: peer.peer_mac,
                 vlan_id: Some(target.vlan_id),
+                depth: next_depth,
                 ip_pkt,
-            });
-            return true;
+            }) {
+                Ok(()) => {
+                    if crate::packet_sock::has_active_packet_sockets() {
+                        if let Some(pushed) = out_hops.back() {
+                            if let Ok(tap_frame) = try_build_ethernet_frame_from_parts(
+                                peer.peer_mac,
+                                target.mac,
+                                ETHERTYPE_IPV4,
+                                &[pushed.ip_pkt.as_slice()],
+                            ) {
+                                crate::packet_sock::tap_packet_frame(
+                                    ns_id,
+                                    out_ifindex,
+                                    crate::packet_sock::ARPHRD_ETHER,
+                                    crate::packet_sock::PACKET_OUTGOING,
+                                    tap_frame.as_slice(),
+                                );
+                            }
+                        }
+                    }
+                    crate::vlan::record_vlan_tx(ns_id, out_ifindex, frame_bytes);
+                    crate::veth::record_veth_transfer(
+                        peer.src_ifindex,
+                        peer.peer_ifindex,
+                        frame_bytes,
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    crate::veth::record_veth_tx_drop(peer.src_ifindex);
+                    NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
         }
         if crate::tuntap::is_tuntap_ifindex(parent) {
-            let Some((mode, parent_mtu, _, _)) = crate::tuntap::resolve_tuntap_tx(ns_id, parent)
-            else {
-                return false;
-            };
-            if mode != crate::tuntap::TunTapMode::Tap || ip_pkt.len() > parent_mtu as usize {
-                return false;
+            let (mode, parent_mtu, _, _) =
+                crate::tuntap::resolve_tuntap_tx_gen(ns_id, parent, Some(target.parent_link_gen))
+                    .ok_or(TxError::LinkDown)?;
+            if mode != crate::tuntap::TunTapMode::Tap {
+                return Err(TxError::LinkDown);
             }
-            let Ok(frame) = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+            if ip_pkt.len() > parent_mtu as usize {
+                return Err(TxError::MessageTooLarge);
+            }
+            let frame = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
                 EthAddr::BROADCAST,
                 target.mac,
                 crate::ethernet::VlanTag::new(target.vlan_id),
                 ETHERTYPE_IPV4,
                 &[ip_pkt.as_slice()],
-            ) else {
-                return false;
-            };
-            if crate::tuntap::enqueue_kernel_to_tuntap(
+            )
+            .map_err(|_| TxError::NoMemory)?;
+            crate::tuntap::enqueue_kernel_to_tuntap_gen(
                 ns_id,
                 parent,
+                Some(target.parent_link_gen),
                 frame.as_slice(),
                 crate::ethernet::ETHERTYPE_VLAN,
             )
-            .is_err()
-            {
-                return false;
-            }
-            crate::packet_sock::tap_packet_frame(
+            .map_err(tuntap_err_to_tx_error)?;
+            let vlan_eth_hdr = EthHeader {
+                dst: EthAddr::BROADCAST,
+                src: target.mac,
+                ethertype: ETHERTYPE_IPV4,
+            };
+            tap_packet_frame_logical(
                 ns_id,
                 out_ifindex,
-                crate::packet_sock::ARPHRD_ETHER,
                 crate::packet_sock::PACKET_OUTGOING,
+                &vlan_eth_hdr,
+                ip_pkt.as_slice(),
                 frame.as_slice(),
             );
             crate::vlan::record_vlan_tx(ns_id, out_ifindex, frame.len());
-            return true;
+            return Ok(());
         }
         if parent == crate::route::IFINDEX_ETH0 {
             if !crate::socket::netns_eth0_is_up(ns_id) {
-                return false;
+                return Err(TxError::LinkDown);
             }
             let eth0_mtu = crate::socket::netns_eth0_mtu(ns_id);
             if ip_pkt.len() > eth0_mtu as usize {
-                return false;
+                return Err(TxError::MessageTooLarge);
             }
-            let Ok(cfg) = tx_net_config(ns_id) else {
-                return false;
-            };
+            let cfg = tx_net_config(ns_id)?;
             if cfg.our_mac.0 == [0u8; 6] {
-                return false;
+                return Err(TxError::LinkDown);
             }
             // Acquire the authorized physical TX token and re-verify `cfg`
             // BEFORE neighbor/ARP resolution (matching `forward_ipv4_out_eth0`)
             // so a concurrent primary-NIC promotion cannot pair an old LAN's
             // neighbor MAC with a newly promoted NIC sharing the same MAC.
-            let Ok(dev) = resolve_authorized_tx_device_for_src_mac(ns_id, Some(target.mac.0))
-            else {
-                return false;
-            };
+            let dev = resolve_authorized_tx_device_for_src_mac(ns_id, Some(target.mac.0))?;
             if tx_net_config(ns_id).ok() != Some(cfg) {
-                return false;
+                return Err(TxError::LinkDown);
             }
             let dev_pin = dev.device_pin();
             let dst_mac = parse_ipv4(ip_pkt.as_slice())
@@ -6252,34 +6801,35 @@ fn dispatch_ipv4_out_virtual(
                     }
                 })
                 .unwrap_or(EthAddr::BROADCAST);
-            let Ok(frame) = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+            let frame = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
                 dst_mac,
                 target.mac,
                 crate::ethernet::VlanTag::new(target.vlan_id),
                 ETHERTYPE_IPV4,
                 &[ip_pkt.as_slice()],
-            ) else {
-                return false;
-            };
+            )
+            .map_err(|_| TxError::NoMemory)?;
             let frame_len = frame.len();
             let tap_bytes = crate::packet_sock::has_active_packet_sockets()
-                .then(|| WirePacket::try_copy_from_slice(frame.as_slice()).ok())
+                .then(|| {
+                    try_build_ethernet_frame_from_parts(
+                        dst_mac,
+                        target.mac,
+                        ETHERTYPE_IPV4,
+                        &[ip_pkt.as_slice()],
+                    )
+                    .ok()
+                })
                 .flatten();
-            let tx_ok = if is_forwarded {
+            let tx_res = if is_forwarded {
                 // Forwarded packets already passed firewall + NF_INET_FORWARD +
                 // NF_INET_POST_ROUTING in `route_forwarded_ipv4_step`; transmit
                 // directly on `eth0` using the pinned token acquired above.
-                let Ok(dma) = alloc_dma_buffer(DMA_PAGE_SIZE) else {
-                    return false;
-                };
-                let Some(mut buf) = NetBuf::with_defaults(dma) else {
-                    return false;
-                };
-                let Some(data) = buf.push_tail(frame.len()) else {
-                    return false;
-                };
+                let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoMemory)?;
+                let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoMemory)?;
+                let data = buf.push_tail(frame.len()).ok_or(TxError::InvalidBuffer)?;
                 data.copy_from_slice(frame.as_slice());
-                dev.transmit(buf).is_ok()
+                dev.transmit(buf).map_err(|(err, _)| err)
             } else {
                 drop(dev);
                 let mut reply = PreparedReply::new(frame)
@@ -6290,32 +6840,34 @@ fn dispatch_ipv4_out_virtual(
                     reply.mark_nft_checked(g);
                 }
                 reply.authorize(ns_id, 0);
-                transmit_prepared_reply(reply, now_ms, rx_ingress_net_stats()).is_ok()
+                transmit_prepared_reply(reply, now_ms, rx_ingress_net_stats()).map_err(
+                    |e| match e {
+                        PreparedReplyTxError::Retryable(err, _)
+                        | PreparedReplyTxError::Consumed(err) => err,
+                    },
+                )
             };
-            if tx_ok {
-                crate::vlan::record_vlan_tx(ns_id, out_ifindex, frame_len);
-                if let Some(tap) = tap_bytes {
-                    crate::packet_sock::tap_packet_frame(
-                        ns_id,
-                        out_ifindex,
-                        crate::packet_sock::ARPHRD_ETHER,
-                        crate::packet_sock::PACKET_OUTGOING,
-                        tap.as_slice(),
-                    );
-                }
-                return true;
+            tx_res?;
+            crate::vlan::record_vlan_tx(ns_id, out_ifindex, frame_len);
+            if let Some(tap) = tap_bytes {
+                crate::packet_sock::tap_packet_frame(
+                    ns_id,
+                    out_ifindex,
+                    crate::packet_sock::ARPHRD_ETHER,
+                    crate::packet_sock::PACKET_OUTGOING,
+                    tap.as_slice(),
+                );
             }
-            return false;
+            return Ok(());
         }
-        return false;
+        return Err(TxError::LinkDown);
     }
 
     if crate::veth::is_veth_ifindex(out_ifindex) {
-        let Some(peer) = crate::veth::resolve_veth_tx_peer(ns_id, out_ifindex) else {
-            return false;
-        };
+        let peer =
+            crate::veth::resolve_veth_tx_peer(ns_id, out_ifindex).ok_or(TxError::LinkDown)?;
         if ip_pkt.len() > peer.mtu as usize {
-            return false;
+            return Err(TxError::MessageTooLarge);
         }
         if crate::nat::has_nat_or_forward(ns_id)
             && crate::nat::apply_postrouting_nat(
@@ -6326,37 +6878,44 @@ fn dispatch_ipv4_out_virtual(
                 now_ms,
             ) == crate::nat::NatPostroutingOutcome::Drop
         {
-            return false;
+            return Err(TxError::FirewallDenied);
         }
-        crate::packet_sock::tap_packet_ipv4(
-            ns_id,
-            out_ifindex,
-            crate::packet_sock::ARPHRD_ETHER,
-            crate::packet_sock::PACKET_OUTGOING,
-            peer.src_mac,
-            peer.peer_mac,
-            ip_pkt.as_slice(),
-        );
-        crate::veth::record_veth_transfer(
-            peer.src_ifindex,
-            peer.peer_ifindex,
-            ETH_HEADER_SIZE + ip_pkt.len(),
-        );
-        out_hops.push(VethHop {
+        let frame_bytes = ETH_HEADER_SIZE + ip_pkt.len();
+        match out_hops.push(VethHop {
             dst_ns_id: peer.peer_ns_id,
             in_ifindex: peer.peer_ifindex,
+            link_gen: Some(peer.peer_link_gen),
             src_mac: peer.src_mac,
             dst_mac: peer.peer_mac,
             vlan_id: None,
+            depth: next_depth,
             ip_pkt,
-        });
-        return true;
+        }) {
+            Ok(()) => {
+                if let Some(pushed) = out_hops.back() {
+                    crate::packet_sock::tap_packet_ipv4(
+                        ns_id,
+                        out_ifindex,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        peer.src_mac,
+                        peer.peer_mac,
+                        pushed.ip_pkt.as_slice(),
+                    );
+                }
+                crate::veth::record_veth_transfer(peer.src_ifindex, peer.peer_ifindex, frame_bytes);
+                return Ok(());
+            }
+            Err(err) => {
+                crate::veth::record_veth_tx_drop(peer.src_ifindex);
+                NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
     }
 
     if crate::bridge::is_bridge_ifindex(out_ifindex) {
-        let Some(br_mac) = crate::bridge::bridge_mac(ns_id, out_ifindex) else {
-            return false;
-        };
+        let br_mac = crate::bridge::bridge_mac(ns_id, out_ifindex).ok_or(TxError::LinkDown)?;
         let br_ip = crate::bridge::bridge_primary_ip(ns_id, out_ifindex);
         // Apply POSTROUTING NAT before looking up learned destination MAC or accounting TX.
         if crate::nat::has_nat_or_forward(ns_id)
@@ -6368,7 +6927,7 @@ fn dispatch_ipv4_out_virtual(
                 now_ms,
             ) == crate::nat::NatPostroutingOutcome::Drop
         {
-            return false;
+            return Err(TxError::FirewallDenied);
         }
         let target_mac = parse_ipv4(ip_pkt.as_slice())
             .ok()
@@ -6376,7 +6935,7 @@ fn dispatch_ipv4_out_virtual(
                 crate::bridge::bridge_lookup_ipv4_mac(ns_id, out_ifindex, hdr.dst, now_ms)
             })
             .unwrap_or(EthAddr::BROADCAST);
-        let Some(plan) = crate::bridge::bridge_forward_decision(
+        let plan = crate::bridge::bridge_forward_decision(
             ns_id,
             out_ifindex,
             None,
@@ -6384,11 +6943,102 @@ fn dispatch_ipv4_out_virtual(
             target_mac,
             ETH_HEADER_SIZE + ip_pkt.len(),
             now_ms,
-        ) else {
-            return false;
-        };
-        if !plan.bridge_up || ip_pkt.len() > plan.bridge_mtu as usize {
-            return false;
+        )
+        .ok_or(TxError::LinkDown)?;
+        if !plan.bridge_up {
+            return Err(TxError::LinkDown);
+        }
+        if ip_pkt.len() > plan.bridge_mtu as usize {
+            return Err(TxError::MessageTooLarge);
+        }
+        let mut attempted = 0usize;
+        let mut succeeded = 0usize;
+        let mut first_err: Option<TxError> = None;
+        for (&port, &port_gen) in plan
+            .egress_slice()
+            .iter()
+            .zip(plan.egress_gens_slice().iter())
+        {
+            attempted += 1;
+            if crate::veth::is_veth_ifindex(port) {
+                let Some(peer) = crate::veth::resolve_veth_tx_peer_gen(ns_id, port, Some(port_gen))
+                else {
+                    first_err.get_or_insert(TxError::LinkDown);
+                    continue;
+                };
+                if ip_pkt.len() > peer.mtu as usize {
+                    crate::veth::record_veth_tx_drop(peer.src_ifindex);
+                    first_err.get_or_insert(TxError::MessageTooLarge);
+                    continue;
+                }
+                match WirePacket::try_copy_from_slice(ip_pkt.as_slice()) {
+                    Ok(cloned) => {
+                        let hop_dst_mac = if target_mac.is_broadcast() {
+                            peer.peer_mac
+                        } else {
+                            target_mac
+                        };
+                        let frame_bytes = ETH_HEADER_SIZE + cloned.len();
+                        match out_hops.push(VethHop {
+                            dst_ns_id: peer.peer_ns_id,
+                            in_ifindex: peer.peer_ifindex,
+                            link_gen: Some(peer.peer_link_gen),
+                            src_mac: br_mac,
+                            dst_mac: hop_dst_mac,
+                            vlan_id: None,
+                            depth: next_depth,
+                            ip_pkt: cloned,
+                        }) {
+                            Ok(()) => {
+                                crate::packet_sock::tap_packet_ipv4(
+                                    ns_id,
+                                    port,
+                                    crate::packet_sock::ARPHRD_ETHER,
+                                    crate::packet_sock::PACKET_OUTGOING,
+                                    br_mac,
+                                    hop_dst_mac,
+                                    ip_pkt.as_slice(),
+                                );
+                                crate::veth::record_veth_transfer(
+                                    peer.src_ifindex,
+                                    peer.peer_ifindex,
+                                    frame_bytes,
+                                );
+                                succeeded += 1;
+                            }
+                            Err(err) => {
+                                crate::veth::record_veth_tx_drop(peer.src_ifindex);
+                                NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                                first_err.get_or_insert(err);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        crate::veth::record_veth_tx_drop(peer.src_ifindex);
+                        NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                        first_err.get_or_insert(TxError::NoMemory);
+                    }
+                }
+            } else if crate::tuntap::is_tuntap_ifindex(port) {
+                match enqueue_ipv4_to_tap_gen(
+                    ns_id,
+                    port,
+                    Some(port_gen),
+                    br_mac,
+                    target_mac,
+                    ip_pkt.as_slice(),
+                ) {
+                    Ok(()) => succeeded += 1,
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            } else {
+                first_err.get_or_insert(TxError::LinkDown);
+            }
+        }
+        if attempted > 0 && succeeded == 0 {
+            return Err(first_err.unwrap_or(TxError::QueueFull));
         }
         crate::bridge::record_bridge_tx(ns_id, out_ifindex, ETH_HEADER_SIZE + ip_pkt.len());
         crate::packet_sock::tap_packet_ipv4(
@@ -6400,56 +7050,14 @@ fn dispatch_ipv4_out_virtual(
             target_mac,
             ip_pkt.as_slice(),
         );
-        for &port in plan.egress_slice() {
-            if crate::veth::is_veth_ifindex(port) {
-                if let Some(peer) = crate::veth::resolve_veth_tx_peer(ns_id, port) {
-                    if ip_pkt.len() <= peer.mtu as usize {
-                        if let Ok(cloned) = WirePacket::try_copy_from_slice(ip_pkt.as_slice()) {
-                            let hop_dst_mac = if target_mac.is_broadcast() {
-                                peer.peer_mac
-                            } else {
-                                target_mac
-                            };
-                            crate::packet_sock::tap_packet_ipv4(
-                                ns_id,
-                                port,
-                                crate::packet_sock::ARPHRD_ETHER,
-                                crate::packet_sock::PACKET_OUTGOING,
-                                br_mac,
-                                hop_dst_mac,
-                                cloned.as_slice(),
-                            );
-                            crate::veth::record_veth_transfer(
-                                peer.src_ifindex,
-                                peer.peer_ifindex,
-                                ETH_HEADER_SIZE + cloned.len(),
-                            );
-                            out_hops.push(VethHop {
-                                dst_ns_id: peer.peer_ns_id,
-                                in_ifindex: peer.peer_ifindex,
-                                src_mac: br_mac,
-                                dst_mac: hop_dst_mac,
-                                vlan_id: None,
-                                ip_pkt: cloned,
-                            });
-                        }
-                    }
-                }
-            } else if crate::tuntap::is_tuntap_ifindex(port) {
-                let _ = enqueue_ipv4_to_tap(ns_id, port, br_mac, target_mac, ip_pkt.as_slice());
-            }
-        }
-        return true;
+        return Ok(());
     }
 
     if crate::tuntap::is_tuntap_ifindex(out_ifindex) {
-        let Some((mode, mtu, mac, primary_ip)) =
-            crate::tuntap::resolve_tuntap_tx(ns_id, out_ifindex)
-        else {
-            return false;
-        };
+        let (mode, mtu, mac, primary_ip) =
+            crate::tuntap::resolve_tuntap_tx(ns_id, out_ifindex).ok_or(TxError::LinkDown)?;
         if ip_pkt.len() > mtu as usize {
-            return false;
+            return Err(TxError::MessageTooLarge);
         }
         if crate::nat::has_nat_or_forward(ns_id)
             && crate::nat::apply_postrouting_nat(
@@ -6460,43 +7068,41 @@ fn dispatch_ipv4_out_virtual(
                 now_ms,
             ) == crate::nat::NatPostroutingOutcome::Drop
         {
-            return false;
+            return Err(TxError::FirewallDenied);
         }
         match mode {
             crate::tuntap::TunTapMode::Tun => {
-                if crate::tuntap::enqueue_kernel_to_tuntap(
+                crate::tuntap::enqueue_kernel_to_tuntap(
                     ns_id,
                     out_ifindex,
                     ip_pkt.as_slice(),
                     ETHERTYPE_IPV4,
                 )
-                .is_ok()
-                {
-                    crate::packet_sock::tap_packet_ipv4(
-                        ns_id,
-                        out_ifindex,
-                        crate::packet_sock::ARPHRD_NONE,
-                        crate::packet_sock::PACKET_OUTGOING,
-                        EthAddr::ZERO,
-                        EthAddr::ZERO,
-                        ip_pkt.as_slice(),
-                    );
-                }
+                .map_err(tuntap_err_to_tx_error)?;
+                crate::packet_sock::tap_packet_ipv4(
+                    ns_id,
+                    out_ifindex,
+                    crate::packet_sock::ARPHRD_NONE,
+                    crate::packet_sock::PACKET_OUTGOING,
+                    EthAddr::ZERO,
+                    EthAddr::ZERO,
+                    ip_pkt.as_slice(),
+                );
             }
             crate::tuntap::TunTapMode::Tap => {
-                let _ = enqueue_ipv4_to_tap(
+                enqueue_ipv4_to_tap(
                     ns_id,
                     out_ifindex,
                     mac,
                     EthAddr::BROADCAST,
                     ip_pkt.as_slice(),
-                );
+                )?;
             }
         }
-        return true;
+        return Ok(());
     }
 
-    false
+    Err(TxError::LinkDown)
 }
 
 /// One queued virtual Ethernet delivery hop across network namespaces.
@@ -6504,10 +7110,14 @@ struct VethHop {
     dst_ns_id: u64,
     /// Ingress interface index inside `dst_ns_id` (used to prevent hairpin loops).
     in_ifindex: u32,
+    /// Optional expected link generation for `in_ifindex` inside `dst_ns_id`.
+    link_gen: Option<u64>,
     src_mac: EthAddr,
     dst_mac: EthAddr,
     /// Optional IEEE 802.1Q VLAN ID carried across virtual L2 links (`veth`/`TAP`).
     vlan_id: Option<u16>,
+    /// Per-frame virtual forwarding depth (bounded by `MAX_VETH_FORWARD_DEPTH`).
+    depth: u8,
     ip_pkt: WirePacket,
 }
 
@@ -6603,6 +7213,7 @@ fn route_forwarded_ipv4_step(
     in_ifindex: u32,
     out_hops: &mut VirtualHopQueue,
     prechecked_nft_gen: Option<u64>,
+    next_depth: u8,
 ) {
     // Parse and validate IPv4 header BEFORE mutating TTL or evaluating policy.
     let Ok((ip_hdr, _, payload)) = parse_ipv4(ip_pkt.as_slice()) else {
@@ -6743,6 +7354,7 @@ fn route_forwarded_ipv4_step(
             out_hops,
             decrement_ttl,
             effective_nft_gen,
+            next_depth,
         );
     } else if out_ifindex == crate::route::IFINDEX_ETH0 {
         if crate::nat::apply_postrouting_nat(
@@ -6779,6 +7391,7 @@ fn forward_ipv4_packet(
         in_ifindex,
         &mut queue,
         None,
+        0,
     );
     if !queue.is_empty() {
         deliver_veth_chain_queue(&mut queue, now_ms);
@@ -6786,10 +7399,18 @@ fn forward_ipv4_packet(
 }
 
 /// Iteratively deliver one `VethHop` through [`deliver_veth_chain_queue`].
-fn deliver_veth_chain(initial_hop: VethHop, now_ms: u64) {
+fn deliver_veth_chain(initial_hop: VethHop, now_ms: u64) -> Result<(), TxError> {
     let mut queue = VirtualHopQueue::new();
-    queue.push(initial_hop);
-    deliver_veth_chain_queue(&mut queue, now_ms);
+    match queue.push(initial_hop) {
+        Ok(()) => {
+            deliver_veth_chain_queue(&mut queue, now_ms);
+            Ok(())
+        }
+        Err(err) => {
+            NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+            Err(err)
+        }
+    }
 }
 
 /// Iteratively deliver one or more virtual interface IPv4 hops (including L2
@@ -6800,7 +7421,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
     let stats = rx_ingress_net_stats();
     let mut steps = 0usize;
 
-    while steps < MAX_LOOPBACK_CHAIN {
+    while steps < MAX_VETH_HOP_BUDGET {
         let Some(mut hop) = queue.pop() else {
             break;
         };
@@ -6809,14 +7430,24 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
         stats.inc_rx_packets();
         let ns_id = hop.dst_ns_id;
 
+        if let Some(expected_gen) = hop.link_gen {
+            if crate::ifindex_link_generation(ns_id, hop.in_ifindex) != Some(expected_gen) {
+                continue;
+            }
+        }
+
         // 802.1Q VLAN ingress demux on virtual links (`veth` / `TAP`):
         // Tagged frames MUST match an UP VLAN sub-interface on `hop.in_ifindex`;
         // unmatched VLAN IDs are strictly dropped for L2 tenant isolation.
         let ingress_vlan_id = hop.vlan_id.take();
         if let Some(vid) = ingress_vlan_id {
-            let Some(vlan_idx) =
-                crate::vlan::lookup_vlan_by_parent_and_vid(ns_id, hop.in_ifindex, vid)
-            else {
+            let Some((vlan_idx, vlan_gen)) = crate::vlan::lookup_vlan_by_parent_and_vid_checked(
+                ns_id,
+                hop.in_ifindex,
+                hop.link_gen,
+                vid,
+                None,
+            ) else {
                 continue;
             };
             crate::vlan::record_vlan_rx(
@@ -6825,6 +7456,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                 ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN + hop.ip_pkt.len(),
             );
             hop.in_ifindex = vlan_idx;
+            hop.link_gen = Some(vlan_gen);
         }
 
         if let Some(hooks) = crate::socket::bpf_net_hooks() {
@@ -6858,9 +7490,10 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                 let verdict = hooks.run_xdp_verdict(ns_id, hop.in_ifindex, frame.as_slice());
                 let our_ip = virtual_ifindex_primary_ip(ns_id, hop.in_ifindex)
                     .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                if handle_xdp_eth_verdict(
+                if handle_xdp_eth_verdict_gen(
                     NamespaceId::new(ns_id),
                     hop.in_ifindex,
+                    hop.link_gen,
                     hop.dst_mac,
                     our_ip,
                     frame.as_slice(),
@@ -6923,13 +7556,17 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
         //    bridge in `ns_id`, run FDB MAC learning and switch/flood to peer
         //    bridge ports before deciding whether to deliver to L3 in `ns_id`.
         if !is_lo_in {
-            if let Some(br_ifindex) = crate::bridge::bridge_master_of(ns_id, hop.in_ifindex) {
+            if let Some(br_ifindex) =
+                crate::bridge::bridge_master_of_gen(ns_id, hop.in_ifindex, hop.link_gen)
+            {
                 // Record `(src_ip -> src_mac)` on the bridge for unicast FDB resolution;
-                // drop frames whose source IP violates an explicit per-port allowlist.
-                if !crate::bridge::bridge_learn_ipv4_mac(
+                // drop frames whose source IP violates an explicit per-port allowlist
+                // or whose ingress port generation no longer matches.
+                if !crate::bridge::bridge_learn_ipv4_mac_gen(
                     ns_id,
                     br_ifindex,
                     hop.in_ifindex,
+                    hop.link_gen,
                     initial_hdr.src,
                     hop.src_mac,
                     now_ms,
@@ -6959,10 +7596,11 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                 } else {
                     hop.dst_mac
                 };
-                if let Some(plan) = crate::bridge::bridge_forward_decision(
+                if let Some(plan) = crate::bridge::bridge_forward_decision_with_gens(
                     ns_id,
                     br_ifindex,
-                    Some(hop.in_ifindex),
+                    None,
+                    Some((hop.in_ifindex, hop.link_gen)),
                     hop.src_mac,
                     effective_dst_mac,
                     ETH_HEADER_SIZE + hop.ip_pkt.len(),
@@ -6971,42 +7609,66 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                     if !plan.bridge_up || hop.ip_pkt.len() > plan.bridge_mtu as usize {
                         continue;
                     }
-                    for &port in plan.egress_slice() {
+                    for (&port, &port_gen) in plan
+                        .egress_slice()
+                        .iter()
+                        .zip(plan.egress_gens_slice().iter())
+                    {
                         if crate::veth::is_veth_ifindex(port) {
-                            if let Some(peer) = crate::veth::resolve_veth_tx_peer(ns_id, port) {
+                            if let Some(peer) =
+                                crate::veth::resolve_veth_tx_peer_gen(ns_id, port, Some(port_gen))
+                            {
                                 if hop.ip_pkt.len() <= peer.mtu as usize {
-                                    if let Ok(cloned) =
-                                        WirePacket::try_copy_from_slice(hop.ip_pkt.as_slice())
-                                    {
-                                        crate::packet_sock::tap_packet_ipv4(
-                                            ns_id,
-                                            port,
-                                            crate::packet_sock::ARPHRD_ETHER,
-                                            crate::packet_sock::PACKET_OUTGOING,
-                                            hop.src_mac,
-                                            effective_dst_mac,
-                                            cloned.as_slice(),
-                                        );
-                                        crate::veth::record_veth_transfer(
-                                            peer.src_ifindex,
-                                            peer.peer_ifindex,
-                                            ETH_HEADER_SIZE + cloned.len(),
-                                        );
-                                        queue.push(VethHop {
-                                            dst_ns_id: peer.peer_ns_id,
-                                            in_ifindex: peer.peer_ifindex,
-                                            src_mac: hop.src_mac,
-                                            dst_mac: effective_dst_mac,
-                                            vlan_id: None,
-                                            ip_pkt: cloned,
-                                        });
+                                    match WirePacket::try_copy_from_slice(hop.ip_pkt.as_slice()) {
+                                        Ok(cloned) => {
+                                            let frame_bytes = ETH_HEADER_SIZE + cloned.len();
+                                            if queue
+                                                .push(VethHop {
+                                                    dst_ns_id: peer.peer_ns_id,
+                                                    in_ifindex: peer.peer_ifindex,
+                                                    link_gen: Some(peer.peer_link_gen),
+                                                    src_mac: hop.src_mac,
+                                                    dst_mac: effective_dst_mac,
+                                                    vlan_id: None,
+                                                    depth: hop.depth.saturating_add(1),
+                                                    ip_pkt: cloned,
+                                                })
+                                                .is_ok()
+                                            {
+                                                crate::packet_sock::tap_packet_ipv4(
+                                                    ns_id,
+                                                    port,
+                                                    crate::packet_sock::ARPHRD_ETHER,
+                                                    crate::packet_sock::PACKET_OUTGOING,
+                                                    hop.src_mac,
+                                                    effective_dst_mac,
+                                                    hop.ip_pkt.as_slice(),
+                                                );
+                                                crate::veth::record_veth_transfer(
+                                                    peer.src_ifindex,
+                                                    peer.peer_ifindex,
+                                                    frame_bytes,
+                                                );
+                                            } else {
+                                                crate::veth::record_veth_tx_drop(peer.src_ifindex);
+                                                NET_RX_SOFTIRQ_STATS
+                                                    .dropped
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            record_veth_hop_drop(peer.src_ifindex, true);
+                                        }
                                     }
+                                } else {
+                                    crate::veth::record_veth_tx_drop(peer.src_ifindex);
                                 }
                             }
                         } else if crate::tuntap::is_tuntap_ifindex(port) {
-                            let _ = enqueue_ipv4_to_tap(
+                            let _ = enqueue_ipv4_to_tap_gen(
                                 ns_id,
                                 port,
+                                Some(port_gen),
                                 hop.src_mac,
                                 effective_dst_mac,
                                 hop.ip_pkt.as_slice(),
@@ -7018,6 +7680,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                     }
                     // Treat bridge as the L3 ingress interface to prevent L3 hairpin back out `br_ifindex`.
                     hop.in_ifindex = br_ifindex;
+                    hop.link_gen = Some(plan.bridge_link_gen);
                     hop.dst_mac = effective_dst_mac;
                     crate::packet_sock::tap_packet_ipv4(
                         ns_id,
@@ -7110,6 +7773,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                     hop.in_ifindex,
                     queue,
                     None,
+                    hop.depth.saturating_add(1),
                 );
             }
             continue;
@@ -7156,6 +7820,7 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                 continue;
             };
             let Ok(reply_ip_pkt) = WirePacket::try_copy_from_slice(ip_slice) else {
+                NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             let Ok((reply_hdr, _, _)) = parse_ipv4_loopback(reply_ip_pkt.as_slice()) else {
@@ -7195,6 +7860,14 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
             reply.mark_nft_checked(gen_before);
             reply.authorize(ns_id, now_ms);
             if reply_is_local {
+                // Locally generated replies begin a fresh forwarding depth (`0`)
+                // while remaining bounded by the shared `MAX_VETH_HOP_BUDGET`.
+                // Reserve queue capacity BEFORE committing protocol state so
+                // budget exhaustion or deque OOM aborts cleanly without stale stats.
+                if queue.try_reserve_slot(0).is_err() {
+                    NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 if complete_prepared_reply_transaction(
                     reply,
                     now_ms,
@@ -7205,12 +7878,14 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                 )
                 .is_ok()
                 {
-                    queue.push(VethHop {
+                    queue.push_reserved(VethHop {
                         dst_ns_id: ns_id,
                         in_ifindex: crate::route::IFINDEX_LO,
+                        link_gen: None,
                         src_mac: EthAddr::ZERO,
                         dst_mac: EthAddr::ZERO,
                         vlan_id: None,
+                        depth: 0,
                         ip_pkt: reply_ip_pkt,
                     });
                 }
@@ -7221,6 +7896,19 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                     continue;
                 };
                 if reply_ip_pkt.len() > mtu as usize {
+                    continue;
+                }
+                if is_single_veth_hop_egress(ns_id, reply_oif) && queue.try_reserve_slot(0).is_err()
+                {
+                    let drop_if = if crate::vlan::is_vlan_ifindex(reply_oif) {
+                        crate::vlan::resolve_vlan_tx(ns_id, reply_oif)
+                            .map(|t| t.parent_ifindex)
+                            .unwrap_or(reply_oif)
+                    } else {
+                        reply_oif
+                    };
+                    crate::veth::record_veth_tx_drop(drop_if);
+                    NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
             }
@@ -7237,9 +7925,17 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
                     0,
                     queue,
                     Some(gen_before),
+                    0,
                 );
             }
         }
+    }
+
+    debug_assert!(queue.is_empty());
+    if !queue.is_empty() {
+        NET_RX_SOFTIRQ_STATS
+            .dropped
+            .fetch_add(queue.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -7259,8 +7955,11 @@ fn transmit_veth(
 ) -> Result<(), TxError> {
     let (mtu, primary_ip, _src_mac) =
         resolve_virtual_egress_meta(net_ns_id, out_ifindex).ok_or(TxError::LinkDown)?;
-    if payload.is_empty() || payload.len() + IPV4_HEADER_MIN_LEN > mtu as usize {
+    if payload.is_empty() {
         return Err(TxError::InvalidBuffer);
+    }
+    if payload.len() + IPV4_HEADER_MIN_LEN > mtu as usize {
+        return Err(TxError::MessageTooLarge);
     }
 
     let effective_src = src_ip_hint
@@ -7352,10 +8051,27 @@ fn transmit_veth(
     );
     let ip_pkt = WirePacket::try_from_slices(&[&ip_hdr, payload]).map_err(|_| TxError::NoMemory)?;
 
+    // Pre-reserve single-veth hop queue capacity BEFORE conntrack/TCP commit so
+    // an allocation failure cannot leave committed protocol state behind.
+    let mut queue = VirtualHopQueue::new();
+    if is_single_veth_hop_egress(net_ns_id, out_ifindex) {
+        if let Err(err) = queue.try_reserve_slot(0) {
+            let drop_if = if crate::vlan::is_vlan_ifindex(out_ifindex) {
+                crate::vlan::resolve_vlan_tx(net_ns_id, out_ifindex)
+                    .map(|t| t.parent_ifindex)
+                    .unwrap_or(out_ifindex)
+            } else {
+                out_ifindex
+            };
+            crate::veth::record_veth_tx_drop(drop_if);
+            NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+            return Err(err);
+        }
+    }
+
     // Run POSTROUTING NAT and virtual egress strictly AFTER conntrack/socket commit.
-    let send_hop = |pkt: WirePacket| -> Result<(), TxError> {
-        let mut queue = VirtualHopQueue::new();
-        if !dispatch_ipv4_out_virtual(
+    let mut send_hop = |pkt: WirePacket| -> Result<(), TxError> {
+        dispatch_ipv4_out_virtual(
             net_ns_id,
             out_ifindex,
             pkt,
@@ -7363,9 +8079,8 @@ fn transmit_veth(
             &mut queue,
             false,
             Some(nft_gen_before),
-        ) {
-            return Err(TxError::FirewallDenied);
-        }
+            0,
+        )?;
         if !queue.is_empty() {
             deliver_veth_chain_queue(&mut queue, now_ms);
         }
@@ -7375,7 +8090,7 @@ fn transmit_veth(
     #[cfg(feature = "conntrack")]
     {
         use crate::conntrack::{
-            ct_egress_tcp, ct_egress_tcp_with_commit, ct_egress_udp, CtEgressResult,
+            ct_egress_tcp, ct_egress_tcp_with_hooks, ct_egress_udp, CtEgressResult,
         };
 
         let outcome = match proto {
@@ -7391,7 +8106,8 @@ fn transmit_veth(
                     let mut operation = socket_table()
                         .lock_tcp_reply_operation(binding, &tcp)
                         .ok_or(TxError::InvalidBuffer)?;
-                    let outcome = ct_egress_tcp_with_commit(
+                    let queue_marker = operation.queue_marker();
+                    let outcome = ct_egress_tcp_with_hooks(
                         net_ns_id,
                         effective_src,
                         dst_ip,
@@ -7400,7 +8116,9 @@ fn transmit_veth(
                         tcp.flags,
                         payload.len() - header_len,
                         now_ms,
+                        None,
                         || Ok(()),
+                        || queue_marker.mark_queued(now_ms),
                         || operation.commit(&tcp, now_ms),
                     );
                     drop(operation);
@@ -7444,7 +8162,9 @@ fn transmit_veth(
 
         match outcome {
             CtEgressResult::Committed(_) => send_hop(ip_pkt),
+            CtEgressResult::Rejected(res) if res.resource_exhausted => Err(TxError::NoBuffers),
             CtEgressResult::Rejected(_) => Err(TxError::InvalidBuffer),
+            CtEgressResult::Contended => Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => Err(error),
             CtEgressResult::QueuedOwnerStale(_) => Err(TxError::InvalidBuffer),
             CtEgressResult::StateLost { .. } => Err(TxError::IoError),
@@ -7579,6 +8299,7 @@ enum LoopbackBacklogItem {
     Ipv6Packet {
         net_ns_id: u64,
         ingress_ifindex: u32,
+        link_gen: u64,
         now_ms: u64,
         hop: u8,
         pkt: WirePacket,
@@ -7589,6 +8310,7 @@ enum LoopbackBacklogItem {
     XdpRedirectFrame {
         net_ns_id: NamespaceId,
         rx_ifindex: u32,
+        virtual_link_gen: Option<u64>,
         our_mac: EthAddr,
         our_ip: Ipv4Addr,
         now_ms: u64,
@@ -8189,6 +8911,7 @@ fn process_softirq_ipv4_result(
         hop: next_hop,
         pkt: next_ip_pkt,
     };
+    #[cfg_attr(not(feature = "conntrack"), allow(unused_mut))]
     let mut slot: Option<SoftnetSlotReservation> = None;
     if complete_prepared_reply_transaction(reply, now_ms, net_ns_id, stats, true, || {
         slot = Some(reserve_softnet_slot(cpu)?);
@@ -8291,10 +9014,14 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
         LoopbackBacklogItem::Ipv6Packet {
             net_ns_id,
             ingress_ifindex,
+            link_gen,
             now_ms,
             hop,
             pkt,
         } => {
+            if crate::ifindex_link_generation(net_ns_id, ingress_ifindex) != Some(link_gen) {
+                return;
+            }
             stats.inc_rx_packets();
             stats.inc_ipv6_rx();
             let Ok((hdr, payload)) = parse_ipv6(&pkt) else {
@@ -8385,6 +9112,7 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                                     LoopbackBacklogItem::Ipv6Packet {
                                         net_ns_id,
                                         ingress_ifindex,
+                                        link_gen,
                                         now_ms,
                                         hop: next_hop,
                                         pkt: next_pkt,
@@ -8402,6 +9130,7 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
         LoopbackBacklogItem::XdpRedirectFrame {
             net_ns_id,
             rx_ifindex,
+            virtual_link_gen,
             our_mac,
             our_ip,
             now_ms,
@@ -8417,10 +9146,35 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                     return;
                 }
             }
-            let parent_ifindex = crate::vlan::lookup_vlan_by_index(net_ns_id.0, rx_ifindex)
-                .map(|v| v.parent_ifindex)
-                .unwrap_or(rx_ifindex);
-            if let ProcessResult::Reply(reply) = process_frame_inner(
+            if let Some(vgen) = virtual_link_gen {
+                if crate::virtual_ifindex_generation(net_ns_id.0, rx_ifindex) != Some(vgen) {
+                    // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                    XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+            let (parent_ifindex, parent_link_gen, expected_vlan) =
+                if crate::vlan::is_vlan_ifindex(rx_ifindex) {
+                    match crate::vlan::resolve_vlan_tx_gen(
+                        net_ns_id.0,
+                        rx_ifindex,
+                        virtual_link_gen,
+                    ) {
+                        Some(v) => (
+                            v.parent_ifindex,
+                            Some(v.parent_link_gen),
+                            Some((v.vlan_ifindex, v.link_gen)),
+                        ),
+                        None => {
+                            // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                            XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                } else {
+                    (rx_ifindex, virtual_link_gen, None)
+                };
+            if let ProcessResult::Reply(reply) = process_frame_inner_gen(
                 frame.as_slice(),
                 our_mac,
                 our_ip,
@@ -8429,6 +9183,8 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                 now_ms,
                 false,
                 parent_ifindex,
+                parent_link_gen,
+                expected_vlan,
                 ingress_pin,
             ) {
                 let reply = match ingress_pin {
@@ -8447,9 +9203,10 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                         stats,
                         false,
                         move || {
-                            xdp_transmit_eth_frame_pinned(
+                            xdp_transmit_eth_frame_pinned_gen(
                                 net_ns_id.0,
                                 rx_ifindex,
+                                virtual_link_gen,
                                 reply_copy.as_slice(),
                                 now_ms,
                                 ingress_pin,
@@ -8859,6 +9616,9 @@ fn deliver_loopback_v6_chain_on_if_inner(
     } else {
         (0, 0)
     };
+    let Some(link_gen) = crate::ifindex_link_generation(net_ns_id, ingress_ifindex) else {
+        return Err(TxError::LinkDown);
+    };
     let flow_hash = compute_l3_flow_hash_v6(src, dst, next_header, sport, dport);
     let cpu = rps_select_cpu(flow_hash, current_softnet_cpu());
     if !enqueue_loopback_item(
@@ -8866,6 +9626,7 @@ fn deliver_loopback_v6_chain_on_if_inner(
         LoopbackBacklogItem::Ipv6Packet {
             net_ns_id,
             ingress_ifindex,
+            link_gen,
             now_ms,
             hop: 0,
             pkt: initial_pkt,
@@ -9193,7 +9954,11 @@ pub(crate) fn loopback_udp_direct_admit(
         );
         match outcome {
             CtEgressResult::Committed(_) => {}
+            CtEgressResult::Rejected(res) if res.resource_exhausted => {
+                return Err(TxError::NoBuffers)
+            }
             CtEgressResult::Rejected(_) => return Err(TxError::InvalidBuffer),
+            CtEgressResult::Contended => return Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => return Err(error),
             CtEgressResult::QueuedOwnerStale(_) => return Err(TxError::InvalidBuffer),
             CtEgressResult::StateLost { .. } => return Err(TxError::IoError),
@@ -9321,12 +10086,13 @@ fn transmit_loopback(
     let pending_item = prepare_loopback_direct_item(
         src_ip, dst_ip, proto, eff_ttl, dscp_ecn, payload, net_ns_id, now_ms,
     )?;
+    #[cfg_attr(not(feature = "conntrack"), allow(unused_mut))]
     let mut slot: Option<SoftnetSlotReservation> = None;
 
     #[cfg(feature = "conntrack")]
     {
         use crate::conntrack::{
-            ct_egress_tcp, ct_egress_tcp_with_commit, ct_egress_udp, CtEgressResult,
+            ct_egress_tcp, ct_egress_tcp_with_hooks, ct_egress_udp, CtEgressResult,
         };
 
         let outcome = match proto {
@@ -9342,7 +10108,8 @@ fn transmit_loopback(
                     let mut operation = socket_table()
                         .lock_tcp_reply_operation(binding, &tcp)
                         .ok_or(TxError::InvalidBuffer)?;
-                    let outcome = ct_egress_tcp_with_commit(
+                    let queue_marker = operation.queue_marker();
+                    let outcome = ct_egress_tcp_with_hooks(
                         net_ns_id,
                         src_ip,
                         dst_ip,
@@ -9351,10 +10118,12 @@ fn transmit_loopback(
                         tcp.flags,
                         payload.len() - header_len,
                         now_ms,
+                        None,
                         || {
                             slot = Some(reserve_softnet_slot(cpu)?);
                             Ok(())
                         },
+                        || queue_marker.mark_queued(now_ms),
                         || operation.commit(&tcp, now_ms),
                     );
                     drop(operation);
@@ -9417,7 +10186,11 @@ fn transmit_loopback(
                 kick_net_rx_softirq(cpu, true);
                 return Ok(());
             }
+            CtEgressResult::Rejected(res) if res.resource_exhausted => {
+                return Err(TxError::NoBuffers)
+            }
             CtEgressResult::Rejected(_) => return Err(TxError::InvalidBuffer),
+            CtEgressResult::Contended => return Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => return Err(error),
             CtEgressResult::QueuedOwnerStale(_) => return Err(TxError::InvalidBuffer),
             CtEgressResult::StateLost { .. } => return Err(TxError::IoError),
@@ -9751,12 +10524,243 @@ where
     dispatch_eth0_tx_offload_with_tap(caps, frame, proto, gso_mss, |_| {}, emit)
 }
 
-fn transmit_eth0_with_offload(
+/// Per-segment software GSO transmission with independent conntrack settlement
+/// per physical MSS segment (R5-A2 / B5-1 / R5-A3 / B5-2):
+/// - DMA buffer allocation runs BEFORE entering conntrack so `NoBuffers` rolls
+///   back zero state.
+/// - Each segment settles conntrack using ONLY its own wire flags (e.g. FIN is
+///   present strictly on the final segment) and exact payload length, right
+///   inside `tx_seg` before releasing `dev.lock()`.
+/// - Partial failure on segment k > 1 never commits an unsent FIN or unsent
+///   payload bytes and never violates `QueueFailed` / deferred-drain invariants.
+/// Apply optional hardware TX checksum offload to a fully checksummed single
+/// Ethernet+IPv4+TCP/UDP segment AFTER POSTROUTING NAT and outgoing packet
+/// tapping so NAT always validates a complete checksum and the partial
+/// pseudo-header seed reflects the translated addresses (R6-A2 / B6-1 / C-MAJOR 2).
+#[cfg(feature = "conntrack")]
+fn apply_post_nat_tx_csum_offload(caps: crate::DeviceCaps, buf: &mut NetBuf, proto: Ipv4Proto) {
+    if !caps.tx_checksum || !matches!(proto, Ipv4Proto::Tcp | Ipv4Proto::Udp) {
+        return;
+    }
+    let data = buf.data_mut();
+    if data.len() < ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN {
+        return;
+    }
+    let ihl = usize::from(data[ETH_HEADER_SIZE] & 0x0f) * 4;
+    if ihl < IPV4_HEADER_MIN_LEN || data.len() < ETH_HEADER_SIZE + ihl {
+        return;
+    }
+    let l4_off = ETH_HEADER_SIZE + ihl;
+    let (l4_proto, csum_offset): (u8, u16) = match proto {
+        Ipv4Proto::Tcp => (crate::tcp::TCP_PROTO, 16),
+        Ipv4Proto::Udp => (crate::udp::UDP_PROTO, 6),
+        _ => return,
+    };
+    if data.len() < l4_off + usize::from(csum_offset) + 2 {
+        return;
+    }
+    let src_ip = Ipv4Addr([
+        data[ETH_HEADER_SIZE + 12],
+        data[ETH_HEADER_SIZE + 13],
+        data[ETH_HEADER_SIZE + 14],
+        data[ETH_HEADER_SIZE + 15],
+    ]);
+    let dst_ip = Ipv4Addr([
+        data[ETH_HEADER_SIZE + 16],
+        data[ETH_HEADER_SIZE + 17],
+        data[ETH_HEADER_SIZE + 18],
+        data[ETH_HEADER_SIZE + 19],
+    ]);
+    let l4_len = (data.len() - l4_off) as u16;
+    let partial = compute_ipv4_partial_pseudo_csum(src_ip, dst_ip, l4_proto, l4_len);
+    let csum_pos = l4_off + usize::from(csum_offset);
+    data[csum_pos..csum_pos + 2].copy_from_slice(&partial.to_be_bytes());
+    buf.set_tx_offload(crate::TxOffload::Csum {
+        csum_start: l4_off as u16,
+        csum_offset,
+    });
+}
+
+#[cfg(feature = "conntrack")]
+#[allow(clippy::too_many_arguments)]
+fn transmit_sw_gso_segments_with_conntrack<AllocSeg, TxSeg>(
+    caps: crate::DeviceCaps,
+    net_ns_id: u64,
+    eth0_ip_for_nat: Ipv4Addr,
+    frame_bytes: &mut [u8],
+    proto: Ipv4Proto,
+    gso_mss: u16,
+    ct_now_ms: u64,
+    mut alloc_seg_buf: AllocSeg,
+    mut tx_seg: TxSeg,
+) -> Result<(), TxError>
+where
+    AllocSeg: FnMut() -> Result<NetBuf, TxError>,
+    TxSeg: FnMut(NetBuf, &mut dyn FnMut()) -> Result<(), (TxError, NetBuf)>,
+{
+    use crate::conntrack::{ct_egress_tcp_on_accept, ct_egress_udp_on_accept, CtEgressResult};
+
+    let mut accepted_segments: usize = 0;
+    let mut tx_err: Option<TxError> = None;
+
+    let mut emit_segment = |seg_bytes: &[u8]| {
+        if tx_err.is_some() {
+            return;
+        }
+        let step_res: Result<(), TxError> = (|| {
+            if seg_bytes.len() <= ETH_HEADER_SIZE {
+                return Err(TxError::InvalidBuffer);
+            }
+            let (ip_hdr, _opts, l4_bytes) =
+                parse_ipv4(&seg_bytes[ETH_HEADER_SIZE..]).map_err(|_| TxError::InvalidBuffer)?;
+            // Allocate segment buffer strictly BEFORE entering conntrack so
+            // `NoBuffers` never creates or mutates a conntrack entry (R5-A2 / B5-1).
+            let mut seg_buf = alloc_seg_buf()?;
+            let dst = seg_buf
+                .push_tail(seg_bytes.len())
+                .ok_or(TxError::InvalidBuffer)?;
+            dst.copy_from_slice(seg_bytes);
+
+            let mut run_seg_tx =
+                |mut buf: NetBuf, on_accept: &mut dyn FnMut()| -> Result<(), TxError> {
+                    // Apply POSTROUTING NAT to the fully checksummed segment FIRST
+                    // so NAT checksum validation succeeds even when `caps.tx_checksum`
+                    // is enabled (R6-A2 / B6-1 / C-MAJOR 2).
+                    if crate::nat::has_nat_or_forward(net_ns_id) && buf.len() > ETH_HEADER_SIZE {
+                        let nat_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+                        if crate::nat::apply_postrouting_nat(
+                            net_ns_id,
+                            crate::route::IFINDEX_ETH0,
+                            Some(eth0_ip_for_nat),
+                            &mut buf.data_mut()[ETH_HEADER_SIZE..],
+                            nat_now_ms,
+                        ) == crate::nat::NatPostroutingOutcome::Drop
+                        {
+                            return Err(TxError::FirewallDenied);
+                        }
+                    }
+                    // Tap the post-NAT fully checksummed packet before replacing
+                    // its L4 checksum with any hardware offload partial seed.
+                    crate::packet_sock::tap_packet_frame(
+                        net_ns_id,
+                        crate::route::IFINDEX_ETH0,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        buf.data(),
+                    );
+                    apply_post_nat_tx_csum_offload(caps, &mut buf, proto);
+                    let mut accepted_here = false;
+                    let res = tx_seg(buf, &mut || {
+                        accepted_here = true;
+                        on_accept();
+                    })
+                    .map_err(|(error, _returned)| error);
+                    if accepted_here {
+                        accepted_segments = accepted_segments.saturating_add(1);
+                    }
+                    res
+                };
+
+            let outcome = match proto {
+                Ipv4Proto::Tcp => {
+                    let tcp = parse_tcp_header(l4_bytes).map_err(|_| TxError::InvalidBuffer)?;
+                    let header_len = tcp.header_len();
+                    if header_len < TCP_HEADER_MIN_LEN || header_len > l4_bytes.len() {
+                        return Err(TxError::InvalidBuffer);
+                    }
+                    ct_egress_tcp_on_accept(
+                        net_ns_id,
+                        ip_hdr.src,
+                        ip_hdr.dst,
+                        tcp.src_port,
+                        tcp.dst_port,
+                        tcp.flags,
+                        l4_bytes.len() - header_len,
+                        ct_now_ms,
+                        move |on_accept| run_seg_tx(seg_buf, on_accept),
+                    )
+                }
+                Ipv4Proto::Udp => {
+                    let udp = parse_udp_header(l4_bytes).map_err(|_| TxError::InvalidBuffer)?;
+                    if udp.length as usize != l4_bytes.len() || l4_bytes.len() < UDP_HEADER_LEN {
+                        return Err(TxError::InvalidBuffer);
+                    }
+                    ct_egress_udp_on_accept(
+                        net_ns_id,
+                        ip_hdr.src,
+                        ip_hdr.dst,
+                        udp.src_port,
+                        udp.dst_port,
+                        l4_bytes.len() - UDP_HEADER_LEN,
+                        ct_now_ms,
+                        move |on_accept| run_seg_tx(seg_buf, on_accept),
+                    )
+                }
+                _ => return run_seg_tx(seg_buf, &mut || {}),
+            };
+            match outcome {
+                CtEgressResult::Committed(_) => Ok(()),
+                // Preserve resource-exhaustion semantics (`NoBuffers` / `ENOBUFS`)
+                // instead of misreporting `EPERM` (B7-3), and never return
+                // `TxError::InvalidBuffer` so outer GSO callers never replay
+                // already-accepted segments (R6-A3 / B6-2).
+                CtEgressResult::Rejected(res) => Err(if res.resource_exhausted {
+                    TxError::NoBuffers
+                } else if accepted_segments > 0 {
+                    TxError::IoError
+                } else {
+                    TxError::FirewallDenied
+                }),
+                CtEgressResult::Contended => {
+                    Err(if proto == Ipv4Proto::Udp && accepted_segments > 0 {
+                        TxError::NoBuffers
+                    } else {
+                        TxError::QueueFull
+                    })
+                }
+                CtEgressResult::QueueFailed(error) => Err(error),
+                CtEgressResult::QueuedOwnerStale(_) => Err(TxError::IoError),
+                CtEgressResult::StateLost { .. } => Err(TxError::IoError),
+            }
+        })();
+        if let Err(err) = step_res {
+            tx_err = Some(err);
+        }
+    };
+
+    let seg_res = match proto {
+        Ipv4Proto::Udp => {
+            crate::gso_gro::segment_udp_v4_gso(frame_bytes, gso_mss, &mut emit_segment)
+        }
+        Ipv4Proto::Tcp => {
+            crate::virtio_net::segment_tcp_v4_gso(frame_bytes, gso_mss, &mut emit_segment)
+        }
+        _ => Err(TxError::InvalidBuffer),
+    };
+    let final_res = match (seg_res, tx_err) {
+        (_, Some(err)) => Err(err),
+        (Err(err), None) => Err(err),
+        (Ok(_), None) => Ok(()),
+    };
+    match final_res {
+        Err(TxError::InvalidBuffer) if accepted_segments > 0 => Err(TxError::IoError),
+        // Prevent a partially transmitted UDP GSO batch from surfacing as
+        // retryable `QueueFull` / `EAGAIN` (which would cause userspace to
+        // resend segment 1 from offset 0) (R7-A3).
+        Err(TxError::QueueFull) if proto == Ipv4Proto::Udp && accepted_segments > 0 => {
+            Err(TxError::NoBuffers)
+        }
+        other => other,
+    }
+}
+
+fn transmit_eth0_with_offload_on_accept(
     dev: &tx_auth::AuthorizedTxDevice,
     net_ns_id: u64,
     mut buf: NetBuf,
     proto: Ipv4Proto,
     gso_mss: Option<u16>,
+    on_accept: &mut dyn FnMut(),
 ) -> Result<(), TxError> {
     let caps = dev.capabilities();
     // Single-buffer fast path: reuse `buf` in place without an extra DMA allocation
@@ -9782,11 +10786,14 @@ fn transmit_eth0_with_offload(
             },
         )?;
         buf.set_tx_offload(selected_offload);
-        return dev.transmit_ref(buf).map_err(|(error, _returned)| error);
+        return dev
+            .transmit_ref_on_accept(buf, on_accept)
+            .map_err(|(error, _returned)| error);
     }
     // Software GSO fallback path: tap each checksummed MSS segment (not the
     // checksum-zeroed aggregate) and transmit in individual DMA buffers.
-    dispatch_eth0_tx_offload_with_tap(
+    let mut accepted_once = false;
+    let res = dispatch_eth0_tx_offload_with_tap(
         caps,
         buf.data_mut(),
         proto,
@@ -9808,10 +10815,22 @@ fn transmit_eth0_with_offload(
                 .ok_or(TxError::InvalidBuffer)?;
             dst.copy_from_slice(seg_bytes);
             seg_buf.set_tx_offload(offload);
-            dev.transmit_ref(seg_buf)
-                .map_err(|(error, _returned)| error)
+            dev.transmit_ref_on_accept(seg_buf, || {
+                if !accepted_once {
+                    accepted_once = true;
+                    on_accept();
+                }
+            })
+            .map_err(|(error, _returned)| error)
         },
-    )
+    );
+    match res {
+        Err(TxError::InvalidBuffer) if accepted_once => Err(TxError::IoError),
+        Err(TxError::QueueFull) if proto == Ipv4Proto::Udp && accepted_once => {
+            Err(TxError::NoBuffers)
+        }
+        other => other,
+    }
 }
 
 fn build_frame_and_transmit_opts(
@@ -10055,6 +11074,37 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
     gso_mss: Option<u16>,
     out_ifindex_override: Option<u32>,
     tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos_if_pinned_inner(
+        proto,
+        src_ip_hint,
+        dst_ip,
+        payload,
+        net_ns_id,
+        tcp_binding,
+        ttl,
+        dscp_ecn,
+        gso_mss,
+        out_ifindex_override,
+        tx_device_pin,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_and_transmit_with_gso_tos_if_pinned_inner(
+    proto: Ipv4Proto,
+    src_ip_hint: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    payload: &[u8],
+    net_ns_id: u64,
+    tcp_binding: Option<TcpReplyBinding>,
+    ttl: u8,
+    dscp_ecn: u8,
+    gso_mss: Option<u16>,
+    out_ifindex_override: Option<u32>,
+    tx_device_pin: Option<(u32, u64)>,
+    allow_sw_gso: bool,
 ) -> Result<(), TxError> {
     if payload.is_empty() || payload.len() > LOOPBACK_MAX_L4_PAYLOAD {
         return Err(TxError::InvalidBuffer);
@@ -10485,30 +11535,95 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
     // closure strictly AFTER conntrack validation so rejected packets never
     // allocate a NAT binding and NAT Drop rolls back conntrack cleanly.
     let eth0_ip_for_nat = cfg.our_ip;
-    let transmit_eth0 = move |mut buf: NetBuf| -> Result<(), TxError> {
-        if crate::nat::has_nat_or_forward(net_ns_id) && buf.len() > ETH_HEADER_SIZE {
-            let nat_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-            if crate::nat::apply_postrouting_nat(
-                net_ns_id,
-                crate::route::IFINDEX_ETH0,
-                Some(eth0_ip_for_nat),
-                &mut buf.data_mut()[ETH_HEADER_SIZE..],
-                nat_now_ms,
-            ) == crate::nat::NatPostroutingOutcome::Drop
-            {
-                return Err(TxError::FirewallDenied);
+
+    #[cfg(feature = "conntrack")]
+    if let (Some(gso_mss), true) = (effective_gso_mss, tcp_binding.is_none()) {
+        let dev_caps = dev.capabilities();
+        // Route TCP GSO through the per-segment software GSO path whenever
+        // hardware TSO4 is unavailable OR POSTROUTING NAT/forwarding is active
+        // on this namespace so NAT always validates complete per-segment
+        // checksums instead of a zeroed aggregate TSO checksum (B8-2).
+        let sw_gso = !(proto == Ipv4Proto::Tcp
+            && dev_caps.tso4
+            && dev_caps.tx_checksum
+            && !crate::nat::has_nat_or_forward(net_ns_id));
+        if sw_gso {
+            if !allow_sw_gso {
+                // Paced FQ drain disallows partial software-GSO segmentation so
+                // `QueueFull` can never duplicate already-sent MSS segments;
+                // return `InvalidBuffer` before touching conntrack or NIC rings
+                // so the caller cleanly falls back to individual segment sends.
+                return Err(TxError::InvalidBuffer);
             }
+            let ct_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+            return transmit_sw_gso_segments_with_conntrack(
+                dev_caps,
+                net_ns_id,
+                eth0_ip_for_nat,
+                buf.data_mut(),
+                proto,
+                gso_mss,
+                ct_now_ms,
+                || {
+                    let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+                    NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)
+                },
+                |seg_buf, on_accept| dev.transmit_ref_on_accept(seg_buf, on_accept),
+            );
         }
-        transmit_eth0_with_offload(&dev, net_ns_id, buf, proto, effective_gso_mss)
-    };
+    }
+
+    let transmit_eth0 =
+        move |mut buf: NetBuf, on_accept: &mut dyn FnMut()| -> Result<(), TxError> {
+            if crate::nat::has_nat_or_forward(net_ns_id) && buf.len() > ETH_HEADER_SIZE {
+                // Never submit an unsegmented, zero-checksum TCP GSO aggregate
+                // to POSTROUTING NAT (either on `--no-default-features` or if
+                // NAT activated concurrently after the software-GSO check).
+                // Returning `InvalidBuffer` strictly BEFORE device acceptance
+                // rolls back conntrack cleanly and triggers the outer caller's
+                // individual-segment fallback with valid checksums (R9-A1 / B9-1).
+                if proto == Ipv4Proto::Tcp && effective_gso_mss.is_some() {
+                    return Err(TxError::InvalidBuffer);
+                }
+                let nat_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+                if crate::nat::apply_postrouting_nat(
+                    net_ns_id,
+                    crate::route::IFINDEX_ETH0,
+                    Some(eth0_ip_for_nat),
+                    &mut buf.data_mut()[ETH_HEADER_SIZE..],
+                    nat_now_ms,
+                ) == crate::nat::NatPostroutingOutcome::Drop
+                {
+                    return Err(TxError::FirewallDenied);
+                }
+            }
+            if effective_gso_mss.is_some()
+                && !allow_sw_gso
+                && !(proto == Ipv4Proto::Tcp
+                    && dev.capabilities().tso4
+                    && dev.capabilities().tx_checksum)
+            {
+                return Err(TxError::InvalidBuffer);
+            }
+            transmit_eth0_with_offload_on_accept(
+                &dev,
+                net_ns_id,
+                buf,
+                proto,
+                effective_gso_mss,
+                on_accept,
+            )
+        };
 
     #[cfg(feature = "conntrack")]
     {
         use crate::conntrack::{
-            ct_egress_tcp, ct_egress_tcp_with_commit, ct_egress_udp, CtEgressResult,
+            ct_egress_tcp_on_accept, ct_egress_tcp_with_accept_hooks, ct_egress_udp_on_accept,
+            CtEgressResult,
         };
 
         let ct_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+
         let outcome = match proto {
             Ipv4Proto::Tcp => {
                 let ValidatedTransport::Tcp(tcp) = transport else {
@@ -10522,7 +11637,8 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                     let mut operation = socket_table()
                         .lock_tcp_reply_operation(binding, &tcp)
                         .ok_or(TxError::InvalidBuffer)?;
-                    let outcome = ct_egress_tcp_with_commit(
+                    let queue_marker = operation.queue_marker();
+                    let outcome = ct_egress_tcp_with_accept_hooks(
                         net_ns_id,
                         eth_src,
                         dst_ip,
@@ -10531,13 +11647,15 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                         tcp.flags,
                         payload.len() - header_len,
                         ct_now_ms,
-                        move || transmit_eth0(buf),
+                        None,
+                        move |on_accept| transmit_eth0(buf, on_accept),
+                        || queue_marker.mark_queued(ct_now_ms),
                         || operation.commit(&tcp, ct_now_ms),
                     );
                     drop(operation);
                     outcome
                 } else {
-                    ct_egress_tcp(
+                    ct_egress_tcp_on_accept(
                         net_ns_id,
                         eth_src,
                         dst_ip,
@@ -10546,7 +11664,7 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                         tcp.flags,
                         payload.len() - header_len,
                         ct_now_ms,
-                        move || transmit_eth0(buf),
+                        move |on_accept| transmit_eth0(buf, on_accept),
                     )
                 }
             }
@@ -10557,7 +11675,7 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                 if udp.length as usize != payload.len() || payload.len() < UDP_HEADER_LEN {
                     return Err(TxError::InvalidBuffer);
                 }
-                ct_egress_udp(
+                ct_egress_udp_on_accept(
                     net_ns_id,
                     eth_src,
                     dst_ip,
@@ -10565,19 +11683,25 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                     udp.dst_port,
                     payload.len() - UDP_HEADER_LEN,
                     ct_now_ms,
-                    move || transmit_eth0(buf),
+                    move |on_accept| transmit_eth0(buf, on_accept),
                 )
             }
             _ => {
-                return transmit_eth0(buf);
+                return transmit_eth0(buf, &mut || {});
             }
         };
 
         return match outcome {
             CtEgressResult::Committed(_) => Ok(()),
-            CtEgressResult::Rejected(_) => Err(TxError::InvalidBuffer),
+            CtEgressResult::Rejected(res) if res.resource_exhausted => Err(TxError::NoBuffers),
+            CtEgressResult::Rejected(_) => Err(if effective_gso_mss.is_some() {
+                TxError::FirewallDenied
+            } else {
+                TxError::InvalidBuffer
+            }),
+            CtEgressResult::Contended => Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => Err(error),
-            CtEgressResult::QueuedOwnerStale(_) => Err(TxError::InvalidBuffer),
+            CtEgressResult::QueuedOwnerStale(_) => Err(TxError::IoError),
             CtEgressResult::StateLost { .. } => Err(TxError::IoError),
         };
     }
@@ -10594,7 +11718,8 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
             let mut operation = socket_table()
                 .lock_tcp_reply_operation(binding, &tcp)
                 .ok_or(TxError::InvalidBuffer)?;
-            let result = transmit_eth0(buf);
+            let queue_marker = operation.queue_marker();
+            let result = transmit_eth0(buf, &mut || queue_marker.mark_queued(0));
             let result = match result {
                 Ok(()) if operation.commit(&tcp, 0) => Ok(()),
                 Ok(()) => Err(TxError::InvalidBuffer),
@@ -10603,7 +11728,7 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
             drop(operation);
             return result;
         }
-        transmit_eth0(buf)
+        transmit_eth0(buf, &mut || {})
     }
 }
 
@@ -10745,9 +11870,13 @@ pub fn transmit_prepared_reply(
             ));
         }
     }
-    transmit_prepared_reply_with_queue(reply, now_ms, net_ns_id, stats, move |buf| {
-        dev.transmit(buf)
-    })
+    transmit_prepared_reply_with_queue_on_accept(
+        reply,
+        now_ms,
+        net_ns_id,
+        stats,
+        move |buf, on_accept| dev.transmit_ref_on_accept(buf, on_accept),
+    )
 }
 
 /// ARP-PROBE SEAM (Codex round-22 R6): build ONE ARP
@@ -11166,6 +12295,7 @@ fn emit_arp_probe(intent: ProbeIntent) {
     }
 }
 
+#[cfg(test)]
 fn transmit_prepared_reply_with_queue<F>(
     reply: PreparedReply,
     now_ms: u64,
@@ -11175,6 +12305,31 @@ fn transmit_prepared_reply_with_queue<F>(
 ) -> Result<(), PreparedReplyTxError>
 where
     F: FnOnce(NetBuf) -> Result<(), (TxError, NetBuf)>,
+{
+    transmit_prepared_reply_with_queue_on_accept(
+        reply,
+        now_ms,
+        net_ns_id,
+        stats,
+        move |buf, on_accept| {
+            let res = queue(buf);
+            if res.is_ok() {
+                on_accept();
+            }
+            res
+        },
+    )
+}
+
+fn transmit_prepared_reply_with_queue_on_accept<F>(
+    reply: PreparedReply,
+    now_ms: u64,
+    net_ns_id: u64,
+    stats: &NetStats,
+    queue: F,
+) -> Result<(), PreparedReplyTxError>
+where
+    F: FnOnce(NetBuf, &mut dyn FnMut()) -> Result<(), (TxError, NetBuf)>,
 {
     let dma = match alloc_dma_buffer(DMA_PAGE_SIZE) {
         Ok(dma) => dma,
@@ -11196,30 +12351,37 @@ where
     };
     data.copy_from_slice(&reply);
 
-    complete_prepared_reply_transaction(reply, now_ms, net_ns_id, stats, false, move || {
-        // Apply POSTROUTING NAT (e.g. reverse-DNAT for local DNAT TCP SYN-ACKs)
-        // inside the queue closure strictly AFTER conntrack validation.
-        if crate::nat::has_nat_or_forward(net_ns_id) && buf.len() > ETH_HEADER_SIZE {
-            let is_ipv4 = {
-                let d = buf.data();
-                u16::from_be_bytes([d[12], d[13]]) == ETHERTYPE_IPV4
-            };
-            if is_ipv4 {
-                let eth0_ip = tx_net_config(net_ns_id).ok().map(|c| c.our_ip);
-                if crate::nat::apply_postrouting_nat(
-                    net_ns_id,
-                    crate::route::IFINDEX_ETH0,
-                    eth0_ip,
-                    &mut buf.data_mut()[ETH_HEADER_SIZE..],
-                    now_ms,
-                ) == crate::nat::NatPostroutingOutcome::Drop
-                {
-                    return Err(TxError::FirewallDenied);
+    complete_prepared_reply_transaction_on_accept(
+        reply,
+        now_ms,
+        net_ns_id,
+        stats,
+        false,
+        move |on_accept| {
+            // Apply POSTROUTING NAT (e.g. reverse-DNAT for local DNAT TCP SYN-ACKs)
+            // inside the queue closure strictly AFTER conntrack validation.
+            if crate::nat::has_nat_or_forward(net_ns_id) && buf.len() > ETH_HEADER_SIZE {
+                let is_ipv4 = {
+                    let d = buf.data();
+                    u16::from_be_bytes([d[12], d[13]]) == ETHERTYPE_IPV4
+                };
+                if is_ipv4 {
+                    let eth0_ip = tx_net_config(net_ns_id).ok().map(|c| c.our_ip);
+                    if crate::nat::apply_postrouting_nat(
+                        net_ns_id,
+                        crate::route::IFINDEX_ETH0,
+                        eth0_ip,
+                        &mut buf.data_mut()[ETH_HEADER_SIZE..],
+                        now_ms,
+                    ) == crate::nat::NatPostroutingOutcome::Drop
+                    {
+                        return Err(TxError::FirewallDenied);
+                    }
                 }
             }
-        }
-        queue(buf).map_err(|(error, _returned)| error)
-    })
+            queue(buf, on_accept).map_err(|(error, _returned)| error)
+        },
+    )
 }
 
 fn complete_prepared_reply_transaction<F>(
@@ -11232,6 +12394,33 @@ fn complete_prepared_reply_transaction<F>(
 ) -> Result<(), PreparedReplyTxError>
 where
     F: FnOnce() -> Result<(), TxError>,
+{
+    complete_prepared_reply_transaction_on_accept(
+        reply,
+        now_ms,
+        net_ns_id,
+        stats,
+        is_loopback,
+        move |on_accept| {
+            let res = queue();
+            if res.is_ok() {
+                on_accept();
+            }
+            res
+        },
+    )
+}
+
+fn complete_prepared_reply_transaction_on_accept<F>(
+    reply: PreparedReply,
+    now_ms: u64,
+    net_ns_id: u64,
+    stats: &NetStats,
+    is_loopback: bool,
+    queue: F,
+) -> Result<(), PreparedReplyTxError>
+where
+    F: FnOnce(&mut dyn FnMut()) -> Result<(), TxError>,
 {
     let (eth, _vlan_tag, ip_bytes) = match crate::ethernet::parse_ethernet_vlan(&reply) {
         Ok(parsed) => parsed,
@@ -11246,8 +12435,8 @@ where
     #[cfg(feature = "conntrack")]
     if eth.ethertype == ETHERTYPE_IPV4 {
         use crate::conntrack::{
-            conntrack_table, ct_egress_tcp_with_commit, ct_egress_udp, CtEgressResult, FlowKey,
-            IPPROTO_TCP,
+            conntrack_table, ct_egress_tcp_with_accept_hooks, ct_egress_udp_on_accept,
+            CtEgressResult, FlowKey, IPPROTO_TCP,
         };
 
         let (ip, _options, l4_bytes) = if is_loopback {
@@ -11297,7 +12486,7 @@ where
                     reply,
                 ));
             }
-            let outcome = ct_egress_udp(
+            let outcome = ct_egress_udp_on_accept(
                 net_ns_id,
                 ip.src,
                 ip.dst,
@@ -11312,10 +12501,16 @@ where
                     reply.commit_stat(stats);
                     Ok(())
                 }
+                CtEgressResult::Rejected(res) if res.resource_exhausted => {
+                    Err(PreparedReplyTxError::Retryable(TxError::NoBuffers, reply))
+                }
                 CtEgressResult::Rejected(_) => Err(PreparedReplyTxError::Retryable(
                     TxError::InvalidBuffer,
                     reply,
                 )),
+                CtEgressResult::Contended => {
+                    Err(PreparedReplyTxError::Retryable(TxError::QueueFull, reply))
+                }
                 CtEgressResult::QueueFailed(error) => {
                     let mut reply = reply;
                     if error == TxError::QueueFull {
@@ -11353,6 +12548,7 @@ where
                 ));
             }
 
+            let tcp_payload_len = l4_bytes.len() - header_len;
             let (key, _) = FlowKey::from_packet(
                 net_ns_id,
                 IPPROTO_TCP,
@@ -11361,21 +12557,41 @@ where
                 tcp.src_port,
                 tcp.dst_port,
             );
-            // An explicit firewall RST for an untracked packet is intentionally
-            // stateless. Every state-advancing TCP reply has an ingress-created
-            // flow and must use the transaction below.
-            // lookup hides pending egress, which is still tracked.
-            // Let the transaction return the owner for retry while it is busy;
-            // a stateless send here would skip the tracked flow's Close commit.
-            if !conntrack_table().contains_flow(&key) && tcp.flags & TCP_FLAG_RST != 0 {
-                let queued = queue();
+            // Enforce explicit incarnation isolation for TCP replies:
+            // - `StatelessUntrackedRst`: originally untracked firewall/socket
+            //   RST; fail closed (`Consumed`) if a replacement flow now occupies
+            //   the 5-tuple, otherwise transmit statelessly while preserving
+            //   `StatelessUntrackedRst` on retry (B4-2).
+            // - `Unconstrained` + RST (e.g. unit-test-constructed RST): classify
+            //   once on first attempt into either `PinnedIncarnation(inc)` (incl.
+            //   creating reservation hidden from `lookup()`) or
+            //   `StatelessUntrackedRst` (B3-4 / B4-2).
+            // - `PinnedIncarnation(inc)`: pass `Some(inc)` to conntrack so any
+            //   evicted/replaced flow fails closed (`Consumed`) for BOTH RSTs
+            //   and socket-bound handshake replies (R4-A4 / B4-4).
+            let mut reply = reply;
+            if reply.tcp_ct_policy == PreparedReplyCtPolicy::Unconstrained
+                && (tcp.flags & TCP_FLAG_RST) != 0
+            {
+                if let Some(incarnation) =
+                    conntrack_table().flow_incarnation_including_pending(&key)
+                {
+                    reply.pin_tcp_incarnation(incarnation);
+                } else {
+                    reply.mark_stateless_untracked_rst();
+                }
+            }
+            if reply.tcp_ct_policy == PreparedReplyCtPolicy::StatelessUntrackedRst {
+                if conntrack_table().contains_flow(&key) {
+                    return Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer));
+                }
+                let queued = queue(&mut || {});
                 return match queued {
                     Ok(()) => {
                         reply.commit_stat(stats);
                         Ok(())
                     }
                     Err(error) => {
-                        let mut reply = reply;
                         if error == TxError::QueueFull {
                             reply.note_queue_rejection(now_ms);
                         }
@@ -11383,6 +12599,11 @@ where
                     }
                 };
             }
+            let expected_incarnation = match reply.tcp_ct_policy {
+                PreparedReplyCtPolicy::PinnedIncarnation(incarnation) => Some(incarnation),
+                PreparedReplyCtPolicy::Unconstrained
+                | PreparedReplyCtPolicy::StatelessUntrackedRst => None,
+            };
 
             let operation_result = reply
                 .tcp_binding
@@ -11397,17 +12618,24 @@ where
                 ));
             }
             let mut operation = operation_result.flatten();
+            let queue_marker = operation.as_ref().map(|op| op.queue_marker());
 
-            let outcome = ct_egress_tcp_with_commit(
+            let outcome = ct_egress_tcp_with_accept_hooks(
                 net_ns_id,
                 ip.src,
                 ip.dst,
                 tcp.src_port,
                 tcp.dst_port,
                 tcp.flags,
-                l4_bytes.len() - header_len,
+                tcp_payload_len,
                 now_ms,
+                expected_incarnation,
                 queue,
+                || {
+                    if let Some(marker) = &queue_marker {
+                        marker.mark_queued(now_ms);
+                    }
+                },
                 || {
                     operation
                         .as_mut()
@@ -11424,10 +12652,22 @@ where
                     reply.commit_stat(stats);
                     Ok(())
                 }
-                CtEgressResult::Rejected(_) => Err(PreparedReplyTxError::Retryable(
-                    TxError::InvalidBuffer,
-                    reply,
-                )),
+                CtEgressResult::Rejected(res) if res.resource_exhausted => {
+                    Err(PreparedReplyTxError::Retryable(TxError::NoBuffers, reply))
+                }
+                CtEgressResult::Rejected(_) => {
+                    if expected_incarnation.is_some() {
+                        Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+                    } else {
+                        Err(PreparedReplyTxError::Retryable(
+                            TxError::InvalidBuffer,
+                            reply,
+                        ))
+                    }
+                }
+                CtEgressResult::Contended => {
+                    Err(PreparedReplyTxError::Retryable(TxError::QueueFull, reply))
+                }
                 CtEgressResult::QueueFailed(error) => {
                     let mut reply = reply;
                     if error == TxError::QueueFull {
@@ -11500,7 +12740,12 @@ where
                 ));
             }
             let mut operation = operation_result.flatten();
-            let queued = queue();
+            let queue_marker = operation.as_ref().map(|op| op.queue_marker());
+            let queued = queue(&mut || {
+                if let Some(marker) = &queue_marker {
+                    marker.mark_queued(now_ms);
+                }
+            });
             return match queued {
                 Ok(()) => {
                     reply.commit_stat(stats);
@@ -11527,7 +12772,7 @@ where
         }
     }
 
-    let queued = queue();
+    let queued = queue(&mut || {});
     match queued {
         Ok(()) => {
             if reply.stat == PreparedReplyStat::ArpProbe && eth.ethertype == ETHERTYPE_ARP {
@@ -11584,7 +12829,7 @@ pub fn transmit_tcp_batch_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
-    transmit_tcp_batch_opts_pinned(src_ip, dst_ip, segments, mss, net_ns_id, ttl, None)
+    transmit_tcp_batch_opts_pinned(src_ip, dst_ip, segments, mss, net_ns_id, ttl, None, None)
 }
 
 fn transmit_tcp_segment_opts_pinned(
@@ -11610,22 +12855,132 @@ fn transmit_tcp_segment_opts_pinned(
     )
 }
 
-fn transmit_tcp_batch_opts_pinned(
+/// Extract `(src_port, dst_port)` from a serialized TCP header prefix and compute
+/// its namespace-qualified `sch_fq` flow hash.
+#[inline]
+fn tcp_v4_flow_hash(net_ns_id: u64, effective_src: Ipv4Addr, dst_ip: Ipv4Addr, seg: &[u8]) -> u64 {
+    let (src_port, dst_port) = if seg.len() >= 4 {
+        (
+            u16::from_be_bytes([seg[0], seg[1]]),
+            u16::from_be_bytes([seg[2], seg[3]]),
+        )
+    } else {
+        (0, 0)
+    };
+    crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port)
+}
+
+type PacedOwnerGen = Option<(u64, u64)>;
+
+#[inline]
+fn paced_owner_is_live(owner: PacedOwnerGen) -> bool {
+    match owner {
+        Some((sid, conn_gen)) if conn_gen != 0 => {
+            crate::socket::socket_table().tcp_conn_gen_is_live(sid, conn_gen)
+        }
+        _ => true,
+    }
+}
+
+/// Outcome of a pinned TCP batch transmission pass so the FQ drainer can
+/// distinguish retryable TX ring backpressure (`TxError::QueueFull`) from
+/// terminal dispatch failures and requeue unsent segments in exact order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BatchTxOutcome {
+    backpressured_from: Option<usize>,
+    /// Set when `owner` became stale/closed before all segments in the batch
+    /// could be transmitted.
+    owner_aborted: bool,
+    /// First transmission error observed when `stop_on_first_err` is enabled.
+    first_err: Option<TxError>,
+    /// Per-segment outcome for `0..settled_len` (when `backpressured_from` is
+    /// `Some(idx)`, entries `0..idx` record `true` for accepted TX and `false`
+    /// for terminal drop).
+    settled_ok: [bool; crate::qdisc::FQ_MAX_COALESCE_BATCH],
+    settled_len: usize,
+}
+
+impl Default for BatchTxOutcome {
+    fn default() -> Self {
+        Self {
+            backpressured_from: None,
+            owner_aborted: false,
+            first_err: None,
+            settled_ok: [false; crate::qdisc::FQ_MAX_COALESCE_BATCH],
+            settled_len: 0,
+        }
+    }
+}
+
+impl BatchTxOutcome {
+    #[inline]
+    fn record_one(&mut self, ok: bool) {
+        if self.settled_len < crate::qdisc::FQ_MAX_COALESCE_BATCH {
+            self.settled_ok[self.settled_len] = ok;
+            self.settled_len += 1;
+        }
+    }
+
+    #[inline]
+    fn record_range(&mut self, count: usize, ok: bool) {
+        for _ in 0..count {
+            self.record_one(ok);
+        }
+    }
+
+    #[inline]
+    fn abort_stale_owner(&mut self, remaining: usize) {
+        self.owner_aborted = true;
+        self.first_err.get_or_insert(TxError::LinkDown);
+        self.record_range(remaining, false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transmit_tcp_batch_opts_pinned_tracked<'a, F>(
     src_ip: Option<Ipv4Addr>,
     dst_ip: Ipv4Addr,
-    segments: &[WirePacket],
+    seg_count: usize,
+    seg_at: F,
     mss: u16,
     net_ns_id: u64,
     ttl: u8,
     tx_device_pin: Option<(u32, u64)>,
-) -> Result<(), TxError> {
-    if segments.is_empty() {
-        return Ok(());
+    stop_on_queue_full: bool,
+    stop_on_first_err: bool,
+    allow_sw_gso: bool,
+    owner: PacedOwnerGen,
+) -> BatchTxOutcome
+where
+    F: Fn(usize) -> &'a [u8],
+{
+    let mut outcome = BatchTxOutcome::default();
+    if seg_count == 0 {
+        return outcome;
     }
     let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
     let effective_mss = clamp_tcp_gso_mss_for_mtu(eth0_mtu, TCP_HEADER_MIN_LEN, mss).unwrap_or(0);
-    let can_gso_route = segments.len() >= 2
+    // On the paced FQ drain path (`allow_sw_gso == false`), only coalesce into
+    // a GSO super-segment when the target NIC supports atomic hardware TSO4
+    // (`caps.tso4 && caps.tx_checksum`) so `TxError::QueueFull` can never leave
+    // a partially transmitted software-GSO suffix duplicated on retry.
+    let gso_device_ok = allow_sw_gso
+        || (!crate::nat::has_nat_or_forward(net_ns_id)
+            && tx_net_config(net_ns_id).ok().is_some_and(|cfg| {
+                resolve_authorized_tx_device_for_src_mac(
+                    net_ns_id,
+                    (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
+                )
+                .ok()
+                .is_some_and(|dev| {
+                    let pin_ok = tx_device_pin.is_none_or(|p| dev.device_pin() == p);
+                    let caps = dev.capabilities();
+                    pin_ok && caps.tso4 && caps.tx_checksum
+                })
+            }));
+    let can_gso_route = seg_count >= 2
         && effective_mss >= 64
+        && gso_device_ok
         && !dst_ip.is_loopback()
         && !is_local_virtual_ip(net_ns_id, dst_ip)
         && tx_net_config(net_ns_id)
@@ -11643,33 +12998,65 @@ fn transmit_tcp_batch_opts_pinned(
             ) if crate::is_virtual_ifindex(ifindex)
         );
     if !can_gso_route {
-        for seg in segments {
-            let _ = transmit_tcp_segment_opts_pinned(
+        for idx in 0..seg_count {
+            if !paced_owner_is_live(owner) {
+                outcome.abort_stale_owner(seg_count - idx);
+                return outcome;
+            }
+            match transmit_tcp_segment_opts_pinned(
                 src_ip,
                 dst_ip,
-                seg,
+                seg_at(idx),
                 net_ns_id,
                 ttl,
                 tx_device_pin,
-            );
+            ) {
+                Ok(()) => outcome.record_one(true),
+                Err(TxError::QueueFull) if stop_on_queue_full => {
+                    outcome.backpressured_from = Some(idx);
+                    return outcome;
+                }
+                Err(e) if stop_on_first_err => {
+                    outcome.first_err.get_or_insert(e);
+                    outcome.record_one(false);
+                    return outcome;
+                }
+                Err(_) => outcome.record_one(false),
+            }
         }
-        return Ok(());
+        return outcome;
     }
 
     let max_gso_l4 = DMA_PAGE_SIZE
         .saturating_sub(crate::DEFAULT_HEADROOM + ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN);
     let mut idx = 0usize;
-    while idx < segments.len() {
-        let first = segments[idx].as_slice();
+    while idx < seg_count {
+        if !paced_owner_is_live(owner) {
+            outcome.abort_stale_owner(seg_count - idx);
+            return outcome;
+        }
+        let first = seg_at(idx);
         let Ok(h0) = parse_tcp_header(first) else {
-            let _ = transmit_tcp_segment_opts_pinned(
+            match transmit_tcp_segment_opts_pinned(
                 src_ip,
                 dst_ip,
                 first,
                 net_ns_id,
                 ttl,
                 tx_device_pin,
-            );
+            ) {
+                Ok(()) => outcome.record_one(true),
+                Err(TxError::QueueFull) if stop_on_queue_full => {
+                    outcome.backpressured_from = Some(idx);
+                    return outcome;
+                }
+                Err(e) if stop_on_first_err => {
+                    outcome.first_err.get_or_insert(e);
+                    outcome.record_one(false);
+                    return outcome;
+                }
+                Err(_) => outcome.record_one(false),
+            }
             idx += 1;
             continue;
         };
@@ -11679,15 +13066,27 @@ fn transmit_tcp_batch_opts_pinned(
         let coalesceable_first = hdr_len == TCP_HEADER_MIN_LEN
             && first_payload_len > 0
             && (h0.flags & (TCP_FLAG_SYN | TCP_FLAG_RST | TCP_FLAG_FIN)) == 0;
-        if !coalesceable_first || idx + 1 >= segments.len() {
-            let _ = transmit_tcp_segment_opts_pinned(
+        if !coalesceable_first || idx + 1 >= seg_count {
+            match transmit_tcp_segment_opts_pinned(
                 src_ip,
                 dst_ip,
                 first,
                 net_ns_id,
                 ttl,
                 tx_device_pin,
-            );
+            ) {
+                Ok(()) => outcome.record_one(true),
+                Err(TxError::QueueFull) if stop_on_queue_full => {
+                    outcome.backpressured_from = Some(idx);
+                    return outcome;
+                }
+                Err(e) if stop_on_first_err => {
+                    outcome.first_err.get_or_insert(e);
+                    outcome.record_one(false);
+                    return outcome;
+                }
+                Err(_) => outcome.record_one(false),
+            }
             idx += 1;
             continue;
         }
@@ -11696,8 +13095,8 @@ fn transmit_tcp_batch_opts_pinned(
         let mut combined_l4_len = first.len();
         let mut expected_seq = h0.seq_num.wrapping_add(first_payload_len as u32);
         let mut final_flags = h0.flags;
-        while end < segments.len() {
-            let seg = segments[end].as_slice();
+        while end < seg_count {
+            let seg = seg_at(end);
             let Ok(hi) = parse_tcp_header(seg) else {
                 break;
             };
@@ -11725,29 +13124,57 @@ fn transmit_tcp_batch_opts_pinned(
         }
 
         if end == idx + 1 {
-            let _ = transmit_tcp_segment_opts_pinned(
+            match transmit_tcp_segment_opts_pinned(
                 src_ip,
                 dst_ip,
                 first,
                 net_ns_id,
                 ttl,
                 tx_device_pin,
-            );
+            ) {
+                Ok(()) => outcome.record_one(true),
+                Err(TxError::QueueFull) if stop_on_queue_full => {
+                    outcome.backpressured_from = Some(idx);
+                    return outcome;
+                }
+                Err(e) if stop_on_first_err => {
+                    outcome.first_err.get_or_insert(e);
+                    outcome.record_one(false);
+                    return outcome;
+                }
+                Err(_) => outcome.record_one(false),
+            }
             idx += 1;
             continue;
         }
 
-        // Build one admitted GSO super-segment containing `segments[idx..end]`.
+        // Build one admitted GSO super-segment containing `idx..end`.
         let Ok(mut super_seg) = WirePacket::try_zeroed(combined_l4_len) else {
-            for seg in &segments[idx..end] {
-                let _ = transmit_tcp_segment_opts_pinned(
+            for k in idx..end {
+                if !paced_owner_is_live(owner) {
+                    outcome.abort_stale_owner(seg_count - k);
+                    return outcome;
+                }
+                match transmit_tcp_segment_opts_pinned(
                     src_ip,
                     dst_ip,
-                    seg,
+                    seg_at(k),
                     net_ns_id,
                     ttl,
                     tx_device_pin,
-                );
+                ) {
+                    Ok(()) => outcome.record_one(true),
+                    Err(TxError::QueueFull) if stop_on_queue_full => {
+                        outcome.backpressured_from = Some(k);
+                        return outcome;
+                    }
+                    Err(e) if stop_on_first_err => {
+                        outcome.first_err.get_or_insert(e);
+                        outcome.record_one(false);
+                        return outcome;
+                    }
+                    Err(_) => outcome.record_one(false),
+                }
             }
             idx = end;
             continue;
@@ -11759,13 +13186,17 @@ fn transmit_tcp_batch_opts_pinned(
             dst_buf[16] = 0;
             dst_buf[17] = 0;
             let mut off = TCP_HEADER_MIN_LEN;
-            for seg in &segments[idx..end] {
-                let p = &seg.as_slice()[TCP_HEADER_MIN_LEN..];
+            for k in idx..end {
+                let p = &seg_at(k)[TCP_HEADER_MIN_LEN..];
                 dst_buf[off..off + p.len()].copy_from_slice(p);
                 off += p.len();
             }
         }
-        if let Err(TxError::InvalidBuffer) = build_frame_and_transmit_with_gso_tos_if_pinned(
+        if !paced_owner_is_live(owner) {
+            outcome.abort_stale_owner(seg_count - idx);
+            return outcome;
+        }
+        match build_frame_and_transmit_with_gso_tos_if_pinned_inner(
             Ipv4Proto::Tcp,
             src_ip,
             dst_ip,
@@ -11777,96 +13208,642 @@ fn transmit_tcp_batch_opts_pinned(
             Some(effective_mss),
             None,
             tx_device_pin,
+            allow_sw_gso,
         ) {
-            // Fall back to transmitting the individual MSS segments if the coalesced
-            // frame cannot fit in the outgoing buffer or link MTU.
-            for seg in &segments[idx..end] {
-                let _ = transmit_tcp_segment_opts_pinned(
-                    src_ip,
-                    dst_ip,
-                    seg,
-                    net_ns_id,
-                    ttl,
-                    tx_device_pin,
-                );
+            Ok(()) => outcome.record_range(end - idx, true),
+            Err(TxError::QueueFull) if stop_on_queue_full => {
+                outcome.backpressured_from = Some(idx);
+                return outcome;
             }
+            Err(TxError::InvalidBuffer) => {
+                // Fall back to transmitting the individual MSS segments if the coalesced
+                // frame cannot fit in the outgoing buffer or link MTU.
+                for k in idx..end {
+                    if !paced_owner_is_live(owner) {
+                        outcome.abort_stale_owner(seg_count - k);
+                        return outcome;
+                    }
+                    match transmit_tcp_segment_opts_pinned(
+                        src_ip,
+                        dst_ip,
+                        seg_at(k),
+                        net_ns_id,
+                        ttl,
+                        tx_device_pin,
+                    ) {
+                        Ok(()) => outcome.record_one(true),
+                        Err(TxError::QueueFull) if stop_on_queue_full => {
+                            outcome.backpressured_from = Some(k);
+                            return outcome;
+                        }
+                        Err(e) if stop_on_first_err => {
+                            outcome.first_err.get_or_insert(e);
+                            outcome.record_one(false);
+                            return outcome;
+                        }
+                        Err(_) => outcome.record_one(false),
+                    }
+                }
+            }
+            Err(e) if stop_on_first_err => {
+                outcome.first_err.get_or_insert(e);
+                outcome.record_range(end - idx, false);
+                return outcome;
+            }
+            Err(_) => outcome.record_range(end - idx, false),
         }
         idx = end;
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transmit_tcp_batch_opts_pinned(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segments: &[WirePacket],
+    mss: u16,
+    net_ns_id: u64,
+    ttl: u8,
+    tx_device_pin: Option<(u32, u64)>,
+    owner: PacedOwnerGen,
+) -> Result<(), TxError> {
+    let outcome = transmit_tcp_batch_opts_pinned_tracked(
+        src_ip,
+        dst_ip,
+        segments.len(),
+        |i| segments[i].as_slice(),
+        mss,
+        net_ns_id,
+        ttl,
+        tx_device_pin,
+        false,
+        owner.is_some(),
+        true,
+        owner,
+    );
+    if outcome.owner_aborted {
+        return Err(TxError::LinkDown);
+    }
+    if let Some(err) = outcome.first_err {
+        return Err(err);
     }
     Ok(())
 }
 
+/// Check whether an IPv4 TCP segment to `dst_ip` in `net_ns_id` with
+/// `pacing_rate_bps` routes through the off-box `sch_fq` pacing qdisc.
+pub(crate) fn is_paced_offbox_v4(net_ns_id: u64, dst_ip: Ipv4Addr, pacing_rate_bps: u64) -> bool {
+    if pacing_rate_bps == 0
+        || dst_ip.is_loopback()
+        || is_local_virtual_ip(net_ns_id, dst_ip)
+        || tx_net_config(net_ns_id)
+            .ok()
+            .is_some_and(|cfg| next_hop(dst_ip, &cfg) == NextHop::Local)
+        || matches!(
+            route_lookup_v4_for_ns(
+                net_ns_id,
+                dst_ip,
+                tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
+            ),
+            Some(
+                crate::route::RouteLookupV4::OnLink { ifindex }
+                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+            ) if crate::is_virtual_ifindex(ifindex)
+        )
+    {
+        return false;
+    }
+    true
+}
+
+/// Pre-resolved off-box pacing source address and authorized TX device pin
+/// acquired BEFORE `sock.tcp` so `tcp_send_paced` can enqueue into the leaf
+/// `FQ_TX_QDISC` lock without lock inversion.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PacedTxPrep {
+    pub effective_src: Ipv4Addr,
+    pub tx_device_pin: Option<(u32, u64)>,
+}
+
+/// Prepare off-box pacing TX metadata and authorized device pin prior to
+/// acquiring `sock.tcp`.
+pub(crate) fn prepare_paced_tx_v4(
+    net_ns_id: u64,
+    src_ip: Option<Ipv4Addr>,
+    _dst_ip: Ipv4Addr,
+) -> Result<PacedTxPrep, TxError> {
+    let cfg = tx_net_config(net_ns_id)?;
+    let dev_auth = resolve_authorized_tx_device_for_src_mac(
+        net_ns_id,
+        (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
+    )?;
+    let tx_device_pin = Some(dev_auth.device_pin());
+    drop(dev_auth);
+    let effective_src = src_ip.unwrap_or(cfg.our_ip);
+    Ok(PacedTxPrep {
+        effective_src,
+        tx_device_pin,
+    })
+}
+
+/// Compute the effective GSO MSS for a coalesced FQ batch, honoring the
+/// connection's requested `seg_mss` while clamping to the current interface MTU
+/// and `TCP_ETHERNET_MSS`.
+#[inline]
+fn effective_fq_batch_mss(seg_mss: u16, eth0_mtu: usize) -> u16 {
+    let mtu_mss = eth0_mtu
+        .saturating_sub(IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN)
+        .min(usize::from(crate::tcp::TCP_ETHERNET_MSS)) as u16;
+    if seg_mss > 0 {
+        seg_mss.min(mtu_mss)
+    } else {
+        mtu_mss
+    }
+}
+
+/// Pure decision predicate for whether an admission failure on `FQ_TX_QDISC`
+/// may safely fall back to direct unpaced TX without overtaking queued or
+/// actively flushing segments of the same flow.
+#[inline]
+fn should_fallback_direct_tx(
+    err: crate::qdisc::FqEnqueueError,
+    has_live_or_inflight: bool,
+) -> bool {
+    matches!(
+        err,
+        crate::qdisc::FqEnqueueError::FlowTableFull
+            | crate::qdisc::FqEnqueueError::GlobalLimit
+            | crate::qdisc::FqEnqueueError::NoMemory
+    ) && !has_live_or_inflight
+}
+
+/// Batch key for paced TCP TX coalescing. Includes `slot_idx` (per-flow identity)
+/// so distinct TCP flows sharing identical IP/TTL/MSS/device-pin never share a
+/// batch and per-flow conntrack `QueueFull` contention cannot defer sibling flows.
+type FqBatchKey = (
+    u32,
+    Option<Ipv4Addr>,
+    Ipv4Addr,
+    u64,
+    u8,
+    u16,
+    Option<(u32, u64)>,
+);
+
+/// Production decision predicate for whether an incoming `FqInflightItem` should
+/// receive backpressure deferral when a preceding batch flush returned `QueueFull`.
+/// Only segments belonging to the same backpressured flow (`slot_idx`) are deferred;
+/// unrelated sibling flows (even on the same device) roll back with zero delay.
+#[inline]
+fn should_defer_fq_single_requeue(
+    requeued_batch: &[crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>],
+    incoming: &crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>,
+) -> bool {
+    requeued_batch
+        .iter()
+        .any(|r| r.slot_idx == incoming.slot_idx)
+}
+
+/// Flush accumulated FQ in-flight batch items through `send_batch` (multi-packet)
+/// or `send_single` (single-packet), populating inline stack `settled` tokens
+/// and moving any backpressured suffix by ownership with zero extra allocation.
+fn flush_fq_batch_with_sender<FB, FS>(
+    key: &mut Option<FqBatchKey>,
+    items: &mut mm::AdmittedVec<crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>>,
+    send_batch: FB,
+    send_single: FS,
+) -> crate::qdisc::FqDrainStepOutcome
+where
+    FB: FnOnce(
+        FqBatchKey,
+        &[crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>],
+    ) -> BatchTxOutcome,
+    FS: FnOnce(
+        FqBatchKey,
+        &crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>,
+    ) -> Result<(), TxError>,
+{
+    let mut step = crate::qdisc::FqDrainStepOutcome::ok();
+    let Some(batch_key) = key.take() else {
+        return step;
+    };
+    if items.len() >= 2 {
+        let outcome = send_batch(batch_key, items.as_slice());
+        let settled_count = outcome
+            .backpressured_from
+            .unwrap_or(items.len())
+            .min(items.len());
+        for i in 0..settled_count {
+            let tok = &items.as_slice()[i];
+            let ok = i < outcome.settled_len && outcome.settled_ok[i];
+            step.push_settled(
+                tok.slot_idx,
+                tok.net_ns_id,
+                ok,
+                tok.next_pkt_time_ns,
+                crate::qdisc::fq_segment_wake_info(&tok.item.payload),
+            );
+        }
+        if let Some(first_unsent) = outcome.backpressured_from {
+            step.backpressured = true;
+            for _ in 0..first_unsent.min(items.len()) {
+                let _ = items.remove(0);
+            }
+            core::mem::swap(&mut step.requeue, items);
+        } else {
+            items.clear();
+        }
+    } else if items.len() == 1 {
+        let first = &items.as_slice()[0];
+        let slot_idx = first.slot_idx;
+        let net_ns_id = first.net_ns_id;
+        let next_pkt_time_ns = first.next_pkt_time_ns;
+        let wake_info = crate::qdisc::fq_segment_wake_info(&first.item.payload);
+        match send_single(batch_key, first) {
+            Ok(()) => {
+                step.push_settled(slot_idx, net_ns_id, true, next_pkt_time_ns, wake_info);
+                items.clear();
+            }
+            Err(TxError::QueueFull) => {
+                step.backpressured = true;
+                core::mem::swap(&mut step.requeue, items);
+            }
+            Err(_) => {
+                step.push_settled(slot_idx, net_ns_id, false, 0, wake_info);
+                items.clear();
+            }
+        }
+    }
+    step
+}
+
 /// Drain up to `budget` ready paced TCP segments from the global `sch_fq` qdisc
 /// whose EDT (`edt_ns <= now_ns`) has matured, batching contiguous same-destination
-/// ready segments through `transmit_tcp_batch_opts_pinned` so hardware TSO4/software GSO
-/// remains active for ready bursts while honoring per-segment EDT and device-pin
-/// ownership boundaries.
+/// ready segments through `transmit_tcp_batch_opts_pinned_tracked` so atomic
+/// hardware TSO4 remains active for ready bursts while honoring per-segment
+/// EDT, effective connection MSS, device-pin ownership boundaries, retryable
+/// TX ring backpressure (`TxError::QueueFull`), live connection-generation
+/// revalidation, and writer/horizon-waiter wakeups outside the qdisc lock.
 pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
-    type BatchKey = (Option<Ipv4Addr>, Ipv4Addr, u64, u8, Option<(u32, u64)>);
-    let mut batch_key: Option<BatchKey> = None;
-    let mut batch_segs: mm::AdmittedVec<WirePacket> =
-        mm::AdmittedVec::new(mm::HeapClass::SocketObject);
-    let flush_batch = |key: &mut Option<BatchKey>, segs: &mut mm::AdmittedVec<WirePacket>| {
-        if let Some((src_ip, dst_ip, net_ns_id, ttl, tx_device_pin)) = key.take() {
-            if segs.len() >= 2 {
-                let batch_mss = (crate::socket::netns_eth0_mtu(net_ns_id) as usize)
-                    .saturating_sub(IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN)
-                    .min(usize::from(crate::tcp::TCP_ETHERNET_MSS))
-                    as u16;
-                let _ = transmit_tcp_batch_opts_pinned(
+    let mut batch_key: Option<FqBatchKey> = None;
+    let mut batch_items: mm::AdmittedVec<
+        crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>,
+    > = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+    let flush_batch = |key: &mut Option<FqBatchKey>,
+                       items: &mut mm::AdmittedVec<
+        crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>,
+    >|
+     -> crate::qdisc::FqDrainStepOutcome {
+        flush_fq_batch_with_sender(
+            key,
+            items,
+            |(_slot_idx, src_ip, dst_ip, net_ns_id, ttl, seg_mss, tx_device_pin), slice| {
+                let owner: PacedOwnerGen = slice[0]
+                    .item
+                    .payload
+                    .sock_id
+                    .map(|sid| (sid, slice[0].item.payload.conn_gen));
+                let batch_mss = effective_fq_batch_mss(
+                    seg_mss,
+                    crate::socket::netns_eth0_mtu(net_ns_id) as usize,
+                );
+                transmit_tcp_batch_opts_pinned_tracked(
                     src_ip,
                     dst_ip,
-                    segs.as_slice(),
+                    slice.len(),
+                    |i| slice[i].item.payload.segment.as_slice(),
                     batch_mss,
                     net_ns_id,
                     ttl,
                     tx_device_pin,
-                );
-            } else if let Some(first) = segs.as_slice().first() {
-                let _ = transmit_tcp_segment_opts_pinned(
+                    true,
+                    false,
+                    false,
+                    owner,
+                )
+            },
+            |(_slot_idx, src_ip, dst_ip, net_ns_id, ttl, _seg_mss, tx_device_pin), first| {
+                let owner: PacedOwnerGen = first
+                    .item
+                    .payload
+                    .sock_id
+                    .map(|sid| (sid, first.item.payload.conn_gen));
+                if !paced_owner_is_live(owner) {
+                    return Err(TxError::LinkDown);
+                }
+                transmit_tcp_segment_opts_pinned(
                     src_ip,
                     dst_ip,
-                    first.as_slice(),
+                    first.item.payload.segment.as_slice(),
                     net_ns_id,
                     ttl,
                     tx_device_pin,
-                );
-            }
-            segs.clear();
-        }
+                )
+            },
+        )
     };
-    crate::qdisc::fq_drain_ready_tcp_v4_scoped(now_ns, budget, |ev| match ev {
-        Some(pkt) => {
-            let key = (
-                pkt.src_ip,
-                pkt.dst_ip,
-                pkt.net_ns_id,
-                pkt.ttl,
-                pkt.tx_device_pin,
-            );
-            if batch_key != Some(key) {
-                flush_batch(&mut batch_key, &mut batch_segs);
-                batch_key = Some(key);
+
+    // Drain in chunks of at most 32 packets. `fq_drain_ready_tcp_v4_with_backpressure_wakes`
+    // records `sock_id` strictly for actually settled tokens (each permanently
+    // consuming 1 unit of `chunk`), so the 32-slot wakeup array can never
+    // overflow even across zero-delay speculative rollbacks, and rolled-back
+    // sockets receive no spurious wakeups.
+    let mut remaining = budget;
+    let mut total_drained = 0usize;
+    let settle_now_ms = now_ns / 1_000_000;
+    while remaining > 0 {
+        let chunk = remaining.min(32);
+        let mut wake_socks: [crate::qdisc::FqSettledWake; 32] = [(0, 0, None); 32];
+        let mut wake_count = 0usize;
+        let chunk_drained = crate::qdisc::fq_drain_ready_tcp_v4_with_backpressure_wakes(
+            now_ns,
+            chunk,
+            &mut wake_socks,
+            &mut wake_count,
+            |ev| match ev {
+                Some(item) => {
+                    // Reject packets belonging to a connection generation that was
+                    // terminally aborted / reset before this drain submitted them.
+                    let owner: PacedOwnerGen = item
+                        .item
+                        .payload
+                        .sock_id
+                        .map(|sid| (sid, item.item.payload.conn_gen));
+                    if !paced_owner_is_live(owner) {
+                        return crate::qdisc::FqDrainStepOutcome::settled_drop(&item);
+                    }
+                    let key = (
+                        item.slot_idx,
+                        item.item.payload.src_ip,
+                        item.item.payload.dst_ip,
+                        item.item.payload.net_ns_id,
+                        item.item.payload.ttl,
+                        item.item.payload.mss,
+                        item.item.payload.tx_device_pin,
+                    );
+                    let mut step = crate::qdisc::FqDrainStepOutcome::ok();
+                    if batch_key != Some(key) {
+                        step = flush_batch(&mut batch_key, &mut batch_items);
+                        if step.backpressured {
+                            let defer =
+                                should_defer_fq_single_requeue(step.requeue.as_slice(), &item);
+                            step.single_requeue = Some((item, defer));
+                            return step;
+                        }
+                        batch_key = Some(key);
+                    }
+                    if batch_items.try_reserve(1).is_ok() {
+                        let _ = batch_items.try_push(item);
+                        if batch_items.len() >= crate::qdisc::FQ_MAX_COALESCE_BATCH {
+                            return flush_batch(&mut batch_key, &mut batch_items);
+                        }
+                        return step;
+                    }
+                    // Memory pressure on scratch batch: flush any accumulated same-key
+                    // segments then transmit directly after revalidating live owner gen.
+                    if !batch_items.is_empty() {
+                        let mut flush_step = flush_batch(&mut batch_key, &mut batch_items);
+                        if flush_step.backpressured {
+                            let defer = should_defer_fq_single_requeue(
+                                flush_step.requeue.as_slice(),
+                                &item,
+                            );
+                            flush_step.single_requeue = Some((item, defer));
+                            return flush_step;
+                        }
+                        for &(slot_idx, net_ns_id, ok_sent, next_pkt_time_ns, wake_info) in
+                            &flush_step.settled[..flush_step.settled_len]
+                        {
+                            step.push_settled(
+                                slot_idx,
+                                net_ns_id,
+                                ok_sent,
+                                next_pkt_time_ns,
+                                wake_info,
+                            );
+                        }
+                    }
+                    let item_wake = crate::qdisc::fq_segment_wake_info(&item.item.payload);
+                    if !paced_owner_is_live(owner) {
+                        step.push_settled(item.slot_idx, item.net_ns_id, false, 0, item_wake);
+                        return step;
+                    }
+                    match transmit_tcp_segment_opts_pinned(
+                        item.item.payload.src_ip,
+                        item.item.payload.dst_ip,
+                        item.item.payload.segment.as_slice(),
+                        item.item.payload.net_ns_id,
+                        item.item.payload.ttl,
+                        item.item.payload.tx_device_pin,
+                    ) {
+                        Ok(()) => step.push_settled(
+                            item.slot_idx,
+                            item.net_ns_id,
+                            true,
+                            item.next_pkt_time_ns,
+                            item_wake,
+                        ),
+                        Err(TxError::QueueFull) => {
+                            step.backpressured = true;
+                            step.single_requeue = Some((item, true));
+                        }
+                        Err(_) => {
+                            step.push_settled(item.slot_idx, item.net_ns_id, false, 0, item_wake)
+                        }
+                    }
+                    step
+                }
+                None => flush_batch(&mut batch_key, &mut batch_items),
+            },
+        );
+        // Clear `paced_pending` per settled segment and deduplicate writer wakeups
+        // strictly outside `FQ_TX_QDISC.lock()`.
+        let sock_tbl = crate::socket::socket_table();
+        for &(sid, conn_gen, seq) in &wake_socks[..wake_count] {
+            sock_tbl.mark_tcp_paced_dispatched_by_id(sid, conn_gen, seq, settle_now_ms);
+        }
+        for i in 0..wake_count {
+            let sid = wake_socks[i].0;
+            if !wake_socks[..i].iter().any(|&(prev, _, _)| prev == sid) {
+                sock_tbl.wake_tcp_writable_by_id(sid);
             }
-            if batch_segs.try_reserve(1).is_ok() {
-                let _ = batch_segs.try_push(pkt.segment);
-                return;
+        }
+        total_drained = total_drained.saturating_add(chunk_drained);
+        if chunk_drained < chunk {
+            break;
+        }
+        remaining -= chunk_drained;
+    }
+
+    // Wake any sockets blocked on `horizon_ns` admission deadlines that have now
+    // matured (even when `total_packets == 0` and no packet was dequeued).
+    loop {
+        let mut wake_socks = [0u64; 32];
+        let (count, has_more) =
+            crate::qdisc::fq_drain_due_horizon_waiters_v4(now_ns, &mut wake_socks);
+        for i in 0..count {
+            let sid = wake_socks[i];
+            if !wake_socks[..i].contains(&sid) {
+                crate::socket::socket_table().wake_tcp_writable_by_id(sid);
             }
-            // Memory pressure on scratch batch: flush accumulated segments then send directly.
-            flush_batch(&mut batch_key, &mut batch_segs);
-            let _ = transmit_tcp_segment_opts_pinned(
-                pkt.src_ip,
-                pkt.dst_ip,
-                pkt.segment.as_slice(),
-                pkt.net_ns_id,
-                pkt.ttl,
-                pkt.tx_device_pin,
+        }
+        if !has_more || count == 0 {
+            break;
+        }
+    }
+
+    total_drained
+}
+
+/// Transmit a batch of serialized TCP segments with BBR/CUBIC `sch_fq` EDT pacing
+/// on off-box `eth0` routes. Loopback, local, and virtual-interface routes transmit
+/// directly; unpaced (`pacing_rate_bps == 0`) off-box batches transmit directly
+/// unless any segment's flow currently has queued/cooling or actively flushing FQ
+/// state (preserving per-flow ordering and pacing debt across rate transitions).
+///
+/// `owner` binds socket-owned segments to `(sock_id, conn_gen)` (with nonzero
+/// `conn_gen`) so connection-generation purge and drain revalidation protect
+/// every enqueued segment; `None` is reserved for unowned compatibility calls
+/// (`conn_gen == 0`). When a segment falls back to direct unpaced TX or is
+/// rejected by the qdisc, already-accepted prefix segments remain transmitted/
+/// queued and the first error is propagated.
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_tcp_batch_paced_for_socket(
+    owner: Option<(u64, u64)>,
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segments: mm::AdmittedVec<WirePacket>,
+    mss: u16,
+    pacing_rate_bps: u64,
+    now_ns: u64,
+    net_ns_id: u64,
+    ttl: u8,
+) -> Result<(), TxError> {
+    if segments.is_empty() {
+        return Ok(());
+    }
+    let (sock_id, conn_gen) = match owner {
+        Some((_, 0)) => return Err(TxError::InvalidBuffer),
+        Some((sid, gen)) => {
+            if !paced_owner_is_live(Some((sid, gen))) {
+                return Err(TxError::LinkDown);
+            }
+            (Some(sid), gen)
+        }
+        None => (None, 0),
+    };
+    let is_local_or_virtual_route = !is_paced_offbox_v4(net_ns_id, dst_ip, 1);
+    if is_local_or_virtual_route
+        || (pacing_rate_bps == 0 && !crate::qdisc::fq_needs_zero_rate_check())
+    {
+        return transmit_tcp_batch_opts_pinned(
+            src_ip,
+            dst_ip,
+            segments.as_slice(),
+            mss,
+            net_ns_id,
+            ttl,
+            None,
+            owner,
+        );
+    }
+    let cfg = tx_net_config(net_ns_id)?;
+    let effective_src = src_ip.unwrap_or(cfg.our_ip);
+    if pacing_rate_bps == 0 {
+        let mut any_live_or_inflight = false;
+        for seg in segments.as_slice() {
+            let flow_hash = tcp_v4_flow_hash(net_ns_id, effective_src, dst_ip, seg.as_slice());
+            if crate::qdisc::fq_has_live_or_inflight_flow_v4_gen(net_ns_id, flow_hash, conn_gen) {
+                any_live_or_inflight = true;
+                break;
+            }
+        }
+        if !any_live_or_inflight {
+            return transmit_tcp_batch_opts_pinned(
+                src_ip,
+                dst_ip,
+                segments.as_slice(),
+                mss,
+                net_ns_id,
+                ttl,
+                None,
+                owner,
             );
         }
-        None => {
-            flush_batch(&mut batch_key, &mut batch_segs);
+    }
+    let dev_auth = resolve_authorized_tx_device_for_src_mac(
+        net_ns_id,
+        (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
+    )?;
+    let tx_device_pin = Some(dev_auth.device_pin());
+    drop(dev_auth);
+    let mut accepted = 0usize;
+    let mut first_err: Option<TxError> = None;
+    for seg in segments {
+        if !paced_owner_is_live(owner) {
+            first_err = Some(TxError::LinkDown);
+            break;
         }
-    })
+        let flow_hash = tcp_v4_flow_hash(net_ns_id, effective_src, dst_ip, seg.as_slice());
+        let item = crate::qdisc::FqTxTcpSegment {
+            sock_id,
+            conn_gen,
+            src_ip,
+            dst_ip,
+            net_ns_id,
+            ttl,
+            mss,
+            tx_device_pin,
+            segment: seg,
+        };
+        match crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns) {
+            Ok(_) => {
+                accepted = accepted.saturating_add(1);
+            }
+            Err((err, rejected)) => {
+                // Fall back to direct unpaced TX when the shared qdisc flow table or
+                // global packet pool is saturated / under memory pressure AND this
+                // flow has no queued/flushing packets that direct TX would overtake.
+                if should_fallback_direct_tx(
+                    err,
+                    crate::qdisc::fq_has_live_or_inflight_flow_v4_gen(
+                        net_ns_id, flow_hash, conn_gen,
+                    ),
+                ) {
+                    if !paced_owner_is_live(owner) {
+                        first_err = Some(TxError::LinkDown);
+                        break;
+                    }
+                    if let Err(fb_err) = transmit_tcp_segment_opts_pinned(
+                        rejected.src_ip,
+                        rejected.dst_ip,
+                        rejected.segment.as_slice(),
+                        rejected.net_ns_id,
+                        rejected.ttl,
+                        rejected.tx_device_pin,
+                    ) {
+                        first_err = Some(fb_err);
+                        break;
+                    }
+                } else {
+                    first_err = Some(match err {
+                        crate::qdisc::FqEnqueueError::DeviceStale => TxError::FirewallDenied,
+                        crate::qdisc::FqEnqueueError::ConnectionPurged => TxError::LinkDown,
+                        _ => TxError::QueueFull,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    if accepted > 0 {
+        let _ = drain_paced_tx_queue(now_ns, accepted.max(16));
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Transmit a batch of serialized TCP segments with BBR/CUBIC `sch_fq` EDT pacing
@@ -11883,91 +13860,27 @@ pub fn transmit_tcp_batch_paced_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
-    if segments.is_empty() {
-        return Ok(());
-    }
-    let is_local_or_virtual = pacing_rate_bps == 0
-        || dst_ip.is_loopback()
-        || is_local_virtual_ip(net_ns_id, dst_ip)
-        || tx_net_config(net_ns_id)
-            .ok()
-            .is_some_and(|cfg| next_hop(dst_ip, &cfg) == NextHop::Local)
-        || matches!(
-            route_lookup_v4_for_ns(
-                net_ns_id,
-                dst_ip,
-                tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
-            ),
-            Some(
-                crate::route::RouteLookupV4::OnLink { ifindex }
-                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
-            ) if crate::is_virtual_ifindex(ifindex)
-        );
-    if is_local_or_virtual {
-        return transmit_tcp_batch_opts(src_ip, dst_ip, segments.as_slice(), mss, net_ns_id, ttl);
-    }
-    let cfg = tx_net_config(net_ns_id)?;
-    let dev_auth = resolve_authorized_tx_device_for_src_mac(
+    transmit_tcp_batch_paced_for_socket(
+        None,
+        src_ip,
+        dst_ip,
+        segments,
+        mss,
+        pacing_rate_bps,
+        now_ns,
         net_ns_id,
-        (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
-    )?;
-    let tx_device_pin = Some(dev_auth.device_pin());
-    drop(dev_auth);
-    let effective_src = src_ip.unwrap_or(cfg.our_ip);
-    let seg_count = segments.len();
-    for seg in segments {
-        let (src_port, dst_port) = if seg.len() >= 4 {
-            let s = seg.as_slice();
-            (
-                u16::from_be_bytes([s[0], s[1]]),
-                u16::from_be_bytes([s[2], s[3]]),
-            )
-        } else {
-            (0, 0)
-        };
-        let flow_hash =
-            crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
-        let item = crate::qdisc::FqTxTcpSegment {
-            src_ip,
-            dst_ip,
-            net_ns_id,
-            ttl,
-            tx_device_pin,
-            segment: seg,
-        };
-        if let Err((err, rejected)) =
-            crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns)
-        {
-            // Fall back to direct unpaced TX when the shared qdisc flow table or
-            // global packet pool is saturated / under memory pressure so sibling
-            // namespaces never silently lose segments.
-            if matches!(
-                err,
-                crate::qdisc::FqEnqueueError::FlowTableFull
-                    | crate::qdisc::FqEnqueueError::GlobalLimit
-                    | crate::qdisc::FqEnqueueError::NoMemory
-            ) {
-                let _ = transmit_tcp_segment_opts_pinned(
-                    rejected.src_ip,
-                    rejected.dst_ip,
-                    rejected.segment.as_slice(),
-                    rejected.net_ns_id,
-                    rejected.ttl,
-                    rejected.tx_device_pin,
-                );
-            }
-        }
-    }
-    let _ = drain_paced_tx_queue(now_ns, seg_count.max(16));
-    Ok(())
+        ttl,
+    )
 }
 
 /// Transmit a serialized TCP segment paced through the `sch_fq` Fair Queueing
 /// EDT pacing qdisc using `pacing_rate_bps` (computed from BBR or CUBIC).
 ///
-/// Loopback and unpaced (`pacing_rate_bps == 0`) segments transmit immediately;
-/// paced off-box segments are stamped with an EDT and any ready packets
-/// (`edt_ns <= now_ns`) are drained immediately.
+/// Loopback, local, and virtual-interface routes transmit immediately; unpaced
+/// (`pacing_rate_bps == 0`) off-box segments transmit immediately unless the
+/// flow currently holds queued/cooling or actively flushing FQ state (in which
+/// case they pass through FQ to preserve per-flow ordering and pacing debt).
+/// Paced off-box segments are stamped with an EDT and ready packets are drained.
 pub fn transmit_tcp_paced_opts(
     src_ip: Option<Ipv4Addr>,
     dst_ip: Ipv4Addr,
@@ -11977,50 +13890,33 @@ pub fn transmit_tcp_paced_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
-    let is_local_or_virtual = pacing_rate_bps == 0
-        || dst_ip.is_loopback()
-        || is_local_virtual_ip(net_ns_id, dst_ip)
-        || tx_net_config(net_ns_id)
-            .ok()
-            .is_some_and(|cfg| next_hop(dst_ip, &cfg) == NextHop::Local)
-        || matches!(
-            route_lookup_v4_for_ns(
-                net_ns_id,
-                dst_ip,
-                tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
-            ),
-            Some(
-                crate::route::RouteLookupV4::OnLink { ifindex }
-                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
-            ) if crate::is_virtual_ifindex(ifindex)
-        );
-    if is_local_or_virtual {
+    let is_local_or_virtual_route = !is_paced_offbox_v4(net_ns_id, dst_ip, 1);
+    if is_local_or_virtual_route
+        || (pacing_rate_bps == 0 && !crate::qdisc::fq_needs_zero_rate_check())
+    {
         return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
     }
     let cfg = tx_net_config(net_ns_id)?;
+    let effective_src = src_ip.unwrap_or(cfg.our_ip);
+    let flow_hash = tcp_v4_flow_hash(net_ns_id, effective_src, dst_ip, segment.as_slice());
+    if pacing_rate_bps == 0 && !crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash)
+    {
+        return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
+    }
     let dev_auth = resolve_authorized_tx_device_for_src_mac(
         net_ns_id,
         (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
     )?;
     let tx_device_pin = Some(dev_auth.device_pin());
     drop(dev_auth);
-    let (src_port, dst_port) = if segment.len() >= 4 {
-        let s = segment.as_slice();
-        (
-            u16::from_be_bytes([s[0], s[1]]),
-            u16::from_be_bytes([s[2], s[3]]),
-        )
-    } else {
-        (0, 0)
-    };
-    let effective_src = src_ip.unwrap_or(cfg.our_ip);
-    let flow_hash =
-        crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
     let item = crate::qdisc::FqTxTcpSegment {
+        sock_id: None,
+        conn_gen: 0,
         src_ip,
         dst_ip,
         net_ns_id,
         ttl,
+        mss: 0,
         tx_device_pin,
         segment,
     };
@@ -12031,13 +13927,11 @@ pub fn transmit_tcp_paced_opts(
         }
         Err((err, rejected)) => {
             // Preserve forward progress under qdisc flow-table/global/memory pressure
-            // by falling back to direct unpaced transmission, while honoring explicit
-            // per-flow limit / horizon pacing drops cleanly.
-            if matches!(
+            // by falling back to direct unpaced transmission when this flow has no
+            // queued/flushing packets, while honoring per-flow limit / horizon drops.
+            if should_fallback_direct_tx(
                 err,
-                crate::qdisc::FqEnqueueError::FlowTableFull
-                    | crate::qdisc::FqEnqueueError::GlobalLimit
-                    | crate::qdisc::FqEnqueueError::NoMemory
+                crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash),
             ) {
                 transmit_tcp_segment_opts_pinned(
                     rejected.src_ip,
@@ -12047,6 +13941,10 @@ pub fn transmit_tcp_paced_opts(
                     rejected.ttl,
                     rejected.tx_device_pin,
                 )
+            } else if err == crate::qdisc::FqEnqueueError::DeviceStale {
+                Err(TxError::FirewallDenied)
+            } else if err == crate::qdisc::FqEnqueueError::ConnectionPurged {
+                Err(TxError::LinkDown)
             } else {
                 Err(TxError::QueueFull)
             }
@@ -12252,7 +14150,7 @@ fn segment_and_transmit_udp_v4_datagrams(
         let raw_csum = crate::udp::compute_udp_checksum(eff_src, dst_ip, buf);
         let csum = if raw_csum == 0 { 0xffff } else { raw_csum };
         buf[6..8].copy_from_slice(&csum.to_be_bytes());
-        transmit_udp_datagram_tos_opts_if(
+        match transmit_udp_datagram_tos_opts_if(
             src_ip,
             dst_ip,
             buf,
@@ -12260,7 +14158,11 @@ fn segment_and_transmit_udp_v4_datagrams(
             ttl,
             dscp_ecn,
             out_ifindex,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(TxError::QueueFull) if offset > 0 => return Err(TxError::NoBuffers),
+            Err(err) => return Err(err),
+        }
         offset += chunk_len;
     }
     Ok(())
@@ -12790,7 +14692,20 @@ pub fn resolve_ipv6_link_local_for_if(net_ns_id: u64, ifindex: u32) -> Option<Ip
 
 /// Resolve the local Ethernet MAC and link-local IPv6 address for `(net_ns_id, ifindex)`.
 fn resolve_ipv6_link_identity(net_ns_id: u64, ifindex: u32) -> Option<(EthAddr, Ipv6Addr)> {
+    resolve_ipv6_link_identity_gen(net_ns_id, ifindex, None)
+}
+
+/// Resolve the local Ethernet MAC and link-local IPv6 address for `(net_ns_id, ifindex)`,
+/// enforcing `expected_gen` under the same link registry lock.
+fn resolve_ipv6_link_identity_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+) -> Option<(EthAddr, Ipv6Addr)> {
     if ifindex == crate::route::IFINDEX_ETH0 {
+        if expected_gen.is_some_and(|g| g != 0) {
+            return None;
+        }
         if !crate::socket::netns_eth0_is_up(net_ns_id) {
             return None;
         }
@@ -12799,12 +14714,13 @@ fn resolve_ipv6_link_identity(net_ns_id: u64, ifindex: u32) -> Option<(EthAddr, 
         return Some((cfg.our_mac, ll6));
     }
     if crate::veth::is_veth_ifindex(ifindex) {
-        let peer = crate::veth::resolve_veth_tx_peer(net_ns_id, ifindex)?;
+        let peer = crate::veth::resolve_veth_tx_peer_gen(net_ns_id, ifindex, expected_gen)?;
         let ll6 = Ipv6Addr::from_eui64(peer.src_mac)?;
         return Some((peer.src_mac, ll6));
     }
     if crate::tuntap::is_tuntap_ifindex(ifindex) {
-        let (mode, _, mac, _) = crate::tuntap::resolve_tuntap_tx(net_ns_id, ifindex)?;
+        let (mode, _, mac, _) =
+            crate::tuntap::resolve_tuntap_tx_gen(net_ns_id, ifindex, expected_gen)?;
         if mode != crate::tuntap::TunTapMode::Tap {
             return None;
         }
@@ -12812,13 +14728,17 @@ fn resolve_ipv6_link_identity(net_ns_id: u64, ifindex: u32) -> Option<(EthAddr, 
         return Some((mac, ll6));
     }
     if crate::bridge::is_bridge_ifindex(ifindex) {
-        let mac = crate::bridge::bridge_mac(net_ns_id, ifindex)?;
+        let mac = crate::bridge::bridge_mac_gen(net_ns_id, ifindex, expected_gen)?;
         let ll6 = Ipv6Addr::from_eui64(mac)?;
         return Some((mac, ll6));
     }
     if crate::vlan::is_vlan_ifindex(ifindex) {
-        let target = crate::vlan::resolve_vlan_tx(net_ns_id, ifindex)?;
-        let (parent_mac, _) = resolve_ipv6_link_identity(net_ns_id, target.parent_ifindex)?;
+        let target = crate::vlan::resolve_vlan_tx_gen(net_ns_id, ifindex, expected_gen)?;
+        let (parent_mac, _) = resolve_ipv6_link_identity_gen(
+            net_ns_id,
+            target.parent_ifindex,
+            Some(target.parent_link_gen),
+        )?;
         let mac = if target.mac == EthAddr::ZERO {
             parent_mac
         } else {
@@ -12858,6 +14778,7 @@ fn classify_eth_rx_pkttype(dst: EthAddr, local_mac: EthAddr) -> u8 {
 struct Ipv6VirtualHop {
     ns_id: u64,
     ifindex: u32,
+    link_gen: Option<u64>,
     /// `true`: transmit `frame` out `ifindex` (`eth0`, `tap`, `veth`, `bridge`, `vlan`).
     /// `false`: `frame` arrived on receiving veth `ifindex` (run XDP, bridge decision, local IPv6).
     egress: bool,
@@ -12869,48 +14790,98 @@ struct Ipv6VirtualHop {
 
 struct Ipv6VirtualHopQueue {
     hops: mm::AdmittedDeque<Ipv6VirtualHop>,
+    total_enqueued: usize,
 }
 
 impl Ipv6VirtualHopQueue {
     const fn new() -> Self {
         Self {
             hops: mm::AdmittedDeque::new(mm::HeapClass::SocketPayload),
+            total_enqueued: 0,
         }
     }
 
-    fn push(&mut self, hop: Ipv6VirtualHop) {
-        if hop.depth <= MAX_IPV6_FORWARD_DEPTH && self.hops.len() < MAX_IPV6_HOP_BUDGET {
-            let _ = self.hops.try_push_back(hop);
+    fn try_reserve(&mut self, additional: usize) -> Result<(), TxError> {
+        self.hops
+            .try_reserve(additional)
+            .map_err(|_| TxError::NoMemory)
+    }
+
+    fn push(&mut self, hop: Ipv6VirtualHop) -> Result<(), TxError> {
+        if hop.depth > MAX_IPV6_FORWARD_DEPTH || self.total_enqueued >= MAX_IPV6_HOP_BUDGET {
+            return Err(TxError::QueueFull);
         }
+        self.hops
+            .try_push_back(hop)
+            .map_err(|_| TxError::NoMemory)?;
+        self.total_enqueued += 1;
+        Ok(())
+    }
+
+    fn try_push(&mut self, hop: Ipv6VirtualHop) -> Result<(), TxError> {
+        self.push(hop)
     }
 
     fn pop(&mut self) -> Option<Ipv6VirtualHop> {
         self.hops.pop_front_retaining_capacity()
+    }
+
+    fn back(&self) -> Option<&Ipv6VirtualHop> {
+        self.hops.back()
+    }
+
+    fn len(&self) -> usize {
+        self.hops.len()
     }
 }
 
 /// Fan out an IPv6 Ethernet frame to `egress_ports` of a bridge: enqueue veth hops
 /// onto `out_hops` (so downstream bridges, VLANs, and replies iterate within the
 /// bounded hop queue) and deliver directly to TAP ports.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_ipv6_bridge_ports(
     ns_id: u64,
     egress_ports: &[u32],
+    egress_port_gens: &[u64],
     ip6_len: usize,
     frame_bytes: &[u8],
     vlan_id: Option<u16>,
     next_depth: u8,
     out_hops: &mut Ipv6VirtualHopQueue,
-) {
+) -> Result<(), TxError> {
     let outer_ethertype = if vlan_id.is_some() {
         crate::ethernet::ETHERTYPE_VLAN
     } else {
         ETHERTYPE_IPV6
     };
-    for &port in egress_ports {
+    let mut attempted = 0usize;
+    let mut succeeded = 0usize;
+    let mut first_err: Option<TxError> = None;
+    for (&port, &port_gen) in egress_ports.iter().zip(egress_port_gens.iter()) {
+        attempted += 1;
         if crate::veth::is_veth_ifindex(port) {
-            if let Some(peer) = crate::veth::resolve_veth_tx_peer(ns_id, port) {
-                if ip6_len <= peer.mtu as usize {
-                    if let Ok(copy) = WirePacket::try_copy_from_slice(frame_bytes) {
+            let Some(peer) = crate::veth::resolve_veth_tx_peer_gen(ns_id, port, Some(port_gen))
+            else {
+                first_err.get_or_insert(TxError::LinkDown);
+                continue;
+            };
+            if ip6_len > peer.mtu as usize {
+                crate::veth::record_veth_tx_drop(port);
+                first_err.get_or_insert(TxError::MessageTooLarge);
+                continue;
+            }
+            match WirePacket::try_copy_from_slice(frame_bytes) {
+                Ok(copy) => match out_hops.push(Ipv6VirtualHop {
+                    ns_id: peer.peer_ns_id,
+                    ifindex: peer.peer_ifindex,
+                    link_gen: Some(peer.peer_link_gen),
+                    egress: false,
+                    vlan_id,
+                    rx_mac: peer.peer_mac,
+                    depth: next_depth,
+                    frame: copy,
+                }) {
+                    Ok(()) => {
                         crate::packet_sock::tap_packet_frame(
                             ns_id,
                             port,
@@ -12923,31 +14894,60 @@ fn enqueue_ipv6_bridge_ports(
                             peer.peer_ifindex,
                             frame_bytes.len(),
                         );
-                        out_hops.push(Ipv6VirtualHop {
-                            ns_id: peer.peer_ns_id,
-                            ifindex: peer.peer_ifindex,
-                            egress: false,
-                            vlan_id,
-                            rx_mac: peer.peer_mac,
-                            depth: next_depth,
-                            frame: copy,
-                        });
+                        succeeded += 1;
                     }
+                    Err(err) => {
+                        crate::veth::record_veth_tx_drop(port);
+                        NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                        first_err.get_or_insert(err);
+                    }
+                },
+                Err(_) => {
+                    crate::veth::record_veth_tx_drop(port);
+                    NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                    first_err.get_or_insert(TxError::NoMemory);
                 }
             }
         } else if crate::tuntap::is_tuntap_ifindex(port) {
-            if crate::tuntap::enqueue_kernel_to_tuntap(ns_id, port, frame_bytes, outer_ethertype)
-                .is_ok()
-            {
-                crate::packet_sock::tap_packet_frame(
-                    ns_id,
-                    port,
-                    crate::packet_sock::ARPHRD_ETHER,
-                    crate::packet_sock::PACKET_OUTGOING,
-                    frame_bytes,
-                );
+            let Some((_, mtu, _, _)) =
+                crate::tuntap::resolve_tuntap_tx_gen(ns_id, port, Some(port_gen))
+            else {
+                first_err.get_or_insert(TxError::LinkDown);
+                continue;
+            };
+            if ip6_len > mtu as usize {
+                first_err.get_or_insert(TxError::MessageTooLarge);
+                continue;
             }
+            match crate::tuntap::enqueue_kernel_to_tuntap_gen(
+                ns_id,
+                port,
+                Some(port_gen),
+                frame_bytes,
+                outer_ethertype,
+            ) {
+                Ok(()) => {
+                    crate::packet_sock::tap_packet_frame(
+                        ns_id,
+                        port,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        frame_bytes,
+                    );
+                    succeeded += 1;
+                }
+                Err(e) => {
+                    first_err.get_or_insert(tuntap_err_to_tx_error(e));
+                }
+            }
+        } else {
+            first_err.get_or_insert(TxError::LinkDown);
         }
+    }
+    if attempted > 0 && succeeded == 0 {
+        Err(first_err.unwrap_or(TxError::QueueFull))
+    } else {
+        Ok(())
     }
 }
 
@@ -12961,6 +14961,7 @@ fn enqueue_ipv6_bridge_ports(
 fn forward_ipv6_via_bridge_step(
     ns_id: u64,
     in_port: u32,
+    in_port_gen: Option<u64>,
     eth_hdr: &EthHeader,
     ip6_bytes: &[u8],
     frame_bytes: &[u8],
@@ -12969,13 +14970,14 @@ fn forward_ipv6_via_bridge_step(
     depth: u8,
     out_hops: &mut Ipv6VirtualHopQueue,
 ) -> bool {
-    let Some(br_ifindex) = crate::bridge::bridge_master_of(ns_id, in_port) else {
+    let Some(br_ifindex) = crate::bridge::bridge_master_of_gen(ns_id, in_port, in_port_gen) else {
         return false;
     };
-    let Some(plan) = crate::bridge::bridge_forward_decision(
+    let Some(plan) = crate::bridge::bridge_forward_decision_with_gens(
         ns_id,
         br_ifindex,
-        Some(in_port),
+        None,
+        Some((in_port, in_port_gen)),
         eth_hdr.src,
         eth_hdr.dst,
         frame_bytes.len(),
@@ -12986,9 +14988,10 @@ fn forward_ipv6_via_bridge_step(
     if !plan.bridge_up || ip6_bytes.len() > plan.bridge_mtu as usize {
         return true;
     }
-    enqueue_ipv6_bridge_ports(
+    let _ = enqueue_ipv6_bridge_ports(
         ns_id,
         plan.egress_slice(),
+        plan.egress_gens_slice(),
         ip6_bytes.len(),
         frame_bytes,
         vlan_id,
@@ -12996,28 +14999,37 @@ fn forward_ipv6_via_bridge_step(
         out_hops,
     );
     if plan.deliver_local && vlan_id.is_none() {
-        if let Some(br_mac) = crate::bridge::bridge_mac(ns_id, br_ifindex) {
-            let res = process_ipv6_on_if(
+        if let Some(br_mac) =
+            crate::bridge::bridge_mac_gen(ns_id, br_ifindex, Some(plan.bridge_link_gen))
+        {
+            let res = process_ipv6_on_if_gen(
                 ip6_bytes,
                 eth_hdr,
                 br_mac,
                 rx_ingress_net_stats(),
                 NamespaceId::new(ns_id),
                 br_ifindex,
+                Some(plan.bridge_link_gen),
                 now_ms,
             );
             if let ProcessResult::Reply(reply) = res {
                 // Locally generated reply begins a fresh forwarding depth while
                 // remaining bounded by the shared `MAX_IPV6_HOP_BUDGET`.
-                out_hops.push(Ipv6VirtualHop {
-                    ns_id,
-                    ifindex: br_ifindex,
-                    egress: true,
-                    vlan_id: None,
-                    rx_mac: EthAddr::ZERO,
-                    depth: 0,
-                    frame: reply.frame,
-                });
+                if out_hops
+                    .push(Ipv6VirtualHop {
+                        ns_id,
+                        ifindex: br_ifindex,
+                        link_gen: Some(plan.bridge_link_gen),
+                        egress: true,
+                        vlan_id: None,
+                        rx_mac: EthAddr::ZERO,
+                        depth: 0,
+                        frame: reply.frame,
+                    })
+                    .is_err()
+                {
+                    NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -13026,9 +15038,11 @@ fn forward_ipv6_via_bridge_step(
 
 /// Forward an IPv6 Ethernet frame arriving on an enslaved bridge port and drain
 /// all resulting bounded virtual-interface hops (multi-bridge forwarding + replies).
+#[allow(clippy::too_many_arguments)]
 fn forward_ipv6_via_bridge(
     ns_id: u64,
     in_port: u32,
+    in_port_gen: Option<u64>,
     eth_hdr: &EthHeader,
     ip6_bytes: &[u8],
     frame_bytes: &[u8],
@@ -13039,6 +15053,7 @@ fn forward_ipv6_via_bridge(
     let bridged = forward_ipv6_via_bridge_step(
         ns_id,
         in_port,
+        in_port_gen,
         eth_hdr,
         ip6_bytes,
         frame_bytes,
@@ -13064,9 +15079,10 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
         };
         steps += 1;
         if hop.egress {
-            let _ = transmit_ipv6_eth_frame_step(
+            let _ = transmit_ipv6_eth_frame_step_gen(
                 hop.ns_id,
                 hop.ifindex,
+                hop.link_gen,
                 hop.frame,
                 now_ms,
                 hop.depth,
@@ -13074,6 +15090,12 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
                 false,
             );
             continue;
+        }
+
+        if let Some(expected_gen) = hop.link_gen {
+            if crate::ifindex_link_generation(hop.ns_id, hop.ifindex) != Some(expected_gen) {
+                continue;
+            }
         }
 
         // Ingress on a receiving veth peer (`hop.ifindex` in `hop.ns_id`).
@@ -13086,9 +15108,16 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
             continue;
         }
         let vid_opt = hop.vlan_id.or_else(|| parsed_tag.map(|t| t.vid));
-        let peer_vlan_idx_opt = vid_opt.and_then(|vid| {
-            crate::vlan::lookup_vlan_by_parent_and_vid(hop.ns_id, hop.ifindex, vid)
+        let peer_vlan_opt = vid_opt.and_then(|vid| {
+            crate::vlan::lookup_vlan_by_parent_and_vid_checked(
+                hop.ns_id,
+                hop.ifindex,
+                hop.link_gen,
+                vid,
+                None,
+            )
         });
+        let peer_vlan_idx_opt = peer_vlan_opt.map(|(idx, _)| idx);
 
         // Enforce ingress XDP on the receiving veth (and matching VLAN if present)
         // strictly BEFORE tapping, bridge-flooding, or local IPv6 delivery.
@@ -13096,9 +15125,10 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
             if hooks.has_active_xdp() {
                 let parent_verdict =
                     hooks.run_xdp_verdict(hop.ns_id, hop.ifindex, hop.frame.as_slice());
-                if handle_xdp_eth_verdict(
+                if handle_xdp_eth_verdict_gen(
                     NamespaceId(hop.ns_id),
                     hop.ifindex,
+                    hop.link_gen,
                     hop.rx_mac,
                     Ipv4Addr::UNSPECIFIED,
                     hop.frame.as_slice(),
@@ -13107,11 +15137,12 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
                 ) {
                     continue;
                 }
-                if let Some(pvi) = peer_vlan_idx_opt {
+                if let Some((pvi, pvg)) = peer_vlan_opt {
                     let vlan_verdict = hooks.run_xdp_verdict(hop.ns_id, pvi, hop.frame.as_slice());
-                    if handle_xdp_eth_verdict(
+                    if handle_xdp_eth_verdict_gen(
                         NamespaceId(hop.ns_id),
                         pvi,
+                        Some(pvg),
                         hop.rx_mac,
                         Ipv4Addr::UNSPECIFIED,
                         hop.frame.as_slice(),
@@ -13141,6 +15172,7 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
         let bridged = forward_ipv6_via_bridge_step(
             hop.ns_id,
             hop.ifindex,
+            hop.link_gen,
             &eth_hdr,
             ip6_bytes,
             hop.frame.as_slice(),
@@ -13150,64 +15182,99 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
             queue,
         );
 
-        if let Some(peer_vlan_idx) = peer_vlan_idx_opt {
-            let peer_mac = crate::vlan::resolve_vlan_tx(hop.ns_id, peer_vlan_idx)
-                .map(|v| v.mac)
-                .filter(|m| *m != EthAddr::ZERO)
-                .unwrap_or(hop.rx_mac);
+        if let Some((peer_vlan_idx, peer_vlan_gen)) = peer_vlan_opt {
+            let Some(vlan_tx) =
+                crate::vlan::resolve_vlan_tx_gen(hop.ns_id, peer_vlan_idx, Some(peer_vlan_gen))
+            else {
+                continue;
+            };
+            let peer_mac = if vlan_tx.mac != EthAddr::ZERO {
+                vlan_tx.mac
+            } else {
+                hop.rx_mac
+            };
             let vlan_pkttype = classify_eth_rx_pkttype(eth_hdr.dst, peer_mac);
             crate::vlan::record_vlan_rx(hop.ns_id, peer_vlan_idx, hop.frame.len());
-            crate::packet_sock::tap_packet_frame(
-                hop.ns_id,
-                peer_vlan_idx,
-                crate::packet_sock::ARPHRD_ETHER,
-                vlan_pkttype,
-                hop.frame.as_slice(),
-            );
-            let res = process_ipv6_on_if(
+            if crate::packet_sock::has_active_packet_sockets() {
+                if let Ok(untagged) = try_build_ethernet_frame_from_parts(
+                    eth_hdr.dst,
+                    eth_hdr.src,
+                    ETHERTYPE_IPV6,
+                    &[ip6_bytes],
+                ) {
+                    crate::packet_sock::tap_packet_frame(
+                        hop.ns_id,
+                        peer_vlan_idx,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        vlan_pkttype,
+                        untagged.as_slice(),
+                    );
+                }
+            }
+            let res = process_ipv6_on_if_gen(
                 ip6_bytes,
                 &eth_hdr,
                 peer_mac,
                 rx_ingress_net_stats(),
                 NamespaceId::new(hop.ns_id),
                 peer_vlan_idx,
+                Some(peer_vlan_gen),
                 now_ms,
             );
             if let ProcessResult::Reply(reply) = res {
                 // Locally generated reply begins a fresh forwarding depth while
                 // remaining bounded by the shared `MAX_IPV6_HOP_BUDGET`.
-                queue.push(Ipv6VirtualHop {
-                    ns_id: hop.ns_id,
-                    ifindex: peer_vlan_idx,
-                    egress: true,
-                    vlan_id: None,
-                    rx_mac: EthAddr::ZERO,
-                    depth: 0,
-                    frame: reply.frame,
-                });
+                if queue
+                    .push(Ipv6VirtualHop {
+                        ns_id: hop.ns_id,
+                        ifindex: peer_vlan_idx,
+                        link_gen: Some(peer_vlan_gen),
+                        egress: true,
+                        vlan_id: None,
+                        rx_mac: EthAddr::ZERO,
+                        depth: 0,
+                        frame: reply.frame,
+                    })
+                    .is_err()
+                {
+                    NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                }
             }
         } else if vid_opt.is_none() && !bridged {
-            let res = process_ipv6_on_if(
+            let res = process_ipv6_on_if_gen(
                 ip6_bytes,
                 &eth_hdr,
                 hop.rx_mac,
                 rx_ingress_net_stats(),
                 NamespaceId::new(hop.ns_id),
                 hop.ifindex,
+                hop.link_gen,
                 now_ms,
             );
             if let ProcessResult::Reply(reply) = res {
-                queue.push(Ipv6VirtualHop {
-                    ns_id: hop.ns_id,
-                    ifindex: hop.ifindex,
-                    egress: true,
-                    vlan_id: None,
-                    rx_mac: EthAddr::ZERO,
-                    depth: 0,
-                    frame: reply.frame,
-                });
+                if queue
+                    .push(Ipv6VirtualHop {
+                        ns_id: hop.ns_id,
+                        ifindex: hop.ifindex,
+                        link_gen: hop.link_gen,
+                        egress: true,
+                        vlan_id: None,
+                        rx_mac: EthAddr::ZERO,
+                        depth: 0,
+                        frame: reply.frame,
+                    })
+                    .is_err()
+                {
+                    NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
+    }
+    debug_assert_eq!(queue.len(), 0);
+    if queue.len() > 0 {
+        NET_RX_SOFTIRQ_STATS
+            .dropped
+            .fetch_add(queue.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -13216,6 +15283,29 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
 fn transmit_ipv6_eth_frame_step(
     net_ns_id: u64,
     ifindex: u32,
+    frame: WirePacket,
+    now_ms: u64,
+    depth: u8,
+    out_hops: &mut Ipv6VirtualHopQueue,
+    nft_checked: bool,
+) -> Result<(), TxError> {
+    transmit_ipv6_eth_frame_step_gen(
+        net_ns_id,
+        ifindex,
+        None,
+        frame,
+        now_ms,
+        depth,
+        out_hops,
+        nft_checked,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transmit_ipv6_eth_frame_step_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
     frame: WirePacket,
     now_ms: u64,
     depth: u8,
@@ -13257,6 +15347,9 @@ fn transmit_ipv6_eth_frame_step(
         }
     }
     if ifindex == crate::route::IFINDEX_ETH0 {
+        if expected_gen.is_some_and(|g| g != 0) {
+            return Err(TxError::LinkDown);
+        }
         if !crate::socket::netns_eth0_is_up(net_ns_id) {
             return Err(TxError::LinkDown);
         }
@@ -13381,22 +15474,24 @@ fn transmit_ipv6_eth_frame_step(
     }
     if crate::tuntap::is_tuntap_ifindex(ifindex) {
         let (mode, mtu, _, _) =
-            crate::tuntap::resolve_tuntap_tx(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
+            crate::tuntap::resolve_tuntap_tx_gen(net_ns_id, ifindex, expected_gen)
+                .ok_or(TxError::LinkDown)?;
         if mode != crate::tuntap::TunTapMode::Tap {
             return Err(TxError::LinkDown);
         }
         let (_eth_hdr, ip6_bytes) = crate::ethernet::parse_ethernet(frame.as_slice())
             .map_err(|_| TxError::InvalidBuffer)?;
         if ip6_bytes.len() > mtu as usize {
-            return Err(TxError::InvalidBuffer);
+            return Err(TxError::MessageTooLarge);
         }
-        crate::tuntap::enqueue_kernel_to_tuntap(
+        crate::tuntap::enqueue_kernel_to_tuntap_gen(
             net_ns_id,
             ifindex,
+            expected_gen,
             frame.as_slice(),
             ETHERTYPE_IPV6,
         )
-        .map_err(|_| TxError::QueueFull)?;
+        .map_err(tuntap_err_to_tx_error)?;
         crate::packet_sock::tap_packet_frame(
             net_ns_id,
             ifindex,
@@ -13407,38 +15502,51 @@ fn transmit_ipv6_eth_frame_step(
         return Ok(());
     }
     if crate::veth::is_veth_ifindex(ifindex) {
-        let peer =
-            crate::veth::resolve_veth_tx_peer(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
+        let peer = crate::veth::resolve_veth_tx_peer_gen(net_ns_id, ifindex, expected_gen)
+            .ok_or(TxError::LinkDown)?;
         let (_eth_hdr, ip6_bytes) = crate::ethernet::parse_ethernet(frame.as_slice())
             .map_err(|_| TxError::InvalidBuffer)?;
         if ip6_bytes.len() > peer.mtu as usize {
-            return Err(TxError::InvalidBuffer);
+            return Err(TxError::MessageTooLarge);
         }
-        crate::packet_sock::tap_packet_frame(
-            net_ns_id,
-            ifindex,
-            crate::packet_sock::ARPHRD_ETHER,
-            crate::packet_sock::PACKET_OUTGOING,
-            frame.as_slice(),
-        );
-        crate::veth::record_veth_transfer(ifindex, peer.peer_ifindex, frame.len());
-        out_hops.push(Ipv6VirtualHop {
+        let frame_len = frame.len();
+        match out_hops.push(Ipv6VirtualHop {
             ns_id: peer.peer_ns_id,
             ifindex: peer.peer_ifindex,
+            link_gen: Some(peer.peer_link_gen),
             egress: false,
             vlan_id: None,
             rx_mac: peer.peer_mac,
             depth: depth.saturating_add(1),
             frame,
-        });
-        return Ok(());
+        }) {
+            Ok(()) => {
+                if let Some(pushed) = out_hops.back() {
+                    crate::packet_sock::tap_packet_frame(
+                        net_ns_id,
+                        ifindex,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        pushed.frame.as_slice(),
+                    );
+                }
+                crate::veth::record_veth_transfer(ifindex, peer.peer_ifindex, frame_len);
+                return Ok(());
+            }
+            Err(err) => {
+                crate::veth::record_veth_tx_drop(ifindex);
+                NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
     }
     if crate::bridge::is_bridge_ifindex(ifindex) {
         let (eth_hdr, ip6_bytes) = crate::ethernet::parse_ethernet(frame.as_slice())
             .map_err(|_| TxError::InvalidBuffer)?;
-        let plan = crate::bridge::bridge_forward_decision(
+        let plan = crate::bridge::bridge_forward_decision_gen(
             net_ns_id,
             ifindex,
+            expected_gen,
             None,
             eth_hdr.src,
             eth_hdr.dst,
@@ -13450,8 +15558,18 @@ fn transmit_ipv6_eth_frame_step(
             return Err(TxError::LinkDown);
         }
         if ip6_bytes.len() > plan.bridge_mtu as usize {
-            return Err(TxError::InvalidBuffer);
+            return Err(TxError::MessageTooLarge);
         }
+        enqueue_ipv6_bridge_ports(
+            net_ns_id,
+            plan.egress_slice(),
+            plan.egress_gens_slice(),
+            ip6_bytes.len(),
+            frame.as_slice(),
+            None,
+            depth.saturating_add(1),
+            out_hops,
+        )?;
         crate::bridge::record_bridge_tx(net_ns_id, ifindex, frame.len());
         crate::packet_sock::tap_packet_frame(
             net_ns_id,
@@ -13460,23 +15578,15 @@ fn transmit_ipv6_eth_frame_step(
             crate::packet_sock::PACKET_OUTGOING,
             frame.as_slice(),
         );
-        enqueue_ipv6_bridge_ports(
-            net_ns_id,
-            plan.egress_slice(),
-            ip6_bytes.len(),
-            frame.as_slice(),
-            None,
-            depth.saturating_add(1),
-            out_hops,
-        );
         return Ok(());
     }
     if crate::vlan::is_vlan_ifindex(ifindex) {
-        let target = crate::vlan::resolve_vlan_tx(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
+        let target = crate::vlan::resolve_vlan_tx_gen(net_ns_id, ifindex, expected_gen)
+            .ok_or(TxError::LinkDown)?;
         let (eth_hdr, ip6_bytes) = crate::ethernet::parse_ethernet(frame.as_slice())
             .map_err(|_| TxError::InvalidBuffer)?;
         if ip6_bytes.len() > target.mtu as usize {
-            return Err(TxError::InvalidBuffer);
+            return Err(TxError::MessageTooLarge);
         }
         let tagged = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
             eth_hdr.dst,
@@ -13486,42 +15596,62 @@ fn transmit_ipv6_eth_frame_step(
             &[ip6_bytes],
         )
         .map_err(|_| TxError::NoMemory)?;
-        crate::packet_sock::tap_packet_frame(
-            net_ns_id,
-            target.vlan_ifindex,
-            crate::packet_sock::ARPHRD_ETHER,
-            crate::packet_sock::PACKET_OUTGOING,
-            tagged.as_slice(),
-        );
-        crate::vlan::record_vlan_tx(net_ns_id, target.vlan_ifindex, tagged.len());
+        let tagged_len = tagged.len();
         if target.parent_ifindex == crate::route::IFINDEX_ETH0 {
-            return transmit_ipv6_eth_frame_step(
+            let tap_copy = crate::packet_sock::has_active_packet_sockets()
+                .then(|| WirePacket::try_copy_from_slice(frame.as_slice()).ok())
+                .flatten();
+            transmit_ipv6_eth_frame_step_gen(
                 net_ns_id,
                 crate::route::IFINDEX_ETH0,
+                Some(target.parent_link_gen),
                 tagged,
                 now_ms,
                 depth,
                 out_hops,
                 true,
-            );
+            )?;
+            crate::vlan::record_vlan_tx(net_ns_id, target.vlan_ifindex, tagged_len);
+            if let Some(tap) = tap_copy {
+                crate::packet_sock::tap_packet_frame(
+                    net_ns_id,
+                    target.vlan_ifindex,
+                    crate::packet_sock::ARPHRD_ETHER,
+                    crate::packet_sock::PACKET_OUTGOING,
+                    tap.as_slice(),
+                );
+            }
+            return Ok(());
         }
         if crate::tuntap::is_tuntap_ifindex(target.parent_ifindex) {
-            let (mode, parent_mtu, _, _) =
-                crate::tuntap::resolve_tuntap_tx(net_ns_id, target.parent_ifindex)
-                    .ok_or(TxError::LinkDown)?;
+            let (mode, parent_mtu, _, _) = crate::tuntap::resolve_tuntap_tx_gen(
+                net_ns_id,
+                target.parent_ifindex,
+                Some(target.parent_link_gen),
+            )
+            .ok_or(TxError::LinkDown)?;
             if mode != crate::tuntap::TunTapMode::Tap {
                 return Err(TxError::LinkDown);
             }
             if ip6_bytes.len() > parent_mtu as usize {
-                return Err(TxError::InvalidBuffer);
+                return Err(TxError::MessageTooLarge);
             }
-            crate::tuntap::enqueue_kernel_to_tuntap(
+            crate::tuntap::enqueue_kernel_to_tuntap_gen(
                 net_ns_id,
                 target.parent_ifindex,
+                Some(target.parent_link_gen),
                 tagged.as_slice(),
                 crate::ethernet::ETHERTYPE_VLAN,
             )
-            .map_err(|_| TxError::QueueFull)?;
+            .map_err(tuntap_err_to_tx_error)?;
+            crate::vlan::record_vlan_tx(net_ns_id, target.vlan_ifindex, tagged_len);
+            crate::packet_sock::tap_packet_frame(
+                net_ns_id,
+                target.vlan_ifindex,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                frame.as_slice(),
+            );
             crate::packet_sock::tap_packet_frame(
                 net_ns_id,
                 target.parent_ifindex,
@@ -13532,26 +15662,47 @@ fn transmit_ipv6_eth_frame_step(
             return Ok(());
         }
         if crate::veth::is_veth_ifindex(target.parent_ifindex) {
-            let peer = crate::veth::resolve_veth_tx_peer(net_ns_id, target.parent_ifindex)
-                .ok_or(TxError::LinkDown)?;
-            if ip6_bytes.len() > peer.mtu as usize {
-                return Err(TxError::InvalidBuffer);
-            }
-            crate::veth::record_veth_transfer(
+            let peer = crate::veth::resolve_veth_tx_peer_gen(
+                net_ns_id,
                 target.parent_ifindex,
-                peer.peer_ifindex,
-                tagged.len(),
-            );
-            out_hops.push(Ipv6VirtualHop {
+                Some(target.parent_link_gen),
+            )
+            .ok_or(TxError::LinkDown)?;
+            if ip6_bytes.len() > peer.mtu as usize {
+                return Err(TxError::MessageTooLarge);
+            }
+            match out_hops.push(Ipv6VirtualHop {
                 ns_id: peer.peer_ns_id,
                 ifindex: peer.peer_ifindex,
+                link_gen: Some(peer.peer_link_gen),
                 egress: false,
                 vlan_id: Some(target.vlan_id),
                 rx_mac: peer.peer_mac,
                 depth: depth.saturating_add(1),
                 frame: tagged,
-            });
-            return Ok(());
+            }) {
+                Ok(()) => {
+                    crate::packet_sock::tap_packet_frame(
+                        net_ns_id,
+                        target.vlan_ifindex,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        frame.as_slice(),
+                    );
+                    crate::vlan::record_vlan_tx(net_ns_id, target.vlan_ifindex, tagged_len);
+                    crate::veth::record_veth_transfer(
+                        target.parent_ifindex,
+                        peer.peer_ifindex,
+                        tagged_len,
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    crate::veth::record_veth_tx_drop(target.parent_ifindex);
+                    NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
         }
     }
     Err(TxError::LinkDown)
@@ -13565,8 +15716,27 @@ fn transmit_ipv6_eth_frame_on_if(
     frame: WirePacket,
     now_ms: u64,
 ) -> Result<(), TxError> {
+    transmit_ipv6_eth_frame_on_if_gen(net_ns_id, ifindex, None, frame, now_ms)
+}
+
+fn transmit_ipv6_eth_frame_on_if_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+    frame: WirePacket,
+    now_ms: u64,
+) -> Result<(), TxError> {
     let mut queue = Ipv6VirtualHopQueue::new();
-    let res = transmit_ipv6_eth_frame_step(net_ns_id, ifindex, frame, now_ms, 0, &mut queue, false);
+    let res = transmit_ipv6_eth_frame_step_gen(
+        net_ns_id,
+        ifindex,
+        expected_gen,
+        frame,
+        now_ms,
+        0,
+        &mut queue,
+        false,
+    );
     drain_ipv6_virtual_hops(&mut queue, now_ms);
     res
 }
@@ -13580,13 +15750,15 @@ static MLD_STATE_CHANGE_EMIT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 fn emit_current_mld_state_change(
     net_ns_id: u64,
     ifindex: u32,
+    link_gen: u64,
     group: Ipv6Addr,
     is_leave: bool,
     now_ms: u64,
 ) {
     let _emit_guard = MLD_STATE_CHANGE_EMIT_LOCK.lock();
-    if crate::mld::mld_state_change_still_current(net_ns_id, ifindex, group, is_leave) {
-        emit_single_mld_state_change(net_ns_id, ifindex, group, is_leave, now_ms);
+    if crate::mld::mld_state_change_still_current_gen(net_ns_id, ifindex, link_gen, group, is_leave)
+    {
+        emit_single_mld_state_change(net_ns_id, ifindex, Some(link_gen), group, is_leave, now_ms);
     }
 }
 
@@ -13597,6 +15769,7 @@ pub fn poll_mld_timers(now_ms: u64) {
     let mut due_sc = [crate::mld::PendingMldStateChange {
         net_ns_id: 0,
         ifindex: 0,
+        link_gen: 0,
         group: Ipv6Addr::UNSPECIFIED,
         is_leave: false,
     }; 16];
@@ -13606,7 +15779,14 @@ pub fn poll_mld_timers(now_ms: u64) {
             break;
         }
         for sc in due_sc.iter().take(n_sc) {
-            emit_current_mld_state_change(sc.net_ns_id, sc.ifindex, sc.group, sc.is_leave, now_ms);
+            emit_current_mld_state_change(
+                sc.net_ns_id,
+                sc.ifindex,
+                sc.link_gen,
+                sc.group,
+                sc.is_leave,
+                now_ms,
+            );
         }
         if n_sc < due_sc.len() {
             break;
@@ -13617,7 +15797,10 @@ pub fn poll_mld_timers(now_ms: u64) {
         let Some(item) = crate::mld::drain_next_due_mld_report(now_ms) else {
             break;
         };
-        let Some((our_mac, ll6)) = resolve_ipv6_link_identity(item.net_ns_id, item.ifindex) else {
+        let expected_gen = Some(item.link_gen);
+        let Some((our_mac, ll6)) =
+            resolve_ipv6_link_identity_gen(item.net_ns_id, item.ifindex, expected_gen)
+        else {
             continue;
         };
         let mut groups = [Ipv6Addr::UNSPECIFIED; 32];
@@ -13648,7 +15831,13 @@ pub fn poll_mld_timers(now_ms: u64) {
                     crate::mld::IPV6_ALL_MLD_V2_ROUTERS,
                     rep.as_slice(),
                 ) {
-                    transmit_mld_frame_on_if(item.net_ns_id, item.ifindex, frame, now_ms);
+                    transmit_mld_frame_on_if_gen(
+                        item.net_ns_id,
+                        item.ifindex,
+                        expected_gen,
+                        frame,
+                        now_ms,
+                    );
                 }
             }
             continue;
@@ -13667,14 +15856,26 @@ pub fn poll_mld_timers(now_ms: u64) {
                         crate::mld::IPV6_ALL_MLD_V2_ROUTERS,
                         rep.as_slice(),
                     ) {
-                        transmit_mld_frame_on_if(item.net_ns_id, item.ifindex, frame, now_ms);
+                        transmit_mld_frame_on_if_gen(
+                            item.net_ns_id,
+                            item.ifindex,
+                            expected_gen,
+                            frame,
+                            now_ms,
+                        );
                     }
                 }
             } else {
                 for &g in &groups[..count] {
                     let rep = crate::mld::build_mld_v1_report(ll6, g);
                     if let Some(frame) = build_mld_eth_ipv6_frame(our_mac, ll6, g, &rep) {
-                        transmit_mld_frame_on_if(item.net_ns_id, item.ifindex, frame, now_ms);
+                        transmit_mld_frame_on_if_gen(
+                            item.net_ns_id,
+                            item.ifindex,
+                            expected_gen,
+                            frame,
+                            now_ms,
+                        );
                     }
                 }
             }
@@ -13699,10 +15900,20 @@ pub fn poll_mld_timers(now_ms: u64) {
 
 /// Best-effort transmit of a pre-built MLD Ethernet+IPv6 frame out `ifindex`.
 fn transmit_mld_frame_on_if(net_ns_id: u64, ifindex: u32, frame: WirePacket, now_ms: u64) {
+    transmit_mld_frame_on_if_gen(net_ns_id, ifindex, None, frame, now_ms);
+}
+
+fn transmit_mld_frame_on_if_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+    frame: WirePacket,
+    now_ms: u64,
+) {
     if ifindex == crate::route::IFINDEX_LO {
         return;
     }
-    let _ = transmit_ipv6_eth_frame_on_if(net_ns_id, ifindex, frame, now_ms);
+    let _ = transmit_ipv6_eth_frame_on_if_gen(net_ns_id, ifindex, expected_gen, frame, now_ms);
 }
 
 /// Transmit a unicast IPv6 TCP segment out `ifindex` (`eth0`, `veth`, `tap`,
@@ -13711,6 +15922,33 @@ fn transmit_mld_frame_on_if(net_ns_id: u64, ifindex: u32, frame: WirePacket, now
 pub fn transmit_ipv6_unicast_tcp(
     net_ns_id: u64,
     ifindex: u32,
+    dst_mac: EthAddr,
+    src_ip6: Ipv6Addr,
+    dst_ip6: Ipv6Addr,
+    hop_limit: u8,
+    traffic_class: u8,
+    tcp_pkt: &[u8],
+) -> Result<(), TxError> {
+    transmit_ipv6_unicast_tcp_gen(
+        net_ns_id,
+        ifindex,
+        None,
+        dst_mac,
+        src_ip6,
+        dst_ip6,
+        hop_limit,
+        traffic_class,
+        tcp_pkt,
+    )
+}
+
+/// Transmit a unicast IPv6 TCP segment out `ifindex`, verifying `expected_gen`
+/// under the destination link registry lock before emitting the frame.
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_ipv6_unicast_tcp_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
     dst_mac: EthAddr,
     src_ip6: Ipv6Addr,
     dst_ip6: Ipv6Addr,
@@ -13728,7 +15966,8 @@ pub fn transmit_ipv6_unicast_tcp(
     {
         return Err(TxError::InvalidBuffer);
     }
-    let (src_mac, _) = resolve_ipv6_link_identity(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
+    let (src_mac, _) = resolve_ipv6_link_identity_gen(net_ns_id, ifindex, expected_gen)
+        .ok_or(TxError::LinkDown)?;
     let ip6_hdr = build_ipv6_header(
         src_ip6,
         dst_ip6,
@@ -13742,7 +15981,7 @@ pub fn transmit_ipv6_unicast_tcp(
         try_build_ethernet_frame_from_parts(dst_mac, src_mac, ETHERTYPE_IPV6, &[&ip6_hdr, tcp_pkt])
             .map_err(|_| TxError::NoMemory)?;
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-    transmit_ipv6_eth_frame_on_if(net_ns_id, ifindex, frame, now_ms)
+    transmit_ipv6_eth_frame_on_if_gen(net_ns_id, ifindex, expected_gen, frame, now_ms)
 }
 
 /// Transmit an IPv6 multicast UDP datagram on the selected outgoing link `ifindex`
@@ -13862,6 +16101,7 @@ pub fn transmit_ipv6_multicast_udp_gso(
 fn emit_single_mld_state_change(
     net_ns_id: u64,
     ifindex: u32,
+    expected_gen: Option<u64>,
     group: Ipv6Addr,
     is_leave: bool,
     now_ms: u64,
@@ -13873,7 +16113,8 @@ fn emit_single_mld_state_change(
     {
         return;
     }
-    let Some((our_mac, src_ll6)) = resolve_ipv6_link_identity(net_ns_id, ifindex) else {
+    let Some((our_mac, src_ll6)) = resolve_ipv6_link_identity_gen(net_ns_id, ifindex, expected_gen)
+    else {
         return;
     };
     let frame = if crate::mld::is_mld_v1_compat(net_ns_id, ifindex, now_ms) {
@@ -13903,13 +16144,20 @@ fn emit_single_mld_state_change(
         )
     };
     if let Some(frame) = frame {
-        transmit_mld_frame_on_if(net_ns_id, ifindex, frame, now_ms);
+        transmit_mld_frame_on_if_gen(net_ns_id, ifindex, expected_gen, frame, now_ms);
     }
 }
 
-/// Best-effort transmit of an unsolicited MLD state-change report on `(net_ns_id, ifindex)`
-/// plus scheduling the remaining RFC 3810 §6.1 Robustness Variable retransmissions.
-pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_leave: bool) {
+/// Best-effort transmit of an unsolicited MLD state-change report on
+/// `(net_ns_id, ifindex)` bound to the exact link instance `link_gen`, plus
+/// scheduling the remaining RFC 3810 §6.1 Robustness Variable retransmissions.
+pub fn transmit_mld_report_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    link_gen: u64,
+    group: Ipv6Addr,
+    is_leave: bool,
+) {
     if ifindex == crate::route::IFINDEX_LO
         || !group.is_multicast()
         || group == Ipv6Addr::ALL_NODES_LINK_LOCAL
@@ -13918,13 +16166,24 @@ pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_lea
         return;
     }
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-    // Atomically verify this state-change announcement has not been superseded
-    // by a newer join/leave transition and arm its RFC 3810 §6.1 retransmission
-    // under the membership lock before transmitting.
-    if !crate::mld::begin_mld_state_change_announce(net_ns_id, ifindex, group, is_leave, now_ms) {
+    // Atomically verify this state-change announcement still matches both the
+    // original link instance and current membership state, and arm its RFC 3810
+    // §6.1 retransmission under the membership lock before transmitting.
+    if !crate::mld::begin_mld_state_change_announce_gen(
+        net_ns_id, ifindex, link_gen, group, is_leave, now_ms,
+    ) {
         return;
     }
-    emit_current_mld_state_change(net_ns_id, ifindex, group, is_leave, now_ms);
+    emit_current_mld_state_change(net_ns_id, ifindex, link_gen, group, is_leave, now_ms);
+}
+
+/// Best-effort transmit of an unsolicited MLD state-change report on `(net_ns_id, ifindex)`
+/// plus scheduling the remaining RFC 3810 §6.1 Robustness Variable retransmissions.
+pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_leave: bool) {
+    let Some(link_gen) = crate::ifindex_link_generation(net_ns_id, ifindex) else {
+        return;
+    };
+    transmit_mld_report_gen(net_ns_id, ifindex, link_gen, group, is_leave);
 }
 
 /// Compatibility wrapper forwarding to [`transmit_mld_report`] on `eth0`.
@@ -13977,14 +16236,15 @@ pub fn inject_tuntap_ipv4(ns_id: u64, in_ifindex: u32, ip_bytes: &[u8]) -> Resul
         VethHop {
             dst_ns_id: ns_id,
             in_ifindex,
+            link_gen: crate::ifindex_link_generation(ns_id, in_ifindex),
             src_mac: EthAddr::ZERO,
             dst_mac: EthAddr::ZERO,
             vlan_id: None,
+            depth: 0,
             ip_pkt,
         },
         now_ms,
-    );
-    Ok(())
+    )
 }
 
 /// Inject a Layer-2 Ethernet frame written by userspace to a TAP device into `ns_id`.
@@ -14001,18 +16261,19 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
             return Err(TxError::InvalidBuffer);
         }
         let ip_pkt = WirePacket::try_copy_from_slice(eth_payload).map_err(|_| TxError::NoMemory)?;
-        deliver_veth_chain(
+        return deliver_veth_chain(
             VethHop {
                 dst_ns_id: ns_id,
                 in_ifindex,
+                link_gen: crate::ifindex_link_generation(ns_id, in_ifindex),
                 src_mac: eth_hdr.src,
                 dst_mac: eth_hdr.dst,
                 vlan_id: vlan_tag.map(|t| t.vid),
+                depth: 0,
                 ip_pkt,
             },
             now_ms,
         );
-        return Ok(());
     }
 
     if eth_hdr.ethertype == ETHERTYPE_IPV6 {
@@ -14023,29 +16284,35 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
         if ip6_hdr.src.is_loopback() || ip6_hdr.dst.is_loopback() {
             return Ok(());
         }
-        let br_master = crate::bridge::bridge_master_of(ns_id, in_ifindex);
-        let (rx_ifindex, matched_vlan) = if let Some(tag) = vlan_tag {
-            if let Some(vlan_idx) =
-                crate::vlan::lookup_vlan_by_parent_and_vid(ns_id, in_ifindex, tag.vid)
-            {
-                (vlan_idx, true)
+        let in_port_gen = crate::ifindex_link_generation(ns_id, in_ifindex);
+        let br_master = crate::bridge::bridge_master_of_gen(ns_id, in_ifindex, in_port_gen);
+        let (rx_ifindex, rx_link_gen, matched_vlan) = if let Some(tag) = vlan_tag {
+            if let Some((vlan_idx, vlan_gen)) = crate::vlan::lookup_vlan_by_parent_and_vid_checked(
+                ns_id,
+                in_ifindex,
+                in_port_gen,
+                tag.vid,
+                None,
+            ) {
+                (vlan_idx, Some(vlan_gen), true)
             } else if br_master.is_some() {
-                (in_ifindex, false)
+                (in_ifindex, in_port_gen, false)
             } else {
                 return Ok(());
             }
         } else {
-            (in_ifindex, false)
+            (in_ifindex, in_port_gen, false)
         };
         if let Some(hooks) = crate::socket::bpf_net_hooks() {
             if hooks.has_active_xdp() {
-                let tap_mac = resolve_ipv6_link_identity(ns_id, rx_ifindex)
+                let tap_mac = resolve_ipv6_link_identity_gen(ns_id, rx_ifindex, rx_link_gen)
                     .map(|(m, _)| m)
                     .unwrap_or(eth_hdr.dst);
                 let parent_verdict = hooks.run_xdp_verdict(ns_id, in_ifindex, frame);
-                if handle_xdp_eth_verdict(
+                if handle_xdp_eth_verdict_gen(
                     NamespaceId::new(ns_id),
                     in_ifindex,
+                    in_port_gen,
                     tap_mac,
                     Ipv4Addr::UNSPECIFIED,
                     frame,
@@ -14056,9 +16323,10 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
                 }
                 if matched_vlan {
                     let vlan_verdict = hooks.run_xdp_verdict(ns_id, rx_ifindex, frame);
-                    if handle_xdp_eth_verdict(
+                    if handle_xdp_eth_verdict_gen(
                         NamespaceId::new(ns_id),
                         rx_ifindex,
+                        rx_link_gen,
                         tap_mac,
                         Ipv4Addr::UNSPECIFIED,
                         frame,
@@ -14080,16 +16348,11 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
         } else {
             crate::packet_sock::PACKET_HOST
         };
-        crate::packet_sock::tap_packet_frame(
-            ns_id,
-            rx_ifindex,
-            crate::packet_sock::ARPHRD_ETHER,
-            pkttype,
-            frame,
-        );
+        tap_packet_frame_logical(ns_id, rx_ifindex, pkttype, &eth_hdr, eth_payload, frame);
         let bridged = forward_ipv6_via_bridge(
             ns_id,
             in_ifindex,
+            in_port_gen,
             &eth_hdr,
             eth_payload,
             frame,
@@ -14105,18 +16368,27 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
             !bridged
         };
         if deliver_local {
-            if let Some((our_mac, _)) = resolve_ipv6_link_identity(ns_id, rx_ifindex) {
-                let res = process_ipv6_on_if(
+            if let Some((our_mac, _)) =
+                resolve_ipv6_link_identity_gen(ns_id, rx_ifindex, rx_link_gen)
+            {
+                let res = process_ipv6_on_if_gen(
                     eth_payload,
                     &eth_hdr,
                     our_mac,
                     rx_ingress_net_stats(),
                     NamespaceId::new(ns_id),
                     rx_ifindex,
+                    rx_link_gen,
                     now_ms,
                 );
                 if let ProcessResult::Reply(reply) = res {
-                    let _ = transmit_ipv6_eth_frame_on_if(ns_id, rx_ifindex, reply.frame, now_ms);
+                    let _ = transmit_ipv6_eth_frame_on_if_gen(
+                        ns_id,
+                        rx_ifindex,
+                        rx_link_gen,
+                        reply.frame,
+                        now_ms,
+                    );
                 }
             }
         }
@@ -14157,13 +16429,7 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
     } else {
         in_ifindex
     };
-    crate::packet_sock::tap_packet_frame(
-        ns_id,
-        tap_ifindex,
-        crate::packet_sock::ARPHRD_ETHER,
-        pkttype,
-        frame,
-    );
+    tap_packet_frame_logical(ns_id, tap_ifindex, pkttype, &eth_hdr, eth_payload, frame);
     if let Some(br_ifindex) = br_master {
         if let Some(plan) = crate::bridge::bridge_forward_decision(
             ns_id,
@@ -14177,8 +16443,18 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
             if plan.bridge_up
                 && frame.len() <= ETH_HEADER_SIZE + vlan_overhead + plan.bridge_mtu as usize
             {
-                for &port in plan.egress_slice() {
-                    deliver_raw_l2_out_port(ns_id, port, frame, outer_ethertype);
+                for (&port, &port_gen) in plan
+                    .egress_slice()
+                    .iter()
+                    .zip(plan.egress_gens_slice().iter())
+                {
+                    let _ = deliver_raw_l2_out_port(
+                        ns_id,
+                        port,
+                        Some(port_gen),
+                        frame,
+                        outer_ethertype,
+                    );
                 }
             }
         }
@@ -14187,7 +16463,13 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
 }
 
 /// Forward a raw L2 Ethernet frame (any EtherType) out one virtual port (`veth` or `TAP`).
-fn deliver_raw_l2_out_port(ns_id: u64, port_ifindex: u32, frame: &[u8], ethertype: u16) {
+fn deliver_raw_l2_out_port(
+    ns_id: u64,
+    port_ifindex: u32,
+    port_gen: Option<u64>,
+    frame: &[u8],
+    ethertype: u16,
+) -> Result<(), TxError> {
     let vlan_overhead = if ethertype == crate::ethernet::ETHERTYPE_VLAN
         || (frame.len() >= ETH_HEADER_SIZE
             && u16::from_be_bytes([frame[12], frame[13]]) == crate::ethernet::ETHERTYPE_VLAN)
@@ -14197,40 +16479,65 @@ fn deliver_raw_l2_out_port(ns_id: u64, port_ifindex: u32, frame: &[u8], ethertyp
         0
     };
     if crate::veth::is_veth_ifindex(port_ifindex) {
-        if let Some(peer) = crate::veth::resolve_veth_tx_peer(ns_id, port_ifindex) {
-            if frame.len() <= ETH_HEADER_SIZE + vlan_overhead + peer.mtu as usize {
-                crate::packet_sock::tap_packet_frame(
-                    ns_id,
-                    port_ifindex,
-                    crate::packet_sock::ARPHRD_ETHER,
-                    crate::packet_sock::PACKET_OUTGOING,
-                    frame,
-                );
-                crate::veth::record_veth_transfer(peer.src_ifindex, peer.peer_ifindex, frame.len());
-                let pkttype = if frame.len() >= 6 && frame[0..6] == EthAddr::BROADCAST.0 {
-                    crate::packet_sock::PACKET_BROADCAST
-                } else {
-                    crate::packet_sock::PACKET_HOST
-                };
-                crate::packet_sock::tap_packet_frame(
-                    peer.peer_ns_id,
-                    peer.peer_ifindex,
-                    crate::packet_sock::ARPHRD_ETHER,
-                    pkttype,
-                    frame,
-                );
-            }
+        let peer = crate::veth::resolve_veth_tx_peer_gen(ns_id, port_ifindex, port_gen)
+            .ok_or(TxError::LinkDown)?;
+        if frame.len() > ETH_HEADER_SIZE + vlan_overhead + peer.mtu as usize {
+            crate::veth::record_veth_tx_drop(peer.src_ifindex);
+            return Err(TxError::MessageTooLarge);
         }
+        crate::packet_sock::tap_packet_frame(
+            ns_id,
+            port_ifindex,
+            crate::packet_sock::ARPHRD_ETHER,
+            crate::packet_sock::PACKET_OUTGOING,
+            frame,
+        );
+        crate::veth::record_veth_transfer(peer.src_ifindex, peer.peer_ifindex, frame.len());
+        let pkttype = if frame.len() >= 6 && frame[0..6] == EthAddr::BROADCAST.0 {
+            crate::packet_sock::PACKET_BROADCAST
+        } else {
+            crate::packet_sock::PACKET_HOST
+        };
+        crate::packet_sock::tap_packet_frame(
+            peer.peer_ns_id,
+            peer.peer_ifindex,
+            crate::packet_sock::ARPHRD_ETHER,
+            pkttype,
+            frame,
+        );
+        Ok(())
     } else if crate::tuntap::is_tuntap_ifindex(port_ifindex) {
-        if crate::tuntap::enqueue_kernel_to_tuntap(ns_id, port_ifindex, frame, ethertype).is_ok() {
-            crate::packet_sock::tap_packet_frame(
-                ns_id,
-                port_ifindex,
-                crate::packet_sock::ARPHRD_ETHER,
-                crate::packet_sock::PACKET_OUTGOING,
-                frame,
-            );
+        let (mode, mtu, _, _) = crate::tuntap::resolve_tuntap_tx_gen(ns_id, port_ifindex, port_gen)
+            .ok_or(TxError::LinkDown)?;
+        if mode != crate::tuntap::TunTapMode::Tap {
+            return Err(TxError::LinkDown);
         }
+        let vlan_overhead = if ethertype == crate::ethernet::ETHERTYPE_VLAN {
+            crate::ethernet::ETH_VLAN_TAG_LEN
+        } else {
+            0
+        };
+        if frame.len() > ETH_HEADER_SIZE + vlan_overhead + mtu as usize {
+            return Err(TxError::MessageTooLarge);
+        }
+        crate::tuntap::enqueue_kernel_to_tuntap_gen(
+            ns_id,
+            port_ifindex,
+            port_gen,
+            frame,
+            ethertype,
+        )
+        .map_err(tuntap_err_to_tx_error)?;
+        crate::packet_sock::tap_packet_frame(
+            ns_id,
+            port_ifindex,
+            crate::packet_sock::ARPHRD_ETHER,
+            crate::packet_sock::PACKET_OUTGOING,
+            frame,
+        );
+        Ok(())
+    } else {
+        Err(TxError::LinkDown)
     }
 }
 
@@ -14289,8 +16596,11 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
             crate::tuntap::resolve_tuntap_tx(ns_id, ifindex).ok_or(TxError::LinkDown)?;
         match mode {
             crate::tuntap::TunTapMode::Tun => {
-                if frame.is_empty() || frame.len() > mtu as usize {
+                if frame.is_empty() {
                     return Err(TxError::InvalidBuffer);
+                }
+                if frame.len() > mtu as usize {
+                    return Err(TxError::MessageTooLarge);
                 }
                 let ethertype = match frame[0] >> 4 {
                     4 => ETHERTYPE_IPV4,
@@ -14307,7 +16617,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                         ip_pkt.as_slice(),
                         ethertype,
                     )
-                    .map_err(|_| TxError::NoBuffers)?;
+                    .map_err(tuntap_err_to_tx_error)?;
                     crate::packet_sock::tap_packet_ipv4(
                         ns_id,
                         ifindex,
@@ -14319,7 +16629,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                     );
                 } else {
                     crate::tuntap::enqueue_kernel_to_tuntap(ns_id, ifindex, frame, ethertype)
-                        .map_err(|_| TxError::NoBuffers)?;
+                        .map_err(tuntap_err_to_tx_error)?;
                 }
                 return Ok(());
             }
@@ -14332,7 +16642,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                     0
                 };
                 if frame.len() > ETH_HEADER_SIZE + vlan_overhead + mtu as usize {
-                    return Err(TxError::InvalidBuffer);
+                    return Err(TxError::MessageTooLarge);
                 }
                 let outer_et = if vlan_tag.is_some() {
                     crate::ethernet::ETHERTYPE_VLAN
@@ -14357,7 +16667,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                         out_frame.as_slice(),
                         outer_et,
                     )
-                    .map_err(|_| TxError::NoBuffers)?;
+                    .map_err(tuntap_err_to_tx_error)?;
                     crate::packet_sock::tap_packet_frame(
                         ns_id,
                         ifindex,
@@ -14367,7 +16677,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                     );
                 } else {
                     crate::tuntap::enqueue_kernel_to_tuntap(ns_id, ifindex, frame, outer_et)
-                        .map_err(|_| TxError::NoBuffers)?;
+                        .map_err(tuntap_err_to_tx_error)?;
                     crate::packet_sock::tap_packet_frame(
                         ns_id,
                         ifindex,
@@ -14407,24 +16717,32 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                 true,
                 now_ms,
             )?;
-            crate::packet_sock::tap_packet_frame(
-                ns_id,
-                crate::route::IFINDEX_LO,
-                crate::packet_sock::ARPHRD_LOOPBACK,
-                crate::packet_sock::PACKET_OUTGOING,
-                frame,
-            );
-            deliver_veth_chain(
-                VethHop {
-                    dst_ns_id: ns_id,
-                    in_ifindex: crate::route::IFINDEX_LO,
-                    src_mac: eth_hdr.src,
-                    dst_mac: eth_hdr.dst,
-                    vlan_id: None,
-                    ip_pkt,
-                },
-                now_ms,
-            );
+            let mut queue = VirtualHopQueue::new();
+            match queue.push(VethHop {
+                dst_ns_id: ns_id,
+                in_ifindex: crate::route::IFINDEX_LO,
+                link_gen: None,
+                src_mac: eth_hdr.src,
+                dst_mac: eth_hdr.dst,
+                vlan_id: None,
+                depth: 0,
+                ip_pkt,
+            }) {
+                Ok(()) => {
+                    crate::packet_sock::tap_packet_frame(
+                        ns_id,
+                        crate::route::IFINDEX_LO,
+                        crate::packet_sock::ARPHRD_LOOPBACK,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        frame,
+                    );
+                    deliver_veth_chain_queue(&mut queue, now_ms);
+                }
+                Err(err) => {
+                    NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
         } else {
             crate::packet_sock::tap_packet_frame(
                 ns_id,
@@ -14447,7 +16765,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
     if crate::veth::is_veth_ifindex(ifindex) {
         let peer = crate::veth::resolve_veth_tx_peer(ns_id, ifindex).ok_or(TxError::LinkDown)?;
         if frame.len() > ETH_HEADER_SIZE + vlan_overhead + peer.mtu as usize {
-            return Err(TxError::InvalidBuffer);
+            return Err(TxError::MessageTooLarge);
         }
         if eth_hdr.ethertype == ETHERTYPE_IPV4 {
             let ip_pkt = filter_and_nat_packet_ipv4(
@@ -14459,27 +16777,44 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                 now_ms,
             )?;
             let l2_prefix = &frame[..ETH_HEADER_SIZE + vlan_overhead];
-            if let Ok(out_frame) = WirePacket::try_from_slices(&[l2_prefix, ip_pkt.as_slice()]) {
-                crate::packet_sock::tap_packet_frame(
-                    ns_id,
-                    ifindex,
-                    crate::packet_sock::ARPHRD_ETHER,
-                    crate::packet_sock::PACKET_OUTGOING,
-                    out_frame.as_slice(),
-                );
+            let mut queue = VirtualHopQueue::new();
+            match queue.push(VethHop {
+                dst_ns_id: peer.peer_ns_id,
+                in_ifindex: peer.peer_ifindex,
+                link_gen: Some(peer.peer_link_gen),
+                src_mac: eth_hdr.src,
+                dst_mac: eth_hdr.dst,
+                vlan_id: vlan_tag.map(|t| t.vid),
+                depth: 0,
+                ip_pkt,
+            }) {
+                Ok(()) => {
+                    if let Some(pushed) = queue.back() {
+                        if let Ok(out_frame) =
+                            WirePacket::try_from_slices(&[l2_prefix, pushed.ip_pkt.as_slice()])
+                        {
+                            crate::packet_sock::tap_packet_frame(
+                                ns_id,
+                                ifindex,
+                                crate::packet_sock::ARPHRD_ETHER,
+                                crate::packet_sock::PACKET_OUTGOING,
+                                out_frame.as_slice(),
+                            );
+                        }
+                    }
+                    crate::veth::record_veth_transfer(
+                        peer.src_ifindex,
+                        peer.peer_ifindex,
+                        frame.len(),
+                    );
+                    deliver_veth_chain_queue(&mut queue, now_ms);
+                }
+                Err(err) => {
+                    crate::veth::record_veth_tx_drop(peer.src_ifindex);
+                    NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
             }
-            crate::veth::record_veth_transfer(peer.src_ifindex, peer.peer_ifindex, frame.len());
-            deliver_veth_chain(
-                VethHop {
-                    dst_ns_id: peer.peer_ns_id,
-                    in_ifindex: peer.peer_ifindex,
-                    src_mac: eth_hdr.src,
-                    dst_mac: eth_hdr.dst,
-                    vlan_id: vlan_tag.map(|t| t.vid),
-                    ip_pkt,
-                },
-                now_ms,
-            );
         } else {
             crate::packet_sock::tap_packet_frame(
                 ns_id,
@@ -14502,13 +16837,16 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                 pkttype,
                 frame,
             );
-            if let Some(br_ifindex) =
-                crate::bridge::bridge_master_of(peer.peer_ns_id, peer.peer_ifindex)
-            {
-                if let Some(plan) = crate::bridge::bridge_forward_decision(
+            if let Some(br_ifindex) = crate::bridge::bridge_master_of_gen(
+                peer.peer_ns_id,
+                peer.peer_ifindex,
+                Some(peer.peer_link_gen),
+            ) {
+                if let Some(plan) = crate::bridge::bridge_forward_decision_with_gens(
                     peer.peer_ns_id,
                     br_ifindex,
-                    Some(peer.peer_ifindex),
+                    None,
+                    Some((peer.peer_ifindex, Some(peer.peer_link_gen))),
                     eth_hdr.src,
                     eth_hdr.dst,
                     frame.len(),
@@ -14517,8 +16855,18 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                     if plan.bridge_up
                         && frame.len() <= ETH_HEADER_SIZE + vlan_overhead + plan.bridge_mtu as usize
                     {
-                        for &port in plan.egress_slice() {
-                            deliver_raw_l2_out_port(peer.peer_ns_id, port, frame, outer_ethertype);
+                        for (&port, &port_gen) in plan
+                            .egress_slice()
+                            .iter()
+                            .zip(plan.egress_gens_slice().iter())
+                        {
+                            let _ = deliver_raw_l2_out_port(
+                                peer.peer_ns_id,
+                                port,
+                                Some(port_gen),
+                                frame,
+                                outer_ethertype,
+                            );
                         }
                     }
                 }
@@ -14542,7 +16890,7 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
             return Err(TxError::LinkDown);
         }
         if frame.len() > ETH_HEADER_SIZE + vlan_overhead + plan.bridge_mtu as usize {
-            return Err(TxError::InvalidBuffer);
+            return Err(TxError::MessageTooLarge);
         }
         let br_ip = crate::bridge::bridge_primary_ip(ns_id, ifindex);
         let filtered_ipv4 = if eth_hdr.ethertype == ETHERTYPE_IPV4 {
@@ -14570,21 +16918,40 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
             .as_ref()
             .map(|p| p.as_slice())
             .unwrap_or(eth_payload);
-        crate::bridge::record_bridge_tx(ns_id, ifindex, eff_frame.len());
-        crate::packet_sock::tap_packet_frame(
-            ns_id,
-            ifindex,
-            crate::packet_sock::ARPHRD_ETHER,
-            crate::packet_sock::PACKET_OUTGOING,
-            eff_frame,
-        );
         let is_valid_ipv4 = filtered_ipv4.is_some();
         let mut queue = VirtualHopQueue::new();
-        for &port in plan.egress_slice() {
+        let mut attempted = 0usize;
+        let mut succeeded = 0usize;
+        let mut first_err: Option<TxError> = None;
+        for (&port, &port_gen) in plan
+            .egress_slice()
+            .iter()
+            .zip(plan.egress_gens_slice().iter())
+        {
+            attempted += 1;
             if is_valid_ipv4 && crate::veth::is_veth_ifindex(port) {
-                if let Some(peer) = crate::veth::resolve_veth_tx_peer(ns_id, port) {
-                    if eff_payload.len() <= peer.mtu as usize {
-                        if let Ok(ip_pkt) = WirePacket::try_copy_from_slice(eff_payload) {
+                let Some(peer) = crate::veth::resolve_veth_tx_peer_gen(ns_id, port, Some(port_gen))
+                else {
+                    first_err.get_or_insert(TxError::LinkDown);
+                    continue;
+                };
+                if eff_payload.len() > peer.mtu as usize {
+                    crate::veth::record_veth_tx_drop(peer.src_ifindex);
+                    first_err.get_or_insert(TxError::MessageTooLarge);
+                    continue;
+                }
+                match WirePacket::try_copy_from_slice(eff_payload) {
+                    Ok(ip_pkt) => match queue.push(VethHop {
+                        dst_ns_id: peer.peer_ns_id,
+                        in_ifindex: peer.peer_ifindex,
+                        link_gen: Some(peer.peer_link_gen),
+                        src_mac: eth_hdr.src,
+                        dst_mac: eth_hdr.dst,
+                        vlan_id: vlan_tag.map(|t| t.vid),
+                        depth: 0,
+                        ip_pkt,
+                    }) {
+                        Ok(()) => {
                             crate::packet_sock::tap_packet_frame(
                                 ns_id,
                                 port,
@@ -14597,25 +16964,377 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                                 peer.peer_ifindex,
                                 eff_frame.len(),
                             );
-                            queue.push(VethHop {
-                                dst_ns_id: peer.peer_ns_id,
-                                in_ifindex: peer.peer_ifindex,
-                                src_mac: eth_hdr.src,
-                                dst_mac: eth_hdr.dst,
-                                vlan_id: vlan_tag.map(|t| t.vid),
-                                ip_pkt,
-                            });
+                            succeeded += 1;
                         }
+                        Err(err) => {
+                            crate::veth::record_veth_tx_drop(peer.src_ifindex);
+                            NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                            first_err.get_or_insert(err);
+                        }
+                    },
+                    Err(_) => {
+                        crate::veth::record_veth_tx_drop(peer.src_ifindex);
+                        NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                        first_err.get_or_insert(TxError::NoMemory);
                     }
                 }
             } else {
-                deliver_raw_l2_out_port(ns_id, port, eff_frame, outer_ethertype);
+                match deliver_raw_l2_out_port(
+                    ns_id,
+                    port,
+                    Some(port_gen),
+                    eff_frame,
+                    outer_ethertype,
+                ) {
+                    Ok(()) => succeeded += 1,
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                    }
+                }
             }
         }
+        if attempted > 0 && succeeded == 0 {
+            return Err(first_err.unwrap_or(TxError::QueueFull));
+        }
+        crate::bridge::record_bridge_tx(ns_id, ifindex, eff_frame.len());
+        crate::packet_sock::tap_packet_frame(
+            ns_id,
+            ifindex,
+            crate::packet_sock::ARPHRD_ETHER,
+            crate::packet_sock::PACKET_OUTGOING,
+            eff_frame,
+        );
         if !queue.is_empty() {
             deliver_veth_chain_queue(&mut queue, now_ms);
         }
         return Ok(());
+    }
+
+    if crate::vlan::is_vlan_ifindex(ifindex) {
+        let target = crate::vlan::resolve_vlan_tx(ns_id, ifindex).ok_or(TxError::LinkDown)?;
+        if eth_payload.len() > target.mtu as usize {
+            return Err(TxError::MessageTooLarge);
+        }
+        let filtered_v4 = if eth_hdr.ethertype == ETHERTYPE_IPV4 {
+            Some(filter_and_nat_packet_ipv4(
+                ns_id,
+                ifindex,
+                target.src_ip,
+                eth_payload,
+                false,
+                now_ms,
+            )?)
+        } else {
+            None
+        };
+        let l3_payload = filtered_v4.as_deref().unwrap_or(eth_payload);
+        let tagged = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+            eth_hdr.dst,
+            eth_hdr.src,
+            crate::ethernet::VlanTag::new(target.vlan_id),
+            eth_hdr.ethertype,
+            &[l3_payload],
+        )
+        .map_err(|_| TxError::NoMemory)?;
+        let tagged_len = tagged.len();
+        let res = if target.parent_ifindex == crate::route::IFINDEX_ETH0 {
+            if !crate::socket::netns_eth0_is_up(ns_id) {
+                return Err(TxError::LinkDown);
+            }
+            if l3_payload.len() > crate::socket::netns_eth0_mtu(ns_id) as usize {
+                return Err(TxError::MessageTooLarge);
+            }
+            let dev = resolve_authorized_tx_device(ns_id)?;
+            let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+            let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
+            let data = buf.push_tail(tagged_len).ok_or(TxError::InvalidBuffer)?;
+            data.copy_from_slice(tagged.as_slice());
+            tap_packet_frame_logical(
+                ns_id,
+                target.vlan_ifindex,
+                crate::packet_sock::PACKET_OUTGOING,
+                &eth_hdr,
+                l3_payload,
+                tagged.as_slice(),
+            );
+            crate::packet_sock::tap_packet_frame(
+                ns_id,
+                crate::route::IFINDEX_ETH0,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                buf.data(),
+            );
+            dev.transmit(buf).map_err(|(err, _)| err)
+        } else if crate::veth::is_veth_ifindex(target.parent_ifindex) {
+            let peer = crate::veth::resolve_veth_tx_peer_gen(
+                ns_id,
+                target.parent_ifindex,
+                Some(target.parent_link_gen),
+            )
+            .ok_or(TxError::LinkDown)?;
+            if l3_payload.len() > peer.mtu as usize {
+                return Err(TxError::MessageTooLarge);
+            }
+            if let Some(ip_pkt) = filtered_v4 {
+                let mut queue = VirtualHopQueue::new();
+                match queue.push(VethHop {
+                    dst_ns_id: peer.peer_ns_id,
+                    in_ifindex: peer.peer_ifindex,
+                    link_gen: Some(peer.peer_link_gen),
+                    src_mac: eth_hdr.src,
+                    dst_mac: eth_hdr.dst,
+                    vlan_id: Some(target.vlan_id),
+                    depth: 0,
+                    ip_pkt,
+                }) {
+                    Ok(()) => {
+                        if crate::packet_sock::has_active_packet_sockets() {
+                            if let Some(pushed) = queue.back() {
+                                if let Ok(untagged) = try_build_ethernet_frame_from_parts(
+                                    eth_hdr.dst,
+                                    eth_hdr.src,
+                                    ETHERTYPE_IPV4,
+                                    &[pushed.ip_pkt.as_slice()],
+                                ) {
+                                    crate::packet_sock::tap_packet_frame(
+                                        ns_id,
+                                        target.vlan_ifindex,
+                                        crate::packet_sock::ARPHRD_ETHER,
+                                        crate::packet_sock::PACKET_OUTGOING,
+                                        untagged.as_slice(),
+                                    );
+                                }
+                            }
+                        }
+                        crate::packet_sock::tap_packet_frame(
+                            ns_id,
+                            target.parent_ifindex,
+                            crate::packet_sock::ARPHRD_ETHER,
+                            crate::packet_sock::PACKET_OUTGOING,
+                            tagged.as_slice(),
+                        );
+                        crate::veth::record_veth_transfer(
+                            target.parent_ifindex,
+                            peer.peer_ifindex,
+                            tagged_len,
+                        );
+                        deliver_veth_chain_queue(&mut queue, now_ms);
+                    }
+                    Err(err) => {
+                        record_veth_hop_drop(target.parent_ifindex, true);
+                        return Err(err);
+                    }
+                }
+            } else if eth_hdr.ethertype == ETHERTYPE_IPV6 {
+                let mut queue = Ipv6VirtualHopQueue::new();
+                match queue.push(Ipv6VirtualHop {
+                    ns_id: peer.peer_ns_id,
+                    ifindex: peer.peer_ifindex,
+                    link_gen: Some(peer.peer_link_gen),
+                    egress: false,
+                    vlan_id: Some(target.vlan_id),
+                    rx_mac: peer.peer_mac,
+                    depth: 1,
+                    frame: tagged,
+                }) {
+                    Ok(()) => {
+                        if crate::packet_sock::has_active_packet_sockets() {
+                            if let Ok(untagged) = try_build_ethernet_frame_from_parts(
+                                eth_hdr.dst,
+                                eth_hdr.src,
+                                ETHERTYPE_IPV6,
+                                &[l3_payload],
+                            ) {
+                                crate::packet_sock::tap_packet_frame(
+                                    ns_id,
+                                    target.vlan_ifindex,
+                                    crate::packet_sock::ARPHRD_ETHER,
+                                    crate::packet_sock::PACKET_OUTGOING,
+                                    untagged.as_slice(),
+                                );
+                            }
+                        }
+                        if let Some(pushed) = queue.back() {
+                            crate::packet_sock::tap_packet_frame(
+                                ns_id,
+                                target.parent_ifindex,
+                                crate::packet_sock::ARPHRD_ETHER,
+                                crate::packet_sock::PACKET_OUTGOING,
+                                pushed.frame.as_slice(),
+                            );
+                        }
+                        crate::veth::record_veth_transfer(
+                            target.parent_ifindex,
+                            peer.peer_ifindex,
+                            tagged_len,
+                        );
+                        drain_ipv6_virtual_hops(&mut queue, now_ms);
+                    }
+                    Err(err) => {
+                        record_veth_hop_drop(target.parent_ifindex, true);
+                        return Err(err);
+                    }
+                }
+            } else {
+                let untagged_opt = if crate::packet_sock::has_active_packet_sockets() {
+                    try_build_ethernet_frame_from_parts(
+                        eth_hdr.dst,
+                        eth_hdr.src,
+                        eth_hdr.ethertype,
+                        &[l3_payload],
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                if let Some(ref untagged) = untagged_opt {
+                    crate::packet_sock::tap_packet_frame(
+                        ns_id,
+                        target.vlan_ifindex,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        untagged.as_slice(),
+                    );
+                }
+                crate::packet_sock::tap_packet_frame(
+                    ns_id,
+                    target.parent_ifindex,
+                    crate::packet_sock::ARPHRD_ETHER,
+                    crate::packet_sock::PACKET_OUTGOING,
+                    tagged.as_slice(),
+                );
+                crate::veth::record_veth_transfer(
+                    target.parent_ifindex,
+                    peer.peer_ifindex,
+                    tagged_len,
+                );
+                // VLAN-aware non-IP L2 peer ingress: demux to matching peer VLAN
+                // (delivering the logical untagged Ethernet frame) and/or bridge-switch
+                // the 802.1Q tagged frame when the peer veth is enslaved.
+                let peer_br = crate::bridge::bridge_master_of_gen(
+                    peer.peer_ns_id,
+                    peer.peer_ifindex,
+                    Some(peer.peer_link_gen),
+                );
+                let peer_vlan = crate::vlan::lookup_vlan_by_parent_and_vid_checked(
+                    peer.peer_ns_id,
+                    peer.peer_ifindex,
+                    Some(peer.peer_link_gen),
+                    target.vlan_id,
+                    None,
+                );
+                if let Some((peer_vlan_idx, peer_vlan_gen)) = peer_vlan {
+                    if let Some(vlan_tx) = crate::vlan::resolve_vlan_tx_gen(
+                        peer.peer_ns_id,
+                        peer_vlan_idx,
+                        Some(peer_vlan_gen),
+                    ) {
+                        let peer_mac = if vlan_tx.mac != EthAddr::ZERO {
+                            vlan_tx.mac
+                        } else {
+                            peer.peer_mac
+                        };
+                        let pkttype = classify_eth_rx_pkttype(eth_hdr.dst, peer_mac);
+                        crate::vlan::record_vlan_rx(peer.peer_ns_id, peer_vlan_idx, tagged_len);
+                        if let Some(ref untagged) = untagged_opt {
+                            crate::packet_sock::tap_packet_frame(
+                                peer.peer_ns_id,
+                                peer_vlan_idx,
+                                crate::packet_sock::ARPHRD_ETHER,
+                                pkttype,
+                                untagged.as_slice(),
+                            );
+                        }
+                    }
+                } else if peer_br.is_some() {
+                    let pkttype = classify_eth_rx_pkttype(eth_hdr.dst, peer.peer_mac);
+                    crate::packet_sock::tap_packet_frame(
+                        peer.peer_ns_id,
+                        peer.peer_ifindex,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        pkttype,
+                        tagged.as_slice(),
+                    );
+                }
+                if let Some(br_ifindex) = peer_br {
+                    if let Some(plan) = crate::bridge::bridge_forward_decision_with_gens(
+                        peer.peer_ns_id,
+                        br_ifindex,
+                        None,
+                        Some((peer.peer_ifindex, Some(peer.peer_link_gen))),
+                        eth_hdr.src,
+                        eth_hdr.dst,
+                        tagged_len,
+                        now_ms,
+                    ) {
+                        if plan.bridge_up
+                            && tagged_len
+                                <= ETH_HEADER_SIZE
+                                    + crate::ethernet::ETH_VLAN_TAG_LEN
+                                    + plan.bridge_mtu as usize
+                        {
+                            for (&port, &port_gen) in plan
+                                .egress_slice()
+                                .iter()
+                                .zip(plan.egress_gens_slice().iter())
+                            {
+                                let _ = deliver_raw_l2_out_port(
+                                    peer.peer_ns_id,
+                                    port,
+                                    Some(port_gen),
+                                    tagged.as_slice(),
+                                    crate::ethernet::ETHERTYPE_VLAN,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        } else if crate::tuntap::is_tuntap_ifindex(target.parent_ifindex) {
+            let (mode, parent_mtu, _, _) = crate::tuntap::resolve_tuntap_tx_gen(
+                ns_id,
+                target.parent_ifindex,
+                Some(target.parent_link_gen),
+            )
+            .ok_or(TxError::LinkDown)?;
+            if mode != crate::tuntap::TunTapMode::Tap {
+                return Err(TxError::LinkDown);
+            }
+            if l3_payload.len() > parent_mtu as usize {
+                return Err(TxError::MessageTooLarge);
+            }
+            crate::tuntap::enqueue_kernel_to_tuntap_gen(
+                ns_id,
+                target.parent_ifindex,
+                Some(target.parent_link_gen),
+                tagged.as_slice(),
+                crate::ethernet::ETHERTYPE_VLAN,
+            )
+            .map_err(tuntap_err_to_tx_error)?;
+            tap_packet_frame_logical(
+                ns_id,
+                target.vlan_ifindex,
+                crate::packet_sock::PACKET_OUTGOING,
+                &eth_hdr,
+                l3_payload,
+                tagged.as_slice(),
+            );
+            crate::packet_sock::tap_packet_frame(
+                ns_id,
+                target.parent_ifindex,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                tagged.as_slice(),
+            );
+            Ok(())
+        } else {
+            Err(TxError::LinkDown)
+        };
+        if res.is_ok() {
+            crate::vlan::record_vlan_tx(ns_id, target.vlan_ifindex, tagged_len);
+        }
+        return res;
     }
 
     if ifindex == crate::route::IFINDEX_ETH0 {
@@ -14662,27 +17381,37 @@ pub fn transmit_raw_ipv4(ns_id: u64, ip_bytes: &[u8]) -> Result<(), TxError> {
         if !netns_has_live_loopback(ns_id) {
             return Err(TxError::LinkDown);
         }
-        crate::packet_sock::tap_packet_ipv4(
-            ns_id,
-            crate::route::IFINDEX_LO,
-            crate::packet_sock::ARPHRD_LOOPBACK,
-            crate::packet_sock::PACKET_OUTGOING,
-            EthAddr::ZERO,
-            EthAddr::ZERO,
-            ip_pkt.as_slice(),
-        );
-        deliver_veth_chain(
-            VethHop {
-                dst_ns_id: ns_id,
-                in_ifindex: crate::route::IFINDEX_LO,
-                src_mac: EthAddr::ZERO,
-                dst_mac: EthAddr::ZERO,
-                vlan_id: None,
-                ip_pkt,
-            },
-            now_ms,
-        );
-        return Ok(());
+        let mut queue = VirtualHopQueue::new();
+        match queue.push(VethHop {
+            dst_ns_id: ns_id,
+            in_ifindex: crate::route::IFINDEX_LO,
+            link_gen: None,
+            src_mac: EthAddr::ZERO,
+            dst_mac: EthAddr::ZERO,
+            vlan_id: None,
+            depth: 0,
+            ip_pkt,
+        }) {
+            Ok(()) => {
+                if let Some(pushed) = queue.back() {
+                    crate::packet_sock::tap_packet_ipv4(
+                        ns_id,
+                        crate::route::IFINDEX_LO,
+                        crate::packet_sock::ARPHRD_LOOPBACK,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        EthAddr::ZERO,
+                        EthAddr::ZERO,
+                        pushed.ip_pkt.as_slice(),
+                    );
+                }
+                deliver_veth_chain_queue(&mut queue, now_ms);
+                return Ok(());
+            }
+            Err(err) => {
+                NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
     }
 
     // Refuse loopback source addresses on non-loopback egress (anti-spoofing).
@@ -14705,7 +17434,7 @@ pub fn transmit_raw_ipv4(ns_id: u64, ip_bytes: &[u8]) -> Result<(), TxError> {
 
     if crate::is_virtual_ifindex(out_ifindex) {
         let mut queue = VirtualHopQueue::new();
-        if !dispatch_ipv4_out_virtual(
+        dispatch_ipv4_out_virtual(
             ns_id,
             out_ifindex,
             ip_pkt,
@@ -14713,9 +17442,8 @@ pub fn transmit_raw_ipv4(ns_id: u64, ip_bytes: &[u8]) -> Result<(), TxError> {
             &mut queue,
             false,
             Some(nft_gen_before),
-        ) {
-            return Err(TxError::LinkDown);
-        }
+            0,
+        )?;
         if !queue.is_empty() {
             deliver_veth_chain_queue(&mut queue, now_ms);
         }
@@ -15251,6 +17979,14 @@ mod rx_auth {
     }
 
     impl AuthorizedRxDevice {
+        #[cfg(test)]
+        pub(super) fn from_handle_for_test(dev: NetDeviceHandle, registry_index: usize) -> Self {
+            Self {
+                dev,
+                registry_index,
+            }
+        }
+
         #[inline]
         pub(super) fn registry_index(&self) -> usize {
             self.registry_index
@@ -16187,7 +18923,8 @@ pub fn rx_ingress_poll_throttled(now_ms: u64) -> usize {
 /// * `now_ms` - Current time in milliseconds
 ///
 /// # Returns
-/// Number of expired fragment queues + conntrack flows reclaimed
+/// Total expired fragment queues, conntrack flows, NAT bindings, and idle FQ
+/// flow buckets reclaimed during this tick.
 pub fn handle_timer_tick(now_ms: u64) -> usize {
     // Run the conntrack expiry sweep here too. `handle_timer_tick`
     // is the already-rate-driven per-tick netns garbage-reclaim entry; previously
@@ -16199,7 +18936,10 @@ pub fn handle_timer_tick(now_ms: u64) -> usize {
     let fragments = cleanup_expired_fragments(now_ms);
     let flows = crate::conntrack::ct_sweep(now_ms);
     let nat_expired = crate::nat::nat_sweep(now_ms);
-    fragments + flows + nat_expired
+    let fq_now_ns = crate::socket::socket_wait_hooks_monotonic_ns()
+        .unwrap_or_else(|| now_ms.saturating_mul(1_000_000));
+    let fq_reclaimed = crate::qdisc::fq_gc_idle_flows(fq_now_ns, crate::qdisc::FQ_TIMER_GC_BUDGET);
+    fragments + flows + nat_expired + fq_reclaimed
 }
 
 // ============================================================================
@@ -16583,12 +19323,17 @@ mod tests {
                 peer,
                 8080,
                 40_192,
-                &L4Meta::new(TCP_FLAG_ACK, 0),
+                &L4Meta::new(TCP_FLAG_FIN | TCP_FLAG_ACK, 0),
                 3,
                 || {
-                    // A committed-state lookup deliberately hides this flow.
-                    assert!(table.lookup(&key).is_none());
-                    if let Err(PreparedReplyTxError::Retryable(TxError::InvalidBuffer, owner)) =
+                    // An existing flow with a pending state change still exposes
+                    // its committed state to lookup(), while a racing state-changing
+                    // RST sees Contended (QueueFull) and never falls back to stateless RST.
+                    assert_eq!(
+                        table.lookup(&key).unwrap().state,
+                        CtProtoState::Tcp(TcpCtState::Established)
+                    );
+                    if let Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) =
                         complete_prepared_reply_transaction(reply, 4, NS, &stats, false, || {
                             rst_queued.set(true);
                             Ok(())
@@ -16615,10 +19360,12 @@ mod tests {
                 !rst_queued.get(),
                 "pending tracking must not use stateless RST egress"
             );
-            assert_eq!(
-                table.lookup(&key).unwrap().state,
+            let expected_after_outer = if outer_succeeds {
+                CtProtoState::Tcp(TcpCtState::CloseWait)
+            } else {
                 CtProtoState::Tcp(TcpCtState::Established)
-            );
+            };
+            assert_eq!(table.lookup(&key).unwrap().state, expected_after_outer);
             let reply = retry.expect("contention preserves the prepared retry owner");
             assert!(
                 complete_prepared_reply_transaction(reply, 5, NS, &stats, false, || Ok(())).is_ok()
@@ -16628,6 +19375,1405 @@ mod tests {
                 CtProtoState::Tcp(TcpCtState::Close)
             );
             assert_eq!(ct_drain_ns(NS), 1);
+        }
+
+        // R2-A3: An incarnation-pinned prepared RST that encounters `Contended`
+        // must fail closed (`Consumed(InvalidBuffer)`) if the original flow is
+        // removed and a replacement incarnation occupies the same 5-tuple.
+        let key = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_194, 8080).0;
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_194,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                10,
+                || Ok::<(), TxError>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let inc_a = table.lookup(&key).unwrap().incarnation();
+        let rst_a = build_tcp_segment(local, peer, 40_194, 8080, 1, 0, TCP_FLAG_RST, 0, &[]);
+        let frame_a = try_prepare_tcp_reply_frame(
+            EthAddr::new(0x02, 0, 0, 0, 0, 61),
+            EthAddr::new(0x02, 0, 0, 0, 0, 62),
+            peer,
+            local,
+            rst_a,
+        )
+        .expect("pinned RST frame");
+        let mut pinned_reply = PreparedReply::new(frame_a);
+        pinned_reply.pin_tcp_rst_incarnation(inc_a);
+        pinned_reply.authorize(NS, 11);
+        let mut retry_pinned = None;
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_194,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                11,
+                || {
+                    if let Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) =
+                        complete_prepared_reply_transaction(
+                            pinned_reply,
+                            11,
+                            NS,
+                            &stats,
+                            false,
+                            || Ok(()),
+                        )
+                    {
+                        retry_pinned = Some(owner);
+                    }
+                    Ok::<(), TxError>(())
+                },
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let retry_pinned = retry_pinned.expect("contended pinned RST preserves retry owner");
+        // Remove incarnation A and recreate incarnation B on the same 5-tuple.
+        assert!(table.remove(&key));
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_194,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                12,
+                || Ok::<(), TxError>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let inc_b = table.lookup(&key).unwrap().incarnation();
+        assert_ne!(inc_a, inc_b);
+        let mut queued_stale_rst = false;
+        let stale_retry =
+            complete_prepared_reply_transaction(retry_pinned, 13, NS, &stats, false, || {
+                queued_stale_rst = true;
+                Ok(())
+            });
+        assert!(matches!(
+            stale_retry,
+            Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+        ));
+        assert!(
+            !queued_stale_rst,
+            "stale pinned RST must never transmit against replacement incarnation"
+        );
+        let live_b = table.lookup(&key).unwrap();
+        assert_eq!(live_b.incarnation(), inc_b);
+        assert_eq!(live_b.state, CtProtoState::Tcp(TcpCtState::SynSent));
+        assert_eq!(ct_drain_ns(NS), 1);
+    }
+
+    #[cfg(feature = "conntrack")]
+    #[test]
+    fn prepared_rst_retries_a_creating_syn_hidden_from_lookup() {
+        use crate::conntrack::{
+            conntrack_table, ct_drain_ns, CtEgressResult, CtProtoState, FlowKey, L4Meta,
+            TcpCtState, IPPROTO_TCP,
+        };
+        use core::cell::Cell;
+
+        const NS: u64 = 0x7e57_1923_0002;
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _tcp_counters = crate::socket::lock_test_tcp_counters();
+        let table = conntrack_table();
+        let local = Ipv4Addr::new(192, 0, 2, 194);
+        let peer = Ipv4Addr::new(192, 0, 2, 195);
+        let stats = NetStats::new();
+        ct_drain_ns(NS);
+
+        for outer_succeeds in [true, false] {
+            let key = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_193, 8080).0;
+            let rst = build_tcp_segment(
+                local,
+                peer,
+                40_193,
+                8080,
+                1,
+                0,
+                TCP_FLAG_RST | TCP_FLAG_ACK,
+                0,
+                &[],
+            );
+            let frame = try_prepare_tcp_reply_frame(
+                EthAddr::new(0x02, 0, 0, 0, 0, 195),
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                peer,
+                local,
+                rst,
+            )
+            .expect("RST frame");
+            let mut reply = PreparedReply::new(frame);
+            reply.authorize(NS, 1);
+            let rst_queued = Cell::new(false);
+            let mut retry = None;
+
+            let outer = table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_193,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                1,
+                || {
+                    // Creating SYN has no committed state yet: lookup/has_live_flow
+                    // stay hidden, while contains_flow prevents stateless RST bypass.
+                    assert!(table.lookup(&key).is_none());
+                    assert!(table.contains_flow(&key));
+                    assert!(!table.has_live_flow(&key, 1));
+                    if let Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) =
+                        complete_prepared_reply_transaction(reply, 2, NS, &stats, false, || {
+                            rst_queued.set(true);
+                            Ok(())
+                        })
+                    {
+                        retry = Some(owner);
+                    }
+                    if outer_succeeds {
+                        Ok(())
+                    } else {
+                        Err(TxError::QueueFull)
+                    }
+                },
+            );
+            assert!(
+                !rst_queued.get(),
+                "creating SYN reservation must block stateless RST bypass"
+            );
+            let reply = retry.expect("contention must preserve prepared RST owner");
+            if outer_succeeds {
+                assert!(matches!(outer, CtEgressResult::Committed(_)));
+                assert_eq!(
+                    table.lookup(&key).unwrap().state,
+                    CtProtoState::Tcp(TcpCtState::SynSent)
+                );
+                assert!(complete_prepared_reply_transaction(
+                    reply,
+                    3,
+                    NS,
+                    &stats,
+                    false,
+                    || Ok(())
+                )
+                .is_ok());
+                assert_eq!(
+                    table.lookup(&key).unwrap().state,
+                    CtProtoState::Tcp(TcpCtState::Close)
+                );
+                assert_eq!(ct_drain_ns(NS), 1);
+            } else {
+                assert!(matches!(
+                    outer,
+                    CtEgressResult::QueueFailed(TxError::QueueFull)
+                ));
+                assert!(!table.contains_flow(&key));
+                // B3-4: `reply` was incarnation-pinned to the creating SYN
+                // reservation when it contended; once that reservation rolls
+                // back, retrying the stale RST must fail closed (`Consumed`)
+                // instead of slipping out statelessly or clobbering a
+                // replacement incarnation on the same 5-tuple!
+                assert!(matches!(
+                    complete_prepared_reply_transaction(reply, 3, NS, &stats, false, || Ok(())),
+                    Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+                ));
+                assert!(!table.contains_flow(&key));
+            }
+        }
+
+        // B3-4 replacement-incarnation regression: creating SYN reservation A
+        // rolls back after contending with an initially unpinned RST, then a
+        // fresh SYN establishes replacement incarnation B on the exact same
+        // 5-tuple. Retrying the RST pinned to A MUST be consumed and leave
+        // incarnation B untouched in `SynSent`!
+        let key_repl = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_194, 8080).0;
+        let rst_repl = build_tcp_segment(
+            local,
+            peer,
+            40_194,
+            8080,
+            1,
+            0,
+            TCP_FLAG_RST | TCP_FLAG_ACK,
+            0,
+            &[],
+        );
+        let frame_repl = try_prepare_tcp_reply_frame(
+            EthAddr::new(0x02, 0, 0, 0, 0, 195),
+            EthAddr::new(0x02, 0, 0, 0, 0, 194),
+            peer,
+            local,
+            rst_repl,
+        )
+        .expect("replacement RST frame");
+        let mut reply_repl = PreparedReply::new(frame_repl);
+        reply_repl.authorize(NS, 10);
+        let mut retry_repl = None;
+        let outer_fail = table.update_on_egress_transaction(
+            NS,
+            IPPROTO_TCP,
+            local,
+            peer,
+            40_194,
+            8080,
+            &L4Meta::new(TCP_FLAG_SYN, 0),
+            10,
+            || {
+                if let Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) =
+                    complete_prepared_reply_transaction(
+                        reply_repl,
+                        11,
+                        NS,
+                        &stats,
+                        false,
+                        || Ok(()),
+                    )
+                {
+                    retry_repl = Some(owner);
+                }
+                Err(TxError::QueueFull)
+            },
+        );
+        assert!(matches!(
+            outer_fail,
+            CtEgressResult::QueueFailed(TxError::QueueFull)
+        ));
+        assert!(!table.contains_flow(&key_repl));
+        // Establish replacement incarnation B on the same 5-tuple.
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_194,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                12,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let inc_b = table.lookup(&key_repl).unwrap().incarnation();
+        let retry_repl = retry_repl.expect("contended RST owner preserved");
+        assert!(matches!(
+            complete_prepared_reply_transaction(retry_repl, 13, NS, &stats, false, || Ok(())),
+            Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+        ));
+        let after = table.lookup(&key_repl).expect("incarnation B must survive");
+        assert_eq!(after.incarnation(), inc_b);
+        assert_eq!(after.state, CtProtoState::Tcp(TcpCtState::SynSent));
+        assert_eq!(ct_drain_ns(NS), 1);
+
+        // B4-2 regression: an originally untracked RST that hits `QueueFull`
+        // must stay `StatelessUntrackedRst` across retries and fail closed
+        // (`Consumed`) if a replacement incarnation B later occupies the tuple.
+        let key_untracked = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_195, 8080).0;
+        let rst_untracked = build_tcp_segment(
+            local,
+            peer,
+            40_195,
+            8080,
+            1,
+            0,
+            TCP_FLAG_RST | TCP_FLAG_ACK,
+            0,
+            &[],
+        );
+        let frame_untracked = try_prepare_tcp_reply_frame(
+            EthAddr::new(0x02, 0, 0, 0, 0, 195),
+            EthAddr::new(0x02, 0, 0, 0, 0, 194),
+            peer,
+            local,
+            rst_untracked,
+        )
+        .expect("untracked RST frame");
+        let mut reply_untracked = PreparedReply::new(frame_untracked);
+        reply_untracked.authorize(NS, 20);
+        let retry_untracked = match complete_prepared_reply_transaction(
+            reply_untracked,
+            20,
+            NS,
+            &stats,
+            false,
+            || Err(TxError::QueueFull),
+        ) {
+            Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) => owner,
+            _ => panic!("untracked RST QueueFull must preserve retry owner"),
+        };
+        assert_eq!(
+            retry_untracked.tcp_ct_policy,
+            PreparedReplyCtPolicy::StatelessUntrackedRst
+        );
+        // Replacement flow B arrives on the same 5-tuple before retry!
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_195,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                21,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let inc_b2 = table.lookup(&key_untracked).unwrap().incarnation();
+        let mut untracked_queued = false;
+        assert!(matches!(
+            complete_prepared_reply_transaction(retry_untracked, 22, NS, &stats, false, || {
+                untracked_queued = true;
+                Ok(())
+            }),
+            Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+        ));
+        assert!(!untracked_queued);
+        let after_b2 = table
+            .lookup(&key_untracked)
+            .expect("incarnation B2 must survive stale untracked RST");
+        assert_eq!(after_b2.incarnation(), inc_b2);
+        assert_eq!(after_b2.state, CtProtoState::Tcp(TcpCtState::SynSent));
+        assert_eq!(ct_drain_ns(NS), 1);
+
+        // R4-A4 / B4-4 / C-MINOR 1 regression: drive REAL `process_tcp()`
+        // ingress for BOTH passive SYN-ACK AND active-open final ACK so
+        // `PreparedReply` automatically receives BOTH its real `tcp_binding`
+        // AND `PinnedIncarnation(inc_a)` from production code (never calling
+        // `pin_tcp_incarnation` manually!). Replace incarnation A with B on
+        // the same 5-tuple before transmission and assert `Consumed`,
+        // incarnation B untouched, AND socket uncommitted!
+        {
+            use crate::socket::{BindCharge, SocketLabel};
+            use crate::tcp::{TcpControlBlock, TcpState};
+            use cap::NamespaceId;
+
+            let ns_id = NamespaceId(NS);
+            let st = socket_table();
+            let lsm_ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+            let label = SocketLabel {
+                creator: lsm_ctx,
+                secmark: 0,
+            };
+            let fw_tbl = crate::firewall::firewall_table_for_ns(NS);
+            let allow_tcp = crate::firewall::FirewallRule::builder(10)
+                .priority(10)
+                .proto(Ipv4Proto::Tcp)
+                .action(crate::firewall::FirewallAction::Accept)
+                .build();
+            let _ = fw_tbl.replace_rules(alloc::vec![allow_tcp]);
+
+            // (a) Real passive SYN -> real `process_tcp()` emits bound,
+            // incarnation-pinned SYN-ACK `PreparedReply`.
+            let srv_port = 18_196u16;
+            let cli_port = 40_196u16;
+            let listener = st
+                .create_tcp_socket(label, ns_id)
+                .expect("create listener for C-MINOR 1");
+            st.bind_tcp(
+                &listener,
+                &lsm_ctx,
+                cap::CapId::INVALID,
+                local,
+                Some(srv_port),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind listener");
+            st.listen(&listener, &lsm_ctx, cap::CapId::INVALID, 4, true)
+                .expect("listen");
+
+            let cli_syn = build_tcp_segment(
+                peer,
+                local,
+                cli_port,
+                srv_port,
+                500,
+                0,
+                TCP_FLAG_SYN,
+                0,
+                &[],
+            );
+            let make_ip_pkt = |tcp_seg: &[u8]| -> ([u8; IPV4_HEADER_MIN_LEN], alloc::vec::Vec<u8>) {
+                let mut hdr = [0u8; IPV4_HEADER_MIN_LEN];
+                hdr[0] = 0x45;
+                hdr[2..4]
+                    .copy_from_slice(&((IPV4_HEADER_MIN_LEN + tcp_seg.len()) as u16).to_be_bytes());
+                hdr[8] = 64;
+                hdr[9] = IPPROTO_TCP;
+                hdr[12..16].copy_from_slice(&peer.0);
+                hdr[16..20].copy_from_slice(&local.0);
+                let mut sum: u32 = 0;
+                for chunk in hdr.chunks_exact(2) {
+                    sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+                }
+                while (sum >> 16) != 0 {
+                    sum = (sum & 0xffff) + (sum >> 16);
+                }
+                let csum = !(sum as u16);
+                hdr[10..12].copy_from_slice(&csum.to_be_bytes());
+                let mut pkt = alloc::vec::Vec::with_capacity(IPV4_HEADER_MIN_LEN + tcp_seg.len());
+                pkt.extend_from_slice(&hdr);
+                pkt.extend_from_slice(tcp_seg);
+                (hdr, pkt)
+            };
+            let (ip_hdr_bytes, ip_pkt) = make_ip_pkt(&cli_syn);
+            let (parsed_ip, _, _) = parse_ipv4(&ip_pkt).expect("parse ip hdr");
+            let eth_in = crate::ethernet::EthHeader {
+                dst: EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                src: EthAddr::new(0x02, 0, 0, 0, 0, 195),
+                ethertype: ETHERTYPE_IPV4,
+            };
+            let mut syn_ack_reply = match process_tcp(
+                cli_syn.as_slice(),
+                &parsed_ip,
+                &ip_hdr_bytes,
+                &eth_in,
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                &stats,
+                false,
+                ns_id,
+                30,
+                false,
+                crate::route::IFINDEX_ETH0,
+            ) {
+                ProcessResult::Reply(reply) => reply,
+                other => panic!("real passive SYN must produce Reply, got {other:?}"),
+            };
+            let key_p = FlowKey::from_packet(NS, IPPROTO_TCP, peer, local, cli_port, srv_port).0;
+            let inc_a = table.lookup(&key_p).unwrap().incarnation();
+            assert!(syn_ack_reply.tcp_binding.is_some());
+            assert_eq!(
+                syn_ack_reply.tcp_ct_policy,
+                PreparedReplyCtPolicy::PinnedIncarnation(inc_a)
+            );
+            syn_ack_reply.authorize(NS, 31);
+            // Replace incarnation A with B on the same tuple before TX.
+            assert!(table.remove(&key_p));
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    peer,
+                    local,
+                    cli_port,
+                    srv_port,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    32,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let inc_b = table.lookup(&key_p).unwrap().incarnation();
+            assert_ne!(inc_a, inc_b);
+            let mut stale_queued = false;
+            assert!(matches!(
+                complete_prepared_reply_transaction(syn_ack_reply, 33, NS, &stats, false, || {
+                    stale_queued = true;
+                    Ok(())
+                }),
+                Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+            ));
+            assert!(!stale_queued);
+            let surviving = table.lookup(&key_p).unwrap();
+            assert_eq!(surviving.incarnation(), inc_b);
+            assert_eq!(surviving.state, CtProtoState::Tcp(TcpCtState::SynSent));
+            assert_eq!(surviving.packets_reply, 0);
+            let child = st
+                .lookup_tcp_conn(ns_id, local, srv_port, peer, cli_port)
+                .expect("unconfirmed passive child");
+            assert!(
+                !child.passive_egress_confirmed_for_test(),
+                "stale passive SYN-ACK must not confirm socket egress"
+            );
+            st.close(child.id);
+            st.close(listener.id);
+            assert_eq!(ct_drain_ns(NS), 1);
+
+            // (b) Real active-open SYN-ACK -> real `process_tcp()` emits bound,
+            // incarnation-pinned final ACK `PreparedReply`.
+            let act_port = 40_197u16;
+            let act_sock = st
+                .create_tcp_socket(label, ns_id)
+                .expect("create active socket for C-MINOR 1");
+            let mut act_tcb = TcpControlBlock::new_client(local, act_port, peer, 8080, 900);
+            act_tcb.state = TcpState::SynSent;
+            act_tcb.snd_una = 900;
+            act_tcb.snd_nxt = 901;
+            act_sock
+                .setup_active_tcp_for_test(local, act_port, peer, 8080, act_tcb)
+                .expect("attach active TCB");
+            st.register_tcp_conn_for_test(ns_id, local, act_port, peer, 8080, &act_sock);
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    act_port,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    34,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let key_a = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, act_port, 8080).0;
+            let inc_a2 = table.lookup(&key_a).unwrap().incarnation();
+            let peer_sa = build_tcp_segment(
+                peer,
+                local,
+                8080,
+                act_port,
+                1200,
+                901,
+                TCP_FLAG_SYN | TCP_FLAG_ACK,
+                0,
+                &[],
+            );
+            let (ip_hdr_bytes2, ip_pkt2) = make_ip_pkt(&peer_sa);
+            let (parsed_ip2, _, _) = parse_ipv4(&ip_pkt2).expect("parse ip hdr 2");
+            let mut ack_reply = match process_tcp(
+                peer_sa.as_slice(),
+                &parsed_ip2,
+                &ip_hdr_bytes2,
+                &eth_in,
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                &stats,
+                false,
+                ns_id,
+                35,
+                false,
+                crate::route::IFINDEX_ETH0,
+            ) {
+                ProcessResult::Reply(reply) => reply,
+                other => panic!("real active SYN-ACK must produce Reply, got {other:?}"),
+            };
+            assert!(ack_reply.tcp_binding.is_some());
+            assert_eq!(
+                ack_reply.tcp_ct_policy,
+                PreparedReplyCtPolicy::PinnedIncarnation(inc_a2)
+            );
+            ack_reply.authorize(NS, 35);
+            assert!(table.remove(&key_a));
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    act_port,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    36,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let inc_b2 = table.lookup(&key_a).unwrap().incarnation();
+            assert_ne!(inc_a2, inc_b2);
+            let mut stale_ack_queued = false;
+            assert!(matches!(
+                complete_prepared_reply_transaction(ack_reply, 37, NS, &stats, false, || {
+                    stale_ack_queued = true;
+                    Ok(())
+                }),
+                Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+            ));
+            assert!(!stale_ack_queued);
+            let surviving2 = table.lookup(&key_a).unwrap();
+            assert_eq!(surviving2.incarnation(), inc_b2);
+            assert_eq!(surviving2.state, CtProtoState::Tcp(TcpCtState::SynSent));
+            assert_eq!(surviving2.packets_orig, 1);
+            assert_eq!(
+                act_sock.tcp_state(),
+                Some(TcpState::SynSent),
+                "stale active final ACK must not promote socket to Established"
+            );
+            st.close(act_sock.id);
+            assert_eq!(ct_drain_ns(NS), 1);
+
+            // (c) R5-A4 / B5-3 regression: real `process_tcp()` with firewall
+            // REJECT on an untracked non-SYN packet immediately stamps
+            // `StatelessUntrackedRst` from atomic `CtIngressObservation::Absent`
+            // (no second lookup!), so even if replacement flow B is created
+            // right after `process_tcp()` returns, transmitting the RST fails
+            // closed (`Consumed`) and leaves B untouched in `SynSent`!
+            let reject_rule = crate::firewall::FirewallRule::builder(1)
+                .priority(1)
+                .proto(Ipv4Proto::Tcp)
+                .dst_port(8088.into())
+                .action(crate::firewall::FirewallAction::Reject { icmp_code: 3 })
+                .build();
+            let _ = fw_tbl.replace_rules(alloc::vec![reject_rule]);
+            let stray_ack =
+                build_tcp_segment(peer, local, 40_199, 8088, 10, 20, TCP_FLAG_ACK, 0, &[]);
+            let (ip_hdr_bytes3, ip_pkt3) = make_ip_pkt(&stray_ack);
+            let (parsed_ip3, _, _) = parse_ipv4(&ip_pkt3).expect("parse ip hdr 3");
+            let mut fw_rst_reply = match process_tcp(
+                stray_ack.as_slice(),
+                &parsed_ip3,
+                &ip_hdr_bytes3,
+                &eth_in,
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                &stats,
+                false,
+                ns_id,
+                38,
+                false,
+                crate::route::IFINDEX_ETH0,
+            ) {
+                ProcessResult::Reply(reply) => reply,
+                other => panic!("firewall REJECT must emit RST Reply, got {other:?}"),
+            };
+            assert_eq!(
+                fw_rst_reply.tcp_ct_policy,
+                PreparedReplyCtPolicy::StatelessUntrackedRst
+            );
+            fw_rst_reply.authorize(NS, 38);
+            // Restore default rules for NS.
+            crate::firewall::firewall_remove_ns(NS);
+            // Replacement flow B created BEFORE first TX attempt!
+            let key_fw = FlowKey::from_packet(NS, IPPROTO_TCP, peer, local, 40_199, 8088).0;
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    peer,
+                    local,
+                    40_199,
+                    8088,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    39,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let inc_fw_b = table.lookup(&key_fw).unwrap().incarnation();
+            let mut fw_rst_queued = false;
+            assert!(matches!(
+                complete_prepared_reply_transaction(fw_rst_reply, 40, NS, &stats, false, || {
+                    fw_rst_queued = true;
+                    Ok(())
+                }),
+                Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+            ));
+            assert!(!fw_rst_queued);
+            let surv_fw = table.lookup(&key_fw).unwrap();
+            assert_eq!(surv_fw.incarnation(), inc_fw_b);
+            assert_eq!(surv_fw.state, CtProtoState::Tcp(TcpCtState::SynSent));
+            assert_eq!(ct_drain_ns(NS), 1);
+
+            // (d) R6-A4 / B6-3 regression: loopback `process_tcp(..., is_loopback = true)`
+            // classifies and observes the flow incarnation atomically via
+            // `lookup_with_observation()` (single lock acquisition). A firewall
+            // REJECT on an absent loopback tuple stamps `StatelessUntrackedRst`,
+            // so even if replacement flow B is created immediately after, the
+            // RST fails closed (`Consumed`) and leaves B untouched!
+            let fw_tbl_lb = crate::firewall::firewall_table_for_ns(NS);
+            let lb_reject_rule = crate::firewall::FirewallRule::builder(2)
+                .priority(1)
+                .proto(Ipv4Proto::Tcp)
+                .dst_port(8089.into())
+                .action(crate::firewall::FirewallAction::Reject { icmp_code: 3 })
+                .build();
+            fw_tbl_lb
+                .replace_rules(alloc::vec![lb_reject_rule])
+                .expect("install loopback firewall reject rule");
+            let lb_stray_ack =
+                build_tcp_segment(peer, local, 40_201, 8089, 11, 22, TCP_FLAG_ACK, 0, &[]);
+            let (ip_hdr_lb, ip_pkt_lb) = make_ip_pkt(&lb_stray_ack);
+            let (parsed_ip_lb, _, _) = parse_ipv4(&ip_pkt_lb).expect("parse lb ip hdr");
+            let mut lb_rst_reply = match process_tcp(
+                lb_stray_ack.as_slice(),
+                &parsed_ip_lb,
+                &ip_hdr_lb,
+                &eth_in,
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                &stats,
+                false,
+                ns_id,
+                41,
+                true,
+                crate::route::IFINDEX_LO,
+            ) {
+                ProcessResult::Reply(reply) => reply,
+                other => panic!("loopback firewall REJECT must emit RST Reply, got {other:?}"),
+            };
+            assert!(
+                lb_rst_reply.is_firewall_reject,
+                "loopback reject reply must originate from the live namespace firewall rule"
+            );
+            assert_eq!(
+                lb_rst_reply.tcp_ct_policy,
+                PreparedReplyCtPolicy::StatelessUntrackedRst
+            );
+            lb_rst_reply.authorize(NS, 41);
+            crate::firewall::firewall_remove_ns(NS);
+            let key_lb = FlowKey::from_packet(NS, IPPROTO_TCP, peer, local, 40_201, 8089).0;
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    peer,
+                    local,
+                    40_201,
+                    8089,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    42,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let inc_lb_b = table.lookup(&key_lb).unwrap().incarnation();
+            let mut lb_rst_queued = false;
+            assert!(matches!(
+                complete_prepared_reply_transaction(lb_rst_reply, 43, NS, &stats, false, || {
+                    lb_rst_queued = true;
+                    Ok(())
+                }),
+                Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+            ));
+            assert!(!lb_rst_queued);
+            let surv_lb = table.lookup(&key_lb).unwrap();
+            assert_eq!(surv_lb.incarnation(), inc_lb_b);
+            assert_eq!(surv_lb.state, CtProtoState::Tcp(TcpCtState::SynSent));
+            assert_eq!(ct_drain_ns(NS), 1);
+        }
+
+        // R4-A2 / R5-A5 / C-MINOR 1 regression: exercise REAL
+        // `AuthorizedTxDevice::transmit_ref_on_accept` and REAL
+        // `AuthorizedRxDevice::receive_one_if_owned` sharing one
+        // `NetDeviceHandle` mutex across two threads using unwind-safe
+        // `mpsc::sync_channel` synchronization (never hangs on panic!).
+        {
+            extern crate std;
+
+            struct SyncMockDevice {
+                tx_ready: alloc::sync::Arc<spin::Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+            }
+            struct DropTxReady(
+                alloc::sync::Arc<spin::Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+            );
+            impl Drop for DropTxReady {
+                fn drop(&mut self) {
+                    let _ = self.0.lock().take();
+                }
+            }
+            impl crate::NetDevice for SyncMockDevice {
+                fn name(&self) -> &str {
+                    "mock-sync"
+                }
+                fn mac_address(&self) -> crate::MacAddress {
+                    [0x02, 0, 0, 0, 0, 0x99]
+                }
+                fn set_mac_address(
+                    &mut self,
+                    _mac: crate::MacAddress,
+                ) -> Result<(), crate::NetError> {
+                    Err(crate::NetError::NotSupported)
+                }
+                fn capabilities(&self) -> crate::DeviceCaps {
+                    crate::DeviceCaps::default()
+                }
+                fn link_status(&self) -> crate::LinkStatus {
+                    crate::LinkStatus::UP_UNKNOWN
+                }
+                fn operating_mode(&self) -> crate::OperatingMode {
+                    crate::OperatingMode::Polling
+                }
+                fn set_operating_mode(
+                    &mut self,
+                    _mode: crate::OperatingMode,
+                ) -> Result<(), crate::NetError> {
+                    Ok(())
+                }
+                fn enable_interrupts(&mut self) -> Result<(), crate::NetError> {
+                    Ok(())
+                }
+                fn disable_interrupts(&mut self) -> Result<(), crate::NetError> {
+                    Ok(())
+                }
+                fn transmit(&mut self, _buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
+                    let tx = self.tx_ready.lock().take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                }
+                fn reclaim_tx(&mut self) -> usize {
+                    0
+                }
+                fn tx_queue_space(&self) -> usize {
+                    64
+                }
+                fn receive(&mut self) -> Result<Option<NetBuf>, crate::RxError> {
+                    Ok(None)
+                }
+                fn replenish_rx(&mut self, _pool: &crate::BufPool, _count: usize) -> usize {
+                    0
+                }
+                fn rx_owned_rx_buffers(&self) -> usize {
+                    0
+                }
+                fn supports_rx_replenishment(&self) -> bool {
+                    false
+                }
+                fn poll(&mut self) -> bool {
+                    false
+                }
+                fn handle_interrupt(&mut self) {}
+            }
+
+            const MOCK_DEV_IDX: u32 = (crate::MAX_NET_DEVICES - 1) as u32;
+            let (dev_owner_ns, dev_owner_gen) =
+                crate::socket::netns_device_ownership(MOCK_DEV_IDX).unwrap_or((0, 1));
+            let key_phys = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_198, 8080).0;
+            let (tx_ready_tx, tx_ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
+            let tx_ready_slot = alloc::sync::Arc::new(spin::Mutex::new(Some(tx_ready_tx)));
+            let handle: crate::NetDeviceHandle =
+                alloc::sync::Arc::new(spin::Mutex::new(alloc::boxed::Box::new(SyncMockDevice {
+                    tx_ready: tx_ready_slot.clone(),
+                })));
+            let tx_dev = tx_auth::AuthorizedTxDevice::from_handle_for_test(
+                handle.clone(),
+                MOCK_DEV_IDX,
+                dev_owner_ns,
+                dev_owner_gen,
+            );
+            let rx_dev =
+                rx_auth::AuthorizedRxDevice::from_handle_for_test(handle, MOCK_DEV_IDX as usize);
+            let settled_live_flag = core::sync::atomic::AtomicBool::new(false);
+            let settled_ref = &settled_live_flag;
+
+            let mut tx_buf = NetBuf::new_host_for_test(0x1000_0000);
+            tx_buf.push_tail(64).unwrap().fill(0);
+
+            std::thread::scope(|s| {
+                let rx_handle = s.spawn(move || {
+                    // Rendezvous strictly while TX holds `dev.lock()` inside
+                    // `device.transmit()`; if TX unwinds early, `DropTxReady`
+                    // drops the sender independently of `rx_dev`'s `Arc`,
+                    // unblocking `recv()` immediately instead of hanging!
+                    if tx_ready_rx.recv().is_err() {
+                        return;
+                    }
+                    // Attempt authorized RX on the exact same device:
+                    // MUST block on `dev.lock()` until `on_accept()` finishes!
+                    let _ = rx_dev.receive_one_if_owned(dev_owner_ns, dev_owner_gen);
+                    // Immediately after `receive_one_if_owned` acquires+releases
+                    // `dev.lock()`, BOTH `on_settled_live` AND conntrack
+                    // `SynSent` MUST ALREADY BE VISIBLE!
+                    assert!(
+                        settled_ref.load(core::sync::atomic::Ordering::Acquire),
+                        "on_settled_live must be visible before dev.lock() releases to RX"
+                    );
+                    assert!(
+                        table.lookup(&key_phys).is_some(),
+                        "conntrack flow must be visible before dev.lock() releases to RX"
+                    );
+                    let (resp, resp_inc) = table.update_on_packet_with_incarnation(
+                        NS,
+                        IPPROTO_TCP,
+                        peer,
+                        local,
+                        8080,
+                        40_198,
+                        &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                        42,
+                    );
+                    assert_eq!(resp.decision, crate::conntrack::CtDecision::Related);
+                    assert_eq!(resp.state, CtProtoState::Tcp(TcpCtState::SynRecv));
+                    assert!(resp_inc.is_some());
+                });
+
+                let _cancel_tx_ready = DropTxReady(tx_ready_slot);
+                let phys_res = crate::conntrack::ct_egress_tcp_with_accept_hooks(
+                    NS,
+                    local,
+                    peer,
+                    40_198,
+                    8080,
+                    TCP_FLAG_SYN,
+                    0,
+                    40,
+                    None,
+                    move |on_accept| {
+                        // Before device acceptance: creating reservation is hidden.
+                        assert!(table.lookup(&key_phys).is_none());
+                        assert_eq!(
+                            table
+                                .update_on_packet(
+                                    NS,
+                                    IPPROTO_TCP,
+                                    peer,
+                                    local,
+                                    8080,
+                                    40_198,
+                                    &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                                    41,
+                                )
+                                .decision,
+                            crate::conntrack::CtDecision::Invalid
+                        );
+                        tx_dev
+                            .transmit_ref_on_accept(tx_buf, on_accept)
+                            .map_err(|(e, _)| e)
+                    },
+                    || {
+                        settled_ref.store(true, core::sync::atomic::Ordering::Release);
+                    },
+                    || settled_ref.load(core::sync::atomic::Ordering::Acquire),
+                );
+                assert!(matches!(phys_res, CtEgressResult::Committed(_)));
+                rx_handle.join().expect("RX thread panicked");
+            });
+            assert_eq!(ct_drain_ns(NS), 1);
+        }
+
+        // R5-A2 / B5-1 regression: Software GSO per-segment conntrack settles
+        // ONLY accepted segments with their own exact flags and payload length;
+        // a coalesced TCP+FIN super-frame whose second (FIN-bearing) segment
+        // fails with `QueueFull` or `NoBuffers` MUST leave conntrack in
+        // `Established` (NOT `FinWait`) with ONLY segment 1's payload bytes!
+        {
+            let key_gso = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_200, 8080).0;
+            // Establish flow: SYN -> SYN-ACK -> ACK.
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    40_200,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    50,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let _ = table.update_on_packet(
+                NS,
+                IPPROTO_TCP,
+                peer,
+                local,
+                8080,
+                40_200,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                51,
+            );
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    40_200,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    52,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            assert_eq!(
+                table.lookup(&key_gso).unwrap().state,
+                CtProtoState::Tcp(TcpCtState::Established)
+            );
+            let before = table.lookup(&key_gso).unwrap();
+
+            // Build a 2-segment GSO TCP+FIN super-frame (MSS = 100, total payload = 160 -> seg1=100 no FIN, seg2=60 with FIN).
+            let mut gso_payload = alloc::vec![0x5Au8; 160];
+            let tcp_seg = build_tcp_segment(
+                local,
+                peer,
+                40_200,
+                8080,
+                1000,
+                2000,
+                TCP_FLAG_ACK | TCP_FLAG_FIN,
+                0,
+                &gso_payload,
+            );
+            let _ = &mut gso_payload;
+            let mut super_frame = try_prepare_tcp_reply_frame(
+                EthAddr::new(0x02, 0, 0, 0, 0, 195),
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                peer,
+                local,
+                tcp_seg,
+            )
+            .expect("GSO super-frame");
+
+            let mut fake_phys = 0x2000_0000u64;
+            for fail_err in [TxError::QueueFull, TxError::NoBuffers] {
+                let mut frame_copy = super_frame.as_slice().to_vec();
+                let mut alloc_idx = 0usize;
+                let mut seg_idx = 0usize;
+                let res = transmit_sw_gso_segments_with_conntrack(
+                    crate::DeviceCaps::default(),
+                    NS,
+                    local,
+                    &mut frame_copy,
+                    Ipv4Proto::Tcp,
+                    100,
+                    53,
+                    || {
+                        alloc_idx += 1;
+                        if fail_err == TxError::NoBuffers && alloc_idx == 2 {
+                            return Err(TxError::NoBuffers);
+                        }
+                        fake_phys += DMA_PAGE_SIZE as u64;
+                        Ok(NetBuf::new_host_for_test(fake_phys))
+                    },
+                    |seg_buf, on_accept| {
+                        seg_idx += 1;
+                        if seg_idx == 1 {
+                            on_accept();
+                            Ok(())
+                        } else {
+                            Err((fail_err, seg_buf))
+                        }
+                    },
+                );
+                assert_eq!(res, Err(fail_err));
+                if fail_err == TxError::NoBuffers {
+                    // Allocation failure happened strictly BEFORE segment 2 entered conntrack/tx.
+                    assert_eq!(seg_idx, 1);
+                } else {
+                    assert_eq!(seg_idx, 2);
+                }
+                let after = table.lookup(&key_gso).unwrap();
+                assert_eq!(
+                    after.state,
+                    CtProtoState::Tcp(TcpCtState::Established),
+                    "failed FIN-bearing segment 2 must NOT transition conntrack to FinWait"
+                );
+            }
+            let mid = table.lookup(&key_gso).unwrap();
+            assert_eq!(mid.packets_orig, before.packets_orig + 2);
+            assert_eq!(mid.bytes_orig, before.bytes_orig + 200);
+
+            // Now let BOTH segments succeed -> final FIN segment transitions to `FinWait`
+            // and accounts exact `100 + 60 = 160` bytes!
+            let mut frame_ok = super_frame.as_slice().to_vec();
+            let _ = &mut super_frame;
+            let res_ok = transmit_sw_gso_segments_with_conntrack(
+                crate::DeviceCaps::default(),
+                NS,
+                local,
+                &mut frame_ok,
+                Ipv4Proto::Tcp,
+                100,
+                54,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |_seg_buf, on_accept| {
+                    on_accept();
+                    Ok(())
+                },
+            );
+            assert_eq!(res_ok, Ok(()));
+            let final_ct = table.lookup(&key_gso).unwrap();
+            assert_eq!(final_ct.state, CtProtoState::Tcp(TcpCtState::FinWait));
+            assert_eq!(final_ct.packets_orig, mid.packets_orig + 2);
+            assert_eq!(final_ct.bytes_orig, mid.bytes_orig + 160);
+            assert_eq!(ct_drain_ns(NS), 1);
+
+            // R6-A3 / B6-2 / C-MAJOR 3 regression: once segment 1 has been
+            // accepted, a subsequent segment failing with `InvalidBuffer` MUST
+            // remap to non-retryable `TxError::IoError` (NEVER `InvalidBuffer`),
+            // so outer TCP/UDP GSO callers never replay segment 1 from offset 0!
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    40_200,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    55,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let _ = table.update_on_packet(
+                NS,
+                IPPROTO_TCP,
+                peer,
+                local,
+                8080,
+                40_200,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                56,
+            );
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    40_200,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    57,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let mut frame_partial_inv = super_frame.as_slice().to_vec();
+            let mut partial_tx_count = 0usize;
+            let partial_inv_res = transmit_sw_gso_segments_with_conntrack(
+                crate::DeviceCaps::default(),
+                NS,
+                local,
+                &mut frame_partial_inv,
+                Ipv4Proto::Tcp,
+                100,
+                58,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |seg_buf, on_accept| {
+                    partial_tx_count += 1;
+                    if partial_tx_count == 1 {
+                        on_accept();
+                        Ok(())
+                    } else {
+                        Err((TxError::InvalidBuffer, seg_buf))
+                    }
+                },
+            );
+            assert_eq!(
+                partial_inv_res,
+                Err(TxError::IoError),
+                "post-accept InvalidBuffer must remap to IoError to prevent outer GSO replay"
+            );
+            assert_eq!(partial_tx_count, 2);
+
+            // R6-A2 / B6-1 / C-MAJOR 2 / C-MAJOR 1 regression: TCP AND UDP
+            // software GSO with `caps.tx_checksum = true` AND active POSTROUTING
+            // SNAT MUST run NAT on the fully checksummed segment BEFORE replacing
+            // the L4 checksum with the post-NAT hardware offload partial seed.
+            // Serialize with global NAT timeout tests (`NAT_TEST_SERIAL`)!
+            let _nat_serial = crate::nat::lock_nat_test_serial();
+            let nat_ip = Ipv4Addr::new(198, 51, 100, 77);
+            crate::nat::nat_drain_ns(NS);
+            crate::nat::nat_add_rule(
+                NS,
+                crate::nat::NatRule::Snat {
+                    src_net: local,
+                    prefix_len: 32,
+                    out_ifindex: crate::route::IFINDEX_ETH0,
+                    to_ip: nat_ip,
+                },
+            )
+            .expect("install SNAT rule");
+            let mut csum_caps = crate::DeviceCaps::default();
+            csum_caps.tx_checksum = true;
+
+            // (1) TCP software GSO + TX checksum offload + active SNAT
+            let mut frame_tcp_nat = super_frame.as_slice().to_vec();
+            let mut tcp_nat_segs = 0usize;
+            let tcp_nat_res = transmit_sw_gso_segments_with_conntrack(
+                csum_caps,
+                NS,
+                local,
+                &mut frame_tcp_nat,
+                Ipv4Proto::Tcp,
+                100,
+                59,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |seg_buf, on_accept| {
+                    tcp_nat_segs += 1;
+                    let data = seg_buf.data();
+                    // Verify SNAT rewrote source IP and TxOffload::Csum carries
+                    // the partial pseudo-header seed for the TRANSLATED tuple!
+                    assert_eq!(&data[ETH_HEADER_SIZE + 12..ETH_HEADER_SIZE + 16], &nat_ip.0);
+                    let l4_off = ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN;
+                    let expected_partial = compute_ipv4_partial_pseudo_csum(
+                        nat_ip,
+                        peer,
+                        crate::tcp::TCP_PROTO,
+                        (data.len() - l4_off) as u16,
+                    );
+                    assert_eq!(
+                        u16::from_be_bytes([data[l4_off + 16], data[l4_off + 17]]),
+                        expected_partial
+                    );
+                    assert_eq!(
+                        seg_buf.tx_offload(),
+                        crate::TxOffload::Csum {
+                            csum_start: l4_off as u16,
+                            csum_offset: 16,
+                        }
+                    );
+                    on_accept();
+                    Ok(())
+                },
+            );
+            assert_eq!(tcp_nat_res, Ok(()));
+            assert_eq!(tcp_nat_segs, 2);
+
+            // (2) UDP software GSO + TX checksum offload + active SNAT +
+            //     post-accept InvalidBuffer non-replay guarantee!
+            let udp_payload = alloc::vec![0x3Cu8; 160];
+            let udp_len = (UDP_HEADER_LEN + udp_payload.len()) as u16;
+            let mut udp_dgram = alloc::vec![0u8; udp_len as usize];
+            udp_dgram[0..2].copy_from_slice(&40_202u16.to_be_bytes());
+            udp_dgram[2..4].copy_from_slice(&5353u16.to_be_bytes());
+            udp_dgram[4..6].copy_from_slice(&udp_len.to_be_bytes());
+            udp_dgram[UDP_HEADER_LEN..].copy_from_slice(&udp_payload);
+            let udp_csum = crate::udp::compute_udp_checksum(local, peer, &udp_dgram);
+            let udp_csum = if udp_csum == 0 { 0xffff } else { udp_csum };
+            udp_dgram[6..8].copy_from_slice(&udp_csum.to_be_bytes());
+            let udp_ip_hdr = build_ipv4_header(local, peer, Ipv4Proto::Udp, udp_len, 64);
+            let udp_eth = crate::ethernet::EthHeader {
+                dst: EthAddr::new(0x02, 0, 0, 0, 0, 195),
+                src: EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                ethertype: ETHERTYPE_IPV4,
+            };
+            let mut udp_super =
+                alloc::vec![0u8; ETH_HEADER_SIZE + udp_ip_hdr.len() + udp_dgram.len()];
+            udp_super[..ETH_HEADER_SIZE].copy_from_slice(&udp_eth.to_bytes());
+            udp_super[ETH_HEADER_SIZE..ETH_HEADER_SIZE + udp_ip_hdr.len()]
+                .copy_from_slice(&udp_ip_hdr);
+            udp_super[ETH_HEADER_SIZE + udp_ip_hdr.len()..].copy_from_slice(&udp_dgram);
+
+            let mut udp_frame_nat = udp_super.clone();
+            let mut udp_nat_segs = 0usize;
+            let udp_nat_res = transmit_sw_gso_segments_with_conntrack(
+                csum_caps,
+                NS,
+                local,
+                &mut udp_frame_nat,
+                Ipv4Proto::Udp,
+                100,
+                60,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |seg_buf, on_accept| {
+                    udp_nat_segs += 1;
+                    let data = seg_buf.data();
+                    assert_eq!(&data[ETH_HEADER_SIZE + 12..ETH_HEADER_SIZE + 16], &nat_ip.0);
+                    let l4_off = ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN;
+                    let expected_partial = compute_ipv4_partial_pseudo_csum(
+                        nat_ip,
+                        peer,
+                        crate::udp::UDP_PROTO,
+                        (data.len() - l4_off) as u16,
+                    );
+                    assert_eq!(
+                        u16::from_be_bytes([data[l4_off + 6], data[l4_off + 7]]),
+                        expected_partial
+                    );
+                    assert_eq!(
+                        seg_buf.tx_offload(),
+                        crate::TxOffload::Csum {
+                            csum_start: l4_off as u16,
+                            csum_offset: 6,
+                        }
+                    );
+                    on_accept();
+                    Ok(())
+                },
+            );
+            assert_eq!(udp_nat_res, Ok(()));
+            assert_eq!(udp_nat_segs, 2);
+
+            let mut udp_frame_inv = udp_super.clone();
+            let mut udp_inv_calls = 0usize;
+            let udp_inv_res = transmit_sw_gso_segments_with_conntrack(
+                csum_caps,
+                NS,
+                local,
+                &mut udp_frame_inv,
+                Ipv4Proto::Udp,
+                100,
+                61,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |seg_buf, on_accept| {
+                    udp_inv_calls += 1;
+                    if udp_inv_calls == 1 {
+                        on_accept();
+                        Ok(())
+                    } else {
+                        Err((TxError::InvalidBuffer, seg_buf))
+                    }
+                },
+            );
+            assert_eq!(
+                udp_inv_res,
+                Err(TxError::IoError),
+                "UDP post-accept InvalidBuffer must remap to IoError so seg 1 is never replayed"
+            );
+            assert_eq!(udp_inv_calls, 2);
+
+            // R7-A3 regression: UDP software GSO where segment 1 was already
+            // accepted and segment 2 encounters `TxError::QueueFull` MUST NOT
+            // surface retryable `QueueFull` (`EAGAIN`); it remaps to non-retryable
+            // `TxError::NoBuffers` (`ENOBUFS`) so callers never resend segment 1!
+            let mut udp_frame_qfull = udp_super;
+            let mut udp_qfull_calls = 0usize;
+            let udp_qfull_res = transmit_sw_gso_segments_with_conntrack(
+                csum_caps,
+                NS,
+                local,
+                &mut udp_frame_qfull,
+                Ipv4Proto::Udp,
+                100,
+                62,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |seg_buf, on_accept| {
+                    udp_qfull_calls += 1;
+                    if udp_qfull_calls == 1 {
+                        on_accept();
+                        Ok(())
+                    } else {
+                        Err((TxError::QueueFull, seg_buf))
+                    }
+                },
+            );
+            assert_eq!(
+                udp_qfull_res,
+                Err(TxError::NoBuffers),
+                "UDP post-accept QueueFull must remap to NoBuffers (ENOBUFS), never EAGAIN"
+            );
+            assert_eq!(udp_qfull_calls, 2);
+
+            crate::nat::nat_drain_ns(NS);
+            drop(_nat_serial);
+            assert_eq!(ct_drain_ns(NS), 2);
         }
     }
 
@@ -16778,8 +20924,14 @@ mod tests {
     /// T2 from the original design (a sink recheck-method test) is deliberately
     /// ABSENT: under the mint-time safe-scope there is no runtime re-check to
     /// test, and the single-use / non-Clone properties are compile-time enforced.
+    /// Serializes hosted tests that temporarily mutate or inspect root-ns
+    /// primary network configuration (`rebind_root_primary_mac` vs
+    /// `d1iso_resolver_gates_tx_by_namespace_ownership`, C-MAJOR 2).
+    static GLOBAL_ROOT_NET_CONFIG_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[test]
     fn d1iso_resolver_gates_tx_by_namespace_ownership() {
+        let _root_cfg_serial = GLOBAL_ROOT_NET_CONFIG_TEST_LOCK.lock();
         // Make "eth0" resolvable. The registry rejects duplicate names, so if a
         // parallel test already registered one this is a no-op — every assert
         // below is invariant to WHICH eth0 instance is registered.
@@ -17329,9 +21481,9 @@ mod tests {
             crate::ipv4::build_ipv4_header(ip_a, ip_b, Ipv4Proto::Udp, udp.len() as u16, 64);
         let ip_pkt = WirePacket::try_from_slices(&[&ip_hdr, udp.as_slice()]).expect("build ip pkt");
         let mut q = VirtualHopQueue::new();
-        assert!(dispatch_ipv4_out_virtual(
-            ns_a, vlan_a, ip_pkt, 100, &mut q, false, None
-        ));
+        assert!(
+            dispatch_ipv4_out_virtual(ns_a, vlan_a, ip_pkt, 100, &mut q, false, None, 0).is_ok()
+        );
         deliver_veth_chain_queue(&mut q, 100);
         assert_eq!(
             srv.stats().rx_queue_len,
@@ -17359,8 +21511,9 @@ mod tests {
             .expect("build bad ip pkt");
         let mut q2 = VirtualHopQueue::new();
         assert!(dispatch_ipv4_out_virtual(
-            ns_a, vlan_wrong, ip_pkt_bad, 101, &mut q2, false, None
-        ));
+            ns_a, vlan_wrong, ip_pkt_bad, 101, &mut q2, false, None, 0
+        )
+        .is_ok());
         deliver_veth_chain_queue(&mut q2, 101);
         assert_eq!(
             srv.stats().rx_queue_len,
@@ -17441,15 +21594,15 @@ mod tests {
         // s1 and s2 join on eth0 (IFINDEX_ETH0); s_lo joins ONLY on lo (IFINDEX_LO).
         assert_eq!(
             s1.join_ipv6_multicast_group(group, crate::route::IFINDEX_ETH0),
-            Ok((true, crate::route::IFINDEX_ETH0))
+            Ok((true, crate::route::IFINDEX_ETH0, 0))
         );
         assert_eq!(
             s2.join_ipv6_multicast_group(group, crate::route::IFINDEX_ETH0),
-            Ok((false, crate::route::IFINDEX_ETH0))
+            Ok((false, crate::route::IFINDEX_ETH0, 0))
         );
         assert_eq!(
             s_lo.join_ipv6_multicast_group(group, crate::route::IFINDEX_LO),
-            Ok((true, crate::route::IFINDEX_LO))
+            Ok((true, crate::route::IFINDEX_LO, 0))
         );
 
         // 1. Send an MLDv2 General Query wrapped in Hop-by-Hop Router Alert with Hop Limit 1 on eth0.
@@ -17574,14 +21727,14 @@ mod tests {
                 false,
             )
             .expect("bind local");
-        assert_eq!(
+        assert!(matches!(
             rx_remote.join_ipv6_multicast_group(group, v_rx),
-            Ok((true, v_rx))
-        );
-        assert_eq!(
+            Ok((true, idx, g)) if idx == v_rx && g > 0
+        ));
+        assert!(matches!(
             rx_local.join_ipv6_multicast_group(group, v_tx),
-            Ok((true, v_tx))
-        );
+            Ok((true, idx, g)) if idx == v_tx && g > 0
+        ));
         crate::firewall::firewall_table_for_ns(ns_rx)
             .apply_control_command(&alloc::format!("allow udp dport {}", mport))
             .expect("allow udp6 veth mcast port");
@@ -18423,7 +22576,10 @@ mod tests {
         ));
         // 3. Unknown DEVMAP ifindex fails closed and increments drops.
         assert!(!xdp_execute_redirect(
-            crate::socket::XdpRedirectTarget::Dev(9999),
+            crate::socket::XdpRedirectTarget::Dev {
+                ifindex: 9999,
+                link_gen: None,
+            },
             NamespaceId::new(1),
             crate::route::IFINDEX_ETH0,
             mac,
@@ -18438,7 +22594,10 @@ mod tests {
         //    softirq drain before reaching process_frame_inner / ARP.
         let drops_before_stale = xdp_redirect_stats().drops.load(Ordering::Relaxed);
         assert!(!xdp_execute_redirect_pinned(
-            crate::socket::XdpRedirectTarget::Dev(crate::route::IFINDEX_ETH0),
+            crate::socket::XdpRedirectTarget::Dev {
+                ifindex: crate::route::IFINDEX_ETH0,
+                link_gen: Some(0),
+            },
             NamespaceId::new(0),
             crate::route::IFINDEX_ETH0,
             mac,
@@ -18462,6 +22621,7 @@ mod tests {
         let stale_item = LoopbackBacklogItem::XdpRedirectFrame {
             net_ns_id: NamespaceId::new(0),
             rx_ifindex: crate::route::IFINDEX_ETH0,
+            virtual_link_gen: None,
             our_mac: mac,
             our_ip: Ipv4Addr([10, 0, 2, 15]),
             now_ms: 100,
@@ -18619,6 +22779,7 @@ mod tests {
 
     #[test]
     fn veth_bridge_tuntap_and_packet_sock_enforce_per_ns_quotas() {
+        let _root_cfg_serial = GLOBAL_ROOT_NET_CONFIG_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = 91_885u64;
         // Packet sockets per-ns cap (MAX_PACKET_SOCKETS_PER_NS = 16).
@@ -18852,6 +23013,7 @@ mod tests {
         // egress / TCP path MTU capped when the namespace's eth0 MTU is lowered
         // to 1200.
         let _mtu_guard = TEST_ETH0_MTU_LOCK.lock();
+        let _root_vlan_guard = crate::vlan::ROOT_VLAN_TEST_LOCK.lock();
         struct RestoreMtu(u32);
         impl Drop for RestoreMtu {
             fn drop(&mut self) {
@@ -18930,5 +23092,1291 @@ mod tests {
             Err(TxError::InvalidBuffer)
         );
         let _ = crate::vlan::delete_vlan(0, vlan_if);
+    }
+
+    #[test]
+    fn fq_stack_mss_clamping_fallback_policy_and_flow_hash() {
+        // 1. Effective FQ batch MSS honors per-connection MSS and clamps to interface MTU.
+        assert_eq!(effective_fq_batch_mss(536, 1500), 536);
+        assert_eq!(effective_fq_batch_mss(0, 1500), 1460);
+        assert_eq!(effective_fq_batch_mss(1460, 900), 860);
+        assert_eq!(effective_fq_batch_mss(536, 900), 536);
+
+        // 2. Fallback policy permits direct TX ONLY for table/global/memory pressure
+        //    when the flow has no live/in-flight FQ packets; per-flow limit and
+        //    horizon errors never bypass FQ.
+        for err in [
+            crate::qdisc::FqEnqueueError::FlowTableFull,
+            crate::qdisc::FqEnqueueError::GlobalLimit,
+            crate::qdisc::FqEnqueueError::NoMemory,
+        ] {
+            assert!(should_fallback_direct_tx(err, false));
+            assert!(!should_fallback_direct_tx(err, true));
+        }
+        for err in [
+            crate::qdisc::FqEnqueueError::FlowLimit,
+            crate::qdisc::FqEnqueueError::HorizonExceeded,
+            crate::qdisc::FqEnqueueError::DeviceStale,
+        ] {
+            assert!(!should_fallback_direct_tx(err, false));
+            assert!(!should_fallback_direct_tx(err, true));
+        }
+
+        // 3. `tcp_v4_flow_hash` matches `fq_flow_hash_v4` with extracted TCP ports
+        //    and safely handles short slices.
+        let mut hdr = [0u8; 20];
+        hdr[0..2].copy_from_slice(&12345u16.to_be_bytes());
+        hdr[2..4].copy_from_slice(&443u16.to_be_bytes());
+        let src = Ipv4Addr([10, 0, 2, 15]);
+        let dst = Ipv4Addr([198, 51, 100, 1]);
+        assert_eq!(
+            tcp_v4_flow_hash(3, src, dst, &hdr),
+            crate::qdisc::fq_flow_hash_v4(3, src, dst, 12345, 443)
+        );
+        assert_eq!(
+            tcp_v4_flow_hash(3, src, dst, &[1, 2]),
+            crate::qdisc::fq_flow_hash_v4(3, src, dst, 0, 0)
+        );
+    }
+
+    #[test]
+    fn fq_batch_flush_helper_preserves_partial_settled_suffix_and_drops() {
+        mm::publish_heap_budgets();
+        let key: FqBatchKey = (
+            0,
+            Some(Ipv4Addr([10, 0, 2, 15])),
+            Ipv4Addr([198, 51, 100, 1]),
+            0,
+            64,
+            1460,
+            Some((0, 1)),
+        );
+        let mk_tok = |slot_idx: u32, tag: u8| crate::qdisc::FqInflightItem {
+            item: crate::qdisc::FqDequeueItem {
+                flow_hash: 0xabc,
+                edt_ns: 1_000,
+                pkt_len: 100,
+                payload: crate::qdisc::FqTxTcpSegment {
+                    sock_id: None,
+                    conn_gen: 0,
+                    src_ip: key.1,
+                    dst_ip: key.2,
+                    net_ns_id: key.3,
+                    ttl: key.4,
+                    mss: key.5,
+                    tx_device_pin: key.6,
+                    segment: WirePacket::try_copy_from_slice(&[tag; 20]).unwrap(),
+                },
+            },
+            net_ns_id: key.3,
+            slot_idx,
+            next_pkt_time_ns: 1_000,
+            credit_delta: -100,
+            prev_new_flow_streak: 0,
+        };
+
+        // 1. Multi-packet batch: pkt 0 OK, pkt 1 terminal drop, pkt 2..=3 backpressured!
+        let mut items = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+        for (i, tag) in [1u8, 2, 3, 4].into_iter().enumerate() {
+            items
+                .try_push(mk_tok(i as u32, tag))
+                .map_err(|(e, _)| e)
+                .expect("push batch item");
+        }
+        let mut active_key = Some(key);
+        let step = flush_fq_batch_with_sender(
+            &mut active_key,
+            &mut items,
+            |_k, slice| {
+                assert_eq!(slice.len(), 4);
+                let mut out = BatchTxOutcome::default();
+                out.record_one(true);
+                out.record_one(false);
+                out.backpressured_from = Some(2);
+                out
+            },
+            |_k, _first| panic!("multi-packet batch must call send_batch"),
+        );
+        assert!(active_key.is_none());
+        assert!(items.is_empty());
+        assert!(step.backpressured);
+        assert_eq!(step.settled_len, 2);
+        assert_eq!(step.settled[0], (0, 0, true, 1_000, None));
+        assert_eq!(step.settled[1], (1, 0, false, 1_000, None));
+        assert_eq!(step.requeue.len(), 2);
+        assert_eq!(
+            step.requeue.as_slice()[0].item.payload.segment.as_slice()[0],
+            3
+        );
+        assert_eq!(
+            step.requeue.as_slice()[1].item.payload.segment.as_slice()[0],
+            4
+        );
+
+        // 2. Single-packet backpressure moves item by ownership with zero extra alloc.
+        let mut single_items = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+        single_items
+            .try_push(mk_tok(7, 9))
+            .map_err(|(e, _)| e)
+            .expect("push single item");
+        let mut single_key = Some(key);
+        let single_step = flush_fq_batch_with_sender(
+            &mut single_key,
+            &mut single_items,
+            |_k, _slice| panic!("single-packet batch must call send_single"),
+            |_k, _first| Err(TxError::QueueFull),
+        );
+        assert!(single_step.backpressured);
+        assert_eq!(single_step.settled_len, 0);
+        assert_eq!(single_step.requeue.len(), 1);
+        assert_eq!(single_step.requeue.as_slice()[0].slot_idx, 7);
+
+        // 3. Single-packet terminal drop records settled_ok = false.
+        let mut drop_items = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+        drop_items
+            .try_push(mk_tok(8, 10))
+            .map_err(|(e, _)| e)
+            .expect("push drop item");
+        let mut drop_key = Some(key);
+        let drop_step = flush_fq_batch_with_sender(
+            &mut drop_key,
+            &mut drop_items,
+            |_k, _slice| panic!("single-packet batch must call send_single"),
+            |_k, _first| Err(TxError::FirewallDenied),
+        );
+        assert!(!drop_step.backpressured);
+        assert_eq!(drop_step.settled_len, 1);
+        assert_eq!(drop_step.settled[0], (8, 0, false, 0, None));
+        assert!(drop_step.requeue.is_empty());
+
+        // 4. Production single-requeue defer predicate: defers ONLY same-flow
+        //    tokens (`slot_idx` match) while keeping unrelated sibling flows on
+        //    the identical `(src_ip, dst_ip, ns, ttl, mss, tx_device_pin)` immediate.
+        let same_flow_tok = mk_tok(7, 11);
+        let sibling_flow_tok = mk_tok(99, 12);
+        assert!(should_defer_fq_single_requeue(
+            single_step.requeue.as_slice(),
+            &same_flow_tok
+        ));
+        assert!(!should_defer_fq_single_requeue(
+            single_step.requeue.as_slice(),
+            &sibling_flow_tok
+        ));
+    }
+
+    #[test]
+    fn net_tcp_stack10_bridge_flood_20_veth_ports_delivers_all_and_matches_transfer_counters() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const PORT_COUNT: usize = 20;
+        let ns_br = 88_200u64;
+        let br_if = crate::bridge::create_bridge(ns_br, "br20").expect("create bridge");
+        crate::bridge::set_bridge_flags(ns_br, br_if, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("bridge up");
+        crate::bridge::add_bridge_ipv4(ns_br, br_if, Ipv4Addr::new(10, 220, 0, 1), 24)
+            .expect("bridge ip");
+
+        let table = socket_table();
+        let proc_ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = crate::SocketLabel {
+            creator: proc_ctx,
+            secmark: 0,
+        };
+        let mut peer_socks = alloc::vec::Vec::with_capacity(PORT_COUNT);
+        let mut br_ports = alloc::vec::Vec::with_capacity(PORT_COUNT);
+        let mut peer_ns_ids = alloc::vec::Vec::with_capacity(PORT_COUNT);
+        let mut peer_ifs = alloc::vec::Vec::with_capacity(PORT_COUNT);
+
+        let mcast_dst = Ipv4Addr::new(239, 0, 0, 42);
+        for i in 0..PORT_COUNT {
+            let peer_ns = 88_201u64 + i as u64;
+            let name_a = alloc::format!("bv20a{}", i);
+            let name_b = alloc::format!("bv20b{}", i);
+            let (va, vb) =
+                crate::veth::create_veth_pair(ns_br, &name_a, peer_ns, &name_b).expect("veth pair");
+            crate::veth::set_veth_flags(ns_br, va, crate::route::IFF_UP, crate::route::IFF_UP)
+                .expect("va up");
+            crate::veth::set_veth_flags(peer_ns, vb, crate::route::IFF_UP, crate::route::IFF_UP)
+                .expect("vb up");
+            crate::veth::add_veth_ipv4(peer_ns, vb, Ipv4Addr::new(10, 220, 0, 10 + i as u8), 24)
+                .expect("vb ip");
+            crate::firewall::firewall_table_for_ns(peer_ns)
+                .apply_control_command("allow udp dport 9999")
+                .expect("fw allow udp 9999");
+            crate::bridge::add_bridge_port(ns_br, br_if, va).expect("enslave port");
+
+            let sock = table
+                .create_udp_socket_in_domain(
+                    crate::SocketDomain::Inet4,
+                    label,
+                    NamespaceId(peer_ns),
+                )
+                .expect("create peer udp socket");
+            table
+                .bind_udp(
+                    &sock,
+                    &proc_ctx,
+                    cap::CapId::INVALID,
+                    Ipv4Addr::UNSPECIFIED,
+                    Some(9999),
+                    true,
+                    crate::BindCharge::Explicit,
+                )
+                .expect("bind peer udp");
+            sock.join_multicast_group(mcast_dst, vb)
+                .expect("join socket multicast group");
+            let _ = crate::igmp::join_group(peer_ns, mcast_dst, vb).expect("join igmp group");
+
+            br_ports.push(va);
+            peer_ns_ids.push(peer_ns);
+            peer_ifs.push(vb);
+            peer_socks.push(sock);
+        }
+
+        // Send one IPv4 multicast UDP packet out the bridge: all 20 veth peers must
+        // receive it (previous MAX_LOOPBACK_CHAIN=16 dropped ports 16..19 silently).
+        let udp = crate::udp::build_udp_datagram(
+            Ipv4Addr::new(10, 220, 0, 1),
+            mcast_dst,
+            4000,
+            9999,
+            b"flood-20-ports",
+        )
+        .expect("build multicast udp");
+        let ip_hdr = crate::ipv4::build_ipv4_header(
+            Ipv4Addr::new(10, 220, 0, 1),
+            mcast_dst,
+            Ipv4Proto::Udp,
+            udp.len() as u16,
+            64,
+        );
+        let ip_pkt = WirePacket::try_from_slices(&[&ip_hdr, udp.as_slice()]).expect("build ip pkt");
+        let mut queue = VirtualHopQueue::new();
+        assert!(
+            dispatch_ipv4_out_virtual(ns_br, br_if, ip_pkt, 200, &mut queue, false, None, 0)
+                .is_ok()
+        );
+        deliver_veth_chain_queue(&mut queue, 200);
+
+        for i in 0..PORT_COUNT {
+            assert_eq!(
+                peer_socks[i].stats().rx_queue_len,
+                1,
+                "peer {} of {} must receive flooded broadcast frame",
+                i,
+                PORT_COUNT
+            );
+            let src_snap =
+                crate::veth::lookup_veth_by_index(ns_br, br_ports[i]).expect("lookup bridge port");
+            let peer_snap = crate::veth::lookup_veth_by_index(peer_ns_ids[i], peer_ifs[i])
+                .expect("lookup peer");
+            assert_eq!(
+                src_snap.tx_packets, 1,
+                "bridge port {} tx_packets must equal delivered frames",
+                i
+            );
+            assert_eq!(
+                peer_snap.rx_packets, 1,
+                "peer {} rx_packets must equal delivered frames",
+                i
+            );
+            assert_eq!(src_snap.tx_dropped, 0);
+        }
+
+        // Depth overflow on VirtualHopQueue must fail push() and record a drop
+        // instead of falsely incrementing tx_packets/rx_packets.
+        let ip_pkt_deep =
+            WirePacket::try_from_slices(&[&ip_hdr, udp.as_slice()]).expect("build deep ip pkt");
+        let mut deep_q = VirtualHopQueue::new();
+        assert_eq!(
+            dispatch_ipv4_out_virtual(
+                ns_br,
+                br_ports[0],
+                ip_pkt_deep,
+                201,
+                &mut deep_q,
+                true,
+                None,
+                MAX_VETH_FORWARD_DEPTH,
+            ),
+            Err(TxError::QueueFull)
+        );
+        let src0_after =
+            crate::veth::lookup_veth_by_index(ns_br, br_ports[0]).expect("lookup port 0");
+        assert_eq!(
+            src0_after.tx_packets, 1,
+            "dropped deep hop must not increment tx_packets"
+        );
+        assert_eq!(
+            src0_after.tx_dropped, 1,
+            "dropped deep hop must increment tx_dropped"
+        );
+
+        for sock in peer_socks {
+            table.close(sock.id);
+        }
+        for i in 0..PORT_COUNT {
+            let _ = crate::igmp::leave_group(peer_ns_ids[i], mcast_dst, peer_ifs[i]);
+            let _ = crate::veth::delete_veth_link(ns_br, br_ports[i]);
+            crate::firewall::firewall_remove_ns(peer_ns_ids[i]);
+        }
+        let _ = crate::bridge::delete_bridge(ns_br, br_if);
+        crate::firewall::firewall_remove_ns(ns_br);
+    }
+
+    #[test]
+    fn net_tcp_stack10_chained_bridge_budget_exhaustion_matches_transfer_and_drop_counters() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Root bridge -> 5 downstream bridges -> 26 leaf veth ports each (5 + 130 = 135 hops).
+        // Peak queue occupancy stays <= 125 (< 128), while cumulative hops exceed
+        // MAX_VETH_HOP_BUDGET (128). Every accepted hop must be delivered (123 leaf
+        // receivers), and the 7 rejected hops must increment tx_dropped without false transfers.
+        const CHILD_BRIDGES: usize = 5;
+        const LEAF_PORTS_PER_CHILD: usize = 26;
+        let ns_root = 88_400u64;
+        let root_br = crate::bridge::create_bridge(ns_root, "rbr0").expect("root bridge");
+        crate::bridge::set_bridge_flags(
+            ns_root,
+            root_br,
+            crate::route::IFF_UP,
+            crate::route::IFF_UP,
+        )
+        .expect("root br up");
+        crate::bridge::add_bridge_ipv4(ns_root, root_br, Ipv4Addr::new(10, 240, 0, 1), 16)
+            .expect("root br ip");
+
+        let table = socket_table();
+        let proc_ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = crate::SocketLabel {
+            creator: proc_ctx,
+            secmark: 0,
+        };
+        let mcast_dst = Ipv4Addr::new(239, 0, 1, 42);
+
+        let mut root_ports = alloc::vec::Vec::new();
+        let mut child_ns_ids = alloc::vec::Vec::new();
+        let mut child_br_ifs = alloc::vec::Vec::new();
+        let mut leaf_src_ports = alloc::vec::Vec::new();
+        let mut leaf_peer_ns = alloc::vec::Vec::new();
+        let mut leaf_peer_ifs = alloc::vec::Vec::new();
+        let mut boundary_socks = alloc::vec::Vec::new();
+
+        let mut next_ns = 88_401u64;
+        for c in 0..CHILD_BRIDGES {
+            let c_ns = next_ns;
+            next_ns += 1;
+            let c_br = crate::bridge::create_bridge(c_ns, &alloc::format!("cbr{}", c))
+                .expect("child bridge");
+            crate::bridge::set_bridge_flags(c_ns, c_br, crate::route::IFF_UP, crate::route::IFF_UP)
+                .expect("child br up");
+            let (ra, cb) = crate::veth::create_veth_pair(
+                ns_root,
+                &alloc::format!("rc{}a", c),
+                c_ns,
+                &alloc::format!("rc{}b", c),
+            )
+            .expect("root-child veth");
+            crate::veth::set_veth_flags(ns_root, ra, crate::route::IFF_UP, crate::route::IFF_UP)
+                .expect("ra up");
+            crate::veth::set_veth_flags(c_ns, cb, crate::route::IFF_UP, crate::route::IFF_UP)
+                .expect("cb up");
+            crate::bridge::add_bridge_port(ns_root, root_br, ra).expect("enslave ra");
+            crate::bridge::add_bridge_port(c_ns, c_br, cb).expect("enslave cb");
+
+            root_ports.push(ra);
+            child_ns_ids.push(c_ns);
+            child_br_ifs.push(c_br);
+
+            for l in 0..LEAF_PORTS_PER_CHILD {
+                let l_ns = next_ns;
+                next_ns += 1;
+                let (la, lb) = crate::veth::create_veth_pair(
+                    c_ns,
+                    &alloc::format!("l{}_{}a", c, l),
+                    l_ns,
+                    &alloc::format!("l{}_{}b", c, l),
+                )
+                .expect("leaf veth");
+                crate::veth::set_veth_flags(c_ns, la, crate::route::IFF_UP, crate::route::IFF_UP)
+                    .expect("la up");
+                crate::veth::set_veth_flags(l_ns, lb, crate::route::IFF_UP, crate::route::IFF_UP)
+                    .expect("lb up");
+                let ip_b = Ipv4Addr::new(10, 240, (c + 1) as u8, (l + 2) as u8);
+                crate::veth::add_veth_ipv4(l_ns, lb, ip_b, 16).expect("lb ip");
+                crate::bridge::add_bridge_port(c_ns, c_br, la).expect("enslave la");
+
+                // Attach real UDP multicast receivers on the final child bridge where
+                // the 128-hop cutoff lands (19 delivered, 7 dropped) while keeping
+                // hosted SocketObject heap usage bounded.
+                if c == CHILD_BRIDGES - 1 {
+                    crate::firewall::firewall_table_for_ns(l_ns)
+                        .apply_control_command("allow udp dport 9998")
+                        .expect("fw allow");
+                    let sock = table
+                        .create_udp_socket_in_domain(
+                            crate::SocketDomain::Inet4,
+                            label,
+                            NamespaceId(l_ns),
+                        )
+                        .expect("leaf udp");
+                    table
+                        .bind_udp(
+                            &sock,
+                            &proc_ctx,
+                            cap::CapId::INVALID,
+                            Ipv4Addr::UNSPECIFIED,
+                            Some(9998),
+                            true,
+                            crate::BindCharge::Explicit,
+                        )
+                        .expect("bind leaf");
+                    sock.join_multicast_group(mcast_dst, lb)
+                        .expect("join sock mcast");
+                    let _ = crate::igmp::join_group(l_ns, mcast_dst, lb).expect("join igmp");
+                    boundary_socks.push((leaf_src_ports.len(), sock));
+                }
+
+                leaf_src_ports.push((c_ns, la));
+                leaf_peer_ns.push(l_ns);
+                leaf_peer_ifs.push(lb);
+            }
+        }
+
+        let udp = crate::udp::build_udp_datagram(
+            Ipv4Addr::new(10, 240, 0, 1),
+            mcast_dst,
+            4001,
+            9998,
+            b"budget-128",
+        )
+        .expect("build udp");
+        let ip_hdr = crate::ipv4::build_ipv4_header(
+            Ipv4Addr::new(10, 240, 0, 1),
+            mcast_dst,
+            Ipv4Proto::Udp,
+            udp.len() as u16,
+            64,
+        );
+        let ip_pkt = WirePacket::try_from_slices(&[&ip_hdr, udp.as_slice()]).expect("build ip");
+        let mut q = VirtualHopQueue::new();
+        assert!(
+            dispatch_ipv4_out_virtual(ns_root, root_br, ip_pkt, 300, &mut q, false, None, 0)
+                .is_ok()
+        );
+        deliver_veth_chain_queue(&mut q, 300);
+
+        let mut total_leaf_tx = 0u64;
+        let mut total_leaf_rx = 0u64;
+        let mut total_leaf_dropped = 0u64;
+        for i in 0..leaf_src_ports.len() {
+            let (c_ns, src_if) = leaf_src_ports[i];
+            let src_snap = crate::veth::lookup_veth_by_index(c_ns, src_if).expect("src snap");
+            let peer_snap = crate::veth::lookup_veth_by_index(leaf_peer_ns[i], leaf_peer_ifs[i])
+                .expect("peer snap");
+            assert_eq!(
+                src_snap.tx_packets, peer_snap.rx_packets,
+                "leaf {} tx_packets and peer rx_packets must match",
+                i
+            );
+            assert_eq!(
+                src_snap.tx_packets + src_snap.tx_dropped,
+                1,
+                "leaf {} must be either delivered or accounted in tx_dropped",
+                i
+            );
+            total_leaf_tx += src_snap.tx_packets;
+            total_leaf_rx += peer_snap.rx_packets;
+            total_leaf_dropped += src_snap.tx_dropped;
+        }
+        let mut boundary_delivered = 0usize;
+        for &(leaf_idx, ref sock) in &boundary_socks {
+            let rx_len = sock.stats().rx_queue_len;
+            let (c_ns, src_if) = leaf_src_ports[leaf_idx];
+            let src_snap = crate::veth::lookup_veth_by_index(c_ns, src_if).expect("src snap");
+            assert_eq!(
+                src_snap.tx_packets, rx_len as u64,
+                "boundary leaf {} tx_packets must equal actual socket rx_queue_len",
+                leaf_idx
+            );
+            boundary_delivered += rx_len;
+        }
+        let expected_leaf_delivered = MAX_VETH_HOP_BUDGET - CHILD_BRIDGES;
+        assert_eq!(total_leaf_tx, expected_leaf_delivered as u64);
+        assert_eq!(total_leaf_rx, expected_leaf_delivered as u64);
+        assert_eq!(
+            total_leaf_dropped,
+            (CHILD_BRIDGES * LEAF_PORTS_PER_CHILD - expected_leaf_delivered) as u64
+        );
+        assert_eq!(
+            boundary_delivered,
+            expected_leaf_delivered - (CHILD_BRIDGES - 1) * LEAF_PORTS_PER_CHILD
+        );
+
+        for (leaf_idx, sock) in boundary_socks {
+            table.close(sock.id);
+            let _ = crate::igmp::leave_group(
+                leaf_peer_ns[leaf_idx],
+                mcast_dst,
+                leaf_peer_ifs[leaf_idx],
+            );
+            crate::firewall::firewall_remove_ns(leaf_peer_ns[leaf_idx]);
+        }
+        for i in 0..leaf_peer_ns.len() {
+            let (c_ns, src_if) = leaf_src_ports[i];
+            let _ = crate::veth::delete_veth_link(c_ns, src_if);
+        }
+        for i in 0..CHILD_BRIDGES {
+            let _ = crate::veth::delete_veth_link(ns_root, root_ports[i]);
+            let _ = crate::bridge::delete_bridge(child_ns_ids[i], child_br_ifs[i]);
+            crate::firewall::firewall_remove_ns(child_ns_ids[i]);
+        }
+        let _ = crate::bridge::delete_bridge(ns_root, root_br);
+        crate::firewall::firewall_remove_ns(ns_root);
+    }
+
+    #[test]
+    fn net_tcp_stack10_virtual_hop_oom_and_typed_errors_and_ipv6_vlan_drop() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_a = 88_600u64;
+        let ns_b = 88_601u64;
+        let br = crate::bridge::create_bridge(ns_a, "oombr0").expect("bridge");
+        crate::bridge::set_bridge_flags(ns_a, br, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("br up");
+        crate::bridge::add_bridge_ipv4(ns_a, br, Ipv4Addr::new(10, 241, 0, 1), 24).expect("br ip");
+        let (va, vb) = crate::veth::create_veth_pair(ns_a, "ooma0", ns_b, "oomb0").expect("veth");
+        crate::veth::set_veth_flags(ns_a, va, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("va up");
+        crate::veth::set_veth_flags(ns_b, vb, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("vb up");
+        crate::bridge::add_bridge_port(ns_a, br, va).expect("enslave");
+
+        // 1. Bridge clone OOM must account tx_dropped + global drop and return TxError::NoMemory.
+        let udp = crate::udp::build_udp_datagram(
+            Ipv4Addr::new(10, 241, 0, 1),
+            Ipv4Addr::new(10, 241, 0, 2),
+            5000,
+            5001,
+            b"oom-clone",
+        )
+        .expect("udp");
+        let ip_hdr = crate::ipv4::build_ipv4_header(
+            Ipv4Addr::new(10, 241, 0, 1),
+            Ipv4Addr::new(10, 241, 0, 2),
+            Ipv4Proto::Udp,
+            udp.len() as u16,
+            64,
+        );
+        let ip_pkt = WirePacket::try_from_slices(&[&ip_hdr, udp.as_slice()]).expect("ip pkt");
+        let drops_before = NET_RX_SOFTIRQ_STATS.dropped.load(Ordering::Relaxed);
+        WirePacket::fail_next_admission_for_test();
+        let mut q = VirtualHopQueue::new();
+        assert_eq!(
+            dispatch_ipv4_out_virtual(ns_a, br, ip_pkt, 400, &mut q, false, None, 0),
+            Err(TxError::NoMemory)
+        );
+        let va_snap = crate::veth::lookup_veth_by_index(ns_a, va).expect("va snap");
+        assert_eq!(va_snap.tx_packets, 0);
+        assert_eq!(va_snap.tx_dropped, 1);
+        assert_eq!(
+            NET_RX_SOFTIRQ_STATS.dropped.load(Ordering::Relaxed),
+            drops_before + 1
+        );
+        let br_snap_oom = crate::bridge::lookup_bridge_by_index(ns_a, br).expect("br snap");
+        assert_eq!(
+            br_snap_oom.tx_packets, 0,
+            "bridge master tx_packets must remain 0 when all egress ports fail"
+        );
+        assert_eq!(
+            br_snap_oom.tx_bytes, 0,
+            "bridge master tx_bytes must remain 0 when all egress ports fail"
+        );
+
+        // 1b. Bridge with only an MTU-ineligible veth port returns InvalidBuffer without
+        //     recording bridge master TX counters.
+        crate::veth::set_veth_mtu(ns_a, va, crate::route::MIN_ETH_MTU).expect("low mtu");
+        let udp_large = crate::udp::build_udp_datagram(
+            Ipv4Addr::new(10, 241, 0, 1),
+            Ipv4Addr::new(10, 241, 0, 2),
+            5000,
+            5001,
+            &[0x55u8; 600],
+        )
+        .expect("udp large");
+        let ip_hdr_large = crate::ipv4::build_ipv4_header(
+            Ipv4Addr::new(10, 241, 0, 1),
+            Ipv4Addr::new(10, 241, 0, 2),
+            Ipv4Proto::Udp,
+            udp_large.len() as u16,
+            64,
+        );
+        let ip_pkt_mtu = WirePacket::try_from_slices(&[&ip_hdr_large, udp_large.as_slice()])
+            .expect("ip pkt mtu");
+        let mut q_mtu = VirtualHopQueue::new();
+        assert_eq!(
+            dispatch_ipv4_out_virtual(ns_a, br, ip_pkt_mtu, 400, &mut q_mtu, false, None, 0),
+            Err(TxError::MessageTooLarge)
+        );
+        assert_eq!(
+            crate::bridge::lookup_bridge_by_index(ns_a, br)
+                .expect("br snap")
+                .tx_packets,
+            0
+        );
+        crate::veth::set_veth_mtu(ns_a, va, 1500).expect("restore mtu");
+
+        // 1c. Bridge with only a down veth port returns LinkDown without recording
+        //     bridge master TX counters.
+        crate::veth::set_veth_flags(ns_a, va, 0, crate::route::IFF_UP).expect("va down");
+        let ip_pkt_down =
+            WirePacket::try_from_slices(&[&ip_hdr, udp.as_slice()]).expect("ip pkt down");
+        let mut q_down = VirtualHopQueue::new();
+        assert_eq!(
+            dispatch_ipv4_out_virtual(ns_a, br, ip_pkt_down, 400, &mut q_down, false, None, 0),
+            Err(TxError::LinkDown)
+        );
+        assert_eq!(
+            crate::bridge::lookup_bridge_by_index(ns_a, br)
+                .expect("br snap")
+                .tx_packets,
+            0
+        );
+        crate::veth::set_veth_flags(ns_a, va, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("va up restore");
+
+        // 1d. AF_PACKET transmit_packet_frame on a bridge with a single full TAP port
+        //     must propagate QueueFull (never false Ok(())) and leave bridge master stats unchanged.
+        let br_tap = crate::bridge::create_bridge(ns_a, "oombrtap0").expect("br_tap");
+        crate::bridge::set_bridge_flags(ns_a, br_tap, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("br_tap up");
+        let tap_info = crate::tuntap::attach_or_create_tuntap(
+            ns_a,
+            "oomtap0",
+            crate::tuntap::IFF_TAP | crate::tuntap::IFF_NO_PI,
+        )
+        .expect("create tap");
+        crate::tuntap::set_tuntap_flags(
+            ns_a,
+            tap_info.ifindex,
+            crate::route::IFF_UP,
+            crate::route::IFF_UP,
+        )
+        .expect("tap up");
+        crate::bridge::add_bridge_port(ns_a, br_tap, tap_info.ifindex).expect("enslave tap");
+        let mut raw_l2 = [0u8; 60];
+        raw_l2[0..6].copy_from_slice(&[0xff; 6]);
+        raw_l2[6..12].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        raw_l2[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+        for _ in 0..crate::tuntap::MAX_TUNTAP_RX_PACKETS {
+            crate::tuntap::enqueue_kernel_to_tuntap(ns_a, tap_info.ifindex, &raw_l2, 0x88b5)
+                .expect("fill tap");
+        }
+        assert_eq!(
+            transmit_packet_frame(ns_a, br_tap, &raw_l2),
+            Err(TxError::QueueFull)
+        );
+        assert_eq!(
+            crate::bridge::lookup_bridge_by_index(ns_a, br_tap)
+                .expect("br_tap snap")
+                .tx_packets,
+            0
+        );
+
+        // 1e. Direct IPv6 TAP enqueue maps TunTapError via tuntap_err_to_tx_error.
+        let mut eth_v6_tap = [0u8; ETH_HEADER_SIZE + 40];
+        eth_v6_tap[0..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        eth_v6_tap[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        eth_v6_tap[12..14].copy_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
+        eth_v6_tap[ETH_HEADER_SIZE] = 0x60;
+        let v6_tap_frame = WirePacket::try_copy_from_slice(&eth_v6_tap).expect("v6 tap frame");
+        let mut q6_tap = Ipv6VirtualHopQueue::new();
+        assert_eq!(
+            transmit_ipv6_eth_frame_step(
+                ns_a,
+                tap_info.ifindex,
+                v6_tap_frame,
+                400,
+                0,
+                &mut q6_tap,
+                false,
+            ),
+            Err(TxError::QueueFull)
+        );
+        assert_eq!(
+            tuntap_err_to_tx_error(crate::tuntap::TunTapError::NoMemory),
+            TxError::NoMemory
+        );
+        let _ = crate::tuntap::detach_tuntap(ns_a, tap_info.ifindex);
+        let _ = crate::bridge::delete_bridge(ns_a, br_tap);
+
+        // 2. IPv6 VLAN-over-veth rejection at exceeded depth must NOT increment VLAN TX stats.
+        let vlan_if =
+            crate::vlan::create_vlan(ns_a, "ooma0.100", va, 100, va_snap.mac, va_snap.mtu)
+                .expect("vlan");
+        crate::vlan::set_vlan_flags(ns_a, vlan_if, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("vlan up");
+        let mut eth_v6 = [0u8; ETH_HEADER_SIZE + 40];
+        eth_v6[0..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        eth_v6[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        eth_v6[12..14].copy_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
+        eth_v6[ETH_HEADER_SIZE] = 0x60; // IPv6 version 6
+        let v6_frame = WirePacket::try_copy_from_slice(&eth_v6).expect("v6 frame");
+        let mut q6 = Ipv6VirtualHopQueue::new();
+        assert_eq!(
+            transmit_ipv6_eth_frame_step(
+                ns_a,
+                vlan_if,
+                v6_frame,
+                401,
+                MAX_IPV6_FORWARD_DEPTH,
+                &mut q6,
+                false,
+            ),
+            Err(TxError::QueueFull)
+        );
+        let vlan_snap = crate::vlan::lookup_vlan_by_index(ns_a, vlan_if).expect("vlan snap");
+        assert_eq!(
+            vlan_snap.tx_packets, 0,
+            "rejected IPv6 VLAN hop must not record VLAN TX packets"
+        );
+        assert_eq!(
+            vlan_snap.tx_bytes, 0,
+            "rejected IPv6 VLAN hop must not record VLAN TX bytes"
+        );
+        let va_after_v6 = crate::veth::lookup_veth_by_index(ns_a, va).expect("va snap");
+        // 1 from clone OOM + 1 from MTU mismatch + 1 from IPv6 VLAN depth drop = 3
+        assert_eq!(va_after_v6.tx_dropped, 3);
+
+        let _ = crate::vlan::delete_vlan(ns_a, vlan_if);
+        let _ = crate::veth::delete_veth_link(ns_a, va);
+        let _ = crate::bridge::delete_bridge(ns_a, br);
+        crate::firewall::firewall_remove_ns(ns_a);
+        crate::firewall::firewall_remove_ns(ns_b);
+    }
+
+    #[test]
+    fn net_tcp_stack10_ipv4_reply_resets_forwarding_depth_independently() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_a = 88_610u64;
+        let ns_b = 0u64;
+        let (va, vb) = crate::veth::create_veth_pair(ns_a, "dpa0", ns_b, "dpb0").expect("veth");
+        crate::veth::set_veth_flags(ns_a, va, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("va up");
+        crate::veth::set_veth_flags(ns_b, vb, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("vb up");
+        let ip_a = Ipv4Addr::new(10, 242, 0, 1);
+        let ip_b = Ipv4Addr::new(10, 242, 0, 2);
+        let port_a = 44_444u16;
+        let port_b = 8080u16;
+        crate::veth::add_veth_ipv4(ns_a, va, ip_a, 24).expect("va ip");
+        crate::veth::add_veth_ipv4(ns_b, vb, ip_b, 24).expect("vb ip");
+        let route_dst = Ipv4Addr::new(10, 242, 0, 0);
+        root_add_v4_route(crate::route::Ipv4RouteEntry {
+            dst: route_dst,
+            prefix_len: 24,
+            gateway: None,
+            ifindex: vb,
+            metric: 10,
+            flags: crate::route::RTF_UP,
+        })
+        .expect("add reply route");
+
+        // Establish a tracked TCP flow in root ns (`ns_b = 0`) so both ingress
+        // and the routed ACK reply match default ESTABLISHED rules with zero
+        // root firewall mutation.
+        let _ = crate::conntrack::ct_egress_tcp(
+            ns_b,
+            ip_b,
+            ip_a,
+            port_b,
+            port_a,
+            TCP_FLAG_SYN,
+            0,
+            500,
+            || Ok::<(), ()>(()),
+        );
+        let _ = crate::conntrack::ct_process_tcp(
+            ns_b,
+            ip_a,
+            ip_b,
+            port_a,
+            port_b,
+            TCP_FLAG_SYN | TCP_FLAG_ACK,
+            0,
+            501,
+        );
+        let _ = crate::conntrack::ct_egress_tcp(
+            ns_b,
+            ip_b,
+            ip_a,
+            port_b,
+            port_a,
+            TCP_FLAG_ACK,
+            0,
+            502,
+            || Ok::<(), ()>(()),
+        );
+
+        let table = socket_table();
+        let proc_ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let sock = table
+            .create_tcp_socket_in_domain(
+                crate::SocketDomain::Inet4,
+                crate::SocketLabel {
+                    creator: proc_ctx,
+                    secmark: 0,
+                },
+                NamespaceId(ns_b),
+            )
+            .expect("create tcp sock");
+        let mut tcb =
+            crate::tcp::TcpControlBlock::new_server(ip_b, port_b, ip_a, port_a, 1000, 2000);
+        tcb.state = crate::tcp::TcpState::Established;
+        tcb.snd_nxt = 1001;
+        tcb.snd_una = 1001;
+        tcb.rcv_nxt = 2001;
+        table.install_established_tcp_for_test(&sock, tcb);
+
+        // Build an inbound TCP data segment arriving at ns_b at the maximum
+        // permitted forwarding depth (MAX_VETH_FORWARD_DEPTH - 1 = 15).
+        let tcp_seg = crate::tcp::build_tcp_segment(
+            ip_a,
+            ip_b,
+            port_a,
+            port_b,
+            2001,
+            1001,
+            TCP_FLAG_ACK | crate::TCP_FLAG_PSH,
+            65535,
+            b"depth-reset",
+        );
+        let ip_hdr =
+            crate::ipv4::build_ipv4_header(ip_a, ip_b, Ipv4Proto::Tcp, tcp_seg.len() as u16, 64);
+        let ip_pkt = WirePacket::try_from_slices(&[&ip_hdr, tcp_seg.as_slice()]).expect("ip pkt");
+        let va_snap = crate::veth::lookup_veth_by_index(ns_a, va).expect("va");
+        let vb_snap = crate::veth::lookup_veth_by_index(ns_b, vb).expect("vb");
+
+        let mut q = VirtualHopQueue::new();
+        assert!(q
+            .push(VethHop {
+                dst_ns_id: ns_b,
+                in_ifindex: vb,
+                link_gen: None,
+                src_mac: va_snap.mac,
+                dst_mac: vb_snap.mac,
+                vlan_id: None,
+                depth: MAX_VETH_FORWARD_DEPTH - 1,
+                ip_pkt,
+            })
+            .is_ok());
+        deliver_veth_chain_queue(&mut q, 505);
+
+        // The freshly generated TCP ACK reply must reset depth to 0 and traverse
+        // vb -> va cleanly rather than being dropped at depth 16.
+        let vb_after = crate::veth::lookup_veth_by_index(ns_b, vb).expect("vb after");
+        let va_after = crate::veth::lookup_veth_by_index(ns_a, va).expect("va after");
+        assert_eq!(
+            vb_after.tx_packets, 1,
+            "TCP ACK reply must transmit out vb at fresh depth 0"
+        );
+        assert_eq!(
+            vb_after.tx_dropped, 0,
+            "TCP ACK reply must not hit depth limit"
+        );
+        assert_eq!(va_after.rx_packets, 1, "TCP ACK reply must reach va");
+
+        table.close(sock.id);
+        let _ = root_del_v4_route(route_dst, 24, None);
+        let _ = crate::veth::delete_veth_link(ns_a, va);
+    }
+
+    #[test]
+    fn net_tcp_stack11_backpressure_wakes_vlan_tap_ipv6_depth_and_batch_owner_gen() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1. C-M2: AF_PACKET VLAN-over-TAP full queue must propagate TxError::QueueFull
+        //    (not NoBuffers), leave VLAN TX counters unchanged, and emit no outgoing tap.
+        let ns_a = 88_611u64;
+        let tap_info = crate::tuntap::attach_or_create_tuntap(
+            ns_a,
+            "vtap0",
+            crate::tuntap::IFF_TAP | crate::tuntap::IFF_NO_PI,
+        )
+        .expect("create tap");
+        crate::tuntap::set_tuntap_flags(
+            ns_a,
+            tap_info.ifindex,
+            crate::route::IFF_UP,
+            crate::route::IFF_UP,
+        )
+        .expect("tap up");
+        let tap_mac = EthAddr([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        let vlan_tap =
+            crate::vlan::create_vlan(ns_a, "vtap0.200", tap_info.ifindex, 200, tap_mac, 1500)
+                .expect("vlan on tap");
+        crate::vlan::set_vlan_flags(ns_a, vlan_tap, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("vlan up");
+        // C-R2-m3: Attach a real AF_PACKET observer on `vlan_tap` to verify that
+        // neither QueueFull nor MessageTooLarge emits an outgoing packet tap.
+        let obs_sock = crate::packet_sock::create_packet_socket(
+            ns_a,
+            crate::packet_sock::PacketSockKind::PacketRaw,
+            crate::packet_sock::ETH_P_ALL,
+        )
+        .expect("create AF_PACKET observer");
+        crate::packet_sock::bind_packet_ll(obs_sock, vlan_tap, crate::packet_sock::ETH_P_ALL)
+            .expect("bind AF_PACKET observer to vlan_tap");
+        let mut frame = [0u8; 64];
+        frame[0..6].copy_from_slice(&[0xff; 6]);
+        frame[6..12].copy_from_slice(&tap_mac.0);
+        frame[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+        for _ in 0..crate::tuntap::MAX_TUNTAP_RX_PACKETS {
+            crate::tuntap::enqueue_kernel_to_tuntap(ns_a, tap_info.ifindex, &frame, 0x88b5)
+                .expect("fill tap");
+        }
+        assert_eq!(
+            transmit_packet_frame(ns_a, vlan_tap, &frame),
+            Err(TxError::QueueFull)
+        );
+        let vlan_snap = crate::vlan::lookup_vlan_by_index(ns_a, vlan_tap).expect("vlan snap");
+        assert_eq!(vlan_snap.tx_packets, 0);
+        assert_eq!(vlan_snap.tx_bytes, 0);
+        let mut cap_buf = [0u8; 128];
+        assert!(
+            matches!(
+                crate::packet_sock::recv_packet_socket(obs_sock, &mut cap_buf, false),
+                Err(crate::packet_sock::PacketSockError::WouldBlock)
+            ),
+            "QueueFull on VLAN-over-TAP must not emit an outgoing AF_PACKET tap"
+        );
+
+        // B2-2: Oversized payload on VLAN-over-TAP returns MessageTooLarge (EMSGSIZE).
+        let mut big_frame = alloc::vec![0u8; ETH_HEADER_SIZE + 1600];
+        big_frame[0..6].copy_from_slice(&[0xff; 6]);
+        big_frame[6..12].copy_from_slice(&tap_mac.0);
+        big_frame[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+        assert_eq!(
+            transmit_packet_frame(ns_a, vlan_tap, &big_frame),
+            Err(TxError::MessageTooLarge)
+        );
+        assert!(
+            matches!(
+                crate::packet_sock::recv_packet_socket(obs_sock, &mut cap_buf, false),
+                Err(crate::packet_sock::PacketSockError::WouldBlock)
+            ),
+            "MessageTooLarge on VLAN-over-TAP must not emit an outgoing AF_PACKET tap"
+        );
+        crate::packet_sock::close_packet_socket(obs_sock);
+        let _ = crate::vlan::delete_vlan(ns_a, vlan_tap);
+        let _ = crate::tuntap::detach_tuntap(ns_a, tap_info.ifindex);
+
+        // 2. C-M3 & C-R2-M1: transmit_tcp_batch_paced_for_socket rejects zero conn_gen
+        //    on owned calls, rejects stale/closed owner generations fail-closed on both
+        //    paced and direct branches, and transmit_tcp_batch_opts_pinned stops
+        //    submitting once owner generation is invalidated.
+        let mut segs = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+        segs.try_push(WirePacket::try_copy_from_slice(&[0u8; 20]).expect("seg"))
+            .map_err(|(e, _)| e)
+            .expect("push seg");
+        assert_eq!(
+            transmit_tcp_batch_paced_for_socket(
+                Some((42, 0)),
+                Some(Ipv4Addr::new(10, 0, 0, 1)),
+                Ipv4Addr::new(198, 51, 100, 99),
+                segs,
+                1460,
+                1_000_000,
+                1_000_000,
+                ns_a,
+                64,
+            ),
+            Err(TxError::InvalidBuffer)
+        );
+        let mut segs2 = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+        segs2
+            .try_push(WirePacket::try_copy_from_slice(&[0u8; 20]).expect("seg2"))
+            .map_err(|(e, _)| e)
+            .expect("push seg2");
+        assert_eq!(
+            transmit_tcp_batch_paced_for_socket(
+                Some((999_999, 123)),
+                Some(Ipv4Addr::new(10, 0, 0, 1)),
+                Ipv4Addr::new(198, 51, 100, 99),
+                segs2,
+                1460,
+                1_000_000,
+                1_000_000,
+                ns_a,
+                64,
+            ),
+            Err(TxError::LinkDown)
+        );
+        // Direct-branch generation enforcement (`transmit_tcp_batch_opts_pinned` and
+        // `pacing_rate_bps == 0` / local-route direct dispatch).
+        let mut segs_direct = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+        segs_direct
+            .try_push(WirePacket::try_copy_from_slice(&[0u8; 20]).expect("seg_d1"))
+            .map_err(|(e, _)| e)
+            .expect("push seg_d1");
+        segs_direct
+            .try_push(WirePacket::try_copy_from_slice(&[0u8; 20]).expect("seg_d2"))
+            .map_err(|(e, _)| e)
+            .expect("push seg_d2");
+        assert_eq!(
+            transmit_tcp_batch_opts_pinned(
+                Some(Ipv4Addr::new(127, 0, 0, 1)),
+                Ipv4Addr::new(127, 0, 0, 1),
+                segs_direct.as_slice(),
+                1460,
+                ns_a,
+                64,
+                None,
+                Some((999_999, 123)),
+            ),
+            Err(TxError::LinkDown),
+            "direct batch helper must abort immediately when owner generation is not live"
+        );
+        assert_eq!(
+            transmit_tcp_batch_paced_for_socket(
+                Some((999_999, 123)),
+                Some(Ipv4Addr::new(127, 0, 0, 1)),
+                Ipv4Addr::new(127, 0, 0, 1),
+                segs_direct,
+                1460,
+                0,
+                1_000_000,
+                ns_a,
+                64,
+            ),
+            Err(TxError::LinkDown),
+            "unpaced/local direct branch must reject stale owner generation"
+        );
+
+        // 3. C-M1: >32 distinct callbacks with backpressure + speculative rollback
+        //    where a newly-arriving new_active flow (33) preempts old_active flow (32):
+        //    must wake all actually settled sockets (including 33!) and never emit
+        //    spurious wakes for deferred (31) or rolled-back (32) sockets.
+        let _ = crate::qdisc::fq_drain_ready_tcp_v4(
+            u64::MAX - 1,
+            crate::qdisc::FQ_DEFAULT_PLIMIT,
+            |_| {},
+        );
+        let _ = crate::qdisc::fq_gc_idle_flows(u64::MAX - 1, crate::qdisc::FQ_MAX_FLOWS);
+        let t0 = 5_000_000_000u64;
+        let mk_paced = |idx: u64| crate::qdisc::FqTxTcpSegment {
+            sock_id: Some(7000 + idx),
+            conn_gen: 100 + idx,
+            src_ip: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            dst_ip: Ipv4Addr::new(198, 51, 100, 10),
+            net_ns_id: ns_a,
+            ttl: 64,
+            mss: 1460,
+            tx_device_pin: None,
+            segment: WirePacket::try_copy_from_slice(&[idx as u8; 40]).expect("seg"),
+        };
+        // Pre-demote flow 32 into `old_active` by exhausting its initial quantum
+        // (`FQ_DEFAULT_INITIAL_QUANTUM = 15_000 B`), and place its remaining packet
+        // at `t0 + 1_000` (`Throttled`) so flows 1..=31 are served first before
+        // old_active flow 32 matures at callback #32.
+        for _ in 0..12 {
+            let big = crate::qdisc::FqTxTcpSegment {
+                segment: WirePacket::try_copy_from_slice(&[32u8; 1460]).expect("big32"),
+                ..mk_paced(32)
+            };
+            crate::qdisc::fq_enqueue_tcp_v4(0x9000 + 32, big, 0, t0)
+                .map_err(|(e, _)| e)
+                .expect("enqueue 32");
+        }
+        crate::qdisc::fq_enqueue_tcp_v4(0x9000 + 32, mk_paced(32), 0, t0 + 1_000)
+            .map_err(|(e, _)| e)
+            .expect("enqueue 32 future");
+        assert_eq!(crate::qdisc::fq_drain_ready_tcp_v4(t0, 12, |_| {}), 12);
+        // Enqueue 31 fresh flows (1..=31) in `new_active`.
+        for idx in 1u64..=31 {
+            crate::qdisc::fq_enqueue_tcp_v4(0x9000 + idx, mk_paced(idx), 0, t0)
+                .map_err(|(e, _)| e)
+                .expect("enqueue");
+        }
+        let mut wake_buf: [crate::qdisc::FqSettledWake; 32] = [(0, 0, None); 32];
+        let mut wake_count = 0usize;
+        let mut held_bp: Option<crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>> = None;
+        let mut did_rollback = false;
+        let mut callback_seen = 0usize;
+        let settled = crate::qdisc::fq_drain_ready_tcp_v4_with_backpressure_wakes(
+            t0,
+            32,
+            &mut wake_buf,
+            &mut wake_count,
+            |ev| match ev {
+                Some(tok) => {
+                    callback_seen += 1;
+                    let tag = tok.item.payload.segment.as_slice()[0];
+                    if tag == 31 && !did_rollback {
+                        held_bp = Some(tok);
+                        // Advance drainer's effective clock to `t0 + 1_000` so old_active
+                        // flow 32 matures and is popped as callback #32.
+                        let _ = crate::qdisc::fq_drain_ready_tcp_v4(t0 + 1_000, 1, |_| {});
+                        crate::qdisc::FqDrainStepOutcome::ok()
+                    } else if let Some(a) = held_bp.take() {
+                        // Flow 31 hits QueueFull (deferred), old_active flow 32 gets
+                        // zero-delay speculative rollback (refunding 1 attempt), AND
+                        // new_active flow 33 arrives concurrently so it preempts flow 32!
+                        did_rollback = true;
+                        crate::qdisc::fq_enqueue_tcp_v4(0x9000 + 33, mk_paced(33), 0, t0 + 1_000)
+                            .map_err(|(e, _)| e)
+                            .expect("enqueue concurrent flow 33");
+                        let mut out = crate::qdisc::FqDrainStepOutcome::ok();
+                        out.backpressured = true;
+                        out.requeue.try_push(a).map_err(|(e, _)| e).expect("rq 31");
+                        out.single_requeue = Some((tok, false));
+                        out
+                    } else {
+                        crate::qdisc::FqDrainStepOutcome::settled_ok(&tok)
+                    }
+                }
+                None => crate::qdisc::FqDrainStepOutcome::ok(),
+            },
+        );
+        // 33 distinct callbacks occurred (1..=30, 31 deferred, 32 rolled back, 33 settled):
+        // exactly 31 sockets settled (1..=30 + 33), zero overflow, and neither deferred 31
+        // nor rolled-back 32 received a spurious wakeup!
+        assert_eq!(callback_seen, 33);
+        assert_eq!(settled, 31);
+        assert_eq!(wake_count, 31);
+        assert!(!wake_buf[..wake_count]
+            .iter()
+            .any(|&(sid, _, _)| sid == 7000 + 31));
+        assert!(!wake_buf[..wake_count]
+            .iter()
+            .any(|&(sid, _, _)| sid == 7000 + 32));
+        assert!(wake_buf[..wake_count]
+            .iter()
+            .any(|&(sid, _, _)| sid == 7000 + 33));
+        let _ = crate::qdisc::fq_drain_ready_tcp_v4(
+            u64::MAX - 1,
+            crate::qdisc::FQ_DEFAULT_PLIMIT,
+            |_| {},
+        );
+        let _ = crate::qdisc::fq_gc_idle_flows(u64::MAX - 1, crate::qdisc::FQ_MAX_FLOWS);
+
+        // 4. C-m2 & C-R2-m3: AF_PACKET IPv6 VLAN-over-veth initializes receiving-veth
+        //    depth to 1 (not 0), verified at the real `MAX_IPV6_FORWARD_DEPTH` (8)
+        //    boundary across a 9-veth / 8-bridge chain: hop 8 (`v[7].1`) succeeds while
+        //    hop 9 (`v[8].0 -> v[8].1`) is dropped as depth 9 > MAX_IPV6_FORWARD_DEPTH.
+        let chain_len = usize::from(MAX_IPV6_FORWARD_DEPTH) + 1; // 9 veth pairs, 8 bridges
+        let mut veths = alloc::vec::Vec::with_capacity(chain_len);
+        let mut bridges = alloc::vec::Vec::with_capacity(chain_len - 1);
+        for i in 0..chain_len {
+            let a_name = alloc::format!("v6ca{i}");
+            let b_name = alloc::format!("v6cb{i}");
+            let (va, vb) =
+                crate::veth::create_veth_pair(ns_a, &a_name, ns_a, &b_name).expect("chain veth");
+            crate::veth::set_veth_flags(ns_a, va, crate::route::IFF_UP, crate::route::IFF_UP)
+                .expect("va up");
+            crate::veth::set_veth_flags(ns_a, vb, crate::route::IFF_UP, crate::route::IFF_UP)
+                .expect("vb up");
+            veths.push((va, vb));
+        }
+        for i in 0..(chain_len - 1) {
+            let br_name = alloc::format!("v6br{i}");
+            let br = crate::bridge::create_bridge(ns_a, &br_name).expect("chain br");
+            crate::bridge::set_bridge_flags(ns_a, br, crate::route::IFF_UP, crate::route::IFF_UP)
+                .expect("br up");
+            crate::bridge::add_bridge_port(ns_a, br, veths[i].1).expect("attach vb");
+            crate::bridge::add_bridge_port(ns_a, br, veths[i + 1].0).expect("attach next va");
+            bridges.push(br);
+        }
+        let va0 = veths[0].0;
+        let va0_snap = crate::veth::lookup_veth_by_index(ns_a, va0).expect("va0 snap");
+        let vlan_v6 = crate::vlan::create_vlan(ns_a, "v6ca0.300", va0, 300, va0_snap.mac, 1500)
+            .expect("vlan v6");
+        crate::vlan::set_vlan_flags(ns_a, vlan_v6, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("vlan v6 up");
+        let mut eth_v6 = [0u8; ETH_HEADER_SIZE + 40];
+        eth_v6[0..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x99]);
+        eth_v6[6..12].copy_from_slice(&va0_snap.mac.0);
+        eth_v6[12..14].copy_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
+        eth_v6[ETH_HEADER_SIZE] = 0x60;
+        assert_eq!(transmit_packet_frame(ns_a, vlan_v6, &eth_v6), Ok(()));
+        assert_eq!(
+            crate::vlan::lookup_vlan_by_index(ns_a, vlan_v6)
+                .expect("vlan v6 snap")
+                .tx_packets,
+            1
+        );
+        // Hop 8 (`veths[7].1`, depth == MAX_IPV6_FORWARD_DEPTH == 8) must succeed.
+        assert_eq!(
+            crate::veth::lookup_veth_by_index(ns_a, veths[chain_len - 2].1)
+                .expect("hop 8 peer")
+                .rx_packets,
+            1,
+            "hop 8 (depth == MAX_IPV6_FORWARD_DEPTH) must deliver"
+        );
+        // Hop 9 (`veths[8].0 -> veths[8].1`, depth == 9 > 8) must be rejected;
+        // if AF_PACKET VLAN-over-veth started at depth 0, hop 9 would have been depth 8!
+        assert_eq!(
+            crate::veth::lookup_veth_by_index(ns_a, veths[chain_len - 1].0)
+                .expect("hop 9 tx")
+                .tx_dropped,
+            1,
+            "hop 9 must drop at depth 9 > MAX_IPV6_FORWARD_DEPTH (proving initial depth == 1)"
+        );
+        assert_eq!(
+            crate::veth::lookup_veth_by_index(ns_a, veths[chain_len - 1].1)
+                .expect("hop 9 rx")
+                .rx_packets,
+            0,
+            "hop 9 peer must not receive past MAX_IPV6_FORWARD_DEPTH"
+        );
+        let _ = crate::vlan::delete_vlan(ns_a, vlan_v6);
+        for br in bridges {
+            let _ = crate::bridge::delete_bridge(ns_a, br);
+        }
+        for (va, _) in veths {
+            let _ = crate::veth::delete_veth_link(ns_a, va);
+        }
+
+        // 5. C-R3-m2: IPv6 bridge-to-TAP port MTU rejection must return MessageTooLarge
+        //    even when the bridge master's MTU accepts the frame.
+        let br_tap6 = crate::bridge::create_bridge(ns_a, "v6brtap").expect("v6brtap");
+        crate::bridge::set_bridge_flags(ns_a, br_tap6, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("v6brtap up");
+        let tap6 = crate::tuntap::attach_or_create_tuntap(
+            ns_a,
+            "v6tapmtu",
+            crate::tuntap::IFF_TAP | crate::tuntap::IFF_NO_PI,
+        )
+        .expect("v6tapmtu");
+        crate::tuntap::set_tuntap_flags(
+            ns_a,
+            tap6.ifindex,
+            crate::route::IFF_UP,
+            crate::route::IFF_UP,
+        )
+        .expect("v6tapmtu up");
+        crate::tuntap::set_tuntap_mtu(ns_a, tap6.ifindex, 1280).expect("set tap6 mtu");
+        crate::bridge::add_bridge_port(ns_a, br_tap6, tap6.ifindex).expect("attach tap6");
+        let mut big_v6 = alloc::vec![0u8; ETH_HEADER_SIZE + 1320];
+        big_v6[0..6].copy_from_slice(&[0xff; 6]);
+        big_v6[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0xaa]);
+        big_v6[12..14].copy_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
+        big_v6[ETH_HEADER_SIZE] = 0x60;
+        let big_v6_pkt = WirePacket::try_copy_from_slice(&big_v6).expect("big v6 pkt");
+        let mut q_br6 = Ipv6VirtualHopQueue::new();
+        assert_eq!(
+            transmit_ipv6_eth_frame_step(ns_a, br_tap6, big_v6_pkt, 1320, 0, &mut q_br6, false),
+            Err(TxError::MessageTooLarge),
+            "IPv6 bridge-to-TAP port MTU overflow must return MessageTooLarge"
+        );
+        let _ = crate::bridge::delete_bridge(ns_a, br_tap6);
+        let _ = crate::tuntap::detach_tuntap(ns_a, tap6.ifindex);
     }
 }

@@ -524,6 +524,7 @@ impl Ext2MutationScratch {
 enum Ext2WriteMode {
     Positioned(u64),
     Append,
+    AppendAligned(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -8626,6 +8627,9 @@ pub(crate) struct BlockMountLease {
     /// Optional mounted partition `BlockDevice` handle whose open/mount holder
     /// count prevents concurrent `BLKRRPART` retirement until unmount.
     part_holder: Option<Arc<dyn BlockDevice>>,
+    /// Whether dropping this lease notifies loop autoclear (`true` for real
+    /// mounts/rescans; `false` for transient loop configuration guards).
+    notify_on_drop: bool,
 }
 
 static ACTIVE_BLOCK_MOUNTS: Mutex<[(usize, usize); 64]> = Mutex::new([(0usize, 0usize); 64]);
@@ -8642,6 +8646,34 @@ impl BlockMountLease {
         Self::acquire_inner(key, 0, None, None, exclude_single_self_writer)
     }
 
+    /// Acquire a transient mount-exclusion lease for a loop device control
+    /// transition (`LOOP_SET_FD`, `LOOP_CONFIGURE`, `LOOP_SET_STATUS64`,
+    /// `LOOP_SET_CAPACITY`, `LOOP_SET_BLOCK_SIZE`, loop `BLKRRPART`).
+    ///
+    /// Rejects any mounted filesystem on `key` or its child partitions while
+    /// permitting the caller's own `O_RDWR` loop control descriptor, and does
+    /// not spuriously trigger `LO_FLAGS_AUTOCLEAR` on drop.
+    pub(crate) fn acquire_for_loop_transition(key: usize) -> Result<Self, FsError> {
+        if key == 0 {
+            return Err(FsError::Invalid);
+        }
+        let mut slots = ACTIVE_BLOCK_MOUNTS.lock();
+        if Self::slots_contain_tree(&slots, key) {
+            return Err(FsError::Busy);
+        }
+        let Some(empty) = slots.iter_mut().find(|slot| slot.0 == 0) else {
+            return Err(FsError::NoMem);
+        };
+        *empty = (key, 0);
+        Ok(Self {
+            key,
+            parent_key: 0,
+            dm_holder: None,
+            part_holder: None,
+            notify_on_drop: false,
+        })
+    }
+
     pub(crate) fn acquire_with_parent(key: usize, parent_key: usize) -> Result<Self, FsError> {
         Self::acquire_inner(key, parent_key, None, None, false)
     }
@@ -8656,7 +8688,7 @@ impl BlockMountLease {
         key: usize,
         parent_key: usize,
     ) -> Result<Self, FsError> {
-        let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+        let _rescan_guard = crate::loopdev::lock_block_rescan();
         if dev.as_dm_device().is_none() {
             let dm_reg = block::dm::GLOBAL_DM_REGISTRY.lock();
             if dm_reg.is_device_referenced(dev.name())
@@ -8768,6 +8800,7 @@ impl BlockMountLease {
             parent_key,
             dm_holder,
             part_holder,
+            notify_on_drop: true,
         })
     }
 
@@ -8813,8 +8846,13 @@ impl Drop for BlockMountLease {
                 }
             }
         }
-        crate::loopdev::on_block_mount_released(self.key, self.parent_key);
+        // Release partition and DM mount holders strictly BEFORE notifying
+        // loop autoclear so `try_begin_retire()` observes zero holders on the
+        // just-unmounted partition.
         Self::release_holders(&self.dm_holder, &self.part_holder);
+        if self.notify_on_drop {
+            crate::loopdev::on_block_mount_released(self.key, self.parent_key);
+        }
     }
 }
 
@@ -19393,6 +19431,25 @@ impl FileSystem for Ext2Fs {
                     .is_some_and(|p| p.starts_with("loop"))
     }
 
+    fn supports_acct_target(&self) -> bool {
+        !self.dev.is_read_only()
+    }
+
+    fn max_acct_file_size(&self) -> u64 {
+        let tree_max = self
+            .tree_block_limit()
+            .saturating_mul(u64::from(self.block_size));
+        if (self.superblock.read().feature_ro_compat & EXT2_FEATURE_RO_COMPAT_LARGE_FILE) == 0 {
+            tree_max.min(i32::MAX as u64)
+        } else {
+            tree_max.min(i64::MAX as u64)
+        }
+    }
+
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        visit(&self.dev);
+    }
+
     fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
         true
     }
@@ -19783,9 +19840,9 @@ impl FileSystem for Ext2Fs {
         name: &str,
         expected_ino: u64,
         must_be_dir: Option<bool>,
-        _context: &crate::topology::MutationContext<'_>,
+        context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
-        self.unlink_namespace(parent, name, expected_ino, must_be_dir)
+        self.unlink_namespace(parent, name, expected_ino, must_be_dir, Some(context), None)
     }
 
     fn symlink(
@@ -19832,7 +19889,7 @@ impl FileSystem for Ext2Fs {
         target: &Arc<dyn Inode>,
         _context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
-        self.link_namespace(parent, name, target)
+        self.link_namespace(parent, name, target, None)
     }
 
     /// Transactional rename for regular files and symlinks (POSIX `rename(2)`
@@ -19860,7 +19917,7 @@ impl FileSystem for Ext2Fs {
         noreplace: bool,
         expected_src_ino: u64,
         expected_dest_ino: Option<u64>,
-        _context: &crate::topology::MutationContext<'_>,
+        context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
         self.ensure_io_healthy()?;
         // Name validation for both ends (including rejecting "." and "..").
@@ -20015,12 +20072,12 @@ impl FileSystem for Ext2Fs {
                 // `new_name` never disappears on crash or to concurrent readers, and
                 // any `new_name` length is supported (both non-dirs and empty dirs).
                 return self.rename_overwrite_namespace(
-                    old_parent, old_name, new_name, source_ino, dest_ino,
+                    old_parent, old_name, new_name, source_ino, dest_ino, context,
                 );
             }
             if src_mode == EXT2_S_IFDIR && dest_mode == EXT2_S_IFDIR {
                 return self.rename_dir_overwrite_cross_namespace(
-                    old_parent, old_name, new_parent, new_name, source_ino, dest_ino,
+                    old_parent, old_name, new_parent, new_name, source_ino, dest_ino, context,
                 );
             }
             if matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
@@ -20076,15 +20133,53 @@ impl FileSystem for Ext2Fs {
                     return Err(FsError::Again);
                 }
                 let src_dyn: Arc<dyn Inode> = src_inode.clone();
-                self.unlink_namespace(new_parent, new_name, dest_ino_u64, Some(false))?;
-                self.link_namespace(new_parent, new_name, &src_dyn)?;
+                self.unlink_namespace(
+                    new_parent,
+                    new_name,
+                    dest_ino_u64,
+                    Some(false),
+                    Some(context),
+                    None,
+                )?;
+                let link_committed = AtomicBool::new(false);
                 if let Err(err) =
-                    self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
+                    self.link_namespace(new_parent, new_name, &src_dyn, Some(&link_committed))
                 {
-                    let _ =
-                        self.unlink_namespace(new_parent, new_name, expected_src_ino, Some(false));
+                    if link_committed.load(Ordering::Acquire) {
+                        context.mark_create_committed(expected_src_ino);
+                    }
                     return Err(err);
                 }
+                let src_removed = AtomicBool::new(false);
+                if let Err(err) = self.unlink_namespace(
+                    old_parent,
+                    old_name,
+                    expected_src_ino,
+                    Some(false),
+                    None,
+                    Some(&src_removed),
+                ) {
+                    if src_removed.load(Ordering::Acquire) {
+                        context.mark_source_removed();
+                        context.mark_rename_committed();
+                    } else {
+                        let rb_removed = AtomicBool::new(false);
+                        let rb_res = self.unlink_namespace(
+                            new_parent,
+                            new_name,
+                            expected_src_ino,
+                            Some(false),
+                            None,
+                            Some(&rb_removed),
+                        );
+                        if rb_res.is_err() && !rb_removed.load(Ordering::Acquire) {
+                            context.mark_create_committed(expected_src_ino);
+                        }
+                    }
+                    return Err(err);
+                }
+                context.mark_source_removed();
+                context.mark_rename_committed();
                 return Ok(());
             }
             return Err(FsError::NotSupported);
@@ -20284,6 +20379,8 @@ impl FileSystem for Ext2Fs {
                     ) {
                         Ok(()) => {}
                         Err(failure) if failure.committed => {
+                            context.mark_source_removed();
+                            context.mark_rename_committed();
                             *raw_guard = new_parent_inode;
                             if failure.poison {
                                 fs.io_faulted.store(true, Ordering::Release);
@@ -20299,6 +20396,8 @@ impl FileSystem for Ext2Fs {
                     }
                     // Publish the in-memory parent state recovery will reconstruct.
                     *raw_guard = new_parent_inode;
+                    context.mark_source_removed();
+                    context.mark_rename_committed();
                     return Ok(());
                 }
             }
@@ -20308,8 +20407,14 @@ impl FileSystem for Ext2Fs {
         // journaled `RENAME_DIR`; files/symlinks/sockets use journaled
         // `link_namespace` + `unlink_namespace`.
         if src_mode == EXT2_S_IFDIR {
-            return self
-                .rename_dir_namespace(old_parent, old_name, new_parent, new_name, source_ino);
+            return self.rename_dir_namespace(
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                source_ino,
+                Some(context),
+            );
         }
         if !matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK) {
             return Err(FsError::NotSupported);
@@ -20322,12 +20427,44 @@ impl FileSystem for Ext2Fs {
         // require the immutable mount proof. Check before publishing either.
         self.require_verified_links()?;
         let src_dyn: Arc<dyn Inode> = src_inode.clone();
-        self.link_namespace(new_parent, new_name, &src_dyn)?;
-        if let Err(err) = self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
+        let link_committed = AtomicBool::new(false);
+        if let Err(err) = self.link_namespace(new_parent, new_name, &src_dyn, Some(&link_committed))
         {
-            let _ = self.unlink_namespace(new_parent, new_name, expected_src_ino, Some(false));
+            if link_committed.load(Ordering::Acquire) {
+                context.mark_create_committed(expected_src_ino);
+            }
             return Err(err);
         }
+        let src_removed = AtomicBool::new(false);
+        if let Err(err) = self.unlink_namespace(
+            old_parent,
+            old_name,
+            expected_src_ino,
+            Some(false),
+            None,
+            Some(&src_removed),
+        ) {
+            if src_removed.load(Ordering::Acquire) {
+                context.mark_source_removed();
+                context.mark_rename_committed();
+            } else {
+                let rb_removed = AtomicBool::new(false);
+                let rb_res = self.unlink_namespace(
+                    new_parent,
+                    new_name,
+                    expected_src_ino,
+                    Some(false),
+                    None,
+                    Some(&rb_removed),
+                );
+                if rb_res.is_err() && !rb_removed.load(Ordering::Acquire) {
+                    context.mark_create_committed(expected_src_ino);
+                }
+            }
+            return Err(err);
+        }
+        context.mark_source_removed();
+        context.mark_rename_committed();
         Ok(())
     }
 }
@@ -23413,7 +23550,9 @@ impl Ext2Inode {
         if mapped_source.is_none() && data.is_empty() {
             let offset = match mode {
                 Ext2WriteMode::Positioned(offset) => offset,
-                Ext2WriteMode::Append => self.size.load(Ordering::Acquire),
+                Ext2WriteMode::Append | Ext2WriteMode::AppendAligned(_) => {
+                    self.size.load(Ordering::Acquire)
+                }
             };
             return Ok((0, offset));
         }
@@ -23449,6 +23588,15 @@ impl Ext2Inode {
             let offset = match mode {
                 Ext2WriteMode::Positioned(offset) => offset,
                 Ext2WriteMode::Append => current_size,
+                Ext2WriteMode::AppendAligned(align) => {
+                    if align == 0 {
+                        return Err(FsError::Invalid);
+                    }
+                    if !data.is_empty() && !current_size.is_multiple_of(align) {
+                        return Err(FsError::Io);
+                    }
+                    current_size
+                }
             };
             if (raw_guard.flags & EXT2_IMMUTABLE_FL) != 0 {
                 return Err(FsError::PermDenied);
@@ -23768,7 +23916,9 @@ impl Ext2Inode {
         if mapped_source.is_none() && data.is_empty() {
             let offset = match mode {
                 Ext2WriteMode::Positioned(offset) => offset,
-                Ext2WriteMode::Append => self.size.load(Ordering::Acquire),
+                Ext2WriteMode::Append | Ext2WriteMode::AppendAligned(_) => {
+                    self.size.load(Ordering::Acquire)
+                }
             };
             return Ok((0, offset));
         }
@@ -23798,6 +23948,15 @@ impl Ext2Inode {
         let offset = match mode {
             Ext2WriteMode::Positioned(offset) => offset,
             Ext2WriteMode::Append => current_size,
+            Ext2WriteMode::AppendAligned(align) => {
+                if align == 0 {
+                    return Err(FsError::Invalid);
+                }
+                if !data.is_empty() && !current_size.is_multiple_of(align) {
+                    return Err(FsError::Io);
+                }
+                current_size
+            }
         };
         let mut snap_buf = [0u8; PAGE_SIZE];
         let (data, snap_gen) = if let Some(src_page) = mapped_source {
@@ -25505,6 +25664,40 @@ impl Inode for Ext2Inode {
 
     fn append_write_buffered(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
         self.write_buffered_mutation(Ext2WriteMode::Append, data)
+    }
+
+    fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        self.write_mutation(Ext2WriteMode::AppendAligned(align), data)
+    }
+
+    fn append_write_buffered_aligned(
+        &self,
+        data: &[u8],
+        align: u64,
+    ) -> Result<(usize, u64), FsError> {
+        self.write_buffered_mutation(Ext2WriteMode::AppendAligned(align), data)
+    }
+
+    fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        fs.ensure_io_healthy()?;
+        if fs.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let raw = self.raw.read();
+        if (raw.flags & EXT2_IMMUTABLE_FL) != 0 {
+            return Err(FsError::PermDenied);
+        }
+        if (raw.flags & EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0 {
+            return Err(FsError::NotSupported);
+        }
+        let end = self
+            .size
+            .load(Ordering::Acquire)
+            .checked_add(record_len)
+            .ok_or(FsError::Invalid)?;
+        fs.check_tree_size(&raw, end)?;
+        Ok(())
     }
 
     fn direct_io_align(&self) -> Option<usize> {
@@ -31248,5 +31441,208 @@ mod ext2_fastpath_tests {
 
         drop((files, root));
         FileSystem::shutdown_sync(&*fs).unwrap();
+    }
+
+    #[test]
+    fn ext2_acct_target_sync_persists_record_after_mnt_detach_with_retained_ref() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount ext3");
+        assert!(fs.buffered_writeback_enabled());
+        let root_ino = fs.root_inode();
+        {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            fs.create(&root_ino, "pacct", FileMode::regular(0o644), &ctx)
+                .expect("create pacct");
+            fs.create(&root_ino, "keep", FileMode::regular(0o644), &ctx)
+                .expect("create keep");
+        }
+        drop(root_ino);
+        FileSystem::shutdown_sync(&*fs).unwrap();
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
+        let root_ramfs = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        let root_dir = root_ramfs.root_inode();
+        vfs.mount_in_namespace(root_ns, "/", root_ramfs.clone())
+            .expect("mount root");
+        {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            let _ = root_ramfs
+                .create(&root_dir, "mnt", FileMode::directory(0o755), &ctx)
+                .expect("mkdir /mnt");
+        }
+        drop(root_dir);
+        vfs.mount_in_namespace(root_ns, "/mnt", fs)
+            .expect("mount ext3 at /mnt");
+
+        // Open the accounting target AND an independent retained descriptor so
+        // `MNT_DETACH` removes `/mnt` from the mount table while keeping `Ext2Fs`
+        // alive even after the accounting descriptor itself drops.
+        let acct_ctx = vfs.trusted_context(root_ns).expect("trusted ctx");
+        let acct_fd = vfs
+            .open_acct_target_with_context("/mnt/pacct", acct_ctx)
+            .expect("open_acct_target /mnt/pacct");
+        let keep_fd = vfs
+            .open_trusted(
+                "/mnt/keep",
+                crate::types::OpenFlags(crate::types::OpenFlags::O_RDONLY),
+                0,
+            )
+            .expect("open retained /mnt/keep");
+
+        // Lazily unmount `/mnt` (`MNT_DETACH = 2`).
+        let umount_ctx = vfs.trusted_context(root_ns).expect("umount ctx");
+        vfs.umount2_syscall_with_context("/mnt", 2, true, Some(umount_ctx))
+            .expect("umount2 MNT_DETACH /mnt");
+
+        // Append one 64-byte accounting record via buffered ext2 writeback, run
+        // the VFS durability hook (`sync_acct_target_handle`, invoked by
+        // `AcctTarget::drop` via `VfsAcctCallbacks::sync`), and drop `acct_fd`
+        // BEFORE snapshotting while `keep_fd` STILL keeps `Ext2Fs` alive (so
+        // `Ext2Fs::drop()` has NOT run). End-to-end `AcctTarget::drop` ->
+        // `sync_target_with` -> `AcctStats::sync_errors` wiring is verified in
+        // `kernel_core::acct::tests::acct_target_sync_retry_and_error_telemetry`.
+        let record = [0xA5u8; 64];
+        {
+            let acct_handle = acct_fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .expect("FileHandle");
+            assert_eq!(
+                crate::manager::append_acct_record_to_handle(acct_handle, &record),
+                Ok(64)
+            );
+            crate::manager::sync_acct_target_handle(acct_handle)
+                .expect("sync detached accounting target");
+        }
+        drop(acct_fd);
+
+        // Snapshot durable on-disk bytes AFTER releasing `acct_fd` and BEFORE
+        // dropping `keep_fd` or `vfs` (simulating hardware power-off after
+        // retirement while another task still pins the lazily detached mount).
+        let durable_img = dev.durable_snapshot();
+        let verify_dev = Arc::try_new(CoalescingCrashDevice::new(durable_img)).unwrap();
+        let verify_fs = Ext2Fs::mount(verify_dev).expect("remount durable snapshot");
+        let verify_root = verify_fs.root_inode();
+        let pacct_ino = verify_fs
+            .lookup(&verify_root, "pacct")
+            .expect("lookup pacct on durable snapshot");
+        let mut read_back = [0u8; 64];
+        assert_eq!(pacct_ino.read_at(0, &mut read_back).unwrap(), 64);
+        assert_eq!(
+            read_back, record,
+            "buffered ext2 accounting record on MNT_DETACH mount must be durable before power-off"
+        );
+        assert_eq!(pacct_ino.stat().unwrap().size, 64);
+
+        drop((pacct_ino, verify_root, verify_fs, keep_fd, vfs));
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying detached ext2 sync writeback error reporting and RamFS identity-checked coredump unlink)
+    fn ext2_acct_target_sync_writeback_error_and_ramfs_identity_unlink() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Separate ext3 fixture for writeback fault injection so failure-mode
+        // testing stays completely isolated from the durability retirement test.
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount ext3");
+        let root = fs.root_inode();
+        {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            let _ = fs
+                .create(&root, "pacct", FileMode::regular(0o600), &ctx)
+                .expect("create pacct");
+        }
+        drop(root);
+        FileSystem::shutdown_sync(&*fs).unwrap();
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
+        let root_ramfs = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        let root_dir = root_ramfs.root_inode();
+        vfs.mount_in_namespace(root_ns, "/", root_ramfs.clone())
+            .expect("mount root");
+        {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            let _ = root_ramfs
+                .create(&root_dir, "mnt", FileMode::directory(0o755), &ctx)
+                .expect("mkdir /mnt");
+        }
+        drop(root_dir);
+        vfs.mount_in_namespace(root_ns, "/mnt", fs)
+            .expect("mount ext3 at /mnt");
+
+        let acct_ctx = vfs.trusted_context(root_ns).expect("trusted ctx");
+        let acct_fd = vfs
+            .open_acct_target_with_context("/mnt/pacct", acct_ctx)
+            .expect("open_acct_target /mnt/pacct");
+        let umount_ctx = vfs.trusted_context(root_ns).expect("umount ctx");
+        vfs.umount2_syscall_with_context("/mnt", 2, true, Some(umount_ctx))
+            .expect("umount2 MNT_DETACH /mnt");
+
+        // Fault-injection control: when the backing device starts failing writes
+        // after a buffered append succeeds, `sync_acct_target_handle` MUST surface
+        // an error (observed by `AcctTarget::drop` -> `AcctStats::sync_errors`).
+        {
+            let acct_handle = acct_fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .expect("FileHandle");
+            assert_eq!(
+                crate::manager::append_acct_record_to_handle(acct_handle, &[0x5Au8; 64]),
+                Ok(64)
+            );
+            dev.fail_writes.store(true, Ordering::SeqCst);
+            assert!(
+                crate::manager::sync_acct_target_handle(acct_handle).is_err(),
+                "writeback failure during detached target sync must return Err"
+            );
+            dev.fail_writes.store(false, Ordering::SeqCst);
+        }
+        drop(acct_fd);
+
+        // Identity-checked coredump unlink control (topology-locked RamFS path):
+        // `unlink_if_same_inode_with_context` MUST refuse to unlink a replacement
+        // file with a different inode number, while unlinking when `(fs_id, ino)`
+        // matches. (Userspace-blocking FUSE fail-closed behavior is verified in
+        // `fuse::tests::test_fuse_unlink_if_same_inode_fails_closed_and_preserves_replacement`.)
+        let rdir = root_ramfs.root_inode();
+        let repl = {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            root_ramfs
+                .create(&rdir, "core.test", FileMode::regular(0o600), &ctx)
+                .expect("create /core.test")
+        };
+        let wrong_ctx = vfs.trusted_context(root_ns).expect("unlink ctx 1");
+        vfs.unlink_if_same_inode_with_context(
+            "/core.test",
+            repl.fs_id(),
+            repl.ino().wrapping_add(1),
+            wrong_ctx,
+        )
+        .expect("mismatched unlink is a no-op");
+        assert!(
+            root_ramfs.lookup(&rdir, "core.test").is_ok(),
+            "identity-checked unlink must preserve replacement file with different inode"
+        );
+        let right_ctx = vfs.trusted_context(root_ns).expect("unlink ctx 2");
+        vfs.unlink_if_same_inode_with_context("/core.test", repl.fs_id(), repl.ino(), right_ctx)
+            .expect("matching unlink succeeds");
+        assert!(
+            root_ramfs.lookup(&rdir, "core.test").is_err(),
+            "identity-checked unlink must remove file when (fs_id, ino) matches"
+        );
+
+        drop((repl, rdir, vfs));
     }
 }

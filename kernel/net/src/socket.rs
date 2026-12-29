@@ -172,6 +172,7 @@ static SOCKET_ARC_CHARGES: Mutex<SocketArcChargeTable> = Mutex::new(SocketArcCha
 static NEXT_SOCKET_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_SOCKET_OWNER_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_TCP_EGRESS_TOKEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_TCP_CONN_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn next_nonzero_generation(counter: &AtomicU64) -> Result<u64, SocketError> {
     counter
@@ -425,6 +426,34 @@ pub fn register_socket_wait_hooks(hooks: &'static dyn SocketWaitHooks) {
     SOCKET_WAIT_HOOKS.call_once(|| hooks);
 }
 
+#[cfg(not(target_os = "none"))]
+static HOSTED_TEST_SOCKET_WAIT_HOOKS: Mutex<Option<&'static dyn SocketWaitHooks>> =
+    Mutex::new(None);
+
+/// Panic-safe RAII guard that temporarily installs `SocketWaitHooks` for a
+/// single hosted test and restores the prior override on drop, preventing
+/// process-global `spin::Once` hook state from leaking into unrelated tests.
+#[cfg(not(target_os = "none"))]
+pub struct ScopedSocketWaitHooksForTest {
+    prev: Option<&'static dyn SocketWaitHooks>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl Drop for ScopedSocketWaitHooksForTest {
+    fn drop(&mut self) {
+        *HOSTED_TEST_SOCKET_WAIT_HOOKS.lock() = self.prev;
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn install_socket_wait_hooks_for_test(
+    hooks: &'static dyn SocketWaitHooks,
+) -> ScopedSocketWaitHooksForTest {
+    let mut slot = HOSTED_TEST_SOCKET_WAIT_HOOKS.lock();
+    let prev = slot.replace(hooks);
+    ScopedSocketWaitHooksForTest { prev }
+}
+
 /// Read CPU timestamp counter for low-quality entropy fallback.
 ///
 /// Used when CSPRNG is unavailable to provide unpredictable port selection.
@@ -455,6 +484,10 @@ fn rdtsc() -> u64 {
 /// Get the registered wait hooks, if any.
 #[inline]
 fn socket_wait_hooks() -> Option<&'static dyn SocketWaitHooks> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(hooks) = *HOSTED_TEST_SOCKET_WAIT_HOOKS.lock() {
+        return Some(hooks);
+    }
     SOCKET_WAIT_HOOKS.get().copied()
 }
 
@@ -557,8 +590,9 @@ pub const XDP_REDIRECT: u32 = 4;
 pub enum XdpRedirectTarget {
     /// No redirect target recorded.
     None,
-    /// Redirect Ethernet frame out netdevice `ifindex` (`bpf_redirect` / `DEVMAP`).
-    Dev(u32),
+    /// Redirect Ethernet frame out netdevice `ifindex` (`bpf_redirect` / `DEVMAP`),
+    /// optionally pinned to monotonic virtual-link generation `link_gen`.
+    Dev { ifindex: u32, link_gen: Option<u64> },
     /// Redirect Ethernet frame onto `SOFTNET_DATA[cpu]` (`CPUMAP`).
     Cpu(usize),
 }
@@ -768,17 +802,32 @@ pub(crate) fn quota_owner(ns: u64) -> Option<u32> {
 /// Project non-root usage under the link registry write lock. For a move
 /// omit the old endpoint. A pair in sibling namespaces spends two slots
 /// against one UID. Callers separately enforce the global table size.
+#[cfg(test)]
 pub(crate) fn link_share_fits(
     current: impl Iterator<Item = Option<u32>>,
     additions: [Option<u32>; 2],
     per_uid: usize,
     tenant_limit: usize,
 ) -> bool {
+    link_share_fits_with_retiring(current, additions, per_uid, tenant_limit, 0, [0, 0])
+}
+
+/// Like [`link_share_fits`], also accounting for in-flight retiring tenant
+/// reservations so non-root teardowns cannot temporarily erode root reserves or
+/// per-owner quotas.
+pub(crate) fn link_share_fits_with_retiring(
+    current: impl Iterator<Item = Option<u32>>,
+    additions: [Option<u32>; 2],
+    per_uid: usize,
+    tenant_limit: usize,
+    retiring_tenants: usize,
+    retiring_counts: [usize; 2],
+) -> bool {
     if additions == [None, None] {
         return true;
     }
-    let mut tenants = 0;
-    let mut counts = [0usize; 2];
+    let mut tenants = retiring_tenants;
+    let mut counts = retiring_counts;
     for owner in current.chain(additions).flatten() {
         tenants += 1;
         if tenants > tenant_limit {
@@ -1218,6 +1267,13 @@ impl WaitQueue {
     /// wakeup counter.
     pub fn wake_all(&self) {
         self.wakeup_count.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            let obs = *TEST_WAITQUEUE_WAKE_OBSERVER.lock();
+            if let Some(cb) = obs {
+                cb(self.socket_id.load(Ordering::Acquire));
+            }
+        }
         if let Some(hooks) = socket_wait_hooks() {
             hooks.wake_all(self);
         }
@@ -1233,6 +1289,9 @@ impl WaitQueue {
         self.closed.load(Ordering::Acquire)
     }
 }
+
+#[cfg(test)]
+static TEST_WAITQUEUE_WAKE_OBSERVER: Mutex<Option<fn(u64)>> = Mutex::new(None);
 
 impl Default for WaitQueue {
     fn default() -> Self {
@@ -1831,8 +1890,18 @@ impl UdpRxMetaV6 {
 /// Per-message send overrides supplied via IPv6 `sendmsg` ancillary control messages.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UdpV6SendOpts {
-    /// Explicit destination `sin6_scope_id` (`Some(s)` for named sendto/sendmsg)
+    /// Destination `sin6_scope_id`:
+    /// - When `connected_scope == false` and `Some(s)`: explicit named destination
+    ///   (`sendto`/`sendmsg` with `msg_name != NULL`).
+    /// - When `connected_scope == true`: pre-usercopy snapshot of the connected peer's
+    ///   scope ID, revalidated against current `SocketMeta` (`remote_scope_stale` and
+    ///   live `remote_scope_id`) before egress selection.
+    /// - When `connected_scope == false` and `None`: reads `meta.remote_scope_id`
+    ///   and checks `meta.remote_scope_stale`.
     pub scope_id: Option<u32>,
+    /// True when `scope_id` is a connected-peer snapshot rather than an explicit
+    /// named-destination scope.
+    pub connected_scope: bool,
     /// `IPV6_PKTINFO` source address override (when non-unspecified)
     pub src_ip6: Option<crate::ipv6::Ipv6Addr>,
     /// `IPV6_PKTINFO` egress interface index override (when non-zero)
@@ -1920,6 +1989,26 @@ struct DetachedTfoSyn {
     ns_id: NamespaceId,
 }
 
+/// Valid crossing simultaneous-open SYN-ACK evidence captured while the local
+/// simultaneous-open SYN-ACK (`for_token`) is pre-settlement in flight.
+/// Applied automatically as soon as `for_token` settles `SynSent -> SynReceived`
+/// so single-delivery simultaneous open reaches `Established` on both endpoints
+/// without waiting for a non-guaranteed retransmission (R5-A1).
+struct DeferredSimOpenComplete {
+    for_token: u64,
+    seq_num: u32,
+    ack_num: u32,
+    window: u16,
+    timestamps: Option<(u32, u32)>,
+    observed_at: u64,
+    #[cfg(feature = "conntrack")]
+    ct_binding: crate::conntrack::CtIngressBinding,
+    /// RAII eviction pin preventing temporary LRU detachment between local
+    /// SYN-ACK TX settlement and `complete_deferred_sim_open_locked` (R6-A1).
+    #[cfg(feature = "conntrack")]
+    _ct_pin: Option<crate::conntrack::DeferredSimOpenCtPin<'static>>,
+}
+
 /// TCP socket-specific state for stream sockets.
 ///
 /// This structure holds the TCP control block and dedicated wait queues for
@@ -1927,6 +2016,9 @@ struct DetachedTfoSyn {
 struct TcpSocketState {
     /// TCP control block for this stream socket
     control: TcpControlBlock,
+    /// Unique non-zero generation for this attached TCP connection (used to scope
+    /// `FQ_TX_QDISC` flows, horizon waiters, and terminal-teardown purges).
+    conn_gen: u64,
     /// Waiters interested in TCP state transitions (connect/close)
     state_waiters: WaitQueueArc,
     /// Waiters for data availability (recv)
@@ -1955,9 +2047,13 @@ struct TcpSocketState {
     /// concurrent socket reuse (`connect`/`listen`/deferred TFO) until teardown
     /// finishes.
     cleanup_in_progress: bool,
+    /// Deferred crossing simultaneous-open SYN-ACK captured while the local
+    /// simultaneous-open SYN-ACK operation was pre-settlement in flight (R5-A1).
+    deferred_sim_open_complete: Option<DeferredSimOpenComplete>,
 }
 
 struct PreparedTcpWaiters {
+    conn_gen: u64,
     state_waiters: WaitQueueArc,
     data_waiters: WaitQueueArc,
 }
@@ -1965,6 +2061,7 @@ struct PreparedTcpWaiters {
 impl PreparedTcpWaiters {
     fn try_new() -> Result<Self, SocketError> {
         Ok(Self {
+            conn_gen: next_nonzero_generation(&NEXT_TCP_CONN_GENERATION)?,
             state_waiters: WaitQueue::try_new_arc()?,
             data_waiters: WaitQueue::try_new_arc()?,
         })
@@ -1981,6 +2078,7 @@ impl TcpSocketState {
     fn from_prepared(control: TcpControlBlock, waiters: PreparedTcpWaiters) -> Self {
         TcpSocketState {
             control,
+            conn_gen: waiters.conn_gen,
             state_waiters: waiters.state_waiters,
             data_waiters: waiters.data_waiters,
             owning_listener_id: None,
@@ -1990,6 +2088,7 @@ impl TcpSocketState {
             retained_for_unread_drain: false,
             ack_retransmit_active: false,
             cleanup_in_progress: false,
+            deferred_sim_open_complete: None,
         }
     }
 }
@@ -2337,6 +2436,25 @@ impl TcpListenState {
         true
     }
 
+    /// Transactionally unwind a child just pushed via [`Self::publish_accept_reserved`]
+    /// while still holding `listener.listen`, without panicking.
+    fn rollback_accept_published(&mut self, child: &SocketArc) -> bool {
+        if let Some(pos) = self
+            .accept_queue
+            .iter()
+            .rposition(|queued| Arc::ptr_eq(queued, child))
+        {
+            if let Some(removed) = self.accept_queue.remove(pos) {
+                removed.clear_accept_queue_listener();
+                if removed.counted_in_active.swap(false, Ordering::AcqRel) {
+                    dec_active_conn();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn queue_accept(&mut self, sock: SocketArc) -> bool {
         if !self.try_reserve_accept_slot() {
             return false;
@@ -2410,15 +2528,34 @@ pub(crate) struct TcpReplyBinding {
 
 impl Drop for TcpReplyBinding {
     fn drop(&mut self) {
-        if self.is_tfo_fallback {
+        // Retire any matching deferred simultaneous-open evidence (and release
+        // its conntrack pin OUTSIDE `sock.tcp.lock()`) when the owning reply is
+        // permanently consumed or discarded (e.g. drain veto or permanent TX
+        // failure), while keeping evidence intact across genuine retries while
+        // `TcpReplyBinding` stays alive (R7-A2 / B7-1 / C-MAJOR 2).
+        let retired_deferred = {
             let mut guard = self.sock.tcp.lock();
             if let Some(ts) = guard.as_mut() {
-                if ts.control.pending_reply_token == Some(self.operation_token) {
-                    ts.control.pending_reply_token = None;
+                if self.is_tfo_fallback {
+                    if ts.control.pending_reply_token == Some(self.operation_token) {
+                        ts.control.pending_reply_token = None;
+                    }
+                    ts.control.tfo_syn_fallback_in_flight = false;
                 }
-                ts.control.tfo_syn_fallback_in_flight = false;
+                if ts
+                    .deferred_sim_open_complete
+                    .as_ref()
+                    .is_some_and(|ev| ev.for_token == self.operation_token)
+                {
+                    ts.deferred_sim_open_complete.take()
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-        }
+        };
+        drop(retired_deferred);
     }
 }
 
@@ -2630,7 +2767,7 @@ enum KeepaliveTarget {
         dst: crate::ipv6::Ipv6Addr,
         hops: u8,
         tc: u8,
-        egress_route: Option<(u32, [u8; 6])>,
+        egress_route: Option<(u32, [u8; 6], u64)>,
     },
 }
 
@@ -2663,6 +2800,20 @@ struct KeepaliveWork {
 // Socket Metadata
 // ============================================================================
 
+/// Returns `true` iff `dst_ip6` uses a `sin6_scope_id` interface binding
+/// (link-local unicast or interface/link-local multicast, RFC 4007).
+#[inline]
+fn ipv6_dst_uses_scope_id(dst_ip6: crate::ipv6::Ipv6Addr) -> bool {
+    dst_ip6.is_link_local() || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2)
+}
+
+/// High bit in `opt_ipv6_multicast_if` indicating that the configured
+/// interface was deleted or moved out of the socket's namespace. Preserves the
+/// original configured index for `getsockopt(IPV6_MULTICAST_IF)` while causing
+/// sends to fail with `SocketError::DeviceNotFound` (`ENODEV`) instead of
+/// falling back or matching a recycled interface.
+const IPV6_MCAST_IF_STALE_BIT: u32 = 1 << 31;
+
 /// Socket binding and connection state.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 struct SocketMeta {
@@ -2680,8 +2831,12 @@ struct SocketMeta {
     remote_ip6: Option<[u8; 16]>,
     /// Remote IPv6 `sin6_scope_id` (interface index for link-local connected peers)
     remote_scope_id: u32,
-    /// Learned external IPv6 egress link `(ifindex, peer_mac)` for off-host peers.
-    v6_egress_route: Option<(u32, [u8; 6])>,
+    /// True after the interface referenced by `remote_scope_id` was deleted or
+    /// left the socket's namespace (preserves `remote_scope_id` for `getpeername()`
+    /// while preventing traffic from matching a recycled `ifindex`).
+    remote_scope_stale: bool,
+    /// Learned external IPv6 egress link `(ifindex, peer_mac, link_gen)` for off-host peers.
+    v6_egress_route: Option<(u32, [u8; 6], u64)>,
     /// True when a dual-stack `AF_INET6` socket also registered in IPv4 binding table
     ipv6_bound_v4: bool,
 }
@@ -2968,6 +3123,10 @@ pub struct SocketState {
     rx_dropped: AtomicU64,
     /// TCP state (only populated for stream sockets)
     tcp: Mutex<Option<TcpSocketState>>,
+    /// Lock-free mirror of the currently attached `TcpSocketState::conn_gen` (`0` when
+    /// no live TCB is attached or after terminal teardown), checked by `drain_paced_tx_queue`
+    /// without acquiring `sock.tcp`.
+    active_tcp_conn_gen: AtomicU64,
     /// Listen state (only for listening TCP sockets)
     listen: Mutex<Option<TcpListenState>>,
     /// Socket option: SO_REUSEADDR
@@ -3035,6 +3194,37 @@ pub struct SocketState {
     opt_pending_error: AtomicU64,
     /// Monotonic active-open attempt counter (nonzero once any active open starts).
     connect_attempt_gen: AtomicU32,
+    /// Token of a `TcpReplyOperation` that has passed final validation in
+    /// `lock_tcp_reply_operation()` and is currently executing its TX/conntrack
+    /// transaction before `commit()` / `drop()`. Concurrent ingress must not
+    /// overwrite `pending_reply_token` or `pending_handshake` while this token
+    /// is in flight (R4-A1 / B4-3).
+    in_flight_reply_token: AtomicU64,
+    /// Optional one-shot test hook executed inside `TcpReplyOperation::commit()`
+    /// immediately after `live_owner` precomputation and right before acquiring
+    /// `self.tcp.lock()` so overlap tests synchronize deterministically (R4-A5).
+    #[cfg(test)]
+    pre_commit_tcp_lock_hook: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
+    /// Nonzero token of a `TcpReplyOperation` that has crossed the device TX
+    /// queue boundary (`queue() == Ok(())`) while its delayed `commit()` has
+    /// not yet acquired `self.tcp`. Lets concurrent ingress reconcile the
+    /// exact queued TCB transition inline without taking `self.operation`.
+    queued_reply_token: AtomicU64,
+    /// Monotonic timestamp (ms) paired with `queued_reply_token`.
+    queued_reply_at_ms: AtomicU64,
+    /// Nonzero token of a `TcpReplyOperation` whose TCB transition was already
+    /// reconciled inline by concurrent ingress before delayed `commit()` ran.
+    /// Stored on `SocketState` so reconciliation survives immediate peer-RST
+    /// TCB teardown (`self.tcp = None`).
+    reconciled_reply_token: AtomicU64,
+    /// Bitmask of deferred post-lock notifications recorded alongside
+    /// `reconciled_reply_token`.
+    reconciled_reply_wakes: AtomicU8,
+    /// IPv4 peer address captured during inline TFO plain-SYN fallback
+    /// reconciliation so `TcpReplyOperation::commit()` can still record the
+    /// peer blackhole timeout even if a peer RST tore down `self.tcp` and
+    /// cleared `self.meta.remote_ip` before `commit()` ran.
+    reconciled_tfo_remote_ip: AtomicU32,
     /// Socket option: SO_RCVTIMEO in microseconds (0 = disabled)
     opt_rcvtimeo_us: AtomicU64,
     /// Socket option: SO_SNDTIMEO in microseconds (0 = disabled)
@@ -3081,7 +3271,7 @@ pub struct SocketState {
     opt_ipv6_multicast_if: AtomicU32,
     /// Joined IPv6 multicast groups `(group, ifindex)` owned by this socket.
     /// Allocates 0 heap bytes unless `IPV6_ADD_MEMBERSHIP` is invoked.
-    ipv6_multicast_groups: Mutex<AdmittedVec<(crate::ipv6::Ipv6Addr, u32)>>,
+    ipv6_multicast_groups: Mutex<AdmittedVec<(crate::ipv6::Ipv6Addr, u32, u64)>>,
     /// Creator's cgroup ID captured at socket creation (used by `BPF_CGROUP_INET_*`
     /// hooks without acquiring Level-5 `CGROUP_REGISTRY` inside Level-8 net paths).
     pub cgroup_id: u64,
@@ -3148,6 +3338,7 @@ impl SocketState {
             tx_datagrams: AtomicU64::new(0),
             rx_dropped: AtomicU64::new(0),
             tcp: Mutex::new(None),
+            active_tcp_conn_gen: AtomicU64::new(0),
             listen: Mutex::new(None),
             opt_reuseaddr: AtomicBool::new(false),
             opt_reuseport: AtomicBool::new(false),
@@ -3180,6 +3371,14 @@ impl SocketState {
             owner_host_uid: AtomicU32::new(u32::MAX),
             opt_pending_error: AtomicU64::new(0),
             connect_attempt_gen: AtomicU32::new(0),
+            in_flight_reply_token: AtomicU64::new(0),
+            #[cfg(test)]
+            pre_commit_tcp_lock_hook: Mutex::new(None),
+            queued_reply_token: AtomicU64::new(0),
+            queued_reply_at_ms: AtomicU64::new(0),
+            reconciled_reply_token: AtomicU64::new(0),
+            reconciled_reply_wakes: AtomicU8::new(0),
+            reconciled_tfo_remote_ip: AtomicU32::new(0),
             opt_rcvtimeo_us: AtomicU64::new(0),
             opt_sndtimeo_us: AtomicU64::new(0),
             opt_ipv6_v6only: AtomicBool::new(false),
@@ -4013,23 +4212,37 @@ impl SocketState {
         if !group.is_multicast() {
             return Err(SocketError::InvalidState);
         }
-        let mut groups = self.multicast_groups.lock();
-        if groups.iter().any(|&(g, idx)| g == group && idx == ifindex) {
-            return Err(SocketError::PortInUse);
+        let commit = || {
+            let mut groups = self.multicast_groups.lock();
+            if self.is_closed() {
+                return Err(SocketError::Closed);
+            }
+            if groups.iter().any(|&(g, idx)| g == group && idx == ifindex) {
+                return Err(SocketError::PortInUse);
+            }
+            if groups.len() >= crate::igmp::IP_MAX_MEMBERSHIPS {
+                return Err(SocketError::NoMemory);
+            }
+            groups
+                .ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            let first_join =
+                crate::igmp::join_group(self.net_ns_id.0, group, ifindex).map_err(|e| match e {
+                    crate::igmp::MulticastError::InvalidGroup => SocketError::InvalidState,
+                    crate::igmp::MulticastError::NoMemory => SocketError::NoMemory,
+                })?;
+            let _ = groups.push_reserved((group, ifindex));
+            Ok(first_join)
+        };
+        if ifindex != 0 && crate::is_virtual_ifindex(ifindex) {
+            let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+            if !crate::virtual_ifindex_exists_in_ns(self.net_ns_id.0, ifindex) {
+                return Err(SocketError::DeviceNotFound);
+            }
+            commit()
+        } else {
+            commit()
         }
-        if groups.len() >= crate::igmp::IP_MAX_MEMBERSHIPS {
-            return Err(SocketError::NoMemory);
-        }
-        groups
-            .ensure_capacity_for(1)
-            .map_err(|_| SocketError::NoMemory)?;
-        let first_join =
-            crate::igmp::join_group(self.net_ns_id.0, group, ifindex).map_err(|e| match e {
-                crate::igmp::MulticastError::InvalidGroup => SocketError::InvalidState,
-                crate::igmp::MulticastError::NoMemory => SocketError::NoMemory,
-            })?;
-        let _ = groups.push_reserved((group, ifindex));
-        Ok(first_join)
     }
 
     /// Leave an IPv4 multicast group on this socket (`IP_DROP_MEMBERSHIP`).
@@ -4156,26 +4369,59 @@ impl SocketState {
     }
 
     /// `IPV6_MULTICAST_IF` option (interface index, 0 = default).
+    /// Masks out the internal stale bit so `getsockopt(IPV6_MULTICAST_IF)`
+    /// continues returning the configured value per Linux ABI.
     #[inline]
     pub fn ipv6_multicast_if(&self) -> u32 {
-        self.opt_ipv6_multicast_if.load(Ordering::Relaxed)
+        self.opt_ipv6_multicast_if.load(Ordering::Acquire) & !IPV6_MCAST_IF_STALE_BIT
     }
 
-    /// Set `IPV6_MULTICAST_IF` option.
+    /// Resolve `IPV6_MULTICAST_IF` for transmit, returning
+    /// `Err(SocketError::DeviceNotFound)` if the selected interface was retired.
+    #[inline]
+    pub fn ipv6_multicast_if_live(&self) -> Result<u32, SocketError> {
+        let raw = self.opt_ipv6_multicast_if.load(Ordering::Acquire);
+        if (raw & IPV6_MCAST_IF_STALE_BIT) != 0 {
+            return Err(SocketError::DeviceNotFound);
+        }
+        Ok(raw)
+    }
+
+    /// Set `IPV6_MULTICAST_IF` option (unvalidated helper for tests/internal use).
     #[inline]
     pub fn set_ipv6_multicast_if(&self, ifindex: u32) {
-        self.opt_ipv6_multicast_if.store(ifindex, Ordering::Relaxed);
+        self.opt_ipv6_multicast_if
+            .store(ifindex & !IPV6_MCAST_IF_STALE_BIT, Ordering::Release);
+    }
+
+    /// Set `IPV6_MULTICAST_IF` option, atomically validating virtual interface
+    /// ownership under `VIRTUAL_IFACE_ADMIN_LOCK` so a concurrent delete/move
+    /// cannot race publication.
+    pub fn try_set_ipv6_multicast_if(&self, ifindex: u32) -> Result<(), SocketError> {
+        if (ifindex & IPV6_MCAST_IF_STALE_BIT) != 0 {
+            return Err(SocketError::DeviceNotFound);
+        }
+        if ifindex != 0 && crate::is_virtual_ifindex(ifindex) {
+            let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+            if !crate::virtual_ifindex_exists_in_ns(self.net_ns_id.0, ifindex) {
+                return Err(SocketError::DeviceNotFound);
+            }
+            self.opt_ipv6_multicast_if.store(ifindex, Ordering::Release);
+            return Ok(());
+        }
+        self.opt_ipv6_multicast_if.store(ifindex, Ordering::Release);
+        Ok(())
     }
 
     /// Join an IPv6 multicast group on this socket (`IPV6_ADD_MEMBERSHIP`).
     /// `ifindex == 0` resolves to the namespace's default multicast link (`eth0` if up, else `lo`).
     ///
-    /// Returns `Ok((first_join, effective_ifindex))`.
+    /// Returns `Ok((first_join, effective_ifindex, link_gen))`.
     pub fn join_ipv6_multicast_group(
         &self,
         group: crate::ipv6::Ipv6Addr,
         ifindex: u32,
-    ) -> Result<(bool, u32), SocketError> {
+    ) -> Result<(bool, u32, u64), SocketError> {
         if !group.is_multicast() {
             return Err(SocketError::InvalidState);
         }
@@ -4184,74 +4430,96 @@ impl SocketState {
         } else {
             ifindex
         };
-        let mut groups = self.ipv6_multicast_groups.lock();
-        if groups.iter().any(|&(g, idx)| g == group && idx == eff_if) {
-            return Err(SocketError::PortInUse);
+        let commit = |link_gen: u64| {
+            let mut groups = self.ipv6_multicast_groups.lock();
+            if self.is_closed() {
+                return Err(SocketError::Closed);
+            }
+            if groups
+                .iter()
+                .any(|&(g, idx, _)| g == group && idx == eff_if)
+            {
+                return Err(SocketError::PortInUse);
+            }
+            if groups.len() >= crate::mld::IPV6_MAX_MEMBERSHIPS {
+                return Err(SocketError::NoMemory);
+            }
+            groups
+                .ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            let first_join = crate::mld::join_group_v6(self.net_ns_id.0, group, eff_if).map_err(
+                |e| match e {
+                    crate::mld::MldMulticastError::InvalidGroup => SocketError::InvalidState,
+                    crate::mld::MldMulticastError::NoMemory => SocketError::NoMemory,
+                },
+            )?;
+            let _ = groups.push_reserved((group, eff_if, link_gen));
+            Ok((first_join, eff_if, link_gen))
+        };
+        if eff_if != 0 && crate::is_virtual_ifindex(eff_if) {
+            let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+            let Some(link_gen) = crate::virtual_ifindex_generation(self.net_ns_id.0, eff_if) else {
+                return Err(SocketError::DeviceNotFound);
+            };
+            commit(link_gen)
+        } else {
+            let link_gen = crate::ifindex_link_generation(self.net_ns_id.0, eff_if)
+                .ok_or(SocketError::DeviceNotFound)?;
+            commit(link_gen)
         }
-        if groups.len() >= crate::mld::IPV6_MAX_MEMBERSHIPS {
-            return Err(SocketError::NoMemory);
-        }
-        groups
-            .ensure_capacity_for(1)
-            .map_err(|_| SocketError::NoMemory)?;
-        let first_join =
-            crate::mld::join_group_v6(self.net_ns_id.0, group, eff_if).map_err(|e| match e {
-                crate::mld::MldMulticastError::InvalidGroup => SocketError::InvalidState,
-                crate::mld::MldMulticastError::NoMemory => SocketError::NoMemory,
-            })?;
-        let _ = groups.push_reserved((group, eff_if));
-        Ok((first_join, eff_if))
     }
 
     /// Leave an IPv6 multicast group on this socket (`IPV6_DROP_MEMBERSHIP`).
     ///
-    /// Returns `Ok((last_leave, effective_ifindex))`.
+    /// Returns `Ok((last_leave, effective_ifindex, link_gen))`.
     pub fn leave_ipv6_multicast_group(
         &self,
         group: crate::ipv6::Ipv6Addr,
         ifindex: u32,
-    ) -> Result<(bool, u32), SocketError> {
+    ) -> Result<(bool, u32, u64), SocketError> {
         if !group.is_multicast() {
             return Err(SocketError::InvalidState);
         }
         let mut groups = self.ipv6_multicast_groups.lock();
         let pos = groups
             .iter()
-            .position(|&(g, idx)| g == group && (ifindex == 0 || idx == ifindex))
+            .position(|&(g, idx, _)| g == group && (ifindex == 0 || idx == ifindex))
             .ok_or(SocketError::NotFound)?;
-        let (removed_group, removed_idx) = match groups.remove(pos) {
+        let (removed_group, removed_idx, removed_gen) = match groups.remove(pos) {
             Some(entry) => entry,
             None => return Err(SocketError::NotFound),
         };
         let last_leave = crate::mld::leave_group_v6(self.net_ns_id.0, removed_group, removed_idx);
-        Ok((last_leave, removed_idx))
+        Ok((last_leave, removed_idx, removed_gen))
     }
 
     /// Check whether this socket has joined IPv6 multicast `group` on `ifindex`.
     pub fn is_joined_ipv6_multicast(&self, group: crate::ipv6::Ipv6Addr, ifindex: u32) -> bool {
         let groups = self.ipv6_multicast_groups.lock();
-        let found = groups.iter().any(|&(g, idx)| g == group && idx == ifindex);
+        let found = groups
+            .iter()
+            .any(|&(g, idx, _)| g == group && idx == ifindex);
         found
     }
 
     /// Leave all IPv6 multicast groups held by this socket (idempotent).
-    /// Returns `([(group, ifindex); IPV6_MAX_MEMBERSHIPS], count)` for groups whose
+    /// Returns `([(group, ifindex, link_gen); IPV6_MAX_MEMBERSHIPS], count)` for groups whose
     /// last host membership on that interface was removed.
     pub fn leave_all_ipv6_multicast_groups(
         &self,
     ) -> (
-        [(crate::ipv6::Ipv6Addr, u32); crate::mld::IPV6_MAX_MEMBERSHIPS],
+        [(crate::ipv6::Ipv6Addr, u32, u64); crate::mld::IPV6_MAX_MEMBERSHIPS],
         usize,
     ) {
         let mut last_leaves =
-            [(crate::ipv6::Ipv6Addr::UNSPECIFIED, 0u32); crate::mld::IPV6_MAX_MEMBERSHIPS];
+            [(crate::ipv6::Ipv6Addr::UNSPECIFIED, 0u32, 0u64); crate::mld::IPV6_MAX_MEMBERSHIPS];
         let mut count = 0usize;
         let mut groups = self.ipv6_multicast_groups.lock();
-        while let Some((group, ifindex)) = groups.pop() {
+        while let Some((group, ifindex, link_gen)) = groups.pop() {
             if crate::mld::leave_group_v6(self.net_ns_id.0, group, ifindex)
                 && count < crate::mld::IPV6_MAX_MEMBERSHIPS
             {
-                last_leaves[count] = (group, ifindex);
+                last_leaves[count] = (group, ifindex, link_gen);
                 count += 1;
             }
         }
@@ -4542,6 +4810,8 @@ impl SocketState {
         meta.remote_port = Some(port);
         if self.domain == SocketDomain::Inet6 {
             meta.remote_ip6 = Some(crate::ipv6::Ipv6Addr::from_ipv4_mapped(ip).0);
+            meta.remote_scope_id = 0;
+            meta.remote_scope_stale = false;
         }
     }
 
@@ -4556,6 +4826,7 @@ impl SocketState {
         meta.remote_ip6 = Some(ip6.0);
         meta.remote_port = Some(port);
         meta.remote_scope_id = scope_id;
+        meta.remote_scope_stale = false;
         meta.remote_ip = ip6.to_ipv4_mapped().map(|v4| v4.0);
     }
 
@@ -4588,6 +4859,28 @@ impl SocketState {
         })
     }
 
+    /// Atomically snapshot `(remote_ip6, remote_port, remote_scope_id, remote_scope_stale)`
+    /// for connected IPv6 UDP `send`/`sendmsg` paths so destination address, port,
+    /// scope, and stale state cannot tear across a concurrent `connect()`.
+    pub fn remote_v6_for_send(&self) -> Option<([u8; 16], u16, u32, bool)> {
+        let meta = self.meta.lock();
+        let port = meta.remote_port?;
+        if port == 0 {
+            return None;
+        }
+        if let Some(ip6) = meta.remote_ip6 {
+            return Some((ip6, port, meta.remote_scope_id, meta.remote_scope_stale));
+        }
+        meta.remote_ip.map(|v4| {
+            (
+                crate::ipv6::Ipv6Addr::from_ipv4_mapped(Ipv4Addr(v4)).0,
+                port,
+                0,
+                false,
+            )
+        })
+    }
+
     /// True when this `AF_INET6` socket is connected to a native IPv6 peer
     /// (not an IPv4-mapped `::ffff:a.b.c.d` peer).
     pub fn is_native_ipv6_peer(&self) -> bool {
@@ -4615,13 +4908,18 @@ impl SocketState {
         let mut state = TcpSocketState::try_new(control)?;
         state.state_waiters.bind_socket_id(self.id);
         state.data_waiters.bind_socket_id(self.id);
+        let new_gen = state.conn_gen;
         let mut guard = self.tcp.lock();
+        if let Some(old) = guard.as_ref() {
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(self.net_ns_id.0, old.conn_gen);
+        }
         // Check timestamp mode under `self.tcp.lock()` so a concurrent
         // `setsockopt(SO_TIMESTAMP*)` cannot finish between mode load and install.
         if self.timestamp_mode() != 0 {
             state.control.enable_rx_ts_tracking();
         }
         *guard = Some(state);
+        self.active_tcp_conn_gen.store(new_gen, Ordering::Release);
         Ok(())
     }
 
@@ -4639,6 +4937,24 @@ impl SocketState {
         if let Some(listen) = self.listen.lock().as_ref() {
             listen.accept_waiters.bind_socket_id(id);
         }
+    }
+
+    /// Publish terminal `TcpState::Closed` on a locked `TcpControlBlock`,
+    /// immediately clearing `active_tcp_conn_gen` so concurrent paced drains
+    /// stop submitting segments even before deferred cleanup purges `sch_fq`.
+    #[inline]
+    fn publish_tcp_control_closed_locked(&self, control: &mut TcpControlBlock) {
+        control.state = TcpState::Closed;
+        self.active_tcp_conn_gen.store(0, Ordering::Release);
+    }
+
+    /// Publish terminal `TcpState::Closed` on a locked `TcpSocketState`,
+    /// immediately invalidating `active_tcp_conn_gen` and returning the retired
+    /// connection generation.
+    #[inline]
+    fn publish_tcp_closed_locked(&self, tcp_state: &mut TcpSocketState) -> u64 {
+        self.publish_tcp_control_closed_locked(&mut tcp_state.control);
+        tcp_state.conn_gen
     }
 
     /// Get the current TCP state (if any).
@@ -4692,6 +5008,43 @@ impl SocketState {
                     }
                 }
 
+                // Resolve off-box pacing route & path MTU BEFORE taking `self.tcp`
+                // so route/config locks never nest under `self.tcp`. Applies to both
+                // `AF_INET` and dual-stack `AF_INET6` sockets connected to IPv4-mapped
+                // (`::ffff:a.b.c.d`) peers that share the IPv4 TCP send path.
+                let paced_probe = {
+                    let meta = self.meta_snapshot();
+                    let is_native_v6 = self.domain == SocketDomain::Inet6
+                        && meta
+                            .remote_ip6
+                            .map(crate::ipv6::Ipv6Addr)
+                            .is_some_and(|a| a.to_ipv4_mapped().is_none() && !a.is_unspecified());
+                    if is_native_v6 {
+                        None
+                    } else {
+                        match (
+                            meta.local_ip.map(Ipv4Addr),
+                            meta.local_port,
+                            meta.remote_ip.map(Ipv4Addr),
+                            meta.remote_port,
+                        ) {
+                            (Some(li), Some(lp), Some(ri), Some(rp))
+                                if !(li.is_loopback() && ri.is_loopback())
+                                    && crate::stack::is_paced_offbox_v4(
+                                        self.net_ns_id.0,
+                                        ri,
+                                        1,
+                                    ) =>
+                            {
+                                let path_mtu =
+                                    crate::stack::ipv4_tcp_path_mtu(self.net_ns_id.0, ri);
+                                Some((li, lp, ri, rp, path_mtu))
+                            }
+                            _ => None,
+                        }
+                    }
+                };
+
                 // (3) Connection TCB (single `tcp` lock).
                 let tg = self.tcp.lock();
                 match tg.as_ref() {
@@ -4734,8 +5087,41 @@ impl SocketState {
                         let writable = if !early_tfo && !state.can_send() {
                             true
                         } else {
-                            cb.send_window_available() > 0
-                                && cb.send_buffer_bytes < TCP_MAX_SEND_BUFFER_BYTES
+                            let buf_ready = cb.send_window_available() > 0
+                                && cb.send_buffer_bytes < TCP_MAX_SEND_BUFFER_BYTES;
+                            if !buf_ready {
+                                false
+                            } else if let Some((li, lp, ri, rp, path_mtu)) = paced_probe {
+                                let pacing_rate = cb.pacing_rate_bps();
+                                if pacing_rate > 0 {
+                                    let (mss, tcp_hdr_len) =
+                                        SocketTable::offbox_tcp_data_mss(cb, path_mtu);
+                                    let wire_len =
+                                        mss.saturating_add(tcp_hdr_len).saturating_add(34);
+                                    let now_ns = crate::socket::socket_wait_hooks_monotonic_ns()
+                                        .unwrap_or_else(|| {
+                                            crate::socket::socket_wait_hooks_get_ticks()
+                                                .unwrap_or(1)
+                                                .saturating_mul(1_000_000)
+                                        });
+                                    crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                                        self.net_ns_id.0,
+                                        li,
+                                        ri,
+                                        lp,
+                                        rp,
+                                        tcp.conn_gen,
+                                        Some(self.id),
+                                        wire_len,
+                                        pacing_rate,
+                                        now_ns,
+                                    ) > 0
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            }
                         };
                         SockPollReadiness {
                             readable,
@@ -4816,11 +5202,90 @@ impl SocketState {
         }
     }
 
-    /// Wake TCP state waiters (called when state transitions occur).
+    #[cfg(test)]
+    pub(crate) fn passive_egress_confirmed_for_test(&self) -> bool {
+        self.tcp
+            .lock()
+            .as_ref()
+            .is_some_and(|ts| ts.control.passive_egress_confirmed)
+    }
+
+    #[cfg(any(test, not(target_os = "none")))]
+    pub fn setup_active_tcp_for_test(
+        &self,
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+        control: TcpControlBlock,
+    ) -> Result<(), SocketError> {
+        self.bind_local(local_ip, local_port);
+        self.set_remote(remote_ip, remote_port);
+        self.attach_tcp(control)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tcp_segment_paced_pending_for_test(&self, seq: u32) -> bool {
+        let g = self.tcp.lock();
+        g.as_ref().is_some_and(|t| {
+            t.control
+                .send_buffer
+                .iter()
+                .any(|s| s.seq == seq && s.is_paced_pending())
+        })
+    }
+
+    #[cfg(test)]
+    fn set_next_pre_commit_tcp_lock_hook_for_test<F: FnOnce() + Send + 'static>(&self, hook: F) {
+        *self.pre_commit_tcp_lock_hook.lock() = Some(alloc::boxed::Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_pre_commit_tcp_lock_hook_for_test(&self) {
+        let hook = self.pre_commit_tcp_lock_hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Wake TCP state waiters (called on connect/close/ACK send-window progress).
     pub fn wake_tcp_waiters(&self) {
         if let Some(waiters) = self.tcp_waiters() {
             waiters.wake_all();
+        }
+    }
+
+    /// Return the currently attached live TCP connection generation (`0` if
+    /// unconnected or terminally closed/reset).
+    #[inline]
+    pub fn active_tcp_conn_gen(&self) -> u64 {
+        self.active_tcp_conn_gen.load(Ordering::Acquire)
+    }
+
+    /// Capture the current TCP state waitqueue and wake epoch BEFORE checking
+    /// write admission so blocking writers never miss a concurrent wakeup or
+    /// race TCB replacement.
+    pub fn tcp_writable_wait_snapshot(&self) -> Option<TcpWritableWaiter> {
+        let waiters = self.tcp_waiters()?;
+        let epoch = waiters.wake_epoch();
+        Some(TcpWritableWaiter { waiters, epoch })
+    }
+
+    /// Epoch-aware wait for TCP send window / buffer / TSQ pacing headroom.
+    pub fn wait_tcp_writable_since(
+        &self,
+        snapshot: Option<TcpWritableWaiter>,
+        timeout_ns: Option<u64>,
+    ) -> Result<(), SocketError> {
+        let Some(waiter) = snapshot.or_else(|| self.tcp_writable_wait_snapshot()) else {
+            return Err(SocketError::InvalidState);
+        };
+        match waiter.waiters.wait_since(waiter.epoch, timeout_ns) {
+            WaitOutcome::Woken => Ok(()),
+            WaitOutcome::TimedOut => Err(SocketError::WouldBlock),
+            WaitOutcome::Interrupted => Err(SocketError::Interrupted),
+            WaitOutcome::Closed => Err(SocketError::Closed),
+            WaitOutcome::NoProcess => Err(SocketError::WouldBlock),
         }
     }
 
@@ -4866,11 +5331,53 @@ impl SocketState {
             .is_some_and(|ts| ts.cleanup_in_progress)
     }
 
-    /// Record the external link `(ifindex, peer_mac)` for an off-host IPv6 peer.
-    pub(crate) fn set_v6_egress_route(&self, ifindex: u32, peer_mac: [u8; 6]) {
+    /// Record the external link `(ifindex, peer_mac, expected_gen)` for an off-host IPv6 peer.
+    ///
+    /// Revalidates that `(self.net_ns_id, ifindex)` still belongs to the exact
+    /// link generation `expected_gen` while holding `self.meta` (compatible with
+    /// lock order `socket.meta -> virtual_registry.read()`, since deletion drops
+    /// virtual registry write locks before `purge_ifindex` locks `socket.meta`)
+    /// so stale/delayed RX cannot republish a route onto a recycled or moved-back link.
+    pub(crate) fn set_v6_egress_route(&self, ifindex: u32, peer_mac: [u8; 6], expected_gen: u64) {
         if ifindex != crate::route::IFINDEX_LO {
-            self.meta.lock().v6_egress_route = Some((ifindex, peer_mac));
+            let mut meta = self.meta.lock();
+            if crate::ifindex_link_generation(self.net_ns_id.0, ifindex) != Some(expected_gen) {
+                return;
+            }
+            meta.v6_egress_route = Some((ifindex, peer_mac, expected_gen));
         }
+    }
+
+    /// Populate the initial external link `(ifindex, peer_mac, expected_gen)` on a newly
+    /// published SYN-cookie child only if a subsequent RX segment has not
+    /// already refreshed `v6_egress_route`.
+    ///
+    /// Revalidates exact link generation under `self.meta` just like
+    /// [`Self::set_v6_egress_route`].
+    pub(crate) fn init_v6_egress_route_if_unset(
+        &self,
+        ifindex: u32,
+        peer_mac: [u8; 6],
+        expected_gen: u64,
+    ) {
+        if ifindex != crate::route::IFINDEX_LO {
+            let mut meta = self.meta.lock();
+            if meta.v6_egress_route.is_some() {
+                return;
+            }
+            if crate::ifindex_link_generation(self.net_ns_id.0, ifindex) != Some(expected_gen) {
+                return;
+            }
+            meta.v6_egress_route = Some((ifindex, peer_mac, expected_gen));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v6_egress_route_snapshot(&self) -> Option<(u32, [u8; 6])> {
+        self.meta
+            .lock()
+            .v6_egress_route
+            .map(|(ifindex, peer_mac, _)| (ifindex, peer_mac))
     }
 
     #[inline]
@@ -5290,8 +5797,11 @@ impl Drop for SocketState {
         // strong_count). Paths that null the TCB first (detach_tcp_uncharged /
         // cleanup_tcp_connection) zero the mirror, so Drop then reads None and
         // uncharges 0 — each residual is uncharged EXACTLY once.
-        if self.net_ns_id != NamespaceId(0) {
-            if let Some(ts) = self.tcp.get_mut().as_mut() {
+        if let Some(ts) = self.tcp.get_mut().as_mut() {
+            let conn_gen = ts.conn_gen;
+            self.active_tcp_conn_gen.store(0, Ordering::Release);
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(self.net_ns_id.0, conn_gen);
+            if self.net_ns_id != NamespaceId(0) {
                 let charged = ts.control.ns_charged_send_bytes;
                 if charged > 0 {
                     socket_table().uncharge_ns_send_residual(self.net_ns_id, charged);
@@ -5315,6 +5825,29 @@ impl Drop for SocketState {
             }
         }
     }
+}
+
+/// Captured TCP writable waitqueue and wake epoch for lost-wakeup-free blocking sends.
+pub struct TcpWritableWaiter {
+    waiters: WaitQueueArc,
+    epoch: u64,
+}
+
+/// Outcome of [`SocketTable::tcp_send_paced`]: either segments were atomically
+/// enqueued into `FQ_TX_QDISC` under `sock.tcp` (ready for lock-free drain), or
+/// returned for direct unpaced transmission (loopback, virtual interface, or
+/// unpaced rate). Device-preparation errors on active off-box paced routes are
+/// propagated before committing TCP state.
+pub enum TcpSendOutcome {
+    PacedEnqueued {
+        bytes_sent: usize,
+        seg_count: usize,
+        now_ns: u64,
+    },
+    Direct {
+        bytes_sent: usize,
+        segments: mm::AdmittedVec<WirePacket>,
+    },
 }
 
 /// Socket statistics.
@@ -5397,6 +5930,8 @@ pub enum SocketError {
     /// (F3): a blocking socket operation was interrupted by a pending kill
     /// (maps to EINTR).
     Interrupted,
+    /// Target network interface does not exist or has been removed (`ENODEV`).
+    DeviceNotFound,
     /// Lower-layer transmit error preserved through `tx_error_to_syscall` (e.g.
     /// `TxError::FirewallDenied` -> `EPERM`).
     Tx(crate::TxError),
@@ -6144,12 +6679,65 @@ struct SocketOperationGuard<'a> {
     lock: Option<spin::MutexGuard<'a, ()>>,
 }
 
+const RECONCILED_WAKE_DATA: u8 = 1 << 0;
+const RECONCILED_WAKE_CONNECT: u8 = 1 << 1;
+const RECONCILED_WAKE_TFO_PUBLISH: u8 = 1 << 2;
+const RECONCILED_WAKE_TFO_FALLBACK: u8 = 1 << 3;
+
+/// Lock-free handle allowing a `queue()` closure to publish device TX
+/// acceptance for an exact `TcpReplyOperation` token without borrowing
+/// `&mut TcpReplyOperation` across the `commit_owner()` closure.
+pub(crate) struct TcpReplyQueueMarker {
+    sock: SocketArc,
+    token: u64,
+}
+
+impl TcpReplyQueueMarker {
+    /// Publish that `self.token` crossed the device TX queue boundary at
+    /// `queued_at_ms`, allowing concurrent ingress on another CPU to reconcile
+    /// the exact queued TCB transition inline before `TcpReplyOperation::commit`
+    /// acquires `sock.tcp`.
+    #[inline]
+    pub(crate) fn mark_queued(&self, queued_at_ms: u64) {
+        self.sock
+            .queued_reply_at_ms
+            .store(queued_at_ms, Ordering::Relaxed);
+        self.sock
+            .queued_reply_token
+            .store(self.token, Ordering::Release);
+    }
+}
+
 pub(crate) struct TcpReplyOperation<'a> {
     guard: SocketOperationGuard<'a>,
     token: u64,
 }
 
+impl Drop for TcpReplyOperation<'_> {
+    fn drop(&mut self) {
+        let _ = self.guard.sock.queued_reply_token.compare_exchange(
+            self.token,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        let _ = self.guard.sock.in_flight_reply_token.compare_exchange(
+            self.token,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+}
+
 impl TcpReplyOperation<'_> {
+    pub(crate) fn queue_marker(&self) -> TcpReplyQueueMarker {
+        TcpReplyQueueMarker {
+            sock: self.guard.sock.clone(),
+            token: self.token,
+        }
+    }
+
     fn exact_registry_owner(&self) -> bool {
         let sock = self.guard.sock;
         let meta = sock.meta_snapshot();
@@ -6172,19 +6760,205 @@ impl TcpReplyOperation<'_> {
             .is_some_and(|owner| Arc::ptr_eq(&owner, sock))
     }
 
+    fn publish_tfo_early_accept(
+        &self,
+        tfo_publish: (NamespaceId, Ipv4Addr, u16, Ipv4Addr, u16, TcpLookupKey),
+    ) {
+        let sock = self.guard.sock;
+        let (ns_id, peer_ip, peer_port, our_ip, our_port, syn_key) = tfo_publish;
+        if let Some(listener) = self.guard.table.lookup_tcp_listener_owning_syn(
+            ns_id,
+            peer_ip,
+            peer_port,
+            our_ip,
+            our_port,
+            &syn_key,
+            Some(sock),
+        ) {
+            let mut wake_accept = None;
+            {
+                let mut listen_guard = listener.listen.lock();
+                if let Some(listen_state) = listen_guard.as_mut() {
+                    if listen_state
+                        .get_syn(&syn_key)
+                        .is_some_and(|p| Arc::ptr_eq(&p.sock, sock))
+                        && listen_state.try_reserve_accept_slot()
+                    {
+                        let mut child_tcp = sock.tcp.lock();
+                        let can_publish = child_tcp.as_mut().is_some_and(|ts| {
+                            if ts.control.state == TcpState::SynReceived
+                                && ts.control.tfo_child
+                                && !ts.control.tfo_accepted_early
+                            {
+                                ts.control.tfo_accepted_early = true;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        drop(child_tcp);
+                        if can_publish {
+                            if listen_state.publish_accept_reserved(sock.clone()) {
+                                wake_accept = Some(listen_state.waiters().clone());
+                            } else if let Some(ts) = sock.tcp.lock().as_mut() {
+                                ts.control.tfo_accepted_early = false;
+                            }
+                        } else {
+                            listen_state.cancel_accept_slot();
+                        }
+                    }
+                }
+            }
+            if let Some(waiters) = wake_accept {
+                waiters.wake_one();
+            }
+        }
+    }
+
     pub(crate) fn commit(&mut self, response: &TcpHeader, queued_at_ms: u64) -> bool {
         let sock = self.guard.sock;
-        if sock.close_pending.load(Ordering::Acquire)
-            || sock.is_closed()
-            || !self.exact_registry_owner()
+        // Precompute ownership/registry liveness BEFORE locking `sock.tcp` so
+        // `meta -> tcp_conns` never nests inside `sock.tcp`. Keep
+        // `queued_reply_token` visible until `sock.tcp` is held so concurrent
+        // ingress and owner commit serialize strictly under `sock.tcp` with
+        // zero visibility gap and zero lost wakeup ownership (R3-A1 / R3-A2 / B3-1).
+        let live_owner = !sock.close_pending.load(Ordering::Acquire)
+            && !sock.is_closed()
+            && self.exact_registry_owner();
+
+        #[cfg(test)]
+        sock.run_pre_commit_tcp_lock_hook_for_test();
+
+        let mut tcp_guard = sock.tcp.lock();
+        let _ = sock.queued_reply_token.compare_exchange(
+            self.token,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        let _ = sock.in_flight_reply_token.compare_exchange(
+            self.token,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+
+        if sock
+            .reconciled_reply_token
+            .compare_exchange(self.token, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
         {
+            let wakes = sock.reconciled_reply_wakes.swap(0, Ordering::AcqRel);
+            let live_socket = !sock.close_pending.load(Ordering::Acquire) && !sock.is_closed();
+            let tfo_publish = if live_socket && (wakes & RECONCILED_WAKE_TFO_PUBLISH) != 0 {
+                tcp_guard.as_ref().and_then(|tcp_state| {
+                    if tcp_state.control.state == TcpState::SynReceived
+                        && tcp_state.control.tfo_child
+                        && !tcp_state.control.tfo_accepted_early
+                    {
+                        let key = tcp_map_key_from_parts(
+                            sock.net_ns_id,
+                            tcp_state.control.key.local_ip,
+                            tcp_state.control.key.local_port,
+                            tcp_state.control.key.remote_ip,
+                            tcp_state.control.key.remote_port,
+                        );
+                        Some((
+                            sock.net_ns_id,
+                            tcp_state.control.key.remote_ip,
+                            tcp_state.control.key.remote_port,
+                            tcp_state.control.key.local_ip,
+                            tcp_state.control.key.local_port,
+                            key,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let tfo_fallback_remote = if (wakes & RECONCILED_WAKE_TFO_FALLBACK) != 0 {
+                let ip_bits = sock.reconciled_tfo_remote_ip.swap(0, Ordering::AcqRel);
+                if ip_bits != 0 {
+                    Some(Ipv4Addr(ip_bits.to_be_bytes()))
+                } else {
+                    tcp_guard.as_ref().map(|ts| ts.control.key.remote_ip)
+                }
+            } else {
+                None
+            };
+            let ns_id = sock.net_ns_id.0;
+            drop(tcp_guard);
+            if let Some(remote_ip) = tfo_fallback_remote {
+                crate::tcp::tfo_cache_record_timeout(
+                    ns_id,
+                    crate::tcp::tfo_peer_key_v4(remote_ip),
+                    queued_at_ms,
+                );
+            }
+            if let Some(tfo) = tfo_publish {
+                self.publish_tfo_early_accept(tfo);
+            }
+            if (wakes & RECONCILED_WAKE_DATA) != 0 {
+                sock.wake_tcp_data_waiters();
+            }
+            if (wakes & RECONCILED_WAKE_CONNECT) != 0 {
+                sock.wake_tcp_waiters();
+            }
+            return true;
+        }
+
+        if !live_owner || sock.close_pending.load(Ordering::Acquire) || sock.is_closed() {
             return false;
         }
 
-        let mut tcp_guard = sock.tcp.lock();
         let Some(tcp_state) = tcp_guard.as_mut() else {
             return false;
         };
+
+        // Passive SYN-ACK confirmation: this operation already passed socket
+        // identity validation and crossed device TX + conntrack settlement.
+        // Confirm `passive_egress_confirmed` even if a concurrent retransmission
+        // already cleared or updated `pending_reply_token` (B4-3), only clearing
+        // `pending_reply_token` if it still holds `self.token`.
+        if tcp_state.control.state == TcpState::SynReceived
+            && tcp_state.control.passive_open
+            && response.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK) == (TCP_FLAG_SYN | TCP_FLAG_ACK)
+            && response.seq_num == tcp_state.control.iss
+            && response.ack_num == tcp_state.control.rcv_nxt
+        {
+            tcp_state.control.passive_egress_confirmed = true;
+            if tcp_state.control.pending_reply_token == Some(self.token) {
+                tcp_state.control.pending_reply_token = None;
+            }
+            let tfo_publish =
+                if tcp_state.control.tfo_child && !tcp_state.control.tfo_accepted_early {
+                    let key = tcp_map_key_from_parts(
+                        sock.net_ns_id,
+                        tcp_state.control.key.local_ip,
+                        tcp_state.control.key.local_port,
+                        tcp_state.control.key.remote_ip,
+                        tcp_state.control.key.remote_port,
+                    );
+                    Some((
+                        sock.net_ns_id,
+                        tcp_state.control.key.remote_ip,
+                        tcp_state.control.key.remote_port,
+                        tcp_state.control.key.local_ip,
+                        tcp_state.control.key.local_port,
+                        key,
+                    ))
+                } else {
+                    None
+                };
+            drop(tcp_guard);
+            if let Some(tfo) = tfo_publish {
+                self.publish_tfo_early_accept(tfo);
+            }
+            return true;
+        }
+
         if tcp_state.control.pending_reply_token != Some(self.token) {
             return false;
         }
@@ -6238,129 +7012,27 @@ impl TcpReplyOperation<'_> {
             {
                 return false;
             }
-
-            if let Some((ack_num, observed_at_ms)) = pending.ack_to_apply {
-                self.guard.table.handle_ack_reconciled(
-                    sock,
-                    &mut tcp_state.control,
-                    ack_num,
-                    observed_at_ms,
-                );
-                // RFC 7413 §4.2.2: if TFO SYN data was not (or only partially) acknowledged
-                // by the peer's SYN-ACK, swap in the pre-segmented MSS-sized segments
-                // (retaining the exact send_buffer_bytes & ns_charged_send_bytes totals)
-                // so any remaining tail past the 3rd-ACK inline replay retransmits in
-                // current-MSS chunks cleanly.
-                if tcp_state.control.tfo_syn_data_len > 0 {
-                    tcp_state.control.tfo_syn_data_len = 0;
-                    if let Some(mut split_segs) = tcp_state.pending_tfo_segments.take() {
-                        if !tcp_state.control.send_buffer.is_empty() && !split_segs.is_empty() {
-                            let old_front = tcp_state.control.send_buffer.pop_front();
-                            let old_bytes = old_front.map_or(0, |s| s.data.len());
-                            let mut new_bytes = 0usize;
-                            while let Some(seg) = split_segs.pop() {
-                                new_bytes = new_bytes.saturating_add(seg.data.len());
-                                let _ = tcp_state.control.send_buffer.push_front_reserved(seg);
-                            }
-                            tcp_state.control.send_buffer_bytes = tcp_state
-                                .control
-                                .send_buffer_bytes
-                                .saturating_sub(old_bytes)
-                                .saturating_add(new_bytes);
-                            if old_bytes > new_bytes {
-                                let delta = old_bytes - new_bytes;
-                                self.guard
-                                    .table
-                                    .uncharge_ns_send_residual(sock.net_ns_id, delta);
-                                tcp_state.control.ns_charged_send_bytes = tcp_state
-                                    .control
-                                    .ns_charged_send_bytes
-                                    .saturating_sub(delta);
-                            }
-                        }
-                    } else if let Some(front) = tcp_state.control.send_buffer.get_mut(0) {
-                        // Allocation-free OOM fallback: trim any partially acknowledged
-                        // prefix in place so retries never re-send already-ACKed bytes.
-                        let acked_prefix = if seq_gt(ack_num, front.seq) {
-                            (ack_num.wrapping_sub(front.seq) as usize).min(front.data.len())
-                        } else {
-                            0
-                        };
-                        if acked_prefix > 0 {
-                            front.data.drain_prefix(acked_prefix);
-                            front.seq = ack_num;
-                            tcp_state.control.send_buffer_bytes = tcp_state
-                                .control
-                                .send_buffer_bytes
-                                .saturating_sub(acked_prefix);
-                            self.guard
-                                .table
-                                .uncharge_ns_send_residual(sock.net_ns_id, acked_prefix);
-                            tcp_state.control.ns_charged_send_bytes = tcp_state
-                                .control
-                                .ns_charged_send_bytes
-                                .saturating_sub(acked_prefix);
-                        }
-                        let mark_pending = pending.snd_wnd > 0
-                            && usize::from(pending.tfo_retransmitted_len) < front.data.len();
-                        if mark_pending {
-                            tcp_state
-                                .control
-                                .send_buffer
-                                .set_retransmit_pending(0, true);
-                        }
-                    }
+            let (wake_data, mut wake_connect) = self
+                .guard
+                .table
+                .apply_pending_handshake_locked(sock, tcp_state, pending);
+            let mut retired_pin = None;
+            if let Some(ev) = tcp_state
+                .deferred_sim_open_complete
+                .take()
+                .filter(|ev| ev.for_token == self.token)
+            {
+                let (completed, pin) = self
+                    .guard
+                    .table
+                    .complete_deferred_sim_open_locked(sock, tcp_state, ev);
+                retired_pin = pin;
+                if completed {
+                    wake_connect = true;
                 }
             }
-            let synack_payload = tcp_state.pending_synack_payload.take();
-            let mut wake_data = false;
-            if let Some((data, reserved_charge, arrival_ns)) = synack_payload {
-                if !data.is_empty()
-                    && tcp_state
-                        .control
-                        .commit_staged_rx_bytes_at(data.as_slice(), arrival_ns)
-                {
-                    // Transfer the already-charged staged quota directly into the TCB mirror
-                    // so `per_ns_recv_bytes` and `ns_charged_recv_bytes` stay in exact lockstep.
-                    tcp_state.control.ns_charged_recv_bytes = tcp_state
-                        .control
-                        .ns_charged_recv_bytes
-                        .saturating_add(reserved_charge);
-                    self.guard
-                        .table
-                        .reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
-                    wake_data = true;
-                } else {
-                    self.guard
-                        .table
-                        .uncharge_ns_recv_residual(sock.net_ns_id, reserved_charge);
-                }
-            }
-            let control = &mut tcp_state.control;
-            control.irs = pending.irs;
-            control.rcv_nxt = pending.rcv_nxt;
-            control.snd_wscale = pending.snd_wscale;
-            control.wscale_received = pending.wscale_received;
-            control.sack_received = pending.sack_received;
-            control.ts_enabled = pending.ts_enabled;
-            control.ts_recent = pending.ts_recent;
-            control.ts_recent_age_ms = pending.ts_recent_age_ms;
-            control.last_ack_sent = pending.last_ack_sent;
-            control.snd_mss = pending.snd_mss;
-            control.wire_snd_mss = pending.wire_snd_mss;
-            control.cwnd = pending.cwnd;
-            control.snd_wnd = pending.snd_wnd;
-            control.snd_wl1 = pending.snd_wl1;
-            if let Some(snd_wl2) = pending.snd_wl2 {
-                control.snd_wl2 = snd_wl2;
-            }
-            control.rcv_wnd = pending.rcv_wnd;
-            control.passive_egress_confirmed = true;
-            control.state = pending.target_state;
-            control.pending_handshake = None;
-            control.pending_reply_token = None;
-            let wake_connect = pending.wake_connect;
             drop(tcp_guard);
+            drop(retired_pin);
             if wake_data {
                 sock.wake_tcp_data_waiters();
             }
@@ -6402,54 +7074,8 @@ impl TcpReplyOperation<'_> {
             // RFC 7413 §4.2: Once the SYN-ACK acknowledging TFO SYN data is queued,
             // expose the child immediately on the listener's accept queue so `accept()`
             // and `read()`/`write()` do not wait for the final 3WHS ACK.
-            if let Some((ns_id, peer_ip, peer_port, our_ip, our_port, syn_key)) = tfo_publish {
-                if let Some(listener) = self.guard.table.lookup_tcp_listener_owning_syn(
-                    ns_id,
-                    peer_ip,
-                    peer_port,
-                    our_ip,
-                    our_port,
-                    &syn_key,
-                    Some(sock),
-                ) {
-                    let mut wake_accept = None;
-                    {
-                        let mut listen_guard = listener.listen.lock();
-                        if let Some(listen_state) = listen_guard.as_mut() {
-                            if listen_state
-                                .get_syn(&syn_key)
-                                .is_some_and(|p| Arc::ptr_eq(&p.sock, sock))
-                                && listen_state.try_reserve_accept_slot()
-                            {
-                                let mut child_tcp = sock.tcp.lock();
-                                let can_publish = child_tcp.as_mut().is_some_and(|ts| {
-                                    if ts.control.state == TcpState::SynReceived
-                                        && ts.control.tfo_child
-                                        && !ts.control.tfo_accepted_early
-                                    {
-                                        ts.control.tfo_accepted_early = true;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                });
-                                drop(child_tcp);
-                                if can_publish {
-                                    if listen_state.publish_accept_reserved(sock.clone()) {
-                                        wake_accept = Some(listen_state.waiters().clone());
-                                    } else if let Some(ts) = sock.tcp.lock().as_mut() {
-                                        ts.control.tfo_accepted_early = false;
-                                    }
-                                } else {
-                                    listen_state.cancel_accept_slot();
-                                }
-                            }
-                        }
-                    }
-                    if let Some(waiters) = wake_accept {
-                        waiters.wake_one();
-                    }
-                }
+            if let Some(tfo) = tfo_publish {
+                self.publish_tfo_early_accept(tfo);
             }
             return true;
         }
@@ -6498,7 +7124,7 @@ fn release_empty_boot_test_backing<K: Ord, V>(map: &Mutex<AdmittedMap<K, V>>) {
 /// attacks where a container exhausts global socket resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublishCookieOutcome {
-    Published,
+    Published(u64),
     Duplicate,
     Rejected,
 }
@@ -6708,6 +7334,57 @@ impl SocketTable {
     ///
     /// The most recently received OOO range is placed first in the SACK block
     /// list per RFC 2018 Section 3 recommendation.
+    /// Pure serialization of a TCP segment without mutating ACK or advertised
+    /// receive-window bookkeeping on `tcb` so callers can defer bookkeeping
+    /// until admission succeeds.
+    #[allow(clippy::too_many_arguments)]
+    fn try_serialize_tcb_segment(
+        tcb: &TcpControlBlock,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<WirePacket, crate::tcp::TcpError> {
+        if tcb.ts_enabled && (flags & TCP_FLAG_RST) == 0 {
+            let opts = [
+                TcpOptionKind::Nop,
+                TcpOptionKind::Nop,
+                TcpOptionKind::Timestamps {
+                    ts_val: tcb.current_ts_val(now_ms),
+                    ts_ecr: tcb.ts_recent,
+                },
+            ];
+            try_build_tcp_segment_with_options(
+                src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, &opts, payload,
+            )
+        } else {
+            try_build_tcp_segment_admitted(
+                src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, payload,
+            )
+        }
+    }
+
+    #[inline]
+    fn commit_tcb_segment_ack_bookkeeping(
+        tcb: &mut TcpControlBlock,
+        ack: u32,
+        flags: u8,
+        window: u16,
+    ) {
+        if (flags & TCP_FLAG_ACK) != 0 && ack == tcb.rcv_nxt {
+            tcb.record_ack_sent();
+            if (flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) == 0 {
+                tcb.record_rcv_adv(ack, window);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_build_tcb_segment(
         tcb: &mut TcpControlBlock,
@@ -6722,29 +7399,10 @@ impl SocketTable {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<WirePacket, crate::tcp::TcpError> {
-        let pkt = if tcb.ts_enabled && (flags & TCP_FLAG_RST) == 0 {
-            let opts = [
-                TcpOptionKind::Nop,
-                TcpOptionKind::Nop,
-                TcpOptionKind::Timestamps {
-                    ts_val: tcb.current_ts_val(now_ms),
-                    ts_ecr: tcb.ts_recent,
-                },
-            ];
-            try_build_tcp_segment_with_options(
-                src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, &opts, payload,
-            )?
-        } else {
-            try_build_tcp_segment_admitted(
-                src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, payload,
-            )?
-        };
-        if (flags & TCP_FLAG_ACK) != 0 && ack == tcb.rcv_nxt {
-            tcb.record_ack_sent();
-            if (flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) == 0 {
-                tcb.record_rcv_adv(ack, window);
-            }
-        }
+        let pkt = Self::try_serialize_tcb_segment(
+            tcb, src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, payload, now_ms,
+        )?;
+        Self::commit_tcb_segment_ack_bookkeeping(tcb, ack, flags, window);
         Ok(pkt)
     }
 
@@ -7691,6 +8349,105 @@ impl SocketTable {
         }
     }
 
+    /// Purge cached interface-index references owned by sockets in `net_ns_id`
+    /// when `ifindex` is deleted or leaves `net_ns_id`.
+    ///
+    /// Performs zero heap allocations via a bounded stack batch cursor over
+    /// `self.sockets.read()`, drops `SocketArc` clones strictly outside
+    /// `self.sockets.read()` (and outside `VIRTUAL_IFACE_ADMIN_LOCK`), and
+    /// clears:
+    /// - per-socket IPv4/IPv6 multicast membership vectors (without calling
+    ///   ordinary leave routines so a recycled link's refcounts are untouched);
+    /// - `opt_ipv6_multicast_if` (marked stale via high bit, preserving the
+    ///   configured value for `getsockopt(IPV6_MULTICAST_IF)`);
+    /// - `remote_scope_id` (marked stale via `remote_scope_stale`, preserving
+    ///   the peer scope for `getpeername()`);
+    /// - cached `v6_egress_route` matching `ifindex`.
+    pub(crate) fn purge_ifindex(&self, net_ns_id: u64, ifindex: u32) {
+        if ifindex == 0 {
+            return;
+        }
+        const BATCH: usize = 32;
+        const MAX_INSPECT_PER_LOCK: usize = 256;
+        let max_id = {
+            let table = self.sockets.read();
+            let last = table.keys().next_back().copied();
+            match last {
+                Some(id) => id,
+                None => return,
+            }
+        };
+        let mut cursor: Option<u64> = None;
+        loop {
+            let mut batch: [Option<SocketArc>; BATCH] = [const { None }; BATCH];
+            let mut batch_len = 0usize;
+            let mut exhausted = true;
+            {
+                let table = self.sockets.read();
+                let start = match cursor {
+                    Some(prev) => core::ops::Bound::Excluded(prev),
+                    None => core::ops::Bound::Unbounded,
+                };
+                let mut inspected = 0usize;
+                for (&id, sock) in table.range((start, core::ops::Bound::Included(max_id))) {
+                    cursor = Some(id);
+                    inspected += 1;
+                    if sock.net_ns_id.0 == net_ns_id {
+                        batch[batch_len] = Some(Arc::clone(sock));
+                        batch_len += 1;
+                        if batch_len == BATCH {
+                            exhausted = id >= max_id;
+                            break;
+                        }
+                    }
+                    if inspected >= MAX_INSPECT_PER_LOCK {
+                        exhausted = id >= max_id;
+                        break;
+                    }
+                }
+            }
+            for slot in batch.iter_mut().take(batch_len) {
+                if let Some(sock) = slot.take() {
+                    {
+                        let mut groups = sock.multicast_groups.lock();
+                        groups.retain(|&(_, idx)| idx != ifindex);
+                    }
+                    {
+                        let mut groups6 = sock.ipv6_multicast_groups.lock();
+                        groups6.retain(|&(_, idx, _)| idx != ifindex);
+                    }
+                    let _ = sock.opt_ipv6_multicast_if.compare_exchange(
+                        ifindex,
+                        ifindex | IPV6_MCAST_IF_STALE_BIT,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                    {
+                        let mut meta = sock.meta.lock();
+                        if meta.remote_scope_id == ifindex
+                            && meta
+                                .remote_ip6
+                                .map(crate::ipv6::Ipv6Addr)
+                                .is_some_and(ipv6_dst_uses_scope_id)
+                        {
+                            meta.remote_scope_stale = true;
+                        }
+                        if meta
+                            .v6_egress_route
+                            .is_some_and(|(idx, _, _)| idx == ifindex)
+                        {
+                            meta.v6_egress_route = None;
+                        }
+                    }
+                    drop(sock);
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+    }
+
     /// Remove ALL bindings (alive or dead) for namespace `ns`, enqueuing
     /// each charged cgroup. The netns-teardown backstop: once a netns is
     /// destroyed nothing ever allocates an ephemeral port in it again, so the
@@ -7855,7 +8612,8 @@ impl SocketTable {
     /// even across sibling sockets in the same namespace (no read-then-commit
     /// TOCTOU). On success the per-TCB mirror is advanced by the SAME amount so the
     /// invariant `per_ns_send_bytes[ns] == Σ live tcb.ns_charged_send_bytes` holds.
-    /// Fails closed (`WouldBlock` -> caller retries after ACKs drain) at the cap;
+    /// Fails closed (`Tx(NoBuffers)` -> `ENOBUFS`) at the cap so callers never
+    /// sleep indefinitely waiting on a sibling socket's namespace refund;
     /// the reservation is all-or-nothing (never partially applied on failure).
     /// Root (ns 0) / zero are no-ops. Caller holds `sock.tcp.lock()`; nests
     /// `per_ns_send_bytes` as a pure leaf.
@@ -7872,7 +8630,7 @@ impl SocketTable {
         let current = counts.get(&ns_id).copied().unwrap_or(0);
         let projected = match current.checked_add(additional) {
             Some(p) if p <= Self::MAX_SEND_BYTES_PER_NS => p,
-            _ => return Err(SocketError::WouldBlock),
+            _ => return Err(SocketError::Tx(crate::TxError::NoBuffers)),
         };
         if let Some(e) = counts.get_mut(&ns_id) {
             *e = projected;
@@ -7886,6 +8644,43 @@ impl SocketTable {
         }
         tcb.ns_charged_send_bytes = tcb.ns_charged_send_bytes.saturating_add(additional);
         Ok(())
+    }
+
+    /// Reserve up to `desired` aggregate send bytes from the namespace's
+    /// TX-memory budget atomically under `per_ns_send_bytes.lock()`, permitting
+    /// partial progress whenever positive headroom remains and returning
+    /// non-waitable `Tx(NoBuffers)` (`ENOBUFS`) when the namespace budget is
+    /// completely exhausted (preventing blocking writers from stranding on a
+    /// sibling socket's ACK).
+    fn try_charge_ns_send_up_to(
+        &self,
+        ns_id: NamespaceId,
+        tcb: &mut TcpControlBlock,
+        desired: usize,
+    ) -> Result<usize, SocketError> {
+        if ns_id == NamespaceId(0) || desired == 0 {
+            return Ok(desired);
+        }
+        let mut counts = self.per_ns_send_bytes.lock();
+        let current = counts.get(&ns_id).copied().unwrap_or(0);
+        let headroom = Self::MAX_SEND_BYTES_PER_NS.saturating_sub(current);
+        if headroom == 0 {
+            return Err(SocketError::Tx(crate::TxError::NoBuffers));
+        }
+        let granted = desired.min(headroom);
+        let projected = current.saturating_add(granted);
+        if let Some(e) = counts.get_mut(&ns_id) {
+            *e = projected;
+        } else {
+            counts
+                .ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            counts
+                .insert_unique_reserved(ns_id, projected)
+                .map_err(|_| SocketError::NoMemory)?;
+        }
+        tcb.ns_charged_send_bytes = tcb.ns_charged_send_bytes.saturating_add(granted);
+        Ok(granted)
     }
 
     /// Reconcile the namespace TX-memory counter toward this TCB's LIVE
@@ -7974,8 +8769,10 @@ impl SocketTable {
         mut next: TcpSocketState,
         apply_keepalive: bool,
     ) {
+        let new_gen = next.conn_gen;
         let mut g = sock.tcp.lock();
         if let Some(ts) = g.as_mut() {
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, ts.conn_gen);
             let charged = ts.control.ns_charged_send_bytes;
             if charged > 0 {
                 self.uncharge_ns_send_residual(sock.net_ns_id, charged);
@@ -7999,11 +8796,13 @@ impl SocketTable {
         }
         let _ = sock.take_pending_error_if(110);
         *g = Some(next);
+        sock.active_tcp_conn_gen.store(new_gen, Ordering::Release);
     }
 
     fn detach_tcp_uncharged(&self, sock: &SocketArc) {
         let mut g = sock.tcp.lock();
         if let Some(ts) = g.as_mut() {
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, ts.conn_gen);
             let charged = ts.control.ns_charged_send_bytes;
             if charged > 0 {
                 self.uncharge_ns_send_residual(sock.net_ns_id, charged);
@@ -8021,6 +8820,7 @@ impl SocketTable {
             ts.pending_tfo_segments = None;
         }
         *g = None;
+        sock.active_tcp_conn_gen.store(0, Ordering::Release);
     }
 
     /// Reserve and immediately charge `len` bytes against `per_ns_recv_bytes` for a
@@ -9772,15 +10572,38 @@ impl SocketTable {
         key: TcpLookupKey,
         child: SocketArc,
     ) -> PublishCookieOutcome {
+        let mut ct_committed = false;
         self.publish_cookie_in(
             listener,
             key,
             child,
             &self.tcp_conns,
             Self::conns_retain_accounted,
+            None,
+            &mut ct_committed,
         )
     }
 
+    fn try_publish_cookie_child_with_ct_pin(
+        &self,
+        listener: &SocketArc,
+        key: TcpLookupKey,
+        child: SocketArc,
+        ct_pin: Option<crate::conntrack::TcpIngressHandshakePin<'static>>,
+        ct_committed: &mut bool,
+    ) -> PublishCookieOutcome {
+        self.publish_cookie_in(
+            listener,
+            key,
+            child,
+            &self.tcp_conns,
+            Self::conns_retain_accounted,
+            ct_pin,
+            ct_committed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn publish_cookie_in<K: Ord + Copy>(
         &self,
         listener: &SocketArc,
@@ -9788,7 +10611,11 @@ impl SocketTable {
         mut child: SocketArc,
         registry: &Mutex<AdmittedMap<K, SocketWeak>>,
         prune: impl FnOnce(&Self, &mut AdmittedMap<K, SocketWeak>),
+        mut ct_pin: Option<crate::conntrack::TcpIngressHandshakePin<'static>>,
+        ct_committed: &mut bool,
     ) -> PublishCookieOutcome {
+        #[cfg(not(feature = "conntrack"))]
+        let _ = (&mut ct_pin, &mut *ct_committed);
         let mut listen_guard = listener.listen.lock();
         let listener_active = listen_guard
             .as_ref()
@@ -9873,24 +10700,33 @@ impl SocketTable {
             .insert_unique_reserved(key, Arc::downgrade(&child))
             .is_err()
         {
-            let queued = listen_state.accept_queue.pop();
-            if !queued
-                .as_ref()
-                .map_or(false, |queued| Arc::ptr_eq(queued, &child))
-            {
-                if let Some(queued) = queued {
-                    let _ = listen_state.accept_queue.push_reserved(queued);
-                }
-                panic!("R180-11 cookie child was not the accept-queue tail");
-            }
-            child.clear_accept_queue_listener();
-            child.counted_in_active.store(false, Ordering::Release);
-            dec_active_conn();
+            listen_state.rollback_accept_published(&child);
             sockets.remove(&id);
             self.rollback_unpublished_socket_id(id);
             self.dec_ns_conn(listener.net_ns_id);
             self.dec_ns_count(listener.net_ns_id);
             return PublishCookieOutcome::Rejected;
+        }
+
+        // Commit the pinned conntrack handshake BEFORE releasing `conns`,
+        // `sockets`, and `listen_guard` (and before waking accept waiters), so
+        // neither concurrent listener closure nor immediate `close()`/FIN on
+        // the newly accepted child can observe the socket before conntrack has
+        // published `Established + Complete`. If commitment ever fails, unwind
+        // publication transactionally before releasing any guard.
+        #[cfg(feature = "conntrack")]
+        if let Some(pin) = ct_pin.take() {
+            if pin.commit() {
+                *ct_committed = true;
+            } else {
+                conns.remove(&key);
+                listen_state.rollback_accept_published(&child);
+                sockets.remove(&id);
+                self.rollback_unpublished_socket_id(id);
+                self.dec_ns_conn(listener.net_ns_id);
+                self.dec_ns_count(listener.net_ns_id);
+                return PublishCookieOutcome::Rejected;
+            }
         }
 
         // Lock-order fix (2026-10-21): the wake takes PROCESS_TABLE, and the
@@ -9902,7 +10738,7 @@ impl SocketTable {
         drop(sockets);
         drop(listen_guard);
         accept_waiters.wake_one();
-        PublishCookieOutcome::Published
+        PublishCookieOutcome::Published(id)
     }
 
     /// One transactional funnel for every active socket birth.
@@ -12119,6 +12955,116 @@ impl SocketTable {
         cap_id: CapId,
         payload: &[u8],
     ) -> Result<(usize, mm::AdmittedVec<WirePacket>), SocketError> {
+        match self.tcp_send_inner(sock, current, cap_id, payload, None, None, None)? {
+            TcpSendOutcome::Direct {
+                bytes_sent,
+                segments,
+            } => Ok((bytes_sent, segments)),
+            TcpSendOutcome::PacedEnqueued { .. } => {
+                unreachable!("tcp_send without pacing prep never returns PacedEnqueued")
+            }
+        }
+    }
+
+    /// Transactional paced TCPv4 send: prepares off-box route/device pin before
+    /// `sock.tcp`, revalidates the connection generation and 4-tuple under
+    /// `sock.tcp`, then atomically checks TSQ capacity, segments payload,
+    /// enqueues into `FQ_TX_QDISC` (a leaf lock), and commits ONLY the accepted
+    /// prefix to `send_buffer` and `snd_nxt` in strict TCP sequence order.
+    pub fn tcp_send_paced(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        ttl: u8,
+    ) -> Result<TcpSendOutcome, SocketError> {
+        self.tcp_send_inner(sock, current, cap_id, payload, Some(ttl), None, None)
+    }
+
+    /// Connection-generation-bound variant of [`Self::tcp_send_paced`] used across
+    /// blocking syscall retries so a concurrent RST + reconnect on the same socket
+    /// can never silently commit old-connection bytes into a replacement TCB.
+    pub fn tcp_send_paced_for_gen(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        ttl: u8,
+        expected_conn_gen: u64,
+    ) -> Result<TcpSendOutcome, SocketError> {
+        self.tcp_send_inner(
+            sock,
+            current,
+            cap_id,
+            payload,
+            Some(ttl),
+            Some(expected_conn_gen),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_established_tcp_for_test(
+        &self,
+        sock: &SocketArc,
+        control: TcpControlBlock,
+    ) {
+        let local_ip = control.key.local_ip;
+        let local_port = control.key.local_port;
+        let remote_ip = control.key.remote_ip;
+        let remote_port = control.key.remote_port;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(control).expect("attach test tcp");
+        self.tcp_conns
+            .lock()
+            .try_insert(
+                (
+                    sock.net_ns_id,
+                    u32::from_be_bytes(local_ip.0),
+                    local_port,
+                    u32::from_be_bytes(remote_ip.0),
+                    remote_port,
+                ),
+                Arc::downgrade(sock),
+            )
+            .expect("insert test tcp conn");
+    }
+
+    #[cfg(test)]
+    fn tcp_send_paced_with_test_prep(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        ttl: u8,
+        prep: crate::stack::PacedTxPrep,
+    ) -> Result<TcpSendOutcome, SocketError> {
+        self.tcp_send_inner(
+            sock,
+            current,
+            cap_id,
+            payload,
+            Some(ttl),
+            None,
+            Some(Ok(prep)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_send_inner(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        paced_ttl: Option<u8>,
+        caller_expected_gen: Option<u64>,
+        override_prep: Option<Result<crate::stack::PacedTxPrep, crate::TxError>>,
+    ) -> Result<TcpSendOutcome, SocketError> {
         // Validate socket type
         if sock.ty != SocketType::Stream || sock.proto != SocketProtocol::Tcp {
             return Err(SocketError::InvalidType);
@@ -12132,6 +13078,25 @@ impl SocketTable {
         if payload.len() > TCP_MAX_SEND_SIZE {
             return Err(SocketError::MessageTooLarge);
         }
+
+        // Capture connection generation BEFORE reading endpoint metadata and
+        // running route/device preparation so a concurrent RST + reconnect on
+        // this socket cannot commit old-connection bytes into a new TCB.
+        let expected_conn_gen = match caller_expected_gen {
+            Some(g) => {
+                if g == 0 || sock.active_tcp_conn_gen() != g {
+                    return Err(SocketError::InvalidState);
+                }
+                g
+            }
+            None => {
+                let g = sock.active_tcp_conn_gen();
+                if g == 0 {
+                    return Err(SocketError::InvalidState);
+                }
+                g
+            }
+        };
 
         // Get connection endpoints from metadata
         let meta = sock.meta_snapshot();
@@ -12154,13 +13119,47 @@ impl SocketTable {
         ctx.cap = Some(cap_id);
         hook_net_send(current, &ctx, payload.len())?;
 
-        // Query egress link MTU before taking `sock.tcp` so physical/virtual
-        // IPv4 TCP segments respect the namespace's current MTU.
+        // Query egress link MTU, off-box pacing route eligibility, and authorized
+        // TX device pin BEFORE taking `sock.tcp` so route/config/device locks
+        // never nest under `sock.tcp`.
+        let is_loopback = local_ip.is_loopback() && remote_ip.is_loopback();
         let path_mtu = crate::stack::ipv4_tcp_path_mtu(sock.net_ns_id.0, remote_ip);
+        let is_offbox_paced_route =
+            !is_loopback && crate::stack::is_paced_offbox_v4(sock.net_ns_id.0, remote_ip, 1);
+        let paced_prep_res: Option<(u8, Result<crate::stack::PacedTxPrep, crate::TxError>)> =
+            if let Some(ttl) = paced_ttl {
+                if is_offbox_paced_route && !payload.is_empty() {
+                    let res = match override_prep {
+                        Some(r) => r,
+                        None => crate::stack::prepare_paced_tx_v4(
+                            sock.net_ns_id.0,
+                            Some(local_ip),
+                            remote_ip,
+                        ),
+                    };
+                    Some((ttl, res))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
         // Build segment under TCP lock
         let mut guard = sock.tcp.lock();
         let tcp_state = guard.as_mut().ok_or(SocketError::InvalidState)?;
+
+        // Revalidate connection generation and 4-tuple under `sock.tcp` so a
+        // concurrent teardown + reconnect cannot accept data prepared for an
+        // earlier connection.
+        if tcp_state.conn_gen != expected_conn_gen
+            || tcp_state.control.key.local_ip != local_ip
+            || tcp_state.control.key.local_port != local_port
+            || tcp_state.control.key.remote_ip != remote_ip
+            || tcp_state.control.key.remote_port != remote_port
+        {
+            return Err(SocketError::InvalidState);
+        }
 
         // Must be in a send-capable state (ESTABLISHED, CLOSE_WAIT, or an
         // early-accepted RFC 7413 TFO passive child in SYN-RECEIVED).
@@ -12178,11 +13177,17 @@ impl SocketTable {
         // and LSM policy are validated, return allocation-free without touching
         // congestion, idle, retransmission, or accounting state.
         if payload.is_empty() {
-            return Ok((0, mm::AdmittedVec::new(HeapClass::SocketObject)));
+            return Ok(TcpSendOutcome::Direct {
+                bytes_sent: 0,
+                segments: mm::AdmittedVec::new(HeapClass::SocketObject),
+            });
         }
 
-        // Get current timestamp for idle validation and retransmission tracking
+        // Get current timestamp for idle validation and retransmission tracking,
+        // and high-resolution monotonic timestamp for FQ EDT pacing domain.
         let now_ms = self.time_wait_now();
+        let now_ns =
+            socket_wait_hooks_monotonic_ns().unwrap_or_else(|| now_ms.saturating_mul(1_000_000));
 
         // RFC 2861 idle cwnd validation - reduce cwnd if connection was idle
         // This prevents bursting with a stale (potentially large) cwnd after idle periods
@@ -12192,7 +13197,6 @@ impl SocketTable {
         // large `lo` MTU) so 4-16 KiB local stream writes transmit as a single
         // segment with a commensurately sized initial congestion window, while
         // external interfaces strictly preserve `TCP_ETHERNET_MSS` (1460 B).
-        let is_loopback = local_ip.is_loopback() && remote_ip.is_loopback();
         if is_loopback && tcp_state.control.snd_mss < TCP_LOOPBACK_MSS {
             tcp_state.control.snd_mss = TCP_LOOPBACK_MSS;
             let lb_iw = initial_cwnd(TCP_LOOPBACK_MSS);
@@ -12201,30 +13205,82 @@ impl SocketTable {
             }
         }
 
-        // POSIX SOCK_STREAM partial-write semantics.
-        // Respect peer-advertised send window, cwnd, and per-socket send buffer
-        // cap: admit up to min(window_avail, buf_avail) bytes and return
-        // WouldBlock (EAGAIN) only when 0 bytes can be admitted — matching
-        // poll_readiness() EPOLLOUT so non-blocking servers (nginx) drain cleanly.
+        // Compute effective segment MSS before admission so TSQ pacing backpressure
+        // bounds admitted bytes to exact available qdisc flow slots and off-box
+        // sends honor peer-negotiated MSS (`effective_wire_data_mss()`), timestamps,
+        // and path MTU identically to `poll_readiness()`.
+        let (mss, tcp_hdr_len) = if is_loopback {
+            let tcp_hdr_len = TCP_HEADER_MIN_LEN
+                + if tcp_state.control.ts_enabled {
+                    crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+                } else {
+                    0
+                };
+            (
+                tcp_state
+                    .control
+                    .effective_data_mss(TCP_LOOPBACK_MSS as usize),
+                tcp_hdr_len,
+            )
+        } else {
+            Self::offbox_tcp_data_mss(&tcp_state.control, path_mtu)
+        };
+
+        // POSIX SOCK_STREAM partial-write semantics + TSQ pacing backpressure.
+        // Respect peer-advertised send window, cwnd, per-socket send buffer cap,
+        // and the `sch_fq` per-flow pacing queue limit/horizon so off-box bulk
+        // sends never overflow the qdisc into self-inflicted packet drops.
+        let conn_gen = tcp_state.conn_gen;
+        let pacing_rate_bps = tcp_state.control.pacing_rate_bps();
+        // When pacing is active on an off-box route, propagate device preparation
+        // failures BEFORE committing TCP state rather than silently falling back
+        // to direct TX that could overtake queued paced packets.
+        let active_paced = if pacing_rate_bps > 0 {
+            match paced_prep_res {
+                Some((ttl, Ok(prep))) => Some((ttl, prep)),
+                Some((_, Err(err))) => return Err(SocketError::Tx(err)),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let wire_len = mss.saturating_add(tcp_hdr_len).saturating_add(34);
+        let fq_src_ip = active_paced
+            .map(|(_, prep)| prep.effective_src)
+            .unwrap_or(local_ip);
         let window_avail = tcp_state.control.send_window_available() as usize;
         let buf_avail =
             TCP_MAX_SEND_BUFFER_BYTES.saturating_sub(tcp_state.control.send_buffer_bytes);
-        let send_cap = window_avail.min(buf_avail);
+        let tsq_cap = if is_offbox_paced_route && pacing_rate_bps > 0 {
+            let avail_segs = crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                sock.net_ns_id.0,
+                fq_src_ip,
+                remote_ip,
+                local_port,
+                remote_port,
+                conn_gen,
+                Some(sock.id),
+                wire_len,
+                pacing_rate_bps,
+                now_ns,
+            );
+            avail_segs.saturating_mul(mss)
+        } else {
+            usize::MAX
+        };
+        let send_cap = window_avail.min(buf_avail).min(tsq_cap);
         if send_cap == 0 {
             return Err(SocketError::WouldBlock);
         }
         let payload = &payload[..payload.len().min(send_cap)];
 
-        // per-namespace TX-memory budget — reserve the requested
-        // payload.len() before segmentation while TCP lock is held. The reservation
-        // will be reconciled to the actual buffered amount after segmentation,
-        // eliminating the post-buffer fallible charge that caused accounting desync.
-        // Original R184-3 claimed a TOCTOU race between charge and reconcile, but
-        // the TCP lock serializes send and ACK paths — no race exists. However,
-        // charging AFTER buffering with ? operator (R184-3 line 6871) created a
-        // real bug: charge failure left segments in send_buffer without incrementing
-        // send_buffer_bytes, causing permanent desync.
-        self.try_charge_ns_send(sock.net_ns_id, &mut tcp_state.control, payload.len())?;
+        // per-namespace TX-memory budget — reserve up to `payload.len()`
+        // atomically before segmentation while TCP lock is held. Partial
+        // headroom produces a partial send; full exhaustion returns `ENOBUFS`
+        // rather than stranding a blocking writer on a sibling socket's ACK.
+        let ns_granted =
+            self.try_charge_ns_send_up_to(sock.net_ns_id, &mut tcp_state.control, payload.len())?;
+        let payload = &payload[..ns_granted];
 
         // Get current sequence numbers
         let base_seq = tcp_state.control.snd_nxt;
@@ -12232,35 +13288,23 @@ impl SocketTable {
 
         // Advertise our scaled receive window
         let advertised_wnd = Self::current_adv_window(&tcp_state.control);
-
-        // TCP segmentation: split payload into MSS-sized chunks capped by the
-        // egress interface MTU minus IPv4 and TCP headers (including options).
-        let base_mss = if is_loopback {
-            TCP_LOOPBACK_MSS as usize
+        let flow_hash = if active_paced.is_some() {
+            crate::qdisc::fq_flow_hash_v4(
+                sock.net_ns_id.0,
+                fq_src_ip,
+                remote_ip,
+                local_port,
+                remote_port,
+            )
         } else {
-            TCP_ETHERNET_MSS as usize
+            0
         };
-        let mut mss = tcp_state.control.effective_data_mss(base_mss);
-        if let Some(mtu) = path_mtu {
-            let tcp_hdr_len = TCP_HEADER_MIN_LEN
-                + if tcp_state.control.ts_enabled {
-                    crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
-                } else {
-                    0
-                };
-            let mtu_payload_cap = mtu
-                .saturating_sub(crate::ipv4::IPV4_HEADER_MIN_LEN + tcp_hdr_len)
-                .max(1);
-            mss = mss.min(mtu_payload_cap);
-        }
-        // Start with Vec::new() instead of Vec::with_capacity so
-        // the segments list itself has no infallible reservation. Each slot is
-        // reserved fallibly inside the loop via try_reserve(1) before push.
-        // Both each serialized packet and the owner-list backing
-        // participate in aggregate admission for their complete lifetimes.
         let mut segments: mm::AdmittedVec<WirePacket> =
             mm::AdmittedVec::new(HeapClass::SocketObject);
+        let mut enqueued_segs = 0usize;
+        let mut enqueue_err: Option<crate::qdisc::FqEnqueueError> = None;
         let mut offset = 0usize;
+        let mut last_sent_ms = now_ms;
 
         while offset < payload.len() {
             let end = core::cmp::min(offset + mss, payload.len());
@@ -12276,15 +13320,12 @@ impl SocketTable {
                     0
                 };
 
-            // Reserve space in the output segments Vec before
-            // building the segment. If we cannot even reserve the slot, break
-            // now — no data was buffered for retransmission for this chunk.
-            if segments.try_reserve(1).is_err() {
+            if active_paced.is_none() && segments.try_reserve(1).is_err() {
                 break;
             }
 
-            let segment = match Self::try_build_tcb_segment(
-                &mut tcp_state.control,
+            let segment = match Self::try_serialize_tcb_segment(
+                &tcp_state.control,
                 local_ip,
                 remote_ip,
                 local_port,
@@ -12300,11 +13341,8 @@ impl SocketTable {
                 Err(_) => break,
             };
 
-            // Buffer segment for potential retransmission
-            // This enables reliable delivery: segments are kept until ACKed
-            // Fallible allocation for retransmission buffer copy.
-            // Both queue backing and owned retransmit payload are
-            // globally admitted before publication.
+            // Prepare retransmission storage BEFORE FQ enqueue so that once FQ
+            // accepts a segment, recording it in `send_buffer` cannot fail.
             if tcp_state
                 .control
                 .send_buffer
@@ -12318,58 +13356,140 @@ impl SocketTable {
                     Ok(data) => data,
                     Err(_) => break,
                 };
-            if tcp_state
-                .control
-                .send_buffer
-                .push_reserved(TcpSegment::new(seq, retrans_data, now_ms, false))
-                .is_err()
-            {
-                break;
+            if let Some((ttl, prep)) = active_paced {
+                let item = crate::qdisc::FqTxTcpSegment {
+                    sock_id: Some(sock.id),
+                    conn_gen,
+                    src_ip: Some(local_ip),
+                    dst_ip: remote_ip,
+                    net_ns_id: sock.net_ns_id.0,
+                    ttl,
+                    mss: mss.min(u16::MAX as usize) as u16,
+                    tx_device_pin: prep.tx_device_pin,
+                    segment,
+                };
+                let edt_ns =
+                    match crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns)
+                    {
+                        Ok(edt_ns) => edt_ns,
+                        Err((err, _rejected)) => {
+                            enqueue_err = Some(err);
+                            break;
+                        }
+                    };
+                // Anchor loss-detection timestamps at the segment's scheduled
+                // paced departure time so RTO/RACK/TLP never retransmit while
+                // the original packet is still waiting in `sch_fq`.
+                let edt_delta_ms = edt_ns.saturating_sub(now_ns).div_ceil(1_000_000);
+                let prev_sent_ms = tcp_state
+                    .control
+                    .send_buffer
+                    .back()
+                    .map_or(now_ms, |seg| seg.sent_at());
+                let seg_sent_ms = now_ms.saturating_add(edt_delta_ms).max(prev_sent_ms);
+                if tcp_state
+                    .control
+                    .send_buffer
+                    .push_reserved(TcpSegment::new_paced(seq, retrans_data, seg_sent_ms))
+                    .is_err()
+                {
+                    break;
+                }
+                Self::commit_tcb_segment_ack_bookkeeping(
+                    &mut tcp_state.control,
+                    ack,
+                    flags,
+                    advertised_wnd,
+                );
+                last_sent_ms = last_sent_ms.max(seg_sent_ms);
+                enqueued_segs = enqueued_segs.saturating_add(1);
+                offset = end;
+            } else {
+                if tcp_state
+                    .control
+                    .send_buffer
+                    .push_reserved(TcpSegment::new(seq, retrans_data, now_ms, false))
+                    .is_err()
+                {
+                    break;
+                }
+                if segments.try_push(segment).is_err() {
+                    break;
+                }
+                Self::commit_tcb_segment_ack_bookkeeping(
+                    &mut tcp_state.control,
+                    ack,
+                    flags,
+                    advertised_wnd,
+                );
+                offset = end;
             }
-
-            if segments.try_push(segment).is_err() {
-                // Capacity was just prepared; treat invariant failure as OOM
-                // and leave sequence/accounting at the last committed chunk.
-                break;
-            }
-            offset = end;
         }
 
-        // Use `offset` (actual bytes buffered) not `payload.len()`.
-        // When try_reserve_exact fails mid-loop, only `offset` bytes have
-        // retransmission buffers. Advancing snd_nxt past unbuffered data
-        // causes irrecoverable sequence number corruption on packet loss.
+        // Use `offset` (actual bytes buffered/enqueued) not `payload.len()`.
         if offset == 0 {
-            // Nothing was buffered — refund the full speculative
-            // reservation before exit. reconcile_ns_send trues the per-ns counter
-            // to match send_buffer_bytes (still zero), releasing the reservation.
             self.reconcile_ns_send(sock.net_ns_id, &mut tcp_state.control);
+            if matches!(
+                enqueue_err,
+                Some(crate::qdisc::FqEnqueueError::HorizonExceeded)
+            ) {
+                let _ = crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                    sock.net_ns_id.0,
+                    fq_src_ip,
+                    remote_ip,
+                    local_port,
+                    remote_port,
+                    conn_gen,
+                    Some(sock.id),
+                    wire_len,
+                    pacing_rate_bps,
+                    now_ns,
+                );
+            }
             drop(guard);
-            return Err(SocketError::NoMemory);
+            return Err(match enqueue_err {
+                Some(
+                    crate::qdisc::FqEnqueueError::FlowLimit
+                    | crate::qdisc::FqEnqueueError::HorizonExceeded,
+                ) => SocketError::WouldBlock,
+                Some(
+                    crate::qdisc::FqEnqueueError::GlobalLimit
+                    | crate::qdisc::FqEnqueueError::FlowTableFull,
+                ) => SocketError::Tx(crate::TxError::NoBuffers),
+                Some(crate::qdisc::FqEnqueueError::DeviceStale) => {
+                    SocketError::Tx(crate::TxError::FirewallDenied)
+                }
+                Some(crate::qdisc::FqEnqueueError::ConnectionPurged) => SocketError::Closed,
+                Some(crate::qdisc::FqEnqueueError::NoMemory) | None => SocketError::NoMemory,
+            });
         }
 
         tcp_state.control.send_buffer_bytes =
             tcp_state.control.send_buffer_bytes.saturating_add(offset);
-
-        // Reconcile the speculative reservation to the actual buffered
-        // amount. send_buffer_bytes now reflects `offset` bytes; reconcile_ns_send
-        // refunds (payload.len() - offset) by trueing the per-ns counter to match
-        // the updated send_buffer_bytes. This eliminates the post-buffer fallible
-        // charge that caused accounting desync when charge failed after buffering.
         self.reconcile_ns_send(sock.net_ns_id, &mut tcp_state.control);
-
         tcp_state.control.snd_nxt = base_seq.wrapping_add(offset as u32);
 
         // Record activity timestamp for idle detection (RFC 2861) and arm RFC 8985 TLP.
         tcp_state.control.last_activity = now_ms;
-        tcp_state.control.arm_tlp_timer(now_ms);
+        tcp_state.control.arm_tlp_timer(last_sent_ms);
 
         drop(guard);
 
         // Update statistics
         sock.tx_bytes.fetch_add(offset as u64, Ordering::Relaxed);
 
-        Ok((offset, segments))
+        if active_paced.is_some() {
+            Ok(TcpSendOutcome::PacedEnqueued {
+                bytes_sent: offset,
+                seg_count: enqueued_segs,
+                now_ns,
+            })
+        } else {
+            Ok(TcpSendOutcome::Direct {
+                bytes_sent: offset,
+                segments,
+            })
+        }
     }
 
     /// Direct zero-segment IPv4 TCP loopback fast path for established streams.
@@ -12394,6 +13514,31 @@ impl SocketTable {
         cap_id: CapId,
         payload: &[u8],
     ) -> Result<Option<usize>, SocketError> {
+        self.tcp_send_loopback_fast_inner(sock, current, cap_id, payload, None)
+    }
+
+    /// Generation-bound variant of `tcp_send_loopback_fast` used by the syscall
+    /// layer so a concurrent teardown + reconnect cannot deliver an earlier
+    /// connection's write directly into a replacement TCB.
+    pub fn tcp_send_loopback_fast_for_gen(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        expected_conn_gen: u64,
+    ) -> Result<Option<usize>, SocketError> {
+        self.tcp_send_loopback_fast_inner(sock, current, cap_id, payload, Some(expected_conn_gen))
+    }
+
+    fn tcp_send_loopback_fast_inner(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        caller_expected_gen: Option<u64>,
+    ) -> Result<Option<usize>, SocketError> {
         if sock.ty != SocketType::Stream || sock.proto != SocketProtocol::Tcp {
             return Err(SocketError::InvalidType);
         }
@@ -12406,6 +13551,25 @@ impl SocketTable {
         if payload.is_empty() {
             return Ok(None);
         }
+
+        // Capture/validate live connection generation BEFORE snapshotting
+        // endpoint metadata so a concurrent reconnect cannot pair stale
+        // addresses with a replacement TCB.
+        let expected_conn_gen = match caller_expected_gen {
+            Some(g) => {
+                if g == 0 || sock.active_tcp_conn_gen() != g {
+                    return Err(SocketError::InvalidState);
+                }
+                g
+            }
+            None => {
+                let g = sock.active_tcp_conn_gen();
+                if g == 0 {
+                    return Err(SocketError::InvalidState);
+                }
+                g
+            }
+        };
 
         let meta = sock.meta_snapshot();
         let (local_ip, local_port, remote_ip, remote_port) = match (
@@ -12471,8 +13635,19 @@ impl SocketTable {
         };
 
         let (Some(sender_state), Some(peer_state)) = (sender_opt, peer_opt) else {
+            if caller_expected_gen.is_some() {
+                return Err(SocketError::InvalidState);
+            }
             return Ok(None);
         };
+        if sender_state.conn_gen != expected_conn_gen
+            || sender_state.control.key.local_ip != local_ip
+            || sender_state.control.key.local_port != local_port
+            || sender_state.control.key.remote_ip != remote_ip
+            || sender_state.control.key.remote_port != remote_port
+        {
+            return Err(SocketError::InvalidState);
+        }
         let sender_tcb = &mut sender_state.control;
         let peer_tcb = &mut peer_state.control;
 
@@ -13669,8 +14844,8 @@ impl SocketTable {
             crate::stack::transmit_igmp_v2(sock.net_ns_id.0, group, true);
         }
         let (last_v6_leaves, v6_leave_count) = sock.leave_all_ipv6_multicast_groups();
-        for &(group, ifindex) in last_v6_leaves.iter().take(v6_leave_count) {
-            crate::stack::transmit_mld_report(sock.net_ns_id.0, ifindex, group, true);
+        for &(group, ifindex, link_gen) in last_v6_leaves.iter().take(v6_leave_count) {
+            crate::stack::transmit_mld_report_gen(sock.net_ns_id.0, ifindex, link_gen, group, true);
         }
         let socket_id = sock.id;
 
@@ -14065,6 +15240,88 @@ impl SocketTable {
     /// Get a socket by ID.
     pub fn get(&self, socket_id: u64) -> Option<SocketArc> {
         self.sockets.read().get(&socket_id).cloned()
+    }
+
+    /// Compute the effective off-box IPv4 TCP data MSS and TCP header length,
+    /// honoring peer-negotiated `snd_mss`/`wire_snd_mss` (`effective_wire_data_mss()`),
+    /// TCP timestamp options, and `path_mtu`. Shared between `poll_readiness()`
+    /// and `tcp_send_inner()` so TSQ admission and writability agree exactly.
+    #[inline]
+    fn offbox_tcp_data_mss(cb: &TcpControlBlock, path_mtu: Option<usize>) -> (usize, usize) {
+        let tcp_hdr_len = TCP_HEADER_MIN_LEN
+            + if cb.ts_enabled {
+                crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+            } else {
+                0
+            };
+        let mut mss = cb
+            .effective_data_mss(TCP_ETHERNET_MSS as usize)
+            .min(cb.effective_wire_data_mss());
+        if let Some(mtu) = path_mtu {
+            let mtu_payload_cap = mtu
+                .saturating_sub(crate::ipv4::IPV4_HEADER_MIN_LEN + tcp_hdr_len)
+                .max(1);
+            mss = mss.min(mtu_payload_cap);
+        }
+        (mss, tcp_hdr_len)
+    }
+
+    /// Wake blocking TCP writers / pollers after `FQ_TX_QDISC` drains paced packets
+    /// or a horizon admission deadline matures.
+    pub fn wake_tcp_writable_by_id(&self, socket_id: u64) {
+        if let Some(sock) = self.get(socket_id) {
+            sock.wake_tcp_waiters();
+        }
+    }
+
+    /// Mark an initial paced segment (`seq`) as dispatched by `drain_paced_tx_queue`
+    /// (clearing `paced_pending` and anchoring `sent_at` / TLP at actual departure
+    /// time `now_ms`). Called strictly OUTSIDE `FQ_TX_QDISC.lock()`.
+    pub(crate) fn mark_tcp_paced_dispatched_by_id(
+        &self,
+        socket_id: u64,
+        conn_gen: u64,
+        seq: Option<u32>,
+        now_ms: u64,
+    ) {
+        let Some(sock) = self.get(socket_id) else {
+            return;
+        };
+        if conn_gen != 0 && sock.active_tcp_conn_gen.load(Ordering::Acquire) != conn_gen {
+            return;
+        }
+        let mut guard = sock.tcp.lock();
+        if let Some(tcp) = guard.as_mut() {
+            if conn_gen != 0 && tcp.conn_gen != conn_gen {
+                return;
+            }
+            let effective_now_ms = if now_ms > 0 {
+                now_ms
+            } else {
+                self.time_wait_now()
+            };
+            let cleared = match seq {
+                Some(s) => tcp
+                    .control
+                    .send_buffer
+                    .mark_paced_dispatched(s, effective_now_ms),
+                None => false,
+            };
+            if cleared {
+                tcp.control.arm_tlp_timer(effective_now_ms);
+            }
+        }
+    }
+
+    /// Check lock-free (without taking `sock.tcp`) whether `socket_id` still owns
+    /// the live TCP connection generation `conn_gen` (true during active and
+    /// graceful-close states; false after RST/abort/terminal cleanup).
+    pub fn tcp_conn_gen_is_live(&self, socket_id: u64, conn_gen: u64) -> bool {
+        if conn_gen == 0 {
+            return true;
+        }
+        self.get(socket_id)
+            .is_some_and(|sock| sock.active_tcp_conn_gen.load(Ordering::Acquire) == conn_gen)
     }
 }
 
@@ -14559,6 +15816,24 @@ impl SocketTable {
     /// * `local_port` - Our port (destination port in incoming packet)
     /// * `remote_ip` - Peer IP (source in incoming packet)
     /// * `remote_port` - Peer port (source port in incoming packet)
+    #[cfg(test)]
+    pub(crate) fn register_tcp_conn_for_test(
+        &self,
+        ns: NamespaceId,
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+        sock: &SocketArc,
+    ) {
+        let key = tcp_map_key_from_parts(ns, local_ip, local_port, remote_ip, remote_port);
+        assert!(self
+            .tcp_conns
+            .lock()
+            .try_insert(key, Arc::downgrade(sock))
+            .is_ok());
+    }
+
     pub fn lookup_tcp_conn(
         &self,
         net_ns_id: NamespaceId,
@@ -14691,6 +15966,346 @@ impl SocketTable {
         .ok()
     }
 
+    fn apply_pending_handshake_locked(
+        &self,
+        sock: &SocketArc,
+        tcp_state: &mut TcpSocketState,
+        pending: PendingHandshakeCommit,
+    ) -> (bool, bool) {
+        if let Some((ack_num, observed_at_ms)) = pending.ack_to_apply {
+            self.handle_ack_reconciled(sock, &mut tcp_state.control, ack_num, observed_at_ms);
+            // RFC 7413 §4.2.2: if TFO SYN data was not (or only partially) acknowledged
+            // by the peer's SYN-ACK, swap in the pre-segmented MSS-sized segments
+            // (retaining the exact send_buffer_bytes & ns_charged_send_bytes totals)
+            // so any remaining tail past the 3rd-ACK inline replay retransmits in
+            // current-MSS chunks cleanly.
+            if tcp_state.control.tfo_syn_data_len > 0 {
+                tcp_state.control.tfo_syn_data_len = 0;
+                if let Some(mut split_segs) = tcp_state.pending_tfo_segments.take() {
+                    if !tcp_state.control.send_buffer.is_empty() && !split_segs.is_empty() {
+                        let old_front = tcp_state.control.send_buffer.pop_front();
+                        let old_bytes = old_front.map_or(0, |s| s.data.len());
+                        let mut new_bytes = 0usize;
+                        while let Some(seg) = split_segs.pop() {
+                            new_bytes = new_bytes.saturating_add(seg.data.len());
+                            let _ = tcp_state.control.send_buffer.push_front_reserved(seg);
+                        }
+                        tcp_state.control.send_buffer_bytes = tcp_state
+                            .control
+                            .send_buffer_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(new_bytes);
+                        if old_bytes > new_bytes {
+                            let delta = old_bytes - new_bytes;
+                            self.uncharge_ns_send_residual(sock.net_ns_id, delta);
+                            tcp_state.control.ns_charged_send_bytes = tcp_state
+                                .control
+                                .ns_charged_send_bytes
+                                .saturating_sub(delta);
+                        }
+                    }
+                } else if let Some(front) = tcp_state.control.send_buffer.get_mut(0) {
+                    // Allocation-free OOM fallback: trim any partially acknowledged
+                    // prefix in place so retries never re-send already-ACKed bytes.
+                    let acked_prefix = if seq_gt(ack_num, front.seq) {
+                        (ack_num.wrapping_sub(front.seq) as usize).min(front.data.len())
+                    } else {
+                        0
+                    };
+                    if acked_prefix > 0 {
+                        front.data.drain_prefix(acked_prefix);
+                        front.seq = ack_num;
+                        tcp_state.control.send_buffer_bytes = tcp_state
+                            .control
+                            .send_buffer_bytes
+                            .saturating_sub(acked_prefix);
+                        self.uncharge_ns_send_residual(sock.net_ns_id, acked_prefix);
+                        tcp_state.control.ns_charged_send_bytes = tcp_state
+                            .control
+                            .ns_charged_send_bytes
+                            .saturating_sub(acked_prefix);
+                    }
+                    let mark_pending = pending.snd_wnd > 0
+                        && usize::from(pending.tfo_retransmitted_len) < front.data.len();
+                    if mark_pending {
+                        tcp_state
+                            .control
+                            .send_buffer
+                            .set_retransmit_pending(0, true);
+                    }
+                }
+            }
+        }
+        let synack_payload = tcp_state.pending_synack_payload.take();
+        let mut wake_data = false;
+        if let Some((data, reserved_charge, arrival_ns)) = synack_payload {
+            if !data.is_empty()
+                && tcp_state
+                    .control
+                    .commit_staged_rx_bytes_at(data.as_slice(), arrival_ns)
+            {
+                // Transfer the already-charged staged quota directly into the TCB mirror
+                // so `per_ns_recv_bytes` and `ns_charged_recv_bytes` stay in exact lockstep.
+                tcp_state.control.ns_charged_recv_bytes = tcp_state
+                    .control
+                    .ns_charged_recv_bytes
+                    .saturating_add(reserved_charge);
+                self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                wake_data = true;
+            } else {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_charge);
+            }
+        }
+        let control = &mut tcp_state.control;
+        control.irs = pending.irs;
+        control.rcv_nxt = pending.rcv_nxt;
+        control.snd_wscale = pending.snd_wscale;
+        control.wscale_received = pending.wscale_received;
+        control.sack_received = pending.sack_received;
+        control.ts_enabled = pending.ts_enabled;
+        control.ts_recent = pending.ts_recent;
+        control.ts_recent_age_ms = pending.ts_recent_age_ms;
+        control.last_ack_sent = pending.last_ack_sent;
+        control.snd_mss = pending.snd_mss;
+        control.wire_snd_mss = pending.wire_snd_mss;
+        control.cwnd = pending.cwnd;
+        control.snd_wnd = pending.snd_wnd;
+        control.snd_wl1 = pending.snd_wl1;
+        if let Some(snd_wl2) = pending.snd_wl2 {
+            control.snd_wl2 = snd_wl2;
+        }
+        control.rcv_wnd = pending.rcv_wnd;
+        control.passive_egress_confirmed = true;
+        control.state = pending.target_state;
+        control.pending_handshake = None;
+        control.pending_reply_token = None;
+        (wake_data, pending.wake_connect)
+    }
+
+    /// Apply a crossing simultaneous-open SYN-ACK captured while the local
+    /// simultaneous-open SYN-ACK was pre-settlement in flight, promoting
+    /// `SynReceived -> Established` and committing the tracked conntrack
+    /// handshake atomically under the already-held `sock.tcp` lock (R5-A1).
+    fn complete_deferred_sim_open_locked(
+        &self,
+        sock: &SocketArc,
+        tcp_state: &mut TcpSocketState,
+        ev: DeferredSimOpenComplete,
+    ) -> (bool, Option<DeferredSimOpenComplete>) {
+        if tcp_state.control.state != TcpState::SynReceived
+            || tcp_state.control.passive_open
+            || ev.ack_num != tcp_state.control.snd_nxt
+            || ev.seq_num != tcp_state.control.rcv_nxt.wrapping_sub(1)
+        {
+            return (false, Some(ev));
+        }
+        #[cfg(feature = "conntrack")]
+        {
+            let sim_ct_pin = match ev.ct_binding {
+                crate::conntrack::CtIngressBinding::Tracked(Some(incarnation)) => {
+                    let Some(pin) = crate::conntrack::conntrack_table()
+                        .begin_tcp_ingress_handshake_commit(
+                            sock.net_ns_id.0,
+                            tcp_state.control.key.remote_ip,
+                            tcp_state.control.key.local_ip,
+                            tcp_state.control.key.remote_port,
+                            tcp_state.control.key.local_port,
+                            incarnation,
+                        )
+                    else {
+                        return (false, Some(ev));
+                    };
+                    Some(pin)
+                }
+                crate::conntrack::CtIngressBinding::Tracked(None) => return (false, Some(ev)),
+                crate::conntrack::CtIngressBinding::UnboundForTest => None,
+            };
+            if let Some(pin) = sim_ct_pin {
+                if !pin.commit() {
+                    return (false, Some(ev));
+                }
+            }
+        }
+        if tcp_state.control.timestamps_enabled() {
+            if let Some((seg_ts_val, seg_ts_ecr)) = ev.timestamps {
+                tcp_state
+                    .control
+                    .update_ts_recent(seg_ts_val, ev.seq_num, ev.observed_at);
+                tcp_state
+                    .control
+                    .update_rtt_from_timestamp(seg_ts_ecr, ev.observed_at);
+            }
+        }
+        self.handle_ack_reconciled(sock, &mut tcp_state.control, ev.ack_num, ev.observed_at);
+        tcp_state.control.snd_wnd =
+            decode_window(ev.window, tcp_state.control.effective_snd_wscale());
+        tcp_state.control.snd_wl1 = ev.seq_num;
+        tcp_state.control.snd_wl2 = ev.ack_num;
+        tcp_state.control.state = TcpState::Established;
+        if !tcp_state.control.wscale_enabled() && tcp_state.control.rcv_wnd > u16::MAX as u32 {
+            tcp_state.control.rcv_wnd = u16::MAX as u32;
+        }
+        (true, Some(ev))
+    }
+
+    /// Reconcile a queue-accepted `TcpReplyOperation` inline under the
+    /// already-held `sock.tcp` lock when concurrent ingress on another CPU
+    /// arrives after device TX acceptance and before the delayed
+    /// `TcpReplyOperation::commit()` acquires `sock.tcp`.
+    fn reconcile_queued_reply_locked(&self, sock: &SocketArc, tcp_state: &mut TcpSocketState) {
+        let queued_token = sock.queued_reply_token.load(Ordering::Acquire);
+        if queued_token == 0 {
+            return;
+        }
+        let queued_at_ms = sock.queued_reply_at_ms.load(Ordering::Acquire);
+        let control = &mut tcp_state.control;
+
+        // Case 1: Passive SYN-ACK (initial or retransmitted, including detached
+        // TFO). `queued_token` proves THIS exact socket's SYN-ACK crossed the
+        // device TX queue boundary even if a retransmitted SYN later updated
+        // `pending_reply_token` to a newer unqueued token.
+        if control.state == TcpState::SynReceived && control.passive_open {
+            if control.pending_reply_token == Some(queued_token) {
+                control.pending_reply_token = None;
+            }
+            let mut wakes = 0u8;
+            if !control.passive_egress_confirmed {
+                control.passive_egress_confirmed = true;
+                if control.tfo_child && !control.tfo_accepted_early {
+                    wakes |= RECONCILED_WAKE_TFO_PUBLISH;
+                }
+            }
+            if wakes != 0 {
+                sock.reconciled_reply_wakes
+                    .fetch_or(wakes, Ordering::Relaxed);
+            }
+            sock.reconciled_reply_token
+                .store(queued_token, Ordering::Release);
+            let _ = sock.queued_reply_token.compare_exchange(
+                queued_token,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            let _ = sock.in_flight_reply_token.compare_exchange(
+                queued_token,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            return;
+        }
+
+        // All active/simultaneous-open transitions require exact token match.
+        if control.pending_reply_token != Some(queued_token) {
+            return;
+        }
+
+        // Case 2: Initial active-open SYN (`Closed -> SynSent`).
+        if control.active_open_pending && control.state == TcpState::Closed {
+            control.active_open_pending = false;
+            control.pending_reply_token = None;
+            control.state = TcpState::SynSent;
+            control.last_activity = queued_at_ms;
+            sock.reconciled_reply_token
+                .store(queued_token, Ordering::Release);
+            let _ = sock.queued_reply_token.compare_exchange(
+                queued_token,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            let _ = sock.in_flight_reply_token.compare_exchange(
+                queued_token,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            return;
+        }
+
+        // Case 3: Active-open final ACK (`SynSent -> Established`) or
+        // simultaneous-open SYN-ACK (`SynSent -> SynReceived`).
+        if let Some(pending) = control.pending_handshake {
+            if control.state == TcpState::SynSent {
+                let (wake_data, mut wake_connect) =
+                    self.apply_pending_handshake_locked(sock, tcp_state, pending);
+                if let Some(ev) = tcp_state
+                    .deferred_sim_open_complete
+                    .take()
+                    .filter(|ev| ev.for_token == queued_token)
+                {
+                    let (completed, retired_ev) =
+                        self.complete_deferred_sim_open_locked(sock, tcp_state, ev);
+                    drop(retired_ev);
+                    if completed {
+                        wake_connect = true;
+                    }
+                }
+                let mut wakes = 0u8;
+                if wake_data {
+                    wakes |= RECONCILED_WAKE_DATA;
+                }
+                if wake_connect {
+                    wakes |= RECONCILED_WAKE_CONNECT;
+                }
+                if wakes != 0 {
+                    sock.reconciled_reply_wakes
+                        .fetch_or(wakes, Ordering::Relaxed);
+                }
+                sock.reconciled_reply_token
+                    .store(queued_token, Ordering::Release);
+                let _ = sock.queued_reply_token.compare_exchange(
+                    queued_token,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                let _ = sock.in_flight_reply_token.compare_exchange(
+                    queued_token,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                return;
+            }
+        }
+
+        // Case 4 (R3-A6): Active-open TFO plain-SYN fallback (`tfo_syn_fallback_sent`).
+        // Defer `tfo_cache_record_timeout` to `TcpReplyOperation::commit()` via
+        // `RECONCILED_WAKE_TFO_FALLBACK` so we never invert `sock.tcp -> TFO_CACHE`.
+        if control.state == TcpState::SynSent
+            && control.pending_handshake.is_none()
+            && control.tfo_option_sent
+            && !control.tfo_syn_fallback_sent
+            && control.tfo_syn_fallback_in_flight
+        {
+            control.tfo_syn_fallback_sent = true;
+            control.tfo_syn_fallback_in_flight = false;
+            control.pending_reply_token = None;
+            sock.reconciled_tfo_remote_ip.store(
+                u32::from_be_bytes(control.key.remote_ip.0),
+                Ordering::Relaxed,
+            );
+            sock.reconciled_reply_wakes
+                .fetch_or(RECONCILED_WAKE_TFO_FALLBACK, Ordering::Relaxed);
+            sock.reconciled_reply_token
+                .store(queued_token, Ordering::Release);
+            let _ = sock.queued_reply_token.compare_exchange(
+                queued_token,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            let _ = sock.in_flight_reply_token.compare_exchange(
+                queued_token,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     fn bind_tcp_reply(&self, sock: &SocketArc, operation_token: u64) -> TcpReplyBinding {
         TcpReplyBinding {
             sock: sock.clone(),
@@ -14759,6 +16374,10 @@ impl SocketTable {
                 && response.seq_num == tcp_state.control.iss
                 && response.ack_num == tcp_state.control.rcv_nxt
         };
+        if exact_packet {
+            sock.in_flight_reply_token
+                .store(binding.operation_token, Ordering::Release);
+        }
         drop(tcp_guard);
         exact_packet.then_some(operation)
     }
@@ -14829,7 +16448,7 @@ impl SocketTable {
         if let Some(mut guard) = victim.tcp.try_lock() {
             if let Some(tcp_state) = guard.as_mut() {
                 if tcp_state.control.state == TcpState::TimeWait {
-                    tcp_state.control.state = TcpState::Closed;
+                    victim.publish_tcp_closed_locked(tcp_state);
                 }
             }
         }
@@ -14883,6 +16502,37 @@ impl SocketTable {
         ingress_handshake_committed: &mut bool,
         ingress_closed: &mut Option<crate::conntrack::TcpCloseToken>,
     ) -> Option<WirePacket> {
+        let mut ct_handshake_committed = false;
+        self.process_tcp_segment_with_ct_binding(
+            net_ns_id,
+            src_ip,
+            dst_ip,
+            header,
+            payload,
+            options,
+            reply_binding,
+            ingress_handshake_committed,
+            ingress_closed,
+            &mut ct_handshake_committed,
+            crate::conntrack::CtIngressBinding::UnboundForTest,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_tcp_segment_with_ct_binding(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        header: &TcpHeader,
+        payload: &[u8],
+        options: &TcpOptions,
+        reply_binding: &mut Option<TcpReplyBinding>,
+        ingress_handshake_committed: &mut bool,
+        ingress_closed: &mut Option<crate::conntrack::TcpCloseToken>,
+        ct_handshake_committed: &mut bool,
+        ct_binding: crate::conntrack::CtIngressBinding,
+    ) -> Option<WirePacket> {
         let mut closed = None;
         let mut retransmit = None;
         let mut response = self.process_tcp_segment_inner(
@@ -14896,6 +16546,8 @@ impl SocketTable {
             ingress_handshake_committed,
             &mut closed,
             &mut retransmit,
+            ct_handshake_committed,
+            ct_binding,
         );
         // Virtual egress can synchronously return an ACK to this connection.
         // Finish after *all* input guards have gone away, including early exits.
@@ -14972,13 +16624,17 @@ impl SocketTable {
         src_ip: Ipv4Addr,
         dst_ip: Ipv4Addr,
         header: &TcpHeader,
+        ct_binding: crate::conntrack::CtIngressBinding,
     ) -> Option<WirePacket> {
+        #[cfg(not(feature = "conntrack"))]
+        let _ = ct_binding;
         // If we have a connection, validate RST before accepting
         if let Some(sock) =
             self.lookup_tcp_conn(net_ns_id, dst_ip, header.dst_port, src_ip, header.src_port)
         {
             let mut guard = sock.tcp.lock();
             if let Some(tcp_state) = guard.as_mut() {
+                self.reconcile_queued_reply_locked(&sock, tcp_state);
                 let old_state = tcp_state.control.state;
 
                 // Validate RST per RFC 5961 Section 3.2.
@@ -15087,8 +16743,13 @@ impl SocketTable {
                     let was_early_tfo = tcp_state.control.tfo_accepted_early;
                     let was_detached_tfo = tcp_state.control.tfo_detached_from_listener;
                     let expected_waiters = tcp_state.state_waiters.clone();
-                    tcp_state.control.state = TcpState::Closed;
+                    let rst_conn_gen = sock.publish_tcp_closed_locked(tcp_state);
                     tcp_state.cleanup_in_progress = true;
+                    // Purge queued FQ segments immediately at the terminal RST
+                    // transition so concurrent paced drains cannot submit them
+                    // before cleanup runs.
+                    let _ =
+                        crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, rst_conn_gen);
 
                     // Record pending async error atomically BEFORE releasing
                     // `sock.tcp` (both `opt_pending_error` and this TCB's own
@@ -15160,15 +16821,34 @@ impl SocketTable {
                     // The RST passed RFC 5961
                     // validation and closed the TCB; let conntrack retire
                     // the flow too (it ignores RST itself, R145-4), so a
-                    // reset connection no longer pins its slot.
+                    // reset connection no longer pins its slot. Bind to the
+                    // ingress-observed incarnation so a delayed RST cannot
+                    // clobber a replacement flow on the same 5-tuple; when
+                    // tracked ingress observed no committed flow (`None`), do
+                    // not fall back to tuple-only mutation.
                     #[cfg(feature = "conntrack")]
-                    crate::conntrack::ct_commit_tcp_ingress_reset(
-                        net_ns_id.0,
-                        src_ip,
-                        dst_ip,
-                        header.src_port,
-                        header.dst_port,
-                    );
+                    match ct_binding {
+                        crate::conntrack::CtIngressBinding::Tracked(Some(incarnation)) => {
+                            crate::conntrack::ct_commit_tcp_ingress_reset_for_incarnation(
+                                net_ns_id.0,
+                                src_ip,
+                                dst_ip,
+                                header.src_port,
+                                header.dst_port,
+                                incarnation,
+                            );
+                        }
+                        crate::conntrack::CtIngressBinding::Tracked(None) => {}
+                        crate::conntrack::CtIngressBinding::UnboundForTest => {
+                            crate::conntrack::ct_commit_tcp_ingress_reset(
+                                net_ns_id.0,
+                                src_ip,
+                                dst_ip,
+                                header.src_port,
+                                header.dst_port,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -15246,8 +16926,10 @@ impl SocketTable {
                     {
                         let mut child_tcp = existing.sock.tcp.lock();
                         let child_state = child_tcp.as_mut()?;
+                        self.reconcile_queued_reply_locked(&existing.sock, child_state);
                         if child_state.control.state != TcpState::SynReceived
                             || child_state.control.passive_egress_confirmed
+                            || existing.sock.in_flight_reply_token.load(Ordering::Acquire) != 0
                         {
                             return None;
                         }
@@ -15671,7 +17353,11 @@ impl SocketTable {
         header: &TcpHeader,
         payload: &[u8],
         ingress_handshake_committed: &mut bool,
+        ct_handshake_committed: &mut bool,
+        ct_binding: crate::conntrack::CtIngressBinding,
     ) -> Option<WirePacket> {
+        #[cfg(not(feature = "conntrack"))]
+        let _ = ct_binding;
         // Look up listener within the specified namespace (SO_REUSEPORT hashed)
         if let Some(listener) = self.lookup_tcp_listener_for_flow(
             net_ns_id,
@@ -15872,8 +17558,45 @@ impl SocketTable {
                     };
                 }
 
-                match self.try_publish_cookie_child(&listener, syn_key, child) {
-                    PublishCookieOutcome::Published => {
+                // Before publishing a stateless SYN-cookie child to `accept()`,
+                // pin the exact observed conntrack incarnation so structural
+                // removal, eviction, sweep, drain, or expiry replacement cannot
+                // discard the entry between eligibility checking and final
+                // handshake commit. Tracked ingress without an observed
+                // incarnation fails closed immediately.
+                #[cfg(feature = "conntrack")]
+                let ct_pin = match ct_binding {
+                    crate::conntrack::CtIngressBinding::Tracked(Some(incarnation)) => {
+                        let Some(pin) = crate::conntrack::conntrack_table()
+                            .begin_tcp_ingress_handshake_commit(
+                                net_ns_id.0,
+                                src_ip,
+                                dst_ip,
+                                header.src_port,
+                                header.dst_port,
+                                incarnation,
+                            )
+                        else {
+                            return None;
+                        };
+                        Some(pin)
+                    }
+                    crate::conntrack::CtIngressBinding::Tracked(None) => return None,
+                    crate::conntrack::CtIngressBinding::UnboundForTest => None,
+                };
+                #[cfg(not(feature = "conntrack"))]
+                let ct_pin: Option<
+                    crate::conntrack::TcpIngressHandshakePin<'static>,
+                > = None;
+
+                match self.try_publish_cookie_child_with_ct_pin(
+                    &listener,
+                    syn_key,
+                    child,
+                    ct_pin,
+                    ct_handshake_committed,
+                ) {
+                    PublishCookieOutcome::Published(_) => {
                         *ingress_handshake_committed = true;
                         self.created.fetch_add(1, Ordering::Relaxed);
                         return None;
@@ -15910,10 +17633,13 @@ impl SocketTable {
         ingress_handshake_committed: &mut bool,
         ingress_closed: &mut Option<TcpIngressClose>,
         retransmit: &mut Option<AckRetransmitWork>,
+        ct_handshake_committed: &mut bool,
+        ct_binding: crate::conntrack::CtIngressBinding,
     ) -> Option<WirePacket> {
         *reply_binding = None;
         *ingress_handshake_committed = false;
         *ingress_closed = None;
+        *ct_handshake_committed = false;
         // Reject invalid TCP flag combinations per RFC 793 §3.4.
         // SYN+RST is always invalid (connection-setup contradicts abort).
         // SYN+FIN is suspicious and rejected by modern stacks. These malformed
@@ -15928,7 +17654,7 @@ impl SocketTable {
 
         // RFC 793/5961: Handle RST segments with sequence validation
         if header.flags & TCP_FLAG_RST != 0 {
-            return self.process_tcp_rst_segment(net_ns_id, src_ip, dst_ip, header);
+            return self.process_tcp_rst_segment(net_ns_id, src_ip, dst_ip, header, ct_binding);
         }
 
         // Capture the conntrack incarnation before looking up the socket.
@@ -16002,6 +17728,8 @@ impl SocketTable {
                             header,
                             payload,
                             ingress_handshake_committed,
+                            ct_handshake_committed,
+                            ct_binding,
                         );
                     }
 
@@ -16027,6 +17755,7 @@ impl SocketTable {
                 return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
             }
         };
+        self.reconcile_queued_reply_locked(&sock, tcp_state);
 
         // RFC 7323 §5.2 PAWS & §4.3 TS.Recent / §4.1 RTTM for synchronized states.
         // RST segments are handled and returned before this point.
@@ -16142,6 +17871,15 @@ impl SocketTable {
                             .ts_requested
                             .then(|| options.timestamps.map(|(ts_val, _)| ts_val))
                             .flatten();
+                        // R4-A1: Do not overwrite an in-flight simultaneous-open
+                        // or active-open reply operation while it is executing
+                        // its TX/conntrack transaction before settlement.
+                        let in_flight = sock.in_flight_reply_token.load(Ordering::Acquire);
+                        if in_flight != 0
+                            && tcp_state.control.pending_reply_token == Some(in_flight)
+                        {
+                            return None;
+                        }
                         let syn_ack = self.build_simultaneous_syn_ack(
                             &tcp_state.control,
                             dst_ip,
@@ -16159,6 +17897,7 @@ impl SocketTable {
                         // until this exact SYN-ACK reaches the device queue. A
                         // policy/QueueFull failure leaves the peer's retransmitted
                         // SYN able to replace this provisional snapshot.
+                        tcp_state.deferred_sim_open_complete = None;
                         let control = &mut tcp_state.control;
                         control.pending_reply_token = Some(token);
                         control.pending_handshake = Some(PendingHandshakeCommit {
@@ -16217,6 +17956,59 @@ impl SocketTable {
                     return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
                 }
                 if !is_syn {
+                    return None;
+                }
+                // R4-A1 / R5-A1: If an earlier simultaneous-open SYN-ACK (or
+                // active reply) already passed `lock_tcp_reply_operation()` and
+                // is currently executing its TX/conntrack transaction, do not
+                // overwrite its staged `pending_handshake` / `pending_reply_token`
+                // before settlement. When this packet is a valid crossing
+                // simultaneous-open SYN-ACK for that in-flight `SynReceived`
+                // transition, retain its acknowledgment evidence so `commit()`
+                // (or inline reconciliation) completes `SynReceived -> Established`
+                // and conntrack immediately upon settlement without requiring a
+                // second crossing SYN-ACK from the peer.
+                let in_flight = sock.in_flight_reply_token.load(Ordering::Acquire);
+                if in_flight != 0 && tcp_state.control.pending_reply_token == Some(in_flight) {
+                    if let Some(pending) = tcp_state.control.pending_handshake {
+                        if pending.target_state == TcpState::SynReceived
+                            && header.seq_num == pending.irs
+                            && payload.is_empty()
+                        {
+                            #[cfg(feature = "conntrack")]
+                            let ct_pin = match ct_binding {
+                                crate::conntrack::CtIngressBinding::Tracked(Some(incarnation)) => {
+                                    let Some(pin) = crate::conntrack::conntrack_table()
+                                        .pin_deferred_sim_open_incarnation(
+                                            sock.net_ns_id.0,
+                                            tcp_state.control.key.remote_ip,
+                                            tcp_state.control.key.local_ip,
+                                            tcp_state.control.key.remote_port,
+                                            tcp_state.control.key.local_port,
+                                            incarnation,
+                                        )
+                                    else {
+                                        return None;
+                                    };
+                                    Some(pin)
+                                }
+                                crate::conntrack::CtIngressBinding::Tracked(None) => return None,
+                                crate::conntrack::CtIngressBinding::UnboundForTest => None,
+                            };
+                            tcp_state.deferred_sim_open_complete = Some(DeferredSimOpenComplete {
+                                for_token: in_flight,
+                                seq_num: header.seq_num,
+                                ack_num: header.ack_num,
+                                window: header.window,
+                                timestamps: options.timestamps,
+                                observed_at: self.time_wait_now(),
+                                #[cfg(feature = "conntrack")]
+                                ct_binding,
+                                #[cfg(feature = "conntrack")]
+                                _ct_pin: ct_pin,
+                            });
+                        }
+                    }
                     return None;
                 }
 
@@ -16496,6 +18288,7 @@ impl SocketTable {
                 }
                 tcp_state.pending_synack_payload = staged_synack_payload;
                 tcp_state.pending_tfo_segments = staged_tfo_segments;
+                tcp_state.deferred_sim_open_complete = None;
                 tcp_state.control.pending_reply_token = Some(token);
                 tcp_state.control.pending_handshake = Some(PendingHandshakeCommit {
                     response_flags: TCP_FLAG_ACK,
@@ -17829,7 +19622,11 @@ impl SocketTable {
                 let ack_in_range = seq_ge(header.ack_num, tcp_state.control.snd_una)
                     && seq_ge(tcp_state.control.snd_nxt, header.ack_num);
 
+                let mut wake_senders = false;
                 if ack_in_range {
+                    let prev_window_avail = tcp_state.control.send_window_available();
+                    let prev_send_buf = tcp_state.control.send_buffer_bytes;
+
                     self.handle_ack_reconciled(
                         &sock,
                         &mut tcp_state.control,
@@ -17845,6 +19642,12 @@ impl SocketTable {
                         header.seq_num,
                         header.ack_num,
                     );
+
+                    if tcp_state.control.send_window_available() > prev_window_avail
+                        || tcp_state.control.send_buffer_bytes < prev_send_buf
+                    {
+                        wake_senders = true;
+                    }
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -17886,9 +19689,16 @@ impl SocketTable {
                     );
 
                     drop(guard);
+                    if wake_senders {
+                        sock.wake_tcp_waiters();
+                    }
                     return Some(ack_seg);
                 }
 
+                drop(guard);
+                if wake_senders {
+                    sock.wake_tcp_waiters();
+                }
                 None
             }
 
@@ -18066,7 +19876,7 @@ impl SocketTable {
                     // FIN ACKed - clear retransmission timer and claim exclusive cleanup.
                     tcp_state.control.fin_sent_time = 0;
                     tcp_state.control.reset_fin_retries();
-                    tcp_state.control.state = TcpState::Closed;
+                    sock.publish_tcp_closed_locked(tcp_state);
                     tcp_state.cleanup_in_progress = true;
                     let expected_waiters = tcp_state.state_waiters.clone();
                     drop(guard);
@@ -18169,6 +19979,40 @@ impl SocketTable {
                 if tcp_state.control.passive_open {
                     let detached_tfo = tcp_state.control.tfo_detached_from_listener;
                     drop(guard);
+                    // Pin the exact observed conntrack incarnation BEFORE any
+                    // passive or detached-TFO ACK-bearing completion so
+                    // structural eviction, removal, drain, or competing egress
+                    // cannot invalidate conntrack, and commit the pin INSIDE
+                    // the handler before releasing socket/listener locks. Pure
+                    // retransmitted SYNs (`!is_ack`) do not commit handshakes.
+                    #[cfg(feature = "conntrack")]
+                    let mut ct_pin = if is_ack {
+                        match ct_binding {
+                            crate::conntrack::CtIngressBinding::Tracked(Some(incarnation)) => {
+                                let Some(pin) = crate::conntrack::conntrack_table()
+                                    .begin_tcp_ingress_handshake_commit(
+                                        net_ns_id.0,
+                                        src_ip,
+                                        dst_ip,
+                                        header.src_port,
+                                        header.dst_port,
+                                        incarnation,
+                                    )
+                                else {
+                                    return None;
+                                };
+                                Some(pin)
+                            }
+                            crate::conntrack::CtIngressBinding::Tracked(None) => return None,
+                            crate::conntrack::CtIngressBinding::UnboundForTest => None,
+                        }
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "conntrack"))]
+                    let mut ct_pin: Option<
+                        crate::conntrack::TcpIngressHandshakePin<'static>,
+                    > = None;
                     if detached_tfo {
                         return self.process_detached_tfo_final_ack(
                             &sock,
@@ -18179,6 +20023,8 @@ impl SocketTable {
                             options,
                             reply_binding,
                             ingress_handshake_committed,
+                            &mut ct_pin,
+                            ct_handshake_committed,
                         );
                     }
                     let res = self.process_passive_final_ack(
@@ -18192,6 +20038,8 @@ impl SocketTable {
                         syn_key,
                         reply_binding,
                         ingress_handshake_committed,
+                        &mut ct_pin,
+                        ct_handshake_committed,
                     );
                     if res.is_some() || *ingress_handshake_committed {
                         return res;
@@ -18214,6 +20062,8 @@ impl SocketTable {
                             options,
                             reply_binding,
                             ingress_handshake_committed,
+                            &mut ct_pin,
+                            ct_handshake_committed,
                         );
                     }
                     return None;
@@ -18263,7 +20113,7 @@ impl SocketTable {
                         return None;
                     }
                     // Invalid ACK - abort handshake, send RST
-                    tcp_state.control.state = TcpState::Closed;
+                    sock.publish_tcp_closed_locked(tcp_state);
                     tcp_state.cleanup_in_progress = true;
                     let expected_waiters = tcp_state.state_waiters.clone();
                     drop(guard);
@@ -18273,6 +20123,43 @@ impl SocketTable {
                     sock.mark_closed();
                     self.cleanup_tcp_connection_if_matching(&sock, &expected_waiters);
                     return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
+                }
+
+                // Pin the observed conntrack incarnation BEFORE mutating the
+                // simultaneous-open socket to `Established` so conntrack cannot
+                // be evicted, removed, or locally reset before confirmation.
+                #[cfg(feature = "conntrack")]
+                let sim_ct_pin = match ct_binding {
+                    crate::conntrack::CtIngressBinding::Tracked(Some(incarnation)) => {
+                        let Some(pin) = crate::conntrack::conntrack_table()
+                            .begin_tcp_ingress_handshake_commit(
+                                net_ns_id.0,
+                                src_ip,
+                                dst_ip,
+                                header.src_port,
+                                header.dst_port,
+                                incarnation,
+                            )
+                        else {
+                            return None;
+                        };
+                        Some(pin)
+                    }
+                    crate::conntrack::CtIngressBinding::Tracked(None) => return None,
+                    crate::conntrack::CtIngressBinding::UnboundForTest => None,
+                };
+
+                // Commit the pinned conntrack handshake BEFORE mutating the
+                // simultaneous-open TCB to `Established` or waking waiters.
+                // Holding `guard` keeps the socket state exclusive while the
+                // pin resolves, so a failed commit (e.g. concurrent validated
+                // RST or namespace drain) fails closed with zero TCB mutation.
+                #[cfg(feature = "conntrack")]
+                if let Some(pin) = sim_ct_pin {
+                    if !pin.commit() {
+                        return None;
+                    }
+                    *ct_handshake_committed = true;
                 }
 
                 // Handshake complete - transition to Established
@@ -18457,7 +20344,11 @@ impl SocketTable {
         syn_key: TcpLookupKey,
         reply_binding: &mut Option<TcpReplyBinding>,
         ingress_handshake_committed: &mut bool,
+        ct_pin: &mut Option<crate::conntrack::TcpIngressHandshakePin<'static>>,
+        ct_handshake_committed: &mut bool,
     ) -> Option<WirePacket> {
+        #[cfg(not(feature = "conntrack"))]
+        let _ = (&*ct_pin, &*ct_handshake_committed);
         let is_syn = header.flags & TCP_FLAG_SYN != 0;
         let is_ack = header.flags & TCP_FLAG_ACK != 0;
 
@@ -18501,7 +20392,15 @@ impl SocketTable {
             let token = next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).ok()?;
             let mut child_guard = sock.tcp.lock();
             let child = child_guard.as_mut()?;
-            if child.control.state != TcpState::SynReceived || !child.control.passive_open {
+            // R3-A5 / B4-3: Reconcile any queued SYN-ACK under `child_guard`
+            // before replacing `pending_reply_token`, and suppress issuing a
+            // duplicate retransmission while an existing SYN-ACK operation is
+            // already in flight through TX/conntrack.
+            self.reconcile_queued_reply_locked(sock, child);
+            if child.control.state != TcpState::SynReceived
+                || !child.control.passive_open
+                || sock.in_flight_reply_token.load(Ordering::Acquire) != 0
+            {
                 return None;
             }
             child.control.pending_reply_token = Some(token);
@@ -18516,6 +20415,7 @@ impl SocketTable {
 
         let mut child_guard = sock.tcp.lock();
         let child = child_guard.as_mut()?;
+        self.reconcile_queued_reply_locked(sock, child);
         if child.control.state != TcpState::SynReceived
             || !child.control.passive_open
             || !child.control.passive_egress_confirmed
@@ -18563,7 +20463,7 @@ impl SocketTable {
                 .ok();
             }
             if !ack_valid {
-                child.control.state = TcpState::Closed;
+                sock.publish_tcp_closed_locked(child);
                 child.control.pending_reply_token = None;
                 let retired = listen_state.take_syn(&syn_key, self);
                 drop(child_guard);
@@ -18593,7 +20493,7 @@ impl SocketTable {
                 .ok();
             }
         } else if !ack_valid || !sequence_valid {
-            child.control.state = TcpState::Closed;
+            sock.publish_tcp_closed_locked(child);
             child.control.pending_reply_token = None;
             let retired = listen_state.take_syn(&syn_key, self);
             drop(child_guard);
@@ -18701,7 +20601,7 @@ impl SocketTable {
                 if !already_accepted {
                     listen_state.cancel_accept_slot();
                 }
-                child.control.state = TcpState::Closed;
+                sock.publish_tcp_closed_locked(child);
                 child.control.pending_reply_token = None;
                 drop(child_guard);
                 drop(listen_guard);
@@ -18756,7 +20656,7 @@ impl SocketTable {
             if !already_accepted {
                 listen_state.cancel_accept_slot();
             }
-            child.control.state = TcpState::Closed;
+            sock.publish_tcp_closed_locked(child);
             child.control.pending_reply_token = None;
             drop(child_guard);
             drop(listen_guard);
@@ -18772,7 +20672,7 @@ impl SocketTable {
             if !already_accepted {
                 listen_state.cancel_accept_slot();
             }
-            child.control.state = TcpState::Closed;
+            sock.publish_tcp_closed_locked(child);
             child.control.pending_reply_token = None;
             drop(child_guard);
             drop(listen_guard);
@@ -18793,7 +20693,7 @@ impl SocketTable {
                 // has already returned the active-connection reservation on this
                 // branch; the SYN reservation was returned by `take_syn` above.
                 self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
-                child.control.state = TcpState::Closed;
+                sock.publish_tcp_closed_locked(child);
                 child.control.pending_reply_token = None;
                 drop(child_guard);
                 drop(listen_guard);
@@ -18807,6 +20707,35 @@ impl SocketTable {
             drop(accept_sock);
             None
         };
+
+        // Commit the pinned conntrack handshake BEFORE releasing `child_guard`
+        // and `listen_guard` (and before waking accept/data waiters) so neither
+        // concurrent listener closure nor immediate close/FIN after `accept()`
+        // can observe the child before conntrack publishes `Established`.
+        // If conntrack commit fails closed (e.g. concurrent validated RST or
+        // namespace teardown), unwind accept publication and TCB accounting
+        // transactionally before releasing either lock.
+        // Unconditionally unwind accept-queue membership regardless of
+        // `tfo_accepted_early`: an early-published TFO child may still sit on
+        // the listener's accept queue before userspace calls `accept()`.
+        #[cfg(feature = "conntrack")]
+        if let Some(pin) = ct_pin.take() {
+            if !pin.commit() {
+                listen_state.rollback_accept_published(sock);
+                child.control.recv_buffer.clear();
+                self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+                let retired_gen = sock.publish_tcp_closed_locked(child);
+                child.control.pending_reply_token = None;
+                let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
+                drop(child_guard);
+                drop(listen_guard);
+                drop(retired_syn_ack);
+                sock.mark_closed();
+                self.cleanup_tcp_connection(sock);
+                return None;
+            }
+            *ct_handshake_committed = true;
+        }
 
         let wake_data = !payload.is_empty() || fin;
         drop(child_guard);
@@ -18837,7 +20766,11 @@ impl SocketTable {
         options: &TcpOptions,
         reply_binding: &mut Option<TcpReplyBinding>,
         ingress_handshake_committed: &mut bool,
+        ct_pin: &mut Option<crate::conntrack::TcpIngressHandshakePin<'static>>,
+        ct_handshake_committed: &mut bool,
     ) -> Option<WirePacket> {
+        #[cfg(not(feature = "conntrack"))]
+        let _ = (&*ct_pin, &*ct_handshake_committed);
         let is_syn = header.flags & TCP_FLAG_SYN != 0;
         let is_ack = header.flags & TCP_FLAG_ACK != 0;
         // RFC 7413 §4.2.2: if the initial SYN-ACK was lost after early `accept()`,
@@ -18846,8 +20779,13 @@ impl SocketTable {
         if is_syn && !is_ack {
             let mut child_guard = sock.tcp.lock();
             if let Some(child) = child_guard.as_mut() {
+                // R3-A5 / B4-3: Reconcile any queued retry SYN-ACK before
+                // replacing `pending_reply_token` on a repeated SYN, and skip
+                // duplicate retransmission while an operation is in flight.
+                self.reconcile_queued_reply_locked(sock, child);
                 if child.control.state == TcpState::SynReceived
                     && child.control.tfo_detached_from_listener
+                    && sock.in_flight_reply_token.load(Ordering::Acquire) == 0
                 {
                     if let Some(ref detached) = child.detached_tfo_syn {
                         let pkt = Self::build_syn_ack_retry(
@@ -18878,6 +20816,7 @@ impl SocketTable {
         }
         let mut child_guard = sock.tcp.lock();
         let child = child_guard.as_mut()?;
+        self.reconcile_queued_reply_locked(sock, child);
         if child.control.state != TcpState::SynReceived
             || !child.control.tfo_detached_from_listener
             || !child.control.passive_egress_confirmed
@@ -18912,8 +20851,9 @@ impl SocketTable {
         let ack_valid = seq_ge(header.ack_num, child.control.iss.wrapping_add(1))
             && seq_le(header.ack_num, child.control.snd_nxt);
         if !ack_valid {
-            child.control.state = TcpState::Closed;
+            let retired_gen = sock.publish_tcp_closed_locked(child);
             child.control.pending_reply_token = None;
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
             drop(child_guard);
             sock.mark_closed();
             self.cleanup_tcp_connection(sock);
@@ -19058,6 +20998,29 @@ impl SocketTable {
             } else {
                 TcpState::Established
             };
+        }
+        // Commit the pinned conntrack handshake BEFORE releasing `child_guard`
+        // and waking waiters so immediate close/FIN always observes `Established`.
+        // If conntrack commit fails closed (e.g. concurrent validated RST or
+        // namespace teardown), unwind TCB state and accounting transactionally.
+        #[cfg(feature = "conntrack")]
+        if let Some(pin) = ct_pin.take() {
+            if !pin.commit() {
+                child.control.recv_buffer.clear();
+                self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
+                let retired_gen = sock.publish_tcp_closed_locked(child);
+                child.control.pending_reply_token = None;
+                let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
+                let completed_tfo_syn = child.detached_tfo_syn.take();
+                drop(child_guard);
+                if let Some(detached) = completed_tfo_syn {
+                    self.release_detached_tfo_syn(detached);
+                }
+                sock.mark_closed();
+                self.cleanup_tcp_connection(sock);
+                return None;
+            }
+            *ct_handshake_committed = true;
         }
         let completed_tfo_syn = child.detached_tfo_syn.take();
         let wake_data = !payload.is_empty() || fin;
@@ -19456,14 +21419,15 @@ impl SocketTable {
                 let mut marked = 0usize;
                 let seg_count = tcb.send_buffer.len();
                 for idx in 0..seg_count {
-                    let (in_flight, seg_end) = {
+                    let (in_flight, paced_pending, seg_end) = {
                         let seg = &tcb.send_buffer[idx];
                         (
                             seg.retransmit_in_flight,
+                            seg.is_paced_pending(),
                             seg.seq.wrapping_add(seg.data.len() as u32),
                         )
                     };
-                    if in_flight {
+                    if in_flight || paced_pending {
                         continue;
                     }
                     if marked == 0 || seq_ge(win_end, seg_end) {
@@ -19668,6 +21632,7 @@ impl SocketTable {
                 | TxError::Unreachable
                 | TxError::LinkDown
                 | TxError::InvalidBuffer
+                | TxError::MessageTooLarge
                 | TxError::IoError,
             ) => KeepaliveSendOutcome::PermanentFailure,
         }
@@ -19705,10 +21670,11 @@ impl SocketTable {
                             tc,
                             packet.as_slice(),
                         )
-                    } else if let Some((ifindex, peer_mac)) = egress_route {
-                        crate::stack::transmit_ipv6_unicast_tcp(
+                    } else if let Some((ifindex, peer_mac, link_gen)) = egress_route {
+                        crate::stack::transmit_ipv6_unicast_tcp_gen(
                             net_ns_id,
                             ifindex,
+                            Some(link_gen),
                             crate::ethernet::EthAddr(peer_mac),
                             src,
                             dst,
@@ -21023,7 +22989,7 @@ impl SocketTable {
                 // between the due-state proof and the Closed publication.
                 if should_cleanup {
                     if cleanup_slot_ready {
-                        tcp_state.control.state = TcpState::Closed;
+                        sock.publish_tcp_closed_locked(tcp_state);
                         tcp_state.cleanup_in_progress = true;
                         if matches!(
                             cleanup_kind,
@@ -21235,7 +23201,8 @@ impl SocketTable {
                             && ts.control.pending_handshake.is_none()
                             && ts.control.tfo_option_sent
                             && !ts.control.tfo_syn_fallback_sent
-                            && !ts.control.tfo_syn_fallback_in_flight =>
+                            && !ts.control.tfo_syn_fallback_in_flight
+                            && sock.in_flight_reply_token.load(Ordering::Acquire) == 0 =>
                     {
                         match next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN) {
                             Ok(token) => {
@@ -21519,6 +23486,12 @@ impl SocketTable {
             if pe != 0 {
                 tcp_state.state_waiters.set_terminal_error(pe);
             }
+            // Purge any queued paced packets, pacing debt, and horizon waiters
+            // belonging to this terminally closed / reset connection generation
+            // while holding `sock.tcp` so no concurrent send can enqueue after
+            // teardown and a replacement connection starts clean.
+            sock.active_tcp_conn_gen.store(0, Ordering::Release);
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, tcp_state.conn_gen);
             detached_tfo_to_release = tcp_state.detached_tfo_syn.take();
             tcp_state.state_waiters.close();
             tcp_state.data_waiters.close();
@@ -21550,7 +23523,7 @@ impl SocketTable {
                 tcp_state.control.ooo_queue.clear();
                 tcp_state.control.ooo_bytes = 0;
                 self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
-                tcp_state.control.state = TcpState::Closed;
+                sock.publish_tcp_closed_locked(tcp_state);
                 tcp_state.control.keepalive_enabled = false;
                 tcp_state.control.keepalive_probe_in_flight = false;
                 tcp_state.control.fin_sent = false;
@@ -21644,11 +23617,13 @@ impl SocketTable {
                         // the SAME `sock.tcp` lock hold so a concurrent RX
                         // simultaneous-open ACK cannot transition to Established
                         // across a lock release gap.
-                        tcp.control.state = TcpState::Closed;
+                        let retired_gen = sock.publish_tcp_closed_locked(tcp);
                         tcp.control.active_open_pending = false;
                         tcp.control.pending_handshake = None;
                         tcp.control.pending_reply_token = None;
                         tcp.cleanup_in_progress = true;
+                        let _ =
+                            crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
                         (ConnectAbortOutcome::Aborted, true)
                     }
                     TcpState::Closed => {
@@ -21685,7 +23660,7 @@ impl SocketTable {
         {
             let mut guard = sock.tcp.lock();
             if let Some(tcp_state) = guard.as_mut() {
-                tcp_state.control.state = TcpState::Closed;
+                sock.publish_tcp_closed_locked(tcp_state);
                 tcp_state.control.active_open_pending = false;
                 tcp_state.control.pending_handshake = None;
                 tcp_state.control.pending_reply_token = None;
@@ -22349,10 +24324,11 @@ impl SocketTable {
                 if rem_ip6 != src_ip6.0 || rem_port != src_port {
                     continue;
                 }
-                if smeta.remote_scope_id != 0
-                    && (src_ip6.is_link_local()
-                        || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2))
-                    && smeta.remote_scope_id != ingress_ifindex
+                let scoped_rx = src_ip6.is_link_local()
+                    || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2);
+                if scoped_rx
+                    && (smeta.remote_scope_stale
+                        || (smeta.remote_scope_id != 0 && smeta.remote_scope_id != ingress_ifindex))
                 {
                     continue;
                 }
@@ -22506,8 +24482,47 @@ impl SocketTable {
         )
     }
 
+    /// Resolve the effective IPv6 destination `sin6_scope_id`, distinguishing
+    /// explicit named destinations from connected-peer snapshots so a
+    /// pre-usercopy snapshot cannot bypass retirement across a veth move-away
+    /// and return.
+    fn resolve_udp_v6_effective_scope(
+        meta: &SocketMeta,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        scope_id: Option<u32>,
+        connected_scope: bool,
+    ) -> Result<u32, SocketError> {
+        if connected_scope {
+            if meta.remote_scope_stale {
+                return Err(SocketError::DeviceNotFound);
+            }
+            let snap_scope = scope_id.unwrap_or(meta.remote_scope_id);
+            if snap_scope != 0
+                && (meta.remote_scope_id != snap_scope || meta.remote_ip6 != Some(dst_ip6.0))
+            {
+                return Err(SocketError::DeviceNotFound);
+            }
+            Ok(snap_scope)
+        } else {
+            match scope_id {
+                Some(explicit_scope) => Ok(explicit_scope),
+                None => {
+                    if meta.remote_scope_stale {
+                        return Err(SocketError::DeviceNotFound);
+                    }
+                    Ok(meta.remote_scope_id)
+                }
+            }
+        }
+    }
+
     /// Validate an explicit IPv6 `IPV6_PKTINFO` source address against the effective
-    /// egress interface selected for `(sock, dst_ip6, scope_id, out_ifindex_override)`.
+    /// egress interface selected for `(sock, dst_ip6, scope_id, connected_scope, out_ifindex_override)`.
+    ///
+    /// Returns `Err(SocketError::DeviceNotFound)` when the selected connected scope
+    /// or `IPV6_MULTICAST_IF` option references a retired virtual interface (mapping
+    /// to `ENODEV`, consistent with the ordinary transmit path), and `Ok(false)` for
+    /// an actual source-address mismatch (`EADDRNOTAVAIL`).
     ///
     /// For link-local source addresses (`fe80::/10`), checks that `src_ip6` matches
     /// the link-local address of the selected interface (supporting `veth`, `tap`,
@@ -22517,22 +24532,21 @@ impl SocketTable {
         sock: &SocketArc,
         dst_ip6: crate::ipv6::Ipv6Addr,
         scope_id: Option<u32>,
+        connected_scope: bool,
         out_ifindex_override: Option<u32>,
         src_ip6: crate::ipv6::Ipv6Addr,
-    ) -> bool {
+    ) -> Result<bool, SocketError> {
         if src_ip6.is_unspecified() {
-            return true;
+            return Ok(true);
         }
         if src_ip6.is_multicast() {
-            return false;
+            return Ok(false);
         }
         let meta = sock.meta_snapshot();
         let is_multicast = dst_ip6.is_multicast();
         let mcast_scope = dst_ip6.0[1] & 0x0f;
-        let eff_scope = match scope_id {
-            Some(explicit_scope) => explicit_scope,
-            None => meta.remote_scope_id,
-        };
+        let eff_scope =
+            Self::resolve_udp_v6_effective_scope(&meta, dst_ip6, scope_id, connected_scope)?;
         let explicit_loopback_bind = meta
             .local_ip6
             .map(crate::ipv6::Ipv6Addr)
@@ -22545,7 +24559,7 @@ impl SocketTable {
             } else if eff_scope != 0 && mcast_scope <= 2 {
                 eff_scope
             } else {
-                let opt_if = sock.ipv6_multicast_if();
+                let opt_if = sock.ipv6_multicast_if_live()?;
                 if opt_if != 0 {
                     opt_if
                 } else {
@@ -22557,7 +24571,7 @@ impl SocketTable {
         } else {
             crate::route::IFINDEX_LO
         };
-        self.is_valid_ipv6_src_on_if(sock.net_ns_id, dst_ip6, src_ip6, out_ifindex)
+        Ok(self.is_valid_ipv6_src_on_if(sock.net_ns_id, dst_ip6, src_ip6, out_ifindex))
     }
 
     fn is_valid_ipv6_src_on_if(
@@ -22601,6 +24615,13 @@ impl SocketTable {
         if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
             return Err(SocketError::InvalidState);
         }
+        let meta = sock.meta_snapshot();
+        let eff_scope = Self::resolve_udp_v6_effective_scope(
+            &meta,
+            dst_ip6,
+            opts.scope_id,
+            opts.connected_scope,
+        )?;
         let is_multicast = dst_ip6.is_multicast();
         if !is_multicast
             && !dst_ip6.is_loopback()
@@ -22627,16 +24648,11 @@ impl SocketTable {
                 return Err(SocketError::PermissionDenied);
             }
         }
-        let meta = sock.meta_snapshot();
         let explicit_loopback_bind = meta
             .local_ip6
             .map(crate::ipv6::Ipv6Addr)
             .is_some_and(|a| a.is_loopback());
         let mcast_scope = dst_ip6.0[1] & 0x0f;
-        let eff_scope = match opts.scope_id {
-            Some(explicit_scope) => explicit_scope,
-            None => meta.remote_scope_id,
-        };
         let is_scoped_dst = dst_ip6.is_link_local() || (is_multicast && mcast_scope <= 2);
         if is_scoped_dst {
             if let Some(ifidx) = opts.out_ifindex.filter(|&i| i != 0) {
@@ -22660,7 +24676,7 @@ impl SocketTable {
                 }
                 eff_scope
             } else {
-                let opt_if = sock.ipv6_multicast_if();
+                let opt_if = sock.ipv6_multicast_if_live()?;
                 if opt_if != 0 {
                     opt_if
                 } else {
@@ -22795,7 +24811,9 @@ impl SocketTable {
                                 SocketError::WouldBlock
                             }
                             crate::TxError::NoMemory => SocketError::NoMemory,
-                            crate::TxError::InvalidBuffer => SocketError::MessageTooLarge,
+                            crate::TxError::InvalidBuffer | crate::TxError::MessageTooLarge => {
+                                SocketError::MessageTooLarge
+                            }
                             _ => SocketError::InvalidState,
                         });
                     }
@@ -22853,7 +24871,9 @@ impl SocketTable {
             .map_err(|e| match e {
                 crate::TxError::NoBuffers | crate::TxError::QueueFull => SocketError::WouldBlock,
                 crate::TxError::NoMemory => SocketError::NoMemory,
-                crate::TxError::InvalidBuffer => SocketError::MessageTooLarge,
+                crate::TxError::InvalidBuffer | crate::TxError::MessageTooLarge => {
+                    SocketError::MessageTooLarge
+                }
                 _ => SocketError::InvalidState,
             })?;
             if sock.ipv6_multicast_loop() {
@@ -22967,7 +24987,15 @@ impl SocketTable {
             };
             let _ = self.bind_udp_v6(sock, current, cap_id, bind_ip6, None, false)?;
         }
-        sock.set_remote_v6_scoped(dst_ip6, dst_port, scope_id);
+        if scope_id != 0 && ipv6_dst_uses_scope_id(dst_ip6) && crate::is_virtual_ifindex(scope_id) {
+            let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+            if !crate::virtual_ifindex_exists_in_ns(sock.net_ns_id.0, scope_id) {
+                return Err(SocketError::DeviceNotFound);
+            }
+            sock.set_remote_v6_scoped(dst_ip6, dst_port, scope_id);
+        } else {
+            sock.set_remote_v6_scoped(dst_ip6, dst_port, scope_id);
+        }
         Ok(())
     }
 
@@ -23058,7 +25086,14 @@ impl SocketTable {
 
         let ckey = (sock.net_ns_id, src_ip6.0, src_port, dst_ip6.0, dst_port);
         if let Err(err) = self.try_insert_v6_tcp_conn_accounted(ckey, sock, true) {
-            *sock.tcp.lock() = None;
+            {
+                let mut tcp_guard = sock.tcp.lock();
+                if let Some(old) = tcp_guard.take() {
+                    sock.active_tcp_conn_gen.store(0, Ordering::Release);
+                    let _ =
+                        crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, old.conn_gen);
+                }
+            }
             let mut meta = sock.meta.lock();
             meta.local_ip6 = prev_local_ip6;
             meta.remote_ip6 = None;
@@ -23081,7 +25116,16 @@ impl SocketTable {
             Ok(seg) => seg,
             Err(_) => {
                 self.remove_v6_tcp_conn_exact_owner(ckey, sock);
-                *sock.tcp.lock() = None;
+                {
+                    let mut tcp_guard = sock.tcp.lock();
+                    if let Some(old) = tcp_guard.take() {
+                        sock.active_tcp_conn_gen.store(0, Ordering::Release);
+                        let _ = crate::qdisc::fq_purge_tcp_connection_v4(
+                            sock.net_ns_id.0,
+                            old.conn_gen,
+                        );
+                    }
+                }
                 let mut meta = sock.meta.lock();
                 meta.local_ip6 = prev_local_ip6;
                 meta.remote_ip6 = None;
@@ -23128,8 +25172,10 @@ impl SocketTable {
                     } else if ts.cleanup_in_progress {
                         Err(false)
                     } else {
-                        ts.control.state = TcpState::Closed;
+                        let retired_gen = sock.publish_tcp_closed_locked(ts);
                         ts.cleanup_in_progress = true;
+                        let _ =
+                            crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
                         Err(true)
                     }
                 }
@@ -23148,6 +25194,7 @@ impl SocketTable {
                             .is_some_and(|w| Arc::ptr_eq(&ts.state_waiters, w))
                     }) {
                         *tcp_guard = None;
+                        sock.active_tcp_conn_gen.store(0, Ordering::Release);
                     }
                     drop(tcp_guard);
                     let mut meta = sock.meta.lock();
@@ -23226,7 +25273,7 @@ impl SocketTable {
     }
 
     /// Process one incoming IPv6 TCP segment along with optional external link
-    /// provenance `(ingress_ifindex, peer_mac)` for off-host egress routing.
+    /// provenance `(ingress_ifindex, peer_mac, ingress_link_gen)` for off-host egress routing.
     pub fn handle_tcp_v6_segment_on_if(
         &self,
         net_ns_id: NamespaceId,
@@ -23234,7 +25281,7 @@ impl SocketTable {
         dst_ip6: crate::ipv6::Ipv6Addr,
         header: &TcpHeader,
         payload: &[u8],
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
     ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
         let mut accepted = 0usize;
         self.handle_tcp_v6_segment_on_if_inner(
@@ -23258,7 +25305,7 @@ impl SocketTable {
         listener: &SocketArc,
         key: TcpV6ConnKey,
         header: &TcpHeader,
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
         now: u64,
     ) -> bool {
         let single = [Some(listener.clone())];
@@ -23276,7 +25323,7 @@ impl SocketTable {
         key: TcpV6ConnKey,
         header: &TcpHeader,
         payload: &[u8],
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
         now: u64,
     ) -> CookieCompleteV6 {
         if listeners.is_empty() {
@@ -23343,9 +25390,6 @@ impl SocketTable {
         child.set_owner_host_uid(listener.owner_host_uid());
         child.bind_local_v6(local, lport, false);
         child.set_remote_v6(peer, rport);
-        if let Some((ifindex, mac)) = ingress_link {
-            child.set_v6_egress_route(ifindex, mac.0);
-        }
         let mut tcb = TcpControlBlock::new_server(
             fold_ipv6_for_isn(local),
             lport,
@@ -23381,14 +25425,26 @@ impl SocketTable {
         if let Some(tcp) = child.tcp.lock().as_mut() {
             tcp.owning_listener_id = Some(listener.id);
         }
+        let mut ct_committed = false;
         match self.publish_cookie_in(
             listener,
             key,
             child,
             &self.v6_tcp_conns,
             Self::v6_conns_retain_accounted,
+            None,
+            &mut ct_committed,
         ) {
-            PublishCookieOutcome::Published => {
+            PublishCookieOutcome::Published(child_id) => {
+                // Populate `v6_egress_route` strictly AFTER the child is visible
+                // in `self.sockets` so the registry check linearizes with
+                // `SocketTable::purge_ifindex`, and only if a newer RX segment
+                // has not already refreshed the child's learned route.
+                if let Some((ifindex, mac, link_gen)) = ingress_link {
+                    if let Some(published_child) = self.get(child_id) {
+                        published_child.init_v6_egress_route_if_unset(ifindex, mac.0, link_gen);
+                    }
+                }
                 self.created.fetch_add(1, Ordering::Relaxed);
                 listener.waiters.wake_all();
                 CookieCompleteV6::Ready {
@@ -23455,7 +25511,7 @@ impl SocketTable {
         dst_ip6: crate::ipv6::Ipv6Addr,
         header: &TcpHeader,
         payload: &[u8],
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
         accepted_out: &mut usize,
     ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
         let conn_key = (
@@ -23544,7 +25600,7 @@ impl SocketTable {
                                 } else {
                                     104
                                 };
-                                tcb.state = TcpState::Closed;
+                                sock.publish_tcp_control_closed_locked(tcb);
                                 tcp_st.cleanup_in_progress = true;
                                 sock.set_pending_error(rst_errno);
                                 tcp_st.state_waiters.set_terminal_error(rst_errno);
@@ -23841,7 +25897,7 @@ impl SocketTable {
                                 } else if tcb.state == TcpState::LastAck
                                     && tcb.snd_una == tcb.snd_nxt
                                 {
-                                    tcb.state = TcpState::Closed;
+                                    sock.publish_tcp_control_closed_locked(tcb);
                                 }
 
                                 let mut need_ack = false;
@@ -23961,8 +26017,8 @@ impl SocketTable {
                 }
 
                 if refresh_egress_route {
-                    if let Some((ifindex, peer_mac)) = ingress_link {
-                        sock.set_v6_egress_route(ifindex, peer_mac.0);
+                    if let Some((ifindex, peer_mac, link_gen)) = ingress_link {
+                        sock.set_v6_egress_route(ifindex, peer_mac.0, link_gen);
                     }
                 }
 
@@ -24166,8 +26222,8 @@ impl SocketTable {
                                 }
                                 child.bind_local_v6(dst_ip6, header.dst_port, false);
                                 child.set_remote_v6(src_ip6, header.src_port);
-                                if let Some((ifindex, peer_mac)) = ingress_link {
-                                    child.set_v6_egress_route(ifindex, peer_mac.0);
+                                if let Some((ifindex, peer_mac, link_gen)) = ingress_link {
+                                    child.set_v6_egress_route(ifindex, peer_mac.0, link_gen);
                                 }
                                 let inserted_conn = self
                                     .try_insert_v6_tcp_conn_accounted(conn_key, &child, false)
@@ -24626,6 +26682,8 @@ mod tests {
 
     #[test]
     fn tcp_loopback_close_releases_receive_backing() {
+        #[cfg(feature = "conntrack")]
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let table = SocketTable::new();
         let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
@@ -25842,6 +27900,7 @@ mod tests {
 
         let mut work = None;
         let duplicate = TcpHeader::new(41000, 31000, 10, 100, TCP_FLAG_ACK, 4096);
+        let mut ct_handshake_committed = false;
         table.process_tcp_segment_inner(
             ns,
             remote,
@@ -25853,6 +27912,8 @@ mod tests {
             &mut false,
             &mut None,
             &mut work,
+            &mut ct_handshake_committed,
+            crate::conntrack::CtIngressBinding::UnboundForTest,
         );
         work.expect("admitted fast retransmit").queue(|packet| {
             assert_eq!(crate::tcp::parse_tcp_header(packet).unwrap().seq_num, 100);
@@ -31181,6 +33242,7 @@ mod tests {
             checksum: 0,
             urgent_ptr: 0,
         };
+        let va_gen = crate::ifindex_link_generation(ns_a, va).expect("va link_gen");
         let (_, _, syn_ack_ext_raw) = table
             .handle_tcp_v6_segment_on_if(
                 NamespaceId(ns_a),
@@ -31188,7 +33250,7 @@ mod tests {
                 server_ll6,
                 &syn_ext,
                 &[],
-                Some((va, vb_snap.mac)),
+                Some((va, vb_snap.mac, va_gen)),
             )
             .expect("off-host v6 SYN-ACK");
         let syn_ack_ext = crate::tcp::parse_tcp_header(&syn_ack_ext_raw).expect("parse SYN-ACK");
@@ -31210,14 +33272,14 @@ mod tests {
             server_ll6,
             &ack_ext,
             &[],
-            Some((va, vb_snap.mac)),
+            Some((va, vb_snap.mac, va_gen)),
         );
         let ext_child = table
             .poll_accept_ready(&ext_listener)
             .expect("poll off-host accept")
             .expect("off-host v6 child");
         assert_eq!(
-            ext_child.meta_snapshot().v6_egress_route,
+            ext_child.v6_egress_route_snapshot(),
             Some((va, vb_snap.mac.0))
         );
 
@@ -32245,6 +34307,7 @@ mod tests {
             urgent_ptr: 0,
         };
         let mut committed = false;
+        let mut ct_handshake_committed = false;
         let _ = table.process_tcp_syn_cookie_ack(
             ns,
             Ipv4Addr::LOCALHOST,
@@ -32252,6 +34315,8 @@ mod tests {
             &cookie_ack,
             &[],
             &mut committed,
+            &mut ct_handshake_committed,
+            crate::conntrack::CtIngressBinding::UnboundForTest,
         );
         assert!(committed, "SYN-cookie ACK must commit child");
         assert_eq!(test_get_half_open_count(), GLOBAL_MAX_HALF_OPEN);
@@ -32723,28 +34788,40 @@ mod tests {
         let ll_a = crate::stack::resolve_ipv6_link_local_for_if(ns.0, if_a).expect("ll_a");
         let ll_b = crate::stack::resolve_ipv6_link_local_for_if(ns.0, if_b).expect("ll_b");
         assert_ne!(ll_a, ll_b);
-        assert!(table.is_valid_ipv6_src_for_send(
-            &ds_sock,
-            crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
-            Some(if_a),
-            None,
-            ll_a,
-        ));
-        assert!(!table.is_valid_ipv6_src_for_send(
-            &ds_sock,
-            crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
-            Some(if_a),
-            None,
-            ll_b,
-        ));
+        assert_eq!(
+            table.is_valid_ipv6_src_for_send(
+                &ds_sock,
+                crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
+                Some(if_a),
+                false,
+                None,
+                ll_a,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            table.is_valid_ipv6_src_for_send(
+                &ds_sock,
+                crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
+                Some(if_a),
+                false,
+                None,
+                ll_b,
+            ),
+            Ok(false)
+        );
         // RFC 3542 §6.6: loopback source `::1` is rejected when paired with a non-loopback interface.
-        assert!(!table.is_valid_ipv6_src_for_send(
-            &ds_sock,
-            crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
-            None,
-            Some(if_a),
-            crate::ipv6::Ipv6Addr::LOOPBACK,
-        ));
+        assert_eq!(
+            table.is_valid_ipv6_src_for_send(
+                &ds_sock,
+                crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
+                None,
+                false,
+                Some(if_a),
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+            ),
+            Ok(false)
+        );
 
         // 3) Connecting a fresh dual-stack UDPv6 socket to a native IPv6 link-local peer
         //    must NOT accept unrelated IPv4 datagrams in IPv4 UDP lookup.
@@ -32949,5 +35026,4450 @@ mod tests {
             "namespace denial must roll back per-socket challenge-ACK cooldown"
         );
         table.close(victim.id);
+    }
+
+    #[cfg(feature = "conntrack")]
+    #[test]
+    fn tracked_handshake_pinning_synack_settlement_and_rollback_invariants() {
+        use crate::conntrack::{
+            conntrack_table, CtEgressResult, CtIngressBinding, CtProtoState, FlowKey, L4Meta,
+            TcpCtState, GLOBAL_CONNTRACK_TEST_LOCK,
+        };
+        const IPPROTO_TCP: u8 = 6;
+
+        let _ct_serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _counter_serial = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let _ = security::rng::init_global();
+
+        let ns = NamespaceId(70_501);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let ct = conntrack_table();
+        let _ = ct.drain_ns(ns.0);
+
+        let table = SocketTable::new();
+        let listener = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create listener");
+        let server_ip = Ipv4Addr::new(10, 50, 1, 1);
+        let client_ip = Ipv4Addr::new(10, 50, 1, 2);
+        let server_port = 18_501u16;
+        table
+            .bind_tcp(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                server_ip,
+                Some(server_port),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind listener");
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen");
+
+        // --- Subcase 1 (A1): Passive SYN-ACK finalized in conntrack, paused
+        // BEFORE `TcpReplyBinding::commit`, while concurrent final ACK completes
+        // via tracked incarnation; delayed `op.commit()` reconciles cleanly. ---
+        let p1 = 48_501u16;
+        let (ct_key1, _) =
+            FlowKey::from_packet(ns.0, IPPROTO_TCP, client_ip, server_ip, p1, server_port);
+        let syn_meta = L4Meta::new(TCP_FLAG_SYN, 0);
+        let syn_ack_meta = L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0);
+        let (_, inc1) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            p1,
+            server_port,
+            &syn_meta,
+            1_000,
+        );
+        let inc1 = inc1.expect("SYN must create tracked conntrack incarnation");
+
+        let syn1 = TcpHeader {
+            src_port: p1,
+            dst_port: server_port,
+            seq_num: 10_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut reply_binding1 = None;
+        let mut hs_committed = false;
+        let mut ct_hs_committed = false;
+        let mut ingress_closed = None;
+        let syn_ack1_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &syn1,
+                &[],
+                &TcpOptions::default(),
+                &mut reply_binding1,
+                &mut hs_committed,
+                &mut ingress_closed,
+                &mut ct_hs_committed,
+                CtIngressBinding::Tracked(Some(inc1)),
+            )
+            .expect("passive SYN must emit SYN-ACK");
+        let syn_ack1 = crate::tcp::parse_tcp_header(&syn_ack1_raw).expect("parse SYN-ACK");
+        let binding1 = reply_binding1.expect("passive SYN-ACK must bind reply token");
+
+        // Finalize conntrack SYN-ACK (`queue()` succeeded), and inside
+        // `commit_owner()` deliver the peer's final ACK BEFORE `op.commit()`.
+        let ack1 = TcpHeader {
+            src_port: p1,
+            dst_port: server_port,
+            seq_num: 10_001,
+            ack_num: syn_ack1.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        // Production ordering (`stack.rs`): acquire `TcpReplyOperation` BEFORE
+        // `update_on_egress_transaction_with_hooks`, publish `queue_marker`
+        // strictly in `on_settled_live` under finalized non-drained conntrack
+        // entry lock, and inside `commit_owner()` deliver the peer's final ACK
+        // BEFORE `op.commit(&syn_ack1, ...)`.
+        let mut op = table
+            .lock_tcp_reply_operation(&binding1, &syn_ack1)
+            .expect("lock passive SYN-ACK operation");
+        let queue_marker1 = op.queue_marker();
+        let mut ack_ct_committed = false;
+        let mut ack_hs_committed = false;
+        let egress_res = ct.update_on_egress_transaction_with_hooks(
+            ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            server_port,
+            p1,
+            &syn_ack_meta,
+            1_001,
+            None,
+            || Ok::<(), ()>(()),
+            || queue_marker1.mark_queued(1_001),
+            || {
+                // Missing incarnation (`Tracked(None)`) must fail closed.
+                let mut tmp_rb = None;
+                let mut tmp_hs = false;
+                let mut tmp_ct = false;
+                let mut tmp_closed = None;
+                let _ = table.process_tcp_segment_with_ct_binding(
+                    ns,
+                    client_ip,
+                    server_ip,
+                    &ack1,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut tmp_rb,
+                    &mut tmp_hs,
+                    &mut tmp_closed,
+                    &mut tmp_ct,
+                    CtIngressBinding::Tracked(None),
+                );
+                assert!(!tmp_hs);
+                assert!(!tmp_ct);
+                assert!(listener.pop_accept_ready().is_none());
+
+                // Wrong/stale incarnation must fail closed.
+                let bogus_inc =
+                    core::num::NonZeroU64::new(inc1.get().wrapping_add(999_999)).unwrap();
+                let _ = table.process_tcp_segment_with_ct_binding(
+                    ns,
+                    client_ip,
+                    server_ip,
+                    &ack1,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut tmp_rb,
+                    &mut tmp_hs,
+                    &mut tmp_closed,
+                    &mut tmp_ct,
+                    CtIngressBinding::Tracked(Some(bogus_inc)),
+                );
+                assert!(!tmp_hs);
+                assert!(!tmp_ct);
+                assert!(listener.pop_accept_ready().is_none());
+
+                // R2-A5: Even if a retransmitted SYN arrives before `op.commit()`,
+                // `reconcile_queued_reply_locked` already bound `queued_token`
+                // to the original queued SYN-ACK so `op.commit()` still matches
+                // its exact token cleanly.
+                let _ = table.process_tcp_segment_with_ct_binding(
+                    ns,
+                    client_ip,
+                    server_ip,
+                    &syn1,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut tmp_rb,
+                    &mut tmp_hs,
+                    &mut tmp_closed,
+                    &mut tmp_ct,
+                    CtIngressBinding::Tracked(Some(inc1)),
+                );
+
+                // Real observed incarnation completes handshake BEFORE `op.commit()`!
+                let _ = table.process_tcp_segment_with_ct_binding(
+                    ns,
+                    client_ip,
+                    server_ip,
+                    &ack1,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut tmp_rb,
+                    &mut ack_hs_committed,
+                    &mut tmp_closed,
+                    &mut ack_ct_committed,
+                    CtIngressBinding::Tracked(Some(inc1)),
+                );
+                // Now delayed owner commit runs and MUST reconcile cleanly (`true`).
+                op.commit(&syn_ack1, 1_001)
+            },
+        );
+        drop(op);
+        assert!(matches!(egress_res, CtEgressResult::Committed(_)));
+        assert!(ack_hs_committed);
+        assert!(ack_ct_committed);
+        let child1 = listener
+            .pop_accept_ready()
+            .expect("concurrent final ACK before commit_owner must publish child");
+        assert_eq!(
+            ct.lookup(&ct_key1).unwrap().state,
+            CtProtoState::Tcp(TcpCtState::Established)
+        );
+        table.close(child1.id);
+
+        // --- Subcase 1b (B2-1): Cookie-to-stateful crossover cannot tear down
+        // an unconfirmed stateful child whose SYN-ACK has NOT crossed `queue()`. ---
+        let p1b = 48_511u16;
+        let (_, inc1b) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            p1b,
+            server_port,
+            &syn_meta,
+            1_050,
+        );
+        let inc1b = inc1b.unwrap();
+        // Simulate an earlier stateless cookie SYN-ACK having advanced conntrack
+        // to `SynRecv + SynAckQueued`.
+        assert!(matches!(
+            ct.update_on_egress_transaction(
+                ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                server_port,
+                p1b,
+                &syn_ack_meta,
+                1_051,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        // Now a stateful child is created for the same 4-tuple, but its own
+        // SYN-ACK has NOT been queued (`queued_reply_token == 0`).
+        let syn1b = TcpHeader {
+            src_port: p1b,
+            dst_port: server_port,
+            seq_num: 11_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut rb1b = None;
+        let mut hs1b = false;
+        let mut ct1b = false;
+        let mut closed1b = None;
+        let syn_ack1b_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &syn1b,
+                &[],
+                &TcpOptions::default(),
+                &mut rb1b,
+                &mut hs1b,
+                &mut closed1b,
+                &mut ct1b,
+                CtIngressBinding::Tracked(Some(inc1b)),
+            )
+            .expect("stateful SYN-ACK");
+        let syn_ack1b = crate::tcp::parse_tcp_header(&syn_ack1b_raw).expect("parse SYN-ACK");
+        // An earlier cookie ACK with a DIFFERENT ack_num arrives BEFORE the
+        // stateful child's SYN-ACK is queued: MUST NOT tear down or RST the child!
+        let stale_cookie_ack = TcpHeader {
+            src_port: p1b,
+            dst_port: server_port,
+            seq_num: 11_001,
+            ack_num: syn_ack1b.seq_num.wrapping_add(12_345),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let rst_resp = table.process_tcp_segment_with_ct_binding(
+            ns,
+            client_ip,
+            server_ip,
+            &stale_cookie_ack,
+            &[],
+            &TcpOptions::default(),
+            &mut rb1b,
+            &mut hs1b,
+            &mut closed1b,
+            &mut ct1b,
+            CtIngressBinding::Tracked(Some(inc1b)),
+        );
+        assert!(
+            rst_resp.is_none(),
+            "cookie crossover ACK must not RST unconfirmed stateful child"
+        );
+        assert!(!hs1b && !ct1b);
+        let child1b = table
+            .lookup_tcp_conn(ns, server_ip, server_port, client_ip, p1b)
+            .expect("unconfirmed stateful child must remain intact");
+        assert_eq!(
+            child1b.tcp.lock().as_ref().unwrap().control.state,
+            TcpState::SynReceived
+        );
+        let syn_key_1b = tcp_map_key_from_parts(ns, server_ip, server_port, client_ip, p1b);
+        let _ = listener
+            .listen
+            .lock()
+            .as_mut()
+            .unwrap()
+            .take_syn(&syn_key_1b, &table);
+        table.close(child1b.id);
+
+        // --- Subcase 2 (B-MAJOR 1 + C-MAJOR 2): Tracked SYN-cookie publication
+        // with valid incarnation succeeds, and failed pin commit (concurrent
+        // validated RST) rolls back socket/ns/active_conn accounting cleanly. ---
+        let p2 = 48_502u16;
+        let (ct_key2, _) =
+            FlowKey::from_packet(ns.0, IPPROTO_TCP, client_ip, server_ip, p2, server_port);
+        let (_, inc2) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            p2,
+            server_port,
+            &syn_meta,
+            1_100,
+        );
+        let inc2 = inc2.unwrap();
+        assert!(matches!(
+            ct.update_on_egress_transaction(
+                ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                server_port,
+                p2,
+                &syn_ack_meta,
+                1_101,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        // Exhaust half-open slots to force stateless SYN-cookie path.
+        assert_eq!(test_get_half_open_count(), 0);
+        for _ in 0..GLOBAL_MAX_HALF_OPEN {
+            assert!(try_inc_half_open());
+        }
+        let syn2 = TcpHeader {
+            src_port: p2,
+            dst_port: server_port,
+            seq_num: 20_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut rb2 = None;
+        let mut hs2 = false;
+        let mut ct2 = false;
+        let mut closed2 = None;
+        let cookie_syn_ack_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &syn2,
+                &[],
+                &TcpOptions::default(),
+                &mut rb2,
+                &mut hs2,
+                &mut closed2,
+                &mut ct2,
+                CtIngressBinding::Tracked(Some(inc2)),
+            )
+            .expect("cookie SYN-ACK");
+        let cookie_syn_ack =
+            crate::tcp::parse_tcp_header(&cookie_syn_ack_raw).expect("parse cookie SYN-ACK");
+        let cookie_ack = TcpHeader {
+            src_port: p2,
+            dst_port: server_port,
+            seq_num: 20_001,
+            ack_num: cookie_syn_ack.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let active_before = test_get_active_conn_count();
+        // Missing incarnation fails closed with zero accounting leak.
+        let _ = table.process_tcp_segment_with_ct_binding(
+            ns,
+            client_ip,
+            server_ip,
+            &cookie_ack,
+            &[],
+            &TcpOptions::default(),
+            &mut rb2,
+            &mut hs2,
+            &mut closed2,
+            &mut ct2,
+            CtIngressBinding::Tracked(None),
+        );
+        assert!(!hs2 && !ct2);
+        assert_eq!(test_get_active_conn_count(), active_before);
+        assert!(listener.pop_accept_ready().is_none());
+
+        // Real observed incarnation publishes cookie child & commits conntrack.
+        let _ = table.process_tcp_segment_with_ct_binding(
+            ns,
+            client_ip,
+            server_ip,
+            &cookie_ack,
+            &[],
+            &TcpOptions::default(),
+            &mut rb2,
+            &mut hs2,
+            &mut closed2,
+            &mut ct2,
+            CtIngressBinding::Tracked(Some(inc2)),
+        );
+        assert!(hs2 && ct2);
+        assert_eq!(
+            ct.lookup(&ct_key2).unwrap().state,
+            CtProtoState::Tcp(TcpCtState::Established)
+        );
+        let child2 = listener.pop_accept_ready().expect("cookie child accepted");
+        // Verify direct rollback helper via `publish_cookie_in` when pin commit
+        // fails (simulated by deferred RST arriving on a pinned entry):
+        let p3 = 48_503u16;
+        let (ct_key3, _) =
+            FlowKey::from_packet(ns.0, IPPROTO_TCP, client_ip, server_ip, p3, server_port);
+        let (_, inc3) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            p3,
+            server_port,
+            &syn_meta,
+            1_200,
+        );
+        let inc3 = inc3.unwrap();
+        assert!(matches!(
+            ct.update_on_egress_transaction(
+                ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                server_port,
+                p3,
+                &syn_ack_meta,
+                1_201,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let pin3 = ct
+            .begin_tcp_ingress_handshake_commit(ns.0, client_ip, server_ip, p3, server_port, inc3)
+            .expect("pin3");
+        // Validated RST arrives while pin3 is held -> pin3.commit() fails closed.
+        assert!(ct.commit_tcp_ingress_reset_for_incarnation(
+            ns.0,
+            client_ip,
+            server_ip,
+            p3,
+            server_port,
+            inc3,
+        ));
+        let active_pre_rb = test_get_active_conn_count();
+        let sockets_pre_rb = table.sockets.read().len();
+        let tcp_conns_pre_rb = table.tcp_conns.lock().len();
+        let next_id_pre_rb = table.next_socket_id.load(Ordering::Relaxed);
+        let ns_count_pre_rb = table
+            .per_ns_counts
+            .lock()
+            .get(&ns)
+            .map(|c| c.count)
+            .unwrap_or(0);
+        let ns_conn_pre_rb = table
+            .per_ns_conn_counts
+            .lock()
+            .get(&ns)
+            .copied()
+            .unwrap_or(0);
+        let rb_child = SocketState::try_new_arc(
+            0,
+            listener.domain,
+            listener.ty,
+            listener.proto,
+            listener.label,
+            ns,
+        )
+        .expect("alloc rollback child");
+        let mut rb_ct_committed = false;
+        let key3 = tcp_map_key_from_parts(ns, server_ip, server_port, client_ip, p3);
+        let outcome3 = table.try_publish_cookie_child_with_ct_pin(
+            &listener,
+            key3,
+            rb_child,
+            Some(pin3),
+            &mut rb_ct_committed,
+        );
+        assert_eq!(outcome3, PublishCookieOutcome::Rejected);
+        assert!(!rb_ct_committed);
+        assert_eq!(test_get_active_conn_count(), active_pre_rb);
+        assert_eq!(table.sockets.read().len(), sockets_pre_rb);
+        assert_eq!(table.tcp_conns.lock().len(), tcp_conns_pre_rb);
+        assert_eq!(table.next_socket_id.load(Ordering::Relaxed), next_id_pre_rb);
+        assert_eq!(
+            table
+                .per_ns_counts
+                .lock()
+                .get(&ns)
+                .map(|c| c.count)
+                .unwrap_or(0),
+            ns_count_pre_rb
+        );
+        assert_eq!(
+            table
+                .per_ns_conn_counts
+                .lock()
+                .get(&ns)
+                .copied()
+                .unwrap_or(0),
+            ns_conn_pre_rb
+        );
+        assert!(listener.pop_accept_ready().is_none());
+        assert_eq!(
+            ct.lookup(&ct_key3).unwrap().state,
+            CtProtoState::Tcp(TcpCtState::Close)
+        );
+
+        for _ in 0..GLOBAL_MAX_HALF_OPEN {
+            dec_half_open();
+        }
+        table.close(child2.id);
+
+        // --- Subcase 3 (C-MINOR 1): Real RFC 5961-valid RST through
+        // `process_tcp_segment_with_ct_binding` with stale incarnation and
+        // `Tracked(None)` retires the socket while preserving the replacement
+        // conntrack incarnation. ---
+        for (idx, use_none) in [false, true].into_iter().enumerate() {
+            let p4 = 48_504u16 + idx as u16;
+            let rst_sock = table
+                .create_tcp_socket(test_label(), ns)
+                .expect("create RST target socket");
+            let mut rst_tcb =
+                TcpControlBlock::new_client(server_ip, server_port, client_ip, p4, 30_000);
+            rst_tcb.state = TcpState::Established;
+            rst_tcb.rcv_nxt = 40_001;
+            rst_tcb.snd_nxt = 30_001;
+            rst_tcb.snd_una = 30_001;
+            rst_sock.bind_local(server_ip, server_port);
+            rst_sock.set_remote(client_ip, p4);
+            rst_sock.attach_tcp(rst_tcb).expect("attach RST TCB");
+            let rst_key = tcp_map_key_from_parts(ns, server_ip, server_port, client_ip, p4);
+            assert!(table
+                .tcp_conns
+                .lock()
+                .try_insert(rst_key, Arc::downgrade(&rst_sock))
+                .is_ok());
+
+            let (_, old_inc) = ct.update_on_packet_with_incarnation(
+                ns.0,
+                IPPROTO_TCP,
+                client_ip,
+                server_ip,
+                p4,
+                server_port,
+                &syn_meta,
+                1_300,
+            );
+            let old_inc = old_inc.unwrap();
+            let (ct_key4, _) =
+                FlowKey::from_packet(ns.0, IPPROTO_TCP, client_ip, server_ip, p4, server_port);
+            assert!(ct.remove(&ct_key4));
+            let (_, new_inc) = ct.update_on_packet_with_incarnation(
+                ns.0,
+                IPPROTO_TCP,
+                client_ip,
+                server_ip,
+                p4,
+                server_port,
+                &syn_meta,
+                1_301,
+            );
+            let new_inc = new_inc.unwrap();
+            assert_ne!(old_inc, new_inc);
+
+            let valid_rst = TcpHeader {
+                src_port: p4,
+                dst_port: server_port,
+                seq_num: 40_001,
+                ack_num: 0,
+                data_offset: 5,
+                reserved: 0,
+                flags: TCP_FLAG_RST,
+                window: 0,
+                checksum: 0,
+                urgent_ptr: 0,
+            };
+            let mut r_rb = None;
+            let mut r_hs = false;
+            let mut r_ct = false;
+            let mut r_closed = None;
+            let binding = if use_none {
+                CtIngressBinding::Tracked(None)
+            } else {
+                CtIngressBinding::Tracked(Some(old_inc))
+            };
+            let _ = table.process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &valid_rst,
+                &[],
+                &TcpOptions::default(),
+                &mut r_rb,
+                &mut r_hs,
+                &mut r_closed,
+                &mut r_ct,
+                binding,
+            );
+            assert!(
+                rst_sock
+                    .tcp
+                    .lock()
+                    .as_ref()
+                    .is_none_or(|t| t.control.state == TcpState::Closed),
+                "validated RST must retire socket TCB"
+            );
+            assert!(table
+                .lookup_tcp_conn(ns, server_ip, server_port, client_ip, p4)
+                .is_none());
+            let replacement = ct.lookup(&ct_key4).unwrap();
+            assert_eq!(replacement.incarnation(), new_inc);
+            assert_eq!(replacement.state, CtProtoState::Tcp(TcpCtState::SynSent));
+            table.close(rst_sock.id);
+        }
+
+        // --- Subcase 4 (R2-A1): Simultaneous-open crossing SYN-ACK arriving
+        // BEFORE the simultaneous-open SYN-ACK's `op.commit()` reconciles
+        // `SynSent -> SynReceived` inline and completes BOTH socket and
+        // conntrack to `Established + Complete`. ---
+        let p5 = 48_506u16;
+        let sim_sock = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create simultaneous-open socket");
+        let sim_iss = 50_000u32;
+        let sim_irs = 60_000u32;
+        let mut sim_tcb =
+            TcpControlBlock::new_client(server_ip, p5, client_ip, server_port, sim_iss);
+        sim_tcb.state = TcpState::SynSent;
+        sim_tcb.snd_nxt = sim_iss.wrapping_add(1);
+        sim_tcb.snd_una = sim_iss;
+        sim_sock.bind_local(server_ip, p5);
+        sim_sock.set_remote(client_ip, server_port);
+        sim_sock.attach_tcp(sim_tcb).expect("attach sim TCB");
+        let sim_key = tcp_map_key_from_parts(ns, server_ip, p5, client_ip, server_port);
+        assert!(table
+            .tcp_conns
+            .lock()
+            .try_insert(sim_key, Arc::downgrade(&sim_sock))
+            .is_ok());
+
+        // 1. Outbound active SYN committed in conntrack.
+        assert!(matches!(
+            ct.update_on_egress_transaction(
+                ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                p5,
+                server_port,
+                &syn_meta,
+                1_400,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        // 2. Peer bare SYN arrives -> socket stages `pending_handshake` targeting
+        //    `SynReceived` and emits simultaneous-open SYN-ACK reply binding.
+        let (_, sim_inc) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            server_port,
+            p5,
+            &syn_meta,
+            1_401,
+        );
+        let sim_inc = sim_inc.unwrap();
+        let peer_sim_syn = TcpHeader {
+            src_port: server_port,
+            dst_port: p5,
+            seq_num: sim_irs,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut sim_rb = None;
+        let mut sim_hs = false;
+        let mut sim_ct = false;
+        let mut sim_closed = None;
+        let sim_synack_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &peer_sim_syn,
+                &[],
+                &TcpOptions::default(),
+                &mut sim_rb,
+                &mut sim_hs,
+                &mut sim_closed,
+                &mut sim_ct,
+                CtIngressBinding::Tracked(Some(sim_inc)),
+            )
+            .expect("simultaneous open must emit SYN-ACK");
+        let sim_synack = crate::tcp::parse_tcp_header(&sim_synack_raw).expect("parse sim SYN-ACK");
+        let sim_binding = sim_rb.expect("sim SYN-ACK must carry reply binding");
+        let mut sim_op = table
+            .lock_tcp_reply_operation(&sim_binding, &sim_synack)
+            .expect("lock sim SYN-ACK op");
+        let sim_marker = sim_op.queue_marker();
+
+        // 3. Simultaneous-open SYN-ACK crosses `queue()` -> conntrack finalizes
+        //    `SynRecv + SynAckQueued`; BEFORE `sim_op.commit()` runs, peer's
+        //    crossing SYN-ACK arrives on CPU 1!
+        let crossing_synack = TcpHeader {
+            src_port: server_port,
+            dst_port: p5,
+            seq_num: sim_irs,
+            ack_num: sim_iss.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut cross_hs = false;
+        let mut cross_ct = false;
+        let sim_egress = ct.update_on_egress_transaction_with_hooks(
+            ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            p5,
+            server_port,
+            &syn_ack_meta,
+            1_402,
+            None,
+            || Ok::<(), ()>(()),
+            || sim_marker.mark_queued(1_402),
+            || {
+                let mut tmp_rb = None;
+                let mut tmp_closed = None;
+                let _ = table.process_tcp_segment_with_ct_binding(
+                    ns,
+                    client_ip,
+                    server_ip,
+                    &crossing_synack,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut tmp_rb,
+                    &mut cross_hs,
+                    &mut tmp_closed,
+                    &mut cross_ct,
+                    CtIngressBinding::Tracked(Some(sim_inc)),
+                );
+                // Delayed sim_op.commit() must reconcile cleanly (`true`).
+                sim_op.commit(&sim_synack, 1_402)
+            },
+        );
+        drop(sim_op);
+        assert!(matches!(sim_egress, CtEgressResult::Committed(_)));
+        assert!(cross_hs && cross_ct);
+        assert_eq!(
+            sim_sock.tcp.lock().as_ref().unwrap().control.state,
+            TcpState::Established
+        );
+        let (ct_key5, _) =
+            FlowKey::from_packet(ns.0, IPPROTO_TCP, client_ip, server_ip, server_port, p5);
+        assert_eq!(
+            ct.lookup(&ct_key5).unwrap().state,
+            CtProtoState::Tcp(TcpCtState::Established)
+        );
+        assert!(ct.tcp_close_token(&ct_key5).is_some());
+        table.close(sim_sock.id);
+
+        // --- Subcase 5 (C-MAJOR + B2-2): Real TFO early publication,
+        // detachment, retransmitted SYN-ACK reconciliation, AND early-published
+        // still-queued TFO child failed-commit rollback. ---
+        listener.set_tcp_fastopen_qlen(4);
+        let peer_key = crate::tcp::tfo_peer_key_v4(client_ip);
+        let tfo_cookie =
+            crate::tcp::generate_tfo_cookie(ns.0, peer_key).expect("generate TFO cookie");
+        let mut tfo_cookie16 = [0u8; 16];
+        tfo_cookie16[..8].copy_from_slice(&tfo_cookie);
+        let tfo_opts = TcpOptions {
+            fastopen: Some((tfo_cookie16, 8)),
+            ..TcpOptions::default()
+        };
+
+        // 5a (C-MAJOR): Detached TFO child receives retransmitted SYN, queues
+        // bound retry SYN-ACK, and peer's final ACK completes BEFORE delayed
+        // retry `op.commit()` -> reconciles cleanly (`Committed`), half_open == 0!
+        let p6 = 48_507u16;
+        let (_, tfo_inc) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            p6,
+            server_port,
+            &L4Meta::new(TCP_FLAG_SYN, 5),
+            1_500,
+        );
+        let tfo_inc = tfo_inc.unwrap();
+        let tfo_syn = TcpHeader {
+            src_port: p6,
+            dst_port: server_port,
+            seq_num: 80_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut tfo_rb = None;
+        let mut tfo_hs = false;
+        let mut tfo_ct = false;
+        let mut tfo_closed = None;
+        let tfo_sa_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &tfo_syn,
+                b"hello",
+                &tfo_opts,
+                &mut tfo_rb,
+                &mut tfo_hs,
+                &mut tfo_closed,
+                &mut tfo_ct,
+                CtIngressBinding::Tracked(Some(tfo_inc)),
+            )
+            .expect("TFO SYN-ACK");
+        let tfo_sa = crate::tcp::parse_tcp_header(&tfo_sa_raw).expect("parse TFO SYN-ACK");
+        let tfo_b = tfo_rb.expect("TFO SYN-ACK binding");
+        assert!(matches!(
+            ct.update_on_egress_transaction_with_commit(
+                ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                server_port,
+                p6,
+                &syn_ack_meta,
+                1_501,
+                || Ok::<(), ()>(()),
+                || table
+                    .lock_tcp_reply_operation(&tfo_b, &tfo_sa)
+                    .expect("lock TFO SYN-ACK")
+                    .commit(&tfo_sa, 1_501),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        // Real userspace early accept (`poll_accept_ready`) detaches the TFO
+        // child from listener `syn_queue`.
+        let tfo_child = table
+            .poll_accept_ready(&listener)
+            .expect("poll accept ready")
+            .expect("early TFO child published to accept_queue");
+        assert!(
+            tfo_child
+                .tcp
+                .lock()
+                .as_ref()
+                .unwrap()
+                .control
+                .tfo_detached_from_listener
+        );
+        // Retransmitted SYN generates a fresh bound retry SYN-ACK token.
+        let mut retry_rb = None;
+        let retry_sa_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &tfo_syn,
+                &[],
+                &TcpOptions::default(),
+                &mut retry_rb,
+                &mut tfo_hs,
+                &mut tfo_closed,
+                &mut tfo_ct,
+                CtIngressBinding::Tracked(Some(tfo_inc)),
+            )
+            .expect("detached TFO retry SYN-ACK");
+        let retry_sa = crate::tcp::parse_tcp_header(&retry_sa_raw).expect("parse retry SYN-ACK");
+        let retry_b = retry_rb.expect("retry SYN-ACK binding");
+        let mut retry_op = table
+            .lock_tcp_reply_operation(&retry_b, &retry_sa)
+            .expect("lock retry SYN-ACK op");
+        let retry_marker = retry_op.queue_marker();
+        let tfo_ack = TcpHeader {
+            src_port: p6,
+            dst_port: server_port,
+            seq_num: 80_006,
+            ack_num: tfo_sa.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut det_hs = false;
+        let mut det_ct = false;
+        let retry_res = ct.update_on_egress_transaction_with_hooks(
+            ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            server_port,
+            p6,
+            &syn_ack_meta,
+            1_502,
+            None,
+            || Ok::<(), ()>(()),
+            || retry_marker.mark_queued(1_502),
+            || {
+                let mut tmp_rb = None;
+                let mut tmp_closed = None;
+                let _ = table.process_tcp_segment_with_ct_binding(
+                    ns,
+                    client_ip,
+                    server_ip,
+                    &tfo_ack,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut tmp_rb,
+                    &mut det_hs,
+                    &mut tmp_closed,
+                    &mut det_ct,
+                    CtIngressBinding::Tracked(Some(tfo_inc)),
+                );
+                retry_op.commit(&retry_sa, 1_502)
+            },
+        );
+        drop(retry_op);
+        assert!(matches!(retry_res, CtEgressResult::Committed(_)));
+        assert!(det_hs && det_ct);
+        assert_eq!(
+            tfo_child.tcp.lock().as_ref().unwrap().control.state,
+            TcpState::Established
+        );
+        assert_eq!(test_get_half_open_count(), 0);
+        table.close(tfo_child.id);
+
+        // 5b (B2-2): Early-published TFO child still sitting on accept_queue
+        // (not yet accepted by userspace) whose pin commit fails due to
+        // deferred RST/drain MUST be removed from accept_queue cleanly.
+        let p6b = 48_508u16;
+        let (_, tfo_inc_b) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            p6b,
+            server_port,
+            &L4Meta::new(TCP_FLAG_SYN, 4),
+            1_600,
+        );
+        let tfo_inc_b = tfo_inc_b.unwrap();
+        let tfo_syn_b = TcpHeader {
+            src_port: p6b,
+            dst_port: server_port,
+            seq_num: 90_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut tfo_rb_b = None;
+        let tfo_sa_b_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &tfo_syn_b,
+                b"test",
+                &tfo_opts,
+                &mut tfo_rb_b,
+                &mut tfo_hs,
+                &mut tfo_closed,
+                &mut tfo_ct,
+                CtIngressBinding::Tracked(Some(tfo_inc_b)),
+            )
+            .expect("TFO B SYN-ACK");
+        let tfo_sa_b = crate::tcp::parse_tcp_header(&tfo_sa_b_raw).expect("parse TFO B SYN-ACK");
+        let tfo_b_b = tfo_rb_b.expect("TFO B binding");
+        assert!(matches!(
+            ct.update_on_egress_transaction_with_commit(
+                ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                server_port,
+                p6b,
+                &syn_ack_meta,
+                1_601,
+                || Ok::<(), ()>(()),
+                || table
+                    .lock_tcp_reply_operation(&tfo_b_b, &tfo_sa_b)
+                    .expect("lock TFO B SYN-ACK")
+                    .commit(&tfo_sa_b, 1_601),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        // Child is on accept_queue (`tfo_accepted_early == true`), NOT popped yet!
+        assert_eq!(
+            listener.listen.lock().as_ref().unwrap().accept_queue.len(),
+            1
+        );
+        let queued_tfo_sock = table
+            .lookup_tcp_conn(ns, server_ip, server_port, client_ip, p6b)
+            .expect("queued TFO child registered");
+        let pin_b = ct
+            .begin_tcp_ingress_handshake_commit(
+                ns.0,
+                client_ip,
+                server_ip,
+                p6b,
+                server_port,
+                tfo_inc_b,
+            )
+            .expect("pin_b");
+        assert!(ct.commit_tcp_ingress_reset_for_incarnation(
+            ns.0,
+            client_ip,
+            server_ip,
+            p6b,
+            server_port,
+            tfo_inc_b,
+        ));
+        let tfo_ack_b = TcpHeader {
+            src_port: p6b,
+            dst_port: server_port,
+            seq_num: 90_005,
+            ack_num: tfo_sa_b.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let syn_key_b = tcp_map_key_from_parts(ns, server_ip, server_port, client_ip, p6b);
+        let mut pin_b_opt = Some(pin_b);
+        let mut rb_fail_b = None;
+        let mut hs_fail_b = false;
+        let mut ct_fail_b = false;
+        let _ = table.process_passive_final_ack(
+            &queued_tfo_sock,
+            ns,
+            client_ip,
+            server_ip,
+            &tfo_ack_b,
+            &[],
+            &TcpOptions::default(),
+            syn_key_b,
+            &mut rb_fail_b,
+            &mut hs_fail_b,
+            &mut pin_b_opt,
+            &mut ct_fail_b,
+        );
+        assert!(!hs_fail_b && !ct_fail_b);
+        assert_eq!(
+            listener.listen.lock().as_ref().unwrap().accept_queue.len(),
+            0,
+            "failed commit on early-published TFO child must remove it from accept_queue"
+        );
+        assert!(listener.pop_accept_ready().is_none());
+
+        // --- Subcase 6 (R2-A2): Active-open initial SYN (`Closed -> SynSent`)
+        // and final ACK (`SynSent -> Established`) reconcile inline when peer
+        // RST or first data segment arrives BEFORE `op.commit()`. ---
+        // 6a: Initial active SYN queued -> peer RST arrives before `op.commit()`.
+        let p7 = 48_509u16;
+        let act_rst_sock = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create active RST socket");
+        let act_iss = 100_000u32;
+        let mut act_tcb =
+            TcpControlBlock::new_client(server_ip, p7, client_ip, server_port, act_iss);
+        act_tcb.state = TcpState::Closed;
+        act_tcb.active_open_pending = true;
+        act_tcb.snd_nxt = act_iss.wrapping_add(1);
+        act_tcb.snd_una = act_iss;
+        let act_tok = next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).unwrap();
+        act_tcb.pending_reply_token = Some(act_tok);
+        act_rst_sock.bind_local(server_ip, p7);
+        act_rst_sock.set_remote(client_ip, server_port);
+        act_rst_sock.attach_tcp(act_tcb).expect("attach active TCB");
+        let act_key = tcp_map_key_from_parts(ns, server_ip, p7, client_ip, server_port);
+        assert!(table
+            .tcp_conns
+            .lock()
+            .try_insert(act_key, Arc::downgrade(&act_rst_sock))
+            .is_ok());
+        let act_binding = table.bind_tcp_reply(&act_rst_sock, act_tok);
+        let act_syn_hdr = TcpHeader {
+            src_port: p7,
+            dst_port: server_port,
+            seq_num: act_iss,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut act_op = table
+            .lock_tcp_reply_operation(&act_binding, &act_syn_hdr)
+            .expect("lock active SYN op");
+        let act_marker = act_op.queue_marker();
+        let peer_refusal_rst = TcpHeader {
+            src_port: server_port,
+            dst_port: p7,
+            seq_num: 0,
+            ack_num: act_iss.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_RST | TCP_FLAG_ACK,
+            window: 0,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let (act_ct_key, _) =
+            FlowKey::from_packet(ns.0, IPPROTO_TCP, server_ip, client_ip, p7, server_port);
+        let act_res = ct.update_on_egress_transaction_with_hooks(
+            ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            p7,
+            server_port,
+            &syn_meta,
+            1_700,
+            None,
+            || Ok::<(), ()>(()),
+            || act_marker.mark_queued(1_700),
+            || {
+                let syn_inc = ct
+                    .lookup(&act_ct_key)
+                    .expect("active SYN finalized in conntrack before commit_owner")
+                    .incarnation();
+                let mut tmp_rb = None;
+                let mut tmp_hs = false;
+                let mut tmp_ct = false;
+                let mut tmp_closed = None;
+                let _ = table.process_tcp_segment_with_ct_binding(
+                    ns,
+                    client_ip,
+                    server_ip,
+                    &peer_refusal_rst,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut tmp_rb,
+                    &mut tmp_hs,
+                    &mut tmp_closed,
+                    &mut tmp_ct,
+                    CtIngressBinding::Tracked(Some(syn_inc)),
+                );
+                // Peer RST was accepted (not dropped in Closed!), retired the
+                // socket TCB, and transitioned tracked conntrack to `Close`.
+                assert!(act_rst_sock
+                    .tcp
+                    .lock()
+                    .as_ref()
+                    .is_none_or(
+                        |t| !t.control.active_open_pending && t.control.state == TcpState::Closed
+                    ));
+                assert!(table
+                    .lookup_tcp_conn(ns, server_ip, p7, client_ip, server_port)
+                    .is_none());
+                assert_eq!(
+                    ct.lookup(&act_ct_key).unwrap().state,
+                    CtProtoState::Tcp(TcpCtState::Close)
+                );
+                act_op.commit(&act_syn_hdr, 1_700)
+            },
+        );
+        drop(act_op);
+        assert!(matches!(act_res, CtEgressResult::Committed(_)));
+        table.close(act_rst_sock.id);
+
+        // 6b: Active-open final ACK queued -> peer first data packet arrives
+        // BEFORE `op.commit()` and is delivered inline (not dropped in SynSent!).
+        let p8 = 48_510u16;
+        let act_data_sock = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create active data socket");
+        let d_iss = 110_000u32;
+        let d_irs = 120_000u32;
+        let mut d_tcb = TcpControlBlock::new_client(server_ip, p8, client_ip, server_port, d_iss);
+        d_tcb.state = TcpState::SynSent;
+        d_tcb.snd_nxt = d_iss.wrapping_add(1);
+        d_tcb.snd_una = d_iss;
+        act_data_sock.bind_local(server_ip, p8);
+        act_data_sock.set_remote(client_ip, server_port);
+        act_data_sock.attach_tcp(d_tcb).expect("attach data TCB");
+        let d_key = tcp_map_key_from_parts(ns, server_ip, p8, client_ip, server_port);
+        assert!(table
+            .tcp_conns
+            .lock()
+            .try_insert(d_key, Arc::downgrade(&act_data_sock))
+            .is_ok());
+        assert!(matches!(
+            ct.update_on_egress_transaction(
+                ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                p8,
+                server_port,
+                &syn_meta,
+                1_800,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let (_, d_inc) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            server_port,
+            p8,
+            &syn_ack_meta,
+            1_801,
+        );
+        let d_inc = d_inc.unwrap();
+        let peer_sa = TcpHeader {
+            src_port: server_port,
+            dst_port: p8,
+            seq_num: d_irs,
+            ack_num: d_iss.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut d_rb = None;
+        let mut d_hs = false;
+        let mut d_ct = false;
+        let mut d_closed = None;
+        let final_ack_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &peer_sa,
+                &[],
+                &TcpOptions::default(),
+                &mut d_rb,
+                &mut d_hs,
+                &mut d_closed,
+                &mut d_ct,
+                CtIngressBinding::Tracked(Some(d_inc)),
+            )
+            .expect("active open must emit final ACK");
+        let final_ack_hdr =
+            crate::tcp::parse_tcp_header(&final_ack_raw).expect("parse active final ACK");
+        let d_binding = d_rb.expect("active final ACK binding");
+        let mut d_op = table
+            .lock_tcp_reply_operation(&d_binding, &final_ack_hdr)
+            .expect("lock active final ACK op");
+        let d_marker = d_op.queue_marker();
+        let peer_first_data = TcpHeader {
+            src_port: server_port,
+            dst_port: p8,
+            seq_num: d_irs.wrapping_add(1),
+            ack_num: d_iss.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK | TCP_FLAG_PSH,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let d_res = ct.update_on_egress_transaction_with_hooks(
+            ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            p8,
+            server_port,
+            &L4Meta::new(TCP_FLAG_ACK, 0),
+            1_802,
+            None,
+            || Ok::<(), ()>(()),
+            || d_marker.mark_queued(1_802),
+            || {
+                let mut tmp_rb = None;
+                let mut tmp_hs = false;
+                let mut tmp_ct = false;
+                let mut tmp_closed = None;
+                let _ = table.process_tcp_segment_with_ct_binding(
+                    ns,
+                    client_ip,
+                    server_ip,
+                    &peer_first_data,
+                    b"welcome!",
+                    &TcpOptions::default(),
+                    &mut tmp_rb,
+                    &mut tmp_hs,
+                    &mut tmp_closed,
+                    &mut tmp_ct,
+                    CtIngressBinding::Tracked(Some(d_inc)),
+                );
+                assert_eq!(
+                    act_data_sock.tcp.lock().as_ref().unwrap().control.state,
+                    TcpState::Established
+                );
+                assert_eq!(
+                    act_data_sock
+                        .tcp
+                        .lock()
+                        .as_ref()
+                        .unwrap()
+                        .control
+                        .recv_buffer
+                        .len(),
+                    8,
+                    "peer first data arriving before op.commit() must be delivered inline"
+                );
+                d_op.commit(&final_ack_hdr, 1_802)
+            },
+        );
+        drop(d_op);
+        assert!(matches!(d_res, CtEgressResult::Committed(_)));
+        table.close(act_data_sock.id);
+
+        // --- Subcase 7 (R3-A1 / R3-A2 / B3-1 / C-MAJOR 2): Real multi-threaded
+        // overlap where `op.commit()` enters and blocks on `sock.tcp` while an
+        // ingress thread holds `sock.tcp` and runs `reconcile_queued_reply_locked`.
+        // Verifies zero visibility gap, `op.commit() == true`, and connect wakeup
+        // delivery (`tcp_waiters().wake_epoch()` advances). ---
+        let p9 = 48_512u16;
+        let ov_sock = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create overlap socket");
+        let ov_iss = 130_000u32;
+        let ov_irs = 140_000u32;
+        let mut ov_tcb = TcpControlBlock::new_client(server_ip, p9, client_ip, server_port, ov_iss);
+        ov_tcb.state = TcpState::SynSent;
+        ov_tcb.snd_nxt = ov_iss.wrapping_add(1);
+        ov_tcb.snd_una = ov_iss;
+        ov_sock.bind_local(server_ip, p9);
+        ov_sock.set_remote(client_ip, server_port);
+        ov_sock.attach_tcp(ov_tcb).expect("attach overlap TCB");
+        let ov_key = tcp_map_key_from_parts(ns, server_ip, p9, client_ip, server_port);
+        assert!(table
+            .tcp_conns
+            .lock()
+            .try_insert(ov_key, Arc::downgrade(&ov_sock))
+            .is_ok());
+        let ov_peer_sa = TcpHeader {
+            src_port: server_port,
+            dst_port: p9,
+            seq_num: ov_irs,
+            ack_num: ov_iss.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut ov_rb = None;
+        let mut ov_hs = false;
+        let mut ov_ct = false;
+        let mut ov_closed = None;
+        let ov_ack_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &ov_peer_sa,
+                &[],
+                &TcpOptions::default(),
+                &mut ov_rb,
+                &mut ov_hs,
+                &mut ov_closed,
+                &mut ov_ct,
+                CtIngressBinding::UnboundForTest,
+            )
+            .expect("overlap active open emits final ACK");
+        let ov_ack_hdr = crate::tcp::parse_tcp_header(&ov_ack_raw).expect("parse overlap ACK");
+        let ov_binding = ov_rb.expect("overlap final ACK binding");
+        let ov_op = table
+            .lock_tcp_reply_operation(&ov_binding, &ov_ack_hdr)
+            .expect("lock overlap final ACK op");
+        ov_op.queue_marker().mark_queued(1_900);
+        let wake_before = ov_sock.tcp_waiters().unwrap().wake_epoch();
+
+        let at_tcp_lock = Arc::new(std::sync::Barrier::new(2));
+        let at_tcp_lock_worker = at_tcp_lock.clone();
+        ov_sock.set_next_pre_commit_tcp_lock_hook_for_test(move || {
+            at_tcp_lock_worker.wait();
+        });
+        std::thread::scope(|s| {
+            // Hold `sock.tcp` before letting the commit thread enter `op.commit()`,
+            // and wait on the deterministic pre-lock barrier placed right after
+            // `live_owner` precomputation and right before `sock.tcp.lock()` (R4-A5).
+            let mut tcp_guard = ov_sock.tcp.lock();
+            let mut ov_op = ov_op;
+            let commit_handle = s.spawn(move || ov_op.commit(&ov_ack_hdr, 1_900));
+            at_tcp_lock.wait();
+            // Reconcile under `sock.tcp` while `op.commit()` has already
+            // completed `live_owner` precomputation and is blocked on `sock.tcp`:
+            // `queued_reply_token` MUST STILL BE VISIBLE until `op.commit()`
+            // acquires `sock.tcp`.
+            assert_ne!(ov_sock.queued_reply_token.load(Ordering::Acquire), 0);
+            table.reconcile_queued_reply_locked(&ov_sock, tcp_guard.as_mut().unwrap());
+            assert_eq!(
+                tcp_guard.as_ref().unwrap().control.state,
+                TcpState::Established
+            );
+            assert_eq!(ov_sock.queued_reply_token.load(Ordering::Acquire), 0);
+            assert_ne!(ov_sock.reconciled_reply_token.load(Ordering::Acquire), 0);
+            drop(tcp_guard);
+
+            let committed = commit_handle.join().expect("commit thread panicked");
+            assert!(
+                committed,
+                "overlapping op.commit() after inline reconcile must return true"
+            );
+        });
+        assert!(
+            ov_sock.tcp_waiters().unwrap().wake_epoch() > wake_before,
+            "overlapping op.commit() must deliver deferred connect wakeup"
+        );
+        table.close(ov_sock.id);
+
+        // --- Subcase 8 (R3-A4 / B3-2 / B3-3 / C-MINOR 2): `drain_ns()` arrives
+        // during `queue()` on a real socket `TcpReplyOperation`, AND a competing
+        // second `drain_ns()` reclaims the entry before `reclaim_deferred_drained_entry`.
+        // Verifies `queued_reply_token` stays 0, `commit_owner()` is skipped,
+        // socket remains `SynSent` (never promoted to `Established`), and the
+        // entry is fully removed from conntrack. ---
+        let drain_ns = NamespaceId(70_502);
+        let _ = ct.drain_ns(drain_ns.0);
+        let drain_sock = table
+            .create_tcp_socket(test_label(), drain_ns)
+            .expect("create drain socket");
+        let p10 = 48_513u16;
+        let dr_iss = 150_000u32;
+        let dr_irs = 160_000u32;
+        let mut dr_tcb =
+            TcpControlBlock::new_client(server_ip, p10, client_ip, server_port, dr_iss);
+        dr_tcb.state = TcpState::SynSent;
+        dr_tcb.snd_nxt = dr_iss.wrapping_add(1);
+        dr_tcb.snd_una = dr_iss;
+        drain_sock.bind_local(server_ip, p10);
+        drain_sock.set_remote(client_ip, server_port);
+        drain_sock.attach_tcp(dr_tcb).expect("attach drain TCB");
+        let dr_key = tcp_map_key_from_parts(drain_ns, server_ip, p10, client_ip, server_port);
+        assert!(table
+            .tcp_conns
+            .lock()
+            .try_insert(dr_key, Arc::downgrade(&drain_sock))
+            .is_ok());
+        assert!(matches!(
+            ct.update_on_egress_transaction(
+                drain_ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                p10,
+                server_port,
+                &syn_meta,
+                2_000,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let (_, dr_inc) = ct.update_on_packet_with_incarnation(
+            drain_ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            server_port,
+            p10,
+            &syn_ack_meta,
+            2_001,
+        );
+        let dr_inc = dr_inc.unwrap();
+        let dr_peer_sa = TcpHeader {
+            src_port: server_port,
+            dst_port: p10,
+            seq_num: dr_irs,
+            ack_num: dr_iss.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut dr_rb = None;
+        let mut dr_hs = false;
+        let mut dr_ct = false;
+        let mut dr_closed = None;
+        let dr_ack_raw = table
+            .process_tcp_segment_with_ct_binding(
+                drain_ns,
+                client_ip,
+                server_ip,
+                &dr_peer_sa,
+                &[],
+                &TcpOptions::default(),
+                &mut dr_rb,
+                &mut dr_hs,
+                &mut dr_closed,
+                &mut dr_ct,
+                CtIngressBinding::Tracked(Some(dr_inc)),
+            )
+            .expect("drain active open emits final ACK");
+        let dr_ack_hdr = crate::tcp::parse_tcp_header(&dr_ack_raw).expect("parse drain ACK");
+        let dr_binding = dr_rb.expect("drain final ACK binding");
+        let mut dr_op = table
+            .lock_tcp_reply_operation(&dr_binding, &dr_ack_hdr)
+            .expect("lock drain final ACK op");
+        let dr_marker = dr_op.queue_marker();
+        let competing_drain_reclaimed = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let competing_ref = competing_drain_reclaimed.clone();
+        let drain_ns_id = drain_ns.0;
+        ct.set_next_pre_reclaim_hook_for_test(move || {
+            let reclaimed = conntrack_table().drain_ns(drain_ns_id);
+            competing_ref.store(reclaimed, Ordering::Release);
+        });
+        let mut dr_settled_live_ran = false;
+        let mut dr_commit_owner_ran = false;
+        let dr_res = ct.update_on_egress_transaction_with_hooks(
+            drain_ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            p10,
+            server_port,
+            &L4Meta::new(TCP_FLAG_ACK, 0),
+            2_002,
+            None,
+            || {
+                // First `drain_ns()` runs while egress reservation is pinned:
+                // marks `pending_drain = true`, cannot remove yet (returns 0).
+                assert_eq!(ct.drain_ns(drain_ns.0), 0);
+                Ok::<(), ()>(())
+            },
+            || {
+                dr_settled_live_ran = true;
+                dr_marker.mark_queued(2_002);
+            },
+            || {
+                dr_commit_owner_ran = true;
+                dr_op.commit(&dr_ack_hdr, 2_002)
+            },
+        );
+        // Check marker suppression BEFORE dropping `dr_op` (C-MINOR 2).
+        assert!(
+            !dr_settled_live_ran,
+            "on_settled_live must not run on a drained flow"
+        );
+        assert_eq!(
+            drain_sock.queued_reply_token.load(Ordering::Acquire),
+            0,
+            "on_settled_live must not publish queued_reply_token on a drained flow"
+        );
+        drop(dr_op);
+        assert!(
+            matches!(dr_res, CtEgressResult::QueuedOwnerStale(_)),
+            "deferred drain veto must return QueuedOwnerStale even when a competing drain wins map removal"
+        );
+        assert_eq!(competing_drain_reclaimed.load(Ordering::Acquire), 1);
+        assert!(
+            !dr_commit_owner_ran,
+            "commit_owner must be suppressed when pending_drain vetoed finalization"
+        );
+        assert_eq!(
+            drain_sock.tcp.lock().as_ref().unwrap().control.state,
+            TcpState::SynSent,
+            "socket must stay SynSent and never promote to Established after ns drain"
+        );
+        let (dr_ct_key, _) = FlowKey::from_packet(
+            drain_ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            p10,
+            server_port,
+        );
+        assert!(!ct.contains_flow(&dr_ct_key));
+        table.close(drain_sock.id);
+
+        // --- Subcase 9 (R3-A5): Passive retransmitted SYN arriving in
+        // `process_passive_final_ack` while `queued_reply_token == T1` MUST
+        // reconcile T1 inline before overwriting `pending_reply_token` with T2,
+        // so delayed `T1.commit()` still returns `true`. ---
+        let p11 = 48_514u16;
+        let (_, inc11) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            p11,
+            server_port,
+            &syn_meta,
+            2_100,
+        );
+        let inc11 = inc11.unwrap();
+        let syn11 = TcpHeader {
+            src_port: p11,
+            dst_port: server_port,
+            seq_num: 170_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut rb11 = None;
+        let mut hs11 = false;
+        let mut ct11 = false;
+        let mut closed11 = None;
+        let sa11_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &syn11,
+                &[],
+                &TcpOptions::default(),
+                &mut rb11,
+                &mut hs11,
+                &mut closed11,
+                &mut ct11,
+                CtIngressBinding::Tracked(Some(inc11)),
+            )
+            .expect("passive SYN 11 emits SYN-ACK");
+        let sa11_hdr = crate::tcp::parse_tcp_header(&sa11_raw).expect("parse SYN-ACK 11");
+        let binding11 = rb11.expect("SYN-ACK 11 binding");
+        let mut op11 = table
+            .lock_tcp_reply_operation(&binding11, &sa11_hdr)
+            .expect("lock SYN-ACK 11 op");
+        let marker11 = op11.queue_marker();
+        let mut rtx_rb11 = None;
+        let res11 = ct.update_on_egress_transaction_with_hooks(
+            ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            server_port,
+            p11,
+            &syn_ack_meta,
+            2_101,
+            None,
+            || Ok::<(), ()>(()),
+            || marker11.mark_queued(2_101),
+            || {
+                // Retransmitted SYN arrives BEFORE `op11.commit()` runs!
+                let rtx_raw = table
+                    .process_tcp_segment_with_ct_binding(
+                        ns,
+                        client_ip,
+                        server_ip,
+                        &syn11,
+                        &[],
+                        &TcpOptions::default(),
+                        &mut rtx_rb11,
+                        &mut hs11,
+                        &mut closed11,
+                        &mut ct11,
+                        CtIngressBinding::Tracked(Some(inc11)),
+                    )
+                    .expect("retransmitted SYN emits retry SYN-ACK");
+                assert!(rtx_rb11.is_some());
+                let _ = rtx_raw;
+                let child11 = table
+                    .lookup_tcp_conn(ns, server_ip, server_port, client_ip, p11)
+                    .expect("child11 still registered");
+                assert!(
+                    child11
+                        .tcp
+                        .lock()
+                        .as_ref()
+                        .unwrap()
+                        .control
+                        .passive_egress_confirmed,
+                    "retransmitted SYN must reconcile queued T1 before overwriting pending_reply_token"
+                );
+                // Delayed `op11.commit()` for T1 MUST still return `true`!
+                op11.commit(&sa11_hdr, 2_101)
+            },
+        );
+        drop(op11);
+        assert!(matches!(res11, CtEgressResult::Committed(_)));
+        let child11 = table
+            .lookup_tcp_conn(ns, server_ip, server_port, client_ip, p11)
+            .expect("child11 lookup");
+        let syn_key_11 = tcp_map_key_from_parts(ns, server_ip, server_port, client_ip, p11);
+        let _ = listener
+            .listen
+            .lock()
+            .as_mut()
+            .unwrap()
+            .take_syn(&syn_key_11, &table);
+        table.close(child11.id);
+
+        // --- Subcase 10 (R3-A6): Active-open TFO plain-SYN fallback queued ->
+        // peer refusal RST acknowledging `ISS + 1` arrives BEFORE `op.commit()`
+        // -> reconciles `tfo_syn_fallback_sent = true`, accepts RST, and
+        // `op.commit()` returns `true` and records peer TFO blackhole timeout. ---
+        let tfo_fb_ns = NamespaceId(70_503);
+        let _ = ct.drain_ns(tfo_fb_ns.0);
+        crate::tcp::tfo_cache_cleanup_namespace(tfo_fb_ns.0);
+        let p12 = 48_515u16;
+        let fb_peer_ip = Ipv4Addr::new(10, 50, 9, 9);
+        let fb_sock = table
+            .create_tcp_socket(test_label(), tfo_fb_ns)
+            .expect("create TFO fallback socket");
+        let fb_iss = 180_000u32;
+        let mut fb_tcb =
+            TcpControlBlock::new_client(server_ip, p12, fb_peer_ip, server_port, fb_iss);
+        fb_tcb.state = TcpState::SynSent;
+        fb_tcb.snd_una = fb_iss;
+        // Original TFO SYN carried 5 bytes of data, so `snd_nxt == iss + 1 + 5`.
+        fb_tcb.snd_nxt = fb_iss.wrapping_add(6);
+        fb_tcb.tfo_option_sent = true;
+        fb_tcb.tfo_syn_fallback_sent = false;
+        fb_tcb.tfo_syn_fallback_in_flight = true;
+        let fb_tok = next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).unwrap();
+        fb_tcb.pending_reply_token = Some(fb_tok);
+        fb_sock.bind_local(server_ip, p12);
+        fb_sock.set_remote(fb_peer_ip, server_port);
+        fb_sock.attach_tcp(fb_tcb).expect("attach TFO fallback TCB");
+        let fb_key = tcp_map_key_from_parts(tfo_fb_ns, server_ip, p12, fb_peer_ip, server_port);
+        assert!(table
+            .tcp_conns
+            .lock()
+            .try_insert(fb_key, Arc::downgrade(&fb_sock))
+            .is_ok());
+        // Seed initial conntrack flow for the TFO SYN.
+        assert!(matches!(
+            ct.update_on_egress_transaction(
+                tfo_fb_ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                fb_peer_ip,
+                p12,
+                server_port,
+                &L4Meta::new(TCP_FLAG_SYN, 5),
+                2_200,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let (fb_ct_key, _) = FlowKey::from_packet(
+            tfo_fb_ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            fb_peer_ip,
+            p12,
+            server_port,
+        );
+        let fb_inc = ct.lookup(&fb_ct_key).unwrap().incarnation();
+        let fb_binding = table.bind_tcp_reply(&fb_sock, fb_tok);
+        let fb_plain_syn_hdr = TcpHeader {
+            src_port: p12,
+            dst_port: server_port,
+            seq_num: fb_iss,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut fb_op = table
+            .lock_tcp_reply_operation(&fb_binding, &fb_plain_syn_hdr)
+            .expect("lock TFO fallback SYN op");
+        let fb_marker = fb_op.queue_marker();
+        let fb_refusal_rst = TcpHeader {
+            src_port: server_port,
+            dst_port: p12,
+            seq_num: 0,
+            ack_num: fb_iss.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_RST | TCP_FLAG_ACK,
+            window: 0,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let fb_peer_key = crate::tcp::tfo_peer_key_v4(fb_peer_ip);
+        assert!(!crate::tcp::tfo_is_blackholed(
+            tfo_fb_ns.0,
+            fb_peer_key,
+            2_201
+        ));
+        let fb_res = ct.update_on_egress_transaction_with_hooks(
+            tfo_fb_ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            fb_peer_ip,
+            p12,
+            server_port,
+            &syn_meta,
+            2_201,
+            None,
+            || Ok::<(), ()>(()),
+            || fb_marker.mark_queued(2_201),
+            || {
+                let mut tmp_rb = None;
+                let mut tmp_hs = false;
+                let mut tmp_ct = false;
+                let mut tmp_closed = None;
+                let _ = table.process_tcp_segment_with_ct_binding(
+                    tfo_fb_ns,
+                    fb_peer_ip,
+                    server_ip,
+                    &fb_refusal_rst,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut tmp_rb,
+                    &mut tmp_hs,
+                    &mut tmp_closed,
+                    &mut tmp_ct,
+                    CtIngressBinding::Tracked(Some(fb_inc)),
+                );
+                assert!(fb_sock
+                    .tcp
+                    .lock()
+                    .as_ref()
+                    .is_none_or(|t| t.control.state == TcpState::Closed));
+                assert!(table
+                    .lookup_tcp_conn(tfo_fb_ns, server_ip, p12, fb_peer_ip, server_port)
+                    .is_none());
+                assert_eq!(
+                    ct.lookup(&fb_ct_key).unwrap().state,
+                    CtProtoState::Tcp(TcpCtState::Close)
+                );
+                fb_op.commit(&fb_plain_syn_hdr, 2_201)
+            },
+        );
+        drop(fb_op);
+        assert!(matches!(fb_res, CtEgressResult::Committed(_)));
+        assert!(
+            crate::tcp::tfo_is_blackholed(tfo_fb_ns.0, fb_peer_key, 2_201),
+            "reconciled TFO plain-SYN fallback must record peer TFO timeout in op.commit()"
+        );
+        table.close(fb_sock.id);
+        let _ = ct.drain_ns(tfo_fb_ns.0);
+        crate::tcp::tfo_cache_cleanup_namespace(tfo_fb_ns.0);
+
+        // --- Subcase 11 (R4-A1 / R5-A1): Two-endpoint, SINGLE-DELIVERY
+        // simultaneous active open! Endpoint A's simultaneous-open SYN-ACK T1
+        // is pre-settlement in flight when Endpoint B's ONLY crossing SYN-ACK
+        // arrives at A. A MUST NOT overwrite T1's staged handshake AND MUST
+        // retain B's crossing ACK evidence so when T1 settles, BOTH Endpoint A
+        // and Endpoint B (and BOTH conntrack entries!) reach `Established`
+        // (`Complete`) from ONE crossing SYN-ACK in each direction! ---
+        let p13_a = 48_516u16;
+        let p13_b = 48_526u16;
+        let ns_b = NamespaceId(70_505);
+        let _ = ct.drain_ns(ns_b.0);
+        let sock_a = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create sim-open endpoint A");
+        let sock_b = table
+            .create_tcp_socket(test_label(), ns_b)
+            .expect("create sim-open endpoint B");
+        let iss_a = 190_000u32;
+        let iss_b = 200_000u32;
+        let mut tcb_a = TcpControlBlock::new_client(server_ip, p13_a, client_ip, p13_b, iss_a);
+        tcb_a.state = TcpState::SynSent;
+        tcb_a.snd_nxt = iss_a.wrapping_add(1);
+        tcb_a.snd_una = iss_a;
+        sock_a.bind_local(server_ip, p13_a);
+        sock_a.set_remote(client_ip, p13_b);
+        sock_a.attach_tcp(tcb_a).expect("attach endpoint A TCB");
+        assert!(table
+            .tcp_conns
+            .lock()
+            .try_insert(
+                tcp_map_key_from_parts(ns, server_ip, p13_a, client_ip, p13_b),
+                Arc::downgrade(&sock_a)
+            )
+            .is_ok());
+        let mut tcb_b = TcpControlBlock::new_client(client_ip, p13_b, server_ip, p13_a, iss_b);
+        tcb_b.state = TcpState::SynSent;
+        tcb_b.snd_nxt = iss_b.wrapping_add(1);
+        tcb_b.snd_una = iss_b;
+        sock_b.bind_local(client_ip, p13_b);
+        sock_b.set_remote(server_ip, p13_a);
+        sock_b.attach_tcp(tcb_b).expect("attach endpoint B TCB");
+        assert!(table
+            .tcp_conns
+            .lock()
+            .try_insert(
+                tcp_map_key_from_parts(ns_b, client_ip, p13_b, server_ip, p13_a),
+                Arc::downgrade(&sock_b)
+            )
+            .is_ok());
+
+        // Step 1: Both A and B send initial bare SYNs in their own namespaces.
+        assert!(matches!(
+            ct.update_on_egress_transaction(
+                ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                p13_a,
+                p13_b,
+                &syn_meta,
+                2_300,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        assert!(matches!(
+            ct.update_on_egress_transaction(
+                ns_b.0,
+                IPPROTO_TCP,
+                client_ip,
+                server_ip,
+                p13_b,
+                p13_a,
+                &syn_meta,
+                2_300,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+
+        // Step 2: B receives A's bare SYN, emits & settles B's SYN-ACK -> B enters `SynReceived`.
+        let (_, inc_b_sim) = ct.update_on_packet_with_incarnation(
+            ns_b.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            p13_a,
+            p13_b,
+            &syn_meta,
+            2_301,
+        );
+        let inc_b_sim = inc_b_sim.unwrap();
+        let syn_from_a = TcpHeader {
+            src_port: p13_a,
+            dst_port: p13_b,
+            seq_num: iss_a,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut rb_b = None;
+        let mut hs_b = false;
+        let mut ct_b = false;
+        let mut closed_b = None;
+        let sa_from_b_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns_b,
+                server_ip,
+                client_ip,
+                &syn_from_a,
+                &[],
+                &TcpOptions::default(),
+                &mut rb_b,
+                &mut hs_b,
+                &mut closed_b,
+                &mut ct_b,
+                CtIngressBinding::Tracked(Some(inc_b_sim)),
+            )
+            .expect("endpoint B emits simultaneous-open SYN-ACK");
+        let sa_from_b = crate::tcp::parse_tcp_header(&sa_from_b_raw).expect("parse B SYN-ACK");
+        let bind_b = rb_b.expect("B SYN-ACK binding");
+        let mut op_b = table
+            .lock_tcp_reply_operation(&bind_b, &sa_from_b)
+            .expect("lock B SYN-ACK op");
+        let marker_b = op_b.queue_marker();
+        assert!(matches!(
+            ct.update_on_egress_transaction_with_hooks(
+                ns_b.0,
+                IPPROTO_TCP,
+                client_ip,
+                server_ip,
+                p13_b,
+                p13_a,
+                &syn_ack_meta,
+                2_301,
+                Some(inc_b_sim),
+                || Ok::<(), ()>(()),
+                || marker_b.mark_queued(2_301),
+                || op_b.commit(&sa_from_b, 2_301),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        drop(op_b);
+        assert_eq!(
+            sock_b.tcp.lock().as_ref().unwrap().control.state,
+            TcpState::SynReceived
+        );
+
+        // Step 3: A receives B's bare SYN, stages A's SYN-ACK T1, and locks T1 in flight.
+        let (_, inc_a_sim) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            p13_b,
+            p13_a,
+            &syn_meta,
+            2_301,
+        );
+        let inc_a_sim = inc_a_sim.unwrap();
+        let syn_from_b = TcpHeader {
+            src_port: p13_b,
+            dst_port: p13_a,
+            seq_num: iss_b,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut rb_a = None;
+        let mut hs_a = false;
+        let mut ct_a = false;
+        let mut closed_a = None;
+        let sa_from_a_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &syn_from_b,
+                &[],
+                &TcpOptions::default(),
+                &mut rb_a,
+                &mut hs_a,
+                &mut closed_a,
+                &mut ct_a,
+                CtIngressBinding::Tracked(Some(inc_a_sim)),
+            )
+            .expect("endpoint A emits simultaneous-open SYN-ACK");
+        let sa_from_a = crate::tcp::parse_tcp_header(&sa_from_a_raw).expect("parse A SYN-ACK");
+        let bind_a = rb_a.expect("A SYN-ACK binding");
+        let mut op_a = table
+            .lock_tcp_reply_operation(&bind_a, &sa_from_a)
+            .expect("lock A SYN-ACK op");
+        let marker_a = op_a.queue_marker();
+        let wake_a_before = sock_a.tcp_waiters().unwrap().wake_epoch();
+        let wake_b_before = sock_b.tcp_waiters().unwrap().wake_epoch();
+        let (ct_key_a, _) =
+            FlowKey::from_packet(ns.0, IPPROTO_TCP, client_ip, server_ip, p13_b, p13_a);
+
+        // Step 4: While A's SYN-ACK T1 is pre-settlement in flight, B's SINGLE
+        // crossing SYN-ACK is classified through real conntrack ingress and
+        // arrives at A! A pins the incarnation (R6-A1) and retains B's ACK
+        // evidence without overwriting T1; after T1 settles (clearing
+        // `pending_egress`), the R6-A1 pin keeps the entry eviction-pinned
+        // until `op_a.commit()` promotes A to `Established + Complete` with
+        // ZERO second SYN-ACK from B!
+        let mut pin_held_post_accept = false;
+        let mut rst_contended_before_commit = false;
+        let egress_a = ct.update_on_egress_transaction_with_hooks(
+            ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            p13_a,
+            p13_b,
+            &syn_ack_meta,
+            2_302,
+            Some(inc_a_sim),
+            || {
+                let (_, cross_obs_a) = ct.update_on_packet_with_observation(
+                    ns.0,
+                    IPPROTO_TCP,
+                    client_ip,
+                    server_ip,
+                    p13_b,
+                    p13_a,
+                    &syn_ack_meta,
+                    2_302,
+                );
+                assert_eq!(cross_obs_a.committed_incarnation(), Some(inc_a_sim));
+                let mut tmp_rb = None;
+                let mut tmp_hs = false;
+                let mut tmp_ct = false;
+                let mut tmp_closed = None;
+                let cross_resp = table.process_tcp_segment_with_ct_binding(
+                    ns,
+                    client_ip,
+                    server_ip,
+                    &sa_from_b,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut tmp_rb,
+                    &mut tmp_hs,
+                    &mut tmp_closed,
+                    &mut tmp_ct,
+                    CtIngressBinding::Tracked(cross_obs_a.committed_incarnation()),
+                );
+                assert!(
+                    cross_resp.is_none() && tmp_rb.is_none(),
+                    "crossing SYN-ACK must not overwrite in-flight T1 handshake"
+                );
+                assert_eq!(
+                    sock_a
+                        .tcp
+                        .lock()
+                        .as_ref()
+                        .unwrap()
+                        .control
+                        .pending_reply_token,
+                    Some(bind_a.operation_token)
+                );
+                assert_eq!(ct.deferred_sim_open_pins_for_test(&ct_key_a), 1);
+                Ok::<(), ()>(())
+            },
+            || marker_a.mark_queued(2_302),
+            || {
+                // Strictly after T1 finalized (`pending_egress = None`) and
+                // before `op_a.commit()` consumes `deferred_sim_open_complete`,
+                // BOTH `post_finalize_pin` (R7-A1) AND `ev._ct_pin` (R6-A1)
+                // keep the entry eviction-pinned (`deferred_sim_open_pins == 2`)
+                // AND contend any competing same-incarnation RST (R8-A1)!
+                pin_held_post_accept = ct.is_eviction_pinned_for_test(&ct_key_a)
+                    && ct.deferred_sim_open_pins_for_test(&ct_key_a) == 2;
+                let competing_rst = ct.update_on_egress_transaction_with_hooks(
+                    ns.0,
+                    IPPROTO_TCP,
+                    server_ip,
+                    client_ip,
+                    p13_a,
+                    p13_b,
+                    &L4Meta::new(TCP_FLAG_RST, 0),
+                    2_302,
+                    Some(inc_a_sim),
+                    || Err::<(), ()>(()),
+                    || {},
+                    || true,
+                );
+                rst_contended_before_commit = matches!(competing_rst, CtEgressResult::Contended);
+                op_a.commit(&sa_from_a, 2_302)
+            },
+        );
+        drop(op_a);
+        assert!(matches!(egress_a, CtEgressResult::Committed(_)));
+        assert!(
+            pin_held_post_accept,
+            "deferred simultaneous-open pin must keep SynRecv eviction-pinned until commit"
+        );
+        assert!(
+            rst_contended_before_commit,
+            "competing same-incarnation RST before op_a.commit must return Contended"
+        );
+        assert_eq!(
+            ct.deferred_sim_open_pins_for_test(&ct_key_a),
+            0,
+            "deferred simultaneous-open pin must release cleanly upon commit"
+        );
+        assert_eq!(
+            sock_a.tcp.lock().as_ref().unwrap().control.state,
+            TcpState::Established,
+            "endpoint A must reach Established from B's single crossing SYN-ACK"
+        );
+        assert!(
+            sock_a.tcp_waiters().unwrap().wake_epoch() > wake_a_before,
+            "endpoint A connect waiter must wake upon deferred simultaneous-open completion"
+        );
+        assert_eq!(
+            ct.lookup(&ct_key_a).unwrap().state,
+            CtProtoState::Tcp(TcpCtState::Established)
+        );
+        // Once settlement completes (`deferred_sim_open_pins == 0`), a real
+        // accepted RST retains full terminal precedence (`Established -> Close`)!
+        assert!(matches!(
+            ct.update_on_egress_transaction_with_hooks(
+                ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                p13_a,
+                p13_b,
+                &L4Meta::new(TCP_FLAG_RST, 0),
+                2_304,
+                Some(inc_a_sim),
+                || Ok::<(), ()>(()),
+                || {},
+                || true,
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        assert_eq!(
+            ct.lookup(&ct_key_a).unwrap().state,
+            CtProtoState::Tcp(TcpCtState::Close)
+        );
+
+        // Step 5: A's SINGLE crossing SYN-ACK is classified through real
+        // conntrack ingress and arrives at B -> B also reaches `Established`,
+        // B's connect waiter wakes, and B's conntrack entry reaches `Established`!
+        let (_, cross_obs_b) = ct.update_on_packet_with_observation(
+            ns_b.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            p13_a,
+            p13_b,
+            &syn_ack_meta,
+            2_303,
+        );
+        assert_eq!(cross_obs_b.committed_incarnation(), Some(inc_b_sim));
+        let mut fin_rb_b = None;
+        let mut fin_hs_b = false;
+        let mut fin_ct_b = false;
+        let mut fin_closed_b = None;
+        let _ = table.process_tcp_segment_with_ct_binding(
+            ns_b,
+            server_ip,
+            client_ip,
+            &sa_from_a,
+            &[],
+            &TcpOptions::default(),
+            &mut fin_rb_b,
+            &mut fin_hs_b,
+            &mut fin_closed_b,
+            &mut fin_ct_b,
+            CtIngressBinding::Tracked(cross_obs_b.committed_incarnation()),
+        );
+        assert!(fin_hs_b && fin_ct_b);
+        assert_eq!(
+            sock_b.tcp.lock().as_ref().unwrap().control.state,
+            TcpState::Established
+        );
+        assert!(
+            sock_b.tcp_waiters().unwrap().wake_epoch() > wake_b_before,
+            "endpoint B connect waiter must wake upon simultaneous-open completion"
+        );
+        let (ct_key_b, _) =
+            FlowKey::from_packet(ns_b.0, IPPROTO_TCP, server_ip, client_ip, p13_a, p13_b);
+        assert_eq!(
+            ct.lookup(&ct_key_b).unwrap().state,
+            CtProtoState::Tcp(TcpCtState::Established)
+        );
+        table.close(sock_a.id);
+        table.close(sock_b.id);
+        let _ = ct.drain_ns(ns_b.0);
+
+        // --- Subcase 11b (R7-A2 / B7-1 / C-MAJOR 2): Terminal abandonment of
+        // a simultaneous-open SYN-ACK owner (`TcpReplyBinding::drop()`) — both
+        // via drain-vetoed acceptance (`QueuedOwnerStale`) and via failed TX
+        // followed by reply disposal — MUST retire the matching deferred
+        // evidence and release its conntrack pin immediately even while the
+        // socket remains open! ---
+        for drain_veto_case in [true, false] {
+            let ns_ab = NamespaceId(if drain_veto_case {
+                0x7e57_1923_0055
+            } else {
+                0x7e57_1923_0056
+            });
+            let _ = ct.drain_ns(ns_ab.0);
+            let pa = if drain_veto_case {
+                48_521u16
+            } else {
+                48_523u16
+            };
+            let pb = if drain_veto_case {
+                48_522u16
+            } else {
+                48_524u16
+            };
+            let sock_ab = table
+                .create_tcp_socket(test_label(), ns_ab)
+                .expect("create Subcase 11b socket");
+            let mut tcb_ab = TcpControlBlock::new_client(server_ip, pa, client_ip, pb, 5_100);
+            tcb_ab.state = TcpState::SynSent;
+            tcb_ab.snd_una = 5_100;
+            tcb_ab.snd_nxt = 5_101;
+            sock_ab.bind_local(server_ip, pa);
+            sock_ab.set_remote(client_ip, pb);
+            sock_ab.attach_tcp(tcb_ab).expect("attach 11b TCB");
+            table.register_tcp_conn_for_test(ns_ab, server_ip, pa, client_ip, pb, &sock_ab);
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_ab.0,
+                    IPPROTO_TCP,
+                    server_ip,
+                    client_ip,
+                    pa,
+                    pb,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    2_310,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let (ct_key_ab, _) =
+                FlowKey::from_packet(ns_ab.0, IPPROTO_TCP, server_ip, client_ip, pa, pb);
+            let inc_ab = ct.lookup(&ct_key_ab).unwrap().incarnation();
+            // Peer simultaneous SYN arrives -> stages SynSent -> SynReceived SYN-ACK.
+            let peer_syn_ab = TcpHeader {
+                src_port: pb,
+                dst_port: pa,
+                seq_num: 6_100,
+                ack_num: 0,
+                data_offset: 5,
+                reserved: 0,
+                flags: TCP_FLAG_SYN,
+                window: 65535,
+                checksum: 0,
+                urgent_ptr: 0,
+            };
+            let _ = ct.update_on_packet(
+                ns_ab.0,
+                IPPROTO_TCP,
+                client_ip,
+                server_ip,
+                pb,
+                pa,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                2_311,
+            );
+            let mut rb_ab = None;
+            let mut hs_ab = false;
+            let mut ct_ab = false;
+            let mut closed_ab = None;
+            let sa_raw_ab = table
+                .process_tcp_segment_with_ct_binding(
+                    ns_ab,
+                    client_ip,
+                    server_ip,
+                    &peer_syn_ab,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut rb_ab,
+                    &mut hs_ab,
+                    &mut closed_ab,
+                    &mut ct_ab,
+                    CtIngressBinding::Tracked(Some(inc_ab)),
+                )
+                .expect("11b SYN-ACK");
+            let sa_hdr_ab = crate::tcp::parse_tcp_header(&sa_raw_ab).expect("parse 11b SYN-ACK");
+            let bind_ab = rb_ab.expect("11b binding");
+            let mut op_ab = table
+                .lock_tcp_reply_operation(&bind_ab, &sa_hdr_ab)
+                .expect("lock 11b op");
+            let marker_ab = op_ab.queue_marker();
+            let cross_sa_ab = TcpHeader {
+                src_port: pb,
+                dst_port: pa,
+                seq_num: 6_100,
+                ack_num: 5_101,
+                data_offset: 5,
+                reserved: 0,
+                flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
+                window: 65535,
+                checksum: 0,
+                urgent_ptr: 0,
+            };
+            let mut commit_called = false;
+            let res_ab = ct.update_on_egress_transaction_with_hooks(
+                ns_ab.0,
+                IPPROTO_TCP,
+                server_ip,
+                client_ip,
+                pa,
+                pb,
+                &syn_ack_meta,
+                2_312,
+                Some(inc_ab),
+                || {
+                    let (_, obs_cross) = ct.update_on_packet_with_observation(
+                        ns_ab.0,
+                        IPPROTO_TCP,
+                        client_ip,
+                        server_ip,
+                        pb,
+                        pa,
+                        &syn_ack_meta,
+                        2_312,
+                    );
+                    assert_eq!(obs_cross.committed_incarnation(), Some(inc_ab));
+                    let mut tmp_rb = None;
+                    let mut tmp_hs = false;
+                    let mut tmp_ct = false;
+                    let mut tmp_closed = None;
+                    let _ = table.process_tcp_segment_with_ct_binding(
+                        ns_ab,
+                        client_ip,
+                        server_ip,
+                        &cross_sa_ab,
+                        &[],
+                        &TcpOptions::default(),
+                        &mut tmp_rb,
+                        &mut tmp_hs,
+                        &mut tmp_closed,
+                        &mut tmp_ct,
+                        CtIngressBinding::Tracked(obs_cross.committed_incarnation()),
+                    );
+                    assert_eq!(ct.deferred_sim_open_pins_for_test(&ct_key_ab), 1);
+                    if drain_veto_case {
+                        assert_eq!(ct.drain_ns(ns_ab.0), 0);
+                        Ok::<(), ()>(())
+                    } else {
+                        Err(())
+                    }
+                },
+                || marker_ab.mark_queued(2_312),
+                || {
+                    commit_called = true;
+                    op_ab.commit(&sa_hdr_ab, 2_312)
+                },
+            );
+            drop(op_ab);
+            assert!(!commit_called);
+            if drain_veto_case {
+                assert!(matches!(res_ab, CtEgressResult::QueuedOwnerStale(_)));
+            } else {
+                assert!(matches!(res_ab, CtEgressResult::QueueFailed(())));
+                // Evidence survives while `bind_ab` remains alive for genuine retry!
+                assert_eq!(ct.deferred_sim_open_pins_for_test(&ct_key_ab), 1);
+            }
+            // Permanently discard the owning reply binding while keeping `sock_ab` alive!
+            drop(bind_ab);
+            assert_eq!(
+                ct.deferred_sim_open_pins_for_test(&ct_key_ab),
+                0,
+                "dropping owning TcpReplyBinding must release deferred_sim_open_pins"
+            );
+            assert_eq!(
+                sock_ab.tcp.lock().as_ref().unwrap().control.state,
+                TcpState::SynSent,
+                "abandoned simultaneous-open reply must not promote socket"
+            );
+            if drain_veto_case {
+                assert!(
+                    !ct.contains_flow(&ct_key_ab),
+                    "drain-vetoed entry must be reclaimed immediately once binding drops"
+                );
+                assert_eq!(ct.drain_ns(ns_ab.0), 0);
+            } else {
+                assert!(!ct.is_eviction_pinned_for_test(&ct_key_ab));
+                assert_eq!(ct.drain_ns(ns_ab.0), 1);
+            }
+            table.close(sock_ab.id);
+        }
+
+        // --- Subcase 12 (B4-3): Retransmitted passive SYN arriving AFTER
+        // `lock_tcp_reply_operation()` validated SYN-ACK T1 and BEFORE T1
+        // publishes its settlement marker MUST NOT orphan T1! ---
+        let p14 = 48_517u16;
+        let (_, inc14) = ct.update_on_packet_with_incarnation(
+            ns.0,
+            IPPROTO_TCP,
+            client_ip,
+            server_ip,
+            p14,
+            server_port,
+            &syn_meta,
+            2_400,
+        );
+        let inc14 = inc14.unwrap();
+        let syn14 = TcpHeader {
+            src_port: p14,
+            dst_port: server_port,
+            seq_num: 210_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut rb14 = None;
+        let mut hs14 = false;
+        let mut ct14 = false;
+        let mut closed14 = None;
+        let sa14_raw = table
+            .process_tcp_segment_with_ct_binding(
+                ns,
+                client_ip,
+                server_ip,
+                &syn14,
+                &[],
+                &TcpOptions::default(),
+                &mut rb14,
+                &mut hs14,
+                &mut closed14,
+                &mut ct14,
+                CtIngressBinding::Tracked(Some(inc14)),
+            )
+            .expect("passive SYN 14 emits SYN-ACK");
+        let sa14 = crate::tcp::parse_tcp_header(&sa14_raw).expect("parse SYN-ACK 14");
+        let b14 = rb14.expect("SYN-ACK 14 binding");
+        let mut op14 = table
+            .lock_tcp_reply_operation(&b14, &sa14)
+            .expect("lock SYN-ACK 14 op");
+        let m14 = op14.queue_marker();
+        let res14 = ct.update_on_egress_transaction_with_hooks(
+            ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            client_ip,
+            server_port,
+            p14,
+            &syn_ack_meta,
+            2_401,
+            Some(inc14),
+            || {
+                // Retransmitted SYN arrives BEFORE `mark_queued()` while T1 is
+                // in flight: suppressed so T1 is never orphaned!
+                let mut rtx_rb = None;
+                let rtx = table.process_tcp_segment_with_ct_binding(
+                    ns,
+                    client_ip,
+                    server_ip,
+                    &syn14,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut rtx_rb,
+                    &mut hs14,
+                    &mut closed14,
+                    &mut ct14,
+                    CtIngressBinding::Tracked(Some(inc14)),
+                );
+                assert!(
+                    rtx.is_none() && rtx_rb.is_none(),
+                    "retransmitted SYN must not replace in-flight passive SYN-ACK token"
+                );
+                Ok::<(), ()>(())
+            },
+            || m14.mark_queued(2_401),
+            || op14.commit(&sa14, 2_401),
+        );
+        drop(op14);
+        assert!(matches!(res14, CtEgressResult::Committed(_)));
+        let child14 = table
+            .lookup_tcp_conn(ns, server_ip, server_port, client_ip, p14)
+            .expect("child14 lookup");
+        assert!(
+            child14
+                .tcp
+                .lock()
+                .as_ref()
+                .unwrap()
+                .control
+                .passive_egress_confirmed,
+            "in-flight passive SYN-ACK T1 must confirm passive_egress_confirmed"
+        );
+        let syn_key_14 = tcp_map_key_from_parts(ns, server_ip, server_port, client_ip, p14);
+        let _ = listener
+            .listen
+            .lock()
+            .as_mut()
+            .unwrap()
+            .take_syn(&syn_key_14, &table);
+        table.close(child14.id);
+
+        // --- Subcase 13 (R4-A3 / B4-1 / C-MAJOR 3): Steady-state TFO plain-SYN
+        // fallback overlapping `drain_ns()` during `queue()` MUST defer removal,
+        // veto `on_settled_live()` AND `commit_owner()`, reclaim the entry
+        // cleanly, and never record the TFO timeout! Also verify failed steady
+        // `queue()` during `drain_ns()` reclaims via `SteadyEgressPin::drop`. ---
+        let st_ns = NamespaceId(70_504);
+        let _ = ct.drain_ns(st_ns.0);
+        crate::tcp::tfo_cache_cleanup_namespace(st_ns.0);
+        let st_peer_ip = Ipv4Addr::new(10, 50, 10, 10);
+        let st_peer_key = crate::tcp::tfo_peer_key_v4(st_peer_ip);
+        for steady_queue_ok in [true, false] {
+            let p15 = 48_518u16 + u16::from(!steady_queue_ok);
+            let st_sock = table
+                .create_tcp_socket(test_label(), st_ns)
+                .expect("create steady drain socket");
+            let st_iss = 220_000u32;
+            let mut st_tcb =
+                TcpControlBlock::new_client(server_ip, p15, st_peer_ip, server_port, st_iss);
+            st_tcb.state = TcpState::SynSent;
+            st_tcb.snd_una = st_iss;
+            st_tcb.snd_nxt = st_iss.wrapping_add(6);
+            st_tcb.tfo_option_sent = true;
+            st_tcb.tfo_syn_fallback_sent = false;
+            st_tcb.tfo_syn_fallback_in_flight = true;
+            let st_tok = next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).unwrap();
+            st_tcb.pending_reply_token = Some(st_tok);
+            st_sock.bind_local(server_ip, p15);
+            st_sock.set_remote(st_peer_ip, server_port);
+            st_sock.attach_tcp(st_tcb).expect("attach steady TCB");
+            let st_key = tcp_map_key_from_parts(st_ns, server_ip, p15, st_peer_ip, server_port);
+            assert!(table
+                .tcp_conns
+                .lock()
+                .try_insert(st_key, Arc::downgrade(&st_sock))
+                .is_ok());
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    st_ns.0,
+                    IPPROTO_TCP,
+                    server_ip,
+                    st_peer_ip,
+                    p15,
+                    server_port,
+                    &L4Meta::new(TCP_FLAG_SYN, 5),
+                    2_500,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let (st_ct_key, _) = FlowKey::from_packet(
+                st_ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                st_peer_ip,
+                p15,
+                server_port,
+            );
+            let st_binding = table.bind_tfo_fallback_reply(&st_sock, st_tok);
+            let st_hdr = TcpHeader {
+                src_port: p15,
+                dst_port: server_port,
+                seq_num: st_iss,
+                ack_num: 0,
+                data_offset: 5,
+                reserved: 0,
+                flags: TCP_FLAG_SYN,
+                window: TCP_DEFAULT_WINDOW,
+                checksum: 0,
+                urgent_ptr: 0,
+            };
+            let mut st_op = table
+                .lock_tcp_reply_operation(&st_binding, &st_hdr)
+                .expect("lock steady TFO fallback op");
+            let st_marker = st_op.queue_marker();
+            let mut st_settled_ran = false;
+            let mut st_commit_ran = false;
+            let st_res = ct.update_on_egress_transaction_with_hooks(
+                st_ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                st_peer_ip,
+                p15,
+                server_port,
+                &syn_meta,
+                2_501,
+                None,
+                || {
+                    // Steady-state `in_flight_egress` pin MUST defer `drain_ns()`.
+                    assert_eq!(ct.drain_ns(st_ns.0), 0);
+                    if steady_queue_ok {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                },
+                || {
+                    st_settled_ran = true;
+                    st_marker.mark_queued(2_501);
+                },
+                || {
+                    st_commit_ran = true;
+                    st_op.commit(&st_hdr, 2_501)
+                },
+            );
+            assert!(!st_settled_ran);
+            assert!(!st_commit_ran);
+            assert_eq!(st_sock.queued_reply_token.load(Ordering::Acquire), 0);
+            drop(st_op);
+            if steady_queue_ok {
+                assert!(matches!(st_res, CtEgressResult::QueuedOwnerStale(_)));
+            } else {
+                assert!(matches!(st_res, CtEgressResult::QueueFailed(())));
+            }
+            assert!(
+                !ct.contains_flow(&st_ct_key),
+                "steady-state deferred drain must reclaim entry cleanly"
+            );
+            assert!(
+                !st_sock
+                    .tcp
+                    .lock()
+                    .as_ref()
+                    .unwrap()
+                    .control
+                    .tfo_syn_fallback_sent
+            );
+            assert!(!crate::tcp::tfo_is_blackholed(st_ns.0, st_peer_key, 2_501));
+            table.close(st_sock.id);
+        }
+        let _ = ct.drain_ns(st_ns.0);
+        crate::tcp::tfo_cache_cleanup_namespace(st_ns.0);
+
+        // --- Subcase 13b (C-MINOR 2): Bound steady-state socket egress whose
+        // conntrack entry is explicitly removed and replaced with a new
+        // incarnation inside `queue()` MUST veto `on_settled_live()` and
+        // `commit_owner()` (`QueuedOwnerStale`), leaving the replacement
+        // incarnation, state, and accounting completely untouched! ---
+        let p16 = 48_520u16;
+        let rep_sock = table
+            .create_tcp_socket(test_label(), st_ns)
+            .expect("create steady replacement socket");
+        let rep_iss = 230_000u32;
+        let mut rep_tcb =
+            TcpControlBlock::new_client(server_ip, p16, st_peer_ip, server_port, rep_iss);
+        rep_tcb.state = TcpState::SynSent;
+        rep_tcb.snd_una = rep_iss;
+        rep_tcb.snd_nxt = rep_iss.wrapping_add(6);
+        rep_tcb.tfo_option_sent = true;
+        rep_tcb.tfo_syn_fallback_sent = false;
+        rep_tcb.tfo_syn_fallback_in_flight = true;
+        let rep_tok = next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN).unwrap();
+        rep_tcb.pending_reply_token = Some(rep_tok);
+        rep_sock.bind_local(server_ip, p16);
+        rep_sock.set_remote(st_peer_ip, server_port);
+        rep_sock
+            .attach_tcp(rep_tcb)
+            .expect("attach steady replacement TCB");
+        let rep_key = tcp_map_key_from_parts(st_ns, server_ip, p16, st_peer_ip, server_port);
+        assert!(table
+            .tcp_conns
+            .lock()
+            .try_insert(rep_key, Arc::downgrade(&rep_sock))
+            .is_ok());
+        assert!(matches!(
+            ct.update_on_egress_transaction(
+                st_ns.0,
+                IPPROTO_TCP,
+                server_ip,
+                st_peer_ip,
+                p16,
+                server_port,
+                &L4Meta::new(TCP_FLAG_SYN, 5),
+                2_600,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let (rep_ct_key, _) = FlowKey::from_packet(
+            st_ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            st_peer_ip,
+            p16,
+            server_port,
+        );
+        let rep_inc_a = ct.lookup(&rep_ct_key).unwrap().incarnation();
+        let rep_binding = table.bind_tfo_fallback_reply(&rep_sock, rep_tok);
+        let rep_hdr = TcpHeader {
+            src_port: p16,
+            dst_port: server_port,
+            seq_num: rep_iss,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut rep_op = table
+            .lock_tcp_reply_operation(&rep_binding, &rep_hdr)
+            .expect("lock steady replacement op");
+        let rep_marker = rep_op.queue_marker();
+        let mut rep_settled_ran = false;
+        let mut rep_commit_ran = false;
+        let mut rep_inc_b = None;
+        let rep_res = ct.update_on_egress_transaction_with_hooks(
+            st_ns.0,
+            IPPROTO_TCP,
+            server_ip,
+            st_peer_ip,
+            p16,
+            server_port,
+            &syn_meta,
+            2_601,
+            None,
+            || {
+                assert!(ct.remove(&rep_ct_key));
+                assert!(matches!(
+                    ct.update_on_egress_transaction(
+                        st_ns.0,
+                        IPPROTO_TCP,
+                        server_ip,
+                        st_peer_ip,
+                        p16,
+                        server_port,
+                        &L4Meta::new(TCP_FLAG_SYN, 0),
+                        2_602,
+                        || Ok::<(), ()>(()),
+                    ),
+                    CtEgressResult::Committed(_)
+                ));
+                rep_inc_b = Some(ct.lookup(&rep_ct_key).unwrap().incarnation());
+                Ok::<(), ()>(())
+            },
+            || {
+                rep_settled_ran = true;
+                rep_marker.mark_queued(2_601);
+            },
+            || {
+                rep_commit_ran = true;
+                rep_op.commit(&rep_hdr, 2_601)
+            },
+        );
+        assert!(!rep_settled_ran);
+        assert!(!rep_commit_ran);
+        assert_eq!(rep_sock.queued_reply_token.load(Ordering::Acquire), 0);
+        drop(rep_op);
+        assert!(matches!(rep_res, CtEgressResult::QueuedOwnerStale(_)));
+        let rep_inc_b = rep_inc_b.unwrap();
+        assert_ne!(rep_inc_a, rep_inc_b);
+        let surviving_rep = ct.lookup(&rep_ct_key).unwrap();
+        assert_eq!(surviving_rep.incarnation(), rep_inc_b);
+        assert_eq!(surviving_rep.state, CtProtoState::Tcp(TcpCtState::SynSent));
+        assert_eq!(surviving_rep.packets_orig, 1);
+        assert_eq!(surviving_rep.packets_reply, 0);
+        assert!(
+            !rep_sock
+                .tcp
+                .lock()
+                .as_ref()
+                .unwrap()
+                .control
+                .tfo_syn_fallback_sent
+        );
+        assert!(!crate::tcp::tfo_is_blackholed(st_ns.0, st_peer_key, 2_601));
+        table.close(rep_sock.id);
+        let _ = ct.drain_ns(st_ns.0);
+        crate::tcp::tfo_cache_cleanup_namespace(st_ns.0);
+
+        table.close(listener.id);
+        let _ = ct.drain_ns(ns.0);
+    }
+
+    #[test]
+    fn net_tcp_stack3_paced_bulk_send_honors_tsq_with_zero_flow_limit_drops() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Isolated namespace with no virtual routes so `remote_ip` is off-box paced.
+        let ns_id = 88_300u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 230, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 10);
+        let local_port = 41_234u16;
+        let remote_port = 8080u16;
+        assert!(crate::stack::is_paced_offbox_v4(ns_id, remote_ip, 50_000));
+
+        let table = SocketTable::new();
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let sock = SocketState::try_new_arc(
+            1,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            ns,
+        )
+        .expect("create tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb.state = TcpState::Established;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        // Set cwnd and peer window well above 128 segments (> 192 KiB).
+        tcb.cwnd = 256 * 1024;
+        tcb.snd_wnd = 256 * 1024;
+        tcb.snd_wscale = 0;
+        tcb.srtt_us = 200_000; // 200 ms RTT => low pacing rate
+        tcb.snd_nxt = 1001;
+        tcb.snd_una = 1001;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach tcp");
+
+        // Two back-to-back 64 KiB writes (128 KiB total > 64-packet FQ_DEFAULT_FLOW_PLIMIT)
+        // using the transactional `tcp_send_paced` enqueue path.
+        let payload = alloc::vec![0x5Au8; 64 * 1024];
+        let stats_before = crate::qdisc::fq_tx_stats();
+        let mut now_ms = 1_000u64;
+        let mut total_bytes_admitted = 0usize;
+        let mut total_segments_enqueued = 0usize;
+        let mut total_segments_drained = 0usize;
+        let prep = crate::stack::PacedTxPrep {
+            effective_src: local_ip,
+            tx_device_pin: None,
+        };
+
+        for write_idx in 0..2 {
+            let mut written = 0usize;
+            while written < payload.len() {
+                table.time_wait_clock.store(now_ms, Ordering::Relaxed);
+                let pacing_rate_bps = sock.tcp_pacing_rate_bps();
+                assert!(pacing_rate_bps > 0, "pacing rate must be active");
+                match table.tcp_send_paced_with_test_prep(
+                    &sock,
+                    &ctx,
+                    CapId::INVALID,
+                    &payload[written..],
+                    DEFAULT_IP_TTL,
+                    prep,
+                ) {
+                    Ok(TcpSendOutcome::PacedEnqueued {
+                        bytes_sent,
+                        seg_count,
+                        ..
+                    }) => {
+                        assert!(bytes_sent > 0);
+                        written += bytes_sent;
+                        total_bytes_admitted += bytes_sent;
+                        total_segments_enqueued += seg_count;
+                    }
+                    Ok(TcpSendOutcome::Direct { .. }) => {
+                        panic!("off-box paced route must enqueue via PacedEnqueued");
+                    }
+                    Err(SocketError::WouldBlock) => {
+                        assert!(
+                            !sock.poll_readiness().writable,
+                            "poll_readiness must report unwritable while TSQ flow is full"
+                        );
+                        // Advance simulated clock and drain paced queue until headroom opens.
+                        now_ms += 100;
+                        let drained =
+                            crate::qdisc::fq_drain_ready_tcp_v4(now_ms * 1_000_000, 128, |_| {});
+                        total_segments_drained += drained;
+                        assert!(
+                            now_ms < 20_000,
+                            "write {} stalled waiting for paced queue drain",
+                            write_idx
+                        );
+                    }
+                    Err(e) => panic!("unexpected tcp_send error on write {}: {:?}", write_idx, e),
+                }
+            }
+        }
+
+        // Drain any remaining paced packets to completion.
+        while total_segments_drained < total_segments_enqueued {
+            now_ms += 100;
+            total_segments_drained +=
+                crate::qdisc::fq_drain_ready_tcp_v4(now_ms * 1_000_000, 128, |_| {});
+            assert!(now_ms < 30_000, "paced queue failed to drain all segments");
+        }
+
+        let stats_after = crate::qdisc::fq_tx_stats();
+        assert_eq!(total_bytes_admitted, 128 * 1024);
+        assert_eq!(total_segments_drained, total_segments_enqueued);
+        assert!(sock.poll_readiness().writable);
+        assert_eq!(
+            stats_after.drops_flow_limit - stats_before.drops_flow_limit,
+            0,
+            "TSQ backpressure must keep drops_flow_limit == 0"
+        );
+        assert_eq!(
+            stats_after.drops_horizon - stats_before.drops_horizon,
+            0,
+            "TSQ backpressure must keep drops_horizon == 0"
+        );
+        // Zero retransmissions needed: every buffered segment has retransmit_pending == false.
+        {
+            let tcp_guard = sock.tcp.lock();
+            let tcb = &tcp_guard.as_ref().unwrap().control;
+            assert!(
+                tcb.send_buffer.iter().all(|s| !s.is_retransmit_pending()),
+                "no segment should require retransmission under TSQ backpressure"
+            );
+        }
+
+        table.detach_tcp_uncharged(&sock);
+    }
+
+    #[test]
+    fn net_tcp_stack3_paced_concurrent_writers_and_rst_purge_isolation() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_id = 88_301u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 231, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 20);
+        let local_port = 42_000u16;
+        let remote_port = 443u16;
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let table = SocketTable::new();
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+
+        let sock = SocketState::try_new_arc(
+            10,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            ns,
+        )
+        .expect("create tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 5000, 6000);
+        tcb.state = TcpState::Established;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        tcb.cwnd = 256 * 1024;
+        tcb.snd_wnd = 256 * 1024;
+        tcb.snd_wscale = 0;
+        tcb.srtt_us = 200_000;
+        tcb.snd_nxt = 5001;
+        tcb.snd_una = 5001;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach tcp");
+
+        let stats_before = crate::qdisc::fq_tx_stats();
+        let prep = crate::stack::PacedTxPrep {
+            effective_src: local_ip,
+            tx_device_pin: None,
+        };
+        let buf = alloc::vec![0xABu8; 64 * 1024];
+
+        // Writer 1 enqueues atomically (45 segments); Writer 2 immediately fills only
+        // the remaining 19 slots without overflowing flow_plimit (64); Writer 3 blocks.
+        let r1 = table
+            .tcp_send_paced_with_test_prep(&sock, &ctx, CapId::INVALID, &buf, DEFAULT_IP_TTL, prep)
+            .expect("writer 1");
+        let (b1, s1) = match r1 {
+            TcpSendOutcome::PacedEnqueued {
+                bytes_sent,
+                seg_count,
+                ..
+            } => (bytes_sent, seg_count),
+            _ => panic!("expected PacedEnqueued"),
+        };
+        let r2 = table
+            .tcp_send_paced_with_test_prep(&sock, &ctx, CapId::INVALID, &buf, DEFAULT_IP_TTL, prep)
+            .expect("writer 2");
+        let (b2, s2) = match r2 {
+            TcpSendOutcome::PacedEnqueued {
+                bytes_sent,
+                seg_count,
+                ..
+            } => (bytes_sent, seg_count),
+            _ => panic!("expected PacedEnqueued"),
+        };
+        assert_eq!(s1 + s2, crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT);
+        assert!(b1 > 0 && b2 > 0);
+        assert_eq!(
+            table
+                .tcp_send_paced_with_test_prep(
+                    &sock,
+                    &ctx,
+                    CapId::INVALID,
+                    &buf,
+                    DEFAULT_IP_TTL,
+                    prep
+                )
+                .err(),
+            Some(SocketError::WouldBlock)
+        );
+        let stats_mid = crate::qdisc::fq_tx_stats();
+        assert_eq!(
+            stats_mid.drops_flow_limit - stats_before.drops_flow_limit,
+            0
+        );
+
+        // Terminal teardown (RST/detach) immediately purges all 64 queued packets and
+        // resets pacing debt so a replacement connection on the exact same 4-tuple sends freely.
+        let old_gen = sock.active_tcp_conn_gen.load(Ordering::Acquire);
+        assert_ne!(old_gen, 0);
+        table.detach_tcp_uncharged(&sock);
+        assert_eq!(sock.active_tcp_conn_gen.load(Ordering::Acquire), 0);
+        assert_eq!(crate::qdisc::fq_tx_stats().queued_packets, 0);
+
+        // Replacement TCB on the identical 4-tuple gets a fresh conn_gen and full capacity.
+        let mut tcb2 =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 9000, 1000);
+        tcb2.state = TcpState::Established;
+        tcb2.snd_mss = TCP_ETHERNET_MSS;
+        tcb2.cwnd = 256 * 1024;
+        tcb2.snd_wnd = 256 * 1024;
+        tcb2.snd_wscale = 0;
+        tcb2.srtt_us = 200_000;
+        tcb2.snd_nxt = 9001;
+        tcb2.snd_una = 9001;
+        sock.attach_tcp(tcb2).expect("attach replacement tcp");
+        let new_gen = sock.active_tcp_conn_gen.load(Ordering::Acquire);
+        assert_ne!(new_gen, 0);
+        assert_ne!(new_gen, old_gen);
+
+        let r3 = table
+            .tcp_send_paced_with_test_prep(&sock, &ctx, CapId::INVALID, &buf, DEFAULT_IP_TTL, prep)
+            .expect("replacement connection must not be blocked by retired flow");
+        match r3 {
+            TcpSendOutcome::PacedEnqueued {
+                bytes_sent,
+                seg_count,
+                ..
+            } => {
+                assert_eq!(bytes_sent, buf.len());
+                assert!(seg_count > 0);
+            }
+            _ => panic!("expected PacedEnqueued"),
+        }
+        table.detach_tcp_uncharged(&sock);
+        assert_eq!(crate::qdisc::fq_tx_stats().queued_packets, 0);
+    }
+
+    struct ScopedGlobalSocks(alloc::vec::Vec<SocketArc>);
+    impl Drop for ScopedGlobalSocks {
+        fn drop(&mut self) {
+            let table = socket_table();
+            for sock in self.0.drain(..) {
+                table.detach_tcp_uncharged(&sock);
+                table.close(sock.id);
+            }
+        }
+    }
+
+    #[test]
+    fn net_tcp_stack3_drain_wakes_over_32_distinct_sockets_and_horizon_waiters() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_id = 88_302u64;
+        let ns = NamespaceId(ns_id);
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let global_table = socket_table();
+        let now_ns = 5_000_000_000u64;
+
+        // Create 40 distinct TCP sockets (> 32 wake array size) in global `socket_table()`
+        // protected by a panic-safe RAII cleanup guard registered immediately on creation.
+        const NUM_SOCKS: usize = 40;
+        let mut socks_guard = ScopedGlobalSocks(alloc::vec::Vec::with_capacity(NUM_SOCKS));
+        let mut initial_epochs = alloc::vec::Vec::with_capacity(NUM_SOCKS);
+        let local_ip = Ipv4Addr::new(10, 232, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 30);
+
+        for i in 0..NUM_SOCKS {
+            let sock = global_table
+                .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+                .expect("create tcp socket");
+            socks_guard.0.push(sock.clone());
+            let lport = 43_000u16 + i as u16;
+            let mut tcb = TcpControlBlock::new_server(local_ip, lport, remote_ip, 80, 1000, 2000);
+            tcb.state = TcpState::Established;
+            sock.bind_local(local_ip, lport);
+            sock.set_remote(remote_ip, 80);
+            sock.attach_tcp(tcb).expect("attach tcp");
+            let conn_gen = sock.active_tcp_conn_gen.load(Ordering::Acquire);
+            let epoch = sock
+                .tcp_writable_wait_snapshot()
+                .expect("wait snapshot")
+                .epoch;
+            initial_epochs.push(epoch);
+
+            // Enqueue 1 immediately-ready packet for this socket into FQ_TX_QDISC.
+            let seg = WirePacket::try_copy_from_slice(&[0u8; 20]).expect("dummy tcp seg");
+            let flow_hash = crate::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, lport, 80);
+            let item = crate::qdisc::FqTxTcpSegment {
+                sock_id: Some(sock.id),
+                conn_gen,
+                src_ip: Some(local_ip),
+                dst_ip: remote_ip,
+                net_ns_id: ns_id,
+                ttl: DEFAULT_IP_TTL,
+                mss: 0,
+                tx_device_pin: None,
+                segment: seg,
+            };
+            crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, 1_000_000, now_ns)
+                .map_err(|(e, _)| e)
+                .expect("enqueue ready packet");
+        }
+        let socks = &socks_guard.0;
+
+        // Single drain with budget 64 must wake ALL 40 distinct sockets (no silent drop > 32).
+        let drained = crate::stack::drain_paced_tx_queue(now_ns, 64);
+        assert_eq!(drained, NUM_SOCKS);
+        for (i, sock) in socks.iter().enumerate() {
+            let after_epoch = sock
+                .tcp_writable_wait_snapshot()
+                .expect("wait snapshot after")
+                .epoch;
+            assert!(
+                after_epoch > initial_epochs[i],
+                "socket {} of {} missed drain wakeup",
+                i,
+                NUM_SOCKS
+            );
+        }
+
+        // Now test empty-queue horizon waiter wakeup on socket 0 via drain_paced_tx_queue.
+        // Advance `now_ns` past the previous packet's 54 us spacing so this packet is
+        // immediately eligible to drain while adding 15.14 s of pacing debt (> 10 s horizon).
+        let now2_ns = now_ns + 1_000_000;
+        let s0 = &socks[0];
+        let s0_gen = s0.active_tcp_conn_gen.load(Ordering::Acquire);
+        let lport0 = 43_000u16;
+        let flow_hash0 = crate::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, lport0, 80);
+        let big_seg = WirePacket::try_copy_from_slice(&[0u8; 1480]).expect("1480B seg");
+        let item0 = crate::qdisc::FqTxTcpSegment {
+            sock_id: Some(s0.id),
+            conn_gen: s0_gen,
+            src_ip: Some(local_ip),
+            dst_ip: remote_ip,
+            net_ns_id: ns_id,
+            ttl: DEFAULT_IP_TTL,
+            mss: 0,
+            tx_device_pin: None,
+            segment: big_seg,
+        };
+        // 1514 B wire at 100 B/s => 15.14 s pacing debt (> 10 s horizon).
+        crate::qdisc::fq_enqueue_tcp_v4(flow_hash0, item0, 100, now2_ns)
+            .map_err(|(e, _)| e)
+            .expect("enqueue slow paced packet");
+        // Commit wire transmission via `fq_drain_ready_tcp_v4` (no mock eth0 exists
+        // in isolated test `ns_id`, whereas `drain_paced_tx_queue` strips pacing debt
+        // on `TxError::LinkDown` drops) so the flow is empty with 15.14 s committed debt.
+        assert_eq!(crate::qdisc::fq_drain_ready_tcp_v4(now2_ns, 16, |_| {}), 1);
+        assert_eq!(crate::qdisc::fq_tx_stats().queued_packets, 0);
+
+        // Querying slots arms horizon waiter at now2_ns + 5.14 s even though queue is empty.
+        assert_eq!(
+            crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                ns_id,
+                local_ip,
+                remote_ip,
+                lport0,
+                80,
+                s0_gen,
+                Some(s0.id),
+                1514,
+                100,
+                now2_ns,
+            ),
+            0
+        );
+        let wake_at = crate::qdisc::fq_tx_next_wakeup_ns().expect("horizon wakeup armed");
+        assert_eq!(wake_at, now2_ns + 5_140_000_000);
+        let epoch_before_horizon = s0.tcp_writable_wait_snapshot().unwrap().epoch;
+        // Drain at maturity wakes socket 0 even though 0 packets were dequeued.
+        assert_eq!(crate::stack::drain_paced_tx_queue(wake_at, 16), 0);
+        let epoch_after_horizon = s0.tcp_writable_wait_snapshot().unwrap().epoch;
+        assert!(
+            epoch_after_horizon > epoch_before_horizon,
+            "empty-queue horizon waiter must wake socket when deadline matures"
+        );
+        drop(socks_guard);
+    }
+
+    #[test]
+    fn net_tcp_stack3_close_wait_ack_wakes_blocked_senders() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns = NamespaceId(88_303);
+        let local_ip = Ipv4Addr::new(10, 233, 0, 2);
+        let remote_ip = Ipv4Addr::new(10, 233, 0, 3);
+        let local_port = 44_001u16;
+        let remote_port = 8080u16;
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let table = SocketTable::new();
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+
+        let sock = table
+            .create_tcp_socket_in_domain(
+                SocketDomain::Inet4,
+                SocketLabel {
+                    creator: ctx,
+                    secmark: 0,
+                },
+                ns,
+            )
+            .expect("create tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb.state = TcpState::CloseWait;
+        tcb.fin_received = true;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        tcb.snd_una = 1001;
+        tcb.snd_nxt = 2001;
+        tcb.snd_wnd = 1000; // Full send window: send_window_available() == 0
+        tcb.cwnd = 10_000;
+        let payload = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[0x42u8; 1000])
+            .expect("retrans payload");
+        tcb.send_buffer.ensure_capacity_for(1).expect("cap");
+        tcb.send_buffer
+            .push_reserved(TcpSegment::new(1001, payload, 1_000, false))
+            .expect("push seg");
+        tcb.send_buffer_bytes = 1000;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach tcp");
+        table
+            .tcp_conns
+            .lock()
+            .try_insert(
+                (
+                    ns,
+                    u32::from_be_bytes(local_ip.0),
+                    local_port,
+                    u32::from_be_bytes(remote_ip.0),
+                    remote_port,
+                ),
+                Arc::downgrade(&sock),
+            )
+            .expect("register tcp conn");
+
+        assert!(!sock.poll_readiness().writable);
+        let epoch_before = sock.tcp_writable_wait_snapshot().unwrap().epoch;
+
+        let ack_hdr = TcpHeader {
+            src_port: remote_port,
+            dst_port: local_port,
+            seq_num: 2001,
+            ack_num: 2001,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: 4096,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut reply_binding = None;
+        let mut handshake_committed = false;
+        let mut ingress_closed = None;
+        let _ = table.process_tcp_segment(
+            ns,
+            remote_ip,
+            local_ip,
+            &ack_hdr,
+            &[],
+            &TcpOptions::default(),
+            &mut reply_binding,
+            &mut handshake_committed,
+            &mut ingress_closed,
+        );
+
+        let epoch_after = sock.tcp_writable_wait_snapshot().unwrap().epoch;
+        assert!(
+            epoch_after > epoch_before,
+            "ACK freeing send space in CLOSE_WAIT must wake blocked writers"
+        );
+        assert!(sock.poll_readiness().writable);
+
+        table.detach_tcp_uncharged(&sock);
+        table.close(sock.id);
+    }
+
+    #[test]
+    fn net_tcp_stack3_poll_readiness_matches_offbox_route_eligibility() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_id = 0u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 234, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 40);
+        let local_port = 45_001u16;
+        let remote_port = 8080u16;
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let table = SocketTable::new();
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+
+        let sock = SocketState::try_new_arc(
+            99,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            ns,
+        )
+        .expect("create tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb.state = TcpState::Established;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        tcb.cwnd = 256 * 1024;
+        tcb.snd_wnd = 256 * 1024;
+        tcb.snd_wscale = 0;
+        tcb.srtt_us = 200_000;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach tcp");
+        let conn_gen = sock.active_tcp_conn_gen.load(Ordering::Acquire);
+
+        // Saturate the off-box FQ flow for this connection generation.
+        let flow_hash =
+            crate::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, local_port, remote_port);
+        for _ in 0..crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT {
+            let item = crate::qdisc::FqTxTcpSegment {
+                sock_id: Some(sock.id),
+                conn_gen,
+                src_ip: Some(local_ip),
+                dst_ip: remote_ip,
+                net_ns_id: ns_id,
+                ttl: DEFAULT_IP_TTL,
+                mss: 0,
+                tx_device_pin: None,
+                segment: WirePacket::try_copy_from_slice(&[0u8; 20]).expect("seg"),
+            };
+            crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, 1_000_000, 1_000_000_000)
+                .map_err(|(e, _)| e)
+                .expect("fill flow");
+        }
+        assert!(
+            !sock.poll_readiness().writable,
+            "off-box route with full FQ flow must report not writable"
+        );
+
+        // Route `remote_ip` over a virtual veth interface under a panic-safe RAII
+        // cleanup guard: tcp_send bypasses FQ so poll_readiness must immediately agree.
+        struct ScopedRootVethRoute {
+            ns_id: u64,
+            veth_if: u32,
+            route_dst: Ipv4Addr,
+            route_added: bool,
+        }
+        impl Drop for ScopedRootVethRoute {
+            fn drop(&mut self) {
+                if self.route_added {
+                    let _ = crate::stack::root_del_v4_route(self.route_dst, 24, None);
+                }
+                let _ = crate::veth::delete_veth_link(self.ns_id, self.veth_if);
+            }
+        }
+        let (va, _vb) =
+            crate::veth::create_veth_pair(ns_id, "prva0", 88_305, "prvb0").expect("veth pair");
+        let route_dst = Ipv4Addr::new(198, 51, 100, 0);
+        let mut route_guard = ScopedRootVethRoute {
+            ns_id,
+            veth_if: va,
+            route_dst,
+            route_added: false,
+        };
+        crate::veth::set_veth_flags(ns_id, va, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("veth up");
+        crate::veth::add_veth_ipv4(ns_id, va, Ipv4Addr::new(198, 51, 100, 1), 24)
+            .expect("veth addr");
+        crate::stack::root_add_v4_route(crate::route::Ipv4RouteEntry {
+            dst: route_dst,
+            prefix_len: 24,
+            gateway: None,
+            ifindex: va,
+            metric: 10,
+            flags: crate::route::RTF_UP,
+        })
+        .expect("add veth route");
+        route_guard.route_added = true;
+        assert!(
+            sock.poll_readiness().writable,
+            "virtual route bypasses FQ, so poll_readiness must report writable"
+        );
+
+        drop(route_guard);
+        table.detach_tcp_uncharged(&sock);
+    }
+
+    #[test]
+    fn net_tcp_stack3_paced_send_rejects_reconnect_prep_failure_and_mapped_v6_poll() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_id = 88_306u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 235, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 50);
+        let local_port = 46_001u16;
+        let remote_port = 8080u16;
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let table = SocketTable::new();
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+
+        // 1. Reconnect between connection-gen snapshot and admission must fail with
+        //    InvalidState without advancing replacement TCB `snd_nxt` or `send_buffer`.
+        let sock = SocketState::try_new_arc(
+            120,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            ns,
+        )
+        .expect("create tcp socket");
+        let mut tcb_a =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb_a.state = TcpState::Established;
+        tcb_a.snd_mss = TCP_ETHERNET_MSS;
+        tcb_a.cwnd = 64 * 1024;
+        tcb_a.snd_wnd = 64 * 1024;
+        tcb_a.srtt_us = 200_000;
+        tcb_a.snd_nxt = 1001;
+        tcb_a.snd_una = 1001;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb_a).expect("attach A");
+        let gen_a = sock.active_tcp_conn_gen();
+
+        // Simulate RST + reconnect on same socket to B with fresh generation.
+        let remote_ip_b = Ipv4Addr::new(198, 51, 100, 51);
+        let mut tcb_b =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip_b, remote_port, 9000, 3000);
+        tcb_b.state = TcpState::Established;
+        tcb_b.snd_mss = TCP_ETHERNET_MSS;
+        tcb_b.cwnd = 64 * 1024;
+        tcb_b.snd_wnd = 64 * 1024;
+        tcb_b.srtt_us = 200_000;
+        tcb_b.snd_nxt = 9001;
+        tcb_b.snd_una = 9001;
+        sock.set_remote(remote_ip_b, remote_port);
+        sock.attach_tcp(tcb_b).expect("attach B");
+        let gen_b = sock.active_tcp_conn_gen();
+        assert_ne!(gen_a, gen_b);
+
+        assert_eq!(
+            table
+                .tcp_send_paced_for_gen(
+                    &sock,
+                    &ctx,
+                    CapId::INVALID,
+                    b"stale-A",
+                    DEFAULT_IP_TTL,
+                    gen_a
+                )
+                .err(),
+            Some(SocketError::InvalidState)
+        );
+        assert_eq!(
+            table
+                .tcp_send_loopback_fast_for_gen(&sock, &ctx, CapId::INVALID, b"stale-lo", gen_a)
+                .err(),
+            Some(SocketError::InvalidState)
+        );
+        {
+            let g = sock.tcp.lock();
+            let cb = &g.as_ref().unwrap().control;
+            assert_eq!(cb.snd_nxt, 9001);
+            assert_eq!(cb.send_buffer_bytes, 0);
+        }
+
+        // 2. Device preparation failure on active off-box paced connection must fail
+        //    BEFORE committing TCP state (never silently bypassing pacing).
+        assert_eq!(
+            table
+                .tcp_send_inner(
+                    &sock,
+                    &ctx,
+                    CapId::INVALID,
+                    b"prep-fail",
+                    Some(DEFAULT_IP_TTL),
+                    Some(gen_b),
+                    Some(Err(crate::TxError::FirewallDenied)),
+                )
+                .err(),
+            Some(SocketError::Tx(crate::TxError::FirewallDenied))
+        );
+        {
+            let g = sock.tcp.lock();
+            let cb = &g.as_ref().unwrap().control;
+            assert_eq!(cb.snd_nxt, 9001);
+            assert_eq!(cb.send_buffer_bytes, 0);
+        }
+
+        // 3. Epoch-aware waiter: a wakeup arriving between snapshot and wait_since
+        //    returns Ok(()) immediately without timing out.
+        let snap = sock.tcp_writable_wait_snapshot();
+        sock.wake_tcp_waiters();
+        assert_eq!(sock.wait_tcp_writable_since(snap, Some(1)), Ok(()));
+        table.detach_tcp_uncharged(&sock);
+
+        // 4. Dual-stack AF_INET6 socket connected to an IPv4-mapped destination
+        //    must honor TSQ pacing in poll_readiness() identically to AF_INET.
+        let sock6 = table
+            .create_tcp_socket_in_domain(
+                SocketDomain::Inet6,
+                SocketLabel {
+                    creator: ctx,
+                    secmark: 0,
+                },
+                ns,
+            )
+            .expect("create dual-stack v6 socket");
+        let mut tcb6 =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb6.state = TcpState::Established;
+        tcb6.snd_mss = TCP_ETHERNET_MSS;
+        tcb6.cwnd = 256 * 1024;
+        tcb6.snd_wnd = 256 * 1024;
+        tcb6.srtt_us = 200_000;
+        sock6.bind_local(local_ip, local_port);
+        sock6.set_remote(remote_ip, remote_port);
+        {
+            let mut m = sock6.meta.lock();
+            m.remote_ip6 = Some(crate::ipv6::Ipv6Addr::from_ipv4_mapped(remote_ip).0);
+        }
+        sock6.attach_tcp(tcb6).expect("attach mapped v6 tcp");
+        let gen6 = sock6.active_tcp_conn_gen();
+        table
+            .tcp_conns
+            .lock()
+            .try_insert(
+                (
+                    ns,
+                    u32::from_be_bytes(local_ip.0),
+                    local_port,
+                    u32::from_be_bytes(remote_ip.0),
+                    remote_port,
+                ),
+                Arc::downgrade(&sock6),
+            )
+            .expect("register mapped v6 conn");
+        let flow_hash =
+            crate::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, local_port, remote_port);
+        for _ in 0..crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT {
+            let item = crate::qdisc::FqTxTcpSegment {
+                sock_id: Some(sock6.id),
+                conn_gen: gen6,
+                src_ip: Some(local_ip),
+                dst_ip: remote_ip,
+                net_ns_id: ns_id,
+                ttl: DEFAULT_IP_TTL,
+                mss: 0,
+                tx_device_pin: None,
+                segment: WirePacket::try_copy_from_slice(&[0u8; 20]).expect("seg"),
+            };
+            crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, 1_000_000, 1_000_000_000)
+                .map_err(|(e, _)| e)
+                .expect("fill mapped v6 flow");
+        }
+        assert!(
+            !sock6.poll_readiness().writable,
+            "IPv4-mapped AF_INET6 socket with full FQ flow must report POLLOUT=false"
+        );
+
+        // 5. Inbound RST immediately clears active_tcp_conn_gen() and purges queued
+        //    FQ segments for that generation even while the socket remains open.
+        assert!(table.tcp_conn_gen_is_live(sock6.id, gen6));
+        assert_eq!(
+            crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                ns_id,
+                local_ip,
+                remote_ip,
+                local_port,
+                remote_port,
+                gen6,
+                Some(sock6.id),
+                20,
+                1_000_000,
+                1_000_000_000,
+            ),
+            0,
+            "gen6 flow must be full before RST"
+        );
+        let rst_hdr = TcpHeader {
+            src_port: remote_port,
+            dst_port: local_port,
+            seq_num: 2001,
+            ack_num: 1001,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_RST,
+            window: 0,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut reply_binding = None;
+        let mut handshake_committed = false;
+        let mut ingress_closed = None;
+        let _ = table.process_tcp_segment(
+            ns,
+            remote_ip,
+            local_ip,
+            &rst_hdr,
+            &[],
+            &TcpOptions::default(),
+            &mut reply_binding,
+            &mut handshake_committed,
+            &mut ingress_closed,
+        );
+        assert_eq!(
+            sock6.active_tcp_conn_gen(),
+            0,
+            "RST must immediately clear active_tcp_conn_gen"
+        );
+        assert!(
+            !table.tcp_conn_gen_is_live(sock6.id, gen6),
+            "RST must immediately invalidate tcp_conn_gen_is_live for in-flight batches"
+        );
+        assert_eq!(
+            crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                ns_id,
+                local_ip,
+                remote_ip,
+                local_port,
+                remote_port,
+                gen6,
+                Some(sock6.id),
+                20,
+                1_000_000,
+                1_000_000_000,
+            ),
+            crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT,
+            "RST must immediately purge queued FQ segments for the reset generation"
+        );
+        table.detach_tcp_uncharged(&sock6);
+    }
+
+    #[test]
+    fn net_tcp_stack3_multithread_writers_registered_waiter_and_b1_invariants() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_id = 88_310u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 236, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 60);
+        let local_port = 47_001u16;
+        let remote_port = 443u16;
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let table = SocketTable::new();
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+
+        // 1. B2-3: Real multi-threaded synchronized concurrent writers sharing one socket.
+        let sock = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+            .expect("create shared tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 5000, 6000);
+        tcb.state = TcpState::Established;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        tcb.cwnd = 512 * 1024;
+        tcb.snd_wnd = 512 * 1024;
+        tcb.srtt_us = 200_000;
+        tcb.snd_nxt = 5001;
+        tcb.snd_una = 5001;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach shared tcp");
+
+        let stats_before = crate::qdisc::fq_tx_stats();
+        let prep = crate::stack::PacedTxPrep {
+            effective_src: local_ip,
+            tx_device_pin: None,
+        };
+        let total_bytes = core::sync::atomic::AtomicUsize::new(0);
+        let total_segs = core::sync::atomic::AtomicUsize::new(0);
+        let would_block_cnt = core::sync::atomic::AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let payload = alloc::vec![0x5Au8; 32 * 1024];
+                    barrier.wait();
+                    match table.tcp_send_paced_with_test_prep(
+                        &sock,
+                        &ctx,
+                        CapId::INVALID,
+                        &payload,
+                        DEFAULT_IP_TTL,
+                        prep,
+                    ) {
+                        Ok(TcpSendOutcome::PacedEnqueued {
+                            bytes_sent,
+                            seg_count,
+                            ..
+                        }) => {
+                            total_bytes.fetch_add(bytes_sent, Ordering::Relaxed);
+                            total_segs.fetch_add(seg_count, Ordering::Relaxed);
+                        }
+                        Err(SocketError::WouldBlock) => {
+                            would_block_cnt.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(TcpSendOutcome::Direct { .. }) => {
+                            panic!("expected PacedEnqueued, got Direct");
+                        }
+                        Err(e) => panic!("unexpected concurrent writer error: {e:?}"),
+                    }
+                });
+            }
+        });
+        let sent_b = total_bytes.load(Ordering::Relaxed);
+        let sent_s = total_segs.load(Ordering::Relaxed);
+        assert_eq!(sent_s, crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT);
+        assert!(would_block_cnt.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            crate::qdisc::fq_tx_stats().drops_flow_limit - stats_before.drops_flow_limit,
+            0
+        );
+        {
+            let g = sock.tcp.lock();
+            let cb = &g.as_ref().unwrap().control;
+            assert_eq!(cb.send_buffer_bytes, sent_b);
+            assert_eq!(cb.snd_nxt, 5001u32.wrapping_add(sent_b as u32));
+        }
+
+        // 2. B2-4: Registered waiter observer verifies real WaitQueue::wake_all
+        //    forwarding with bound socket_id == sock.id on drain & POLLOUT edge.
+        static OBSERVED_WAKE_TARGET: AtomicU64 = AtomicU64::new(0);
+        static OBSERVED_WAKE_HITS: AtomicUsize = AtomicUsize::new(0);
+        fn wake_observer(sid: u64) {
+            if sid == OBSERVED_WAKE_TARGET.load(Ordering::Acquire) {
+                OBSERVED_WAKE_HITS.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        struct ScopedWakeObserver;
+        impl Drop for ScopedWakeObserver {
+            fn drop(&mut self) {
+                *TEST_WAITQUEUE_WAKE_OBSERVER.lock() = None;
+            }
+        }
+        let global_table = socket_table();
+        let mut gsock_guard = ScopedGlobalSocks(alloc::vec::Vec::with_capacity(1));
+        let gsock = global_table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+            .expect("global tcp sock");
+        gsock_guard.0.push(gsock.clone());
+        let mut gtcb =
+            TcpControlBlock::new_server(local_ip, 47_002, remote_ip, remote_port, 100, 200);
+        gtcb.state = TcpState::Established;
+        gtcb.snd_mss = TCP_ETHERNET_MSS;
+        gtcb.cwnd = 256 * 1024;
+        gtcb.snd_wnd = 256 * 1024;
+        gtcb.srtt_us = 200_000;
+        gsock.bind_local(local_ip, 47_002);
+        gsock.set_remote(remote_ip, remote_port);
+        gsock.attach_tcp(gtcb).expect("attach global sock");
+        let ggen = gsock.active_tcp_conn_gen();
+        assert_eq!(
+            gsock.tcp_waiters().expect("waiters").socket_id(),
+            gsock.id,
+            "state_waiters must carry bound published socket_id for WaitKey forwarding"
+        );
+        OBSERVED_WAKE_TARGET.store(gsock.id, Ordering::Release);
+        OBSERVED_WAKE_HITS.store(0, Ordering::Release);
+        *TEST_WAITQUEUE_WAKE_OBSERVER.lock() = Some(wake_observer);
+        let _obs_guard = ScopedWakeObserver;
+
+        let fh = crate::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, 47_002, remote_port);
+        for _ in 0..crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT {
+            let item = crate::qdisc::FqTxTcpSegment {
+                sock_id: Some(gsock.id),
+                conn_gen: ggen,
+                src_ip: Some(local_ip),
+                dst_ip: remote_ip,
+                net_ns_id: ns_id,
+                ttl: DEFAULT_IP_TTL,
+                mss: 0,
+                tx_device_pin: None,
+                segment: WirePacket::try_copy_from_slice(&[0u8; 20]).expect("seg"),
+            };
+            crate::qdisc::fq_enqueue_tcp_v4(fh, item, 1_000_000, 1_000_000_000)
+                .map_err(|(e, _)| e)
+                .expect("saturate gsock");
+        }
+        assert!(!gsock.poll_readiness().writable);
+        let drained = crate::stack::drain_paced_tx_queue(2_000_000_000, 64);
+        assert!(drained >= 1);
+        assert!(
+            OBSERVED_WAKE_HITS.load(Ordering::Acquire) >= 1,
+            "drain must invoke WaitQueue::wake_all with bound socket_id"
+        );
+        assert!(gsock.poll_readiness().writable);
+        drop(_obs_guard);
+        drop(gsock_guard);
+        table.detach_tcp_uncharged(&sock);
+
+        // 3. B1-1: Namespace send-budget partial reservation & non-waitable ENOBUFS at cap.
+        let ns_cap = NamespaceId(88_311);
+        let sock_cap = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns_cap)
+            .expect("ns_cap sock");
+        let mut tcb_cap =
+            TcpControlBlock::new_server(local_ip, 47_003, remote_ip, remote_port, 100, 200);
+        tcb_cap.state = TcpState::Established;
+        tcb_cap.snd_mss = TCP_ETHERNET_MSS;
+        tcb_cap.cwnd = 64 * 1024;
+        tcb_cap.snd_wnd = 64 * 1024;
+        sock_cap.bind_local(local_ip, 47_003);
+        sock_cap.set_remote(remote_ip, remote_port);
+        sock_cap.attach_tcp(tcb_cap).expect("attach cap sock");
+        // Occupy all but 1000 bytes of ns_cap's send budget via a sibling TCB.
+        let mut sibling_tcb =
+            TcpControlBlock::new_client(local_ip, 47_004, remote_ip, remote_port, 10);
+        table
+            .try_charge_ns_send(
+                ns_cap,
+                &mut sibling_tcb,
+                SocketTable::MAX_SEND_BYTES_PER_NS - 1000,
+            )
+            .expect("charge sibling");
+        // Sending 4096 bytes with 1000 bytes headroom makes partial progress (1000 B).
+        let partial = table
+            .tcp_send_paced_with_test_prep(
+                &sock_cap,
+                &ctx,
+                CapId::INVALID,
+                &[0x11u8; 4096],
+                DEFAULT_IP_TTL,
+                prep,
+            )
+            .expect("partial ns headroom send");
+        let partial_bytes = match partial {
+            TcpSendOutcome::Direct { bytes_sent, .. }
+            | TcpSendOutcome::PacedEnqueued { bytes_sent, .. } => bytes_sent,
+        };
+        assert_eq!(partial_bytes, 1000);
+        // Now 0 bytes headroom remains: next send returns non-waitable NoBuffers (never WouldBlock).
+        assert_eq!(
+            table
+                .tcp_send_paced_with_test_prep(
+                    &sock_cap,
+                    &ctx,
+                    CapId::INVALID,
+                    &[0x22u8; 512],
+                    DEFAULT_IP_TTL,
+                    prep,
+                )
+                .err(),
+            Some(SocketError::Tx(crate::TxError::NoBuffers))
+        );
+        table.uncharge_ns_send_residual(ns_cap, sibling_tcb.ns_charged_send_bytes);
+        table.detach_tcp_uncharged(&sock_cap);
+
+        // 4. B1-2 & B1-4: Paced segment loss-detection timestamps anchor at scheduled EDT,
+        //    and zero-progress FQ failure must not commit ACK/rcv_adv bookkeeping.
+        let sock_edt = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+            .expect("edt sock");
+        let mut tcb_edt =
+            TcpControlBlock::new_server(local_ip, 47_005, remote_ip, remote_port, 100, 200);
+        tcb_edt.state = TcpState::Established;
+        tcb_edt.snd_mss = TCP_ETHERNET_MSS;
+        tcb_edt.cwnd = 4 * 1024;
+        tcb_edt.snd_wnd = 256 * 1024;
+        // 4 KiB cwnd over 10s SRTT => ~491 B/s CUBIC pacing rate (~3s spacing per MSS).
+        tcb_edt.srtt_us = 10_000_000;
+        tcb_edt.rcv_nxt = 7777;
+        tcb_edt.last_ack_sent = 5555;
+        tcb_edt.rcv_adv = Some(5555);
+        sock_edt.bind_local(local_ip, 47_005);
+        sock_edt.set_remote(remote_ip, remote_port);
+        sock_edt.attach_tcp(tcb_edt).expect("attach edt sock");
+
+        // Enqueue 2 segments: 2nd segment gets future EDT > now_ns and both are marked
+        // `paced_pending` until actual FQ dispatch/drop clears them.
+        let two_mss = alloc::vec![0x77u8; TCP_ETHERNET_MSS as usize * 2];
+        let _ = table
+            .tcp_send_paced_with_test_prep(
+                &sock_edt,
+                &ctx,
+                CapId::INVALID,
+                &two_mss,
+                DEFAULT_IP_TTL,
+                prep,
+            )
+            .expect("paced 2 segs");
+        let (seg0_seq, seg1_seq, seg1_sent_at, expected_pto) = {
+            let mut g = sock_edt.tcp.lock();
+            let cb = &mut g.as_mut().unwrap().control;
+            let (seg0_seq, seg0_sent_at, seg1_seq, seg1_sent_at) = {
+                let seg0 = cb.send_buffer.front().expect("seg0");
+                let seg1 = cb.send_buffer.back().expect("seg1");
+                assert!(seg0.is_paced_pending(), "seg0 must start paced_pending");
+                assert!(seg1.is_paced_pending(), "seg1 must start paced_pending");
+                assert!(
+                    seg1.sent_at() > seg0.sent_at() + 1000,
+                    "2nd paced segment sent_at ({}) must reflect future EDT beyond seg0 ({})",
+                    seg1.sent_at(),
+                    seg0.sent_at()
+                );
+                (seg0.seq, seg0.sent_at(), seg1.seq, seg1.sent_at())
+            };
+            let _ = seg0_sent_at;
+            let pto = cb.compute_tlp_pto_ms();
+            assert!(
+                cb.tlp_pto_deadline_ms >= seg1_sent_at.saturating_add(pto),
+                "TLP deadline ({}) must be >= seg1.sent_at() ({}) + compute_tlp_pto_ms() ({})",
+                cb.tlp_pto_deadline_ms,
+                seg1_sent_at,
+                pto
+            );
+            // R2-B1-1: Delayed drain past scheduled EDT + RTO must NOT allow retransmission
+            // or TLP while `paced_pending` is still set, even after a zero-window reopen.
+            let far_future = seg1_sent_at.saturating_add(60_000);
+            assert!(
+                !cb.send_buffer.back().unwrap().retry_due(far_future),
+                "still-queued paced segment must never be retry_due before FQ dispatch"
+            );
+            assert!(
+                cb.peek_tlp_due(far_future).is_none(),
+                "TLP must not fire while paced tail segment has not yet departed"
+            );
+            cb.snd_wnd = 0;
+            let snd_una = cb.snd_una;
+            SocketTable::apply_peer_window_update(cb, 256 * 1024, 2001, snd_una);
+            assert_eq!(cb.snd_wnd, 256 * 1024, "peer window must actually reopen");
+            for seg in cb.send_buffer.iter() {
+                assert!(
+                    !seg.is_retransmit_pending(),
+                    "window reopen must not mark any still-queued paced segment for retransmission"
+                );
+                assert!(
+                    !seg.retry_due(far_future),
+                    "window reopen must not bypass paced_pending guard on any segment"
+                );
+            }
+            (seg0_seq, seg1_seq, seg1_sent_at, pto)
+        };
+        // Dispatching seg0 + seg1 clears `paced_pending`, anchors `sent_at` at actual
+        // departure time, and enables TLP right at `dispatch_ms + pto`.
+        let edt_gen = sock_edt.active_tcp_conn_gen();
+        let dispatch_ms = seg1_sent_at.saturating_add(250);
+        table.mark_tcp_paced_dispatched_by_id(sock_edt.id, edt_gen, Some(seg0_seq), dispatch_ms);
+        table.mark_tcp_paced_dispatched_by_id(sock_edt.id, edt_gen, Some(seg1_seq), dispatch_ms);
+        {
+            let g = sock_edt.tcp.lock();
+            let cb = &g.as_ref().unwrap().control;
+            let seg1 = cb.send_buffer.back().expect("seg1 after dispatch");
+            assert!(
+                !seg1.is_paced_pending(),
+                "dispatch must clear paced_pending"
+            );
+            assert_eq!(seg1.sent_at(), dispatch_ms);
+            let deadline = dispatch_ms.saturating_add(expected_pto);
+            assert_eq!(cb.tlp_pto_deadline_ms, deadline);
+            assert!(cb.peek_tlp_due(deadline.saturating_sub(1)).is_none());
+            assert!(cb.peek_tlp_due(deadline).is_some());
+        }
+        // B1-4: Failed paced enqueue (DeviceStale via invalid pin) leaves ACK bookkeeping untouched.
+        {
+            let mut g = sock_edt.tcp.lock();
+            let cb = &mut g.as_mut().unwrap().control;
+            cb.rcv_nxt = 9999;
+            cb.last_ack_sent = 7777;
+            cb.rcv_adv = Some(7777);
+        }
+        let stale_prep = crate::stack::PacedTxPrep {
+            effective_src: local_ip,
+            tx_device_pin: Some((0, u64::MAX)),
+        };
+        assert_eq!(
+            table
+                .tcp_send_paced_with_test_prep(
+                    &sock_edt,
+                    &ctx,
+                    CapId::INVALID,
+                    b"stale-pin-reject",
+                    DEFAULT_IP_TTL,
+                    stale_prep,
+                )
+                .err(),
+            Some(SocketError::Tx(crate::TxError::FirewallDenied))
+        );
+        {
+            let g = sock_edt.tcp.lock();
+            let cb = &g.as_ref().unwrap().control;
+            assert_eq!(
+                cb.last_ack_sent, 7777,
+                "rejected paced send must not commit last_ack_sent"
+            );
+            assert_eq!(
+                cb.rcv_adv,
+                Some(7777),
+                "rejected paced send must not commit rcv_adv"
+            );
+        }
+        table.detach_tcp_uncharged(&sock_edt);
+
+        // 5. R2-B1-2: Negotiated lower MSS + TCP timestamps must constrain BOTH
+        //    `offbox_tcp_data_mss` (used by poll_readiness) and `tcp_send_inner`.
+        let sock_mss = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+            .expect("mss sock");
+        let mut tcb_mss =
+            TcpControlBlock::new_server(local_ip, 47_006, remote_ip, remote_port, 100, 200);
+        tcb_mss.state = TcpState::Established;
+        tcb_mss.snd_mss = 536;
+        tcb_mss.ts_enabled = true;
+        tcb_mss.cwnd = 64 * 1024;
+        tcb_mss.snd_wnd = 64 * 1024;
+        tcb_mss.srtt_us = 200_000;
+        assert_eq!(
+            SocketTable::offbox_tcp_data_mss(&tcb_mss, Some(1500)),
+            (524, 32),
+            "offbox_tcp_data_mss must clamp by negotiated snd_mss minus timestamp option overhead"
+        );
+        sock_mss.bind_local(local_ip, 47_006);
+        sock_mss.set_remote(remote_ip, remote_port);
+        sock_mss.attach_tcp(tcb_mss).expect("attach mss sock");
+        // B2-R3-3: 1049 bytes yields 3 segments at 524B effective MSS (536 - 12B
+        // timestamps), whereas regressing to raw 536B MSS would yield only 2.
+        let mss_out = table
+            .tcp_send_paced_with_test_prep(
+                &sock_mss,
+                &ctx,
+                CapId::INVALID,
+                &[0x33u8; 1049],
+                DEFAULT_IP_TTL,
+                prep,
+            )
+            .expect("paced small-mss send");
+        match mss_out {
+            TcpSendOutcome::PacedEnqueued {
+                bytes_sent,
+                seg_count,
+                ..
+            } => {
+                assert_eq!(bytes_sent, 1049);
+                assert_eq!(
+                    seg_count, 3,
+                    "1049 bytes at 524B effective MSS must emit 3 segments (distinguishing 524 vs 536)"
+                );
+            }
+            TcpSendOutcome::Direct { .. } => panic!("expected PacedEnqueued"),
+        }
+        table.detach_tcp_uncharged(&sock_mss);
+
+        // 5b. R3-B1-1 & R3-B1-3: Partial ACK before dispatch settlement immediately
+        //     clears `paced_pending` on the trimmed remainder so it never strands,
+        //     and sequential `mark_paced_dispatched` across a 64-segment queue is
+        //     O(1) per segment while preserving `xmit_time_monotonic`.
+        let mut tcb_ack =
+            TcpControlBlock::new_server(local_ip, 47_007, remote_ip, remote_port, 1000, 2000);
+        tcb_ack.state = TcpState::Established;
+        tcb_ack.snd_una = 1001;
+        tcb_ack.snd_nxt = 2001;
+        tcb_ack.snd_wnd = 65_535;
+        let partial_payload =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[0x44u8; 1000])
+                .expect("partial payload");
+        tcb_ack.send_buffer.ensure_capacity_for(1).expect("cap");
+        tcb_ack
+            .send_buffer
+            .push_reserved(TcpSegment::new_paced(1001, partial_payload, 5_000))
+            .expect("push partial");
+        tcb_ack.send_buffer_bytes = 1000;
+        let _ = crate::tcp::handle_ack(&mut tcb_ack, 1501, 5_010);
+        let rem = tcb_ack.send_buffer.front().expect("trimmed remainder");
+        assert_eq!(rem.seq, 1501);
+        assert_eq!(rem.data.len(), 500);
+        assert!(
+            !rem.is_paced_pending(),
+            "partial ACK proves initial TX occurred and must clear paced_pending on remainder"
+        );
+        assert!(rem.retry_due(5_010));
+        assert!(
+            !tcb_ack.send_buffer.mark_paced_dispatched(1001, 5_020),
+            "delayed dispatch settlement for already-trimmed seq must be a safe no-op"
+        );
+
+        let mut q_mono = crate::tcp::TcpSendQueue::new(HeapClass::SocketPayload);
+        q_mono.ensure_capacity_for(64).expect("cap 64");
+        for i in 0u32..64 {
+            let p = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[i as u8; 10])
+                .expect("seg payload");
+            q_mono
+                .push_reserved(TcpSegment::new_paced(
+                    10_000 + i * 10,
+                    p,
+                    1_000 + u64::from(i) * 20,
+                ))
+                .expect("push paced");
+        }
+        assert!(q_mono.xmit_time_monotonic());
+        for i in 0u32..64 {
+            // Normal +5ms dispatch jitter stays strictly ordered with neighbor EDTs (+20ms).
+            assert!(q_mono.mark_paced_dispatched(10_000 + i * 10, 1_005 + u64::from(i) * 20));
+        }
+        assert_eq!(
+            q_mono.take_paced_dispatch_steps_for_test(),
+            64,
+            "sequential dispatch settlement across 64 unacked segments must be O(1) per segment"
+        );
+        assert!(
+            q_mono.xmit_time_monotonic(),
+            "ordered paced dispatch timestamps must preserve xmit_time_monotonic"
+        );
+
+        // R4-B1-2: Delayed batch dispatch (provisional EDTs 1000ms and 1001ms both
+        // actually departing at 1005ms) must preserve `xmit_time_monotonic`, whereas
+        // genuinely reversed actual dispatch times (1005ms then 1004ms) must clear it.
+        let mut q_batch = crate::tcp::TcpSendQueue::new(HeapClass::SocketPayload);
+        q_batch.ensure_capacity_for(2).expect("cap batch");
+        let b0 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1u8; 10]).expect("b0");
+        let b1 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[2u8; 10]).expect("b1");
+        q_batch
+            .push_reserved(TcpSegment::new_paced(20_000, b0, 1_000))
+            .expect("push b0");
+        q_batch
+            .push_reserved(TcpSegment::new_paced(20_010, b1, 1_001))
+            .expect("push b1");
+        assert!(q_batch.mark_paced_dispatched(20_000, 1_005));
+        assert!(
+            q_batch.xmit_time_monotonic(),
+            "provisional EDT on still-pending successor must not break monotonicity"
+        );
+        assert!(q_batch.mark_paced_dispatched(20_010, 1_005));
+        assert!(
+            q_batch.xmit_time_monotonic(),
+            "delayed batch settling both segments at 1005ms must keep xmit_time_monotonic"
+        );
+        let mut q_rev = crate::tcp::TcpSendQueue::new(HeapClass::SocketPayload);
+        q_rev.ensure_capacity_for(2).expect("cap rev");
+        let r0 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1u8; 10]).expect("r0");
+        let r1 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[2u8; 10]).expect("r1");
+        q_rev
+            .push_reserved(TcpSegment::new_paced(21_000, r0, 1_000))
+            .expect("push r0");
+        q_rev
+            .push_reserved(TcpSegment::new_paced(21_010, r1, 1_001))
+            .expect("push r1");
+        assert!(q_rev.mark_paced_dispatched(21_000, 1_005));
+        assert!(q_rev.mark_paced_dispatched(21_010, 1_004));
+        assert!(
+            !q_rev.xmit_time_monotonic(),
+            "genuinely reversed actual dispatch times (1005 then 1004) must clear monotonicity"
+        );
+        // R5-B1-1: Unchanged EDT (`now_ms == old_sent_at` == 1004) after predecessor
+        // settled at 1005 must ALSO validate ordering and clear monotonicity.
+        let mut q_rev_eq = crate::tcp::TcpSendQueue::new(HeapClass::SocketPayload);
+        q_rev_eq.ensure_capacity_for(2).expect("cap rev_eq");
+        let e0 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1u8; 10]).expect("e0");
+        let e1 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[2u8; 10]).expect("e1");
+        q_rev_eq
+            .push_reserved(TcpSegment::new_paced(22_000, e0, 1_000))
+            .expect("push e0");
+        q_rev_eq
+            .push_reserved(TcpSegment::new_paced(22_010, e1, 1_004))
+            .expect("push e1");
+        assert!(q_rev_eq.mark_paced_dispatched(22_000, 1_005));
+        assert!(q_rev_eq.mark_paced_dispatched(22_010, 1_004));
+        assert!(
+            !q_rev_eq.xmit_time_monotonic(),
+            "unchanged EDT (1004) after predecessor settled at 1005 must clear monotonicity"
+        );
+
+        // R4-B1-1 & R5-B1-2: `push_front_reserved` of a paced segment into both empty
+        // and non-empty queues must reset `paced_dispatch_cursor` so it settles cleanly,
+        // and settling it later than an already-dispatched successor must clear monotonicity.
+        let mut q_front = crate::tcp::TcpSendQueue::new(HeapClass::SocketPayload);
+        q_front.ensure_capacity_for(2).expect("cap front");
+        let f1 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[3u8; 10]).expect("f1");
+        q_front
+            .push_front_reserved(TcpSegment::new_paced(30_010, f1, 2_000))
+            .expect("push front empty");
+        assert!(
+            q_front.mark_paced_dispatched(30_010, 2_005),
+            "paced segment inserted via push_front_reserved into empty queue must settle"
+        );
+        let f0 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[4u8; 10]).expect("f0");
+        q_front
+            .push_front_reserved(TcpSegment::new_paced(30_000, f0, 1_990))
+            .expect("push front nonempty");
+        assert!(
+            q_front.mark_paced_dispatched(30_000, 2_006),
+            "paced segment inserted via push_front_reserved into nonempty queue must settle"
+        );
+        assert!(
+            !q_front.xmit_time_monotonic(),
+            "front segment settling at 2006 after settled successor at 2005 must clear monotonicity"
+        );
+
+        // 6. C-R2-M2 & B2-R3-1: IPv6 multicast UDP oversized payload over reduced-MTU
+        //    VLAN must surface `SocketError::MessageTooLarge` (EMSGSIZE) on BOTH
+        //    ordinary and `UDP_SEGMENT` segmented paths, with panic-safe RAII cleanup.
+        struct ScopedVethVlan {
+            ns_id: u64,
+            veth_if: u32,
+            vlan_if: Option<u32>,
+        }
+        impl Drop for ScopedVethVlan {
+            fn drop(&mut self) {
+                if let Some(vlan) = self.vlan_if.take() {
+                    let _ = crate::vlan::delete_vlan(self.ns_id, vlan);
+                }
+                let _ = crate::veth::delete_veth_link(self.ns_id, self.veth_if);
+            }
+        }
+        let ns_v6_id = 88_312u64;
+        let ns_v6 = NamespaceId(ns_v6_id);
+        let (v6a, v6b) =
+            crate::veth::create_veth_pair(ns_v6_id, "m6va0", ns_v6_id, "m6vb0").expect("v6 veth");
+        let mut v6_if_guard = ScopedVethVlan {
+            ns_id: ns_v6_id,
+            veth_if: v6a,
+            vlan_if: None,
+        };
+        crate::veth::set_veth_flags(ns_v6_id, v6a, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("v6a up");
+        crate::veth::set_veth_flags(ns_v6_id, v6b, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("v6b up");
+        let v6a_snap = crate::veth::lookup_veth_by_index(ns_v6_id, v6a).expect("v6a snap");
+        let v6_vlan = crate::vlan::create_vlan(ns_v6_id, "m6va0.50", v6a, 50, v6a_snap.mac, 1280)
+            .expect("v6 vlan");
+        v6_if_guard.vlan_if = Some(v6_vlan);
+        crate::vlan::set_vlan_flags(
+            ns_v6_id,
+            v6_vlan,
+            crate::route::IFF_UP,
+            crate::route::IFF_UP,
+        )
+        .expect("v6 vlan up");
+        assert!(
+            crate::stack::resolve_ipv6_link_local_for_if(ns_v6_id, v6_vlan).is_some(),
+            "UP VLAN over UP veth pair must resolve a non-loopback IPv6 link-local source"
+        );
+        let udp6 = table
+            .create_udp_socket_in_domain(SocketDomain::Inet6, label, ns_v6)
+            .expect("create udp6");
+        let dst_mcast = crate::ipv6::Ipv6Addr::from_octets([
+            0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let mut opts = UdpV6SendOpts::default();
+        opts.out_ifindex = Some(v6_vlan);
+        opts.hop_limit = Some(1);
+        let oversized = alloc::vec![0xABu8; 1300];
+        assert_eq!(
+            table.send_udp_v6_loopback_opts(
+                &udp6,
+                &ctx,
+                CapId::INVALID,
+                dst_mcast,
+                5353,
+                opts,
+                &oversized,
+            ),
+            Err(SocketError::MessageTooLarge),
+            "ordinary IPv6 multicast UDP over 1280-MTU VLAN must return MessageTooLarge"
+        );
+        let mut gso_opts = opts;
+        gso_opts.gso_size = Some(1250); // 40 + 8 + 1250 = 1298 > 1280 VLAN MTU
+        let gso_payload = alloc::vec![0xCDu8; 2500];
+        assert_eq!(
+            table.send_udp_v6_loopback_opts(
+                &udp6,
+                &ctx,
+                CapId::INVALID,
+                dst_mcast,
+                5353,
+                gso_opts,
+                &gso_payload,
+            ),
+            Err(SocketError::MessageTooLarge),
+            "segmented IPv6 multicast UDP over 1280-MTU VLAN must return MessageTooLarge"
+        );
+        table.close(udp6.id);
+        drop(v6_if_guard);
     }
 }

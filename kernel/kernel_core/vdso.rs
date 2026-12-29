@@ -732,7 +732,7 @@ pub unsafe fn switch_vdso_to_timens_in_as(
         timens_frame,
         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
     );
-    let _ = mm::rmap_remove(old_phys as u64, child_pml4_phys as u64, vdso_va);
+    let _ = mm::rmap_remove_pte(old_phys as u64, child_pml4_phys as u64, vdso_va);
     let _ = mm::rmap_add(
         new_phys as u64,
         child_pml4_phys as u64,

@@ -5533,9 +5533,12 @@ pub(super) fn sys_sendto_resolved(
                 return Err(SyscallError::EDESTADDRREQ);
             }
             if is_udp && socket.domain == net::SocketDomain::Inet6 {
-                let (Some(rip6), Some(rport)) = (socket.remote_ip6(), socket.remote_port()) else {
+                let Some((rip6, rport, rscope, rscope_stale)) = socket.remote_v6_for_send() else {
                     return Err(SyscallError::EDESTADDRREQ);
                 };
+                if rscope_stale {
+                    return Err(SyscallError::ENODEV);
+                }
                 if len > UDP_MAX_PAYLOAD {
                     return Err(SyscallError::EMSGSIZE);
                 }
@@ -5548,7 +5551,19 @@ pub(super) fn sys_sendto_resolved(
                         return send_udp_payload(&socket, &ctx, cap_id, v4, rport, &[]);
                     }
                     return net::socket_table()
-                        .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, rport, &[])
+                        .send_udp_v6_loopback_opts(
+                            &socket,
+                            &ctx,
+                            cap_id,
+                            dst_ip6,
+                            rport,
+                            net::UdpV6SendOpts {
+                                scope_id: Some(rscope),
+                                connected_scope: true,
+                                ..net::UdpV6SendOpts::default()
+                            },
+                            &[],
+                        )
                         .map_err(socket_error_to_syscall);
                 }
                 validate_user_ptr(buf, len)?;
@@ -5561,7 +5576,19 @@ pub(super) fn sys_sendto_resolved(
                     return send_udp_payload(&socket, &ctx, cap_id, v4, rport, &data);
                 }
                 return net::socket_table()
-                    .send_udp_v6_loopback(&socket, &ctx, cap_id, dst_ip6, rport, &data)
+                    .send_udp_v6_loopback_opts(
+                        &socket,
+                        &ctx,
+                        cap_id,
+                        dst_ip6,
+                        rport,
+                        net::UdpV6SendOpts {
+                            scope_id: Some(rscope),
+                            connected_scope: true,
+                            ..net::UdpV6SendOpts::default()
+                        },
+                        &data,
+                    )
                     .map_err(socket_error_to_syscall);
             }
             if is_udp && socket.domain == net::SocketDomain::Inet4 {
@@ -5848,6 +5875,14 @@ pub(super) fn send_tcp_payload(
             Err(e) => Err(e),
         };
     }
+    // Capture the live connection generation BEFORE reading endpoint metadata so
+    // a concurrent teardown + reconnect cannot pair stale addresses with a new
+    // generation. A zero generation after deferred Fast Open handling means no
+    // active connection exists.
+    let initial_conn_gen = socket.active_tcp_conn_gen();
+    if initial_conn_gen == 0 {
+        return Err(SyscallError::ENOTCONN);
+    }
     let remote_ip = socket
         .remote_ip()
         .map(net::Ipv4Addr)
@@ -5856,6 +5891,9 @@ pub(super) fn send_tcp_payload(
         .local_ip()
         .map(net::Ipv4Addr)
         .filter(|ip| !ip.is_unspecified());
+    if socket.active_tcp_conn_gen() != initial_conn_gen {
+        return Err(SyscallError::ENOTCONN);
+    }
     let ttl = socket.ip_ttl();
 
     let (send_timeout, has_sndtimeo) = resolve_send_timeout(socket, nonblock, flags);
@@ -5865,8 +5903,18 @@ pub(super) fn send_tcp_payload(
 
     let is_loopback = local_ip.is_some_and(|ip| ip.is_loopback()) && remote_ip.is_loopback();
     loop {
+        let writable_wait = socket.tcp_writable_wait_snapshot();
+        if socket.active_tcp_conn_gen() != initial_conn_gen {
+            return Err(SyscallError::ENOTCONN);
+        }
         if is_loopback && !data.is_empty() {
-            match net::socket_table().tcp_send_loopback_fast(socket, ctx, cap_id, data) {
+            match net::socket_table().tcp_send_loopback_fast_for_gen(
+                socket,
+                ctx,
+                cap_id,
+                data,
+                initial_conn_gen,
+            ) {
                 Ok(Some(bytes_sent)) => return Ok(bytes_sent),
                 Ok(None) => {}
                 Err(net::SocketError::WouldBlock) => {
@@ -5883,7 +5931,7 @@ pub(super) fn send_tcp_payload(
                         }
                         None => None,
                     };
-                    match socket.wait_tcp_writable(remaining) {
+                    match socket.wait_tcp_writable_since(writable_wait, remaining) {
                         Ok(()) => continue,
                         Err(net::SocketError::WouldBlock) => {
                             return Err(if has_sndtimeo {
@@ -5898,21 +5946,38 @@ pub(super) fn send_tcp_payload(
                 Err(e) => return Err(socket_error_to_syscall(e)),
             }
         }
-        match net::socket_table().tcp_send(socket, ctx, cap_id, data) {
-            Ok((bytes_sent, segments)) => {
+        let send_res = net::socket_table().tcp_send_paced_for_gen(
+            socket,
+            ctx,
+            cap_id,
+            data,
+            ttl,
+            initial_conn_gen,
+        );
+        match send_res {
+            Ok(net::TcpSendOutcome::PacedEnqueued {
+                bytes_sent,
+                seg_count,
+                now_ns,
+            }) => {
+                // Segments were atomically admitted and enqueued into `FQ_TX_QDISC`
+                // under `sock.tcp`; drain ready EDT bursts now outside `sock.tcp`.
+                let _ = net::drain_paced_tx_queue(now_ns, seg_count.max(16));
+                return Ok(bytes_sent);
+            }
+            Ok(net::TcpSendOutcome::Direct {
+                bytes_sent,
+                segments,
+            }) => {
                 // Ignore transmit failures — data is already committed
                 // to the TCP send buffer with snd_nxt advanced. The retransmission
                 // timer will re-send on failure.
-                let pacing_rate_bps = socket.tcp_pacing_rate_bps();
-                let now_ns = crate::time::monotonic_ns();
                 let gso_mss = socket.tcp_maxseg().min(u32::from(u16::MAX)) as u16;
-                let _ = net::transmit_tcp_batch_paced_opts(
+                let _ = net::transmit_tcp_batch_opts(
                     local_ip,
                     remote_ip,
-                    segments,
+                    segments.as_slice(),
                     gso_mss,
-                    pacing_rate_bps,
-                    now_ns,
                     socket.net_ns_id.0,
                     ttl,
                 );
@@ -5932,7 +5997,7 @@ pub(super) fn send_tcp_payload(
                     }
                     None => None,
                 };
-                match socket.wait_tcp_writable(remaining) {
+                match socket.wait_tcp_writable_since(writable_wait, remaining) {
                     Ok(()) => continue,
                     Err(net::SocketError::WouldBlock) => {
                         return Err(if has_sndtimeo {
@@ -7690,9 +7755,12 @@ fn sys_sendmsg_inner(
                 );
             }
             if is_udp && socket.domain == net::SocketDomain::Inet6 {
-                let Some((rip6, rport, rscope)) = socket.remote_v6_with_scope() else {
+                let Some((rip6, rport, rscope, rscope_stale)) = socket.remote_v6_for_send() else {
                     return Err(SyscallError::EDESTADDRREQ);
                 };
+                if rscope_stale {
+                    return Err(SyscallError::ENODEV);
+                }
                 let dst_ip6 = net::Ipv6Addr(rip6);
                 let data = gather_iovecs_from_user(
                     &iov_array,
@@ -7719,13 +7787,17 @@ fn sys_sendmsg_inner(
                     return Err(SyscallError::EINVAL);
                 }
                 if let Some(src6) = send_cmsg.ipv6_src_override {
-                    if !net::socket_table().is_valid_ipv6_src_for_send(
-                        &socket,
-                        dst_ip6,
-                        Some(rscope),
-                        send_cmsg.ipv6_ifindex_override,
-                        src6,
-                    ) {
+                    let valid_src = net::socket_table()
+                        .is_valid_ipv6_src_for_send(
+                            &socket,
+                            dst_ip6,
+                            Some(rscope),
+                            true,
+                            send_cmsg.ipv6_ifindex_override,
+                            src6,
+                        )
+                        .map_err(socket_error_to_syscall)?;
+                    if !valid_src {
                         return Err(SyscallError::EADDRNOTAVAIL);
                     }
                 }
@@ -7738,6 +7810,7 @@ fn sys_sendmsg_inner(
                         rport,
                         net::UdpV6SendOpts {
                             scope_id: Some(rscope),
+                            connected_scope: true,
                             src_ip6: send_cmsg.ipv6_src_override,
                             out_ifindex: send_cmsg.ipv6_ifindex_override,
                             hop_limit: send_cmsg.ipv6_hoplimit_override,
@@ -7840,13 +7913,17 @@ fn sys_sendmsg_inner(
                 let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
             }
             if let Some(src6) = send_cmsg.ipv6_src_override {
-                if !net::socket_table().is_valid_ipv6_src_for_send(
-                    &socket,
-                    dst_ip6,
-                    Some(dest6.sin6_scope_id),
-                    send_cmsg.ipv6_ifindex_override,
-                    src6,
-                ) {
+                let valid_src = net::socket_table()
+                    .is_valid_ipv6_src_for_send(
+                        &socket,
+                        dst_ip6,
+                        Some(dest6.sin6_scope_id),
+                        false,
+                        send_cmsg.ipv6_ifindex_override,
+                        src6,
+                    )
+                    .map_err(socket_error_to_syscall)?;
+                if !valid_src {
                     return Err(SyscallError::EADDRNOTAVAIL);
                 }
             }
@@ -7859,6 +7936,7 @@ fn sys_sendmsg_inner(
                     dst_port,
                     net::UdpV6SendOpts {
                         scope_id: Some(dest6.sin6_scope_id),
+                        connected_scope: false,
                         src_ip6: send_cmsg.ipv6_src_override,
                         out_ifindex: send_cmsg.ipv6_ifindex_override,
                         hop_limit: send_cmsg.ipv6_hoplimit_override,
@@ -10186,7 +10264,9 @@ pub(super) fn sys_setsockopt(
             if val > 0 {
                 let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, val as u32)?;
             }
-            socket.set_ipv6_multicast_if(val as u32);
+            socket
+                .try_set_ipv6_multicast_if(val as u32)
+                .map_err(socket_error_to_syscall)?;
             Ok(0)
         }
         (IPPROTO_IPV6, IPV6_MULTICAST_HOPS) => {
@@ -10237,7 +10317,7 @@ pub(super) fn sys_setsockopt(
                 } else {
                     0
                 };
-                let (first_join, eff_if) = socket
+                let (first_join, eff_if, link_gen) = socket
                     .join_ipv6_multicast_group(group, ifindex)
                     .map_err(|e| match e {
                         net::SocketError::InvalidState => SyscallError::EINVAL,
@@ -10246,12 +10326,12 @@ pub(super) fn sys_setsockopt(
                         other => socket_error_to_syscall(other),
                     })?;
                 if first_join {
-                    net::transmit_mld_report(ns_id, eff_if, group, false);
+                    net::transmit_mld_report_gen(ns_id, eff_if, link_gen, group, false);
                 }
             } else {
                 // Match stored membership even if `raw_ifindex` disappeared
                 // (e.g. physical NIC moved out or virtual link deleted).
-                let (last_leave, eff_if) = socket
+                let (last_leave, eff_if, link_gen) = socket
                     .leave_ipv6_multicast_group(group, raw_ifindex)
                     .map_err(|e| match e {
                         net::SocketError::InvalidState => SyscallError::EINVAL,
@@ -10259,7 +10339,7 @@ pub(super) fn sys_setsockopt(
                         other => socket_error_to_syscall(other),
                     })?;
                 if last_leave {
-                    net::transmit_mld_report(ns_id, eff_if, group, true);
+                    net::transmit_mld_report_gen(ns_id, eff_if, link_gen, group, true);
                 }
             }
             Ok(0)
@@ -11131,9 +11211,12 @@ pub(super) fn send_connected_udp_writev(
     }
     match socket.domain {
         net::SocketDomain::Inet6 => {
-            let (Some(rip6), Some(rport)) = (socket.remote_ip6(), socket.remote_port()) else {
+            let Some((rip6, rport, rscope, rscope_stale)) = socket.remote_v6_for_send() else {
                 return Err(SyscallError::EDESTADDRREQ);
             };
+            if rscope_stale {
+                return Err(SyscallError::ENODEV);
+            }
             let dst_ip6 = net::Ipv6Addr(rip6);
             if let Some(v4) = dst_ip6.to_ipv4_mapped() {
                 if socket.ipv6_v6only() {
@@ -11142,7 +11225,19 @@ pub(super) fn send_connected_udp_writev(
                 return send_udp_payload(socket, ctx, cap_id, v4, rport, &data);
             }
             net::socket_table()
-                .send_udp_v6_loopback(socket, ctx, cap_id, dst_ip6, rport, &data)
+                .send_udp_v6_loopback_opts(
+                    socket,
+                    ctx,
+                    cap_id,
+                    dst_ip6,
+                    rport,
+                    net::UdpV6SendOpts {
+                        scope_id: Some(rscope),
+                        connected_scope: true,
+                        ..net::UdpV6SendOpts::default()
+                    },
+                    &data,
+                )
                 .map_err(socket_error_to_syscall)
         }
         net::SocketDomain::Inet4 => {
@@ -13130,5 +13225,102 @@ mod tests {
                 .store(true, core::sync::atomic::Ordering::Release);
             assert!(killable_abort_locked(&proc));
         }
+    }
+
+    #[test]
+    fn paced_drain_notifies_registered_inet_socket_wait_key() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let _hooks_guard = net::install_socket_wait_hooks_for_test(&KERNEL_SOCKET_WAIT_HOOKS);
+
+        let ns_id = 88_401u64;
+        let ns = cap::NamespaceId(ns_id);
+        let local_ip = net::Ipv4Addr::new(10, 244, 0, 2);
+        let remote_ip = net::Ipv4Addr::new(198, 51, 100, 88);
+        let local_port = 48_200u16;
+        let remote_port = 443u16;
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let table = net::socket_table();
+
+        struct ScopedSock(net::SocketArc);
+        impl Drop for ScopedSock {
+            fn drop(&mut self) {
+                net::socket_table().close(self.0.id);
+            }
+        }
+        let sock = ScopedSock(
+            table
+                .create_tcp_socket_in_domain(
+                    net::SocketDomain::Inet4,
+                    net::SocketLabel {
+                        creator: ctx,
+                        secmark: 0,
+                    },
+                    ns,
+                )
+                .expect("create inet tcp socket"),
+        );
+        let mut tcb = net::tcp::TcpControlBlock::new_server(
+            local_ip,
+            local_port,
+            remote_ip,
+            remote_port,
+            1000,
+            2000,
+        );
+        tcb.state = net::tcp::TcpState::Established;
+        tcb.snd_mss = net::tcp::TCP_ETHERNET_MSS;
+        tcb.cwnd = 256 * 1024;
+        tcb.snd_wnd = 256 * 1024;
+        tcb.srtt_us = 200_000;
+        sock.0
+            .setup_active_tcp_for_test(local_ip, local_port, remote_ip, remote_port, tcb)
+            .expect("attach tcp");
+        let conn_gen = sock.0.active_tcp_conn_gen();
+        let waiters = sock.0.tcp_waiters().expect("tcp_waiters");
+        let wq_epoch_before = waiters.wake_epoch();
+        let wait_key = crate::wait_key::WaitKey::InetSocket(sock.0.id);
+        let guard = crate::wait_key::PollWaitGuard::try_acquire(&[wait_key])
+            .expect("acquire InetSocket poll waiter");
+        guard.prepare_scan();
+        let epoch_before = crate::wait_key::current_epoch(wait_key);
+
+        let flow_hash =
+            net::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, local_port, remote_port);
+        for _ in 0..net::qdisc::FQ_DEFAULT_FLOW_PLIMIT {
+            let item = net::qdisc::FqTxTcpSegment {
+                sock_id: Some(sock.0.id),
+                conn_gen,
+                src_ip: Some(local_ip),
+                dst_ip: remote_ip,
+                net_ns_id: ns_id,
+                ttl: 64,
+                mss: 0,
+                tx_device_pin: None,
+                segment: net::WirePacket::try_copy_from_slice_for_test(&[0u8; 20]).expect("seg"),
+            };
+            net::qdisc::fq_enqueue_tcp_v4(flow_hash, item, 1_000_000, 1_000_000_000)
+                .map_err(|(e, _)| e)
+                .expect("fill fq");
+        }
+        assert!(!sock.0.poll_readiness().writable);
+        // Drain paced TX queue -> must invoke SocketWaitHooks::wake_all -> notify_wait_key(InetSocket(id))!
+        let drained = net::stack::drain_paced_tx_queue(2_000_000_000, 64);
+        assert!(drained >= 1);
+        assert!(
+            crate::wait_key::current_epoch(wait_key) > epoch_before,
+            "paced drain must advance WaitKey::InetSocket(id) epoch via kernel SocketWaitHooks"
+        );
+        assert!(
+            guard.try_consume_wakeup_for_test(),
+            "registered PollWaitGuard on WaitKey::InetSocket(id) must receive wakeup token"
+        );
+        assert_eq!(
+            waiters.wait_since(wq_epoch_before, Some(1_000_000)),
+            net::WaitOutcome::Woken,
+            "tcp_waiters epoch must advance so blocking sendmsg wakes without lost wakeup"
+        );
+        assert!(sock.0.poll_readiness().writable);
+        drop(guard);
     }
 }

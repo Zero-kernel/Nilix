@@ -52,6 +52,7 @@ const FATTR_SIZE: u32 = 1 << 3;
 const FATTR_ATIME: u32 = 1 << 4;
 const FATTR_MTIME: u32 = 1 << 5;
 const RENAME_NOREPLACE: u32 = 1 << 0;
+const RENAME_EXCHANGE: u32 = 1 << 1;
 const RENAME_WHITEOUT: u32 = 1 << 2;
 
 const FUSE_ATTR_LEN: usize = 88;
@@ -298,6 +299,8 @@ pub struct FuseFs {
     inodes: Mutex<FallibleOrderedMap<u64, Weak<FuseInode>>>,
     self_ref: Mutex<Option<Weak<FuseFs>>>,
     root: Mutex<Option<Arc<FuseInode>>>,
+    destroyed: core::sync::atomic::AtomicBool,
+    channel_bound: core::sync::atomic::AtomicBool,
 }
 
 /// A VFS inode representing a remote node served by a FUSE daemon.
@@ -312,25 +315,37 @@ pub struct FuseInode {
     /// inode so `Drop` never loses a `FORGET` behind `FUSE_RELEASE` barriers
     /// and never allocates heap on drop.
     final_forget: Option<FuseFinalForgetNode>,
+    /// Set when VFS confirms final removal (unlink of last link, rmdir, or
+    /// overwrite), so `Drop` retires inode-scoped `inotify`/`fanotify` watches
+    /// at actual final reclamation even if an open FD survived publication.
+    unlinked: AtomicBool,
 }
 
 impl FuseFs {
-    /// Mount a FUSE filesystem on an already-opened `/dev/fuse` channel.
-    ///
-    /// Enqueues `FUSE_INIT` asynchronously without blocking so single-process
-    /// daemons can enter their `/dev/fuse` read loop immediately after `mount(2)`.
-    pub fn mount(channel: Arc<FuseChannel>, opts: FuseMountOptions) -> Result<Arc<Self>, FsError> {
+    /// Prepare a `FuseFs` and pre-allocate its `FUSE_INIT` request without
+    /// irreversibly marking the `/dev/fuse` channel mounted, so a pre-commit
+    /// retry (`EAGAIN`) can drop the unpublished `FuseFs` without aborting the
+    /// channel.
+    pub fn prepare(
+        channel: Arc<FuseChannel>,
+        opts: FuseMountOptions,
+    ) -> Result<(Arc<Self>, kernel_core::fuse_channel::PreparedFuseMount), FsError> {
         let root_ftype = file_type_from_mode(opts.root_mode).map_err(|_| FsError::Invalid)?;
         if root_ftype != FileType::Directory {
             return Err(FsError::Invalid);
         }
         let fs_id = crate::identity::allocate_fs_id()?;
-        channel.bind_mount().map_err(|e| match e {
+        let prepared = channel.prepare_mount().map_err(|e| match e {
             SyscallError::ENOMEM => FsError::NoMem,
             SyscallError::EBUSY => FsError::Busy,
             _ => FsError::Invalid,
         })?;
 
+        // Increment `ACTIVE_FUSE_MOUNTS` BEFORE constructing `Self` inside
+        // fallible `Arc::try_new`: if allocation fails, Rust drops `Self` and
+        // `FuseFs::drop` balances the counter back to its exact prior value.
+        let _ = ACTIVE_FUSE_MOUNTS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
         let fs = Arc::try_new(Self {
             fs_id,
             channel,
@@ -338,10 +353,10 @@ impl FuseFs {
             inodes: Mutex::new(FallibleOrderedMap::new()),
             self_ref: Mutex::new(None),
             root: Mutex::new(None),
+            destroyed: core::sync::atomic::AtomicBool::new(false),
+            channel_bound: core::sync::atomic::AtomicBool::new(false),
         })
         .map_err(|_| FsError::NoMem)?;
-        let _ = ACTIVE_FUSE_MOUNTS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
 
         let root = Arc::try_new(FuseInode {
             fs: Arc::downgrade(&fs),
@@ -350,6 +365,7 @@ impl FuseFs {
             file_type: FileType::Directory,
             nlookup: AtomicU64::new(1),
             final_forget: None,
+            unlinked: AtomicBool::new(false),
         })
         .map_err(|_| FsError::NoMem)?;
 
@@ -361,6 +377,56 @@ impl FuseFs {
         *fs.self_ref.lock() = Some(Arc::downgrade(&fs));
         *fs.root.lock() = Some(root);
 
+        Ok((fs, prepared))
+    }
+
+    /// Exclusively reserve this `FuseFs`'s channel for mount publication
+    /// without making `FUSE_INIT` visible to the daemon yet. Dropping the
+    /// returned reservation cancels cleanly if VFS mount insertion or
+    /// propagation fails.
+    pub fn reserve_prepared_mount(
+        &self,
+        prepared: kernel_core::fuse_channel::PreparedFuseMount,
+    ) -> Result<kernel_core::fuse_channel::ReservedFuseMount, FsError> {
+        self.channel
+            .reserve_mount_commit(prepared)
+            .map_err(|e| match e {
+                SyscallError::ENOMEM => FsError::NoMem,
+                SyscallError::EBUSY => FsError::Busy,
+                _ => FsError::Invalid,
+            })
+    }
+
+    /// Infallibly finalize a reserved mount immediately before VFS lifecycle
+    /// publication, marking `channel_bound` and exposing `FUSE_INIT` to the
+    /// daemon. Enforces channel identity in all builds.
+    pub fn finalize_reserved_mount(&self, reserved: kernel_core::fuse_channel::ReservedFuseMount) {
+        assert!(
+            reserved.belongs_to(&self.channel),
+            "FuseFs::finalize_reserved_mount called with reservation from another FuseChannel"
+        );
+        self.channel_bound.store(true, Ordering::Release);
+        reserved.finalize();
+    }
+
+    /// Commit a reservation returned by [`Self::prepare`], marking the channel
+    /// mounted and enqueuing `FUSE_INIT`.
+    pub fn commit_prepared_mount(
+        &self,
+        prepared: kernel_core::fuse_channel::PreparedFuseMount,
+    ) -> Result<(), FsError> {
+        let reserved = self.reserve_prepared_mount(prepared)?;
+        self.finalize_reserved_mount(reserved);
+        Ok(())
+    }
+
+    /// Mount a FUSE filesystem on an already-opened `/dev/fuse` channel.
+    ///
+    /// Enqueues `FUSE_INIT` asynchronously without blocking so single-process
+    /// daemons can enter their `/dev/fuse` read loop immediately after `mount(2)`.
+    pub fn mount(channel: Arc<FuseChannel>, opts: FuseMountOptions) -> Result<Arc<Self>, FsError> {
+        let (fs, prepared) = Self::prepare(channel, opts)?;
+        fs.commit_prepared_mount(prepared)?;
         Ok(fs)
     }
 
@@ -437,6 +503,22 @@ impl FuseFs {
             .map_err(map_fuse_errno)
     }
 
+    fn call_daemon_with_creds_and_late_callback(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        payload: &[u8],
+        late_cb: Option<crate::topology::LateCompletionCallback>,
+    ) -> Result<Vec<u8>, FsError> {
+        self.check_caller_access(uid)?;
+        let pid = current_pid().unwrap_or(0) as u32;
+        self.channel
+            .call_with_late_callback(opcode, nodeid, uid, gid, pid, payload, late_cb)
+            .map_err(map_fuse_errno)
+    }
+
     fn reserve_forget_slot(&self) -> Result<FuseForgetReservation<'_>, FsError> {
         self.channel.reserve_forget_slot().map_err(|e| match e {
             SyscallError::EAGAIN => FsError::Again,
@@ -461,6 +543,7 @@ impl FuseFs {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn call_daemon_create_with_creds(
         &self,
         parent_id: u64,
@@ -469,11 +552,17 @@ impl FuseFs {
         payload: &[u8],
         release_res: FuseReleaseReservation,
         forget_node: FuseFinalForgetNode,
-    ) -> Result<(Vec<u8>, FuseReleaseReservation, FuseFinalForgetNode), FsError> {
-        self.check_caller_access(uid)?;
+        late_cb: Option<crate::topology::LateCompletionCallback>,
+    ) -> Result<
+        (Vec<u8>, FuseReleaseReservation, FuseFinalForgetNode),
+        (FsError, Option<crate::topology::LateCompletionCallback>),
+    > {
+        if let Err(e) = self.check_caller_access(uid) {
+            return Err((e, late_cb));
+        }
         let pid = current_pid().unwrap_or(0) as u32;
         self.channel
-            .call_create(
+            .call_create_with_late_callback(
                 parent_id,
                 uid,
                 gid,
@@ -482,8 +571,9 @@ impl FuseFs {
                 FUSE_ENTRY_OUT_LEN,
                 release_res,
                 forget_node,
+                late_cb,
             )
-            .map_err(map_fuse_errno)
+            .map_err(|(e, cb)| (map_fuse_errno(e), cb))
     }
 
     fn call_daemon_entry<'a>(
@@ -496,9 +586,26 @@ impl FuseFs {
         payload: &[u8],
         forget: FuseForgetReservation<'a>,
     ) -> Result<(Vec<u8>, FuseForgetReservation<'a>), FsError> {
+        self.call_daemon_entry_with_late_callback(
+            opcode, nodeid, uid, gid, pid, payload, forget, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_daemon_entry_with_late_callback<'a>(
+        &'a self,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        payload: &[u8],
+        forget: FuseForgetReservation<'a>,
+        late_cb: Option<crate::topology::LateCompletionCallback>,
+    ) -> Result<(Vec<u8>, FuseForgetReservation<'a>), FsError> {
         self.check_caller_access(uid)?;
         self.channel
-            .call_entry(opcode, nodeid, uid, gid, pid, payload, forget)
+            .call_entry_with_late_callback(opcode, nodeid, uid, gid, pid, payload, forget, late_cb)
             .map_err(map_fuse_errno)
     }
 
@@ -529,7 +636,11 @@ impl FuseFs {
     }
 
     #[cfg(test)]
-    fn get_or_create_inode(&self, nodeid: u64, ftype: FileType) -> Result<Arc<FuseInode>, FsError> {
+    pub(crate) fn get_or_create_inode(
+        &self,
+        nodeid: u64,
+        ftype: FileType,
+    ) -> Result<Arc<FuseInode>, FsError> {
         let forget = self.reserve_forget_slot()?;
         self.get_or_create_inode_with_reservation(nodeid, ftype, forget)
     }
@@ -550,15 +661,43 @@ impl FuseFs {
         forget: FuseForgetReservation<'_>,
         preallocated_forget_node: Option<FuseFinalForgetNode>,
     ) -> Result<Arc<FuseInode>, FsError> {
+        self.get_or_create_inode_with_reservation_deferred(
+            nodeid,
+            ftype,
+            forget,
+            preallocated_forget_node,
+            None,
+        )
+    }
+
+    fn get_or_create_inode_with_reservation_deferred(
+        &self,
+        nodeid: u64,
+        ftype: FileType,
+        forget: FuseForgetReservation<'_>,
+        preallocated_forget_node: Option<FuseFinalForgetNode>,
+        defer_context: Option<&MutationContext<'_>>,
+    ) -> Result<Arc<FuseInode>, FsError> {
         if nodeid == FUSE_ROOT_ID {
             return Err(FsError::Io);
         }
-        // The daemon has granted one lookup. If we cannot retain it,
-        // return it via the pre-reserved forget slot after leaving the cache lock.
+        // The daemon has granted one lookup. If we cannot retain it, either
+        // defer compensating `FUSE_FORGET` onto `defer_context` so VFS publishes
+        // the committed creation strictly BEFORE the daemon can reuse `nodeid`,
+        // or return it immediately when no VFS publication context is present.
         match self.cache_lookup(nodeid, ftype, preallocated_forget_node) {
             Ok(inode) => Ok(inode),
             Err(err) => {
-                forget.commit_forget(nodeid, 1);
+                if let Some(ctx) = defer_context {
+                    ctx.defer_post_publish_cleanup(
+                        crate::topology::PostPublishCleanup::FuseReservedForget {
+                            reservation: forget.into_owned(Arc::clone(&self.channel)),
+                            nodeid,
+                        },
+                    );
+                } else {
+                    forget.commit_forget(nodeid, 1);
+                }
                 Err(err)
             }
         }
@@ -616,6 +755,7 @@ impl FuseFs {
             // map lock. Only published inodes own lookup references.
             nlookup: AtomicU64::new(0),
             final_forget: Some(final_forget),
+            unlinked: AtomicBool::new(false),
         })
         .map_err(|_| FsError::NoMem)?;
         map.try_insert(nodeid, Arc::downgrade(&inode))
@@ -747,7 +887,7 @@ impl FileSystem for FuseFs {
                 let payload = Self::make_cstr_payload(&hdr, name)?;
                 let pid = current_pid().unwrap_or(0) as u32;
                 let forget = self.reserve_forget_slot()?;
-                let (reply, forget) = self.call_daemon_entry(
+                let (reply, forget) = self.call_daemon_entry_with_late_callback(
                     FUSE_MKDIR,
                     parent_id,
                     context.uid,
@@ -755,23 +895,36 @@ impl FileSystem for FuseFs {
                     pid,
                     &payload,
                     forget,
+                    context.take_late_completion(),
                 )?;
+                context.mark_create_succeeded();
                 let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
                     Ok(parsed) => parsed,
                     Err(err) => {
                         if reply.len() >= 8 {
                             let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                             if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
-                                forget.commit_forget(raw_nodeid, 1);
+                                context.mark_create_committed(raw_nodeid);
+                                context.defer_post_publish_cleanup(
+                                    crate::topology::PostPublishCleanup::FuseReservedForget {
+                                        reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                        nodeid: raw_nodeid,
+                                    },
+                                );
                             }
                         }
                         return Err(err);
                     }
                 };
-                Ok(self.get_or_create_inode_with_reservation(
+                if nodeid != FUSE_ROOT_ID {
+                    context.mark_create_committed(nodeid);
+                }
+                Ok(self.get_or_create_inode_with_reservation_deferred(
                     nodeid,
                     stat.mode.file_type,
                     forget,
+                    None,
+                    Some(context),
                 )?)
             }
             FileType::Regular => {
@@ -792,8 +945,10 @@ impl FileSystem for FuseFs {
                     &payload,
                     release_res,
                     cancel_forget,
+                    context.take_late_completion(),
                 ) {
                     Ok((reply, release_res, cancel_forget)) => {
+                        context.mark_create_succeeded();
                         let pid = current_pid().unwrap_or(0) as u32;
                         if reply.len() < FUSE_ENTRY_OUT_LEN + FUSE_OPEN_OUT_LEN {
                             // Even on a truncated successful FUSE_CREATE reply,
@@ -804,6 +959,9 @@ impl FileSystem for FuseFs {
                                 let raw_nodeid =
                                     u64::from_le_bytes(reply[0..8].try_into().unwrap());
                                 if raw_nodeid != 0 {
+                                    if raw_nodeid != FUSE_ROOT_ID {
+                                        context.mark_create_committed(raw_nodeid);
+                                    }
                                     if reply.len() >= FUSE_ENTRY_OUT_LEN + 8 {
                                         let fh = u64::from_le_bytes(
                                             reply[FUSE_ENTRY_OUT_LEN..FUSE_ENTRY_OUT_LEN + 8]
@@ -821,7 +979,12 @@ impl FileSystem for FuseFs {
                                         );
                                     }
                                     if raw_nodeid != FUSE_ROOT_ID {
-                                        cancel_forget.commit_forget(raw_nodeid, 1);
+                                        context.defer_post_publish_cleanup(
+                                            crate::topology::PostPublishCleanup::FuseOwnedForget {
+                                                node: cancel_forget,
+                                                nodeid: raw_nodeid,
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -838,6 +1001,9 @@ impl FileSystem for FuseFs {
                                 let raw_nodeid =
                                     u64::from_le_bytes(reply[0..8].try_into().unwrap());
                                 if raw_nodeid != 0 {
+                                    if raw_nodeid != FUSE_ROOT_ID {
+                                        context.mark_create_committed(raw_nodeid);
+                                    }
                                     release_res.commit_release_with_creds(
                                         FUSE_RELEASE,
                                         raw_nodeid,
@@ -848,7 +1014,12 @@ impl FileSystem for FuseFs {
                                         pid,
                                     );
                                     if raw_nodeid != FUSE_ROOT_ID {
-                                        cancel_forget.commit_forget(raw_nodeid, 1);
+                                        context.defer_post_publish_cleanup(
+                                            crate::topology::PostPublishCleanup::FuseOwnedForget {
+                                                node: cancel_forget,
+                                                nodeid: raw_nodeid,
+                                            },
+                                        );
                                     }
                                 }
                                 return Err(err);
@@ -859,6 +1030,9 @@ impl FileSystem for FuseFs {
                         // (preserving the initiating caller's uid/gid/pid) so
                         // FUSE_FORGET for `nodeid` can never overtake
                         // FUSE_RELEASE and queue saturation never drops it.
+                        if nodeid != FUSE_ROOT_ID {
+                            context.mark_create_committed(nodeid);
+                        }
                         release_res.commit_release_with_creds(
                             FUSE_RELEASE,
                             nodeid,
@@ -868,32 +1042,62 @@ impl FileSystem for FuseFs {
                             context.gid,
                             pid,
                         );
-                        Ok(self.get_or_create_inode_with_reservation_and_node(
+                        Ok(self.get_or_create_inode_with_reservation_deferred(
                             nodeid,
                             stat.mode.file_type,
                             forget,
                             Some(cancel_forget),
+                            Some(context),
                         )?)
                     }
-                    Err(FsError::NotSupported) => {
+                    Err((FsError::NotSupported, returned_cb)) => {
                         let mut mhdr = [0u8; 16];
                         mhdr[0..4].copy_from_slice(&raw_mode.to_le_bytes());
                         let mpayload = Self::make_cstr_payload(&mhdr, name)?;
-                        let reply = self.call_daemon_with_creds(
+                        let pid = current_pid().unwrap_or(0) as u32;
+                        let (reply, forget) = self.call_daemon_entry_with_late_callback(
                             FUSE_MKNOD,
                             parent_id,
                             context.uid,
                             context.gid,
+                            pid,
                             &mpayload,
+                            forget,
+                            returned_cb,
                         )?;
-                        let (nodeid, stat) = parse_fuse_entry_out(self.fs_id, &reply)?;
-                        Ok(self.get_or_create_inode_with_reservation(
+                        context.mark_create_succeeded();
+                        let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
+                            Ok(parsed) => parsed,
+                            Err(err) => {
+                                if reply.len() >= 8 {
+                                    let raw_nodeid =
+                                        u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                                    if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
+                                        context.mark_create_committed(raw_nodeid);
+                                        context.defer_post_publish_cleanup(
+                                            crate::topology::PostPublishCleanup::FuseReservedForget {
+                                                reservation: forget
+                                                    .into_owned(Arc::clone(&self.channel)),
+                                                nodeid: raw_nodeid,
+                                            },
+                                        );
+                                    }
+                                }
+                                return Err(err);
+                            }
+                        };
+                        if nodeid != FUSE_ROOT_ID {
+                            context.mark_create_committed(nodeid);
+                        }
+                        Ok(self.get_or_create_inode_with_reservation_deferred(
                             nodeid,
                             stat.mode.file_type,
                             forget,
+                            None,
+                            Some(context),
                         )?)
                     }
-                    Err(e) => Err(e),
+                    Err((e, _)) => Err(e),
                 }
             }
             _ => {
@@ -902,7 +1106,7 @@ impl FileSystem for FuseFs {
                 let mpayload = Self::make_cstr_payload(&mhdr, name)?;
                 let pid = current_pid().unwrap_or(0) as u32;
                 let forget = self.reserve_forget_slot()?;
-                let (reply, forget) = self.call_daemon_entry(
+                let (reply, forget) = self.call_daemon_entry_with_late_callback(
                     FUSE_MKNOD,
                     parent_id,
                     context.uid,
@@ -910,23 +1114,36 @@ impl FileSystem for FuseFs {
                     pid,
                     &mpayload,
                     forget,
+                    context.take_late_completion(),
                 )?;
+                context.mark_create_succeeded();
                 let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
                     Ok(parsed) => parsed,
                     Err(err) => {
                         if reply.len() >= 8 {
                             let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                             if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
-                                forget.commit_forget(raw_nodeid, 1);
+                                context.mark_create_committed(raw_nodeid);
+                                context.defer_post_publish_cleanup(
+                                    crate::topology::PostPublishCleanup::FuseReservedForget {
+                                        reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                        nodeid: raw_nodeid,
+                                    },
+                                );
                             }
                         }
                         return Err(err);
                     }
                 };
-                Ok(self.get_or_create_inode_with_reservation(
+                if nodeid != FUSE_ROOT_ID {
+                    context.mark_create_committed(nodeid);
+                }
+                Ok(self.get_or_create_inode_with_reservation_deferred(
                     nodeid,
                     stat.mode.file_type,
                     forget,
+                    None,
+                    Some(context),
                 )?)
             }
         }
@@ -954,8 +1171,14 @@ impl FileSystem for FuseFs {
                 Err(e) => return Err(e),
             },
         };
-        let _ =
-            self.call_daemon_with_creds(opcode, parent_id, context.uid, context.gid, &payload)?;
+        let _ = self.call_daemon_with_creds_and_late_callback(
+            opcode,
+            parent_id,
+            context.uid,
+            context.gid,
+            &payload,
+            context.take_late_completion(),
+        )?;
         Ok(())
     }
 
@@ -1003,12 +1226,13 @@ impl FileSystem for FuseFs {
             payload.extend_from_slice(new_name.as_bytes());
             payload.push(0);
             let _ = self
-                .call_daemon_with_creds(
+                .call_daemon_with_creds_and_late_callback(
                     FUSE_RENAME2,
                     old_dir_id,
                     context.uid,
                     context.gid,
                     &payload,
+                    context.take_late_completion(),
                 )
                 .map_err(|err| match err {
                     FsError::NotSupported => FsError::Invalid,
@@ -1028,12 +1252,13 @@ impl FileSystem for FuseFs {
         payload.extend_from_slice(new_name.as_bytes());
         payload.push(0);
 
-        let _ = self.call_daemon_with_creds(
+        let _ = self.call_daemon_with_creds_and_late_callback(
             FUSE_RENAME,
             old_dir_id,
             context.uid,
             context.gid,
             &payload,
+            context.take_late_completion(),
         )?;
         Ok(())
     }
@@ -1080,12 +1305,68 @@ impl FileSystem for FuseFs {
         payload.extend_from_slice(new_name.as_bytes());
         payload.push(0);
         let _ = self
-            .call_daemon_with_creds(FUSE_RENAME2, old_dir_id, context.uid, context.gid, &payload)
+            .call_daemon_with_creds_and_late_callback(
+                FUSE_RENAME2,
+                old_dir_id,
+                context.uid,
+                context.gid,
+                &payload,
+                context.take_late_completion(),
+            )
             .map_err(|err| match err {
                 FsError::NotSupported => FsError::Invalid,
                 other => other,
             })?;
         Ok(None)
+    }
+
+    fn rename_exchange(
+        &self,
+        old_parent: &Arc<dyn Inode>,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_name: &str,
+        _expected_src_ino: u64,
+        _expected_dest_ino: u64,
+        context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        if self.opts.readonly {
+            return Err(FsError::ReadOnly);
+        }
+        let old_dir_id = self.require_nodeid(old_parent)?;
+        let new_dir_id = self.require_nodeid(new_parent)?;
+        if old_name.is_empty()
+            || new_name.is_empty()
+            || old_name.contains('\0')
+            || new_name.contains('\0')
+        {
+            return Err(FsError::Invalid);
+        }
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(16 + old_name.len() + 1 + new_name.len() + 1)
+            .map_err(|_| FsError::NoMem)?;
+        payload.extend_from_slice(&new_dir_id.to_le_bytes());
+        payload.extend_from_slice(&RENAME_EXCHANGE.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(old_name.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(new_name.as_bytes());
+        payload.push(0);
+        let _ = self
+            .call_daemon_with_creds_and_late_callback(
+                FUSE_RENAME2,
+                old_dir_id,
+                context.uid,
+                context.gid,
+                &payload,
+                context.take_late_completion(),
+            )
+            .map_err(|err| match err {
+                FsError::NotSupported => FsError::Invalid,
+                other => other,
+            })?;
+        Ok(())
     }
 
     fn symlink(
@@ -1112,7 +1393,7 @@ impl FileSystem for FuseFs {
         payload.push(0);
         let pid = current_pid().unwrap_or(0) as u32;
         let forget = self.reserve_forget_slot()?;
-        let (reply, forget) = self.call_daemon_entry(
+        let (reply, forget) = self.call_daemon_entry_with_late_callback(
             FUSE_SYMLINK,
             parent_id,
             context.uid,
@@ -1120,20 +1401,37 @@ impl FileSystem for FuseFs {
             pid,
             &payload,
             forget,
+            context.take_late_completion(),
         )?;
+        context.mark_create_succeeded();
         let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
             Ok(parsed) => parsed,
             Err(err) => {
                 if reply.len() >= 8 {
                     let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                     if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
-                        forget.commit_forget(raw_nodeid, 1);
+                        context.mark_create_committed(raw_nodeid);
+                        context.defer_post_publish_cleanup(
+                            crate::topology::PostPublishCleanup::FuseReservedForget {
+                                reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                nodeid: raw_nodeid,
+                            },
+                        );
                     }
                 }
                 return Err(err);
             }
         };
-        Ok(self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?)
+        if nodeid != FUSE_ROOT_ID {
+            context.mark_create_committed(nodeid);
+        }
+        Ok(self.get_or_create_inode_with_reservation_deferred(
+            nodeid,
+            stat.mode.file_type,
+            forget,
+            None,
+            Some(context),
+        )?)
     }
 
     fn link(
@@ -1151,7 +1449,7 @@ impl FileSystem for FuseFs {
         let payload = Self::make_cstr_payload(&oldnodeid.to_le_bytes(), name)?;
         let pid = current_pid().unwrap_or(0) as u32;
         let forget = self.reserve_forget_slot()?;
-        let (reply, forget) = self.call_daemon_entry(
+        let (reply, forget) = self.call_daemon_entry_with_late_callback(
             FUSE_LINK,
             parent_id,
             context.uid,
@@ -1159,20 +1457,39 @@ impl FileSystem for FuseFs {
             pid,
             &payload,
             forget,
+            context.take_late_completion(),
         )?;
+        context.mark_create_succeeded();
         let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
             Ok(parsed) => parsed,
             Err(err) => {
+                if oldnodeid != FUSE_ROOT_ID {
+                    context.mark_create_committed(oldnodeid);
+                }
                 if reply.len() >= 8 {
                     let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                     if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
-                        forget.commit_forget(raw_nodeid, 1);
+                        context.defer_post_publish_cleanup(
+                            crate::topology::PostPublishCleanup::FuseReservedForget {
+                                reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                nodeid: raw_nodeid,
+                            },
+                        );
                     }
                 }
                 return Err(err);
             }
         };
-        let _ = self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?;
+        if nodeid != FUSE_ROOT_ID {
+            context.mark_create_committed(nodeid);
+        }
+        let _ = self.get_or_create_inode_with_reservation_deferred(
+            nodeid,
+            stat.mode.file_type,
+            forget,
+            None,
+            Some(context),
+        )?;
         Ok(())
     }
 
@@ -1234,10 +1551,19 @@ impl FileSystem for FuseFs {
     }
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
-        self.channel
-            .enqueue_async(FUSE_DESTROY, FUSE_ROOT_ID, 0, 0, 0, &[]);
-        self.channel.abort();
+        if !self.channel_bound.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if !self.destroyed.swap(true, Ordering::AcqRel) {
+            self.channel
+                .enqueue_async(FUSE_DESTROY, FUSE_ROOT_ID, 0, 0, 0, &[]);
+            self.channel.abort();
+        }
         Ok(())
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire) || self.channel.is_aborted()
     }
 }
 
@@ -1246,7 +1572,9 @@ impl Drop for FuseFs {
         let _ = ACTIVE_FUSE_MOUNTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
             Some(c.saturating_sub(1))
         });
-        self.channel.abort();
+        if self.channel_bound.load(Ordering::Acquire) {
+            self.channel.abort();
+        }
     }
 }
 
@@ -1259,6 +1587,12 @@ impl Drop for FuseInode {
         if nlookup == 0 {
             // Failed construction or insertion. No map entry to retire.
             return;
+        }
+        // Retire inotify/fanotify watches strictly BEFORE queuing the final
+        // FUSE_FORGET so the daemon can never reuse `self.nodeid` before
+        // destruction notification completes.
+        if self.unlinked.swap(false, Ordering::AcqRel) {
+            kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, self.nodeid);
         }
         if let Some(fs) = self.fs.upgrade() {
             {
@@ -2132,6 +2466,14 @@ impl Inode for FuseInode {
         self.file_type == FileType::Directory
     }
 
+    fn mark_unlinked_for_watch_retire(&self) -> bool {
+        if self.nodeid == FUSE_ROOT_ID {
+            return false;
+        }
+        self.unlinked.store(true, Ordering::Release);
+        true
+    }
+
     fn is_file(&self) -> bool {
         self.file_type == FileType::Regular
     }
@@ -2764,6 +3106,628 @@ mod tests {
     }
 
     #[test]
+    fn test_acct_rejects_userspace_backed_and_non_regular_targets() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = FuseDevEndpoint::open_new().expect("open /dev/fuse");
+        let fuse_fs =
+            FuseFs::mount(dev.channel(), FuseMountOptions::default()).expect("mount fuse");
+        let fuse_file = fuse_fs
+            .get_or_create_inode(7, FileType::Regular)
+            .expect("fuse inode");
+        assert!(crate::manager::is_userspace_backed_inode(
+            fuse_file.as_ref()
+        ));
+
+        let acct_flags =
+            OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND | OpenFlags::O_NONBLOCK);
+        let fuse_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared fuse handle")
+            .bind_filesystem(Arc::clone(&fuse_fs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&fuse_file) as Arc<dyn Inode>, acct_flags, true);
+        let fuse_handle = fuse_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("file handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(fuse_handle),
+            Err(SyscallError::EACCES)
+        );
+
+        // OverlayFS stacked over a FUSE lower layer must propagate
+        // `is_userspace_blocking()` and be rejected by `validate_acct_file_handle`.
+        let mut lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&fuse_fs) as Arc<dyn FileSystem>,
+                fuse_fs.root_inode(),
+            ))
+            .ok()
+            .expect("push lower");
+        let ovl_fs =
+            crate::overlayfs::OverlayFs::try_new(lowers, None, None).expect("overlay over fuse");
+        assert!(ovl_fs.is_userspace_blocking());
+        assert!(crate::manager::is_userspace_backed_inode(
+            ovl_fs.root_inode().as_ref()
+        ));
+        let ovl_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared ovl handle")
+            .bind_filesystem(Arc::clone(&ovl_fs) as Arc<dyn FileSystem>)
+            .finalize(ovl_fs.root_inode(), acct_flags, false);
+        let ovl_handle = ovl_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ovl handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ovl_handle),
+            Err(SyscallError::EACCES)
+        );
+        drop(ovl_fd);
+        drop(ovl_fs);
+        drop(fuse_fd);
+        drop(fuse_file);
+        drop(fuse_fs);
+        drop(dev);
+
+        // Kernel-backed ramfs regular file is accepted; directory -> EISDIR; FIFO -> EACCES
+        // (and nonblocking write-only FIFO open fails with NoDevice instead of blocking).
+        let ramfs = crate::ramfs::RamFs::try_new().expect("ramfs");
+        let ram_root = ramfs.root_inode();
+        let ram_file = ramfs
+            .create(
+                &ram_root,
+                "pacct",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("ramfs file");
+        assert!(!crate::manager::is_userspace_backed_inode(
+            ram_file.as_ref()
+        ));
+        let ram_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared ram handle")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&ram_file), acct_flags, true);
+        let ram_handle = ram_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ram handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle),
+            Ok(())
+        );
+
+        let dir_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared dir handle")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&ram_root), acct_flags, false);
+        let dir_handle = dir_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("dir handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(dir_handle),
+            Err(SyscallError::EISDIR)
+        );
+
+        let fifo_inode = ramfs
+            .create(
+                &ram_root,
+                "pacct.fifo",
+                FileMode::fifo(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("ramfs fifo");
+        // Readerless FIFO open with O_NONBLOCK must return NoDevice (ENXIO), never block.
+        let fifo_prepared = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared fifo open")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>);
+        assert!(matches!(
+            Arc::clone(&fifo_inode).open(acct_flags, fifo_prepared),
+            Err(FsError::NoDevice)
+        ));
+        // Even if a FIFO handle is already open (e.g. a reader exists), acct rejects it.
+        let fifo_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared fifo handle")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(fifo_inode, acct_flags, false);
+        let fifo_handle = fifo_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("fifo handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(fifo_handle),
+            Err(SyscallError::EACCES)
+        );
+
+        // Pseudo-filesystems that expose writable regular control files (e.g.
+        // cgroupfs) do not implement `supports_acct_target()` and are rejected.
+        let cgroupfs = crate::cgroupfs::CgroupFs::new();
+        let cg_procs = cgroupfs
+            .lookup(&cgroupfs.root_inode(), "cgroup.procs")
+            .expect("cgroup.procs");
+        assert!(!cgroupfs.supports_acct_target());
+        let cg_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared cgroup handle")
+            .bind_filesystem(cgroupfs as Arc<dyn FileSystem>)
+            .finalize(cg_procs, acct_flags, true);
+        let cg_handle = cg_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("cgroup handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(cg_handle),
+            Err(SyscallError::EACCES)
+        );
+
+        // Any misaligned accounting file (e.g. left at 32 bytes by a prior
+        // partial write, across one or multiple files, or via same-inode
+        // rotation before append) is rejected by BOTH open validation AND
+        // append until restored to a 64-byte boundary.
+        let ram_file2 = ramfs
+            .create(
+                &ram_root,
+                "pacct2",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("ramfs file 2");
+        let ram_fd2 = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared ram handle 2")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&ram_file2), acct_flags, true);
+        let ram_handle2 = ram_fd2
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ram handle 2");
+
+        let _ = ram_file.write_at(0, &[0xAB; 32]).expect("partial write 1");
+        let _ = ram_file2.write_at(0, &[0xCD; 17]).expect("partial write 2");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle2),
+            Err(SyscallError::EIO)
+        );
+        // Even an already-validated handle refuses to append onto a misaligned
+        // file because alignment is checked atomically under the inode lock.
+        assert_eq!(
+            crate::manager::append_acct_record_to_handle(ram_handle, &[0x55; 64]),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(ram_file.stat().expect("stat").size, 32);
+
+        // Truncating back to a 64-byte boundary restores both validation and append.
+        ram_file.truncate(0).expect("truncate realign");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle),
+            Ok(())
+        );
+        assert_eq!(
+            crate::manager::append_acct_record_to_handle(ram_handle, &[0x55; 64]),
+            Ok(64)
+        );
+        assert_eq!(ram_file.stat().expect("stat after append").size, 64);
+    }
+
+    mod acct_test_support {
+        extern crate std;
+        use core::sync::atomic::Ordering;
+
+        pub(super) struct HungFuseWatchdog {
+            done: std::sync::Arc<core::sync::atomic::AtomicBool>,
+            timed_out: std::sync::Arc<core::sync::atomic::AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl HungFuseWatchdog {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test watchdog aborting hung FUSE channel on regression)
+            pub(super) fn arm(
+                ch: alloc::sync::Arc<kernel_core::fuse_channel::FuseChannel>,
+                timeout: std::time::Duration,
+            ) -> Self {
+                let done = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+                let timed_out = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+                let d_done = done.clone();
+                let d_to = timed_out.clone();
+                let handle = std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + timeout;
+                    while !d_done.load(Ordering::Acquire) {
+                        if std::time::Instant::now() >= deadline {
+                            d_to.store(true, Ordering::Release);
+                            ch.abort();
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                });
+                Self {
+                    done,
+                    timed_out,
+                    handle: Some(handle),
+                }
+            }
+        }
+
+        impl Drop for HungFuseWatchdog {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test watchdog teardown)
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                if !std::thread::panicking() {
+                    assert!(
+                        !self.timed_out.load(Ordering::Acquire),
+                        "hung FUSE regression: operation blocked until watchdog aborted channel"
+                    );
+                }
+            }
+        }
+
+        pub(super) struct AcctMutatorGuard {
+            pub(super) stop: std::sync::Arc<core::sync::atomic::AtomicBool>,
+            pub(super) req_tx: Option<std::sync::mpsc::Sender<Option<u64>>>,
+            pub(super) handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for AcctMutatorGuard {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test unwind guard joining mutator thread)
+            fn drop(&mut self) {
+                // Disconnect any pending handshake channel BEFORE setting `stop`
+                // and joining so a panic in either thread never deadlocks Drop.
+                drop(self.req_tx.take());
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying non-blocking hung-FUSE rejection, zero-copyup OverlayFS validation, and atomic aligned append)
+    fn test_acct_open_rejects_hung_fuse_avoids_overlay_copyup_and_appends_atomically() {
+        extern crate std;
+        use std::sync::Arc as StdArc;
+
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
+        let root_fs = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        let root_dir = root_fs.root_inode();
+        vfs.mount_in_namespace(root_ns, "/", root_fs.clone())
+            .expect("mount root");
+
+        let _ = root_fs
+            .create(
+                &root_dir,
+                "fuse",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir /fuse");
+        let _ = root_fs
+            .create(
+                &root_dir,
+                "ovl",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir /ovl");
+
+        // 1. Mount a FUSE filesystem whose daemon NEVER replies. `open_acct_target`
+        // must fail immediately with `PermDenied` without issuing blocking RPCs.
+        // Armed with a bounded watchdog so a regression aborts the channel and
+        // fails promptly instead of stalling while holding `HEAP_TEST_LOCK`.
+        let hung_dev = FuseDevEndpoint::open_new().expect("open hung /dev/fuse");
+        let hung_ch = hung_dev.channel();
+        let _hung_watchdog = acct_test_support::HungFuseWatchdog::arm(
+            hung_ch.clone(),
+            std::time::Duration::from_secs(5),
+        );
+        let hung_fuse =
+            FuseFs::mount(hung_ch, FuseMountOptions::default()).expect("mount hung fuse");
+        vfs.mount_in_namespace(root_ns, "/fuse", hung_fuse)
+            .expect("mount /fuse");
+        let ctx = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/fuse/pacct", ctx).err(),
+            Some(FsError::PermDenied)
+        );
+        drop(_hung_watchdog);
+
+        // 2. Kernel-backed OverlayFS: a lower-only misaligned file must be
+        // rejected with `FsError::Io` WITHOUT copying up to the upper layer.
+        let upper_fs = crate::ramfs::RamFs::try_new().expect("ovl upper ramfs");
+        let lower_fs = crate::ramfs::RamFs::try_new().expect("ovl lower ramfs");
+        let lower_root = lower_fs.root_inode();
+        let lower_misaligned = lower_fs
+            .create(
+                &lower_root,
+                "misaligned",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("lower misaligned");
+        lower_misaligned
+            .write_at(0, &[0x11; 32])
+            .expect("write misaligned lower");
+        let lower_aligned = lower_fs
+            .create(
+                &lower_root,
+                "aligned",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("lower aligned");
+        lower_aligned
+            .write_at(0, &[0x22; 64])
+            .expect("write aligned lower");
+
+        let mut lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&lower_fs) as Arc<dyn FileSystem>,
+                lower_root,
+            ))
+            .ok()
+            .expect("push lower");
+        let upper_root = upper_fs.root_inode();
+        let upper_dir = upper_fs
+            .create(
+                &upper_root,
+                "upper",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir upper");
+        let work_dir = upper_fs
+            .create(
+                &upper_root,
+                "work",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir work");
+        let ovl_fs = crate::overlayfs::OverlayFs::try_new(
+            lowers,
+            Some(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&upper_fs) as Arc<dyn FileSystem>,
+                Arc::clone(&upper_dir),
+            )),
+            Some(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&upper_fs) as Arc<dyn FileSystem>,
+                work_dir,
+            )),
+        )
+        .expect("overlayfs");
+        vfs.mount_in_namespace(root_ns, "/ovl", ovl_fs)
+            .expect("mount /ovl");
+
+        let ctx_ovl_bad = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/ovl/misaligned", ctx_ovl_bad)
+                .err(),
+            Some(FsError::Io)
+        );
+        // Upper layer must remain untouched (no persistent copy-up on rejection).
+        assert!(matches!(
+            upper_fs.lookup(&upper_dir, "misaligned"),
+            Err(FsError::NotFound)
+        ));
+
+        // Aligned lower-only file opens cleanly and appends atomically to 128 bytes.
+        let ctx_ovl_ok = vfs.trusted_context(root_ns).expect("trusted ctx");
+        let ovl_fd = vfs
+            .open_acct_target_with_context("/ovl/aligned", ctx_ovl_ok)
+            .expect("open aligned overlay acct target");
+        let ovl_handle = ovl_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ovl handle");
+        assert_eq!(
+            crate::manager::append_acct_record_to_handle(ovl_handle, &[0x33; 64]),
+            Ok(64)
+        );
+        assert_eq!(ovl_handle.inode().stat().expect("ovl stat").size, 128);
+
+        // 3. Read-only mount/filesystem errno consistency: directories return
+        // `IsDir` (`EISDIR`) even on a read-only overlay/mount, and regular
+        // files on inherently read-only or read-only-mounted filesystems return
+        // `ReadOnly` (`EROFS`) rather than `PermDenied` (`EACCES`).
+        let _ = root_fs
+            .create(
+                &root_dir,
+                "ro_ovl",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir /ro_ovl");
+        let mut ro_lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        ro_lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&lower_fs) as Arc<dyn FileSystem>,
+                lower_fs.root_inode(),
+            ))
+            .ok()
+            .expect("push ro lower");
+        let ro_ovl_fs =
+            crate::overlayfs::OverlayFs::try_new(ro_lowers, None, None).expect("ro overlayfs");
+        vfs.mount_in_namespace(root_ns, "/ro_ovl", ro_ovl_fs)
+            .expect("mount /ro_ovl");
+        let ctx_ro_dir = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/ro_ovl", ctx_ro_dir)
+                .err(),
+            Some(FsError::IsDir)
+        );
+        let ctx_ro_file = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/ro_ovl/aligned", ctx_ro_file)
+                .err(),
+            Some(FsError::ReadOnly)
+        );
+
+        // 4. Deterministic pre-phase + unwind-safe concurrent truncate vs
+        // atomic aligned append: verifies both aligned and misaligned outcomes
+        // occur and every successful append lands strictly on a 64-byte boundary.
+        let race_inode = root_fs
+            .create(
+                &root_dir,
+                "race_pacct",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("race file");
+
+        // Deterministic pre-phase establishing both aligned and misaligned cases.
+        race_inode.truncate(64).expect("align truncate");
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Ok((64, 128))
+        );
+        race_inode.truncate(33).expect("misalign truncate");
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Err(FsError::Io)
+        );
+
+        let stop = StdArc::new(core::sync::atomic::AtomicBool::new(false));
+        let mutator_ops = StdArc::new(core::sync::atomic::AtomicUsize::new(0));
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<Option<u64>>();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+        let stop_t = StdArc::clone(&stop);
+        let ops_t = StdArc::clone(&mutator_ops);
+        let inode_t = Arc::clone(&race_inode);
+        let mut guard = acct_test_support::AcctMutatorGuard {
+            stop: StdArc::clone(&stop),
+            req_tx: Some(req_tx),
+            handle: Some(std::thread::spawn(move || {
+                // Coordinated handshake phase via disconnectable channels:
+                // deterministically expose both aligned (64) and misaligned (33)
+                // EOF states from the live mutator thread without barrier
+                // deadlocks on unwind. `None` transitions to unconstrained stress.
+                while let Ok(cmd) = req_rx.recv() {
+                    match cmd {
+                        Some(len) => {
+                            inode_t.truncate(len).expect("handshake truncate");
+                            if ack_tx.send(()).is_err() {
+                                return;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                if stop_t.load(Ordering::Acquire) {
+                    return;
+                }
+
+                // Unconstrained concurrent stress phase.
+                let mut i = 0u32;
+                while !stop_t.load(Ordering::Acquire) {
+                    let target = if (i & 1) == 0 { 33 } else { 64 };
+                    inode_t
+                        .truncate(target)
+                        .expect("concurrent truncate must succeed");
+                    i = i.wrapping_add(1);
+                    // lint-fetch-add: allow (test op counter)
+                    ops_t.fetch_add(1, Ordering::Release);
+                    std::thread::yield_now();
+                }
+            })),
+        };
+
+        let handshake_timeout = std::time::Duration::from_secs(2);
+        // Handshake 1: observe aligned EOF set by mutator thread.
+        guard
+            .req_tx
+            .as_ref()
+            .expect("req_tx")
+            .send(Some(64))
+            .expect("send aligned handshake");
+        ack_rx
+            .recv_timeout(handshake_timeout)
+            .expect("aligned handshake ack");
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Ok((64, 128))
+        );
+
+        // Handshake 2: observe misaligned EOF set by mutator thread.
+        guard
+            .req_tx
+            .as_ref()
+            .expect("req_tx")
+            .send(Some(33))
+            .expect("send misaligned handshake");
+        ack_rx
+            .recv_timeout(handshake_timeout)
+            .expect("misaligned handshake ack");
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Err(FsError::Io)
+        );
+
+        // Release mutator into unconstrained concurrent stress phase.
+        guard
+            .req_tx
+            .take()
+            .expect("req_tx")
+            .send(None)
+            .expect("start stress phase");
+
+        // Unconstrained concurrent stress phase: verify every append either
+        // lands on a 64-byte boundary or cleanly fails with `FsError::Io`,
+        // regardless of scheduler interleaving.
+        let mut stress_iters = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match race_inode.append_write_aligned(&[0x99; 64], 64) {
+                Ok((n, end_off)) => {
+                    assert_eq!(n, 64);
+                    assert_eq!(
+                        end_off % 64,
+                        0,
+                        "atomic aligned append landed at misaligned end_off={}",
+                        end_off
+                    );
+                }
+                Err(FsError::Io) => {}
+                Err(other) => panic!("unexpected aligned append error: {:?}", other),
+            }
+            stress_iters += 1;
+            if stress_iters >= 200 && mutator_ops.load(Ordering::Acquire) >= 20 {
+                break;
+            }
+            if (stress_iters & 31) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        guard.stop.store(true, Ordering::Release);
+        guard
+            .handle
+            .take()
+            .expect("mutator handle")
+            .join()
+            .expect("mutator join");
+        assert!(
+            mutator_ops.load(Ordering::Acquire) >= 20,
+            "mutator must complete meaningful concurrent truncations"
+        );
+        assert!(
+            stress_iters >= 200,
+            "appender must complete meaningful concurrent appends"
+        );
+    }
+
+    #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying batched FUSE readdir)
     fn test_fuse_open_dir_batches_1000_entries_single_opendir_releasedir() {
         extern crate std;
@@ -2925,6 +3889,321 @@ mod tests {
             "expected ~11 FUSE_READDIR batches for 1,000 entries, got {}",
             rcnt
         );
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying fail-closed identity-checked unlink on FUSE)
+    fn test_fuse_unlink_if_same_inode_fails_closed_and_preserves_replacement() {
+        extern crate std;
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc as StdArc;
+
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const REPL_INO: u64 = 99;
+        const ORIG_INO: u64 = 42;
+
+        let dev = FuseDevEndpoint::open_new().expect("open /dev/fuse");
+        let ch = dev.channel();
+        let fs = FuseFs::mount(ch, FuseMountOptions::default()).expect("mount fuse");
+
+        let total_post_init_rpcs = StdArc::new(AtomicUsize::new(0));
+        let getattr_cnt = StdArc::new(AtomicUsize::new(0));
+        let unlink_cnt = StdArc::new(AtomicUsize::new(0));
+        let lookup_cnt = StdArc::new(AtomicUsize::new(0));
+        let file_exists = StdArc::new(AtomicBool::new(true));
+        let stop = StdArc::new(AtomicBool::new(false));
+
+        let d_total = total_post_init_rpcs.clone();
+        let d_getattr = getattr_cnt.clone();
+        let d_unlink = unlink_cnt.clone();
+        let d_lookup = lookup_cnt.clone();
+        let d_exists = file_exists.clone();
+        let d_stop = stop.clone();
+
+        let daemon = std::thread::spawn(move || {
+            let mut req_buf = alloc::vec![0u8; 4096];
+            loop {
+                match dev.read(&mut req_buf, true) {
+                    Ok(n) if n >= FUSE_IN_HEADER_LEN => {
+                        let opcode = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
+                        let unique = u64::from_le_bytes(req_buf[8..16].try_into().unwrap());
+                        let nodeid = u64::from_le_bytes(req_buf[16..24].try_into().unwrap());
+                        match opcode {
+                            FUSE_INIT => {
+                                let mut init_out = [0u8; 64];
+                                init_out[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+                                init_out[4..8]
+                                    .copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+                                init_out[8..12].copy_from_slice(&(65536u32).to_le_bytes());
+                                init_out[20..24].copy_from_slice(&(32768u32).to_le_bytes());
+                                let reply = make_test_reply(unique, 0, &init_out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_GETATTR => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
+                                // lint-fetch-add: allow (test getattr counter)
+                                d_getattr.fetch_add(1, Ordering::SeqCst);
+                                let attr = if nodeid == FUSE_ROOT_ID {
+                                    make_fuse_attr(FUSE_ROOT_ID, 0, 0o040755)
+                                } else {
+                                    make_fuse_attr(nodeid, 128, 0o100600)
+                                };
+                                let mut out = [0u8; FUSE_ATTR_OUT_LEN];
+                                out[16..FUSE_ATTR_OUT_LEN].copy_from_slice(&attr);
+                                let reply = make_test_reply(unique, 0, &out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_LOOKUP => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
+                                // lint-fetch-add: allow (test lookup counter)
+                                d_lookup.fetch_add(1, Ordering::SeqCst);
+                                if d_exists.load(Ordering::Acquire) {
+                                    let attr = make_fuse_attr(REPL_INO, 128, 0o100600);
+                                    let mut entry = [0u8; FUSE_ENTRY_OUT_LEN];
+                                    entry[0..8].copy_from_slice(&REPL_INO.to_le_bytes());
+                                    entry[40..40 + FUSE_ATTR_LEN].copy_from_slice(&attr);
+                                    let reply = make_test_reply(unique, 0, &entry);
+                                    let _ = dev.write(&reply);
+                                } else {
+                                    let reply = make_test_reply(unique, -2, &[]);
+                                    let _ = dev.write(&reply);
+                                }
+                            }
+                            FUSE_UNLINK => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
+                                // lint-fetch-add: allow (test unlink counter)
+                                d_unlink.fetch_add(1, Ordering::SeqCst);
+                                d_exists.store(false, Ordering::Release);
+                                let reply = make_test_reply(unique, 0, &[]);
+                                let _ = dev.write(&reply);
+                            }
+                            _ => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
+                                let reply = make_test_reply(unique, 0, &[]);
+                                let _ = dev.write(&reply);
+                            }
+                        }
+                    }
+                    _ => {
+                        if d_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+
+        struct DaemonGuard {
+            stop: StdArc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for DaemonGuard {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test unwind guard joining FUSE daemon)
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let _daemon_guard = DaemonGuard {
+            stop: stop.clone(),
+            handle: Some(daemon),
+        };
+
+        // Also mount a completely unresponsive (hung) FUSE filesystem whose
+        // daemon never replies to any request, guarded by a bounded watchdog so
+        // any blocking regression aborts the channel and fails promptly instead
+        // of stalling while holding `HEAP_TEST_LOCK`.
+        let hung_dev = FuseDevEndpoint::open_new().expect("open hung /dev/fuse");
+        let hung_ch = hung_dev.channel();
+        let _hung_watchdog = acct_test_support::HungFuseWatchdog::arm(
+            hung_ch.clone(),
+            std::time::Duration::from_secs(5),
+        );
+        let hung_fs = FuseFs::mount(hung_ch, FuseMountOptions::default()).expect("mount hung");
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
+        let root_fs = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        let root_dir = root_fs.root_inode();
+        vfs.mount_in_namespace(root_ns, "/", root_fs.clone())
+            .expect("mount root");
+        {
+            let topo = crate::topology::write();
+            let setup = topo.setup(0, 0);
+            let _ = root_fs
+                .create(&root_dir, "fuse", FileMode::directory(0o755), &setup)
+                .expect("mkdir /fuse");
+            let _ = root_fs
+                .create(&root_dir, "hung_fuse", FileMode::directory(0o755), &setup)
+                .expect("mkdir /hung_fuse");
+        }
+        drop(root_dir);
+        let fuse_fs_id = fs.fs_id();
+        let hung_fs_id = hung_fs.fs_id();
+        vfs.mount_in_namespace(root_ns, "/fuse", fs.clone())
+            .expect("mount fuse");
+        vfs.mount_in_namespace(root_ns, "/hung_fuse", hung_fs.clone())
+            .expect("mount hung fuse");
+
+        // Identity-checked coredump cleanup on FUSE MUST fail closed with
+        // `NotSupported` BEFORE issuing ANY FUSE RPC (FUSE_GETATTR, FUSE_LOOKUP,
+        // or FUSE_UNLINK) — for direct root children, nested subdirectories,
+        // mismatched or matching inodes, and completely hung daemons.
+        let ctx1 = vfs.trusted_context(root_ns).expect("ctx 1");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context("/fuse/core.123", fuse_fs_id, ORIG_INO, ctx1),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on FUSE must fail closed for mismatched inode"
+        );
+        let ctx2 = vfs.trusted_context(root_ns).expect("ctx 2");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context("/fuse/core.123", fuse_fs_id, REPL_INO, ctx2),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on FUSE must fail closed even for matching inode (non-atomic RPC)"
+        );
+        let ctx3 = vfs.trusted_context(root_ns).expect("ctx 3");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                "/fuse/subdir/core.123",
+                fuse_fs_id,
+                ORIG_INO,
+                ctx3
+            ),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on nested FUSE path must fail closed before lookup/stat"
+        );
+        let ctx4 = vfs.trusted_context(root_ns).expect("ctx 4");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                "/hung_fuse/core.123",
+                hung_fs_id,
+                ORIG_INO,
+                ctx4
+            ),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on hung FUSE root child must not block"
+        );
+        let ctx5 = vfs.trusted_context(root_ns).expect("ctx 5");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                "/hung_fuse/subdir/core.123",
+                hung_fs_id,
+                ORIG_INO,
+                ctx5
+            ),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on hung nested FUSE path must not block"
+        );
+        assert_eq!(
+            total_post_init_rpcs.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must issue ZERO post-init FUSE RPCs"
+        );
+        assert_eq!(
+            getattr_cnt.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must never emit FUSE_GETATTR"
+        );
+        assert_eq!(
+            unlink_cnt.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must never emit FUSE_UNLINK"
+        );
+        assert_eq!(
+            lookup_cnt.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must fail closed before issuing FUSE_LOOKUP"
+        );
+        assert!(
+            file_exists.load(Ordering::Acquire),
+            "replacement file on FUSE must remain intact"
+        );
+
+        // Ordinary unlink on FUSE still operates normally.
+        vfs.unlink_trusted("/fuse/core.123", Some(false))
+            .expect("ordinary FUSE unlink still succeeds");
+        assert_eq!(unlink_cnt.load(Ordering::SeqCst), 1);
+        assert!(!file_exists.load(Ordering::Acquire));
+
+        drop((vfs, fs, hung_fs, hung_dev));
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn test_fuse_prepare_oom_preserves_active_fuse_mounts_counter() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Keep one live `FuseFs` mounted/prepared so `ACTIVE_FUSE_MOUNTS` is
+        // non-zero (preventing saturating_sub(1) at 0 from masking an underflow!).
+        let base_count = ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire);
+        let dev1 = FuseDevEndpoint::open_new().expect("open /dev/fuse 1");
+        let ch1 = dev1.channel();
+        let (fs1, prep1) = FuseFs::prepare(Arc::clone(&ch1), FuseMountOptions::default())
+            .expect("prepare live fs1");
+        assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count + 1);
+        assert!(has_active_fuse_mounts());
+
+        // Inject allocation failure at successive allocation indices `k` during
+        // a second `FuseFs::prepare()` with a FRESH `/dev/fuse` endpoint and
+        // channel per iteration (so channel request-tracking capacity is never
+        // reused across probes), deterministically hitting EVERY fallible step
+        // (`prepare_mount`, `Arc::try_new(Self)`, `Arc::try_new(FuseInode)`,
+        // `inodes.try_insert`) and confirming `ACTIVE_FUSE_MOUNTS` remains
+        // EXACTLY `base_count + 1` after every failed prepare!
+        let mut hit_oom_count = 0usize;
+        let mut eventually_succeeded = false;
+        for fail_at in 0..16usize {
+            let dev2 = FuseDevEndpoint::open_new().expect("open /dev/fuse 2");
+            let ch2 = dev2.channel();
+            crate::allocation_probe::begin_counting();
+            crate::allocation_probe::fail_allocations_from(fail_at);
+            let res = FuseFs::prepare(Arc::clone(&ch2), FuseMountOptions::default());
+            let failed_alloc = crate::allocation_probe::finish_failure();
+            let _ = crate::allocation_probe::end_counting();
+            match res {
+                Err(FsError::NoMem) => {
+                    assert!(
+                        failed_alloc,
+                        "NoMem at fail_at={fail_at} must come from OOM probe"
+                    );
+                    hit_oom_count += 1;
+                    assert_eq!(
+                        ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire),
+                        base_count + 1,
+                        "failed FuseFs::prepare at fail_at={fail_at} must leave ACTIVE_FUSE_MOUNTS strictly unchanged"
+                    );
+                    assert!(has_active_fuse_mounts());
+                }
+                Ok((fs2, prep2)) => {
+                    assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count + 2);
+                    drop((prep2, fs2));
+                    assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count + 1);
+                    eventually_succeeded = true;
+                    drop((ch2, dev2));
+                    break;
+                }
+                Err(other) => {
+                    panic!("unexpected FuseFs::prepare error at fail_at={fail_at}: {other:?}")
+                }
+            }
+            drop((ch2, dev2));
+        }
+        assert!(
+            hit_oom_count >= 4 && eventually_succeeded,
+            "fresh-channel probe must exercise all fallible FuseFs::prepare steps (prepare_mount, Arc::try_new(Self), Arc::try_new(FuseInode), inodes.try_insert) before succeeding (hit_oom_count={hit_oom_count})"
+        );
+        drop((prep1, fs1, ch1, dev1));
+        assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count);
     }
 }
 

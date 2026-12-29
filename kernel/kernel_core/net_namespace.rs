@@ -1833,33 +1833,55 @@ impl NetNamespace {
     /// Add an IPv4 route to this namespace's routing table.
     ///
     /// Routes targeting `IFINDEX_ETH0` or a VLAN sub-interface are serialized
-    /// under `eth0_config_lock` with a live interface presence recheck so a
-    /// concurrent `move_device` that removes the last NIC (and purges
-    /// `IFINDEX_ETH0` VLANs and their routes) cannot race a route insertion
-    /// into leaving an orphan route.
+    /// under `eth0_config_lock` (and `VIRTUAL_IFACE_ADMIN_LOCK` for virtual
+    /// links, preserving `eth0_config_lock -> VIRTUAL_IFACE_ADMIN_LOCK`) with a
+    /// live interface presence recheck so concurrent NIC moves or virtual link
+    /// deletions cannot race a route insertion into leaving an orphan route.
     pub fn add_v4_route(&self, entry: net::Ipv4RouteEntry) -> Result<(), net::RouteError> {
+        let insert_route = || {
+            if self.level == 0 {
+                return net::root_add_v4_route(entry);
+            }
+            let mut rt = self.route_table.lock();
+            let table = rt.get_or_insert_with(net::RouteTable::new_loopback_only);
+            table.add_v4(entry)
+        };
         if entry.ifindex == net::IFINDEX_ETH0 || net::vlan::is_vlan_ifindex(entry.ifindex) {
             let _cfg_guard = self.eth0_config_lock.lock();
             if entry.ifindex == net::IFINDEX_ETH0 {
                 if !self.has_physical_eth0() {
                     return Err(net::RouteError::NotFound);
                 }
-            } else if !net::vlan::vlan_exists_in_ns(self.id.0, entry.ifindex) {
-                return Err(net::RouteError::NotFound);
+                return insert_route();
             }
-            if self.level == 0 {
-                return net::root_add_v4_route(entry);
-            }
-            let mut rt = self.route_table.lock();
-            let table = rt.get_or_insert_with(net::RouteTable::new_loopback_only);
-            return table.add_v4(entry);
+            return net::with_virtual_iface_admin_lock(|| {
+                if !net::vlan::vlan_exists_in_ns(self.id.0, entry.ifindex) {
+                    return Err(net::RouteError::NotFound);
+                }
+                insert_route()
+            });
         }
-        if self.level == 0 {
-            return net::root_add_v4_route(entry);
+        if net::is_virtual_ifindex(entry.ifindex) {
+            return net::with_virtual_iface_admin_lock(|| {
+                if !net::virtual_ifindex_exists_in_ns(self.id.0, entry.ifindex) {
+                    return Err(net::RouteError::NotFound);
+                }
+                insert_route()
+            });
         }
-        let mut rt = self.route_table.lock();
-        let table = rt.get_or_insert_with(net::RouteTable::new_loopback_only);
-        table.add_v4(entry)
+        insert_route()
+    }
+
+    /// Purge all `kernel_core`-owned references for a removed or moved-out
+    /// `ifindex` in this namespace (routes and XDP attachment).
+    ///
+    /// Must be called outside `eth0_config_lock` and `VIRTUAL_IFACE_ADMIN_LOCK`
+    /// while the link's `IfindexRetireGuard` is alive so detached BPF program
+    /// teardown runs outside networking locks and the `ifindex` cannot be
+    /// recycled before cleanup completes.
+    pub fn cleanup_deleted_ifindex(&self, ifindex: u32) {
+        self.remove_routes_for_ifindex(ifindex);
+        drop(crate::syscall::detach_xdp_for_ifindex(self.id.0, ifindex));
     }
 
     /// Delete an IPv4 route from this namespace's routing table.
@@ -2306,7 +2328,7 @@ fn move_device_core(
                     from.id.0,
                     net::IFINDEX_ETH0,
                 ));
-                let drained = net::vlan::delete_vlans_for_parent(from.id.0, net::IFINDEX_ETH0);
+                let drained = net::vlan::remove_vlans_for_parent(from.id.0, net::IFINDEX_ETH0);
                 for &vidx in drained.as_slice() {
                     from.remove_routes_for_ifindex(vidx);
                 }
@@ -2333,9 +2355,12 @@ fn move_device_core(
             }
             tx_gate_open_mask(closed_from_mask);
         }
-        // Drop any detached XDP program strictly outside `from.eth0_config_lock`.
+        // Drop any detached XDP program and run Phase 2 VLAN cached-ref/XDP
+        // cleanup strictly outside `from.eth0_config_lock` while `cascade_vlans`
+        // keeps every removed VLAN `ifindex` reserved against recycling.
         drop(detached_eth0_xdp);
         if let Some(ref drained) = cascade_vlans {
+            net::vlan::purge_drained_vlan_refs(from.id.0, drained);
             for &vidx in drained.as_slice() {
                 drop(crate::syscall::detach_xdp_for_ifindex(from.id.0, vidx));
             }
@@ -2460,10 +2485,11 @@ impl Drop for NetNamespace {
             // to prevent unbounded growth across container lifecycles.
             net::firewall::firewall_remove_ns(self.id.0);
             crate::netlink::netfilter_drain_ns(self.id.0);
-            // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, packet sockets, IGMP groups, and veth pairs.
+            // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, VLANs, XDP,
+            // packet sockets, and veth pairs BEFORE the final IGMP/MLD namespace sweeps so
+            // no in-flight query on a still-registered virtual link can recreate multicast
+            // state after cleanup.
             net::nat::nat_drain_ns(self.id.0);
-            net::igmp::cleanup_namespace(self.id.0);
-            net::mld::cleanup_namespace_v6(self.id.0);
             net::tcp::tfo_cache_cleanup_namespace(self.id.0);
             let _ = net::bridge::bridge_drain_ns(self.id.0);
             net::tuntap::tuntap_drain_ns(self.id.0);
@@ -2471,12 +2497,10 @@ impl Drop for NetNamespace {
             crate::syscall::drain_xdp_for_netns(self.id.0);
             net::packet_sock::packet_sock_drain_ns(self.id.0);
             net::veth::veth_drain_ns_each(self.id.0, |peer_ns_id, peer_ifindex| {
-                if peer_ns_id == 0 {
-                    net::root_remove_routes_for_ifindex(peer_ifindex);
-                } else if let Some(peer_ns) = lookup_net_ns(peer_ns_id) {
-                    peer_ns.remove_routes_for_ifindex(peer_ifindex);
-                }
+                cleanup_deleted_ifindex_by_ns_id(peer_ns_id, peer_ifindex);
             });
+            net::igmp::cleanup_namespace(self.id.0);
+            net::mld::cleanup_namespace_v6(self.id.0);
             // Backstop the per-cgroup ephemeral-port budget — once this
             // namespace is destroyed, nothing ever allocates an ephemeral port in
             // it again, so the alloc-time reaper would never run and any still
@@ -2505,6 +2529,20 @@ impl Drop for NetNamespace {
             NET_NS_BY_ID.write().remove(&self.id.0);
         }
     }
+}
+
+/// Purge all `kernel_core`-owned references (routes and XDP attachment) for a
+/// removed or moved-out `ifindex` in `ns_id`.
+///
+/// Detaches XDP even when `lookup_net_ns(ns_id)` returns `None`, because the
+/// BPF attachment table is independently keyed by `ns_id`.
+pub fn cleanup_deleted_ifindex_by_ns_id(ns_id: u64, ifindex: u32) {
+    if ns_id == 0 {
+        net::root_remove_routes_for_ifindex(ifindex);
+    } else if let Some(ns) = lookup_net_ns(ns_id) {
+        ns.remove_routes_for_ifindex(ifindex);
+    }
+    drop(crate::syscall::detach_xdp_for_ifindex(ns_id, ifindex));
 }
 
 pub use net::FirewallControlError;

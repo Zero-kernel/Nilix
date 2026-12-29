@@ -159,10 +159,21 @@ impl OverlayLayer {
     }
 }
 
+/// Backing mount pins and writer guards held while an [`OverlayFs`] mount is
+/// live, released deterministically in [`FileSystem::on_finalized`] so
+/// transient `Arc<dyn FileSystem>` snapshots never keep backing mounts busy or
+/// suppress final `shutdown_sync()` errors on backing bind aliases (B-R25-1).
+struct OverlayBackingPins {
+    _mounts: AdmittedVec<Arc<crate::path::Mount>>,
+    _upper_writer_guard: Option<crate::path::MountWriterGuard>,
+    _work_writer_guard: Option<crate::path::MountWriterGuard>,
+}
+
 /// OverlayFS mount instance implementing `FileSystem`.
 pub struct OverlayFs {
     fs_id: u64,
     stack_depth: u8,
+    userspace_blocking: bool,
     config: OverlayConfig,
     upper: Option<OverlayLayer>,
     work: Option<OverlayLayer>,
@@ -185,10 +196,14 @@ pub struct OverlayFs {
     live_upper_inodes: RwLock<AdmittedMap<u64, Weak<OverlayInode>>>,
     root: Arc<OverlayInode>,
     self_weak: spin::Once<Weak<OverlayFs>>,
-    /// Active writer guards on `upper` (and `work` when on a distinct bind mount)
-    /// so backing mounts cannot be remounted `MS_RDONLY` while mounted writable.
-    _upper_writer_guard: Option<crate::path::MountWriterGuard>,
-    _work_writer_guard: Option<crate::path::MountWriterGuard>,
+    /// Pinned backing mounts and writer guards, cleared on terminal
+    /// [`FileSystem::on_finalized`] outside all VFS locks.
+    backing_pins: spin::Mutex<Option<OverlayBackingPins>>,
+    /// Set to `true` in [`FileSystem::on_finalized`] strictly before releasing
+    /// `backing_pins` and before `FINALIZED(0)` is published, preventing any
+    /// retained `Arc<OverlayFs>` snapshot from being remounted without its
+    /// backing pins and writer guards (A-R26-2 / B-R26-3).
+    finalized: AtomicBool,
     /// Whether this OverlayFS instance was mounted inside a non-root user
     /// namespace. When true, copy-up strips setuid/setgid bits and assigns the
     /// mounter's mapped UID/GID rather than preserving arbitrary lower ownership.
@@ -381,6 +396,18 @@ pub struct OverlayInode {
     copyup_active: AtomicBool,
     inner: RwLock<OverlayInodeState>,
     _heap_charge: Option<HeapCharge>,
+}
+
+impl OverlayInode {
+    /// True if any backing layer of this overlay mount is a userspace-blocking
+    /// filesystem (FUSE, virtiofs, etc.). Fails closed (`true`) if the parent
+    /// `OverlayFs` has already been torn down.
+    pub(crate) fn is_userspace_backed(&self) -> bool {
+        let Some(fs) = self.fs.get().and_then(|w| w.upgrade()) else {
+            return true;
+        };
+        fs.is_userspace_blocking()
+    }
 }
 
 impl Drop for OverlayInode {
@@ -1022,9 +1049,55 @@ impl OverlayFs {
         .map_err(|_| FsError::NoMem)?;
         root.self_weak.call_once(|| Arc::downgrade(&root));
 
+        let layer_is_userspace_blocking = |layer: &OverlayLayer| {
+            layer.fs.is_userspace_blocking() || matches!(layer.fs.fs_type(), "fuse" | "virtiofs")
+        };
+        let userspace_blocking = upper.as_ref().is_some_and(layer_is_userspace_blocking)
+            || work.as_ref().is_some_and(layer_is_userspace_blocking)
+            || lowers.as_slice().iter().any(layer_is_userspace_blocking);
+
+        let mut lowers = lowers;
+        let mut upper = upper;
+        let mut work = work;
+        let mut pinned_mounts: AdmittedVec<Arc<crate::path::Mount>> =
+            AdmittedVec::new(HeapClass::Vfs);
+        let pin_count = lowers
+            .as_slice()
+            .iter()
+            .filter(|l| l.mount.is_some())
+            .count()
+            + usize::from(upper.as_ref().is_some_and(|l| l.mount.is_some()))
+            + usize::from(work.as_ref().is_some_and(|l| l.mount.is_some()));
+        if pin_count > 0 {
+            pinned_mounts
+                .try_reserve_exact(pin_count)
+                .map_err(|_| FsError::NoMem)?;
+            if let Some(ref mut u) = upper {
+                if let Some(m) = u.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+            if let Some(ref mut w) = work {
+                if let Some(m) = w.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+            for l in lowers.as_mut_slice() {
+                if let Some(m) = l.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+        }
+        let backing_pins = spin::Mutex::new(Some(OverlayBackingPins {
+            _mounts: pinned_mounts,
+            _upper_writer_guard: upper_writer_guard,
+            _work_writer_guard: work_writer_guard,
+        }));
+
         let fs = Arc::try_new(Self {
             fs_id,
             stack_depth,
+            userspace_blocking,
             config,
             upper,
             work,
@@ -1038,8 +1111,8 @@ impl OverlayFs {
             live_upper_inodes: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
             root,
             self_weak: spin::Once::new(),
-            _upper_writer_guard: upper_writer_guard,
-            _work_writer_guard: work_writer_guard,
+            backing_pins,
+            finalized: AtomicBool::new(false),
             unpriv_userns: AtomicBool::new(false),
             mounter_uid: AtomicU32::new(0),
             mounter_gid: AtomicU32::new(0),
@@ -1050,6 +1123,33 @@ impl OverlayFs {
         fs.self_weak.call_once(|| weak_fs.clone());
         fs.root.fs.call_once(|| weak_fs);
         Ok(fs)
+    }
+
+    /// Infallibly attach previously acquired backing mount writer guards after
+    /// `OverlayFs` construction succeeds so constructor OOM never drops guards
+    /// inside a caller's locked topology scope.
+    pub(crate) fn attach_writer_guards(
+        &self,
+        upper_writer_guard: Option<crate::path::MountWriterGuard>,
+        work_writer_guard: Option<crate::path::MountWriterGuard>,
+    ) {
+        let mut rejected = (None, None);
+        {
+            let mut slot = self.backing_pins.lock();
+            if let Some(pins) = slot.as_mut() {
+                if let Some(guard) = upper_writer_guard {
+                    debug_assert!(pins._upper_writer_guard.is_none());
+                    rejected.0 = pins._upper_writer_guard.replace(guard);
+                }
+                if let Some(guard) = work_writer_guard {
+                    debug_assert!(pins._work_writer_guard.is_none());
+                    rejected.1 = pins._work_writer_guard.replace(guard);
+                }
+            } else {
+                rejected = (upper_writer_guard, work_writer_guard);
+            }
+        }
+        drop(rejected);
     }
 
     #[inline]
@@ -3485,9 +3585,30 @@ impl FileSystem for OverlayFs {
         self.upper.is_none()
     }
 
+    fn is_userspace_blocking(&self) -> bool {
+        self.userspace_blocking
+    }
+
+    fn supports_acct_target(&self) -> bool {
+        !self.userspace_blocking
+            && self
+                .upper
+                .as_ref()
+                .is_some_and(|u| u.fs.supports_acct_target())
+    }
+
     fn is_loop_backed(&self) -> bool {
         self.upper.as_ref().is_some_and(|u| u.fs.is_loop_backed())
             || self.lowers.as_slice().iter().any(|l| l.fs.is_loop_backed())
+    }
+
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        if let Some(ref u) = self.upper {
+            u.fs.visit_backing_block_devices(visit);
+        }
+        for l in self.lowers.as_slice() {
+            l.fs.visit_backing_block_devices(visit);
+        }
     }
 
     fn overlay_stack_depth(&self) -> u8 {
@@ -4597,10 +4718,23 @@ impl FileSystem for OverlayFs {
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
         if let Some(ref upper) = self.upper {
-            upper.fs.shutdown_sync()
+            // Flush upper layer data without calling `shutdown_sync()` on the
+            // shared host filesystem (which may still be mounted elsewhere and,
+            // for FUSE, would send FUSE_DESTROY and abort the shared channel).
+            upper.fs.sync()
         } else {
             Ok(())
         }
+    }
+
+    fn on_finalized(&self) {
+        self.finalized.store(true, Ordering::Release);
+        let pins = self.backing_pins.lock().take();
+        drop(pins);
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.finalized.load(Ordering::Acquire)
     }
 
     fn check_io_health(&self) -> Result<(), FsError> {
@@ -5542,6 +5676,64 @@ impl Inode for OverlayInode {
         upper.append_write_buffered(data)
     }
 
+    fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.append_write_aligned(data, align)
+    }
+
+    fn append_write_buffered_aligned(
+        &self,
+        data: &[u8],
+        align: u64,
+    ) -> Result<(usize, u64), FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.append_write_buffered_aligned(data, align)
+    }
+
+    fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
+        let fs = self.upgrade_fs()?;
+        if fs.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        if !fs.supports_acct_target() {
+            return Err(FsError::PermDenied);
+        }
+        // Inspect the active upper inode (if already copied up) without
+        // mutating or triggering copy-up for a lower-only or metacopy file;
+        // verify that the logical `size + record_len` fits within the upper
+        // filesystem's representable file-size ceiling BEFORE writable open
+        // can trigger persistent data copy-up.
+        let (upper, is_metacopy) = {
+            let guard = self.inner.read();
+            (guard.upper.clone(), guard.metacopy)
+        };
+        let needs_logical_size_check = upper.is_none() || is_metacopy;
+        if let Some(up) = upper {
+            if crate::traits::inode_is_write_blocked(up.as_ref()) {
+                return Err(FsError::Busy);
+            }
+            up.check_acct_appendable(record_len)?;
+        }
+        if needs_logical_size_check {
+            if let Some(ref upper_layer) = fs.upper {
+                let cur_size = self.stat()?.size;
+                let end = cur_size.checked_add(record_len).ok_or(FsError::Invalid)?;
+                if end > upper_layer.fs.max_acct_file_size() {
+                    return Err(FsError::Invalid);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn truncate(&self, len: u64) -> Result<(), FsError> {
         if self.file_type == FileType::Directory {
             return Err(FsError::IsDir);
@@ -5742,6 +5934,21 @@ impl Inode for OverlayInode {
             .upper
             .as_ref()
             .is_some_and(|u| u.has_writable_shared_mappings())
+    }
+
+    fn resolve_loop_backing_inode(
+        &self,
+        writable: bool,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        if self.file_type != FileType::Regular {
+            return Err(FsError::Invalid);
+        }
+        if writable {
+            let fs = self.upgrade_fs()?;
+            Ok(Some(fs.copy_up_data_standalone(self, false)?))
+        } else {
+            Ok(Some(self.data_backing()?))
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

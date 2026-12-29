@@ -2796,6 +2796,16 @@ pub struct CgroupNode {
     /// against concurrent `set_frozen()` and `delete_cgroup()` calls (leaf lock).
     freeze_lock: Mutex<()>,
 
+    /// Monotonic origin sequence counter incremented after a `kill_subtree()`
+    /// rooted at this node completes its subtree traversal and snapshot
+    /// allocations (before signaling). Concurrent `fork()`/`clone()` paths
+    /// snapshot ancestry `(kill_seq, active_kills)` before attaching and verify
+    /// immediately after attaching so no child can miss a committed `cgroup.kill`.
+    kill_seq: AtomicU64,
+    /// Number of in-flight `kill_subtree()` calls rooted at this node
+    /// (incremented before traversal via an RAII guard and restored on OOM
+    /// abort or after all snapshotted tasks receive `post_deferred_sigkill_locked`).
+    active_kills: AtomicU32,
     /// Configured `cpuset.cpus` override mask (`0` = inherit parent).
     cpuset_cpus_configured: AtomicU64,
     /// Cached effective `cpuset.cpus` mask (`0` = unrestricted / all online CPUs).
@@ -2840,6 +2850,8 @@ impl CgroupNode {
                 io_throttle: IoThrottleState::new(), // IO throttle state
                 frozen: AtomicBool::new(false),
                 freeze_lock: Mutex::new(()),
+                kill_seq: AtomicU64::new(0),
+                active_kills: AtomicU32::new(0),
                 cpuset_cpus_configured: AtomicU64::new(0),
                 cpuset_cpus_effective: AtomicU64::new(0),
                 cpuset_mems_configured: AtomicU64::new(0),
@@ -3297,6 +3309,8 @@ impl CgroupNode {
                 io_throttle: IoThrottleState::new(), // IO throttle state
                 frozen: AtomicBool::new(false),
                 freeze_lock: Mutex::new(()),
+                kill_seq: AtomicU64::new(0),
+                active_kills: AtomicU32::new(0),
                 cpuset_cpus_configured: AtomicU64::new(0),
                 cpuset_cpus_effective: AtomicU64::new(
                     parent.cpuset_cpus_effective.load(Ordering::Acquire),
@@ -4158,43 +4172,80 @@ impl CgroupNode {
         count
     }
 
+    /// Returns the monotonic `cgroup.kill` sequence counter for this node.
+    #[inline]
+    pub fn kill_seq(&self) -> u64 {
+        self.kill_seq.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of currently active `kill_subtree()` operations on this node.
+    #[inline]
+    pub fn active_kills(&self) -> u32 {
+        self.active_kills.load(Ordering::SeqCst)
+    }
+
     /// Send `SIGKILL` to every task attached to this non-root cgroup and all of its
-    /// descendants (`cgroup.kill`, Linux 5.14+). Drops all cgroup locks before signaling
-    /// and posts deferred fatal exit (never diverging inline while VFS locks are held).
+    /// descendants (`cgroup.kill`, Linux 5.14+). Publishes deferred fatal exit
+    /// atomically under `PROCESS_TABLE -> PCB -> target_node.processes` and runs
+    /// scheduler/signalfd wakeups only after all locks are released (never diverging
+    /// inline while VFS locks are held).
+    ///
+    /// Two-phase origin protocol:
+    /// 1. Increments `self.active_kills` before traversal (automatically restored on
+    ///    any OOM/error exit by `OriginKillGuard`) so ancestry-aware `fork()`/`clone()`
+    ///    attach serialization and both-endpoint `migrate_task()` checks exclude races.
+    /// 2. Only after the entire subtree snapshot succeeds with zero remaining fallible
+    ///    operations, commits `self.kill_seq += 1` on the origin node so an OOM-aborted
+    ///    kill never advances the committed generation.
+    /// 3. Validates exact membership and publishes `post_deferred_sigkill_locked`
+    ///    atomically under `PROCESS_TABLE -> PCB -> target_node.processes` so PID
+    ///    recycling or rollback cannot misdirect `SIGKILL` outside the subtree, then
+    ///    calls `finish_deferred_sigkill` with all locks dropped.
     pub fn kill_subtree(&self) -> Result<usize, CgroupError> {
         if self.id == 0 {
             return Err(CgroupError::InvalidLimit);
         }
+
+        struct OriginKillGuard<'a>(&'a CgroupNode);
+        impl Drop for OriginKillGuard<'_> {
+            fn drop(&mut self) {
+                self.0.active_kills.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        self.active_kills
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+            .map_err(|_| CgroupError::Busy)?;
+        let _origin_guard = OriginKillGuard(self);
+
         let mut nodes: AdmittedVec<CgroupId> = AdmittedVec::new(HeapClass::Cgroup);
-        let mut pids: AdmittedVec<TaskId> = AdmittedVec::new(HeapClass::Cgroup);
+        let mut visited_nodes: AdmittedVec<CgroupArc> = AdmittedVec::new(HeapClass::Cgroup);
+        let mut pids: AdmittedVec<(usize, TaskId)> = AdmittedVec::new(HeapClass::Cgroup);
         nodes
             .try_push(self.id)
             .map_err(|_| CgroupError::OutOfMemory)?;
         let mut visited = 0usize;
         while let Some(cid) = nodes.pop() {
             if visited >= MAX_CGROUPS {
-                break;
+                return Err(CgroupError::OutOfMemory);
             }
             visited += 1;
             let Some(node) = lookup_cgroup(cid) else {
                 continue;
             };
+            // Pre-reserve geometrically in `visited_nodes` outside `node.processes.lock()`
+            // (`try_reserve(1)` uses geometric growth with exact-fit fallback, avoiding
+            // O(N^2) copy amplification across deep/wide subtrees).
+            visited_nodes
+                .try_reserve(1)
+                .map_err(|_| CgroupError::OutOfMemory)?;
             // Reserve space in `pids` outside `node.processes.lock()` so we never
             // invoke Level-4 heap admission while holding a Level-5 cgroup mutex.
             let mut needed = node.processes.lock().len();
             loop {
                 if needed != 0 {
-                    let target_cap = pids
-                        .len()
-                        .checked_add(needed)
-                        .ok_or(CgroupError::OutOfMemory)?;
-                    if pids.capacity() < target_cap {
-                        let prepared =
-                            PreparedAdmittedVecCapacity::try_new(HeapClass::Cgroup, target_cap)
-                                .map_err(|_| CgroupError::OutOfMemory)?;
-                        pids.install_prepared(prepared)
-                            .map_err(|_| CgroupError::OutOfMemory)?;
-                    }
+                    pids.try_reserve(needed)
+                        .map_err(|_| CgroupError::OutOfMemory)?;
                 }
                 let procs = node.processes.lock();
                 if pids.capacity().saturating_sub(pids.len()) < procs.len() {
@@ -4202,8 +4253,12 @@ impl CgroupNode {
                     drop(procs);
                     continue;
                 }
+                let node_idx = visited_nodes.len();
+                visited_nodes
+                    .push_reserved(node.clone())
+                    .map_err(|_| CgroupError::OutOfMemory)?;
                 for &tid in procs.iter() {
-                    pids.push_reserved(tid)
+                    pids.push_reserved((node_idx, tid))
                         .map_err(|_| CgroupError::OutOfMemory)?;
                 }
                 break;
@@ -4215,15 +4270,39 @@ impl CgroupNode {
                 }
             }
         }
-        // Drop `nodes` before signaling. Signal all non-self tasks first, then the
-        // calling task (if inside the target subtree) last — always via deferred
-        // `post_deferred_sigkill` so callers holding VFS locks unwind cleanly before
-        // terminating at the syscall-return safe point.
+        // All fallible traversal and snapshot allocations succeeded: commit the
+        // origin kill generation strictly before signaling so post-commit fork
+        // checks only ever observe committed kills.
+        // lint-fetch-add: allow
+        self.kill_seq.fetch_add(1, Ordering::SeqCst);
+
         drop(nodes);
         let current_pid = crate::process::current_pid();
         let mut killed = 0usize;
-        let mut kill_self = false;
-        for &tid in pids.as_slice() {
+        let mut kill_self: Option<(usize, TaskId)> = None;
+        let signal_member = |node_idx: usize, tid: TaskId| -> bool {
+            let Ok(pid) = usize::try_from(tid) else {
+                return false;
+            };
+            if pid == 0 {
+                return false;
+            }
+            let target_node = &visited_nodes.as_slice()[node_idx];
+            // Canonical lock order: PROCESS_TABLE -> PCB -> CgroupNode.processes.
+            // Validates membership and publishes fatal exit atomically against
+            // concurrent rollback, migration, and PID reuse.
+            let post = crate::process::with_process_ref(pid, |proc_arc| {
+                let mut proc = proc_arc.lock();
+                let members = target_node.processes.lock();
+                if !members.contains(&tid) {
+                    return crate::process::FatalExitPost::None;
+                }
+                crate::signal::post_deferred_sigkill_locked(&mut proc)
+            })
+            .unwrap_or(crate::process::FatalExitPost::None);
+            crate::signal::finish_deferred_sigkill(post)
+        };
+        for &(node_idx, tid) in pids.as_slice() {
             let Ok(pid) = usize::try_from(tid) else {
                 continue;
             };
@@ -4231,18 +4310,16 @@ impl CgroupNode {
                 continue;
             }
             if current_pid == Some(pid) {
-                kill_self = true;
+                kill_self = Some((node_idx, tid));
                 continue;
             }
-            if crate::signal::post_deferred_sigkill(pid) {
+            if signal_member(node_idx, tid) {
                 killed += 1;
             }
         }
-        if kill_self {
-            if let Some(self_pid) = current_pid {
-                if crate::signal::post_deferred_sigkill(self_pid) {
-                    killed += 1;
-                }
+        if let Some((node_idx, tid)) = kill_self {
+            if signal_member(node_idx, tid) {
+                killed += 1;
             }
         }
         Ok(killed)
@@ -4382,6 +4459,396 @@ pub fn lookup_cgroup(id: CgroupId) -> Option<CgroupArc> {
         return Some(ROOT_CGROUP.clone());
     }
     CGROUP_REGISTRY.read().get(&id).cloned()
+}
+
+/// Allocation-free ancestry snapshot of `cgroup.kill` generations captured
+/// before `fork()` / `clone()` attaches a child task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CgroupKillToken {
+    ancestors: [(CgroupId, u64); CGROUP_CHAIN_CAPACITY],
+    len: u8,
+    active: bool,
+    target_missing: bool,
+}
+
+impl CgroupKillToken {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub fn is_missing(&self) -> bool {
+        self.target_missing
+    }
+}
+
+/// Capture the `cgroup.kill` state across `id` and all non-root ancestors
+/// under one `CGROUP_REGISTRY.read()` guard BEFORE attaching a child task.
+///
+/// Preserves the asymmetric `kill_seq` -> `active_kills` load order so a
+/// concurrent kill that starts and commits mid-snapshot cannot go unobserved.
+pub fn snapshot_kill_state(id: CgroupId) -> CgroupKillToken {
+    let mut token = CgroupKillToken {
+        ancestors: [(0, 0); CGROUP_CHAIN_CAPACITY],
+        len: 0,
+        active: false,
+        target_missing: false,
+    };
+    if id == 0 {
+        return token;
+    }
+    let reg = CGROUP_REGISTRY.read();
+    let mut cur_id = id;
+    while cur_id != 0 {
+        let idx = token.len as usize;
+        if idx >= CGROUP_CHAIN_CAPACITY {
+            token.active = true;
+            return token;
+        }
+        let Some(node) = reg.get(&cur_id) else {
+            if cur_id == id {
+                token.target_missing = true;
+            } else {
+                token.active = true;
+            }
+            return token;
+        };
+        // CRITICAL load order: read `kill_seq` BEFORE `active_kills`.
+        let seq = node.kill_seq.load(Ordering::SeqCst);
+        let active = node.active_kills.load(Ordering::SeqCst);
+        token.ancestors[idx] = (cur_id, seq);
+        token.len += 1;
+        if active != 0 {
+            token.active = true;
+        }
+        match node.parent_id {
+            Some(parent) => cur_id = parent,
+            None => break,
+        }
+    }
+    token
+}
+
+/// Pre-commit check: return `true` if a tentative or committed `cgroup.kill`
+/// overlapped with the `fork()` / `clone()` window on `id` or any ancestor,
+/// or if any ancestor disappeared.
+///
+/// Preserves the reverse `active_kills` -> `kill_seq` load order.
+pub fn kill_state_triggered(id: CgroupId, token: CgroupKillToken) -> bool {
+    if id == 0 {
+        return false;
+    }
+    if token.active || token.target_missing {
+        return true;
+    }
+    let reg = CGROUP_REGISTRY.read();
+    let mut cur_id = id;
+    let mut idx = 0usize;
+    while cur_id != 0 {
+        if idx >= token.len as usize {
+            return true;
+        }
+        let Some(node) = reg.get(&cur_id) else {
+            return true;
+        };
+        let (expected_id, expected_seq) = token.ancestors[idx];
+        if expected_id != cur_id {
+            return true;
+        }
+        // CRITICAL load order: read `active_kills` BEFORE `kill_seq`.
+        if node.active_kills.load(Ordering::SeqCst) != 0
+            || node.kill_seq.load(Ordering::SeqCst) != expected_seq
+        {
+            return true;
+        }
+        idx += 1;
+        match node.parent_id {
+            Some(parent) => cur_id = parent,
+            None => break,
+        }
+    }
+    idx != token.len as usize
+}
+
+/// Post-commit check: return `true` ONLY if a `cgroup.kill` actually committed
+/// (`kill_seq` advanced) on `id` or any snapshotted ancestor since `token`.
+/// Never fabricates a fatal signal on tentative `active_kills` (which may abort
+/// with OOM before signaling) or transient lookup failures.
+pub fn kill_committed_since(id: CgroupId, token: CgroupKillToken) -> bool {
+    if id == 0 {
+        return false;
+    }
+    let reg = CGROUP_REGISTRY.read();
+    for &(cid, expected_seq) in &token.ancestors[..token.len as usize] {
+        if let Some(node) = reg.get(&cid) {
+            if node.kill_seq.load(Ordering::SeqCst) != expected_seq {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Error returned when serializing child cgroup attachment against a
+/// concurrent `cgroup.kill`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillSafeAttachError {
+    /// Calling parent already has a fatal kill pending (`EINTR`).
+    ParentKilled,
+    /// `CLONE_INTO_CGROUP` target cgroup does not exist or was deleted (`ENOENT`).
+    CgroupNotFound,
+    /// Target cgroup `pids.max` / memory limit rejected attachment (`EAGAIN`).
+    PidsLimitExceeded,
+    /// A tentative `cgroup.kill` remained active past the bounded spin budget (`EAGAIN`).
+    KillActive,
+}
+
+/// Result of a single production cgroup attach attempt serialized against
+/// concurrent `cgroup.kill`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillSafeAttachStep {
+    /// `child_pid` is attached to `target_cgroup_id` ahead of every overlapping
+    /// or future `kill_subtree()` snapshot.
+    Attached,
+    /// An active or committed `cgroup.kill` overlapped `[snapshot, attach]`;
+    /// `child_pid` was detached (if attached) so the caller must drop PCB locks,
+    /// wait via [`wait_for_active_kills_to_drain`], and retry.
+    NeedWaitAndRetry,
+}
+
+/// Shared single-attempt production primitive used by BOTH `fork.rs` (under
+/// parent PCB lock) and `syscall/proc.rs` (`attach_task_serialized_against_kill`).
+///
+/// Captures `snapshot_kill_state`, attaches `child_pid`, and immediately
+/// verifies `!kill_state_triggered`; if a kill was active or overlapped,
+/// detaches `child_pid` and returns `Ok(KillSafeAttachStep::NeedWaitAndRetry)`.
+pub fn try_attach_once_against_kill(
+    target_cgroup_id: CgroupId,
+    child_pid: TaskId,
+    strict: bool,
+) -> Result<KillSafeAttachStep, KillSafeAttachError> {
+    try_attach_once_against_kill_with_hook(target_cgroup_id, child_pid, strict, || {})
+}
+
+pub(crate) fn try_attach_once_against_kill_with_hook<H>(
+    target_cgroup_id: CgroupId,
+    child_pid: TaskId,
+    strict: bool,
+    mut after_attach_hook: H,
+) -> Result<KillSafeAttachStep, KillSafeAttachError>
+where
+    H: FnMut(),
+{
+    let token = snapshot_kill_state(target_cgroup_id);
+    if token.is_missing() {
+        return Err(if strict {
+            KillSafeAttachError::CgroupNotFound
+        } else {
+            KillSafeAttachError::KillActive
+        });
+    }
+    if token.is_active() {
+        return Ok(KillSafeAttachStep::NeedWaitAndRetry);
+    }
+    let attach_res = if strict {
+        attach_task_strict(target_cgroup_id, child_pid)
+    } else {
+        attach_task_by_id(target_cgroup_id, child_pid)
+    };
+    if let Err(cg_err) = attach_res {
+        return Err(match cg_err {
+            CgroupError::NotFound => KillSafeAttachError::CgroupNotFound,
+            _ => KillSafeAttachError::PidsLimitExceeded,
+        });
+    }
+    after_attach_hook();
+    // Immediately verify no `kill_subtree()` overlapped `[snapshot, attach]`
+    // and could have snapshotted `target_node` before `child_pid` joined.
+    if !kill_state_triggered(target_cgroup_id, token) {
+        return Ok(KillSafeAttachStep::Attached);
+    }
+    detach_task_by_id(target_cgroup_id, child_pid);
+    Ok(KillSafeAttachStep::NeedWaitAndRetry)
+}
+
+/// Scheduler-aware, fatal-signal-interruptible wait (with NO PCB or cgroup
+/// locks held) for any tentative `active_kills` on `id` or its ancestors to
+/// drain, mirroring `ForkMmReservation::acquire_waiting`.
+pub fn wait_for_active_kills_to_drain<F>(
+    id: CgroupId,
+    strict: bool,
+    parent_pending_kill: F,
+) -> Result<(), KillSafeAttachError>
+where
+    F: FnMut() -> bool,
+{
+    wait_for_active_kills_to_drain_with_hook(id, strict, parent_pending_kill, || {})
+}
+
+fn wait_for_active_kills_to_drain_with_hook<F, H>(
+    id: CgroupId,
+    strict: bool,
+    mut parent_pending_kill: F,
+    mut on_active_observed: H,
+) -> Result<(), KillSafeAttachError>
+where
+    F: FnMut() -> bool,
+    H: FnMut(),
+{
+    const MAX_WAIT_MS: u64 = 1_000;
+    const FALLBACK_MAX_SPINS: usize = 200_000;
+    let start_ms = crate::time::current_timestamp_ms();
+    #[cfg(test)]
+    let start_instant = {
+        extern crate std;
+        std::time::Instant::now()
+    };
+    let mut spins: usize = 0;
+    let mut notified_hook = false;
+    loop {
+        if parent_pending_kill() {
+            return Err(KillSafeAttachError::ParentKilled);
+        }
+        let token = snapshot_kill_state(id);
+        if token.is_missing() {
+            return Err(if strict {
+                KillSafeAttachError::CgroupNotFound
+            } else {
+                KillSafeAttachError::KillActive
+            });
+        }
+        if !token.is_active() {
+            return Ok(());
+        }
+        if !notified_hook {
+            notified_hook = true;
+            on_active_observed();
+        }
+        let now_ms = crate::time::current_timestamp_ms();
+        let timed_out = if now_ms != start_ms {
+            now_ms.saturating_sub(start_ms) >= MAX_WAIT_MS
+        } else {
+            #[cfg(test)]
+            {
+                extern crate std;
+                start_instant.elapsed() >= std::time::Duration::from_millis(MAX_WAIT_MS)
+            }
+            #[cfg(not(test))]
+            {
+                spins >= FALLBACK_MAX_SPINS
+            }
+        };
+        if timed_out {
+            return if parent_pending_kill() {
+                Err(KillSafeAttachError::ParentKilled)
+            } else {
+                Err(KillSafeAttachError::KillActive)
+            };
+        }
+        spins = spins.saturating_add(1);
+        core::hint::spin_loop();
+        crate::scheduler_hook::force_reschedule();
+        #[cfg(test)]
+        {
+            extern crate std;
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// Attach `child_pid` to `target_cgroup_id` serialized against any concurrent
+/// `cgroup.kill` covering `target_cgroup_id` or its ancestors (caller holds NO
+/// PCB locks).
+///
+/// Guarantees that upon `Ok(())`, `child_pid` was inserted into
+/// `target_node.processes` with zero overlapping pre-existing `kill_subtree()`
+/// passes, so every subsequent or overlapping `kill_subtree()` will snapshot
+/// `child_pid` and deliver `SIGKILL` exactly once without needing a redundant
+/// post-commit fork-side `SIGKILL`.
+pub fn attach_task_serialized_against_kill<F>(
+    target_cgroup_id: CgroupId,
+    child_pid: TaskId,
+    strict: bool,
+    parent_pending_kill: F,
+) -> Result<(), KillSafeAttachError>
+where
+    F: FnMut() -> bool,
+{
+    attach_task_serialized_against_kill_with_hooks(
+        target_cgroup_id,
+        child_pid,
+        strict,
+        parent_pending_kill,
+        || {},
+        || {},
+    )
+}
+
+fn attach_task_serialized_against_kill_with_hooks<F, H1, H2>(
+    target_cgroup_id: CgroupId,
+    child_pid: TaskId,
+    strict: bool,
+    mut parent_pending_kill: F,
+    mut after_attach_hook: H1,
+    mut on_active_observed: H2,
+) -> Result<(), KillSafeAttachError>
+where
+    F: FnMut() -> bool,
+    H1: FnMut(),
+    H2: FnMut(),
+{
+    const MAX_WAIT_MS: u64 = 1_000;
+    const MAX_ATTEMPTS: usize = 1024;
+    let start_ms = crate::time::current_timestamp_ms();
+    #[cfg(test)]
+    let start_instant = {
+        extern crate std;
+        std::time::Instant::now()
+    };
+    for attempt in 0..MAX_ATTEMPTS {
+        if parent_pending_kill() {
+            return Err(KillSafeAttachError::ParentKilled);
+        }
+        match try_attach_once_against_kill_with_hook(
+            target_cgroup_id,
+            child_pid,
+            strict,
+            &mut after_attach_hook,
+        )? {
+            KillSafeAttachStep::Attached => return Ok(()),
+            KillSafeAttachStep::NeedWaitAndRetry => {
+                wait_for_active_kills_to_drain_with_hook(
+                    target_cgroup_id,
+                    strict,
+                    &mut parent_pending_kill,
+                    &mut on_active_observed,
+                )?;
+                let now_ms = crate::time::current_timestamp_ms();
+                let timed_out = if now_ms != start_ms {
+                    now_ms.saturating_sub(start_ms) >= MAX_WAIT_MS
+                } else {
+                    #[cfg(test)]
+                    {
+                        extern crate std;
+                        start_instant.elapsed() >= std::time::Duration::from_millis(MAX_WAIT_MS)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        attempt + 1 >= MAX_ATTEMPTS
+                    }
+                };
+                if timed_out {
+                    break;
+                }
+            }
+        }
+    }
+    if parent_pending_kill() {
+        Err(KillSafeAttachError::ParentKilled)
+    } else {
+        Err(KillSafeAttachError::KillActive)
+    }
 }
 
 /// Zero-`Arc::clone` task attach for root cgroup (`id == 0`) on fork/clone hot paths.
@@ -5528,6 +5995,19 @@ fn migrate_task_locked(
     if to_procs.contains(&task) {
         return LockedMigrationOutcome::Failed {
             error: CgroupError::TaskAlreadyAttached,
+            retired_target: None,
+        };
+    }
+    // Reject migration both out of and into any actively-killed subtree so a
+    // task cannot slip from an unvisited descendant into an already-snapshotted
+    // sibling or escape an active `cgroup.kill` pass.
+    if source_chain
+        .iter()
+        .chain(target_chain.iter())
+        .any(|node| node.active_kills() != 0)
+    {
+        return LockedMigrationOutcome::Failed {
+            error: CgroupError::Busy,
             retired_target: None,
         };
     }
@@ -8697,7 +9177,7 @@ fn on_oom_kill_event_for_origin(origin: CgroupArc, victim_pid: usize, exit_code:
                                     &mut proc, exit_code, now_tick,
                                 );
                                 if p != crate::process::FatalExitPost::None {
-                                    proc.group_fatal = true;
+                                    crate::process::record_deferred_sigkill_locked(&mut proc);
                                 }
                                 p
                             }
@@ -11037,6 +11517,9 @@ pub fn test_is_initialized() -> bool {
 }
 
 #[cfg(test)]
+pub(crate) static HOSTED_CGROUP_REGISTRY_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+#[cfg(test)]
 mod cgroup_limit_tests {
     extern crate std;
 
@@ -11200,7 +11683,7 @@ mod cgroup_limit_tests {
         delete_cgroup(id).expect("delete soft-pt test cgroup");
     }
 
-    static THROTTLE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    use super::HOSTED_CGROUP_REGISTRY_TEST_LOCK as THROTTLE_TEST_LOCK;
 
     fn charge_with_retry(id: CgroupId, delta: u64, now: u64) -> CpuQuotaStatus {
         retry_hosted_contention(|| match charge_cpu_quota(id, delta, now) {
@@ -12335,5 +12818,554 @@ mod cgroup_limit_tests {
 
         delete_cgroup(p.id).expect("delete parent");
         assert_eq!(CGROUP_PARENT_LEAF.read().lookup(p.id), None);
+    }
+}
+
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+mod cgroup_kill_race_tests {
+    extern crate std;
+
+    use super::*;
+    use crate::process::child_creation_test_support::Fixture;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc as StdArc, Barrier};
+    use std::thread;
+    use std::time::Duration;
+
+    /// RAII guard that detaches EVERY tracked test task and deletes test
+    /// cgroups in reverse order so assertion failures never pollute
+    /// `CGROUP_REGISTRY`.
+    struct TestCgroupScope {
+        attached: alloc::vec::Vec<(CgroupId, TaskId)>,
+        cgroups: alloc::vec::Vec<CgroupId>,
+    }
+
+    impl TestCgroupScope {
+        fn new() -> Self {
+            Self {
+                attached: alloc::vec::Vec::new(),
+                cgroups: alloc::vec::Vec::new(),
+            }
+        }
+
+        fn create(&mut self, parent_id: CgroupId) -> CgroupArc {
+            let cg = create_cgroup(parent_id, CgroupControllers::PIDS).expect("create test cgroup");
+            self.cgroups.push(cg.id());
+            cg
+        }
+
+        fn track_attach(&mut self, cg_id: CgroupId, tid: TaskId) {
+            self.attached.push((cg_id, tid));
+        }
+
+        fn detach_now(&mut self, cg_id: CgroupId, tid: TaskId) {
+            detach_task_by_id(cg_id, tid);
+            self.attached.retain(|&pair| pair != (cg_id, tid));
+        }
+
+        fn untrack_cgroup(&mut self, cg_id: CgroupId) {
+            self.cgroups.retain(|&id| id != cg_id);
+        }
+    }
+
+    impl Drop for TestCgroupScope {
+        fn drop(&mut self) {
+            for &(cg_id, tid) in self.attached.iter().rev() {
+                detach_task_by_id(cg_id, tid);
+            }
+            for &cg_id in self.cgroups.iter().rev() {
+                let _ = delete_cgroup(cg_id);
+            }
+        }
+    }
+
+    /// Per-worker RAII guard ensuring synthetic tasks attached by a worker
+    /// thread are always detached even if a test assertion panics.
+    struct WorkerTaskGuard {
+        tasks: alloc::vec::Vec<(CgroupId, TaskId)>,
+    }
+
+    impl WorkerTaskGuard {
+        fn new() -> Self {
+            Self {
+                tasks: alloc::vec::Vec::new(),
+            }
+        }
+
+        fn push(&mut self, cg_id: CgroupId, tid: TaskId) {
+            self.tasks.push((cg_id, tid));
+        }
+    }
+
+    impl Drop for WorkerTaskGuard {
+        fn drop(&mut self) {
+            for &(cg_id, tid) in self.tasks.iter().rev() {
+                detach_task_by_id(cg_id, tid);
+            }
+        }
+    }
+
+    #[test]
+    fn cgroup_kill_subtree_races_with_fork_window_and_signals_provisioning_child() {
+        let _hosted_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+
+        let mut scope = TestCgroupScope::new();
+        let parent_cg = scope.create(0);
+        let child_cg = scope.create(parent_cg.id());
+        let other_cg = scope.create(0);
+
+        // Case 1: Production `try_attach_once_against_kill_with_hook` (shared
+        // by both fork.rs and syscall/proc.rs) detects an overlapping ancestor
+        // `kill_subtree()` between snapshot and attach, detaches the child, and
+        // returns `NeedWaitAndRetry`.
+        let seq_before = parent_cg.kill_seq();
+        let overlap_step =
+            try_attach_once_against_kill_with_hook(child_cg.id(), 90_001, true, || {
+                parent_cg.kill_subtree().expect("ancestor kill_subtree");
+            })
+            .expect("overlap returns NeedWaitAndRetry");
+        assert_eq!(overlap_step, KillSafeAttachStep::NeedWaitAndRetry);
+        assert_eq!(parent_cg.kill_seq(), seq_before + 1);
+        assert_eq!(parent_cg.active_kills(), 0);
+        assert_eq!(child_cg.active_kills(), 0);
+        assert_eq!(
+            child_cg.task_count(),
+            0,
+            "production helper must detach child on [snapshot, attach] overlap"
+        );
+
+        // Production helper returns ParentKilled (mapped to EINTR) when parent
+        // already has pending_kill set.
+        assert_eq!(
+            attach_task_serialized_against_kill(child_cg.id(), 90_004, false, || true),
+            Err(KillSafeAttachError::ParentKilled)
+        );
+        assert_eq!(child_cg.task_count(), 0);
+
+        // Case 2: Fresh clone AFTER kill completes succeeds cleanly via the
+        // production serialized attach helper.
+        attach_task_serialized_against_kill(child_cg.id(), 90_005, true, || false)
+            .expect("post-kill strict attach succeeds");
+        scope.track_attach(child_cg.id(), 90_005);
+        assert!(child_cg.has_task(90_005));
+        scope.detach_now(child_cg.id(), 90_005);
+
+        // Case 3: Tentative active kill (e.g. before OOM abort) triggers
+        // pre-commit detection, rejects migrations in/out, catches newly
+        // mkdir'd descendants, and deterministically exercises the production
+        // `wait_for_active_kills_to_drain` handshake until OOM abort clears.
+        let pre_oom_token = snapshot_kill_state(child_cg.id());
+        parent_cg
+            .active_kills
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+            .expect("increment active_kills");
+        assert!(kill_state_triggered(child_cg.id(), pre_oom_token));
+        assert!(
+            !kill_committed_since(child_cg.id(), pre_oom_token),
+            "tentative active kill without committed kill_seq must not trigger post-commit SIGKILL"
+        );
+        let late_descendant = scope.create(parent_cg.id());
+        let late_token = snapshot_kill_state(late_descendant.id());
+        assert!(
+            late_token.is_active() && kill_state_triggered(late_descendant.id(), late_token),
+            "newly created descendant under active ancestor kill must be gated"
+        );
+        // Migrations both into and out of an actively killed subtree return Busy.
+        child_cg.attach_task(90_002).expect("seed source task");
+        scope.track_attach(child_cg.id(), 90_002);
+        assert_eq!(
+            migrate_task(90_002, child_cg.id(), other_cg.id()),
+            Err(CgroupError::Busy)
+        );
+        assert!(child_cg.has_task(90_002));
+        other_cg.attach_task(90_003).expect("seed external task");
+        scope.track_attach(other_cg.id(), 90_003);
+        assert_eq!(
+            migrate_task(90_003, other_cg.id(), late_descendant.id()),
+            Err(CgroupError::Busy)
+        );
+        assert!(other_cg.has_task(90_003));
+
+        // Deterministic channel handshake: only decrement `active_kills` AFTER
+        // `wait_for_active_kills_to_drain_with_hook` actually observes the
+        // tentative active kill and signals `wait_entered_tx`.
+        let (wait_entered_tx, wait_entered_rx) = mpsc::channel::<()>();
+        let wait_observed = StdArc::new(AtomicBool::new(false));
+        let wait_observed_hook = StdArc::clone(&wait_observed);
+        let parent_for_abort = parent_cg.clone();
+        let abort_handle = thread::spawn(move || {
+            let received = wait_entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            parent_for_abort.active_kills.fetch_sub(1, Ordering::SeqCst);
+            received
+        });
+        let attach_res = attach_task_serialized_against_kill_with_hooks(
+            child_cg.id(),
+            90_006,
+            true,
+            || false,
+            || {},
+            || {
+                wait_observed_hook.store(true, Ordering::Release);
+                let _ = wait_entered_tx.send(());
+            },
+        );
+        let saw_handshake = abort_handle.join().expect("join OOM-abort helper");
+        assert!(
+            wait_observed.load(Ordering::Acquire) && saw_handshake,
+            "production wait path must deterministically enter active-kill wait before OOM abort clears"
+        );
+        attach_res.expect("CLONE_INTO_CGROUP must succeed once tentative OOM-aborted kill clears");
+        scope.track_attach(child_cg.id(), 90_006);
+        assert!(!kill_state_triggered(child_cg.id(), pre_oom_token));
+        assert!(!kill_committed_since(child_cg.id(), pre_oom_token));
+        scope.detach_now(child_cg.id(), 90_006);
+        scope.detach_now(child_cg.id(), 90_002);
+        scope.detach_now(other_cg.id(), 90_003);
+        delete_cgroup(late_descendant.id()).expect("delete late_descendant");
+        scope.untrack_cgroup(late_descendant.id());
+        let missing_token = snapshot_kill_state(late_descendant.id());
+        assert!(
+            missing_token.is_missing() && !missing_token.is_active(),
+            "deleted target cgroup must report target_missing (for CLONE_INTO_CGROUP ENOENT), not active kill"
+        );
+        assert_eq!(
+            attach_task_serialized_against_kill(late_descendant.id(), 90_007, true, || false),
+            Err(KillSafeAttachError::CgroupNotFound)
+        );
+
+        // Case 4: A `Provisioning` child attached via the production serialized
+        // attach helper before `proc.cgroup_id` is set MUST be signaled
+        // atomically via `node.processes` without premature `Ready` transition.
+        {
+            let fixture = Fixture::new();
+            let (parent_pid, child_pid) = fixture.pids();
+            {
+                let mut p = fixture.parent.lock();
+                p.set_cgroup_id(child_cg.id());
+                p.state = crate::process::ProcessState::Ready;
+            }
+            {
+                let mut c = fixture.child.lock();
+                c.state = crate::process::ProcessState::Provisioning;
+                c.set_cgroup_id(0);
+            }
+            attach_task_serialized_against_kill(child_cg.id(), parent_pid as u64, false, || false)
+                .expect("attach parent");
+            scope.track_attach(child_cg.id(), parent_pid as u64);
+            attach_task_serialized_against_kill(child_cg.id(), child_pid as u64, false, || false)
+                .expect("attach provisioning child");
+            scope.track_attach(child_cg.id(), child_pid as u64);
+
+            let killed = parent_cg
+                .kill_subtree()
+                .expect("kill_subtree signals provisioning child");
+            assert_eq!(killed, 2);
+            assert!(fixture.parent.lock().pending_kill.load(Ordering::Acquire));
+            assert!(
+                fixture.child.lock().pending_kill.load(Ordering::Acquire),
+                "Provisioning child in node.processes must receive pending_kill even before cgroup_id is set"
+            );
+            assert_eq!(
+                fixture.child.lock().state,
+                crate::process::ProcessState::Provisioning
+            );
+
+            // Also verify pinned-group rollback wakeup wakes a single-threaded
+            // waiter whose `child_waiters == 0` (regression for Angle A/B #2).
+            let group = Arc::clone(&fixture.parent.lock().thread_group);
+            {
+                let mut p = fixture.parent.lock();
+                p.state = crate::process::ProcessState::Blocked;
+                p.waiting_child = Some(child_pid);
+            }
+            crate::process::wake_thread_group_for_restored_wait_event(&group, child_pid);
+            assert_eq!(
+                fixture.parent.lock().state,
+                crate::process::ProcessState::Ready,
+                "single-threaded waiter with child_waiters == 0 must be woken on child rollback"
+            );
+
+            scope.detach_now(child_cg.id(), child_pid as u64);
+            scope.detach_now(child_cg.id(), parent_pid as u64);
+        }
+
+        // Case 5: A task attached to an unrelated cgroup is untouched by
+        // `parent_cg.kill_subtree()`.
+        {
+            let fixture = Fixture::new();
+            let (other_pid, _) = fixture.pids();
+            fixture.parent.lock().set_cgroup_id(other_cg.id());
+            other_cg
+                .attach_task(other_pid as u64)
+                .expect("attach other");
+            scope.track_attach(other_cg.id(), other_pid as u64);
+            parent_cg.kill_subtree().expect("kill unrelated subtree");
+            assert!(
+                !fixture.parent.lock().pending_kill.load(Ordering::Acquire),
+                "unrelated cgroup task must not be signaled"
+            );
+            scope.detach_now(other_cg.id(), other_pid as u64);
+        }
+    }
+
+    #[test]
+    fn cgroup_kill_subtree_concurrent_fork_attach_stress() {
+        let _hosted_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+
+        let mut scope = TestCgroupScope::new();
+        let parent_cg = scope.create(0);
+        let child_cg = scope.create(parent_cg.id());
+        let child_id = child_cg.id();
+
+        // Phase 1 (Deterministic production-helper overlap with real registered PCBs):
+        // Uses bounded channels carrying `Result` values so no error or panic
+        // can ever strand a counterpart thread.
+        {
+            let fixture = Fixture::new();
+            let (parent_pid, child_pid) = fixture.pids();
+            {
+                let mut p = fixture.parent.lock();
+                p.set_cgroup_id(child_id);
+                p.state = crate::process::ProcessState::Ready;
+            }
+            {
+                let mut c = fixture.child.lock();
+                c.state = crate::process::ProcessState::Provisioning;
+                c.set_cgroup_id(0);
+            }
+            attach_task_serialized_against_kill(child_id, parent_pid as u64, false, || false)
+                .expect("attach real parent");
+            scope.track_attach(child_id, parent_pid as u64);
+
+            // 1a. Force the production `try_attach_once_against_kill_with_hook`
+            // path to overlap with a concurrent `kill_subtree()` on another
+            // thread right between attach and verification: must detach and
+            // request retry (and signal the real parent).
+            let (fire_tx, fire_rx) = mpsc::channel::<()>();
+            let (done_tx, done_rx) = mpsc::channel::<Result<usize, CgroupError>>();
+            let killer_cg = parent_cg.clone();
+            let killer = thread::spawn(move || {
+                if fire_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                    let _ = done_tx.send(killer_cg.kill_subtree());
+                }
+            });
+            let step =
+                try_attach_once_against_kill_with_hook(child_id, child_pid as u64, true, || {
+                    let _ = fire_tx.send(());
+                    let kill_res = done_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("killer thread responded in time")
+                        .expect("deterministic overlap kill succeeded");
+                    assert!(kill_res >= 1);
+                })
+                .expect("overlap step completes");
+            killer.join().expect("join deterministic killer");
+            assert_eq!(step, KillSafeAttachStep::NeedWaitAndRetry);
+            assert!(fixture.parent.lock().pending_kill.load(Ordering::Acquire));
+            assert!(
+                !child_cg.has_task(child_pid as u64),
+                "production helper must detach overlapping child on rollback"
+            );
+
+            // 1b. Production `attach_task_serialized_against_kill` for a
+            // surviving caller (e.g. CLONE_INTO_CGROUP): once attach completes
+            // ahead of the next kill, that kill delivers SIGKILL to the real
+            // Provisioning child PCB.
+            fixture
+                .child
+                .lock()
+                .pending_kill
+                .store(false, Ordering::Release);
+            attach_task_serialized_against_kill(child_id, child_pid as u64, true, || false)
+                .expect("serialized post-kill attach succeeds");
+            scope.track_attach(child_id, child_pid as u64);
+            assert!(!fixture.child.lock().pending_kill.load(Ordering::Acquire));
+            let killed_both = parent_cg
+                .kill_subtree()
+                .expect("post-attach kill signals committed child");
+            assert!(killed_both >= 1);
+            assert!(
+                fixture.child.lock().pending_kill.load(Ordering::Acquire),
+                "real Provisioning child attached via production helper must receive SIGKILL"
+            );
+
+            scope.detach_now(child_id, child_pid as u64);
+            scope.detach_now(child_id, parent_pid as u64);
+        }
+
+        // Phase 2 (Deterministic production rollback + supplementary multi-thread stress):
+        // Uses channel handshakes with timeouts and worker-owned RAII guards so
+        // failures never deadlock or leak attached tasks.
+        let stop = StdArc::new(AtomicBool::new(false));
+        let start_barrier = StdArc::new(Barrier::new(5));
+        let (attached_tx, attached_rx) = mpsc::channel::<Result<(), KillSafeAttachError>>();
+        let (kill_done_tx, kill_done_rx) = mpsc::channel::<Result<(), CgroupError>>();
+        let (committed_tx, committed_rx) = mpsc::channel::<Result<(), KillSafeAttachError>>();
+        let attached_count = StdArc::new(AtomicUsize::new(0));
+        let rolled_back = StdArc::new(AtomicUsize::new(0));
+        let committed_count = StdArc::new(AtomicUsize::new(0));
+
+        let mut kill_done_rx_opt = Some(kill_done_rx);
+        let mut handles = alloc::vec::Vec::new();
+        for worker in 0..4usize {
+            let stop = StdArc::clone(&stop);
+            let start_barrier = StdArc::clone(&start_barrier);
+            let attached_tx = if worker == 0 {
+                Some(attached_tx.clone())
+            } else {
+                None
+            };
+            let kill_done_rx = if worker == 0 {
+                kill_done_rx_opt.take()
+            } else {
+                None
+            };
+            let committed_tx = if worker == 0 {
+                Some(committed_tx.clone())
+            } else {
+                None
+            };
+            let attached_count = StdArc::clone(&attached_count);
+            let rolled_back = StdArc::clone(&rolled_back);
+            let committed_count = StdArc::clone(&committed_count);
+            handles.push(thread::spawn(move || {
+                let mut owned_tasks = WorkerTaskGuard::new();
+                let mut attached_tx = attached_tx;
+                let mut kill_done_rx = kill_done_rx;
+                let mut committed_tx = committed_tx;
+                start_barrier.wait();
+                for iter in 0..120usize {
+                    if stop.load(Ordering::Acquire) && iter > 0 {
+                        break;
+                    }
+                    let fake_tid = 95_000u64 + (worker as u64) * 1_000 + (iter as u64);
+                    let res = if worker == 0 && iter == 0 {
+                        let tx = attached_tx.take();
+                        let rx = kill_done_rx.take();
+                        let mut signaled = false;
+                        let step = try_attach_once_against_kill_with_hook(
+                            child_id,
+                            fake_tid,
+                            true,
+                            || {
+                                // lint-fetch-add: allow
+                                attached_count.fetch_add(1, Ordering::Relaxed);
+                                signaled = true;
+                                if let Some(ref tx) = tx {
+                                    let _ = tx.send(Ok(()));
+                                }
+                                if let Some(ref rx) = rx {
+                                    let _ = rx.recv_timeout(Duration::from_secs(15));
+                                }
+                            },
+                        );
+                        if !signaled {
+                            if let Some(ref tx) = tx {
+                                let _ = tx.send(match step {
+                                    Ok(_) => Ok(()),
+                                    Err(err) => Err(err),
+                                });
+                            }
+                        }
+                        // Deterministic post-rollback commit: retry via the
+                        // production serialized helper right after the first
+                        // kill finishes and acknowledge before the remaining
+                        // 39 kills run, so `committed_count > 0` never flakes.
+                        if let Some(ctx) = committed_tx.take() {
+                            let commit_tid = 99_999u64;
+                            let commit_res = attach_task_serialized_against_kill(
+                                child_id,
+                                commit_tid,
+                                true,
+                                || false,
+                            );
+                            if commit_res.is_ok() {
+                                owned_tasks.push(child_id, commit_tid);
+                                // lint-fetch-add: allow
+                                committed_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = ctx.send(commit_res);
+                        }
+                        step
+                    } else {
+                        let step = try_attach_once_against_kill(child_id, fake_tid, true);
+                        if step.is_ok() {
+                            // lint-fetch-add: allow
+                            attached_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        step
+                    };
+                    match res {
+                        Ok(KillSafeAttachStep::Attached) => {
+                            owned_tasks.push(child_id, fake_tid);
+                            // lint-fetch-add: allow
+                            committed_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(KillSafeAttachStep::NeedWaitAndRetry) => {
+                            // lint-fetch-add: allow
+                            rolled_back.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {}
+                    }
+                    thread::yield_now();
+                }
+            }));
+        }
+        drop(attached_tx);
+        drop(committed_tx);
+
+        start_barrier.wait();
+        let worker0_ready = attached_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("worker 0 signaled attach attempt");
+        let kill_res = parent_cg.kill_subtree().map(|_| ());
+        let _ = kill_done_tx.send(kill_res);
+        worker0_ready.expect("worker 0 first attach succeeded");
+        kill_res.expect("deterministic barrier kill_subtree");
+        committed_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("worker 0 signaled deterministic post-kill commit")
+            .expect("worker 0 deterministic post-kill commit succeeded");
+
+        let mut kill_calls = 1u64;
+        for _ in 0..39 {
+            parent_cg.kill_subtree().expect("stress kill_subtree");
+            kill_calls += 1;
+            thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        for h in handles {
+            h.join().expect("join fork-attach worker");
+        }
+
+        assert!(
+            attached_count.load(Ordering::Acquire) > 0,
+            "workers must exercise real attachments during concurrent kills"
+        );
+        assert!(
+            rolled_back.load(Ordering::Acquire) > 0,
+            "deterministic overlap must exercise at least one production attach rollback"
+        );
+        assert!(
+            committed_count.load(Ordering::Acquire) > 0,
+            "workers must also exercise successful production commits"
+        );
+        assert!(
+            parent_cg.kill_seq() >= kill_calls,
+            "origin kill_seq must advance monotonically on every kill_subtree"
+        );
+        assert_eq!(
+            parent_cg.active_kills(),
+            0,
+            "active_kills must return to 0 after all kills complete"
+        );
+        assert_eq!(child_cg.active_kills(), 0);
+        assert_eq!(child_cg.task_count(), 0);
+        assert_eq!(child_cg.stats.pids_current.load(Ordering::Acquire), 0);
+        assert_eq!(parent_cg.stats.pids_current.load(Ordering::Acquire), 0);
     }
 }

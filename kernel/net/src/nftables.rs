@@ -1292,6 +1292,40 @@ pub fn read_rule_counter(ns_id: u64, rule_handle: u64) -> Option<(u64, u64)> {
     }
 }
 
+/// Opaque handle to a compiled per-namespace `nf_tables` datapath snapshot
+/// captured before a control-plane mutation so rollback is allocation-free.
+pub struct NftNamespaceSnapshot(Option<Arc<NsNftSnapshot>>);
+
+/// Capture the current compiled `nf_tables` datapath snapshot for `ns_id`.
+pub fn snapshot_namespace(ns_id: u64) -> NftNamespaceSnapshot {
+    NftNamespaceSnapshot(NFT_DATAPATH.read().get(&ns_id).cloned())
+}
+
+/// Restore a previously captured `nf_tables` datapath snapshot for `ns_id`
+/// without heap allocation on rollback after a failed `sync_namespace` follow-up.
+pub fn restore_namespace_snapshot(ns_id: u64, prev: NftNamespaceSnapshot) {
+    let displaced = {
+        let mut reg = NFT_DATAPATH.write();
+        let old = match prev.0 {
+            Some(snap) => {
+                if let Some(slot) = reg.get_mut(&ns_id) {
+                    Some(core::mem::replace(slot, snap))
+                } else {
+                    let _ = reg.try_insert(ns_id, snap);
+                    None
+                }
+            }
+            None => reg.remove(&ns_id),
+        };
+        let total_active: usize = reg.values().map(|s| s.active_base_chains).sum();
+        NFT_ACTIVE_BASE_CHAINS.store(total_active, Ordering::Release);
+        // Monotonic ruleset generation counter (not a security identity). lint-fetch-add: allow
+        NFT_SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel);
+        old
+    };
+    drop(displaced);
+}
+
 /// Remove all `nf_tables` datapath state when network namespace `ns_id` is destroyed.
 pub fn remove_ns(ns_id: u64) {
     let removed = {

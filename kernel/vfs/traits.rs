@@ -262,12 +262,37 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Returns true if directory entry name lookups on this filesystem match
+    /// ASCII names case-insensitively (e.g. FAT32 / `vfat`). Used so covered-
+    /// entry mount checks, rename updates, and unlocked-entry reservations stay
+    /// consistent with backend lookup equivalence.
+    fn is_case_insensitive(&self) -> bool {
+        false
+    }
+
+    /// Whether regular files on this filesystem support BSD process accounting
+    /// (`acct(2)`) atomic record appends without depending on a userspace
+    /// daemon or synthetic pseudo-filesystem control node.
+    fn supports_acct_target(&self) -> bool {
+        false
+    }
+
+    /// Maximum representable regular-file byte length for accounting target
+    /// appendability preflight (defaults to `i64::MAX`).
+    fn max_acct_file_size(&self) -> u64 {
+        i64::MAX as u64
+    }
     /// Returns true if this filesystem is mounted on a loop block device (or a
     /// partition of a loop block device), used to reject recursive loop-on-loop
     /// attachment.
     fn is_loop_backed(&self) -> bool {
         false
     }
+
+    /// Invoke `visit` for every backing block device owned by this filesystem
+    /// (used by DM/loop cycle detection to prevent recursive filesystem->loop->DM
+    /// reload deadlocks).
+    fn visit_backing_block_devices(&self, _visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {}
 
     /// Nesting depth if this filesystem is an OverlayFS mount (`0` for non-overlay
     /// filesystems, `1..=MAX_OVERLAY_STACK_DEPTH` for stacked overlays).
@@ -635,6 +660,27 @@ pub trait FileSystem: Send + Sync {
         self.sync()
     }
 
+    /// Terminal finalization teardown hook invoked strictly OUTSIDE all VFS
+    /// locks (topology, mount-view, and `fs_registry`), after `shutdown_sync()`
+    /// completes and strictly BEFORE transitioning `FINALIZING(_) ->
+    /// FINALIZED(0)` and waking waiters.
+    ///
+    /// Stackable filesystems (such as OverlayFS) override this to mark
+    /// themselves permanently shut down (`is_shutdown() == true`, preventing
+    /// fresh lifecycle readmission via retained snapshots) and release pinned
+    /// backing `Arc<Mount>` references and writer guards immediately upon
+    /// terminal unmount, even if transient `Arc<dyn FileSystem>` snapshots
+    /// (`sync(2)`, writeback, diagnostics) outlive finalization (B-R25-1 /
+    /// A-R26-2 / B-R26-3).
+    fn on_finalized(&self) {}
+
+    /// True if this filesystem instance has undergone irreversible terminal
+    /// teardown (e.g. an aborted/destroyed FUSE connection) and must not be
+    /// admitted into a fresh lifecycle generation.
+    fn is_shutdown(&self) -> bool {
+        false
+    }
+
     /// Best-effort bounded dirty-page writeback for memory-pressure reclaim and
     /// periodic background flushing.
     ///
@@ -704,6 +750,15 @@ pub trait Inode: Send + Sync {
 
     /// Get file metadata
     fn stat(&self) -> Result<Stat, FsError>;
+
+    /// Mark an inode as definitively unlinked so backends whose final
+    /// reclamation runs asynchronously on `Drop` (e.g. `FuseInode`) retire
+    /// inode-scoped `inotify`/`fanotify` watches when the last strong
+    /// reference drops. Returns `true` iff this inode will handle watch
+    /// retirement on `Drop`.
+    fn mark_unlinked_for_watch_retire(&self) -> bool {
+        false
+    }
 
     /// Returns `true` iff `self.stat()` is pure in-memory leaf locking (never
     /// acquires `PROCESS_TABLE`, any `Process` lock, or blocking I/O locks),
@@ -1176,6 +1231,35 @@ pub trait Inode: Send + Sync {
         self.append_write(data)
     }
 
+    /// Atomic record-aligned append write primitive for BSD process accounting
+    /// (`acct(2)`): checks `eof % align == 0` and appends `data` under the same
+    /// inode-level serialization lock as ordinary append and truncate,
+    /// returning `Err(FsError::Io)` if EOF is misaligned.
+    fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        let _ = (data, align);
+        Err(FsError::NotSupported)
+    }
+
+    /// Buffered variant of [`Self::append_write_aligned`]; defaults to
+    /// [`Self::append_write_aligned`].
+    fn append_write_buffered_aligned(
+        &self,
+        data: &[u8],
+        align: u64,
+    ) -> Result<(usize, u64), FsError> {
+        self.append_write_aligned(data, align)
+    }
+
+    /// Non-mutating pre-check for BSD process accounting (`acct(2)`): rejects
+    /// deterministic append failures (immutable flags, unsupported write
+    /// layouts, memfd write/grow seals, or file-size limits that cannot fit
+    /// another `record_len`-byte record) before installing a new target or
+    /// performing OverlayFS copy-up.
+    fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
+        let _ = record_len;
+        Ok(())
+    }
+
     /// Flush any in-memory buffered writes belonging to this inode to its
     /// backing store without issuing a separate filesystem-wide barrier.
     fn flush_buffered(&self) -> Result<(), FsError> {
@@ -1312,6 +1396,29 @@ pub trait Inode: Send + Sync {
     fn is_write_denied(&self) -> bool {
         false
     }
+
+    /// Resolve a stacked/wrapper inode (such as OverlayFS) to its concrete
+    /// underlying regular-file backing inode when binding a loop device
+    /// (performing copy-up up front when `writable` is true so loop I/O never
+    /// triggers copy-up beneath a stacked filesystem spinlock).
+    fn resolve_loop_backing_inode(
+        &self,
+        _writable: bool,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        Ok(None)
+    }
+
+    /// Pin any swap-capable backing storage of this inode resident in RAM while
+    /// bound to a loop device (recalling any already-swapped pages in safe
+    /// process context) so stacked filesystem I/O beneath spinlocks can never
+    /// recurse into `swap_in_kernel_page`. Returns `Ok(true)` iff a pin was
+    /// acquired and must be released via [`Self::unpin_resident_for_loop`].
+    fn pin_resident_for_loop(&self) -> Result<bool, FsError> {
+        Ok(false)
+    }
+
+    /// Release a residency pin previously acquired via [`Self::pin_resident_for_loop`].
+    fn unpin_resident_for_loop(&self) {}
 
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn Any;
@@ -1460,6 +1567,7 @@ struct SharedFileExtra {
     endpoint_peer: Option<SharedFileOffset>,
     parent_dir: Option<Arc<dyn Inode>>,
     parent_leaf: Option<PinnedLeafName>,
+    entry_track: Option<crate::devpts::ExternalPtmxLeafTrack>,
     pending_context: spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>,
     charge: MaybeUninit<HeapCharge>,
 }
@@ -1493,6 +1601,7 @@ impl OwnedSharedFileExtra {
             endpoint_peer: None,
             parent_dir: None,
             parent_leaf: None,
+            entry_track: None,
             pending_context: spin::Mutex::new(None),
             charge: MaybeUninit::uninit(),
         })
@@ -2035,6 +2144,11 @@ impl SharedFileOffset {
     #[inline]
     fn parent_leaf_raw(&self) -> Option<PinnedLeafName> {
         self.extra().and_then(|e| e.parent_leaf)
+    }
+
+    #[inline]
+    pub(crate) fn entry_track(&self) -> Option<&crate::devpts::ExternalPtmxLeafTrack> {
+        self.extra().and_then(|e| e.entry_track.as_ref())
     }
 
     #[inline]
@@ -2643,6 +2757,16 @@ impl PreparedFileHandle {
         Ok(self)
     }
 
+    pub(crate) fn try_with_entry_track(
+        mut self,
+        track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+    ) -> Result<Self, FsError> {
+        if let Some(track) = track {
+            self.ensure_extra()?.entry_track = Some(track);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn with_writer_guard(
         mut self,
         writer_guard: Option<crate::path::MountWriterGuard>,
@@ -3087,13 +3211,18 @@ impl Clone for FileHandle {
 
 /// Opaque VFS target object captured by FD-reporting `fanotify(7)` events so
 /// `read(fanotify_fd)` can materialize a real read-only `FileDescriptor`.
+///
+/// `_charge` is declared last so the inner `Mount` and `Inode` references drop
+/// before releasing the `HeapClass::Vfs` charge back to the heap admission ledger.
 pub(crate) struct FanotifyObjectRef {
     pub(crate) mount: Arc<crate::path::Mount>,
     pub(crate) inode: Arc<dyn Inode>,
+    _charge: mm::HeapCharge,
 }
 
-/// Fallibly box a `(Mount, Inode)` pair for fanotify FD delivery.
-/// Returns `None` when no watches are active or on allocation failure.
+/// Fallibly box a `(Mount, Inode)` pair for fanotify FD delivery with an
+/// explicit lifetime-matched `HeapClass::Vfs` charge.
+/// Returns `None` when no watches are active or on admission/allocation failure.
 #[inline]
 pub(crate) fn make_fanotify_object(
     mount: &Arc<crate::path::Mount>,
@@ -3102,11 +3231,17 @@ pub(crate) fn make_fanotify_object(
     if !kernel_core::fs_notify::has_active_watches() {
         return None;
     }
+    let bytes = mm::arc_charge_bytes::<FanotifyObjectRef>().ok()?;
+    let charge = mm::try_reserve_heap(mm::HeapClass::Vfs, bytes)
+        .ok()?
+        .commit()
+        .ok()?;
     let obj = Arc::try_new(FanotifyObjectRef {
         mount: Arc::clone(mount),
         inode: inode
             .persistent_inode()
             .unwrap_or_else(|| Arc::clone(inode)),
+        _charge: charge,
     })
     .ok()?;
     Some(obj as Arc<dyn Any + Send + Sync>)
@@ -3580,6 +3715,51 @@ impl FileHandle {
 
     pub fn write_nonatomic(&self, data: &[u8]) -> Result<usize, FsError> {
         self.write_with_atomicity(data, false)
+    }
+
+    /// Atomically verify `eof % align == 0` and append `data` under the
+    /// inode's append serialization lock (no TOCTOU between size check and
+    /// write). Used by BSD process accounting (`acct(2)`).
+    pub fn append_aligned(&self, data: &[u8], align: u64) -> Result<usize, FsError> {
+        let flags = self.flags();
+        if !flags.is_writable() {
+            return Err(FsError::BadFd);
+        }
+        if !self.is_special_cached() && self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+            return Err(FsError::ReadOnly);
+        }
+        if self.is_active_swap_inode() {
+            return Err(FsError::Busy);
+        }
+        if !flags.is_append() || !self.seekable || self.fuse_open_handle().is_some() {
+            return Err(FsError::PermDenied);
+        }
+        if align == 0 {
+            return Err(FsError::Invalid);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let sync = flags.is_sync();
+        let _pos_guard = self.offset.lock_pos();
+        let (n, final_offset) = if sync {
+            self.inode.append_write_aligned(data, align)?
+        } else {
+            self.inode.append_write_buffered_aligned(data, align)?
+        };
+        *self.offset.lock() = final_offset;
+        drop(_pos_guard);
+        if n > 0 {
+            maybe_clear_setid_on_modify(&self.inode);
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_MODIFY,
+            );
+        }
+        Ok(n)
     }
 
     fn write_with_atomicity(&self, data: &[u8], atomic_small: bool) -> Result<usize, FsError> {
@@ -5191,44 +5371,17 @@ impl FileOps for FileHandle {
 
     fn try_fallocate_fast(
         &self,
-        mode: i32,
-        offset: u64,
-        len: u64,
+        _mode: i32,
+        _offset: u64,
+        _len: u64,
     ) -> Option<Result<(), SyscallError>> {
-        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
-            return None;
-        }
-        if self.flags.is_path() || !self.flags.is_writable() {
-            return Some(Err(SyscallError::EBADF));
-        }
-        if self.pinned_mount().is_some_and(|m| m.is_readonly()) {
-            return Some(Err(SyscallError::EROFS));
-        }
-        if self.is_dir_cached() {
-            return Some(Err(SyscallError::EISDIR));
-        }
-        if self.offset.fifo_end().is_some()
-            || self.offset.pty_end().is_some()
-            || self.offset.tuntap_end().is_some()
-            || self.offset.fuse_end().is_some()
-            || self.offset.evdev_end().is_some()
-        {
-            return Some(Err(SyscallError::ESPIPE));
-        }
-        if self.is_active_swap_inode() {
-            return Some(Err(SyscallError::EBUSY));
-        }
-        if inode_has_setid_bits(self.inode.as_ref()) {
-            return None;
-        }
-        let res = self
-            .inode
-            .fallocate(mode, offset, len)
-            .map_err(|e| e.into());
-        if res.is_ok() && (mode & (0x02 | 0x10)) != 0 {
-            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
-        }
-        Some(res)
+        // `fallocate(2)` is never leaf-safe under `FilesTable::lock()`:
+        // RamFS/tmpfs chunking calls `cond_resched()` (requires zero held
+        // spinlocks), checks fatal signals and cgroup IDs (acquires
+        // `Process::lock()`, inverting `Process -> FilesTable`), swaps in
+        // pages, and invalidates shared mmap mappings. Always fall back to
+        // the cloned-handle slow path which drops `FilesTable` first.
+        None
     }
 
     fn try_read_fast_uninit(
@@ -5942,6 +6095,24 @@ pub(crate) struct VfsMmapBacking {
 }
 
 impl VfsMmapBacking {
+    #[cfg(all(test, feature = "host_harness"))]
+    pub(crate) fn new_for_test(
+        inode: Arc<dyn Inode>,
+        fs: Arc<dyn FileSystem>,
+        writable: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            ima_path_hash: None,
+            inode,
+            _owner: FileLifetime::Filesystem(fs),
+            writable,
+            allow_exec: false,
+            cached_size: core::sync::atomic::AtomicU64::new(0),
+            mount_writer_refs: core::sync::atomic::AtomicUsize::new(0),
+            exec_write_denied: false,
+        })
+    }
+
     /// Construct a read-only executable backing anchor for demand-paged ELF
     /// loading (`execve` / `execveat`), pinning both the inode (via Linux
     /// `deny_write_access` / `i_writecount < 0`) and its mount.
@@ -6076,6 +6247,24 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 
     fn mmio_phys_range(&self) -> Option<(u64, u64)> {
         self.inode.mmap_mmio_phys_range()
+    }
+
+    fn allows_ro_demand_paging(&self) -> bool {
+        !crate::devfs::is_drm_shared_backing(self.inode.as_ref())
+    }
+
+    fn try_new_shared_pin_set(
+        &self,
+    ) -> Result<Option<Arc<dyn kernel_core::process::SharedFilePinSet>>, SyscallError> {
+        crate::devfs::DrmClientMmapPinSet::try_new_for_inode(self.inode.as_ref())
+    }
+
+    #[cfg(feature = "host_harness")]
+    fn zero_hosted_page_frame(&self, page: &mm::PageCacheEntry) -> Result<(), SyscallError> {
+        if crate::devfs::is_drm_shared_backing(self.inode.as_ref()) {
+            return crate::devfs::zero_drm_hosted_page_frame(page);
+        }
+        Ok(())
     }
 
     fn shared_fault_lock(&self) -> Option<&spin::Mutex<()>> {
@@ -6946,6 +7135,9 @@ mod durability_tests {
             0o0777,
             "write must clear S_ISUID and executable S_ISGID"
         );
+        // `try_fallocate_fast` must still return None even after setid bits are
+        // cleared so `fallocate` never runs under `FilesTable::lock()`.
+        assert!(fh.try_fallocate_fast(0, 0, 16).is_none());
 
         // Non-executable S_ISGID (0o2666, no 0o0010) is preserved on write (Linux parity).
         {

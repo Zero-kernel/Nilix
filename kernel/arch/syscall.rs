@@ -1437,7 +1437,7 @@ extern "C" fn syscall_dispatcher_bridge_reload_slow() -> i64 {
 
 /// Zero-spill Tier-0 leaf handler: runs with `IF=0` (~10 ns, zero locks, zero
 /// user memory accesses, zero faults); `try_dispatch_tier0_leaf` already verified
-/// `cpu_local::syscall_fast_blockers() == 0` (which proves `PENDING_SYSCALL_IRETQ_COUNT == 0`),
+/// `cpu_local::syscall_fast_blockers() == 0` and `!per_cpu.has_syscall_iretq_pending()`,
 /// so on hit only the `RFLAGS.TF` check runs before returning.
 ///
 /// Shares the exact 7-arg C ABI signature with `syscall_dispatcher_bridge` so
@@ -2083,8 +2083,9 @@ pub(crate) extern "C" fn syscall_bad_return(user_rip: u64, user_rsp: u64) -> ! {
         // Do NOT call cleanup_zombie() on self — it frees
         // the active CR3 page tables and kernel stack while we are still
         // executing on them. Parent will reap via waitpid.
-        // Use centralized terminate_self_and_halt().
-        kernel_core::process::terminate_self_and_halt(pid, 139);
+        // Terminate the whole thread group with explicit SIGSEGV (11 / 139) so
+        // accounting (`AXSIG` / `ac_exitcode`) and wait status match signal death.
+        kernel_core::process::terminate_group_with_signal_and_halt(pid, 11);
     }
 
     // No current PID — should not happen. Force halt as fallback.

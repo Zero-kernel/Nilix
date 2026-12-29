@@ -2586,7 +2586,6 @@ pub fn msg_get(
     Ok(id)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Non-blocking fast path for `msgsnd(69)` (returns `None` if queue is full and blocking).
 #[allow(clippy::too_many_arguments)]
 pub fn try_msg_send_nonblock(

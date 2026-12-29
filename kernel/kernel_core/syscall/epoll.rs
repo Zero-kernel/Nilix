@@ -72,16 +72,37 @@ fn resolve_epoll_fd(
     resolve_epoll_fd_with_proc(epfd, required_rights, None)
 }
 
+/// Temporary ownership pin acquired from the exact same FD-table snapshot as
+/// `EpollTarget` during `EPOLL_CTL_ADD` so a racing final `close(target_fd)`
+/// cannot run its destructor / watch detachment until `epoll_ctl_add()` has
+/// finished installing the watch and released `EPOLL_GRAPH_LOCK`.
+enum EpollTargetOwnerPin {
+    Perf(Arc<crate::syscall::uring_security::PerfEventFdOwner>),
+    Evdev(crate::evdev::EvdevEndpoint),
+}
+
 /// Classify a watched target `fd` under an already-held `Process` lock, returning
-/// `(owner_tgid, WaitKey, EpollTarget)`. Rejects regular files/directories
-/// (`PollArm::AlwaysReady`) with `EPERM` per Linux `epoll_ctl(2)`.
+/// `(owner_tgid, WaitKey, EpollTarget, Option<EpollTargetOwnerPin>)`.
+///
+/// The optional fourth element is a temporary classification pin obtained from
+/// the exact same FD-table snapshot as `EpollTarget` (only when
+/// `pin_target_owner == true` and the target is a `PerfEventFile` or live
+/// `Evdev` client) so a racing `close(target_fd)` cannot invoke
+/// `PerfEventFdOwner::drop` / `EvdevClientInner::drop` watch detachment until
+/// `epoll_ctl_add()` finishes installing the watch; the pin is dropped
+/// immediately after `epoll_ctl_add()` outside all locks. Rejects regular
+/// files/directories (`PollArm::AlwaysReady`) with `EPERM` per Linux
+/// `epoll_ctl(2)`.
+type ClassifiedEpollTarget = (ProcessId, WaitKey, EpollTarget, Option<EpollTargetOwnerPin>);
+
 fn classify_epoll_target_from_files(
     owner_tgid: ProcessId,
     net_ns_id: cap::NamespaceId,
     files: &crate::process::FdState,
     cap_table: &cap::CapTable,
     target_fd: i32,
-) -> Result<(ProcessId, WaitKey, EpollTarget), SyscallError> {
+    pin_target_owner: bool,
+) -> Result<ClassifiedEpollTarget, SyscallError> {
     let fd_obj = files.get_fd_direct(target_fd).ok_or(SyscallError::EBADF)?;
     // Linux `fs/eventpoll.c`: `O_PATH` descriptors are rejected with `EBADF`, not `EPERM`.
     const O_PATH_FLAG: u32 = 0o10000000;
@@ -109,6 +130,7 @@ fn classify_epoll_target_from_files(
                 readable: console.readable,
                 writable: !console.readable,
             },
+            None,
         ));
     }
 
@@ -120,7 +142,12 @@ fn classify_epoll_target_from_files(
             } else {
                 WaitKey::ConsoleOut
             };
-            Ok((owner_tgid, key, EpollTarget::Console { readable, writable }))
+            Ok((
+                owner_tgid,
+                key,
+                EpollTarget::Console { readable, writable },
+                None,
+            ))
         }
         crate::poll::PollArm::Dyn {
             probe,
@@ -128,7 +155,24 @@ fn classify_epoll_target_from_files(
             wait_key,
         } => {
             let key = wait_key.ok_or(SyscallError::EPERM)?;
-            Ok((owner_tgid, key, EpollTarget::Dyn { probe, write_end }))
+            // Extract `PerfEventFdOwner` from the exact same `fd_obj` snapshot
+            // and only on the `Ok` path so a shared-files sibling cannot swap
+            // FDs between pin and probe, and no error path can drop the owner
+            // while holding the files-table or PCB lock.
+            let target_owner_pin = if pin_target_owner {
+                fd_obj
+                    .as_any()
+                    .downcast_ref::<crate::syscall::uring_security::PerfEventFile>()
+                    .map(|pf| EpollTargetOwnerPin::Perf(Arc::clone(&pf.owner)))
+            } else {
+                None
+            };
+            Ok((
+                owner_tgid,
+                key,
+                EpollTarget::Dyn { probe, write_end },
+                target_owner_pin,
+            ))
         }
         crate::poll::PollArm::Socket { cap_id, socket_id } => cap_table
             .with_entry(cap_id, |entry| match &entry.object {
@@ -139,6 +183,7 @@ fn classify_epoll_target_from_files(
                         socket_id,
                         caller_ns_id: net_ns_id,
                     },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             })
@@ -152,6 +197,7 @@ fn classify_epoll_target_from_files(
                         unix_id,
                         caller_ns_id: net_ns_id,
                     },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             })
@@ -162,6 +208,7 @@ fn classify_epoll_target_from_files(
                     owner_tgid,
                     WaitKey::NetlinkSocket(netlink_id),
                     EpollTarget::NetlinkSocket { netlink_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             })
@@ -175,6 +222,7 @@ fn classify_epoll_target_from_files(
                         packet_id,
                         caller_ns_id: net_ns_id,
                     },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             })
@@ -195,6 +243,7 @@ fn classify_epoll_target_from_files(
                     ns_id,
                     ifindex,
                 },
+                None,
             ))
         }
         crate::poll::PollArm::Pty { pty_gen, is_master } => {
@@ -203,24 +252,41 @@ fn classify_epoll_target_from_files(
             } else {
                 WaitKey::PtySlave(pty_gen)
             };
-            Ok((owner_tgid, key, EpollTarget::Pty { pty_gen, is_master }))
+            Ok((
+                owner_tgid,
+                key,
+                EpollTarget::Pty { pty_gen, is_master },
+                None,
+            ))
         }
         crate::poll::PollArm::FuseDev { conn_id } => Ok((
             owner_tgid,
             WaitKey::FuseDev(conn_id),
             EpollTarget::FuseDev { conn_id },
+            None,
         )),
-        crate::poll::PollArm::Evdev { client_id } => Ok((
-            owner_tgid,
-            WaitKey::Evdev(0),
-            EpollTarget::Evdev { client_id },
-        )),
+        crate::poll::PollArm::Evdev { client_id } => {
+            let target_owner_pin = if pin_target_owner {
+                let ep =
+                    crate::evdev::try_pin_evdev_client(client_id).ok_or(SyscallError::EBADF)?;
+                Some(EpollTargetOwnerPin::Evdev(ep))
+            } else {
+                None
+            };
+            Ok((
+                owner_tgid,
+                WaitKey::Evdev(0),
+                EpollTarget::Evdev { client_id },
+                target_owner_pin,
+            ))
+        }
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => cap_table
             .with_entry(cap_id, |entry| match entry.object {
                 cap::CapObject::Epoll(id) if id == epoll_id => Ok((
                     owner_tgid,
                     WaitKey::Epoll(epoll_id),
                     EpollTarget::Epoll { epoll_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             })
@@ -231,6 +297,7 @@ fn classify_epoll_target_from_files(
                     owner_tgid,
                     WaitKey::EventFd(eventfd_id),
                     EpollTarget::EventFd { eventfd_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             })
@@ -241,6 +308,7 @@ fn classify_epoll_target_from_files(
                     owner_tgid,
                     WaitKey::TimerFd(timerfd_id),
                     EpollTarget::TimerFd { timerfd_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             })
@@ -254,6 +322,7 @@ fn classify_epoll_target_from_files(
                     owner_tgid,
                     WaitKey::SignalFd(signalfd_id),
                     EpollTarget::SignalFd { signalfd_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             })
@@ -268,6 +337,7 @@ fn classify_epoll_target_from_files(
                     owner_tgid,
                     WaitKey::PidFd(target_tgid as u64),
                     EpollTarget::PidFd { pidfd_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             })
@@ -326,21 +396,28 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
             if op != EPOLL_CTL_ADD {
                 if let Some(target_fd_obj) = files.get_fd_direct(target_fd) {
                     if let Some((wk, write_end)) = target_fd_obj.try_poll_wait_key_fast() {
-                        return Ok((expected_id, cached_ep, Some((wk, write_end)), None));
+                        return Ok((expected_id, cached_ep, Some((wk, write_end)), None, None));
                     }
                 }
             }
-            let target_info = classify_epoll_target_from_files(
+            let (owner_tgid, wait_key, target, perf_owner_pin) = classify_epoll_target_from_files(
                 tgid,
                 cap::NamespaceId(net_ns_id),
                 files,
                 cap_table,
                 target_fd,
+                op == EPOLL_CTL_ADD,
             )?;
-            Ok((expected_id, cached_ep, None, Some(target_info)))
+            Ok((
+                expected_id,
+                cached_ep,
+                None,
+                Some((owner_tgid, wait_key, target)),
+                perf_owner_pin,
+            ))
         })
     };
-    let (epoll_id, cached_ep, fast_key, full_target) = match resolved {
+    let (epoll_id, cached_ep, fast_key, full_target, perf_owner_pin) = match resolved {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -355,8 +432,11 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
         EPOLL_CTL_ADD => {
             let (owner_tgid, wait_key, target) = full_target.expect("ADD full target");
             let (events, data) = user_event.expect("ADD parsed event");
-            epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data)
-                .map(|()| 0)
+            let r =
+                epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data)
+                    .map(|()| 0);
+            drop(perf_owner_pin);
+            r
         }
         EPOLL_CTL_MOD => {
             let (events, data) = user_event.expect("MOD parsed event");
@@ -397,7 +477,8 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
 fn classify_epoll_target_locked(
     proc: &crate::process::Process,
     target_fd: i32,
-) -> Result<(ProcessId, WaitKey, EpollTarget), SyscallError> {
+    pin_target_owner: bool,
+) -> Result<ClassifiedEpollTarget, SyscallError> {
     let owner_tgid = proc.tgid;
     let fd_obj = proc.get_fd(target_fd).ok_or(SyscallError::EBADF)?;
     // Linux `fs/eventpoll.c`: `O_PATH` descriptors are rejected with `EBADF`, not `EPERM`.
@@ -426,6 +507,7 @@ fn classify_epoll_target_locked(
                 readable: console.readable,
                 writable: !console.readable,
             },
+            None,
         ));
     }
 
@@ -437,7 +519,12 @@ fn classify_epoll_target_locked(
             } else {
                 WaitKey::ConsoleOut
             };
-            Ok((owner_tgid, key, EpollTarget::Console { readable, writable }))
+            Ok((
+                owner_tgid,
+                key,
+                EpollTarget::Console { readable, writable },
+                None,
+            ))
         }
         crate::poll::PollArm::Dyn {
             probe,
@@ -445,7 +532,24 @@ fn classify_epoll_target_locked(
             wait_key,
         } => {
             let key = wait_key.ok_or(SyscallError::EPERM)?;
-            Ok((owner_tgid, key, EpollTarget::Dyn { probe, write_end }))
+            // Extract `PerfEventFdOwner` from the exact same `FdRef` snapshot
+            // and only on the `Ok` path so a shared-files sibling cannot swap
+            // FDs between pin and probe, and no error path can drop the owner
+            // while holding the PCB lock.
+            let target_owner_pin = if pin_target_owner {
+                fd_obj
+                    .as_any()
+                    .downcast_ref::<crate::syscall::uring_security::PerfEventFile>()
+                    .map(|pf| EpollTargetOwnerPin::Perf(Arc::clone(&pf.owner)))
+            } else {
+                None
+            };
+            Ok((
+                owner_tgid,
+                key,
+                EpollTarget::Dyn { probe, write_end },
+                target_owner_pin,
+            ))
         }
         crate::poll::PollArm::Socket { cap_id, socket_id } => {
             let entry = proc
@@ -459,6 +563,7 @@ fn classify_epoll_target_locked(
                         socket_id,
                         caller_ns_id: proc.net_ns.id(),
                     },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             }
@@ -475,6 +580,7 @@ fn classify_epoll_target_locked(
                         unix_id,
                         caller_ns_id: proc.net_ns.id(),
                     },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             }
@@ -488,6 +594,7 @@ fn classify_epoll_target_locked(
                     owner_tgid,
                     WaitKey::NetlinkSocket(netlink_id),
                     EpollTarget::NetlinkSocket { netlink_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             }
@@ -504,6 +611,7 @@ fn classify_epoll_target_locked(
                         packet_id,
                         caller_ns_id: proc.net_ns.id(),
                     },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             }
@@ -524,6 +632,7 @@ fn classify_epoll_target_locked(
                     ns_id,
                     ifindex,
                 },
+                None,
             ))
         }
         crate::poll::PollArm::Pty { pty_gen, is_master } => {
@@ -532,18 +641,34 @@ fn classify_epoll_target_locked(
             } else {
                 WaitKey::PtySlave(pty_gen)
             };
-            Ok((owner_tgid, key, EpollTarget::Pty { pty_gen, is_master }))
+            Ok((
+                owner_tgid,
+                key,
+                EpollTarget::Pty { pty_gen, is_master },
+                None,
+            ))
         }
         crate::poll::PollArm::FuseDev { conn_id } => Ok((
             owner_tgid,
             WaitKey::FuseDev(conn_id),
             EpollTarget::FuseDev { conn_id },
+            None,
         )),
-        crate::poll::PollArm::Evdev { client_id } => Ok((
-            owner_tgid,
-            WaitKey::Evdev(0),
-            EpollTarget::Evdev { client_id },
-        )),
+        crate::poll::PollArm::Evdev { client_id } => {
+            let target_owner_pin = if pin_target_owner {
+                let ep =
+                    crate::evdev::try_pin_evdev_client(client_id).ok_or(SyscallError::EBADF)?;
+                Some(EpollTargetOwnerPin::Evdev(ep))
+            } else {
+                None
+            };
+            Ok((
+                owner_tgid,
+                WaitKey::Evdev(0),
+                EpollTarget::Evdev { client_id },
+                target_owner_pin,
+            ))
+        }
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
             let entry = proc
                 .capability_lookup(cap_id)
@@ -553,6 +678,7 @@ fn classify_epoll_target_locked(
                     owner_tgid,
                     WaitKey::Epoll(epoll_id),
                     EpollTarget::Epoll { epoll_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             }
@@ -566,6 +692,7 @@ fn classify_epoll_target_locked(
                     owner_tgid,
                     WaitKey::EventFd(eventfd_id),
                     EpollTarget::EventFd { eventfd_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             }
@@ -579,6 +706,7 @@ fn classify_epoll_target_locked(
                     owner_tgid,
                     WaitKey::TimerFd(timerfd_id),
                     EpollTarget::TimerFd { timerfd_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             }
@@ -595,6 +723,7 @@ fn classify_epoll_target_locked(
                     owner_tgid,
                     WaitKey::SignalFd(signalfd_id),
                     EpollTarget::SignalFd { signalfd_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             }
@@ -612,6 +741,7 @@ fn classify_epoll_target_locked(
                     owner_tgid,
                     WaitKey::PidFd(target_tgid as u64),
                     EpollTarget::PidFd { pidfd_id },
+                    None,
                 )),
                 _ => Err(SyscallError::EBADF),
             }
@@ -877,11 +1007,17 @@ fn sys_epoll_ctl_inner(
         if epfd == target_fd {
             return Err(SyscallError::EINVAL);
         }
-        let target_info = classify_epoll_target_locked(proc, target_fd)?;
-        Ok((expected_id, cached_ep, target_info))
+        let (owner_tgid, wait_key, target, perf_owner_pin) =
+            classify_epoll_target_locked(proc, target_fd, op == EPOLL_CTL_ADD)?;
+        Ok((
+            expected_id,
+            cached_ep,
+            (owner_tgid, wait_key, target),
+            perf_owner_pin,
+        ))
     };
 
-    let (epoll_id, cached_ep, (owner_tgid, wait_key, target)) = match entry_proc {
+    let (epoll_id, cached_ep, (owner_tgid, wait_key, target), perf_owner_pin) = match entry_proc {
         Some(p) => {
             let proc = p.lock();
             resolve_both_locked(&proc)?
@@ -900,7 +1036,10 @@ fn sys_epoll_ctl_inner(
     match op {
         EPOLL_CTL_ADD => {
             let (events, data) = user_event.expect("ADD parsed event");
-            epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data)?;
+            let r =
+                epoll::epoll_ctl_add(&ep, target_fd, wait_key, owner_tgid, target, events, data);
+            drop(perf_owner_pin);
+            r?;
             Ok(0)
         }
         EPOLL_CTL_MOD => {
@@ -1292,7 +1431,7 @@ fn epoll_pwait_common(
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = mask;
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
             let released = p.recalc_shared_signals_mask(true);
             let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
             (old, retarget)
@@ -1312,11 +1451,11 @@ fn epoll_pwait_common(
                 && crate::signal::has_deliverable_signal_locked(&p)
             {
                 p.poll_restore_blocked = Some(old);
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 None
             } else {
                 p.blocked = old;
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 if p.thread_group.members() > 1 {
                     let released = p.recalc_shared_signals_mask(false);
                     (released != 0).then(|| (Arc::clone(&p.thread_group), released))

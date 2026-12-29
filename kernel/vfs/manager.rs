@@ -31,6 +31,94 @@ use lsm::{FileCtx as LsmFileCtx, OpenFlags as LsmOpenFlags, ProcessCtx as LsmPro
 #[path = "open_fault_probe.rs"]
 mod open_fault_probe;
 
+/// Return `true` iff `inode` is backed by a userspace-blocking filesystem
+/// (FUSE, virtiofs, or an OverlayFS mount with a userspace-blocking layer)
+/// that must not be used as an asynchronous kernel accounting target.
+pub(crate) fn is_userspace_backed_inode(inode: &dyn Inode) -> bool {
+    if crate::fuse::is_fuse_inode(inode) || crate::virtiofs::is_virtiofs_inode(inode) {
+        return true;
+    }
+    if let Some(ovl) = inode
+        .as_any()
+        .downcast_ref::<crate::overlayfs::OverlayInode>()
+    {
+        return ovl.is_userspace_backed();
+    }
+    false
+}
+
+/// Validate that an already-opened [`crate::traits::FileHandle`] is a writable
+/// regular file on a kernel-backed (non-userspace-blocking) storage filesystem
+/// suitable for BSD process accounting (`acct(2)`), appendable for another
+/// 64-byte record, and aligned to 64-byte `struct acct_v3` record boundaries.
+pub(crate) fn validate_acct_file_handle_fs_err(
+    handle: &crate::traits::FileHandle,
+) -> Result<(), FsError> {
+    if handle.filesystem().is_userspace_blocking()
+        || is_userspace_backed_inode(handle.inode().as_ref())
+    {
+        return Err(FsError::PermDenied);
+    }
+    let st = handle.inode().stat()?;
+    if st.mode.is_dir() {
+        return Err(FsError::IsDir);
+    }
+    if !st.mode.is_file() {
+        return Err(FsError::PermDenied);
+    }
+    if handle.filesystem().is_inherently_readonly()
+        || handle.pinned_mount().is_some_and(|m| m.is_readonly())
+    {
+        return Err(FsError::ReadOnly);
+    }
+    if !handle.filesystem().supports_acct_target() {
+        return Err(FsError::PermDenied);
+    }
+    if crate::traits::inode_is_write_blocked(handle.inode().as_ref()) {
+        return Err(FsError::Busy);
+    }
+    handle.inode().check_acct_appendable(64)?;
+    if !st.size.is_multiple_of(64) {
+        return Err(FsError::Io);
+    }
+    Ok(())
+}
+
+/// Test helper wrapping [`validate_acct_file_handle_fs_err`] in `SyscallError`.
+#[cfg(test)]
+pub(crate) fn validate_acct_file_handle(
+    handle: &crate::traits::FileHandle,
+) -> Result<(), SyscallError> {
+    validate_acct_file_handle_fs_err(handle).map_err(fs_error_to_syscall)
+}
+
+/// Atomically append one 64-byte `acct_v3` record to `handle`, verifying EOF
+/// alignment under the inode's append serialization lock (zero TOCTOU with
+/// concurrent writers or truncations).
+pub(crate) fn append_acct_record_to_handle(
+    handle: &crate::traits::FileHandle,
+    buf: &[u8],
+) -> Result<usize, SyscallError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    handle
+        .append_aligned(buf, buf.len() as u64)
+        .map_err(fs_error_to_syscall)
+}
+
+/// Persist any buffered accounting writes on `handle` (including backing
+/// filesystem metadata and journal checkpointing) through the descriptor's own
+/// pinned filesystem reference so records survive `MNT_DETACH` + power-off even
+/// while other references keep the detached filesystem alive.
+pub(crate) fn sync_acct_target_handle(
+    handle: &crate::traits::FileHandle,
+) -> Result<(), SyscallError> {
+    let fsync_res = handle.fsync();
+    let shutdown_res = handle.filesystem().shutdown_sync();
+    fsync_res.and(shutdown_res).map_err(fs_error_to_syscall)
+}
+
 /// Cryptographic path identifier for LSM contexts.  Policy decisions must not
 /// be keyed by a forgeable FNV hash: an attacker who can choose a colliding
 /// path could otherwise alias another policy entry.  The first eight bytes of
@@ -324,9 +412,49 @@ pub(crate) fn permission_bits_allow_dac(
     )
 }
 
+pub(crate) struct FsRegistryEntry {
+    pub(crate) fs: Arc<dyn FileSystem>,
+    pub(crate) lifecycle: Arc<crate::path::FsLifecycle>,
+}
+
+pub(crate) struct VfsSharedRegistry {
+    pub(crate) mount_tables:
+        RwLock<mm::AdmittedMap<NamespaceId, Arc<crate::path::NamespaceMountTable>>>,
+    pub(crate) exec_handles:
+        RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
+    /// Persistent per-filesystem-instance lifecycle registry keyed by
+    /// `fs_identity(&fs)`. Keeps each live or pending-shutdown filesystem
+    /// discoverable for finalization and reboot without contributing logical
+    /// ownership to `FsLifecycle`.
+    pub(crate) fs_registry: RwLock<mm::AdmittedMap<usize, FsRegistryEntry>>,
+    /// Weak registry of live detached `PinnedMountTree`s (created by
+    /// `open_tree(OPEN_TREE_CLONE)` or materialized `fsmount` descriptors).
+    /// Stored inside `VfsSharedRegistry` so both ordinary/lazy unmounts AND
+    /// post-RPC foreign-detach callbacks retire vacated peer groups in place.
+    /// Lock order: `mt_state -> topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
+    pub(crate) detached_trees:
+        RwLock<mm::AdmittedVec<alloc::sync::Weak<operations::PinnedMountTree>>>,
+    pub(crate) unlocked_mutations: spin::Mutex<mm::AdmittedVec<operations::UnlockedEntryKey>>,
+    /// Zero-allocation intrusive retirement list for `Arc<ExecFileHandle>` (and
+    /// their displaced parent inodes) when `ForeignDetachGuard` encounters OOM
+    /// on post-RPC publication; drained strictly outside `topology`.
+    pub(crate) deferred_exec_retire: spin::Mutex<Option<Arc<crate::path::ExecFileHandle>>>,
+    /// Zero-allocation intrusive retirement list for `Arc<Mount>` carrying
+    /// displaced `CoveredEntry::parent_inode` references under OOM; drained
+    /// strictly outside `topology`.
+    pub(crate) deferred_mount_inode_retire: spin::Mutex<Option<Arc<crate::path::Mount>>>,
+    /// Lock-free flag set whenever `deferred_exec_retire` or
+    /// `deferred_mount_inode_retire` is non-empty, used by
+    /// `acquire_topology_write_draining` to ensure every `ExecFileHandle` and
+    /// `Mount` has a clear intrusive retirement slot before entering any
+    /// `topology::write()` mutation.
+    pub(crate) has_pending_intrusive_retire: core::sync::atomic::AtomicBool,
+    pub(crate) _charge: mm::HeapCharge,
+}
+
 /// Global VFS registry; namespace identities own tables through their destruction hook.
 pub struct Vfs {
-    mount_tables: RwLock<mm::AdmittedMap<NamespaceId, Arc<crate::path::NamespaceMountTable>>>,
+    shared: spin::Once<Arc<VfsSharedRegistry>>,
     /// Lock-free cached handle for the immortal root mount namespace (`id == 0`),
     /// avoiding `mount_tables.read()` + `BTreeMap` lookup on every root-ns open.
     root_mount_table: spin::Once<Arc<crate::path::NamespaceMountTable>>,
@@ -339,7 +467,25 @@ pub struct Vfs {
     devfs_write_state: RwLock<Option<Arc<crate::path::FsWriteState>>>,
     devpts: RwLock<Option<Arc<crate::devpts::DevPtsFs>>>,
     retirement: RwLock<Option<Arc<crate::topology::Retirement<crate::path::Mount>>>>,
-    exec_handles: RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
+    /// Lazily-allocated count of `PENDING(0)` entries in `fs_registry` awaiting
+    /// safe process-context `shutdown_sync()` (charged to `HeapClass::Vfs`).
+    pending_shutdown_count: RwLock<Option<Arc<crate::path::PendingShutdownCounter>>>,
+    /// Monotonic sequence generator for multi-mount/peer propagation
+    /// transactions (allocated exclusively under `topology::write()`).
+    tx_next_seq: core::sync::atomic::AtomicU64,
+    /// Highest committed propagation transaction sequence number. Any mount
+    /// with `MountState::tx_seq > tx_committed_seq` is still provisional and
+    /// excluded from filesystem visibility snapshots until a single Release
+    /// store publishes the entire transaction atomically across all namespaces.
+    tx_committed_seq: core::sync::atomic::AtomicU64,
+    /// Intrusive singly-linked list head of namespace mount tables pending
+    /// removal and peer-group retirement (queued when `remove_namespace_id`
+    /// runs while `topology` is contended/re-entered). Uses each table's
+    /// embedded `next_pending_retire` link so enqueueing is strictly O(1) and
+    /// allocation-free; drained as a complete batch under `topology::write()`
+    /// on `ReadGuard`/`WriteGuard` drop and before propagation/unmount
+    /// transactions.
+    pending_retired_ns_head: spin::Mutex<Option<Arc<crate::path::NamespaceMountTable>>>,
 }
 
 impl Vfs {
@@ -1260,6 +1406,9 @@ pub fn register_syscall_callbacks() {
         vfs_sync_file_range_callback,
     );
     kernel_core::syscall::register_vfs_shutdown_sync_callback(vfs_shutdown_sync_callback);
+    kernel_core::bdi_flush::register_vfs_pending_shutdown_drain_callback(|| {
+        VFS.drain_pending_fs_shutdowns();
+    });
     kernel_core::register_vfs_pread_callback(vfs_pread_callback); // proper fix
     kernel_core::register_vfs_pwrite_callback(vfs_pwrite_callback); // proper fix
     kernel_core::syscall::register_vfs_flock_callback(vfs_flock_callback);
@@ -1317,8 +1466,10 @@ pub fn register_syscall_callbacks() {
                     .ok_or(SyscallError::EBADF)?;
                 let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
                 if !st.mode.is_file() || st.nlink != 1 {
+                    let fs_id = handle.inode().fs_id();
+                    let ino = handle.inode().ino();
+                    let _ = VFS.unlink_if_same_inode(path, fs_id, ino);
                     drop(fd);
-                    let _ = VFS.unlink(path, Some(false));
                     return Err(SyscallError::EACCES);
                 }
                 Ok(fd)
@@ -1330,7 +1481,16 @@ pub fn register_syscall_callbacks() {
                     .ok_or(SyscallError::EBADF)?;
                 handle.write(buf).map_err(fs_error_to_syscall)
             },
-            unlink: |path| VFS.unlink(path, Some(false)).map_err(fs_error_to_syscall),
+            unlink: |path, fd| {
+                let handle = fd
+                    .as_any()
+                    .downcast_ref::<crate::traits::FileHandle>()
+                    .ok_or(SyscallError::EBADF)?;
+                let fs_id = handle.inode().fs_id();
+                let ino = handle.inode().ino();
+                VFS.unlink_if_same_inode(path, fs_id, ino)
+                    .map_err(fs_error_to_syscall)
+            },
         },
     );
     kernel_core::syscall::register_vfs_bpf_callbacks(kernel_core::syscall::VfsBpfCallbacks {
@@ -1342,28 +1502,20 @@ pub fn register_syscall_callbacks() {
         cgroup_id_from_fd: |fd| VFS.cgroup_id_from_fd(fd).map_err(fs_error_to_syscall),
     });
     kernel_core::acct::register_vfs_acct_callbacks(kernel_core::acct::VfsAcctCallbacks {
-        open_existing_regular: |path| {
-            let flags = OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND);
-            let fd = VFS.open(path, flags, 0).map_err(fs_error_to_syscall)?;
-            let handle = fd
-                .as_any()
-                .downcast_ref::<crate::traits::FileHandle>()
-                .ok_or(SyscallError::EACCES)?;
-            let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
-            if st.mode.is_dir() {
-                return Err(SyscallError::EISDIR);
-            }
-            if !st.mode.is_file() {
-                return Err(SyscallError::EACCES);
-            }
-            Ok(fd)
-        },
+        open_existing_regular: |path| VFS.open_acct_target(path).map_err(fs_error_to_syscall),
         append: |fd, buf| {
             let handle = fd
                 .as_any()
                 .downcast_ref::<crate::traits::FileHandle>()
                 .ok_or(SyscallError::EBADF)?;
-            handle.write(buf).map_err(fs_error_to_syscall)
+            append_acct_record_to_handle(handle, buf)
+        },
+        sync: |fd| {
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .ok_or(SyscallError::EBADF)?;
+            sync_acct_target_handle(handle)
         },
     });
     kernel_core::swap::register_vfs_swap_callbacks(kernel_core::swap::VfsSwapCallbacks {
@@ -1408,6 +1560,9 @@ pub fn register_syscall_callbacks() {
     kernel_core::cgroup::register_ramfs_cgroup_reparent_callbacks(
         crate::ramfs::reparent_ramfs_cgroup_pages,
         crate::ramfs::has_swapped_ramfs_pages,
+    );
+    kernel_core::fuse_channel::register_structural_mutation_complete_hook(
+        crate::topology::notify_unlocked_mutation,
     );
     kernel_core::syscall::register_vfs_symlink_callback(vfs_symlink_callback);
     kernel_core::syscall::register_vfs_readlink_callback(vfs_readlink_callback);
@@ -1805,8 +1960,8 @@ pub fn register_syscall_callbacks() {
 /// parent namespace mounts could leak into the child.
 fn mount_ns_materialize_callback(
     ns: &alloc::sync::Arc<kernel_core::MountNamespace>,
-) -> Result<(), ()> {
-    VFS.materialize_namespace(ns).map_err(|_| ())
+) -> Result<(), SyscallError> {
+    VFS.materialize_namespace(ns).map_err(fs_error_to_syscall)
 }
 
 fn mount_ns_materialize_rollback_callback(ns: &alloc::sync::Arc<kernel_core::MountNamespace>) {
@@ -3561,19 +3716,10 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
         .filter(|&e| e <= i64::MAX as u64)
         .ok_or(SyscallError::EFBIG)?;
 
-    if let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() {
-        let files_ptr = slot.files_table_ptr();
-        if files_ptr != 0 && slot.verify_seqlock() {
-            if let Some(res) = unsafe {
-                kernel_core::process::try_fallocate_fd_from_files_ptr(
-                    files_ptr, fd, mode, offset, len,
-                )
-            } {
-                return res;
-            }
-        }
-    }
-
+    // Always clone the FileHandle and release `Process`/`FilesTable` locks
+    // before invoking `inode.fallocate`: RamFS/tmpfs chunking calls
+    // `cond_resched()` and inspects process signal/cgroup state, which must
+    // never execute under a held descriptor-table spinlock.
     let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
     let file = context
         .with_process(|process| {
@@ -3617,14 +3763,41 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
 
     // Delegate atomically to inode-level fallocate so read-only FS checks,
     // memfd seals, and grow-only semantics are enforced under inode locking.
-    file.inode
+    let res = file
+        .inode
         .fallocate(mode, offset, len)
-        .map_err(fs_error_to_syscall)?;
-    crate::traits::maybe_clear_setid_on_modify_with_cap(&file.inode, context.has_root_cap(4));
-    if punch_hole || zero_range {
-        operations::invalidate_exec_image_cache_ino(stat.ino);
+        .map_err(fs_error_to_syscall);
+    finish_fallocate_post_op(
+        &file.inode,
+        stat.ino,
+        punch_hole,
+        zero_range,
+        context.has_root_cap(4),
+        res,
+    )
+}
+
+/// Complete post-`fallocate` set-ID clearing and executable-image cache
+/// invalidation. Runs even when a chunked `ZERO_RANGE` returns an error after
+/// Phase 2 may have committed a zeroed prefix (including `EINTR`, `EAGAIN`,
+/// `EPERM`, swap I/O errors, or late `ENOSPC` on ownership re-adoption).
+pub(crate) fn finish_fallocate_post_op(
+    inode: &Arc<dyn Inode>,
+    ino: u64,
+    punch_hole: bool,
+    zero_range: bool,
+    has_cap_fsetid: bool,
+    res: Result<(), SyscallError>,
+) -> Result<(), SyscallError> {
+    let may_have_zeroed =
+        zero_range && !matches!(res, Err(SyscallError::EOPNOTSUPP | SyscallError::EINVAL));
+    if res.is_ok() || may_have_zeroed {
+        crate::traits::maybe_clear_setid_on_modify_with_cap(inode, has_cap_fsetid);
     }
-    Ok(())
+    if punch_hole || zero_range {
+        operations::invalidate_exec_image_cache_ino(ino);
+    }
+    res
 }
 
 /// clone the descriptor's file handle so its filesystem owner stays
@@ -3703,6 +3876,9 @@ static WRITEBACK_FS_CURSOR: core::sync::atomic::AtomicUsize =
 /// pressure or periodic background thresholds. Uses non-blocking mount/inode
 /// snapshots when `nonblocking == true` so reclaim can never self-deadlock.
 fn vfs_writeback_dirty_callback(target_pages: usize, nonblocking: bool) -> usize {
+    if !nonblocking && VFS.has_pending_fs_shutdowns() {
+        VFS.drain_pending_fs_shutdowns();
+    }
     if target_pages == 0 {
         return 0;
     }
@@ -3743,27 +3919,11 @@ fn vfs_writeback_dirty_callback(target_pages: usize, nonblocking: bool) -> usize
     flushed
 }
 
-/// Best-effort flush of every mounted filesystem across all live mount
-/// namespaces during PID 1 shutdown so buffered writes (e.g. ext2 writeback)
-/// reach durable media before the guest halts.
+/// Best-effort flush of every live, detached, or pending-finalization filesystem
+/// across all namespaces during PID 1 / system shutdown so buffered writes
+/// (e.g. ext2 writeback) reach durable media before the guest halts.
 fn vfs_shutdown_sync_callback() {
-    let Ok(filesystems) = VFS.all_mounted_filesystems() else {
-        return;
-    };
-    for filesystem in filesystems.iter() {
-        match filesystem.shutdown_sync() {
-            Ok(()) | Err(FsError::NotSupported) => {}
-            Err(error) => {
-                klog!(
-                    Warn,
-                    "shutdown sync: {} fs {} failed: {:?}",
-                    filesystem.fs_type(),
-                    filesystem.fs_id(),
-                    error
-                );
-            }
-        }
-    }
+    VFS.shutdown_sync_all_filesystems();
 }
 
 const SYNC_FILE_RANGE_VALID_FLAGS: u32 = 1 | 2 | 4; // WAIT_BEFORE | WRITE | WAIT_AFTER

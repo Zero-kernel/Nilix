@@ -8,7 +8,8 @@ use super::*;
 
 /// Validate a proposed rlimit change (pure, unit-testable).
 /// `cur > max` => EINVAL; RAISING the hard limit requires host-root (Linux
-/// CAP_SYS_RESOURCE). All limits are ADVISORY (stored+reported, not enforced).
+/// CAP_SYS_RESOURCE). `RLIMIT_NPROC` is enforced on fork/clone/execve; other
+/// limits remain mostly advisory.
 pub(super) fn validate_rlimit_change(
     old: crate::process::RLimit,
     nv: crate::process::RLimit,
@@ -55,11 +56,13 @@ pub(super) fn sys_getrlimit(
     let rl = match rl {
         Some(cached) => cached,
         None => match entry_proc {
-            Some(p) => p.lock().rlimits[resource as usize],
+            Some(p) => p.lock().effective_rlimit(resource as usize),
             None => {
                 let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-                crate::process::with_process_ref(pid, |p| p.lock().rlimits[resource as usize])
-                    .ok_or(SyscallError::ESRCH)?
+                crate::process::with_process_ref(pid, |p| {
+                    p.lock().effective_rlimit(resource as usize)
+                })
+                .ok_or(SyscallError::ESRCH)?
             }
         },
     };
@@ -84,6 +87,29 @@ pub(super) fn sys_setrlimit(
         entry_proc,
         None,
     )
+}
+
+/// Check whether `pid` refers to the calling task/process itself in its
+/// owning PID namespace (matching `sys_getpid()` semantics: `pid == 0`, the
+/// namespace-visible TGID for both leaders and non-leader threads, or the
+/// caller's own namespace-visible TID). Never locks a foreign PCB.
+fn prlimit64_pid_matches_self_locked(
+    proc: &crate::process::Process,
+    pid: ProcessId,
+) -> Result<bool, SyscallError> {
+    if pid == 0 {
+        return Ok(true);
+    }
+    let ns_tid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+        .ok_or(SyscallError::EFAULT)?;
+    if proc.tgid != proc.pid {
+        if proc.ns_tgid == 0 {
+            return Err(SyscallError::EFAULT);
+        }
+        Ok(pid == proc.ns_tgid || pid == ns_tid)
+    } else {
+        Ok(pid == ns_tid)
+    }
 }
 
 /// prlimit64(pid, resource, *new, *old) — the modern interface musl/glibc route
@@ -125,17 +151,39 @@ pub(super) fn sys_prlimit64(
         }
     };
 
-    // SELF-ONLY: accept pid==0 (self) or pid == the caller's NAMESPACE-visible pid
-    // (what getpid() returns — Codex Fix: raw current_pid() would wrongly EPERM a
-    // legitimate prlimit64(getpid(), ...)). A foreign pid => EPERM; never lock another PCB.
+    // SELF-GROUP ONLY: accept pid==0 (self), pid == caller's namespace-visible
+    // TGID (what getpid() returns for both leaders and non-leader threads),
+    // caller's own namespace-visible TID, or a live sibling TID in the same
+    // thread group. Nonexistent PID => ESRCH; foreign live PID => EPERM.
     if pid != 0 {
-        let ns_pid = {
+        let (is_self, self_tgid, owning_pid_ns) = {
             let proc = self_proc.lock();
-            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
-                .ok_or(SyscallError::EFAULT)?
+            let matched = prlimit64_pid_matches_self_locked(&proc, pid)?;
+            (
+                matched,
+                proc.tgid,
+                if matched {
+                    None
+                } else {
+                    crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
+                },
+            )
         };
-        if pid != ns_pid {
-            return Err(SyscallError::EPERM);
+        if !is_self {
+            let global_target_pid = match owning_pid_ns {
+                Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(&ns, pid),
+                None => Some(pid),
+            };
+            let Some(global_pid) = global_target_pid else {
+                return Err(SyscallError::ESRCH);
+            };
+            let Some(target_arc) = get_process(global_pid) else {
+                return Err(SyscallError::ESRCH);
+            };
+            let same_group = target_arc.lock().tgid == self_tgid;
+            if !same_group {
+                return Err(SyscallError::EPERM);
+            }
         }
     }
 
@@ -144,7 +192,7 @@ pub(super) fn sys_prlimit64(
     // `current_is_host_root()` lock acquisition; `copy_to_user` handles faults
     // directly via the hardware exception table.
     if new_ptr.is_null() {
-        let old = self_proc.lock().rlimits[resource as usize];
+        let old = self_proc.lock().effective_rlimit(resource as usize);
         if !old_ptr.is_null() {
             let mut buf = [0u8; 16];
             buf[0..8].copy_from_slice(&old.rlim_cur.to_le_bytes());
@@ -178,7 +226,9 @@ pub(super) fn sys_prlimit64(
     };
 
     let idx = resource as usize;
-    let old = {
+    let old = if idx == crate::process::RLIMIT_NPROC {
+        prlimit64_update_nproc_authorized(self_proc, nv)?
+    } else {
         let mut proc = self_proc.lock();
         let old = proc.rlimits[idx];
         // Raising the hard limit requires root-ns CAP_SYS_RESOURCE (Linux
@@ -193,9 +243,12 @@ pub(super) fn sys_prlimit64(
             false
         };
         let stored = validate_rlimit_change(old, nv, can_raise_max)?;
+        if can_raise_max {
+            proc.thread_group.mark_acct_su();
+        }
         if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
             proc.rlimits[idx] = stored;
-            crate::process::bump_syscall_slow_event_seq();
+            proc.bump_task_slow_event_seq();
         }
         old
     };
@@ -207,6 +260,43 @@ pub(super) fn sys_prlimit64(
         copy_to_user(old_ptr, &buf)?;
     }
     Ok(0)
+}
+
+/// Authorized thread-group-shared `RLIMIT_NPROC` update for `prlimit64`/`setrlimit`.
+///
+/// Acquires `CredentialAuthorization` BEFORE locking `self_proc` and holds it
+/// across BOTH the `CAP_SYS_RESOURCE` check and the serialized `group.nproc`
+/// validation/installation transaction, preventing a concurrent sibling from
+/// revoking `CAP_SYS_RESOURCE` and lowering the hard limit between capability
+/// evaluation and limit installation (canonical order: `CredentialAuthorization`
+/// -> PCB -> `ThreadGroup::nproc`).
+pub(crate) fn prlimit64_update_nproc_authorized(
+    self_proc: &ProcessArc,
+    nv: crate::process::RLimit,
+) -> Result<crate::process::RLimit, SyscallError> {
+    const MAX_CRED_SWAP_RETRIES: usize = 4;
+    for _ in 0..MAX_CRED_SWAP_RETRIES {
+        let creds_arc = self_proc.lock().shared_credentials();
+        let cred_auth = creds_arc.begin_authorization();
+        let mut proc = self_proc.lock();
+        if !Arc::ptr_eq(&creds_arc, &proc.shared_credentials()) {
+            drop(proc);
+            drop(cred_auth);
+            continue;
+        }
+        let can_raise_max =
+            proc.user_ns.is_root() && cred_auth.read().has_cap(crate::process::CAP_SYS_RESOURCE);
+        let res = proc.try_update_rlimit_nproc_locked(nv, can_raise_max);
+        let changed = matches!(res, Ok((_, true)));
+        drop(proc);
+        drop(cred_auth);
+        let (old, _) = res?;
+        if changed {
+            crate::process::bump_syscall_slow_event_seq();
+        }
+        return Ok(old);
+    }
+    Err(SyscallError::EAGAIN)
 }
 
 // ============================================================================
@@ -462,7 +552,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
         // and may now have to steal it. Publish under the PCB lock, after
         // the mask is written.
         crate::process::note_publication(target_pid);
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
     }
     let is_on_cpu = proc.on_cpu.load(core::sync::atomic::Ordering::Acquire);
     drop(proc);
@@ -505,6 +595,7 @@ pub(super) fn sys_sched_getaffinity_self_fast(
     cpusetsize: usize,
     mask: *mut u8,
     allowed_cpus: u64,
+    cgroup_id: u64,
 ) -> SyscallResult {
     use core::mem::size_of;
     if mask.is_null() {
@@ -520,8 +611,7 @@ pub(super) fn sys_sched_getaffinity_self_fast(
         allowed_cpus & usable
     };
     if crate::cgroup::has_active_cpuset_overrides() {
-        let cg_cpus =
-            crate::cgroup::effective_cpuset_cpus(crate::process::current_cgroup_id_fast(), usable);
+        let cg_cpus = crate::cgroup::effective_cpuset_cpus(cgroup_id, usable);
         if cg_cpus != 0 {
             let eff = affinity & cg_cpus;
             affinity = if eff != 0 { eff } else { cg_cpus };
@@ -778,7 +868,11 @@ fn caller_has_root_cap_any(caps: &[u32]) -> Result<bool, SyscallError> {
     }
     let creds_arc = proc.shared_credentials();
     let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-    Ok(caps.iter().any(|&c| creds.has_cap(c)))
+    let ok = caps.iter().any(|&c| creds.has_cap(c));
+    if ok {
+        proc.thread_group.mark_acct_su();
+    }
+    Ok(ok)
 }
 
 /// sys_uname - 获取系统信息
@@ -984,6 +1078,7 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             Ok(0)
         }
         LINUX_REBOOT_CMD_RESTART | LINUX_REBOOT_CMD_RESTART2 => {
+            crate::acct::shutdown_acct();
             super::invoke_vfs_shutdown_sync();
             #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
             {
@@ -1009,6 +1104,7 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             Ok(0)
         }
         LINUX_REBOOT_CMD_POWER_OFF | LINUX_REBOOT_CMD_HALT => {
+            crate::acct::shutdown_acct();
             super::invoke_vfs_shutdown_sync();
             #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
             {
@@ -1048,12 +1144,13 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
                     bytes
                 );
             }
-            // Finish all fallible preparation before invoking VFS/FUSE shutdown
-            // sync so an ENOMEM/EINVAL error leaves live mounts intact.
-            crate::kexec::machine_kexec_with_pre_handoff(
-                false,
-                Some(super::invoke_vfs_shutdown_sync),
-            )?;
+            fn kexec_pre_handoff_sync() {
+                crate::acct::shutdown_acct();
+                super::invoke_vfs_shutdown_sync();
+            }
+            // Finish all fallible preparation before invoking accounting + VFS
+            // shutdown sync so an ENOMEM/EINVAL error leaves live mounts intact.
+            crate::kexec::machine_kexec_with_pre_handoff(false, Some(kexec_pre_handoff_sync))?;
             Ok(0)
         }
         LINUX_REBOOT_CMD_SW_SUSPEND => Err(SyscallError::EOPNOTSUPP),
@@ -1862,7 +1959,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
                     p.base_dynamic_priority = sched_prio;
                     p.recompute_effective_priority();
                     p.refresh_eevdf_weight();
-                    crate::process::bump_syscall_slow_event_seq();
+                    p.bump_task_slow_event_seq();
                     changed = true;
                 }
                 Ok(changed)
@@ -2325,10 +2422,12 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
         if changed && sched_policy_is_rt(t.sched_policy) {
             t.eevdf.rt_enqueue_seq = 0;
         }
+        if changed {
+            t.bump_task_slow_event_seq();
+        }
         changed
     };
     if changed {
-        crate::process::bump_syscall_slow_event_seq();
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
@@ -2408,10 +2507,12 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
                 t.eevdf.needs_vruntime_place = true;
             }
         }
+        if changed {
+            t.bump_task_slow_event_seq();
+        }
         changed
     };
     if changed {
-        crate::process::bump_syscall_slow_event_seq();
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
@@ -2753,7 +2854,7 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
     match nice_changed {
         Ok((nice_delta, sched_delta)) => {
             if nice_delta || sched_delta {
-                crate::process::bump_syscall_slow_event_seq();
+                crate::process::bump_current_task_slow_event_seq();
             }
             if sched_delta {
                 crate::scheduler_hook::notify_sched_param_changed(pid);
@@ -3032,11 +3133,12 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                 t.eevdf.needs_vruntime_place = true;
             }
         }
-        (old_nice != new_nice, policy_or_prio_changed)
+        let nice_changed = (old_nice != new_nice, policy_or_prio_changed);
+        if nice_changed.0 || nice_changed.1 {
+            t.bump_task_slow_event_seq();
+        }
+        nice_changed
     };
-    if nice_changed.0 || nice_changed.1 {
-        crate::process::bump_syscall_slow_event_seq();
-    }
     if nice_changed.1 {
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
@@ -3652,6 +3754,7 @@ pub(super) fn sys_kpatch_enable_all() -> Result<usize, SyscallError> {
         match result {
             -1 => Err(SyscallError::EPERM),
             -2 => Err(SyscallError::ENOENT),
+            -12 => Err(SyscallError::ENOMEM),
             -13 => Err(SyscallError::EACCES),
             -16 => Err(SyscallError::EBUSY),
             -22 => Err(SyscallError::EINVAL),
@@ -3686,6 +3789,7 @@ pub(super) fn sys_kpatch_disable_all() -> Result<usize, SyscallError> {
         match result {
             -1 => Err(SyscallError::EPERM),
             -2 => Err(SyscallError::ENOENT),
+            -12 => Err(SyscallError::ENOMEM),
             -16 => Err(SyscallError::EBUSY),
             -22 => Err(SyscallError::EINVAL),
             -38 => Err(SyscallError::ENOSYS),
@@ -4109,5 +4213,255 @@ mod sysinfo_rusage_priority_tests {
             sys_sched_setattr(0, 0x1000 as *mut u8, 1),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn prlimit64_self_pid_accepts_nonleader_tgid_and_rejects_foreign() {
+        mm::publish_heap_budgets();
+        let root_pid_ns = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
+        let leader = crate::process::Process::try_new_pcb(
+            9971,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("prlim-leader", ""),
+            120,
+        )
+        .expect("leader pcb");
+        {
+            let mut p = leader.lock();
+            p.pid_ns_chain
+                .try_push(crate::pid_namespace::PidNamespaceMembership {
+                    ns: Arc::clone(&root_pid_ns),
+                    pid: 9971,
+                })
+                .expect("leader pid_ns_chain");
+            assert_eq!(prlimit64_pid_matches_self_locked(&p, 0), Ok(true));
+            assert_eq!(prlimit64_pid_matches_self_locked(&p, 9971), Ok(true));
+            assert_eq!(prlimit64_pid_matches_self_locked(&p, 9972), Ok(false));
+        }
+
+        let thread = crate::process::Process::try_new_pcb(
+            9972,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("prlim-thread", ""),
+            120,
+        )
+        .expect("thread pcb");
+        {
+            let mut t = thread.lock();
+            t.tgid = 9971;
+            t.is_thread = true;
+            t.pid_ns_chain
+                .try_push(crate::pid_namespace::PidNamespaceMembership {
+                    ns: Arc::clone(&root_pid_ns),
+                    pid: 9972,
+                })
+                .expect("thread pid_ns_chain");
+            // Missing ns_tgid translation fails closed with EFAULT (matching sys_getpid).
+            t.ns_tgid = 0;
+            assert_eq!(
+                prlimit64_pid_matches_self_locked(&t, 9971),
+                Err(SyscallError::EFAULT)
+            );
+            // Once ns_tgid is populated, both getpid() (ns_tgid) and gettid() (ns_tid)
+            // match self while foreign PIDs are rejected.
+            t.ns_tgid = 42;
+            assert_eq!(prlimit64_pid_matches_self_locked(&t, 0), Ok(true));
+            assert_eq!(prlimit64_pid_matches_self_locked(&t, 42), Ok(true));
+            assert_eq!(prlimit64_pid_matches_self_locked(&t, 9972), Ok(true));
+            assert_eq!(prlimit64_pid_matches_self_locked(&t, 9971), Ok(false));
+            assert_eq!(prlimit64_pid_matches_self_locked(&t, 12345), Ok(false));
+        }
+    }
+
+    #[test]
+    fn rlimit_nproc_prlimit64_serializes_cap_revocation_and_hard_limit_raise() {
+        extern crate std;
+        use std::sync::{Arc as StdArc, Barrier};
+        use std::thread;
+
+        mm::publish_heap_budgets();
+        let t1 = crate::process::Process::try_new_pcb(
+            9961,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("prlim-cap1", ""),
+            120,
+        )
+        .expect("t1");
+        let t2 = crate::process::Process::try_new_pcb(
+            9962,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("prlim-cap2", ""),
+            120,
+        )
+        .expect("t2");
+        let (group, creds) = {
+            let p = t1.lock();
+            (Arc::clone(&p.thread_group), p.shared_credentials())
+        };
+        let old_p2_creds = {
+            let mut p2 = t2.lock();
+            p2.thread_group = Arc::clone(&group);
+            p2.replace_credentials_arc(Arc::clone(&creds))
+        };
+        drop(old_p2_creds);
+
+        // Deterministic positive & negative controls before the race loop:
+        // 1. With CAP_SYS_RESOURCE, raising the hard limit 50 -> 200 MUST succeed.
+        // 2. After revoking CAP_SYS_RESOURCE, raising 200 -> 300 MUST fail with EPERM.
+        creds
+            .mutate(|c| {
+                c.cap_effective = 1u64 << crate::process::CAP_SYS_RESOURCE;
+                c.cap_permitted = 1u64 << crate::process::CAP_SYS_RESOURCE;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("grant cap for control");
+        group.set_rlimit_nproc(crate::process::RLimit {
+            rlim_cur: 50,
+            rlim_max: 50,
+        });
+        assert_eq!(
+            prlimit64_update_nproc_authorized(
+                &t1,
+                crate::process::RLimit {
+                    rlim_cur: 100,
+                    rlim_max: 200,
+                },
+            ),
+            Ok(crate::process::RLimit {
+                rlim_cur: 50,
+                rlim_max: 50,
+            }),
+            "positive control: authorized CAP_SYS_RESOURCE hard-limit raise must succeed"
+        );
+        assert_eq!(
+            group.rlimit_nproc(),
+            crate::process::RLimit {
+                rlim_cur: 100,
+                rlim_max: 200,
+            }
+        );
+        creds
+            .mutate(|c| {
+                c.cap_effective = 0;
+                c.cap_permitted = 0;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("revoke cap for control");
+        assert_eq!(
+            prlimit64_update_nproc_authorized(
+                &t1,
+                crate::process::RLimit {
+                    rlim_cur: 100,
+                    rlim_max: 300,
+                },
+            ),
+            Err(SyscallError::EPERM),
+            "negative control: revoked CAP_SYS_RESOURCE hard-limit raise must fail with EPERM"
+        );
+        assert_eq!(
+            group.rlimit_nproc(),
+            crate::process::RLimit {
+                rlim_cur: 100,
+                rlim_max: 200,
+            }
+        );
+
+        // Across repeated races between:
+        // - Thread 1: `prlimit64_update_nproc_authorized` raising hard limit 50 -> 200
+        // - Thread 2: `creds.mutate` revoking CAP_SYS_RESOURCE and lowering hard limit to 20
+        // holding `CredentialAuthorization` across the entire NPROC update
+        // guarantees strict linearizability:
+        // - Either Thread 1 linearized BEFORE revocation (succeeded with old=50/50,
+        //   then Thread 2 lowered to 20/20 -> final == 20/20)
+        // - Or Thread 2 linearized FIRST (revoked cap + lowered to 20/20), so
+        //   Thread 1 MUST see cap revoked and return Err(EPERM) (final == 20/20).
+        // Under NO interleaving can the final hard limit end up raised to 200
+        // after CAP_SYS_RESOURCE was revoked and lowered to 20!
+        for _ in 0..32 {
+            creds
+                .mutate(|c| {
+                    c.cap_effective = 1u64 << crate::process::CAP_SYS_RESOURCE;
+                    c.cap_permitted = 1u64 << crate::process::CAP_SYS_RESOURCE;
+                    Ok(crate::process::CredentialMutation::Changed(()))
+                })
+                .expect("grant cap");
+            group.set_rlimit_nproc(crate::process::RLimit {
+                rlim_cur: 50,
+                rlim_max: 50,
+            });
+
+            let start = StdArc::new(Barrier::new(2));
+            let (raise_res, lower_res) = thread::scope(|s| {
+                let b1 = StdArc::clone(&start);
+                let t1_ref = Arc::clone(&t1);
+                let h1 = s.spawn(move || {
+                    b1.wait();
+                    prlimit64_update_nproc_authorized(
+                        &t1_ref,
+                        crate::process::RLimit {
+                            rlim_cur: 100,
+                            rlim_max: 200,
+                        },
+                    )
+                });
+                start.wait();
+                creds
+                    .mutate(|c| {
+                        c.cap_effective = 0;
+                        c.cap_permitted = 0;
+                        Ok(crate::process::CredentialMutation::Changed(()))
+                    })
+                    .expect("revoke cap");
+                let lr = prlimit64_update_nproc_authorized(
+                    &t2,
+                    crate::process::RLimit {
+                        rlim_cur: 10,
+                        rlim_max: 20,
+                    },
+                );
+                (h1.join().expect("h1 join"), lr)
+            });
+
+            let final_lim = group.rlimit_nproc();
+            assert_eq!(
+                final_lim,
+                crate::process::RLimit {
+                    rlim_cur: 10,
+                    rlim_max: 20,
+                },
+                "revoked CAP_SYS_RESOURCE must never leave hard limit raised to 200"
+            );
+            match (raise_res, lower_res) {
+                (Err(SyscallError::EPERM), Ok(old_l)) => {
+                    assert_eq!(
+                        old_l,
+                        crate::process::RLimit {
+                            rlim_cur: 50,
+                            rlim_max: 50,
+                        }
+                    );
+                }
+                (Ok(old_r), Ok(old_l)) => {
+                    assert_eq!(
+                        old_r,
+                        crate::process::RLimit {
+                            rlim_cur: 50,
+                            rlim_max: 50,
+                        }
+                    );
+                    assert_eq!(
+                        old_l,
+                        crate::process::RLimit {
+                            rlim_cur: 100,
+                            rlim_max: 200,
+                        }
+                    );
+                }
+                other => panic!(
+                    "non-linearizable prlimit64 vs CAP_SYS_RESOURCE drop outcome: {:?}",
+                    other
+                ),
+            }
+        }
     }
 }

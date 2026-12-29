@@ -457,7 +457,11 @@ fn caller_has_root_cap(cap: u32) -> Result<bool, SyscallError> {
     let proc = proc_arc.lock();
     let creds_arc = proc.shared_credentials();
     let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-    Ok(proc.user_ns.is_root() && creds.has_cap(cap))
+    let ok = proc.user_ns.is_root() && creds.has_cap(cap);
+    if ok {
+        proc.thread_group.mark_acct_su();
+    }
+    Ok(ok)
 }
 
 /// sys_time - query current wall-clock time in seconds since Unix epoch (syscall 201).

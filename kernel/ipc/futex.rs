@@ -2628,18 +2628,42 @@ fn walk_robust_list_with_fault(
     (outcome, processed, None)
 }
 
-/// Exit-time robust-futex cleanup entry point with an explicit owner TID.  The
-/// process subsystem captures the namespace-local TID before it detaches the
-/// PCB's PID-namespace chain, then invokes this callback immediately after
-/// publishing `Zombie` while the address space is still retained.
+/// Predicate deciding whether exit-time robust-futex cleanup may run for the
+/// inspected PCB snapshot (`Zombie`, or `teardown_claimed` for PID 1's
+/// pre-Zombie durability flush).
+#[inline]
+fn exit_robust_futexes_should_run(
+    proc_generation: u64,
+    proc_tgid: ProcessId,
+    proc_state: process::ProcessState,
+    proc_teardown_claimed: bool,
+    expected_generation: u64,
+    expected_tgid: ProcessId,
+) -> bool {
+    proc_generation == expected_generation
+        && proc_tgid == expected_tgid
+        && (proc_state == process::ProcessState::Zombie || proc_teardown_claimed)
+}
+
+/// Exit-time robust-futex cleanup entry point with an explicit owner TID. The
+/// process subsystem captures the namespace-local TID before detaching the
+/// PCB's PID-namespace chain. Normally this runs immediately after publishing
+/// `Zombie` (with process accounting enqueued asynchronously to `kacctd`);
+/// `terminate_process()` invokes it earlier—strictly after `claim_exit_locked()`
+/// publishes `teardown_claimed` (which already classifies the task as `Exiting`
+/// in [`pi_owner_liveness`] so no new PI waiters can attach)—on PID 1's
+/// pre-Zombie durability flush (before dirty `MAP_SHARED` harvest and
+/// `invoke_vfs_shutdown_sync()`, so PID 1 never holds a robust/PI futex across
+/// blocking shutdown-sync I/O).
 ///
 /// PI parity: after the robust walk (which publishes OWNER_DIED in the
 /// words of the robust mutexes the task held), every PI futex the dying task
 /// owns in the kernel's view is handed to its top waiter, as Linux's
 /// `futex_cleanup` runs `exit_robust_list` and then `exit_pi_state_list`.
-/// This runs whether or not the task registered a robust list, and before
-/// `teardown_done`, which a FUTEX_LOCK_PI caller waits for when the word
-/// names an exiting owner.
+/// This runs whether or not the task registered a robust list, and completes
+/// before `futex_cleanup_done` (and `teardown_done`), allowing a
+/// `FUTEX_LOCK_PI` caller waiting in [`wait_for_pi_owner_exit`] to proceed as
+/// soon as futex ownership has been released.
 ///
 /// PI review D2-1: the release passes spin on `FUTEX_TABLE`, bucket,
 /// wait-queue and PCB locks. They run with interrupts enabled on every exit
@@ -2660,10 +2684,14 @@ pub(crate) fn exit_robust_futexes_with_tid(
     };
     let (memory_space, space, mm_arc, head_addr, head_len) = {
         let proc = process.lock();
-        if proc.generation != generation
-            || proc.tgid != tgid
-            || proc.state != process::ProcessState::Zombie
-        {
+        if !exit_robust_futexes_should_run(
+            proc.generation,
+            proc.tgid,
+            proc.state,
+            proc.teardown_claimed.load(Ordering::Acquire),
+            generation,
+            tgid,
+        ) {
             return;
         }
         (
@@ -4489,7 +4517,10 @@ enum PiOwnerLiveness {
     /// Alive, but it cannot own a PI state of the futex's key space
     /// ([`pi_owner_in_space`]).
     Foreign,
-    /// Zombie, futex exit work (robust walk and PI hand-off) not yet done.
+    /// Exiting (`teardown_claimed` before `Zombie`, or `Zombie`/`Terminated`
+    /// while both `futex_cleanup_done` and `teardown_done` remain false):
+    /// futex exit work (robust walk and PI hand-off) is in progress or not yet
+    /// complete.
     Exiting,
     /// Gone, recycled, or its exit work is done.
     Dead,
@@ -4547,10 +4578,18 @@ fn owner_mm_maps_shared_futex(
 
 /// Called under a bucket lock (bucket -> PROCESS_TABLE -> PCB; and for shared
 /// futexes, after dropping PCB, bucket -> MmLock -> drop -> PCB). A task's exit
-/// callback (robust walk, then [`release_pi_states_of`]) runs after it
-/// publishes `Zombie` and before it publishes `teardown_done`, so a task seen
-/// alive here has not run its PI hand-off yet, and the hand-off takes this
-/// bucket's lock after the caller releases it.
+/// callback (robust walk, then [`release_pi_states_of`]) runs strictly after
+/// `claim_exit_locked()` publishes `teardown_claimed` (either pre-Zombie for
+/// PID 1's durability flush, or immediately after publishing `Zombie` for
+/// ordinary tasks, before asynchronous `kacctd` accounting enqueue) and strictly
+/// before `futex_cleanup_done` / `teardown_done`. Classifying any
+/// `teardown_claimed` or `Zombie`/`Terminated` task as `Exiting` until
+/// `futex_cleanup_done` or `teardown_done` flips it to `Dead` guarantees that a
+/// task seen `Live` here has not started its PI hand-off yet (so no new PI
+/// waiter can attach behind an exiting owner after [`release_pi_states_of`] has
+/// run), while unblocking `wait_for_pi_owner_exit()` as soon as futex cleanup
+/// finishes—preventing a userspace daemon servicing PID 1 shutdown sync from
+/// deadlocking waiting on `teardown_done`.
 fn pi_owner_liveness(
     pid: ProcessId,
     generation: u64,
@@ -4565,15 +4604,18 @@ fn pi_owner_liveness(
         if proc.generation != generation {
             return PiOwnerLiveness::Dead;
         }
-        match proc.state {
-            process::ProcessState::Zombie | process::ProcessState::Terminated => {
-                return if proc.teardown_done.load(Ordering::Acquire) {
-                    PiOwnerLiveness::Dead
-                } else {
-                    PiOwnerLiveness::Exiting
-                };
-            }
-            _ => {}
+        if matches!(
+            proc.state,
+            process::ProcessState::Zombie | process::ProcessState::Terminated
+        ) || proc.teardown_claimed.load(Ordering::Acquire)
+        {
+            return if proc.teardown_done.load(Ordering::Acquire)
+                || proc.futex_cleanup_done.load(Ordering::Acquire)
+            {
+                PiOwnerLiveness::Dead
+            } else {
+                PiOwnerLiveness::Exiting
+            };
         }
         let owner_space = FutexSpace::id_of_mm(&proc.mm);
         match shared_backing {
@@ -4601,24 +4643,32 @@ fn pi_owner_liveness(
     if !owner_mm_maps_shared_futex(&owner_mm, backing, key.1) {
         return PiOwnerLiveness::Foreign;
     }
+    #[cfg(test)]
+    if let Some(cb) = TEST_PI_SHARED_REVALIDATE_HOOK.lock().take() {
+        cb();
+    }
     // Re-verify task liveness and that `exec()` did not swap `proc.mm` while
     // `PCB` was released.
     let proc = proc_arc.lock();
     if proc.generation != generation {
         return PiOwnerLiveness::Dead;
     }
-    match proc.state {
-        process::ProcessState::Zombie | process::ProcessState::Terminated => {
-            if proc.teardown_done.load(Ordering::Acquire) {
-                PiOwnerLiveness::Dead
-            } else {
-                PiOwnerLiveness::Exiting
-            }
+    if matches!(
+        proc.state,
+        process::ProcessState::Zombie | process::ProcessState::Terminated
+    ) || proc.teardown_claimed.load(Ordering::Acquire)
+    {
+        if proc.teardown_done.load(Ordering::Acquire)
+            || proc.futex_cleanup_done.load(Ordering::Acquire)
+        {
+            PiOwnerLiveness::Dead
+        } else {
+            PiOwnerLiveness::Exiting
         }
-        _ if proc.memory_space == 0 || !Arc::ptr_eq(&proc.mm, &owner_mm) => {
-            PiOwnerLiveness::Foreign
-        }
-        _ => PiOwnerLiveness::Live,
+    } else if proc.memory_space == 0 || !Arc::ptr_eq(&proc.mm, &owner_mm) {
+        PiOwnerLiveness::Foreign
+    } else {
+        PiOwnerLiveness::Live
     }
 }
 
@@ -10999,4 +11049,248 @@ mod tests {
         assert_eq!(active_futex_count(), 0);
         assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
     }
+
+    #[test]
+    fn robust_exit_cleanup_accepts_teardown_claimed_and_rejects_unclaimed_or_mismatch() {
+        use process::ProcessState;
+        const GEN: u64 = 77;
+        const TGID: ProcessId = 1;
+
+        // Unclaimed running task must be rejected.
+        assert!(!exit_robust_futexes_should_run(
+            GEN,
+            TGID,
+            ProcessState::Running,
+            false,
+            GEN,
+            TGID
+        ));
+        // Teardown-claimed running task (PID 1 pre-Zombie flush) must be accepted.
+        assert!(exit_robust_futexes_should_run(
+            GEN,
+            TGID,
+            ProcessState::Running,
+            true,
+            GEN,
+            TGID
+        ));
+        // Ordinary post-Zombie task must be accepted.
+        assert!(exit_robust_futexes_should_run(
+            GEN,
+            TGID,
+            ProcessState::Zombie,
+            false,
+            GEN,
+            TGID
+        ));
+        // Generation mismatch or TGID mismatch must always be rejected.
+        assert!(!exit_robust_futexes_should_run(
+            GEN + 1,
+            TGID,
+            ProcessState::Running,
+            true,
+            GEN,
+            TGID
+        ));
+        assert!(!exit_robust_futexes_should_run(
+            GEN,
+            TGID + 1,
+            ProcessState::Zombie,
+            true,
+            GEN,
+            TGID
+        ));
+    }
+
+    #[test]
+    fn futex_pi_owner_teardown_claimed_classifies_exiting_before_zombie_and_dead_after_teardown_done(
+    ) {
+        mm::publish_heap_budgets();
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+
+        let [pid] = process::reserve_test_pids();
+        let pcb = process::Process::try_new_pcb(
+            pid,
+            0,
+            process::ProcessNameSnapshot::from_parts("pi-teardown-test", ""),
+            120,
+        )
+        .expect("allocate test pcb");
+        let (gen, space) = {
+            let mut p = pcb.lock();
+            p.state = process::ProcessState::Running;
+            p.memory_space = 0x4000;
+            (p.generation, FutexSpace::id_of_mm(&p.mm))
+        };
+        process::insert_process_for_test(pid, Arc::clone(&pcb));
+        struct CleanupPcb {
+            pid: ProcessId,
+            pcb: process::ProcessArc,
+        }
+        impl Drop for CleanupPcb {
+            fn drop(&mut self) {
+                process::remove_process_for_test(self.pid, &self.pcb);
+            }
+        }
+        let _cleanup = CleanupPcb {
+            pid,
+            pcb: Arc::clone(&pcb),
+        };
+        let key: FutexKey = (space, 0x2000);
+
+        // 1) Normal Running task is Live and eligible for PI waiter attachment.
+        assert_eq!(
+            pi_owner_liveness(pid, gen, key, None),
+            PiOwnerLiveness::Live,
+            "normal Running task must classify as Live"
+        );
+
+        // 2) Once `teardown_claimed` is set (e.g., PID 1 running pre-Zombie
+        //    `invoke_vfs_shutdown_sync()` after early robust/PI cleanup),
+        //    `pi_owner_liveness` MUST classify it as `Exiting`, blocking new PI
+        //    waiter attachment behind the exiting owner.
+        pcb.lock().teardown_claimed.store(true, Ordering::Release);
+        assert_eq!(
+            pi_owner_liveness(pid, gen, key, None),
+            PiOwnerLiveness::Exiting,
+            "teardown_claimed Running task must classify as Exiting before Zombie"
+        );
+
+        // 2b) A-R11-MAJOR-1: Publishing `futex_cleanup_done` while still
+        //     `Running` (before `Zombie` / `teardown_done`) MUST immediately
+        //     flip liveness to `Dead` so a `FUTEX_LOCK_PI` waiter (e.g. a FUSE
+        //     daemon servicing PID 1 shutdown sync) unblocks from
+        //     `wait_for_pi_owner_exit()` without waiting for `teardown_done`
+        //     across blocking shutdown-sync I/O.
+        pcb.lock().futex_cleanup_done.store(true, Ordering::Release);
+        assert_eq!(
+            pi_owner_liveness(pid, gen, key, None),
+            PiOwnerLiveness::Dead,
+            "task must classify as Dead once futex_cleanup_done is published before Zombie"
+        );
+        pcb.lock()
+            .futex_cleanup_done
+            .store(false, Ordering::Release);
+
+        // 3) Transitioning to Zombie while both `futex_cleanup_done` and
+        //    `teardown_done` remain false stays `Exiting`.
+        pcb.lock().state = process::ProcessState::Zombie;
+        assert_eq!(
+            pi_owner_liveness(pid, gen, key, None),
+            PiOwnerLiveness::Exiting,
+            "Zombie with both futex_cleanup_done and teardown_done false must remain Exiting"
+        );
+
+        // 4) Publishing `teardown_done` transitions liveness to `Dead`.
+        pcb.lock().teardown_done.store(true, Ordering::Release);
+        assert_eq!(
+            pi_owner_liveness(pid, gen, key, None),
+            PiOwnerLiveness::Dead,
+            "task must classify as Dead after teardown_done"
+        );
+
+        // 5) Shared-backing revalidation path: task is Running during the first
+        //    PCB lock, then sets `teardown_claimed` during the unlocked
+        //    `owner_mm_maps_shared_futex` interval; the second PCB re-check
+        //    MUST still classify it as `Exiting` (and `Dead` once `teardown_done`).
+        {
+            let mut p = pcb.lock();
+            p.state = process::ProcessState::Running;
+            p.teardown_claimed.store(false, Ordering::Release);
+            p.futex_cleanup_done.store(false, Ordering::Release);
+            p.teardown_done.store(false, Ordering::Release);
+        }
+        let shared_pages =
+            kernel_core::fork::SharedAnonPages::try_new(0x1000).expect("shared anon pages");
+        let shared_space_id = shared_pages.futex_space_id();
+        let region = kernel_core::fork::SharedAnonRegion::try_new_from_backing_slice(
+            0x2000_0000,
+            0,
+            1,
+            3,
+            Arc::clone(&shared_pages),
+            None,
+        )
+        .expect("shared anon region");
+        pcb.lock()
+            .mm
+            .lock()
+            .shared_regions
+            .try_insert(0x2000_0000, region)
+            .expect("insert shared region");
+        let shared_key: FutexKey = (shared_space_id, 0);
+        let shared_backing = Some(SharedFutexBacking::Anon {
+            space_id: shared_space_id,
+        });
+        assert_eq!(
+            pi_owner_liveness(pid, gen, shared_key, shared_backing),
+            PiOwnerLiveness::Live,
+            "Live shared-backing owner must classify as Live when unclaimed"
+        );
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *TEST_PI_SHARED_REVALIDATE_HOOK.lock() = None;
+            }
+        }
+        {
+            let _clear = ClearHook;
+            let pcb_hook = Arc::clone(&pcb);
+            *TEST_PI_SHARED_REVALIDATE_HOOK.lock() = Some(alloc::boxed::Box::new(move || {
+                pcb_hook
+                    .lock()
+                    .teardown_claimed
+                    .store(true, Ordering::Release);
+            }));
+            assert_eq!(
+                pi_owner_liveness(pid, gen, shared_key, shared_backing),
+                PiOwnerLiveness::Exiting,
+                "shared-backing second PCB revalidation must classify teardown_claimed as Exiting"
+            );
+        }
+        {
+            let _clear = ClearHook;
+            {
+                let p = pcb.lock();
+                p.teardown_claimed.store(false, Ordering::Release);
+                p.futex_cleanup_done.store(false, Ordering::Release);
+                p.teardown_done.store(false, Ordering::Release);
+            }
+            let pcb_hook = Arc::clone(&pcb);
+            *TEST_PI_SHARED_REVALIDATE_HOOK.lock() = Some(alloc::boxed::Box::new(move || {
+                let p = pcb_hook.lock();
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.futex_cleanup_done.store(true, Ordering::Release);
+            }));
+            assert_eq!(
+                pi_owner_liveness(pid, gen, shared_key, shared_backing),
+                PiOwnerLiveness::Dead,
+                "shared-backing second PCB revalidation must classify futex_cleanup_done (with teardown_done=false) as Dead"
+            );
+        }
+        {
+            let _clear = ClearHook;
+            {
+                let p = pcb.lock();
+                p.teardown_claimed.store(false, Ordering::Release);
+                p.futex_cleanup_done.store(false, Ordering::Release);
+                p.teardown_done.store(false, Ordering::Release);
+            }
+            let pcb_hook = Arc::clone(&pcb);
+            *TEST_PI_SHARED_REVALIDATE_HOOK.lock() = Some(alloc::boxed::Box::new(move || {
+                let p = pcb_hook.lock();
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.teardown_done.store(true, Ordering::Release);
+            }));
+            assert_eq!(
+                pi_owner_liveness(pid, gen, shared_key, shared_backing),
+                PiOwnerLiveness::Dead,
+                "shared-backing second PCB revalidation must classify teardown_done as Dead"
+            );
+        }
+    }
 }
+
+#[cfg(test)]
+static TEST_PI_SHARED_REVALIDATE_HOOK: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>> =
+    Mutex::new(None);

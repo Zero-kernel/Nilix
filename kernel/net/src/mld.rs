@@ -385,6 +385,7 @@ pub const MLD_UNSOLICITED_REPORT_INTERVAL_MS: u64 = 1_000;
 pub struct PendingMldReport {
     pub net_ns_id: u64,
     pub ifindex: u32,
+    pub link_gen: u64,
     /// `Ipv6Addr::UNSPECIFIED` means General Query (report all joined groups on `ifindex`).
     pub group: Ipv6Addr,
     pub is_v2: bool,
@@ -395,6 +396,7 @@ pub struct PendingMldReport {
 
 struct PendingMldReportState {
     due_ms: u64,
+    link_gen: u64,
     is_v2: bool,
     /// True once a general or group-specific query requires a whole-group report
     /// (subsuming pending source-specific queries for the same group per RFC 3810 §6.2).
@@ -407,6 +409,7 @@ struct PendingMldReportState {
 pub struct PendingMldStateChange {
     pub net_ns_id: u64,
     pub ifindex: u32,
+    pub link_gen: u64,
     pub group: Ipv6Addr,
     pub is_leave: bool,
 }
@@ -425,8 +428,8 @@ struct MldMulticastTable {
     /// (RFC 3810 §6.2 / §6.3).
     pending_reports: AdmittedMap<(u64, u32, u128), PendingMldReportState>,
     /// Pending unsolicited MLD state-change retransmissions keyed by
-    /// `(net_ns_id, ifindex, group_u128)` mapping to `(due_ms, is_leave, remaining)`.
-    unsolicited_reports: AdmittedMap<(u64, u32, u128), (u64, bool, u8)>,
+    /// `(net_ns_id, ifindex, group_u128)` mapping to `(due_ms, is_leave, remaining, link_gen)`.
+    unsolicited_reports: AdmittedMap<(u64, u32, u128), (u64, bool, u8, u64)>,
 }
 
 impl MldMulticastTable {
@@ -443,21 +446,41 @@ impl MldMulticastTable {
 
 static MLD_MULTICAST_TABLE: Mutex<MldMulticastTable> = Mutex::new(MldMulticastTable::new());
 
+/// Allocation-free check whether `(net_ns_id, ifindex)` still refers to the
+/// exact link instance identified by `expected_gen` (compatible with lock
+/// order `MLD_MULTICAST_TABLE -> virtual_registry.read()`, since deletion
+/// always drops virtual registry locks before invoking `mld::purge_ifindex`).
+#[inline]
+fn ifindex_gen_live_for_mld(net_ns_id: u64, ifindex: u32, expected_gen: u64) -> bool {
+    crate::ifindex_link_generation(net_ns_id, ifindex) == Some(expected_gen)
+}
+
+/// Allocation-free check whether `ifindex` is valid for MLD timer/state
+/// updates in `net_ns_id`.
+#[inline]
+fn ifindex_live_for_mld(net_ns_id: u64, ifindex: u32) -> bool {
+    crate::ifindex_link_generation(net_ns_id, ifindex).is_some()
+}
+
 /// Atomically validate that an unsolicited MLD state-change announcement
-/// (`is_leave`) still matches the current authoritative membership state for
-/// `(net_ns_id, ifindex, group)` and arm its RFC 3810 §6.1 Robustness Variable
-/// retransmissions under the same lock.
+/// (`is_leave`) still matches both the original link instance `link_gen` and
+/// the current authoritative membership state for `(net_ns_id, ifindex, group)`,
+/// and arm its RFC 3810 §6.1 Robustness Variable retransmissions under the same lock.
 ///
-/// Returns `false` if a newer join/leave transition has already superseded this
-/// announcement (discarding stale leaves/joins before transmitting or arming retries).
-pub fn begin_mld_state_change_announce(
+/// Returns `false` if the link was retired/recycled or a newer join/leave
+/// transition has already superseded this announcement.
+pub fn begin_mld_state_change_announce_gen(
     net_ns_id: u64,
     ifindex: u32,
+    link_gen: u64,
     group: Ipv6Addr,
     is_leave: bool,
     now_ms: u64,
 ) -> bool {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
+    if !ifindex_gen_live_for_mld(net_ns_id, ifindex, link_gen) {
+        return false;
+    }
     let member_key = (net_ns_id, group.to_u128(), ifindex);
     let is_member = tbl.entries.contains_key(&member_key);
     if (is_leave && is_member) || (!is_leave && !is_member) {
@@ -468,27 +491,46 @@ pub fn begin_mld_state_change_announce(
         let due_ms = now_ms.saturating_add(MLD_UNSOLICITED_REPORT_INTERVAL_MS);
         let key = (net_ns_id, ifindex, group.to_u128());
         if let Some(slot) = tbl.unsolicited_reports.get_mut(&key) {
-            *slot = (due_ms, is_leave, remaining);
+            *slot = (due_ms, is_leave, remaining, link_gen);
         } else if tbl.unsolicited_reports.len() < MAX_PENDING_MLD_REPORTS
             && tbl.unsolicited_reports.ensure_capacity_for(1).is_ok()
         {
             let _ = tbl
                 .unsolicited_reports
-                .insert_unique_reserved(key, (due_ms, is_leave, remaining));
+                .insert_unique_reserved(key, (due_ms, is_leave, remaining, link_gen));
         }
     }
     true
 }
 
-/// Returns `true` iff `(is_leave)` still matches the current authoritative
-/// membership state for `(net_ns_id, ifindex, group)`.
-pub fn mld_state_change_still_current(
+/// Compatibility wrapper using the current link generation of `(net_ns_id, ifindex)`.
+pub fn begin_mld_state_change_announce(
     net_ns_id: u64,
     ifindex: u32,
     group: Ipv6Addr,
     is_leave: bool,
+    now_ms: u64,
+) -> bool {
+    let Some(link_gen) = crate::ifindex_link_generation(net_ns_id, ifindex) else {
+        return false;
+    };
+    begin_mld_state_change_announce_gen(net_ns_id, ifindex, link_gen, group, is_leave, now_ms)
+}
+
+/// Returns `true` iff `(link_gen, is_leave)` still matches both the original
+/// link instance and the current authoritative membership state for
+/// `(net_ns_id, ifindex, group)`.
+pub fn mld_state_change_still_current_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    link_gen: u64,
+    group: Ipv6Addr,
+    is_leave: bool,
 ) -> bool {
     let tbl = MLD_MULTICAST_TABLE.lock();
+    if !ifindex_gen_live_for_mld(net_ns_id, ifindex, link_gen) {
+        return false;
+    }
     let is_member = tbl
         .entries
         .contains_key(&(net_ns_id, group.to_u128(), ifindex));
@@ -499,9 +541,22 @@ pub fn mld_state_change_still_current(
     }
 }
 
+/// Compatibility wrapper using the current link generation of `(net_ns_id, ifindex)`.
+pub fn mld_state_change_still_current(
+    net_ns_id: u64,
+    ifindex: u32,
+    group: Ipv6Addr,
+    is_leave: bool,
+) -> bool {
+    let Some(link_gen) = crate::ifindex_link_generation(net_ns_id, ifindex) else {
+        return false;
+    };
+    mld_state_change_still_current_gen(net_ns_id, ifindex, link_gen, group, is_leave)
+}
+
 /// Drain up to `out.len()` due unsolicited MLD state-change retransmissions,
-/// discarding any entry superseded by a newer join/leave transition and
-/// rescheduling any entry whose remaining count is greater than 1.
+/// discarding any entry superseded by a newer join/leave transition or retired
+/// link generation, and rescheduling any entry whose remaining count is > 1.
 pub fn drain_due_mld_state_changes(now_ms: u64, out: &mut [PendingMldStateChange]) -> usize {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
     let MldMulticastTable {
@@ -512,36 +567,42 @@ pub fn drain_due_mld_state_changes(now_ms: u64, out: &mut [PendingMldStateChange
     if unsolicited_reports.is_empty() || out.is_empty() {
         return 0;
     }
-    // Discard any pending state-change retransmission superseded by a newer join/leave.
-    unsolicited_reports.retain(|k, (_, is_leave, _)| {
+    // Discard any pending state-change retransmission superseded by a newer
+    // join/leave or belonging to a retired/recycled link generation.
+    unsolicited_reports.retain(|k, (_, is_leave, _, link_gen)| {
+        if !ifindex_gen_live_for_mld(k.0, k.1, *link_gen) {
+            return false;
+        }
         let is_member = entries.contains_key(&(k.0, k.2, k.1));
         !((*is_leave && is_member) || (!*is_leave && !is_member))
     });
     let mut emitted = 0usize;
-    let mut due_keys = [((0u64, 0u32, 0u128), false, 0u8); 16];
+    let mut due_keys = [((0u64, 0u32, 0u128), false, 0u8, 0u64); 16];
     let cap = out.len().min(due_keys.len());
-    for (&k, &(due_ms, is_leave, remaining)) in unsolicited_reports.iter() {
+    for (&k, &(due_ms, is_leave, remaining, link_gen)) in unsolicited_reports.iter() {
         if due_ms <= now_ms {
             out[emitted] = PendingMldStateChange {
                 net_ns_id: k.0,
                 ifindex: k.1,
+                link_gen,
                 group: Ipv6Addr::from_u128(k.2),
                 is_leave,
             };
-            due_keys[emitted] = (k, is_leave, remaining);
+            due_keys[emitted] = (k, is_leave, remaining, link_gen);
             emitted += 1;
             if emitted >= cap {
                 break;
             }
         }
     }
-    for &(key, is_leave, remaining) in due_keys.iter().take(emitted) {
+    for &(key, is_leave, remaining, link_gen) in due_keys.iter().take(emitted) {
         if remaining > 1 {
             if let Some(slot) = unsolicited_reports.get_mut(&key) {
                 *slot = (
                     now_ms.saturating_add(MLD_UNSOLICITED_REPORT_INTERVAL_MS),
                     is_leave,
                     remaining - 1,
+                    link_gen,
                 );
             }
         } else {
@@ -563,9 +624,29 @@ pub fn schedule_mld_query_reply(
     sources: &[Ipv6Addr],
 ) -> bool {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
+    let Some(link_gen) = crate::ifindex_link_generation(net_ns_id, ifindex) else {
+        return false;
+    };
     let key = (net_ns_id, ifindex, group.to_u128());
     let whole_group = group.is_unspecified() || sources.is_empty() || !is_v2;
     if let Some(entry) = tbl.pending_reports.get_mut(&key) {
+        if entry.link_gen != link_gen {
+            entry.due_ms = due_ms;
+            entry.link_gen = link_gen;
+            entry.is_v2 = is_v2;
+            entry.report_whole_group = whole_group;
+            entry.sources.clear();
+            if !whole_group {
+                for &src in sources.iter().take(MLD_V2_MAX_QUERY_SOURCES) {
+                    if !entry.sources.iter().any(|&s| s == src)
+                        && entry.sources.try_push(src).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
         if due_ms < entry.due_ms {
             entry.due_ms = due_ms;
         }
@@ -612,6 +693,7 @@ pub fn schedule_mld_query_reply(
         key,
         PendingMldReportState {
             due_ms,
+            link_gen,
             is_v2,
             report_whole_group: whole_group,
             sources: stored_sources,
@@ -639,23 +721,29 @@ pub fn cancel_pending_mld_v1_report(net_ns_id: u64, ifindex: u32, group: Ipv6Add
 /// callers drain every due reply within a single timer sweep.
 pub fn drain_next_due_mld_report(now_ms: u64) -> Option<PendingMldReport> {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
-    let due_key = tbl
-        .pending_reports
-        .iter()
-        .find(|(_, state)| state.due_ms <= now_ms)
-        .map(|(&k, _)| k)?;
-    let state = tbl.pending_reports.remove(&due_key)?;
-    Some(PendingMldReport {
-        net_ns_id: due_key.0,
-        ifindex: due_key.1,
-        group: Ipv6Addr::from_u128(due_key.2),
-        is_v2: state.is_v2,
-        sources: if state.report_whole_group {
-            AdmittedVec::new(HeapClass::SocketPayload)
-        } else {
-            state.sources
-        },
-    })
+    loop {
+        let due_key = tbl
+            .pending_reports
+            .iter()
+            .find(|(_, state)| state.due_ms <= now_ms)
+            .map(|(&k, _)| k)?;
+        let state = tbl.pending_reports.remove(&due_key)?;
+        if !ifindex_gen_live_for_mld(due_key.0, due_key.1, state.link_gen) {
+            continue;
+        }
+        return Some(PendingMldReport {
+            net_ns_id: due_key.0,
+            ifindex: due_key.1,
+            link_gen: state.link_gen,
+            group: Ipv6Addr::from_u128(due_key.2),
+            is_v2: state.is_v2,
+            sources: if state.report_whole_group {
+                AdmittedVec::new(HeapClass::SocketPayload)
+            } else {
+                state.sources
+            },
+        });
+    }
 }
 
 /// Per-`(net_ns_id, ifindex, group)` rate limiter for immediate short-MRD MLD Query
@@ -664,6 +752,9 @@ pub fn drain_next_due_mld_report(now_ms: u64) -> Option<PendingMldReport> {
 /// stay rate-limited).
 pub fn allow_mld_query_reply(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, now_ms: u64) -> bool {
     let mut tbl = MLD_MULTICAST_TABLE.lock();
+    if !ifindex_live_for_mld(net_ns_id, ifindex) {
+        return false;
+    }
     let key = (net_ns_id, ifindex, group.to_u128());
     if let Some((win_start, count)) = tbl.query_rl.get_mut(&key) {
         if now_ms.saturating_sub(*win_start) >= 1000 {
@@ -696,6 +787,9 @@ pub fn allow_mld_query_reply(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, now_
 pub fn note_mld_v1_querier(net_ns_id: u64, ifindex: u32, now_ms: u64) {
     let expiry = now_ms.saturating_add(MLD_V1_COMPAT_TIMEOUT_MS);
     let mut tbl = MLD_MULTICAST_TABLE.lock();
+    if !ifindex_live_for_mld(net_ns_id, ifindex) {
+        return;
+    }
     let key = (net_ns_id, ifindex);
     if let Some(cur) = tbl.v1_compat_until.get_mut(&key) {
         *cur = (*cur).max(expiry);
@@ -854,6 +948,26 @@ pub fn joined_groups_v6_for_ns_if(
         seen += 1;
     }
     (count, has_more)
+}
+
+/// Remove all IPv6 multicast memberships and MLD timer/rate-limiter entries
+/// bound to `(net_ns_id, ifindex)` when that interface is deleted or leaves
+/// `net_ns_id`.
+pub fn purge_ifindex(net_ns_id: u64, ifindex: u32) {
+    if ifindex == 0 {
+        return;
+    }
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    tbl.entries
+        .retain(|k, _| !(k.0 == net_ns_id && k.2 == ifindex));
+    tbl.v1_compat_until
+        .retain(|k, _| !(k.0 == net_ns_id && k.1 == ifindex));
+    tbl.query_rl
+        .retain(|k, _| !(k.0 == net_ns_id && k.1 == ifindex));
+    tbl.pending_reports
+        .retain(|k, _| !(k.0 == net_ns_id && k.1 == ifindex));
+    tbl.unsolicited_reports
+        .retain(|k, _| !(k.0 == net_ns_id && k.1 == ifindex));
 }
 
 /// Remove all IPv6 multicast memberships and MLD compatibility timers owned by `net_ns_id`.

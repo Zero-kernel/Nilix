@@ -6,7 +6,7 @@ use super::*;
 use crate::topology;
 use alloc::vec;
 use block::Bio;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// Fault-injecting in-memory block device with configurable logical sector size,
 /// skip-counted write failure injection, and concurrent RMW overlap detection.
@@ -24,6 +24,11 @@ struct FaultBlockDevice {
     watch_rmw_sector: AtomicU64,
     rmw_active: AtomicUsize,
     rmw_overlap_seen: AtomicUsize,
+    /// One-shot `flush()` fault injection: 0 = Ok, 1 = BlockError::Io,
+    /// 2 = BlockError::NotSupported.
+    fail_next_flush: AtomicU8,
+    /// When true, `durability()` reports `DurabilityGuarantee::Unsupported`.
+    unsupported_durability: AtomicBool,
 }
 
 impl FaultBlockDevice {
@@ -40,6 +45,8 @@ impl FaultBlockDevice {
             watch_rmw_sector: AtomicU64::new(u64::MAX),
             rmw_active: AtomicUsize::new(0),
             rmw_overlap_seen: AtomicUsize::new(0),
+            fail_next_flush: AtomicU8::new(0),
+            unsupported_durability: AtomicBool::new(false),
         })
     }
 
@@ -134,11 +141,19 @@ impl BlockDevice for FaultBlockDevice {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        Ok(())
+        match self.fail_next_flush.swap(0, Ordering::AcqRel) {
+            1 => Err(BlockError::Io),
+            2 => Err(BlockError::NotSupported),
+            _ => Ok(()),
+        }
     }
 
     fn durability(&self) -> DurabilityGuarantee {
-        DurabilityGuarantee::FlushBarrier
+        if self.unsupported_durability.load(Ordering::Acquire) {
+            DurabilityGuarantee::Unsupported
+        } else {
+            DurabilityGuarantee::FlushBarrier
+        }
     }
 }
 
@@ -632,4 +647,86 @@ fn fat32_free_chain_slice_mirror_failure_still_frees_all_remaining_clusters_on_f
             i
         );
     }
+}
+
+#[test]
+fn fat32_ordinary_umount_propagates_flush_and_unsupported_durability_as_eio() {
+    use crate::manager::Vfs;
+    use crate::ramfs::RamFs;
+    use crate::traits::FileSystem;
+    use crate::types::FileMode;
+    use kernel_core::mount_namespace::ROOT_MNT_NAMESPACE;
+    use kernel_core::SyscallError;
+
+    let _lock = crate::HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+
+    let vfs = Vfs::new();
+    let root_fs = RamFs::try_new().expect("root ramfs");
+    vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", root_fs)
+        .expect("mount /");
+    vfs.create_trusted("/fat", FileMode::directory(0o755))
+        .expect("mkdir /fat");
+
+    let img = format_fat32_buffer(2048, 2);
+    let dev = FaultBlockDevice::new("fat32_umount_flush", 512, img);
+    let fs = Fat32Fs::mount(dev.clone()).expect("mount fat32");
+    let sentinel = vfs
+        .mount_in_namespace(&ROOT_MNT_NAMESPACE, "/fat", fs as Arc<dyn FileSystem>)
+        .map(|_| {
+            vfs.create_trusted("/fat/data.txt", FileMode::regular(0o644))
+                .expect("create /fat/data.txt")
+        })
+        .expect("mount /fat");
+    assert_eq!(sentinel.write_at(0, b"fat32").expect("write data"), 5);
+    drop(sentinel);
+
+    let root_ctx = || vfs.trusted_context(&ROOT_MNT_NAMESPACE).expect("ctx");
+
+    // 1) Advertised FlushBarrier returning BlockError::Io -> EIO and mount preserved.
+    dev.fail_next_flush.store(1, Ordering::Release);
+    assert_eq!(
+        vfs.umount2_syscall_with_context("/fat", 0, true, Some(root_ctx())),
+        Err(SyscallError::EIO),
+        "FAT32 flush I/O failure must fail ordinary unmount with EIO"
+    );
+    assert_eq!(
+        vfs.stat_trusted("/fat/data.txt")
+            .expect("mount preserved")
+            .size,
+        5
+    );
+
+    // 2) Advertised FlushBarrier returning BlockError::NotSupported -> translated to EIO.
+    dev.fail_next_flush.store(2, Ordering::Release);
+    assert_eq!(
+        vfs.umount2_syscall_with_context("/fat", 0, true, Some(root_ctx())),
+        Err(SyscallError::EIO),
+        "FAT32 flush NotSupported on writable mount must fail ordinary unmount with EIO"
+    );
+    assert_eq!(
+        vfs.stat_trusted("/fat/data.txt")
+            .expect("mount preserved")
+            .size,
+        5
+    );
+
+    // 3) DurabilityGuarantee::Unsupported on writable mount -> translated to EIO.
+    dev.unsupported_durability.store(true, Ordering::Release);
+    assert_eq!(
+        vfs.umount2_syscall_with_context("/fat", 0, true, Some(root_ctx())),
+        Err(SyscallError::EIO),
+        "FAT32 unsupported durability on writable mount must fail ordinary unmount with EIO"
+    );
+    assert_eq!(
+        vfs.stat_trusted("/fat/data.txt")
+            .expect("mount preserved")
+            .size,
+        5
+    );
+
+    // 4) Restoring working flush durability allows retry unmount to succeed cleanly.
+    dev.unsupported_durability.store(false, Ordering::Release);
+    vfs.umount2_syscall_with_context("/fat", 0, true, Some(root_ctx()))
+        .expect("retry umount /fat after durability restored");
 }
