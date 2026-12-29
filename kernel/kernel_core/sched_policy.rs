@@ -4456,6 +4456,14 @@ static DISABLE_HOSTED_PRESAMPLE_SPILL: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
+static PUB_EXHAUST_BLOCKING_FOLD_ENTERED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn pub_exhaust_blocking_fold_entered_count() -> u64 {
+    PUB_EXHAUST_BLOCKING_FOLD_ENTERED.load(AtomicOrdering::Acquire)
+}
+
+#[cfg(test)]
 pub(crate) fn smp_reserve_spin_observed_count() -> u64 {
     SMP_RESERVE_SPIN_OBSERVED.load(AtomicOrdering::Acquire)
 }
@@ -6979,15 +6987,40 @@ fn buffer_unresolved_fair_weight_exec(
     }
 
     // Last-resort non-spinning publisher-context fallback (`B38-03 / C38-M1 /
-    // B39-03`): when all inline + general + 256 deferred nodes are exhausted
-    // and spinning on the active stage is prohibited (`!can_spin_pub`), use the
-    // blocking leaf-archive collector (`use_registry_collector = true`) so
-    // transient `WEIGHT_HIST_EVICTED_ARCHIVE` / `WEIGHT_HIST_INDEX_SEQ`
-    // contention cannot return `Contended` and lose the active commit split,
-    // recovering 100% of archived transitions when pending > 0 or clamped and
-    // folding exact `(v_commit, v_abort)` into O(1) `pending_commit_*`.
+    // B39-03 / A40-01 / B40-02`): when all inline + general + 256 deferred nodes
+    // are exhausted and spinning on the active stage is prohibited
+    // (`!can_spin_pub`), first drain any older finished publication prefix in
+    // strict FIFO order using blocking leaf-archive locks (holding
+    // `UNRESOLVED_WEIGHT_PENDING_TASKS > 0` continuously so archived history
+    // remains visible if `proc` was the sole pending task), then fold exact
+    // `(v_commit, v_abort)` for the active stage into O(1) `pending_commit_*`.
     if !can_spin_pub {
         if let StagedPubState::PostSample(pub_mono_ns, staged_seq) = final_state {
+            #[cfg(test)]
+            let _ = PUB_EXHAUST_BLOCKING_FOLD_ENTERED.fetch_update(
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+                |v| Some(v.saturating_add(1)),
+            );
+            struct PendingHoldGuard;
+            impl Drop for PendingHoldGuard {
+                fn drop(&mut self) {
+                    dec_unresolved_weight_pending();
+                }
+            }
+            inc_unresolved_weight_pending();
+            let _hold_pending = PendingHoldGuard;
+            if proc.exec_ext().has_unresolved_weight_work()
+                && (!can_fold_into_pending_commit(proc, commit_stage, staged_seq, cur_epoch)
+                    || !queue_only_merges_with_pub(proc.exec_ext(), commit_stage, staged_seq))
+            {
+                slice_expired |= flush_unresolved_fair_weight_exec_bounded_with_mode(
+                    proc,
+                    tick_ns,
+                    vdelta_budget,
+                    true,
+                );
+            }
             if matches!(
                 try_fold_post_sample(proc, pub_mono_ns, staged_seq, false, true),
                 FoldOutcome::Folded
@@ -7006,12 +7039,20 @@ fn buffer_unresolved_fair_weight_exec(
 }
 
 #[inline]
-fn lookup_weight_transition_scale_retry(
+fn lookup_weight_transition_scale_retry_with_mode(
     cgroup_id: u64,
     target_gen: u64,
+    use_registry_collector: bool,
 ) -> Result<Option<u64>, ()> {
     for _ in 0..8 {
-        match crate::cgroup::weight_transition_scale_at_gen_or_archived(cgroup_id, target_gen) {
+        let res = if use_registry_collector {
+            crate::cgroup::weight_transition_scale_at_gen_or_archived_blocking(
+                cgroup_id, target_gen,
+            )
+        } else {
+            crate::cgroup::weight_transition_scale_at_gen_or_archived(cgroup_id, target_gen)
+        };
+        match res {
             Ok(scale) => return Ok(scale),
             Err(()) => core::hint::spin_loop(),
         }
@@ -7048,6 +7089,7 @@ fn replay_unresolved_weight_batch(
     merge_pending: bool,
     tick_ns: u64,
     vdelta_budget: &mut u64,
+    use_registry_collector: bool,
 ) -> Result<(bool, usize), ()> {
     if batch.is_empty()
         && overflow_head_1 == 0
@@ -7257,7 +7299,7 @@ fn replay_unresolved_weight_batch(
         } else {
             com_gen_snap.min(seg.target_gen.saturating_sub(1))
         };
-        let calc = compute_staged_commit_and_abort_vdeltas(
+        let calc = compute_staged_commit_and_abort_vdeltas_with_mode(
             seg.cgroup_id,
             seg.old_weight_gen,
             up_to_com_gen,
@@ -7270,6 +7312,7 @@ fn replay_unresolved_weight_batch(
             seg.policy,
             seg.nice,
             false,
+            use_registry_collector,
         )
         .map_err(|_| ())?;
         let (vdelta, reached_boundary) = if committed_match {
@@ -7626,7 +7669,11 @@ fn replay_unresolved_weight_batch(
         if let Some(scale) = direct_post_scale {
             Some(scale)
         } else {
-            lookup_weight_transition_scale_retry(proc.cgroup_id, target_gen)?
+            lookup_weight_transition_scale_retry_with_mode(
+                proc.cgroup_id,
+                target_gen,
+                use_registry_collector,
+            )?
         }
     } else {
         None
@@ -7659,7 +7706,11 @@ fn replay_unresolved_weight_batch(
             if let Some(scale) = epoch_post_scale[i] {
                 Some(scale)
             } else {
-                lookup_weight_transition_scale_retry(def_epochs[i].cgid, target_gen)?
+                lookup_weight_transition_scale_retry_with_mode(
+                    def_epochs[i].cgid,
+                    target_gen,
+                    use_registry_collector,
+                )?
             }
         } else {
             None
@@ -7687,9 +7738,11 @@ fn replay_unresolved_weight_batch(
             && def_epochs[i].place_cgid != def_epochs[i].cgid
             && def_epochs[i].place_weight_gen < target_gen
         {
-            if let Some(dest_s) =
-                lookup_weight_transition_scale_retry(def_epochs[i].place_cgid, target_gen)?
-            {
+            if let Some(dest_s) = lookup_weight_transition_scale_retry_with_mode(
+                def_epochs[i].place_cgid,
+                target_gen,
+                use_registry_collector,
+            )? {
                 epoch_place_resolved_scales[i] = dest_s as u32;
             }
         }
@@ -7731,9 +7784,11 @@ fn replay_unresolved_weight_batch(
             }
             let need_place_cgid = if running_reached { ep_place_cand } else { 0 };
             if need_lookup_cgid != 0 {
-                if let Some(scale) =
-                    lookup_weight_transition_scale_retry(need_lookup_cgid, target_gen)?
-                {
+                if let Some(scale) = lookup_weight_transition_scale_retry_with_mode(
+                    need_lookup_cgid,
+                    target_gen,
+                    use_registry_collector,
+                )? {
                     without_irqs(|| {
                         let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
                         let idx = (cur - 1) as usize;
@@ -7744,9 +7799,11 @@ fn replay_unresolved_weight_batch(
                 }
             }
             if need_place_cgid != 0 {
-                if let Some(dest_s) =
-                    lookup_weight_transition_scale_retry(need_place_cgid, target_gen)?
-                {
+                if let Some(dest_s) = lookup_weight_transition_scale_retry_with_mode(
+                    need_place_cgid,
+                    target_gen,
+                    use_registry_collector,
+                )? {
                     without_irqs(|| {
                         let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
                         let idx = (cur - 1) as usize;
@@ -7978,9 +8035,26 @@ fn flush_unresolved_fair_weight_exec_bounded(
     tick_ns: u64,
     vdelta_budget: &mut u64,
 ) -> bool {
+    flush_unresolved_fair_weight_exec_bounded_with_mode(proc, tick_ns, vdelta_budget, false)
+}
+
+#[inline]
+fn flush_unresolved_fair_weight_exec_bounded_with_mode(
+    proc: &mut crate::process::Process,
+    tick_ns: u64,
+    vdelta_budget: &mut u64,
+    use_registry_collector: bool,
+) -> bool {
     if !proc.exec_ext().has_unresolved_weight_work() {
         return false;
     }
+    let lookup_pub_info = |g: u64| -> Result<Option<(u64, u64, bool)>, ()> {
+        if use_registry_collector {
+            crate::cgroup::try_weight_gen_committed_or_archived_pub_info_blocking(g)
+        } else {
+            crate::cgroup::try_weight_gen_committed_or_archived_pub_info(g)
+        }
+    };
     let (com_gen, commit_stage, active_seq) = crate::cgroup::weight_pub_snapshot_with_seq();
     let mut slice_expired = false;
 
@@ -8012,7 +8086,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
             if still_in_flight {
                 return slice_expired;
             }
-            match crate::cgroup::try_weight_gen_committed_or_archived_pub_info(pending_gen_0) {
+            match lookup_pub_info(pending_gen_0) {
                 Ok(resolved_info) => {
                     match replay_unresolved_weight_batch(
                         proc,
@@ -8028,6 +8102,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
                         true,
                         tick_ns,
                         vdelta_budget,
+                        use_registry_collector,
                     ) {
                         Ok((exp, _)) => {
                             slice_expired |= exp;
@@ -8178,7 +8253,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
                             .end_ns
                             .saturating_sub(first.start_ns)
                             .saturating_add(first.pre_zero_ns);
-                        let Ok(calc) = compute_staged_commit_and_abort_vdeltas(
+                        let Ok(calc) = compute_staged_commit_and_abort_vdeltas_with_mode(
                             first.cgroup_id,
                             first.old_weight_gen,
                             com_gen,
@@ -8191,6 +8266,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
                             first.policy,
                             first.nice,
                             true,
+                            use_registry_collector,
                         ) else {
                             return slice_expired;
                         };
@@ -8238,6 +8314,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
                             false,
                             tick_ns,
                             vdelta_budget,
+                            use_registry_collector,
                         ) {
                             Ok((exp, _)) => {
                                 slice_expired |= exp;
@@ -8272,7 +8349,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
         };
 
         let info_res = if batch_pub_gen != 0 {
-            crate::cgroup::try_weight_gen_committed_or_archived_pub_info(batch_pub_gen)
+            lookup_pub_info(batch_pub_gen)
         } else {
             Ok(None)
         };
@@ -8372,7 +8449,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
                     .end_ns
                     .saturating_sub(seg.start_ns)
                     .saturating_add(seg.pre_zero_ns);
-                match compute_staged_commit_and_abort_vdeltas(
+                match compute_staged_commit_and_abort_vdeltas_with_mode(
                     seg.cgroup_id,
                     seg.old_weight_gen,
                     com_gen,
@@ -8385,6 +8462,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
                     seg.policy,
                     seg.nice,
                     true,
+                    use_registry_collector,
                 ) {
                     Ok(calc) => calcs[k] = (phys, calc),
                     Err(_) => return slice_expired,
@@ -8519,6 +8597,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
             merge_pending,
             tick_ns,
             vdelta_budget,
+            use_registry_collector,
         ) {
             Ok((exp, overflow_consumed)) => {
                 slice_expired |= exp;
@@ -8547,9 +8626,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
         let pending_seq = proc.exec_ext().pending_commit_seq;
         let still_in_flight = commit_stage == pending_gen && active_seq == pending_seq;
         if !still_in_flight {
-            if let Ok(resolved_info) =
-                crate::cgroup::try_weight_gen_committed_or_archived_pub_info(pending_gen)
-            {
+            if let Ok(resolved_info) = lookup_pub_info(pending_gen) {
                 if let Ok((exp, _)) = replay_unresolved_weight_batch(
                     proc,
                     &[],
@@ -8564,6 +8641,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
                     true,
                     tick_ns,
                     vdelta_budget,
+                    use_registry_collector,
                 ) {
                     slice_expired |= exp;
                 }
@@ -8619,9 +8697,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
         if commit_stage == ep_gen && (ep_seq == 0 || active_seq == ep_seq) {
             break;
         }
-        let Ok(resolved_info) =
-            crate::cgroup::try_weight_gen_committed_or_archived_pub_info(ep_gen)
-        else {
+        let Ok(resolved_info) = lookup_pub_info(ep_gen) else {
             break;
         };
         let Ok((exp, _)) = replay_unresolved_weight_batch(
@@ -8638,6 +8714,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
             false,
             tick_ns,
             vdelta_budget,
+            use_registry_collector,
         ) else {
             break;
         };
@@ -8651,9 +8728,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
         let dual_seq = proc.exec_ext().dual_carry_seq;
         let still_in_flight = commit_stage == dual_gen && (dual_seq == 0 || active_seq == dual_seq);
         if !still_in_flight {
-            if let Ok(resolved_info) =
-                crate::cgroup::try_weight_gen_committed_or_archived_pub_info(dual_gen)
-            {
+            if let Ok(resolved_info) = lookup_pub_info(dual_gen) {
                 let committed_match = matches!(
                     resolved_info,
                     Some((_, seq, true)) if dual_seq == 0 || seq == dual_seq
@@ -8687,7 +8762,11 @@ fn flush_unresolved_fair_weight_exec_bounded(
                             && ep.place_cgid != ep.cgid
                             && ep.place_weight_gen < dual_gen
                         {
-                            match lookup_weight_transition_scale_retry(ep.place_cgid, dual_gen) {
+                            match lookup_weight_transition_scale_retry_with_mode(
+                                ep.place_cgid,
+                                dual_gen,
+                                use_registry_collector,
+                            ) {
                                 Ok(Some(s)) => inline_dest_scales[i] = s as u32,
                                 Ok(None) => {}
                                 Err(()) => {
@@ -8702,7 +8781,11 @@ fn flush_unresolved_fair_weight_exec_bounded(
                         && proc_cgid != dual_cgid
                         && proc_weight_gen < dual_gen
                     {
-                        match lookup_weight_transition_scale_retry(proc_cgid, dual_gen) {
+                        match lookup_weight_transition_scale_retry_with_mode(
+                            proc_cgid,
+                            dual_gen,
+                            use_registry_collector,
+                        ) {
                             Ok(Some(s)) => extra_proc_scale = Some((s, dual_gen)),
                             Ok(None) => {}
                             Err(()) => lookup_contended = true,
@@ -8733,7 +8816,11 @@ fn flush_unresolved_fair_weight_exec_bounded(
                                 (c, pool.next[idx])
                             });
                             if cand_cgid != 0 {
-                                match lookup_weight_transition_scale_retry(cand_cgid, dual_gen) {
+                                match lookup_weight_transition_scale_retry_with_mode(
+                                    cand_cgid,
+                                    dual_gen,
+                                    use_registry_collector,
+                                ) {
                                     Ok(Some(s)) => {
                                         without_irqs(|| {
                                             let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
@@ -26437,15 +26524,15 @@ mod tests {
                                                     DISABLE_HOSTED_PRESAMPLE_SPILL
                                                         .store(true, AtomicOrdering::Release);
                                                     let _no_spill = SpillOff39;
-                                                    // Force transient `WEIGHT_HIST_EVICTED_ARCHIVE`
-                                                    // lock contention from a background thread
-                                                    // across BOTH placed and unplaced publisher-
-                                                    // context exhausted accounting (`B39-03`)!
-                                                    cgroup::with_brief_hist_archive_lock_contention_for_test(
-                                                        3,
+                                                    // Force deterministic counter-synchronized
+                                                    // `WEIGHT_HIST_EVICTED_ARCHIVE` contention
+                                                    // SEPARATELY for placed AND unplaced so BOTH
+                                                    // paths are proven to hit the blocking fold
+                                                    // while the lock is held (`A40-04 / B40-05 /
+                                                    // C40-M1`)!
+                                                    cgroup::with_hist_archive_lock_held_until_blocking_fold_for_test(
                                                         || {
                                                             let mut p = p_c.lock();
-                                                            let mut u = u_c.lock();
                                                             for _ in 0..5u64 {
                                                                 let _ = account_fair_slice_update_at(
                                                                     &mut p,
@@ -26453,6 +26540,16 @@ mod tests {
                                                                     121_000_000,
                                                                     TICK_NS,
                                                                 );
+                                                            }
+                                                            assert!(
+                                                                !p.exec_ext().hosted_spill_nonempty
+                                                            );
+                                                        },
+                                                    );
+                                                    cgroup::with_hist_archive_lock_held_until_blocking_fold_for_test(
+                                                        || {
+                                                            let mut u = u_c.lock();
+                                                            for _ in 0..5u64 {
                                                                 record_unplaced_fair_exec_at(
                                                                     &mut u,
                                                                     120_500_000,
@@ -26460,10 +26557,7 @@ mod tests {
                                                                 );
                                                             }
                                                             assert!(
-                                                                !p.exec_ext().hosted_spill_nonempty
-                                                                    && !u
-                                                                        .exec_ext()
-                                                                        .hosted_spill_nonempty
+                                                                !u.exec_ext().hosted_spill_nonempty
                                                             );
                                                         },
                                                     );
@@ -26523,6 +26617,358 @@ mod tests {
                                     let mut h = hog_a01.lock();
                                     h.exec_ext_mut().reset();
                                 }
+                            }
+                        }
+                        // A40-01 / B40-02: Mixed-generation publisher-context exhaustion
+                        // recovery under deterministic `WEIGHT_HIST_EVICTED_ARCHIVE` lock
+                        // contention (hosted spill disabled, inline + General + Deferred
+                        // exhausted) for BOTH:
+                        //   1) Distinct older committed `target_gen` in inline FIFO;
+                        //   2) Aborted-generation reuse (`target_gen == commit_stage`,
+                        //      `pub_seq != active_seq`) in inline FIFO;
+                        // across BOTH placed AND unplaced AND commit vs abort!
+                        for reuse_aborted_gen in [false, true] {
+                            for is_abort_a40 in [false, true] {
+                                let mut a40_verified = false;
+                                for attempt in 0..8usize {
+                                    let cg_a40 = cgroup::create_cgroup(0, CgroupControllers::CPU)
+                                        .expect("A40-01 cg");
+                                    let a40_id = cg_a40.id();
+                                    cleanup.cgs.push(a40_id);
+                                    let g0_a40 = cgroup::cpu_weight_generation();
+                                    // Archive T1..T11 (`pending > 0`) so `WEIGHT_HIST_EVICTED_ARCHIVE`
+                                    // is consulted during both older-prefix drain and new fold:
+                                    inc_unresolved_weight_pending();
+                                    struct PendGuardA40;
+                                    impl Drop for PendGuardA40 {
+                                        fn drop(&mut self) {
+                                            dec_unresolved_weight_pending();
+                                        }
+                                    }
+                                    let pend_a40 = PendGuardA40;
+                                    for k in 0..11u64 {
+                                        let w = if k == 10 { 100 } else { 110 + (k as u32) * 5 };
+                                        let ts = (k + 1) * 10_000_000;
+                                        cg_a40
+                                            .set_limit_with_clock(
+                                                CgroupLimits {
+                                                    cpu_weight: Some(w),
+                                                    ..Default::default()
+                                                },
+                                                || (ts, ts),
+                                            )
+                                            .expect("A40-01 T1..T11");
+                                    }
+                                    let g_prev_atom = AtomicU64::new(0);
+                                    let seq_prev_atom = AtomicU64::new(0);
+                                    let pid_a40 = 910_920
+                                        + (reuse_aborted_gen as usize) * 32
+                                        + (is_abort_a40 as usize) * 16
+                                        + attempt * 2;
+                                    let pcb_p = Process::try_new_pcb(
+                                        pid_a40,
+                                        0,
+                                        ProcessNameSnapshot::from_parts("a40_01p", ""),
+                                        120,
+                                    )
+                                    .expect("a40_01p");
+                                    let pcb_u = Process::try_new_pcb(
+                                        pid_a40 + 1,
+                                        0,
+                                        ProcessNameSnapshot::from_parts("a40_01u", ""),
+                                        120,
+                                    )
+                                    .expect("a40_01u");
+                                    let vr0_p = {
+                                        let mut p = pcb_p.lock();
+                                        p.cgroup_id = a40_id;
+                                        p.sched_policy = SCHED_OTHER;
+                                        p.eevdf.short_burst = false;
+                                        p.eevdf.slice_ns = 4_000_000;
+                                        p.apply_eevdf_weight_scale(100, g0_a40);
+                                        p.eevdf.place(10_000_000, false);
+                                        let mut u = pcb_u.lock();
+                                        u.cgroup_id = a40_id;
+                                        u.sched_policy = SCHED_OTHER;
+                                        u.eevdf.short_burst = false;
+                                        u.eevdf.slice_ns = 4_000_000;
+                                        u.apply_eevdf_weight_scale(100, g0_a40);
+                                        u.eevdf.needs_vruntime_place = true;
+                                        p.eevdf.vruntime
+                                    };
+                                    // Publish (or abort) older `(g_prev, seq_prev)` at 115ms ->
+                                    // weight 200 (2048), then place 4 inline segments on BOTH
+                                    // `pcb_p` and `pcb_u` for `(g_prev, seq_prev)` covering
+                                    // `[114.5ms, 115.5ms)` with `old_weight_gen = g0_a40` (so
+                                    // non-blocking `flush` MUST consult `WEIGHT_HIST_EVICTED_ARCHIVE`,
+                                    // stays blocked while archive lock is held, and forces entry
+                                    // into the `!can_spin_pub` blocking FIFO drain + fold!).
+                                    let prev_res = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            cg_a40
+                                                .set_limit_with_clock_and_hooks(
+                                                    CgroupLimits {
+                                                        cpu_weight: Some(200),
+                                                        ..Default::default()
+                                                    },
+                                                    || {
+                                                        g_prev_atom.store(
+                                                            cgroup::cpu_weight_commit_stage(),
+                                                            AtomicOrdering::Release,
+                                                        );
+                                                        seq_prev_atom.store(
+                                                            cgroup::weight_active_pub_seq(),
+                                                            AtomicOrdering::Release,
+                                                        );
+                                                        (115_000_000, 115_000_000)
+                                                    },
+                                                    || {},
+                                                    || {
+                                                        if reuse_aborted_gen {
+                                                            panic!("intentional A40-01 prev abort");
+                                                        }
+                                                    },
+                                                )
+                                                .expect("A40-01 prev pub");
+                                        }),
+                                    );
+                                    if reuse_aborted_gen {
+                                        assert_expected_panic(
+                                            prev_res,
+                                            "intentional A40-01 prev abort",
+                                        );
+                                    } else {
+                                        assert!(prev_res.is_ok());
+                                    }
+                                    let g_prev = g_prev_atom.load(AtomicOrdering::Acquire);
+                                    let seq_prev = seq_prev_atom.load(AtomicOrdering::Acquire);
+                                    let prev_seg_p = crate::process::UnresolvedWeightSeg {
+                                        cgroup_id: a40_id,
+                                        target_gen: g_prev,
+                                        pub_seq: seq_prev,
+                                        old_weight_gen: g0_a40,
+                                        start_ns: 114_500_000,
+                                        end_ns: 115_500_000,
+                                        pre_zero_ns: 0,
+                                        pre_weight: 1024,
+                                        post_weight: 2048,
+                                        post_scale: 200,
+                                        policy: SCHED_OTHER,
+                                        nice: 0,
+                                        placed: true,
+                                        slice_applied: true,
+                                        prepriced: false,
+                                        dequeue_epoch: 0,
+                                    };
+                                    let mut prev_seg_u = prev_seg_p;
+                                    prev_seg_u.placed = false;
+                                    prev_seg_u.slice_applied = false;
+                                    {
+                                        let mut p = pcb_p.lock();
+                                        let ext = p.exec_ext_mut();
+                                        ext.unresolved_segs = [prev_seg_p; 4];
+                                        ext.unresolved_weight_len = 4;
+                                        inc_unresolved_weight_pending();
+                                        let mut u = pcb_u.lock();
+                                        let ext_u = u.exec_ext_mut();
+                                        ext_u.unresolved_segs = [prev_seg_u; 4];
+                                        ext_u.unresolved_weight_len = 4;
+                                        ext_u.has_unplaced_unresolved = true;
+                                        inc_unresolved_weight_pending();
+                                    }
+                                    // Exhaust ALL General + DeferredReserve nodes:
+                                    {
+                                        let mut h = hog_a01.lock();
+                                        h.cgroup_id = a40_id;
+                                        h.sched_policy = SCHED_OTHER;
+                                        let seg = crate::process::UnresolvedWeightSeg {
+                                            cgroup_id: a40_id,
+                                            target_gen: 0,
+                                            pub_seq: 0,
+                                            old_weight_gen: g0_a40,
+                                            start_ns: 0,
+                                            end_ns: 1_000,
+                                            pre_zero_ns: 0,
+                                            pre_weight: 1024,
+                                            post_weight: 1024,
+                                            post_scale: 0,
+                                            policy: SCHED_OTHER,
+                                            nice: 0,
+                                            placed: true,
+                                            slice_applied: true,
+                                            prepriced: false,
+                                            dequeue_epoch: 0,
+                                        };
+                                        while push_unresolved_overflow_back_tiered(
+                                            h.exec_ext_mut(),
+                                            seg,
+                                            OverflowStoreTier::General,
+                                        ) {}
+                                        while push_unresolved_overflow_back_tiered(
+                                            h.exec_ext_mut(),
+                                            seg,
+                                            OverflowStoreTier::DeferredReserve,
+                                        ) {}
+                                        inc_unresolved_weight_pending();
+                                        assert_eq!(unresolved_weight_overflow_free_count(), 0);
+                                        assert_eq!(unresolved_weight_deferred_free_count(), 0);
+                                    }
+                                    // Now publish NEW active stage at 120ms (`cpu_weight = 50` ->
+                                    // w=512). With inline FULL of `(g_prev, seq_prev)`, General=0,
+                                    // Deferred=0, hosted spill OFF, and `WEIGHT_HIST_EVICTED_ARCHIVE`
+                                    // held by a background thread, each task runs `[119.5ms, 120.5ms)`
+                                    // (1ms crossing 120ms)!
+                                    let g_new_atom = AtomicU64::new(0);
+                                    let seq_new_atom = AtomicU64::new(0);
+                                    let p_c = pcb_p.clone();
+                                    let u_c = pcb_u.clone();
+                                    let run_a40 = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            cg_a40
+                                                .set_limit_with_clock_and_hooks(
+                                                    CgroupLimits {
+                                                        cpu_weight: Some(50),
+                                                        ..Default::default()
+                                                    },
+                                                    || {
+                                                        g_new_atom.store(
+                                                            cgroup::cpu_weight_commit_stage(),
+                                                            AtomicOrdering::Release,
+                                                        );
+                                                        seq_new_atom.store(
+                                                            cgroup::weight_active_pub_seq(),
+                                                            AtomicOrdering::Release,
+                                                        );
+                                                        (120_000_000, 120_000_000)
+                                                    },
+                                                    || {},
+                                                    || {
+                                                        struct SpillOff40;
+                                                        impl Drop for SpillOff40 {
+                                                            fn drop(&mut self) {
+                                                                DISABLE_HOSTED_PRESAMPLE_SPILL
+                                                                    .store(
+                                                                        false,
+                                                                        AtomicOrdering::Release,
+                                                                    );
+                                                            }
+                                                        }
+                                                        DISABLE_HOSTED_PRESAMPLE_SPILL
+                                                            .store(true, AtomicOrdering::Release);
+                                                        let _no_spill = SpillOff40;
+                                                        cgroup::with_hist_archive_lock_held_until_blocking_fold_for_test(
+                                                            || {
+                                                                let mut p = p_c.lock();
+                                                                let _ = account_fair_slice_update_at(
+                                                                    &mut p,
+                                                                    1_000_000,
+                                                                    120_500_000,
+                                                                    TICK_NS,
+                                                                );
+                                                                assert!(
+                                                                    !p.exec_ext()
+                                                                        .hosted_spill_nonempty
+                                                                );
+                                                            },
+                                                        );
+                                                        cgroup::with_hist_archive_lock_held_until_blocking_fold_for_test(
+                                                            || {
+                                                                let mut u = u_c.lock();
+                                                                record_unplaced_fair_exec_at(
+                                                                    &mut u,
+                                                                    1_000_000,
+                                                                    120_500_000,
+                                                                );
+                                                                assert!(
+                                                                    !u.exec_ext()
+                                                                        .hosted_spill_nonempty
+                                                                );
+                                                            },
+                                                        );
+                                                        if is_abort_a40 {
+                                                            panic!("intentional A40-01 new abort");
+                                                        }
+                                                    },
+                                                )
+                                                .expect("A40-01 new pub");
+                                        }),
+                                    );
+                                    if is_abort_a40 {
+                                        assert_expected_panic(
+                                            run_a40,
+                                            "intentional A40-01 new abort",
+                                        );
+                                    } else {
+                                        assert!(run_a40.is_ok());
+                                    }
+                                    let g_new = g_new_atom.load(AtomicOrdering::Acquire);
+                                    let seq_new = seq_new_atom.load(AtomicOrdering::Acquire);
+                                    let prev_4_v: u64 = if reuse_aborted_gen {
+                                        // 4 x 1ms @ 1024 (aborted prev)
+                                        4 * 1_000_000
+                                    } else {
+                                        // 4 x (0.5ms @ 1024 + 0.5ms @ 2048) = 4 x 750_000
+                                        4 * 750_000
+                                    };
+                                    let new_pre_w = if reuse_aborted_gen { 1024 } else { 2048 };
+                                    let new_v: u64 = if is_abort_a40 {
+                                        calc_delta_fair(1_000_000, new_pre_w)
+                                    } else {
+                                        calc_delta_fair(500_000, new_pre_w)
+                                            + calc_delta_fair(500_000, 512)
+                                    };
+                                    let exp_total = prev_4_v + new_v;
+                                    let exp_weight = if is_abort_a40 { new_pre_w } else { 512 };
+                                    {
+                                        let mut p = pcb_p.lock();
+                                        let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                                        assert!(!p.exec_ext().has_unresolved_weight_work());
+                                        let mut u = pcb_u.lock();
+                                        let _ = flush_unresolved_fair_weight_exec(&mut u, TICK_NS);
+                                        assert!(!u.exec_ext().has_unresolved_weight_work());
+                                        if !reuse_aborted_gen || g_new == g_prev {
+                                            if reuse_aborted_gen {
+                                                assert_ne!(seq_new, seq_prev);
+                                            }
+                                            assert_eq!(
+                                                p.eevdf.vruntime - vr0_p,
+                                                exp_total as i64,
+                                                "A40-01 mixed-gen placed (reuse={}, abort={}) must drain older prefix and fold active stage exactly (exp {})",
+                                                reuse_aborted_gen,
+                                                is_abort_a40,
+                                                exp_total
+                                            );
+                                            assert_eq!(p.eevdf.weight, exp_weight);
+                                            assert_eq!(
+                                                u.exec_ext().unplaced_fair_vruntime_ns,
+                                                exp_total,
+                                                "A40-01 mixed-gen unplaced (reuse={}, abort={}) must drain older prefix and fold active stage exactly (exp {})",
+                                                reuse_aborted_gen,
+                                                is_abort_a40,
+                                                exp_total
+                                            );
+                                            assert_eq!(u.eevdf.weight, exp_weight);
+                                            a40_verified = true;
+                                        }
+                                    }
+                                    {
+                                        let mut h = hog_a01.lock();
+                                        h.exec_ext_mut().reset();
+                                    }
+                                    drop(pend_a40);
+                                    drop(cg_a40);
+                                    assert_eq!(cgroup::delete_cgroup(a40_id), Ok(()));
+                                    if a40_verified {
+                                        break;
+                                    }
+                                    std::thread::yield_now();
+                                }
+                                assert!(
+                                    a40_verified,
+                                    "A40-01 mixed-gen exhaustion regression (reuse={}, abort={}) must verify within bounded retries",
+                                    reuse_aborted_gen,
+                                    is_abort_a40
+                                );
                             }
                         }
                         // B38-04: Extended contention (> 16 flush retries) while older raw
@@ -32257,17 +32703,28 @@ mod tests {
                                             .expect("B39-01 archive unclamped");
                                     }
                                     drop(pend39b);
+                                    assert_eq!(cgroup::hist_archive_entry_count_for_test(), 2);
                                     assert!(cgroup::hist_archive_has_active_for_test(uncl_id));
                                     assert!(cgroup::hist_archive_has_active_for_test(ch_b_id));
                                     cgroup::prune_non_clamped_archives_with_pass2_odd_seq_for_test(
+                                    );
+                                    assert_eq!(
+                                        cgroup::hist_archive_entry_count_for_test(),
+                                        2,
+                                        "pass-2 index contention must abort pruning leaving BOTH entries intact rather than installing a truncated replacement (A40-03 / B40-03 / C40-M3)"
                                     );
                                     assert!(
                                         cgroup::hist_archive_has_active_for_test(ch_b_id),
                                         "pass-2 index contention must abort pruning rather than discarding live clamped archive (A39-02 / B39-01)"
                                     );
+                                    assert!(
+                                        cgroup::hist_archive_has_active_for_test(uncl_id),
+                                        "pass-2 index contention must abort pruning leaving unclamped archive untouched until normal reclaim (A40-03 / B40-03 / C40-M3)"
+                                    );
                                     drop(cg_uncl);
                                     assert_eq!(cgroup::delete_cgroup(uncl_id), Ok(()));
                                     assert_eq!(cgroup::hist_archive_entry_count_for_test(), 1);
+                                    assert!(cgroup::hist_archive_has_active_for_test(ch_b_id));
                                 }
                                 // C39-m2: Fresh migration into `cg_ch_b` AFTER pruning + pass-2
                                 // abort must still replay `[10.5ms, 11.5ms)` @ 1024 and
@@ -32365,26 +32822,31 @@ mod tests {
                                     || (5_000_000, 5_000_000),
                                 )
                                 .expect("B39-02 T3=120");
-                            {
-                                inc_unresolved_weight_pending();
-                                let _pz1 = PendGuard39z;
-                                for step in 0..8u64 {
-                                    let ts = (6 + step) * 1_000_000;
-                                    let w = if (step & 1) == 0 { 130 } else { 140 };
-                                    cg_pin
-                                        .set_limit_with_clock(
-                                            CgroupLimits {
-                                                cpu_weight: Some(w),
-                                                ..Default::default()
-                                            },
-                                            || (ts, ts),
-                                        )
-                                        .expect("B39-02 archive T1");
-                                }
+                            // Acquire the reservation pin BEFORE dropping `pz1` (`A40-02 /
+                            // B40-04 / C40-M2`) so `WEIGHT_ARCHIVE_STATE`'s logical epoch stays
+                            // genuinely live across `pending 1 -> 0` with zero live clamps!
+                            inc_unresolved_weight_pending();
+                            let pz1 = PendGuard39z;
+                            for step in 0..8u64 {
+                                let ts = (6 + step) * 1_000_000;
+                                let w = if (step & 1) == 0 { 130 } else { 140 };
+                                cg_pin
+                                    .set_limit_with_clock(
+                                        CgroupLimits {
+                                            cpu_weight: Some(w),
+                                            ..Default::default()
+                                        },
+                                        || (ts, ts),
+                                    )
+                                    .expect("B39-02 archive T1");
                             }
                             cgroup::with_weight_archive_reservation_pin_for_test(|| {
+                                drop(pz1);
                                 assert_eq!(unresolved_weight_pending_count(), 0);
-                                assert!(cgroup::hist_archive_has_active_for_test(pin_id));
+                                assert!(
+                                    cgroup::hist_archive_has_active_for_test(pin_id),
+                                    "reservation pin held across pending 1->0 must keep T1 archive active in the current epoch (A40-02 / B40-04 / C40-M2)"
+                                );
                                 cg_pin
                                     .set_limit_with_clock(
                                         CgroupLimits {
@@ -32433,6 +32895,64 @@ mod tests {
                             });
                             drop(cg_pin);
                             assert_eq!(cgroup::delete_cgroup(pin_id), Ok(()));
+                        }
+
+                        // B40-01: Interleave `pre_reserve_hist_archive_batch_provision_locked`
+                        // directory growth on an active archived cgroup with a concurrent
+                        // `note_unarchived_cg_hist_eviction` right before the directory swap:
+                        // shared `Arc<CgroupHistArchiveMeta>` must preserve `active_chunks == 0`
+                        // and `cg_unarchived_max_gen >= evicted_gen` across the swap!
+                        {
+                            struct PendGuardB40;
+                            impl Drop for PendGuardB40 {
+                                fn drop(&mut self) {
+                                    dec_unresolved_weight_pending();
+                                }
+                            }
+                            let cg_b40 = cgroup::create_cgroup(0, CgroupControllers::CPU)
+                                .expect("B40-01 cg");
+                            let b40_id = cg_b40.id();
+                            cleanup.cgs.push(b40_id);
+                            inc_unresolved_weight_pending();
+                            let pb40 = PendGuardB40;
+                            for step in 0..11u64 {
+                                let ts = (step + 1) * 1_000_000;
+                                let w = if (step & 1) == 0 { 120 } else { 140 };
+                                cg_b40
+                                    .set_limit_with_clock(
+                                        CgroupLimits {
+                                            cpu_weight: Some(w),
+                                            ..Default::default()
+                                        },
+                                        || (ts, ts),
+                                    )
+                                    .expect("B40-01 archive T1");
+                            }
+                            let ev_gen = cgroup::cpu_weight_generation() + 1;
+                            cgroup::with_weight_archive_reservation_pin_for_test(|| {
+                                drop(pb40);
+                                assert!(
+                                    cgroup::hist_archive_has_active_for_test(b40_id),
+                                    "B40-01 cgroup must have active archive before growth interleaving"
+                                );
+                                let (post_active, post_unarch) =
+                                    cgroup::test_pre_reserve_hist_archive_concurrent_unarchived_eviction_for_test(
+                                        b40_id,
+                                        ev_gen,
+                                        40,
+                                    );
+                                assert_eq!(
+                                    post_active, 0,
+                                    "concurrent directory growth swap must NOT restore stale active_chunks after note_unarchived_cg_hist_eviction (B40-01)"
+                                );
+                                assert!(
+                                    post_unarch >= ev_gen,
+                                    "concurrent directory growth swap must preserve cg_unarchived_max_gen (B40-01)"
+                                );
+                                assert!(!cgroup::hist_archive_has_active_for_test(b40_id));
+                            });
+                            drop(cg_b40);
+                            assert_eq!(cgroup::delete_cgroup(b40_id), Ok(()));
                         }
 
                         // B36-05 / B37-04 / C37-M2 / C37-m1: Verify full-64-bit write-once

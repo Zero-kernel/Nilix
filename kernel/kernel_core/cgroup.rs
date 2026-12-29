@@ -1902,8 +1902,12 @@ struct PreRingBaseline {
     floor_pub_mono_ns: u64,
 }
 
-struct CgroupHistArchive {
-    chunks: alloc::vec::Vec<Arc<AtomicHistChunk>>,
+/// Shared per-cgroup archive metadata mutated in place under
+/// `WEIGHT_HIST_EVICTED_ARCHIVE.lock()` so concurrent directory growth
+/// (`pre_reserve_hist_archive_batch_provision_locked`) cloning the `Arc` can
+/// NEVER overwrite concurrent `note_unarchived_cg_hist_eviction` resets or
+/// `push_prereserved` updates (`B40-01`).
+struct CgroupHistArchiveMeta {
     active_chunks: AtomicUsize,
     max_gen: AtomicU64,
     /// Per-cgroup highest generation evicted unarchived before or from this
@@ -1924,67 +1928,92 @@ struct CgroupHistArchive {
     pre_arch_floor_pub_mono_ns: AtomicU64,
 }
 
+impl CgroupHistArchiveMeta {
+    const fn new() -> Self {
+        Self {
+            active_chunks: AtomicUsize::new(0),
+            max_gen: AtomicU64::new(0),
+            cg_unarchived_max_gen: AtomicU64::new(0),
+            pre_arch_gen: AtomicU64::new(0),
+            pre_arch_prev_max: AtomicU64::new(0),
+            pre_arch_scale: AtomicU32::new(0),
+            pre_arch_pub_mono_ns: AtomicU64::new(0),
+            pre_arch_before_scale: AtomicU32::new(0),
+            pre_arch_before_pub_mono_ns: AtomicU64::new(0),
+            pre_arch_floor_gen: AtomicU64::new(0),
+            pre_arch_floor_scale: AtomicU32::new(0),
+            pre_arch_floor_pub_mono_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+struct CgroupHistArchive {
+    chunks: alloc::vec::Vec<Arc<AtomicHistChunk>>,
+    meta: Arc<CgroupHistArchiveMeta>,
+}
+
 impl CgroupHistArchive {
     #[inline]
     fn set_pre_arch_if_unset(&self, base: PreRingBaseline) {
+        let m = &self.meta;
         if base.gen != 0
             && base.scale != 0
-            && self.pre_arch_gen.load(Ordering::Relaxed) == 0
-            && self.active_chunks.load(Ordering::Relaxed) == 0
+            && m.pre_arch_gen.load(Ordering::Relaxed) == 0
+            && m.active_chunks.load(Ordering::Relaxed) == 0
         {
-            self.pre_arch_prev_max
-                .store(base.prev_max, Ordering::Relaxed);
-            self.pre_arch_scale.store(base.scale, Ordering::Relaxed);
-            self.pre_arch_pub_mono_ns
+            m.pre_arch_prev_max.store(base.prev_max, Ordering::Relaxed);
+            m.pre_arch_scale.store(base.scale, Ordering::Relaxed);
+            m.pre_arch_pub_mono_ns
                 .store(base.pub_mono_ns, Ordering::Relaxed);
-            self.pre_arch_before_scale
+            m.pre_arch_before_scale
                 .store(base.before_scale, Ordering::Relaxed);
-            self.pre_arch_before_pub_mono_ns
+            m.pre_arch_before_pub_mono_ns
                 .store(base.before_pub_mono_ns, Ordering::Relaxed);
-            self.pre_arch_floor_gen
+            m.pre_arch_floor_gen
                 .store(base.floor_gen, Ordering::Relaxed);
-            self.pre_arch_floor_scale
+            m.pre_arch_floor_scale
                 .store(base.floor_scale, Ordering::Relaxed);
-            self.pre_arch_floor_pub_mono_ns
+            m.pre_arch_floor_pub_mono_ns
                 .store(base.floor_pub_mono_ns, Ordering::Relaxed);
-            self.pre_arch_gen.store(base.gen, Ordering::Relaxed);
-            let cur_unarch = self.cg_unarchived_max_gen.load(Ordering::Relaxed);
+            m.pre_arch_gen.store(base.gen, Ordering::Relaxed);
+            let cur_unarch = m.cg_unarchived_max_gen.load(Ordering::Relaxed);
             if base.gen > cur_unarch {
-                self.cg_unarchived_max_gen
-                    .store(base.gen, Ordering::Relaxed);
+                m.cg_unarchived_max_gen.store(base.gen, Ordering::Relaxed);
             }
         }
     }
 
     #[inline]
     fn pre_arch_baseline(&self) -> PreRingBaseline {
-        let gen = self.pre_arch_gen.load(Ordering::Relaxed);
+        let m = &self.meta;
+        let gen = m.pre_arch_gen.load(Ordering::Relaxed);
         if gen == 0 {
             return PreRingBaseline::default();
         }
         PreRingBaseline {
             gen,
-            prev_max: self.pre_arch_prev_max.load(Ordering::Relaxed),
-            scale: self.pre_arch_scale.load(Ordering::Relaxed),
-            pub_mono_ns: self.pre_arch_pub_mono_ns.load(Ordering::Relaxed),
-            before_scale: self.pre_arch_before_scale.load(Ordering::Relaxed),
-            before_pub_mono_ns: self.pre_arch_before_pub_mono_ns.load(Ordering::Relaxed),
-            floor_gen: self.pre_arch_floor_gen.load(Ordering::Relaxed),
-            floor_scale: self.pre_arch_floor_scale.load(Ordering::Relaxed),
-            floor_pub_mono_ns: self.pre_arch_floor_pub_mono_ns.load(Ordering::Relaxed),
+            prev_max: m.pre_arch_prev_max.load(Ordering::Relaxed),
+            scale: m.pre_arch_scale.load(Ordering::Relaxed),
+            pub_mono_ns: m.pre_arch_pub_mono_ns.load(Ordering::Relaxed),
+            before_scale: m.pre_arch_before_scale.load(Ordering::Relaxed),
+            before_pub_mono_ns: m.pre_arch_before_pub_mono_ns.load(Ordering::Relaxed),
+            floor_gen: m.pre_arch_floor_gen.load(Ordering::Relaxed),
+            floor_scale: m.pre_arch_floor_scale.load(Ordering::Relaxed),
+            floor_pub_mono_ns: m.pre_arch_floor_pub_mono_ns.load(Ordering::Relaxed),
         }
     }
 
     #[inline]
     fn lookup_scale_at_gen(&self, target_gen: u64) -> Option<u64> {
-        let pre_g = self.pre_arch_gen.load(Ordering::Relaxed);
+        let m = &self.meta;
+        let pre_g = m.pre_arch_gen.load(Ordering::Relaxed);
         if pre_g == target_gen {
-            let s = self.pre_arch_scale.load(Ordering::Relaxed);
+            let s = m.pre_arch_scale.load(Ordering::Relaxed);
             if s != 0 {
                 return Some(s as u64);
             }
         }
-        let active_n = self.active_chunks.load(Ordering::Relaxed);
+        let active_n = m.active_chunks.load(Ordering::Relaxed);
         if active_n == 0 {
             return None;
         }
@@ -2005,7 +2034,7 @@ impl CgroupHistArchive {
 
     #[inline]
     fn total_free_tail_slots(&self) -> usize {
-        let active = self.active_chunks.load(Ordering::Relaxed);
+        let active = self.meta.active_chunks.load(Ordering::Relaxed);
         let active_tail = if active > 0 {
             HIST_ARCHIVE_CHUNK_CAP
                 .saturating_sub(self.chunks[active - 1].len.load(Ordering::Relaxed))
@@ -2018,7 +2047,8 @@ impl CgroupHistArchive {
 
     #[inline]
     fn push_prereserved(&self, entry: ArchivedWeightTransition) -> bool {
-        let mut active = self.active_chunks.load(Ordering::Relaxed);
+        let m = &self.meta;
+        let mut active = m.active_chunks.load(Ordering::Relaxed);
         if active > 0 {
             if self.chunks[active - 1]
                 .last_gen()
@@ -2033,15 +2063,15 @@ impl CgroupHistArchive {
             if active < self.chunks.len() {
                 self.chunks[active].len.store(0, Ordering::Relaxed);
                 active += 1;
-                self.active_chunks.store(active, Ordering::Relaxed);
+                m.active_chunks.store(active, Ordering::Relaxed);
             } else {
                 return false;
             }
         }
         if active > 0 && self.chunks[active - 1].push(entry) {
-            let cur_max = self.max_gen.load(Ordering::Relaxed);
+            let cur_max = m.max_gen.load(Ordering::Relaxed);
             if entry.gen > cur_max {
-                self.max_gen.store(entry.gen, Ordering::Relaxed);
+                m.max_gen.store(entry.gen, Ordering::Relaxed);
             }
             return true;
         }
@@ -2097,11 +2127,13 @@ impl WeightHistEvictedArchive {
             }
             let cur_unarch = self.by_cg[idx]
                 .1
+                .meta
                 .cg_unarchived_max_gen
                 .load(Ordering::Relaxed);
             if entry.gen > cur_unarch {
                 self.by_cg[idx]
                     .1
+                    .meta
                     .cg_unarchived_max_gen
                     .store(entry.gen, Ordering::Relaxed);
             }
@@ -2145,13 +2177,13 @@ fn note_unarchived_cg_hist_eviction(cgroup_id: CgroupId, gen: u64) {
     without_irqs_cgroup(|| {
         let arch = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
         if let Ok(idx) = arch.by_cg.binary_search_by_key(&cgroup_id, |&(id, _)| id) {
-            let cg = &arch.by_cg[idx].1;
-            cg.active_chunks.store(0, Ordering::Relaxed);
-            cg.max_gen.store(0, Ordering::Relaxed);
-            cg.pre_arch_gen.store(0, Ordering::Relaxed);
-            let cur_unarch = cg.cg_unarchived_max_gen.load(Ordering::Relaxed);
+            let m = &arch.by_cg[idx].1.meta;
+            m.active_chunks.store(0, Ordering::Relaxed);
+            m.max_gen.store(0, Ordering::Relaxed);
+            m.pre_arch_gen.store(0, Ordering::Relaxed);
+            let cur_unarch = m.cg_unarchived_max_gen.load(Ordering::Relaxed);
             if gen > cur_unarch {
-                cg.cg_unarchived_max_gen.store(gen, Ordering::Relaxed);
+                m.cg_unarchived_max_gen.store(gen, Ordering::Relaxed);
             }
         }
     });
@@ -2403,6 +2435,13 @@ fn sync_archive_epochs_provision_locked() {
 fn pre_reserve_hist_archive_batch_provision_locked(
     reqs: &[(CgroupId, usize)],
 ) -> Result<(), CgroupError> {
+    pre_reserve_hist_archive_batch_provision_locked_with_hook(reqs, || {})
+}
+
+fn pre_reserve_hist_archive_batch_provision_locked_with_hook(
+    reqs: &[(CgroupId, usize)],
+    on_before_swap: impl FnOnce(),
+) -> Result<(), CgroupError> {
     if reqs.is_empty() {
         return Ok(());
     }
@@ -2501,36 +2540,12 @@ fn pre_reserve_hist_archive_batch_provision_locked(
                     chunks.push(AtomicHistChunk::try_new()?);
                 }
                 check_weight_archive_alloc_allowed()?;
+                // Share the live `Arc<CgroupHistArchiveMeta>` across directory
+                // growth so concurrent `note_unarchived_cg_hist_eviction` /
+                // `push_prereserved` updates can NEVER be overwritten (`B40-01`).
                 let replacement = Arc::try_new(CgroupHistArchive {
                     chunks,
-                    active_chunks: AtomicUsize::new(existing.active_chunks.load(Ordering::Relaxed)),
-                    max_gen: AtomicU64::new(existing.max_gen.load(Ordering::Relaxed)),
-                    cg_unarchived_max_gen: AtomicU64::new(
-                        existing.cg_unarchived_max_gen.load(Ordering::Relaxed),
-                    ),
-                    pre_arch_gen: AtomicU64::new(existing.pre_arch_gen.load(Ordering::Relaxed)),
-                    pre_arch_prev_max: AtomicU64::new(
-                        existing.pre_arch_prev_max.load(Ordering::Relaxed),
-                    ),
-                    pre_arch_scale: AtomicU32::new(existing.pre_arch_scale.load(Ordering::Relaxed)),
-                    pre_arch_pub_mono_ns: AtomicU64::new(
-                        existing.pre_arch_pub_mono_ns.load(Ordering::Relaxed),
-                    ),
-                    pre_arch_before_scale: AtomicU32::new(
-                        existing.pre_arch_before_scale.load(Ordering::Relaxed),
-                    ),
-                    pre_arch_before_pub_mono_ns: AtomicU64::new(
-                        existing.pre_arch_before_pub_mono_ns.load(Ordering::Relaxed),
-                    ),
-                    pre_arch_floor_gen: AtomicU64::new(
-                        existing.pre_arch_floor_gen.load(Ordering::Relaxed),
-                    ),
-                    pre_arch_floor_scale: AtomicU32::new(
-                        existing.pre_arch_floor_scale.load(Ordering::Relaxed),
-                    ),
-                    pre_arch_floor_pub_mono_ns: AtomicU64::new(
-                        existing.pre_arch_floor_pub_mono_ns.load(Ordering::Relaxed),
-                    ),
+                    meta: Arc::clone(&existing.meta),
                 })
                 .map_err(|_| CgroupError::OutOfMemory)?;
                 new_by_cg[idx].1 = replacement;
@@ -2545,26 +2560,17 @@ fn pre_reserve_hist_archive_batch_provision_locked(
                     chunks.push(AtomicHistChunk::try_new()?);
                 }
                 check_weight_archive_alloc_allowed()?;
-                let entry = Arc::try_new(CgroupHistArchive {
-                    chunks,
-                    active_chunks: AtomicUsize::new(0),
-                    max_gen: AtomicU64::new(0),
-                    cg_unarchived_max_gen: AtomicU64::new(0),
-                    pre_arch_gen: AtomicU64::new(0),
-                    pre_arch_prev_max: AtomicU64::new(0),
-                    pre_arch_scale: AtomicU32::new(0),
-                    pre_arch_pub_mono_ns: AtomicU64::new(0),
-                    pre_arch_before_scale: AtomicU32::new(0),
-                    pre_arch_before_pub_mono_ns: AtomicU64::new(0),
-                    pre_arch_floor_gen: AtomicU64::new(0),
-                    pre_arch_floor_scale: AtomicU32::new(0),
-                    pre_arch_floor_pub_mono_ns: AtomicU64::new(0),
-                })
-                .map_err(|_| CgroupError::OutOfMemory)?;
+                let meta = Arc::try_new(CgroupHistArchiveMeta::new())
+                    .map_err(|_| CgroupError::OutOfMemory)?;
+                check_weight_archive_alloc_allowed()?;
+                let entry = Arc::try_new(CgroupHistArchive { chunks, meta })
+                    .map_err(|_| CgroupError::OutOfMemory)?;
                 new_by_cg.insert(ins_pos, (cid, entry));
             }
         }
     }
+
+    on_before_swap();
 
     // Install replacement directory with a SINGLE O(1) `core::mem::swap` under
     // `without_irqs_cgroup`, dropping the old directory with IRQs ENABLED!
@@ -2597,7 +2603,7 @@ fn discard_empty_hist_archive_entry_process_ctx(cgroup_id: CgroupId) {
             .by_cg
             .binary_search_by_key(&cgroup_id, |&(id, _)| id)
             .ok()
-            .is_some_and(|idx| arch.by_cg[idx].1.active_chunks.load(Ordering::Relaxed) == 0);
+            .is_some_and(|idx| arch.by_cg[idx].1.meta.active_chunks.load(Ordering::Relaxed) == 0);
         (ok, arch.epoch, arch.by_cg.len())
     });
     if !should_remove {
@@ -2640,7 +2646,9 @@ fn discard_empty_hist_archive_entry_process_ctx(cgroup_id: CgroupId) {
                 .by_cg
                 .binary_search_by_key(&cgroup_id, |&(id, _)| id)
                 .ok()
-                .is_some_and(|idx| arch.by_cg[idx].1.active_chunks.load(Ordering::Relaxed) == 0);
+                .is_some_and(|idx| {
+                    arch.by_cg[idx].1.meta.active_chunks.load(Ordering::Relaxed) == 0
+                });
         if still_sole_empty {
             core::mem::replace(&mut arch.by_cg, new_by_cg)
         } else {
@@ -2880,7 +2888,7 @@ fn prune_non_clamped_archives_provision_locked_with_hook(on_after_pass1: impl Fn
             let arch = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
             let end = existing_len.min(scan_off + 16).min(arch.by_cg.len());
             for (dst, &(id, ref cg)) in batch.iter_mut().zip(arch.by_cg[scan_off..end].iter()) {
-                *dst = (id, cg.max_gen.load(Ordering::Relaxed));
+                *dst = (id, cg.meta.max_gen.load(Ordering::Relaxed));
                 taken += 1;
             }
         });
@@ -2937,13 +2945,13 @@ fn prune_non_clamped_archives_provision_locked_with_hook(on_after_pass1: impl Fn
                         drop(new_by_cg);
                         return;
                     }
-                    let g = cg.max_gen.load(Ordering::Relaxed);
+                    let g = cg.meta.max_gen.load(Ordering::Relaxed);
                     if g > retained_max_g {
                         retained_max_g = g;
                     }
                     new_by_cg.push((cid, cg));
                 } else {
-                    let cg_max = cg.max_gen.load(Ordering::Relaxed);
+                    let cg_max = cg.meta.max_gen.load(Ordering::Relaxed);
                     if cg_max > dropped_max_g {
                         dropped_max_g = cg_max;
                     }
@@ -2974,17 +2982,57 @@ fn prune_non_clamped_archives_provision_locked_with_hook(on_after_pass1: impl Fn
 
 #[cfg(test)]
 pub fn hist_archive_entry_count_for_test() -> usize {
-    without_irqs_cgroup(|| WEIGHT_HIST_EVICTED_ARCHIVE.lock().by_cg.len())
+    without_irqs_cgroup(|| {
+        let arch = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
+        if arch.epoch != archive_state_epoch(WEIGHT_ARCHIVE_STATE.load(Ordering::Acquire)) {
+            return 0;
+        }
+        arch.by_cg.len()
+    })
 }
 
 #[cfg(test)]
 pub fn hist_archive_has_active_for_test(cgroup_id: CgroupId) -> bool {
     without_irqs_cgroup(|| {
         let arch = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
+        if arch.epoch != archive_state_epoch(WEIGHT_ARCHIVE_STATE.load(Ordering::Acquire)) {
+            return false;
+        }
         arch.by_cg
             .binary_search_by_key(&cgroup_id, |&(id, _)| id)
             .ok()
-            .is_some_and(|idx| arch.by_cg[idx].1.active_chunks.load(Ordering::Relaxed) > 0)
+            .is_some_and(|idx| arch.by_cg[idx].1.meta.active_chunks.load(Ordering::Relaxed) > 0)
+    })
+}
+
+#[cfg(test)]
+pub fn test_pre_reserve_hist_archive_concurrent_unarchived_eviction_for_test(
+    cgroup_id: CgroupId,
+    evicted_gen: u64,
+    grow_slots: usize,
+) -> (usize, u64) {
+    let _prov = WEIGHT_ARCHIVE_PROVISION_LOCK.lock();
+    let mut hook_ran = false;
+    let res = pre_reserve_hist_archive_batch_provision_locked_with_hook(
+        &[(cgroup_id, grow_slots)],
+        || {
+            hook_ran = true;
+            note_unarchived_cg_hist_eviction(cgroup_id, evicted_gen);
+        },
+    );
+    assert!(res.is_ok(), "B40-01 pre-reserve growth must succeed");
+    assert!(hook_ran, "B40-01 growth swap hook must execute");
+    without_irqs_cgroup(|| {
+        let arch = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
+        let idx = arch
+            .by_cg
+            .binary_search_by_key(&cgroup_id, |&(id, _)| id)
+            .expect("B40-01 cgroup entry must exist after growth");
+        let meta = &arch.by_cg[idx].1.meta;
+        (
+            meta.active_chunks.load(Ordering::Relaxed),
+            meta.cg_unarchived_max_gen.load(Ordering::Relaxed),
+        )
     })
 }
 
@@ -3002,6 +3050,7 @@ pub fn with_weight_archive_reservation_pin_for_test<R>(f: impl FnOnce() -> R) ->
 #[cfg(test)]
 pub fn prune_non_clamped_archives_with_pass2_odd_seq_for_test() {
     extern crate std;
+    let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
     let _prov = WEIGHT_ARCHIVE_PROVISION_LOCK.lock();
     struct Pass2OddGuard(Option<u64>);
     impl Drop for Pass2OddGuard {
@@ -3022,27 +3071,57 @@ pub fn prune_non_clamped_archives_with_pass2_odd_seq_for_test() {
 }
 
 #[cfg(test)]
-pub fn with_brief_hist_archive_lock_contention_for_test<R>(
-    hold_ms: u64,
-    f: impl FnOnce() -> R,
-) -> R {
+pub fn with_hist_archive_lock_held_until_blocking_fold_for_test<R>(f: impl FnOnce() -> R) -> R {
     extern crate std;
+    let stop = Arc::new(AtomicBool::new(false));
+    struct JoinGuardArch(Option<std::thread::JoinHandle<()>>, Arc<AtomicBool>);
+    impl JoinGuardArch {
+        fn join_checked(mut self) {
+            self.1.store(true, Ordering::Release);
+            if let Some(h) = self.0.take() {
+                h.join().expect("bg hist archive locker must not panic");
+            }
+        }
+    }
+    impl Drop for JoinGuardArch {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Release);
+            if let Some(h) = self.0.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let before = crate::sched_policy::pub_exhaust_blocking_fold_entered_count();
     let (tx, rx) = std::sync::mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let _guard = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
-        let _ = tx.send(());
-        std::thread::sleep(std::time::Duration::from_millis(hold_ms));
-    });
+    let stop_bg = Arc::clone(&stop);
+    let guard = JoinGuardArch(
+        Some(std::thread::spawn(move || {
+            let _lock = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
+            let _ = tx.send(());
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while crate::sched_policy::pub_exhaust_blocking_fold_entered_count() == before
+                && !stop_bg.load(Ordering::Acquire)
+            {
+                if std::time::Instant::now() >= dl {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            for _ in 0..256 {
+                core::hint::spin_loop();
+            }
+        })),
+        stop,
+    );
     rx.recv_timeout(std::time::Duration::from_secs(5))
         .expect("bg hist archive locker ready");
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    handle
-        .join()
-        .expect("bg hist archive locker must not panic");
-    match res {
-        Ok(v) => v,
-        Err(p) => std::panic::resume_unwind(p),
-    }
+    let res = f();
+    guard.join_checked();
+    assert!(
+        crate::sched_policy::pub_exhaust_blocking_fold_entered_count() > before,
+        "foreground exhausted publisher accounting must deterministically enter blocking fold while archive lock is held (A40-04 / B40-05 / C40-M1)"
+    );
+    res
 }
 
 /// Reclaim backing storage from cleared/stale archives in process context (IRQs
@@ -3575,6 +3654,24 @@ pub fn try_weight_gen_staged_pub_info(gen: u64) -> Result<Option<(u64, u64, bool
 pub fn try_weight_gen_committed_or_archived_pub_info(
     gen: u64,
 ) -> Result<Option<(u64, u64, bool)>, ()> {
+    try_weight_gen_committed_or_archived_pub_info_inner(gen, false)
+}
+
+/// Blocking-leaf-archive variant of
+/// [`try_weight_gen_committed_or_archived_pub_info`] for non-spinning
+/// publisher-context exhausted-pool FIFO draining (`A40-01 / B40-02`).
+#[inline]
+pub fn try_weight_gen_committed_or_archived_pub_info_blocking(
+    gen: u64,
+) -> Result<Option<(u64, u64, bool)>, ()> {
+    try_weight_gen_committed_or_archived_pub_info_inner(gen, true)
+}
+
+#[inline]
+fn try_weight_gen_committed_or_archived_pub_info_inner(
+    gen: u64,
+    block_on_arch: bool,
+) -> Result<Option<(u64, u64, bool)>, ()> {
     if let Some(info) = read_weight_gen_pub_info_checked(gen)? {
         return Ok(Some(info));
     }
@@ -3582,7 +3679,11 @@ pub fn try_weight_gen_committed_or_archived_pub_info(
         return Ok(None);
     }
     without_irqs_cgroup(|| {
-        let Some(arch) = WEIGHT_PUB_MONO_EVICTED_ARCHIVE.try_lock() else {
+        let arch = if block_on_arch {
+            WEIGHT_PUB_MONO_EVICTED_ARCHIVE.lock()
+        } else if let Some(g) = WEIGHT_PUB_MONO_EVICTED_ARCHIVE.try_lock() {
+            g
+        } else {
             return Err(());
         };
         if arch.epoch != archive_state_epoch(WEIGHT_ARCHIVE_STATE.load(Ordering::Acquire)) {
@@ -4779,13 +4880,13 @@ fn collect_archived_weight_transitions_paged(
             return Ok((false, false, PreRingBaseline::default()));
         };
         let cg_arch = &arch.by_cg[cg_idx].1;
-        let active_n = cg_arch.active_chunks.load(Ordering::Relaxed);
+        let active_n = cg_arch.meta.active_chunks.load(Ordering::Relaxed);
         if active_n == 0 {
             return Ok((false, false, PreRingBaseline::default()));
         }
         let pre_arch = cg_arch.pre_arch_baseline();
         let active_chunks = &cg_arch.chunks[..active_n];
-        let cg_unarch = cg_arch.cg_unarchived_max_gen.load(Ordering::Relaxed);
+        let cg_unarch = cg_arch.meta.cg_unarchived_max_gen.load(Ordering::Relaxed);
         let mut arch_complete = arch.dropped_max_gen <= after_gen && cg_unarch <= after_gen;
         let mut full = false;
         let mut emitted_pre_arch = false;
@@ -5532,6 +5633,23 @@ pub fn weight_transition_scale_at_gen_or_archived(
     cgroup_id: CgroupId,
     target_gen: u64,
 ) -> Result<Option<u64>, ()> {
+    weight_transition_scale_at_gen_or_archived_inner(cgroup_id, target_gen, false)
+}
+
+/// Blocking-leaf-archive variant of [`weight_transition_scale_at_gen_or_archived`]
+/// for non-spinning publisher-context exhausted-pool FIFO draining (`A40-01 / B40-02`).
+pub fn weight_transition_scale_at_gen_or_archived_blocking(
+    cgroup_id: CgroupId,
+    target_gen: u64,
+) -> Result<Option<u64>, ()> {
+    weight_transition_scale_at_gen_or_archived_inner(cgroup_id, target_gen, true)
+}
+
+fn weight_transition_scale_at_gen_or_archived_inner(
+    cgroup_id: CgroupId,
+    target_gen: u64,
+    block_on_arch: bool,
+) -> Result<Option<u64>, ()> {
     if let Some(scale) = weight_transition_scale_at_gen(cgroup_id, target_gen)? {
         return Ok(Some(scale));
     }
@@ -5542,7 +5660,11 @@ pub fn weight_transition_scale_at_gen_or_archived(
         return Ok(None);
     }
     without_irqs_cgroup(|| {
-        let Some(arch) = WEIGHT_HIST_EVICTED_ARCHIVE.try_lock() else {
+        let arch = if block_on_arch {
+            WEIGHT_HIST_EVICTED_ARCHIVE.lock()
+        } else if let Some(g) = WEIGHT_HIST_EVICTED_ARCHIVE.try_lock() {
+            g
+        } else {
             return Err(());
         };
         if arch.epoch != archive_state_epoch(WEIGHT_ARCHIVE_STATE.load(Ordering::Acquire)) {
