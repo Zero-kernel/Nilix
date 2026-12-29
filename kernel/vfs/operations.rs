@@ -46094,6 +46094,7 @@ mod tests {
     struct LifecycleCountingFs {
         inner: Arc<RamFs>,
         sync_calls: Arc<core::sync::atomic::AtomicUsize>,
+        sync_result: Result<(), FsError>,
         shutdown_calls: Arc<core::sync::atomic::AtomicUsize>,
         fail_next_shutdown: Arc<core::sync::atomic::AtomicBool>,
         allow_overlay_upper: bool,
@@ -46117,6 +46118,7 @@ mod tests {
             let fs = Arc::try_new(Self {
                 inner: RamFs::try_new().expect("ramfs"),
                 sync_calls: Arc::clone(&sync_calls),
+                sync_result: Ok(()),
                 shutdown_calls: Arc::clone(&shutdown_calls),
                 fail_next_shutdown: Arc::clone(&fail_next_shutdown),
                 allow_overlay_upper,
@@ -46200,7 +46202,7 @@ mod tests {
         fn sync(&self) -> Result<(), FsError> {
             // lint-fetch-add: allow
             self.sync_calls.fetch_add(1, Ordering::AcqRel);
-            Ok(())
+            self.sync_result
         }
 
         fn shutdown_sync(&self) -> Result<(), FsError> {
@@ -46214,6 +46216,120 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn syncfs_follows_the_pinned_owner_while_sync_visits_each_visible_filesystem_once() {
+        use kernel_core::process::{
+            insert_process_for_test, remove_process_for_test, reserve_test_pids, set_current_pid,
+            Process, ProcessArc, ProcessNameSnapshot,
+        };
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        let ns = &ROOT_MNT_NAMESPACE;
+        let (good, good_calls, shutdowns, _) = LifecycleCountingFs::try_new(false, None);
+        let (mut bad, bad_calls, _, _) = LifecycleCountingFs::try_new(false, None);
+        Arc::get_mut(&mut bad).unwrap().sync_result = Err(FsError::Io);
+        for (name, fs) in [("/good", &good), ("/alias", &good), ("/bad", &bad)] {
+            vfs.create_trusted(name, FileMode::directory(0o755))
+                .unwrap();
+            vfs.mount_in_namespace(ns, name, fs.clone()).unwrap();
+        }
+        let counts = || {
+            (
+                good_calls.load(Ordering::Acquire),
+                bad_calls.load(Ordering::Acquire),
+            )
+        };
+
+        struct Caller {
+            pid: usize,
+            previous: Option<usize>,
+            process: ProcessArc,
+        }
+        impl Drop for Caller {
+            fn drop(&mut self) {
+                set_current_pid(self.previous);
+                remove_process_for_test(self.pid, &self.process);
+            }
+        }
+        let [pid] = reserve_test_pids();
+        let caller = Caller {
+            pid,
+            previous: kernel_core::current_pid(),
+            process: Process::try_new_pcb(
+                pid,
+                0,
+                ProcessNameSnapshot::from_parts("syncfs", ""),
+                10,
+            )
+            .unwrap(),
+        };
+        insert_process_for_test(pid, Arc::clone(&caller.process));
+        set_current_pid(Some(pid));
+        let install = |path, flags| {
+            let desc = vfs.open_trusted(path, OpenFlags::new(flags), 0).unwrap();
+            caller.process.lock().allocate_fd(desc).unwrap()
+        };
+        let good_fd = install("/good", OpenFlags::O_RDONLY);
+        let alias_fd = install("/alias", OpenFlags::O_RDONLY);
+        let bad_fd = install("/bad", OpenFlags::O_RDONLY);
+        let memory_fd = install("/", OpenFlags::O_RDONLY);
+        let path_fd = install("/good", OpenFlags::O_PATH);
+
+        let context = kernel_core::syscall::FsContextFile::try_new("tmpfs", None).unwrap();
+        let anonymous = FileDescriptor::try_new(context, HeapClass::CoreProcess).unwrap();
+        let anonymous_fd = caller.process.lock().allocate_fd(anonymous).unwrap();
+        assert_eq!(vfs_syncfs_callback(anonymous_fd), Ok(()));
+        assert_eq!(vfs_fsync_callback(anonymous_fd), Err(SyscallError::EINVAL));
+        assert_eq!(
+            vfs_fdatasync_callback(anonymous_fd),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            vfs_sync_file_range_callback(anonymous_fd, 0, 0, 0),
+            Err(SyscallError::ESPIPE)
+        );
+        assert_eq!(vfs_syncfs_callback(-1), Err(SyscallError::EBADF));
+        assert_eq!(vfs_syncfs_callback(i32::MAX), Err(SyscallError::EBADF));
+        assert_eq!(vfs_syncfs_callback(path_fd), Err(SyscallError::EBADF));
+        assert_eq!(vfs_syncfs_callback(memory_fd), Ok(()));
+        assert_eq!(counts(), (0, 0));
+        assert_eq!(vfs_syncfs_callback(good_fd), Ok(()));
+        assert_eq!(counts(), (1, 0));
+        assert_eq!(vfs_syncfs_callback(alias_fd), Ok(()));
+        assert_eq!(counts(), (2, 0));
+        assert_eq!(vfs_syncfs_callback(bad_fd), Err(SyscallError::EIO));
+        assert_eq!(counts(), (2, 1));
+
+        assert_eq!(sync_visible_filesystems(&vfs, ns), Err(SyscallError::EIO));
+        assert_eq!(counts(), (3, 2));
+
+        // Hide both aliases and reuse the original path for the failing mount.
+        // The open description must still reach the detached filesystem.
+        const MNT_DETACH: u32 = 2;
+        for name in ["/alias", "/good"] {
+            vfs.umount2_syscall_with_context(
+                name,
+                MNT_DETACH,
+                true,
+                Some(context_at(&vfs, "/", "/", 0)),
+            )
+            .unwrap();
+        }
+        vfs.mount_in_namespace(ns, "/good", bad).unwrap();
+        assert_eq!(vfs_syncfs_callback(alias_fd), Ok(()));
+        assert_eq!(counts(), (4, 2));
+        assert_eq!(shutdowns.load(Ordering::Acquire), 0);
+        assert_eq!(sync_visible_filesystems(&vfs, ns), Err(SyscallError::EIO));
+        assert_eq!(counts(), (4, 3));
+        for fd in [good_fd, alias_fd, bad_fd, memory_fd, path_fd, anonymous_fd] {
+            let closed = caller.process.lock().remove_fd(fd).unwrap();
+            drop(closed);
+        }
+        assert_eq!(vfs_syncfs_callback(alias_fd), Err(SyscallError::EBADF));
+        assert_eq!(counts(), (4, 3));
     }
 
     #[test]

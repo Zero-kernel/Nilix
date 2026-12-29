@@ -7195,43 +7195,15 @@ pub(super) fn sys_syncfs(fd: i32) -> SyscallResult {
     if fd < 0 {
         return Err(SyscallError::EBADF);
     }
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let step = crate::process::with_process_ref(pid, |process| {
-        let proc = process.lock();
-        let Some(desc) = proc.get_fd(fd) else {
-            return Err(SyscallError::EBADF);
-        };
-        // Memory-backed filesystems (RamFS/TmpFS/memfd) require no disk flush.
-        Ok(matches!(desc.try_fsync_fast(), Some(Ok(()))))
-    })
-    .ok_or(SyscallError::ESRCH)??;
-    if step {
-        return Ok(0);
-    }
-    (durability_callbacks()?.sync)()?;
+    // The callback resolves and pins the open description in one fd lookup.
+    (durability_callbacks()?.syncfs)(fd)?;
     Ok(0)
 }
 
-/// Fast-leaf `syncfs(fd)` (306) for memory-backed filesystems using `files_ptr`.
+/// The same volatile no-op and O_PATH checks apply to fsync and syncfs.
 #[inline(never)]
 pub(super) fn sys_syncfs_fast_on_cpu(files_ptr: usize, fd: i32) -> Option<SyscallResult> {
-    if fd < 0 {
-        return Some(Err(SyscallError::EBADF));
-    }
-    if files_ptr == 0 {
-        return None;
-    }
-    unsafe {
-        crate::process::with_files_ptr_locked(files_ptr, |files| {
-            let Some(desc) = files.get_fd_direct(fd) else {
-                return Some(Err(SyscallError::EBADF));
-            };
-            match desc.try_fsync_fast() {
-                Some(Ok(())) => Some(Ok(0)),
-                _ => None,
-            }
-        })
-    }
+    sys_fsync_fast_on_cpu(files_ptr, fd)
 }
 
 /// Fast-leaf `fadvise64(fd, offset, len, advice)` (221) using `files_ptr`.
@@ -11628,6 +11600,25 @@ pub(super) fn sys_getcwd_fast(buf: *mut u8, size: usize) -> Option<SyscallResult
 #[cfg(test)]
 mod vfs_abi_tests {
     use super::*;
+
+    #[test]
+    fn syncfs_dispatches_the_fd_only_to_the_filesystem_callback() {
+        register_vfs_durability_callbacks(
+            |_| Err(SyscallError::ENOSYS),
+            |_| Err(SyscallError::ENOSYS),
+            || Err(SyscallError::EIO),
+            |fd| match fd {
+                41 => Ok(()),
+                42 => Err(SyscallError::ENOSPC),
+                _ => Err(SyscallError::EBADF),
+            },
+            |_, _, _, _| Err(SyscallError::ENOSYS),
+        );
+        assert_eq!(sys_syncfs(-1), Err(SyscallError::EBADF));
+        assert_eq!(sys_syncfs(41), Ok(0));
+        assert_eq!(sys_syncfs(42), Err(SyscallError::ENOSPC));
+        assert_eq!(sys_sync(), Err(SyscallError::EIO));
+    }
 
     #[derive(Clone)]
     struct WriteProbe {
