@@ -3703,6 +3703,15 @@ pub(crate) fn weight_gen_next(g: u64) -> u64 {
 }
 
 #[inline]
+pub(crate) fn weight_gen_prev(g: u64) -> u64 {
+    match g {
+        0 => 0,
+        1 => u64::MAX,
+        n => n - 1,
+    }
+}
+
+#[inline]
 pub(crate) fn weight_gen_is_newer(g_new: u64, g_old: u64) -> bool {
     g_new != 0 && (g_old == 0 || (g_new.wrapping_sub(g_old) as i64) > 0)
 }
@@ -4367,7 +4376,7 @@ impl CgroupHistArchive {
                 .store(base.floor_pub_mono_ns, Ordering::Relaxed);
             m.pre_arch_gen.store(base.gen, Ordering::Relaxed);
             let cur_unarch = m.cg_unarchived_max_gen.load(Ordering::Relaxed);
-            if base.gen > cur_unarch {
+            if weight_gen_is_newer(base.gen, cur_unarch) {
                 m.cg_unarchived_max_gen.store(base.gen, Ordering::Relaxed);
             }
         }
@@ -4395,6 +4404,9 @@ impl CgroupHistArchive {
 
     #[inline]
     fn lookup_scale_at_gen(&self, target_gen: u64) -> Option<u64> {
+        if target_gen == 0 {
+            return None;
+        }
         let m = &self.meta;
         let pre_g = m.pre_arch_gen.load(Ordering::Relaxed);
         if pre_g == target_gen {
@@ -4408,10 +4420,12 @@ impl CgroupHistArchive {
             return None;
         }
         let active_chunks = &self.chunks[..active_n];
-        let chunk_idx =
-            active_chunks.partition_point(|c| c.last_gen().is_some_and(|g| g < target_gen));
+        let chunk_idx = active_chunks.partition_point(|c| {
+            c.last_gen()
+                .is_some_and(|g| weight_gen_is_newer(target_gen, g))
+        });
         let ch = active_chunks.get(chunk_idx)?;
-        let pos = ch.first_pos_after(target_gen.saturating_sub(1));
+        let pos = ch.first_pos_after(weight_gen_prev(target_gen));
         let ch_len = ch.len.load(Ordering::Relaxed);
         if pos < ch_len && ch.entries[pos].gen.load(Ordering::Relaxed) == target_gen {
             let s = ch.entries[pos].new_scale.load(Ordering::Relaxed);
@@ -4442,7 +4456,7 @@ impl CgroupHistArchive {
         if active > 0 {
             if self.chunks[active - 1]
                 .last_gen()
-                .is_some_and(|prev| entry.gen <= prev)
+                .is_some_and(|prev| weight_gen_is_newer_or_eq(prev, entry.gen))
             {
                 return true;
             }
@@ -4460,7 +4474,7 @@ impl CgroupHistArchive {
         }
         if active > 0 && self.chunks[active - 1].push(entry) {
             let cur_max = m.max_gen.load(Ordering::Relaxed);
-            if entry.gen > cur_max {
+            if weight_gen_is_newer(entry.gen, cur_max) {
                 m.max_gen.store(entry.gen, Ordering::Relaxed);
             }
             return true;
@@ -4504,13 +4518,13 @@ impl WeightHistEvictedArchive {
                 self.by_cg[idx].1.set_pre_arch_if_unset(base);
             }
             if self.by_cg[idx].1.push_prereserved(entry) {
-                if entry.gen > self.max_gen {
+                if weight_gen_is_newer(entry.gen, self.max_gen) {
                     self.max_gen = entry.gen;
                 }
                 let _ = WEIGHT_HIST_MAX_ARCHIVED_GEN_ATOMIC.fetch_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
-                    |cur| (entry.gen > cur).then_some(entry.gen),
+                    |cur| weight_gen_is_newer(entry.gen, cur).then_some(entry.gen),
                 );
                 mark_weight_archive_nonempty();
                 return;
@@ -4520,7 +4534,7 @@ impl WeightHistEvictedArchive {
                 .meta
                 .cg_unarchived_max_gen
                 .load(Ordering::Relaxed);
-            if entry.gen > cur_unarch {
+            if weight_gen_is_newer(entry.gen, cur_unarch) {
                 self.by_cg[idx]
                     .1
                     .meta
@@ -4528,7 +4542,7 @@ impl WeightHistEvictedArchive {
                     .store(entry.gen, Ordering::Relaxed);
             }
         }
-        if entry.gen > self.dropped_max_gen {
+        if weight_gen_is_newer(entry.gen, self.dropped_max_gen) {
             self.dropped_max_gen = entry.gen;
         }
         note_unarchived_weight_hist_eviction(entry.gen);
@@ -4548,7 +4562,7 @@ fn note_unarchived_weight_hist_eviction(gen: u64) {
     }
     let _ =
         WEIGHT_HIST_UNARCHIVED_MAX_GEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            (gen > cur).then_some(gen)
+            weight_gen_is_newer(gen, cur).then_some(gen)
         });
 }
 
@@ -4572,7 +4586,7 @@ fn note_unarchived_cg_hist_eviction(cgroup_id: CgroupId, gen: u64) {
             m.max_gen.store(0, Ordering::Relaxed);
             m.pre_arch_gen.store(0, Ordering::Relaxed);
             let cur_unarch = m.cg_unarchived_max_gen.load(Ordering::Relaxed);
-            if gen > cur_unarch {
+            if weight_gen_is_newer(gen, cur_unarch) {
                 m.cg_unarchived_max_gen.store(gen, Ordering::Relaxed);
             }
         }
@@ -4645,9 +4659,9 @@ impl AtomicPubMonoChunk {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let g = self.entries[mid].gen.load(Ordering::Relaxed);
-            if g < gen {
+            if weight_gen_is_newer(gen, g) {
                 lo = mid + 1;
-            } else if g > gen {
+            } else if weight_gen_is_newer(g, gen) {
                 hi = mid;
             } else {
                 return Some((
@@ -4694,7 +4708,7 @@ impl PubMonoBucket {
         if self.active_chunks > 0
             && self.chunks[self.active_chunks - 1]
                 .last_gen()
-                .is_some_and(|prev| entry.gen <= prev)
+                .is_some_and(|prev| weight_gen_is_newer_or_eq(prev, entry.gen))
         {
             return true;
         }
@@ -4718,11 +4732,12 @@ impl PubMonoBucket {
 
     #[inline]
     fn lookup_gen(&self, gen: u64) -> Option<(u64, u64)> {
-        if self.active_chunks == 0 {
+        if gen == 0 || self.active_chunks == 0 {
             return None;
         }
         let active = &self.chunks[..self.active_chunks];
-        let chunk_idx = active.partition_point(|c| c.last_gen().is_some_and(|g| g < gen));
+        let chunk_idx =
+            active.partition_point(|c| c.last_gen().is_some_and(|g| weight_gen_is_newer(gen, g)));
         active.get(chunk_idx)?.binary_search_gen(gen)
     }
 }
@@ -4755,7 +4770,7 @@ impl WeightPubMonoEvictedArchive {
                 return;
             }
         }
-        if entry.gen > self.dropped_max_gen {
+        if weight_gen_is_newer(entry.gen, self.dropped_max_gen) {
             self.dropped_max_gen = entry.gen;
         }
     }
@@ -6286,6 +6301,117 @@ pub fn install_future_clamp_for_test(cgroup_id: CgroupId, prev_gen: u64, prev_sc
 }
 
 #[cfg(test)]
+mod test_compact_cgroup_charge {
+    extern crate std;
+    std::thread_local! {
+        /// Thread-local compact `CgroupNode` admission charge used ONLY by the
+        /// 70-leaf subtree regression test so it fits inside 1x 256 KiB
+        /// `HeapClass::Cgroup` without mutating process-global `ADMISSION_SCALE`
+        /// (`C47-M1`). Every allocation and deallocation uses the exact same
+        /// reserved charge stored in `CGROUP_ARC_CHARGES`.
+        static ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
+    pub(super) fn is_enabled() -> bool {
+        ENABLED.with(|c| c.get())
+    }
+
+    pub(super) fn with_enabled<R>(f: impl FnOnce() -> R) -> R {
+        struct ResetGuard(bool);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                ENABLED.with(|c| c.set(self.0));
+            }
+        }
+        let prev = ENABLED.with(|c| c.replace(true));
+        let _guard = ResetGuard(prev);
+        f()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_compact_cgroup_node_charge_for_test<R>(f: impl FnOnce() -> R) -> R {
+    test_compact_cgroup_charge::with_enabled(f)
+}
+
+/// Isolated archive rollover verification across `u64::MAX - 1 -> u64::MAX -> 1 -> 2`
+/// without mutating global `CGROUP_WEIGHT_*` generation counters (`B47-03 / C47-m3`).
+#[cfg(test)]
+pub(crate) fn test_verify_weight_archive_rollover() {
+    // 1. `CgroupHistArchive`: insert across rollover spanning multiple chunks,
+    //    verify dedup/order, `lookup_scale_at_gen`, `max_gen`, and chronological
+    //    `first_pos_after` collection.
+    let hist = CgroupHistArchive {
+        chunks: alloc::vec![
+            AtomicHistChunk::try_new().expect("hist chunk 0"),
+            AtomicHistChunk::try_new().expect("hist chunk 1"),
+        ],
+        meta: Arc::try_new(CgroupHistArchiveMeta::new()).expect("hist meta"),
+    };
+    let gens = [u64::MAX - 1, u64::MAX, 1u64, 2u64];
+    for (idx, &g) in gens.iter().enumerate() {
+        assert!(hist.push_prereserved(ArchivedWeightTransition {
+            cgroup_id: 77,
+            gen: g,
+            pub_mono_ns: (idx as u64 + 1) * 1_000_000,
+            new_scale: 100 + (idx as u32 + 1) * 25,
+            pub_mono_valid: 1,
+        }));
+    }
+    // Duplicate/older generation `u64::MAX` after `2` must be ignored cleanly.
+    assert!(hist.push_prereserved(ArchivedWeightTransition {
+        cgroup_id: 77,
+        gen: u64::MAX,
+        pub_mono_ns: 9_000_000,
+        new_scale: 999,
+        pub_mono_valid: 1,
+    }));
+    assert_eq!(hist.meta.max_gen.load(Ordering::Relaxed), 2);
+    assert_eq!(hist.lookup_scale_at_gen(0), None);
+    assert_eq!(hist.lookup_scale_at_gen(u64::MAX - 1), Some(125));
+    assert_eq!(hist.lookup_scale_at_gen(u64::MAX), Some(150));
+    assert_eq!(hist.lookup_scale_at_gen(1), Some(175));
+    assert_eq!(hist.lookup_scale_at_gen(2), Some(200));
+    assert_eq!(hist.lookup_scale_at_gen(3), None);
+    let ch0 = &hist.chunks[0];
+    assert_eq!(ch0.len.load(Ordering::Relaxed), 4);
+    assert_eq!(ch0.first_pos_after(u64::MAX - 1), 1);
+    assert_eq!(ch0.first_pos_after(u64::MAX), 2);
+    assert_eq!(ch0.first_pos_after(1), 3);
+    assert_eq!(ch0.first_pos_after(2), 4);
+
+    // 2. `PubMonoBucket`: insert across rollover, verify `lookup_gen` and dedup.
+    let mut bucket = PubMonoBucket {
+        chunks: alloc::vec![
+            AtomicPubMonoChunk::try_new().expect("pm chunk 0"),
+            AtomicPubMonoChunk::try_new().expect("pm chunk 1"),
+        ],
+        active_chunks: 0,
+    };
+    let pm_gens = [u64::MAX - 256, u64::MAX, 1u64, 257u64];
+    for (idx, &g) in pm_gens.iter().enumerate() {
+        assert!(bucket.push_prereserved(ArchivedPubMono {
+            gen: g,
+            pub_mono_ns: (idx as u64 + 1) * 5_000_000,
+            pub_seq: (idx as u64 + 1) * 10,
+        }));
+    }
+    // Re-inserting older `u64::MAX` after `257` must NOT overwrite or duplicate.
+    assert!(bucket.push_prereserved(ArchivedPubMono {
+        gen: u64::MAX,
+        pub_mono_ns: 99_000_000,
+        pub_seq: 99,
+    }));
+    assert_eq!(bucket.chunks[0].len.load(Ordering::Relaxed), 4);
+    assert_eq!(bucket.lookup_gen(0), None);
+    assert_eq!(bucket.lookup_gen(u64::MAX - 256), Some((5_000_000, 10)));
+    assert_eq!(bucket.lookup_gen(u64::MAX), Some((10_000_000, 20)));
+    assert_eq!(bucket.lookup_gen(1), Some((15_000_000, 30)));
+    assert_eq!(bucket.lookup_gen(257), Some((20_000_000, 40)));
+    assert_eq!(bucket.lookup_gen(258), None);
+}
+
+#[cfg(test)]
 pub fn with_weight_hist_index_odd_seq<R>(f: impl FnOnce() -> R) -> R {
     let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
     with_weight_hist_index_odd_seq_already_locked(f)
@@ -6938,7 +7064,7 @@ fn commit_weight_hist_staged_locked(published_gen: u64, pub_mono_ns: u64, raw_ex
                             100
                         }
                     };
-                    let prev_gen = published_gen.saturating_sub(1);
+                    let prev_gen = weight_gen_prev(published_gen);
                     if install_slot_future_clamp_once_odd_seq_locked(slot, prev_gen, prev_scale) {
                         reg_clamp_to_mirror = Some((prev_gen, prev_scale));
                     }
@@ -7032,7 +7158,7 @@ fn commit_weight_hist_staged_locked(published_gen: u64, pub_mono_ns: u64, raw_ex
                         .store(displaced_mono, Ordering::Relaxed);
                     slot.prev_evicted_pub_mono_valid
                         .store(displaced_valid, Ordering::Relaxed);
-                    if displaced_gen > old_evicted_max {
+                    if weight_gen_is_newer(displaced_gen, old_evicted_max) {
                         slot.evicted_max_gen.store(displaced_gen, Ordering::Relaxed);
                     }
                 }
@@ -8521,7 +8647,7 @@ fn latest_published_weight_scale_and_gen_inner(
         let stored = (len as usize).min(WEIGHT_HIST_PER_CG_CAP);
         let oldest =
             ((write_idx as usize) + WEIGHT_HIST_PER_CG_CAP - stored) & (WEIGHT_HIST_PER_CG_CAP - 1);
-        let mut best_gen = if init_gen != 0 && init_gen <= com1 {
+        let mut best_gen = if init_gen != 0 && weight_gen_is_newer_or_eq(com1, init_gen) {
             init_gen
         } else {
             0
@@ -8530,7 +8656,7 @@ fn latest_published_weight_scale_and_gen_inner(
         for offset in 0..stored {
             let pos = (oldest + offset) & (WEIGHT_HIST_PER_CG_CAP - 1);
             let g = slot.gens[pos].load(Ordering::Relaxed);
-            if g <= com1 && g > best_gen {
+            if weight_gen_is_newer_or_eq(com1, g) && weight_gen_is_newer(g, best_gen) {
                 best_gen = g;
                 best_scale = slot.scales[pos].load(Ordering::Relaxed) as u64;
             }
@@ -8539,8 +8665,10 @@ fn latest_published_weight_scale_and_gen_inner(
         core::sync::atomic::fence(Ordering::Acquire);
         let s2 = slot.seq.load(Ordering::Acquire);
         let com2 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
-        let coherent_at_com1 =
-            cid == cgroup_id && best_gen != 0 && best_scale != 0 && ev_max <= com1;
+        let coherent_at_com1 = cid == cgroup_id
+            && best_gen != 0
+            && best_scale != 0
+            && (ev_max == 0 || weight_gen_is_newer_or_eq(com1, ev_max));
         let clamped_result = if cid == cgroup_id && future_clamp_scale != 0 {
             Some((future_clamp_scale as u64, future_clamp_gen))
         } else {
@@ -17538,7 +17666,16 @@ impl CgroupNode {
 
         // Create the detached node under an Arc reservation. It is not visible
         // until both registry and parent-membership backing are prepared.
-        let node_bytes = arc_charge_bytes::<CgroupNode>().map_err(|_| CgroupError::OutOfMemory)?;
+        let raw_node_bytes =
+            arc_charge_bytes::<CgroupNode>().map_err(|_| CgroupError::OutOfMemory)?;
+        #[cfg(test)]
+        let node_bytes = if test_compact_cgroup_charge::is_enabled() {
+            raw_node_bytes.min(1024)
+        } else {
+            raw_node_bytes
+        };
+        #[cfg(not(test))]
+        let node_bytes = raw_node_bytes;
         let node_reservation = try_reserve_heap(HeapClass::Cgroup, node_bytes)
             .map_err(|_| CgroupError::OutOfMemory)?;
         let node_charge = node_reservation
@@ -27410,9 +27547,9 @@ pub fn try_effective_committed_cpu_weight_scale_and_mono(
         }
         let scale = compute_effective_cpu_weight_scale_from_registry(&registry, cgroup_id)?;
         let node_mono = origin.last_weight_pub_mono_ns.load(Ordering::Acquire);
-        let effective_mono = if done1 >= com1 {
+        let effective_mono = if weight_gen_is_newer_or_eq(done1, com1) {
             node_mono
-        } else if done1.wrapping_add(1) == com1 {
+        } else if weight_gen_next(done1) == com1 {
             let latest_mono = read_weight_gen_pub_mono(com1)?;
             node_mono.max(latest_mono)
         } else {
@@ -27487,7 +27624,7 @@ pub fn try_effective_committed_cpu_weight_scale(cgroup_id: CgroupId) -> Option<(
             cgroup_id,
             override_node,
         )?;
-        let cache_mono = if pub1 == com1 && done1 >= com1 {
+        let cache_mono = if pub1 == com1 && weight_gen_is_newer_or_eq(done1, com1) {
             origin.last_weight_pub_mono_ns.load(Ordering::Acquire)
         } else {
             u64::MAX
@@ -27540,7 +27677,7 @@ pub fn effective_committed_cpu_weight_scale_blocking(cgroup_id: CgroupId) -> Opt
             cgroup_id,
             override_node,
         )?;
-        let cache_mono = if pub1 == com1 && done1 >= com1 {
+        let cache_mono = if pub1 == com1 && weight_gen_is_newer_or_eq(done1, com1) {
             origin.last_weight_pub_mono_ns.load(Ordering::Acquire)
         } else {
             u64::MAX

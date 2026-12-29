@@ -9340,6 +9340,10 @@ pub struct DeferredDequeueEpoch {
     /// Resolved committed cgroup scale for `cgid` (carried chronologically
     /// into subsequent zero-execution same-cgroup epochs — `A31-08 / B31-08 / C31-M3`).
     pub resolved_scale: u64,
+    /// Generation that established `resolved_scale` (`0` if unset), preventing
+    /// any older publication replay from overwriting a newer resolved epoch
+    /// weight (`A47-03`).
+    pub resolved_weight_gen: u64,
     /// Snapshotted per-epoch `pending_commit_*` scalars moved here when this
     /// dequeue closes its epoch so subsequent epochs can keep folding in O(1)
     /// without exhausting overflow nodes (`A31-01 / B31-05 / C31-M1`).
@@ -9381,6 +9385,7 @@ impl DeferredDequeueEpoch {
             place_resolved_scale: 0,
             place_nice: 0,
             resolved_scale: 0,
+            resolved_weight_gen: 0,
             pending_commit_gen: 0,
             pending_commit_seq: 0,
             pending_commit_cgid: 0,
@@ -14887,6 +14892,9 @@ impl Process {
                     self.cgroup_id,
                 )
                 || (ext.pending_commit_gen != 0 && ext.pending_commit_cgid == self.cgroup_id)
+                || (ext.tail_pending.gen != 0
+                    && (ext.tail_pending.cgid == self.cgroup_id
+                        || ext.tail_pending.prior_cgid == self.cgroup_id))
                 || (ext.dual_carry_gen != 0 && ext.dual_commit_cgid == self.cgroup_id)
                 || ext.deferred_pending_commit_count > 0
         };
@@ -14894,7 +14902,7 @@ impl Process {
             // Unresolved commit-stage execution for `self.cgroup_id` is still
             // awaiting `pub_mono_ns`: recompute `eevdf.weight` for any policy/
             // nice change using `saved_scale`, but DO NOT advance `weight_gen`
-            // (A9-MAJOR-05).
+            // (A9-MAJOR-05 / A47-04).
             self.apply_eevdf_weight_scale(saved_scale, 0);
             return;
         }
@@ -14903,7 +14911,7 @@ impl Process {
             && self.cgroup_id != 0;
         if is_running_nonroot && old_weight_gen != 0 {
             let com_before = crate::cgroup::cpu_weight_generation();
-            if old_weight_gen < com_before {
+            if crate::cgroup::weight_gen_is_newer(com_before, old_weight_gen) {
                 let mut probe = [crate::cgroup::WeightTransition::default(); 1];
                 let (n, complete) = crate::cgroup::collect_weight_transitions_after(
                     self.cgroup_id,
@@ -14920,7 +14928,10 @@ impl Process {
         if let Some((cg_scale, com_gen)) =
             crate::cgroup::try_effective_committed_cpu_weight_scale(self.cgroup_id)
         {
-            if is_running_nonroot && old_weight_gen != 0 && old_weight_gen < com_gen {
+            if is_running_nonroot
+                && old_weight_gen != 0
+                && crate::cgroup::weight_gen_is_newer(com_gen, old_weight_gen)
+            {
                 let mut probe = [crate::cgroup::WeightTransition::default(); 1];
                 let (n, complete) = crate::cgroup::collect_weight_transitions_after(
                     self.cgroup_id,
@@ -14933,9 +14944,9 @@ impl Process {
                     return;
                 }
             }
-            if old_weight_gen != 0 && com_gen < old_weight_gen {
+            if old_weight_gen != 0 && crate::cgroup::weight_gen_is_newer(old_weight_gen, com_gen) {
                 // Never regress an already-acknowledged newer `weight_gen`
-                // during the narrow commit publication window (`B26-04`).
+                // during the narrow commit publication window (`B26-04 / A47-05`).
                 self.apply_eevdf_weight_scale(saved_scale, 0);
                 return;
             }
