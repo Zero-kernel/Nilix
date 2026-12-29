@@ -2062,60 +2062,51 @@ impl WaitKickHaltedCpuTest {
         // from moving probe loads across its `nomem` assembly as well.
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
         let at = kernel_core::time::read_tsc_ordered();
+        // SAFETY: LFENCE is available on x86-64. Keep the generation
+        // recheck from executing before the clock read has completed.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("lfence", options(nostack, preserves_flags));
+        }
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
         at
     }
 
-    fn wait_for_value<T>(mut observe: impl FnMut() -> Option<T>) -> Option<T> {
-        let start = Self::timestamp();
-        loop {
-            if let Some(value) = observe() {
-                return Some(value);
-            }
-            if kernel_core::time::read_tsc().saturating_sub(start) > Self::WAIT_TSC {
-                return None;
-            }
-            spin_loop();
-        }
-    }
-
-    fn wait_until(mut done: impl FnMut() -> bool) -> Option<u64> {
-        Self::wait_for_value(|| done().then(Self::timestamp))
-    }
-
-    fn wait_for(what: &str, done: impl FnMut() -> bool) -> Result<u64, String> {
-        Self::wait_until(done).ok_or_else(|| alloc::format!("{} within the wait", what))
+    fn wait_for_value<T>(sample: impl FnMut() -> Option<T>) -> Option<T> {
+        // Readiness and handler waits are outside the timed comparison.
+        kernel_core::wait_kick::probe::observe(
+            sample,
+            Self::timestamp,
+            || {
+                spin_loop();
+                kernel_core::time::read_tsc()
+            },
+            Self::timestamp(),
+            Self::WAIT_TSC,
+        )
+        .map(|(value, _)| value)
     }
 
     fn probe(this: usize, target: usize) -> Result<(), String> {
         use kernel_core::process::cpu_ipi_counters;
-        use kernel_core::wait_kick::probe::{armed_halt, measure, Sample};
+        use kernel_core::wait_kick::probe::{armed_halt, idle_tick, measure, Sample};
         use kernel_core::wait_kick::{flush_wake_kicks, kicks, note_ready_on};
         let kicks = kicks();
         // Kicks this CPU recorded during boot are not part of the probe.
         flush_wake_kicks();
-        Self::wait_for("the other CPU did not halt", || kicks.is_halted(target))?;
+        Self::wait_for_value(|| kicks.is_halted(target).then_some(()))
+            .ok_or_else(|| String::from("the other CPU did not halt within the wait"))?;
 
-        let wait_exit = |generation| {
-            kernel_core::wait_kick::probe::observe_exit(
-                || kicks.halt_exits(target) > generation,
-                Self::timestamp,
-                kernel_core::time::read_tsc,
-                Self::WAIT_TSC,
-            )
-        };
-        let idle_exit = |generation| {
-            wait_exit(generation)
-                .ok_or_else(|| String::from("the other CPU's halt did not end within the wait"))
-        };
-        // Its idle wake-ups: the longest gap between halt exits is the tick.
-        let mut last = idle_exit(kicks.halt_exits(target))?;
-        let mut tick = 0u64;
-        for _ in 0..Self::INTERVALS {
-            let at = idle_exit(kicks.halt_exits(target))?;
-            tick = tick.max(at.saturating_sub(last));
-            last = at;
-        }
+        let tick = idle_tick(
+            || kicks.halt_exits(target),
+            Self::timestamp,
+            kernel_core::time::read_tsc,
+            Self::WAIT_TSC,
+            Self::INTERVALS,
+        )
+        .ok_or_else(|| {
+            String::from("could not observe four clean halt intervals within the wait")
+        })?;
 
         let mut samples = [Sample::HaltTimeout; Self::ATTEMPTS];
         let mut attempted = 0;
@@ -2133,15 +2124,18 @@ impl WaitKickHaltedCpuTest {
             }) else {
                 break;
             };
-            let exited = || kicks.halt_exits(target) > exits;
             note_ready_on(target);
             *sample = measure(
                 Self::timestamp,
                 flush_wake_kicks,
-                exited,
-                || wait_exit(exits),
+                || kicks.halt_exits(target) != exits,
+                kernel_core::time::read_tsc,
+                Self::WAIT_TSC,
                 || kicks.flush_kicks_from(this).wrapping_sub(before),
-                || Self::wait_until(|| cpu_ipi_counters(target).1 > handled).is_some(),
+                || {
+                    Self::wait_for_value(|| (cpu_ipi_counters(target).1 > handled).then_some(()))
+                        .is_some()
+                },
             );
             if sample.within_half_tick(tick) {
                 return Ok(());

@@ -24,26 +24,70 @@ pub fn armed_halt<T>(
     Some((generation, counters))
 }
 
-/// Use the same bounded polling loop to observe idle exits and kicked exits.
-/// PAUSE may hand control back to a virtual CPU monitor. A yield while timing
-/// either side of the comparison can skew the result. Keep the usual spin
-/// hints in the untimed readiness and handler waits.
+/// Both timed paths poll without PAUSE, which can yield to a virtual CPU
+/// monitor. A ready sample still has to meet the original deadline.
 #[inline]
-pub fn observe_exit(
-    exited: impl Fn() -> bool,
-    ordered: impl Fn() -> u64,
-    clock: impl Fn() -> u64,
+pub fn observe<T>(
+    mut sample: impl FnMut() -> Option<T>,
+    mut ordered: impl FnMut() -> u64,
+    mut clock: impl FnMut() -> u64,
+    start: u64,
     limit: u64,
-) -> Option<u64> {
-    let start = ordered();
+) -> Option<(T, u64)> {
     loop {
-        if exited() {
-            return Some(ordered());
+        if let Some(value) = sample() {
+            let at = ordered();
+            return (at.wrapping_sub(start) <= limit).then_some((value, at));
         }
-        if clock().saturating_sub(start) > limit {
+        if clock().wrapping_sub(start) > limit {
             return None;
         }
     }
+}
+
+/// Estimate the tick from single-exit intervals. Keep the observed generation
+/// across polls so a halt that ends between calls cannot disappear into a new
+/// baseline. Discarding a bad observation never extends the calibration budget.
+#[inline]
+pub fn idle_tick(
+    mut exits: impl FnMut() -> u64,
+    mut ordered: impl FnMut() -> u64,
+    mut clock: impl FnMut() -> u64,
+    limit: u64,
+    intervals: usize,
+) -> Option<u64> {
+    let start = ordered();
+    let mut generation = exits();
+    let mut anchor = None;
+    let mut longest = 0;
+    let mut clean = 0;
+    while clean < intervals {
+        let (next, at) = observe(
+            || {
+                let current = exits();
+                (current != generation).then_some(current)
+            },
+            &mut ordered,
+            &mut clock,
+            start,
+            limit,
+        )?;
+        let previous = generation;
+        generation = exits();
+        if generation != next {
+            // The timestamp straddled an exit. Neither endpoint is usable.
+            anchor = None;
+            continue;
+        }
+        // A stable jump can start a new pair but cannot finish one.
+        if let Some(last) = anchor.replace(at) {
+            if generation.wrapping_sub(previous) == 1 && at > last {
+                longest = longest.max(at - last);
+                clean += 1;
+            }
+        }
+    }
+    Some(longest)
 }
 
 /// One attempt, recorded without formatting or allocating during the probe.
@@ -71,25 +115,36 @@ impl Sample {
 pub fn measure(
     now: impl Fn() -> u64,
     flush: impl FnOnce(),
-    exited: impl FnOnce() -> bool,
-    wait_for_exit: impl FnOnce() -> Option<u64>,
+    mut exited: impl FnMut() -> bool,
+    clock: impl FnMut() -> u64,
+    limit: u64,
     sent: impl FnOnce() -> u64,
     wait_for_handler: impl FnOnce() -> bool,
 ) -> Sample {
     let start = now();
     flush();
-    let immediate = exited().then(now);
-    let woke = immediate.or_else(wait_for_exit);
+    let mut first = true;
+    let woke = observe(
+        || {
+            let immediate = first;
+            first = false;
+            exited().then_some(immediate)
+        },
+        now,
+        clock,
+        start,
+        limit,
+    );
     // Inspect counters only after the exit timestamp, even on a delayed wake.
     match sent() {
-        0 if immediate.is_some() => return Sample::NoKickAfterExit,
+        0 if matches!(woke, Some((true, _))) => return Sample::NoKickAfterExit,
         1 => {}
         n => return Sample::WrongKickCount(n),
     }
-    let Some(woke) = woke else {
+    let Some((_, at)) = woke else {
         return Sample::ExitTimeout;
     };
-    let latency = woke.wrapping_sub(start);
+    let latency = at.wrapping_sub(start);
     if !wait_for_handler() {
         return Sample::HandlerTimeout { latency };
     }
@@ -101,36 +156,80 @@ mod tests {
     use super::*;
     use core::cell::Cell;
 
+    // Each row contains the generation before the ordered timestamp, its
+    // value afterwards and the BSP timestamp. No guest clock is involved.
+    fn calibrate(initial: u64, rows: &[(u64, u64, u64)], limit: u64) -> Option<u64> {
+        let mut exits = core::iter::once(initial)
+            .chain(rows.iter().flat_map(|&(before, after, _)| [before, after]));
+        let mut times = core::iter::once(0).chain(rows.iter().map(|row| row.2));
+        idle_tick(
+            || exits.next().expect("unexpected generation read"),
+            || times.next().expect("unexpected timestamp"),
+            || panic!("unexpected poll miss"),
+            limit,
+            4,
+        )
+    }
+
     #[test]
-    fn wait_kick_probe_observes_exits_on_one_bounded_clock() {
-        let now = Cell::new(100);
-        let probes = Cell::new(0);
-        let exit_at = Cell::new(103);
-        let observe = || {
-            observe_exit(
+    fn wait_kick_probe_excludes_skipped_and_raced_exits() {
+        // The second exit happened during polling or between two polls.
+        // The former baseline counted 1 -> 3 as a 200-cycle tick.
+        let mut rows = [
+            (1, 1, 100),
+            (3, 3, 300),
+            (4, 4, 400),
+            (5, 5, 500),
+            (6, 6, 600),
+            (7, 7, 700),
+            (8, 8, 800),
+        ];
+        assert!(Sample::Latency(75).within_half_tick(200));
+        let tick = calibrate(0, &rows[..6], 700).unwrap();
+        assert_eq!(tick, 100);
+        assert!(!Sample::Latency(75).within_half_tick(tick));
+        // Generation 2 was seen, but 3 completed during the timestamp.
+        // Only 4 -> 5 through 7 -> 8 are usable, so 799 is too early.
+        rows[1] = (2, 3, 300);
+        assert_eq!(calibrate(0, &rows, 799), None);
+        assert_eq!(calibrate(0, &rows, 800), Some(100));
+    }
+
+    #[test]
+    fn wait_kick_probe_accepts_adjacent_wrapped_generations() {
+        let rows = [
+            (u64::MAX, u64::MAX, 100),
+            (0, 0, 201),
+            (1, 1, 301),
+            (2, 2, 401),
+            (3, 3, 501),
+        ];
+        assert_eq!(calibrate(u64::MAX - 1, &rows, 501), Some(101));
+        assert_eq!(calibrate(u64::MAX - 1, &rows, 500), None);
+    }
+
+    #[test]
+    fn wait_kick_probe_bounds_stalls_and_continuous_jumps() {
+        let mut misses = 0;
+        assert_eq!(
+            idle_tick(
+                || 7,
+                || 100,
                 || {
-                    probes.set(probes.get() + 1);
-                    now.get() >= exit_at.get()
-                },
-                || now.get(),
-                || {
-                    now.set(now.get() + 1);
-                    now.get()
+                    misses += 1;
+                    assert!(misses <= 4);
+                    100 + misses
                 },
                 3,
-            )
-        };
-        // The success timestamp is the first observed exit, even at the bound.
-        assert_eq!(observe(), Some(103));
-        assert_eq!(probes.get(), 4);
-        // Immediate exit needs no timeout clock sample.
-        assert_eq!(observe(), Some(103));
-        assert_eq!(probes.get(), 5);
-        // The deadline must not slide with each unsuccessful observation.
-        exit_at.set(108);
-        assert_eq!(observe(), None);
-        assert_eq!(now.get(), 107);
-        assert_eq!(probes.get(), 9);
+                4
+            ),
+            None
+        );
+        assert_eq!(misses, 4);
+        let jumps = [(2, 2, 1), (4, 4, 2), (6, 6, 3), (8, 8, 4)];
+        assert_eq!(calibrate(0, &jumps, 3), None);
+        let races = [(1, 2, 1), (3, 4, 2), (5, 6, 3), (7, 8, 4)];
+        assert_eq!(calibrate(0, &races, 3), None);
     }
 
     #[test]
@@ -173,7 +272,16 @@ mod tests {
     fn wait_kick_probe_rejects_all_three_slow_tcg_wakes() {
         let tick = 21_293_698;
         for latency in [11_118_482, 28_334_915, 53_994_643] {
-            let sample = measure(|| 0, || {}, || false, || Some(latency), || 1, || true);
+            let now = Cell::new(0);
+            let sample = measure(
+                || now.get(),
+                || now.set(latency),
+                || true,
+                || unreachable!(),
+                10_000_000_000,
+                || 1,
+                || true,
+            );
             assert_eq!(sample, Sample::Latency(latency));
             assert!(!sample.within_half_tick(tick));
         }
@@ -186,12 +294,13 @@ mod tests {
             let sample = measure(
                 || clock.get(),
                 || clock.set(107),
-                || immediate,
+                || immediate || clock.get() == 111,
                 || {
                     assert!(!immediate);
                     clock.set(111);
-                    Some(clock.get())
+                    clock.get()
                 },
+                11,
                 || {
                     clock.set(1_000);
                     1
@@ -208,18 +317,32 @@ mod tests {
 
     #[test]
     fn wait_kick_probe_retries_only_a_proven_no_send_race() {
-        let attempt = |count, exited, woke, handled| {
-            measure(|| 40, || {}, || exited, || woke, || count, || handled)
+        let attempt = |count, immediate, at, handled| {
+            let clock = Cell::new(40);
+            measure(
+                || clock.get(),
+                || clock.set(if immediate { at } else { 41 }),
+                || immediate || clock.get() == at,
+                || {
+                    clock.set(at);
+                    41
+                },
+                10,
+                || count,
+                || handled,
+            )
         };
-        assert_eq!(attempt(0, true, None, false), Sample::NoKickAfterExit);
-        assert_eq!(
-            attempt(0, false, Some(50), false),
-            Sample::WrongKickCount(0)
-        );
-        assert_eq!(attempt(2, true, None, true), Sample::WrongKickCount(2));
-        assert_eq!(attempt(1, false, None, true), Sample::ExitTimeout);
-        let missed = attempt(1, false, Some(41), false);
-        assert_eq!(missed, Sample::HandlerTimeout { latency: 1 });
+        assert_eq!(attempt(0, true, 50, false), Sample::NoKickAfterExit);
+        assert_eq!(attempt(0, false, 50, false), Sample::WrongKickCount(0));
+        assert_eq!(attempt(2, true, 50, true), Sample::WrongKickCount(2));
+        for immediate in [false, true] {
+            assert_eq!(attempt(1, immediate, 50, true), Sample::Latency(10));
+            assert_eq!(attempt(1, immediate, 51, true), Sample::ExitTimeout);
+        }
+        let stalled = measure(|| 40, || {}, || false, || 51, 10, || 1, || unreachable!());
+        assert_eq!(stalled, Sample::ExitTimeout);
+        let missed = attempt(1, false, 50, false);
+        assert_eq!(missed, Sample::HandlerTimeout { latency: 10 });
         assert!(!missed.within_half_tick(100));
         assert!(!Sample::NoKickAfterExit.within_half_tick(100));
     }
