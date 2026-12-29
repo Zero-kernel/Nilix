@@ -160,45 +160,88 @@ python3 "$ROOT/scripts/ci/gate_log.py" --serial "$ser" --intlog "$intlog" \
     --trace-policy "$QEMU_TRACE_POLICY" --trace-default full --trace-receipt "$ser.trace.json" "${disk_checks[@]}"
 rc=$?
 python3 "$ROOT/scripts/ci/gate_inputs.py" verify --output "$ser.inputs" || rc=1
-if [[ "${KERNEL_TEST_CPU_MODEL:-}" == x86-64-v3 ]] &&
+if [[ "${KERNEL_TEST_CPU_MODEL:-}" == x86-64-v3 && "$rc" -ne 2 ]] &&
    ! grep -Eq 'FPU/SIMD support enabled \(XSAVE(OPT)?/XRSTOR ready, XCR0=0x7\)' "$ser"; then
     echo "KERNEL-TEST FAIL: x86-64-v3 requires XCR0=0x7 in the guest"
     rc=1
 fi
 if [[ -n "${KERNEL_TEST_DISK:-}" && "$rc" -ne 2 ]]; then
-    ser_clean="$(tr -d '\r' < "$ser")"
-    if ! printf '%s\n' "$ser_clean" | grep -Eq '(^|\] )R180-6 production JBD2 write path passed$'; then
-        echo "KERNEL-TEST FAIL: missing production JBD2 write probe"
-        rc=1
-    fi
-    if ! printf '%s\n' "$ser_clean" | grep -Eq '(^|\] )EXT2-MUT production truncate path passed$'; then
-        echo "KERNEL-TEST FAIL: missing production truncate probe"
-        rc=1
-    fi
-    if ! printf '%s\n' "$ser_clean" | grep -Eq '(^|\] )EXT2-MUT production indirect path passed$'; then
-        echo "KERNEL-TEST FAIL: missing production indirect probe"
-        rc=1
-    fi
-    if ! printf '%s\n' "$ser_clean" | grep -Eq '(^|\] )EXT2-MUT production namespace path passed$'; then
-        echo "KERNEL-TEST FAIL: missing Ext2 namespace/cache lifecycle evidence"
-        rc=1
-    fi
-    if ! printf '%s\n' "$ser_clean" | awk -v expected_bytes="$logical_block_size" '
-        match($0, /^KSA-019-BLOCK PASS sector_bytes=([0-9]+) sector=([0-9]+) capacity_sectors=([0-9]+) restored=exact$/, m) {
-            if (m[1] + 0 == expected_bytes + 0 && m[3] + 0 > 0 && m[2] + 0 < m[3] + 0) {
-                found = 1
-            }
-        }
-        END { exit(found ? 0 : 1) }
-    '; then
-        echo "KERNEL-TEST FAIL: missing actual logical-sector round-trip/restoration evidence"
+    if ! python3 - "$ser" "$logical_block_size" <<'PY'
+import re
+import sys
+
+serial_path, expected_bytes_raw = sys.argv[1], sys.argv[2]
+expected_bytes = int(expected_bytes_raw)
+
+with open(serial_path, "rb") as fh:
+    raw = fh.read()
+
+# Strip only a single trailing CR per LF-delimited line so embedded CRs cannot
+# smuggle forged probe markers.
+lines = []
+for raw_line in raw.split(b"\n"):
+    if raw_line.endswith(b"\r"):
+        raw_line = raw_line[:-1]
+    lines.append(raw_line.decode("utf-8", errors="replace"))
+
+probes = (
+    ("R180-6 production JBD2 write path passed", "missing production JBD2 write probe"),
+    ("EXT2-MUT production truncate path passed", "missing production truncate probe"),
+    ("EXT2-MUT production indirect path passed", "missing production indirect probe"),
+    ("EXT2-MUT production namespace path passed", "missing Ext2 namespace/cache lifecycle evidence"),
+)
+
+failed = False
+for marker, msg in probes:
+    pat = re.compile(r"^[ ]*" + re.escape(marker) + r"$")
+    if not any(pat.match(line) for line in lines):
+        print(f"KERNEL-TEST FAIL: {msg}")
+        failed = True
+
+block_re = re.compile(
+    r"^KSA-019-BLOCK PASS sector_bytes=([0-9]+) sector=([0-9]+) capacity_sectors=([0-9]+) restored=exact$"
+)
+block_ok = False
+for line in lines:
+    m = block_re.match(line)
+    if m:
+        sector_bytes, sector, capacity = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if sector_bytes == expected_bytes and capacity > 0 and 0 <= sector < capacity:
+            block_ok = True
+            break
+
+if not block_ok:
+    print("KERNEL-TEST FAIL: missing actual logical-sector round-trip/restoration evidence")
+    failed = True
+
+sys.exit(1 if failed else 0)
+PY
+    then
         rc=1
     fi
 fi
-if [[ -n "$REQUIRE_CPU_ID" ]]; then
-    identity_lines="$(tr -d '\r' < "$ser" | grep -E '^CPU identity lookup: ' || true)"
-    if [[ "$identity_lines" != "CPU identity lookup: $REQUIRE_CPU_ID" ]]; then
-        echo "KERNEL-TEST FAIL: expected exactly one line 'CPU identity lookup: $REQUIRE_CPU_ID', found: ${identity_lines:-none}"
+if [[ -n "$REQUIRE_CPU_ID" && "$rc" -ne 2 ]]; then
+    if ! python3 - "$ser" "$REQUIRE_CPU_ID" <<'PY'
+import sys
+
+serial_path, expected_id = sys.argv[1], sys.argv[2]
+with open(serial_path, "rb") as fh:
+    raw = fh.read()
+
+matches = []
+for raw_line in raw.split(b"\n"):
+    if raw_line.endswith(b"\r"):
+        raw_line = raw_line[:-1]
+    line = raw_line.decode("utf-8", errors="replace")
+    if line.startswith("CPU identity lookup: "):
+        matches.append(line)
+
+if matches != [f"CPU identity lookup: {expected_id}"]:
+    found = "\n".join(matches) if matches else "none"
+    print(f"KERNEL-TEST FAIL: expected exactly one line 'CPU identity lookup: {expected_id}', found: {found}")
+    sys.exit(1)
+PY
+    then
         rc=1
     fi
 fi

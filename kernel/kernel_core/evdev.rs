@@ -713,7 +713,7 @@ pub fn poll_evdev_client(client_id: u64) -> PollStatus {
 /// Update `KEY_STATE_BITS` bitmap for an `EV_KEY` event.
 #[inline]
 fn update_key_state_bitmap(code: u16, value: i32) {
-    if code > EVDEV_MAX_KEYCODE {
+    if !is_supported_key_code(code) || code > EVDEV_MAX_KEYCODE {
         return;
     }
     let word = (code as usize) >> 6;
@@ -3105,7 +3105,11 @@ mod tests {
         assert!(!is_supported_key_code(256));
         assert!(!is_supported_key_code(u16::MAX));
 
-        // Unsupported / out-of-range direct events must be rejected cleanly.
+        // Unsupported / out-of-range direct events must be rejected cleanly and
+        // must not mutate KEY_STATE_BITS even when injected through write/update.
+        let before_word1 = KEY_STATE_BITS[1].load(Ordering::Acquire);
+        update_key_state_bitmap(120, 1);
+        assert_eq!(KEY_STATE_BITS[1].load(Ordering::Acquire), before_word1);
         push_key_event_irq(0, true);
         push_key_event_irq(120, true);
         push_key_event_irq(300, true);

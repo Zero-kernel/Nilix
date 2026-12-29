@@ -6946,7 +6946,9 @@ impl Vfs {
         match (peer_src, origin_src) {
             (Some(pe), Some(ce)) => {
                 pe.parent_ino == ce.parent_ino
-                    && if ce.case_insensitive || pe.case_insensitive {
+                    && if pe.single_link_aliases || ce.single_link_aliases {
+                        true
+                    } else if ce.case_insensitive || pe.case_insensitive {
                         pe.name.as_str().eq_ignore_ascii_case(ce.name.as_str())
                     } else {
                         pe.name.as_str() == ce.name.as_str()
@@ -7428,14 +7430,16 @@ impl Vfs {
             }
             let mut h: u64 =
                 0xcbf2_9ce4_8422_2325 ^ e.parent_ino.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            for &b in e.name.as_str().as_bytes() {
-                let c = if e.case_insensitive {
-                    b.to_ascii_lowercase()
-                } else {
-                    b
-                };
-                h ^= u64::from(c);
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            if !e.single_link_aliases {
+                for &b in e.name.as_str().as_bytes() {
+                    let c = if e.case_insensitive {
+                        b.to_ascii_lowercase()
+                    } else {
+                        b
+                    };
+                    h ^= u64::from(c);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
             }
             h | 1
         };
@@ -20199,6 +20203,20 @@ impl Vfs {
     ///   daemon (`Arc::strong_count(&holder) > 1`): leaves `plan` (and its entry
     ///   reservation) owned by the late callback until the daemon replies or aborts,
     ///   propagating any `late_nodeid` returned in the late reply payload.
+    fn normalize_unlocked_rename_plan(plan: &mut UnlockedCommitPlan, rename_committed: bool) {
+        if let UnlockedMutationKind::Rename {
+            ref fs,
+            case_only_rename,
+            ref mut same_inode_noop,
+            ..
+        } = plan.kind
+        {
+            if case_only_rename && fs.uses_single_link_entry_aliases() && !rename_committed {
+                *same_inode_noop = true;
+            }
+        }
+    }
+
     fn execute_unlocked_with_late_commit_inner<T>(
         mutation: &topology::MutationContext<'_>,
         plan: UnlockedCommitPlan,
@@ -20243,6 +20261,8 @@ impl Vfs {
                             if created_nodeid.is_none() {
                                 *created_nodeid = late_nodeid;
                             }
+                        } else {
+                            Self::normalize_unlocked_rename_plan(&mut p, false);
                         }
                         Self::commit_unlocked_plan(p);
                     } else {
@@ -20270,19 +20290,8 @@ impl Vfs {
                         if created_nodeid.is_none() {
                             *created_nodeid = mutation.created_nodeid();
                         }
-                    } else if let UnlockedMutationKind::Rename {
-                        ref fs,
-                        case_only_rename,
-                        ref mut same_inode_noop,
-                        ..
-                    } = p.kind
-                    {
-                        if case_only_rename
-                            && fs.uses_single_link_entry_aliases()
-                            && !mutation.rename_committed()
-                        {
-                            *same_inode_noop = true;
-                        }
+                    } else {
+                        Self::normalize_unlocked_rename_plan(&mut p, mutation.rename_committed());
                     }
                     Self::commit_unlocked_plan(p);
                 }

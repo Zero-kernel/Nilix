@@ -8702,11 +8702,12 @@ pub fn rps_select_cpu_with_mask(flow_hash: u32, cpu_mask: u64, fallback_cpu: usi
 }
 
 /// Select the target `SOFTNET_DATA` CPU together with steering provenance
-/// (`true` when RPS actively steered the packet via a non-zero `RPS_CPU_MASK`,
-/// `false` when RPS was disabled and the local fallback CPU was selected).
+/// (`true` when RPS actively steered the packet onto an online CPU via a
+/// non-zero `RPS_CPU_MASK`, `false` when RPS was disabled or had no online
+/// candidate and the local fallback CPU was selected).
 fn rps_select_cpu_with_provenance(flow_hash: u32, fallback_cpu: usize) -> (usize, bool) {
     let fallback = fallback_cpu % cpu_local::MAX_CPUS;
-    let mask = rps_cpu_mask();
+    let mask = rps_cpu_mask() & cpu_local::online_cpu_mask();
     if mask == 0 {
         return (fallback, false);
     }
@@ -8901,12 +8902,25 @@ fn enqueue_loopback_item_directed(
 
 #[cfg(test)]
 fn pop_loopback_item(cpu: usize) -> Option<LoopbackBacklogItem> {
-    pop_loopback_item_checked(cpu, true)
+    pop_loopback_item_checked(cpu, true, true)
 }
 
-fn pop_loopback_item_checked(cpu: usize, allow_directed: bool) -> Option<LoopbackBacklogItem> {
+/// Dequeue the next item from `SOFTNET_DATA[cpu]`.
+///
+/// When `allow_directed` is `true` and `force_target_match` is `false`,
+/// execution-CPU locality is re-verified INSIDE the IRQ-masked backlog lock
+/// (`current_softnet_cpu() == cpu`) so a preemptible caller that migrated off
+/// `cpu` after entering the drain can never steal directed items belonging to
+/// a remote CPU.
+fn pop_loopback_item_checked(
+    cpu: usize,
+    allow_directed: bool,
+    force_target_match: bool,
+) -> Option<LoopbackBacklogItem> {
     with_softnet_lock(cpu, |backlog| {
-        let popped = backlog.pop(allow_directed);
+        let effective_allow_directed =
+            allow_directed && (force_target_match || current_softnet_cpu() == cpu);
+        let popped = backlog.pop(effective_allow_directed);
         if let Some((item, was_directed)) = popped {
             if was_directed {
                 SOFTNET_DATA[cpu]
@@ -9299,11 +9313,16 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
 #[inline(never)]
 #[cfg(test)]
 fn drain_softnet_cpu(cpu: usize, budget: usize) -> usize {
-    drain_softnet_cpu_inner(cpu, budget, true)
+    drain_softnet_cpu_inner(cpu, budget, true, true)
 }
 
 #[inline(never)]
-fn drain_softnet_cpu_inner(cpu: usize, budget: usize, allow_directed: bool) -> usize {
+fn drain_softnet_cpu_inner(
+    cpu: usize,
+    budget: usize,
+    allow_directed: bool,
+    force_target_match: bool,
+) -> usize {
     if budget == 0 || !SOFTNET_DATA[cpu].pending.load(Ordering::Acquire) {
         return 0;
     }
@@ -9342,7 +9361,7 @@ fn drain_softnet_cpu_inner(cpu: usize, budget: usize, allow_directed: bool) -> u
     let stats = rx_ingress_net_stats();
     let mut processed = 0usize;
     while processed < budget {
-        let Some(item) = pop_loopback_item_checked(cpu, allow_directed) else {
+        let Some(item) = pop_loopback_item_checked(cpu, allow_directed, force_target_match) else {
             break;
         };
         process_softirq_item(item, cpu, stats);
@@ -9366,6 +9385,15 @@ fn drain_softnet_cpu_inner(cpu: usize, budget: usize, allow_directed: bool) -> u
     processed
 }
 
+/// Drain any queued `SOFTNET_DATA[cpu]` backlog belonging to a CPU that has
+/// been taken offline (CPU hotplug teardown), preventing stranded packets.
+pub fn drain_offline_cpu_net_rx_backlog(cpu: usize) -> usize {
+    if cpu >= cpu_local::MAX_CPUS || cpu_local::is_cpu_online(cpu) {
+        return 0;
+    }
+    drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, true, true)
+}
+
 /// Trigger `NET_RX_SOFTIRQ` processing at the outermost TX exit boundary
 /// (mirrors Linux `local_bh_enable() -> __do_softirq()`). Nested, IRQ-disabled,
 /// or hard-IRQ callers return immediately without recursing, deferring delivery
@@ -9375,7 +9403,8 @@ fn drain_softnet_cpu_inner(cpu: usize, budget: usize, allow_directed: bool) -> u
 /// explicit XDP CPUMAP redirects or active RPS steering; `false` for unsteered
 /// local loopback). Remote inline draining is permitted only when `cpu_directed`
 /// is `false` AND `SOFTNET_DATA[cpu]` holds zero CPU-directed entries, so an
-/// ordinary migrated loopback sender can never steal explicitly steered frames.
+/// ordinary migrated loopback sender can never steal explicitly steered frames
+/// from a remote target CPU.
 #[inline(never)]
 fn kick_net_rx_softirq(cpu: usize, cpu_directed: bool) {
     let exec_cpu = current_softnet_cpu();
@@ -9399,7 +9428,7 @@ fn kick_net_rx_softirq(cpu: usize, cpu_directed: bool) {
         raise_net_rx_softirq_on_cpu(cpu);
         return;
     }
-    let _ = drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, cpu == exec_cpu);
+    let _ = drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, cpu == exec_cpu, false);
 }
 
 /// Return `true` if the current CPU's `SOFTNET_DATA` loopback backlog still has
@@ -9413,41 +9442,51 @@ pub fn has_local_net_rx_backlog_pending() -> bool {
 
 /// Process-context `NET_RX_SOFTIRQ` deferred drain registered with
 /// `kernel_core::register_soft_progress_callback`. Drains the local CPU's
-/// backlog first and falls back to any other CPU with unsteered pending packets
-/// so cross-CPU task migration cannot strand ordinary loopback traffic while
-/// preserving explicit XDP CPUMAP / RPS steering on remote CPUs.
+/// backlog first and falls back to any other CPU with unsteered pending packets,
+/// re-arming remote CPUs holding directed work at most once per pass.
 pub fn drain_net_rx_softirq() {
     if GLOBAL_NET_RX_PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
     let cur = current_softnet_cpu();
     let mut remaining = NET_RX_SOFTIRQ_BUDGET;
-    remaining = remaining.saturating_sub(drain_softnet_cpu_inner(cur, remaining, true));
+    remaining = remaining.saturating_sub(drain_softnet_cpu_inner(cur, remaining, true, false));
+    let mut woken_mask = 0u64;
     if remaining > 0 && GLOBAL_NET_RX_PENDING.load(Ordering::Acquire) > 0 {
-        for cpu in 0..cpu_local::MAX_CPUS {
+        for (cpu, slot) in SOFTNET_DATA.iter().enumerate() {
             if cpu == cur {
                 continue;
             }
             if GLOBAL_NET_RX_PENDING.load(Ordering::Acquire) == 0 || remaining == 0 {
                 break;
             }
-            if SOFTNET_DATA[cpu].pending.load(Ordering::Acquire) {
-                if SOFTNET_DATA[cpu].directed_pending.load(Ordering::Acquire) > 0 {
+            if slot.pending.load(Ordering::Acquire) {
+                if slot.directed_pending.load(Ordering::Acquire) > 0 {
                     raise_net_rx_softirq_on_cpu(cpu);
+                    if cpu < 64 {
+                        woken_mask |= 1u64 << cpu;
+                    }
                 } else {
-                    remaining =
-                        remaining.saturating_sub(drain_softnet_cpu_inner(cpu, remaining, false));
+                    remaining = remaining
+                        .saturating_sub(drain_softnet_cpu_inner(cpu, remaining, false, false));
+                    if cpu < 64 && slot.pending.load(Ordering::SeqCst) {
+                        woken_mask |= 1u64 << cpu;
+                    }
                 }
             }
         }
     }
-    // Re-arm the appropriate CPU(s) if any backlog still has queued packets.
+    // Re-arm any still-pending CPU that was not already notified during this pass
+    // (for example after exact-budget exhaustion on `cur` or an earlier CPU).
     if GLOBAL_NET_RX_PENDING.load(Ordering::SeqCst) > 0 {
         if SOFTNET_DATA[cur].pending.load(Ordering::SeqCst) {
             raise_net_rx_softirq();
         }
         for (cpu, slot) in SOFTNET_DATA.iter().enumerate() {
-            if cpu != cur && slot.pending.load(Ordering::SeqCst) {
+            if cpu != cur
+                && (cpu >= 64 || (woken_mask & (1u64 << cpu)) == 0)
+                && slot.pending.load(Ordering::SeqCst)
+            {
                 raise_net_rx_softirq_on_cpu(cpu);
             }
         }
@@ -22661,6 +22700,17 @@ mod tests {
                         == 1,
                 "migrated loopback kick/fallback drain must not steal remote CPUMAP frames"
             );
+            // A migrated caller that already entered `drain_softnet_cpu_inner`
+            // with `allow_directed = true` after moving off `target_cpu`
+            // must still refuse to dequeue the directed frame under the backlog lock.
+            assert_eq!(drain_softnet_cpu_inner(target_cpu, 8, true, false), 0);
+            assert_eq!(
+                SOFTNET_DATA[target_cpu]
+                    .directed_pending
+                    .load(Ordering::Acquire),
+                1,
+                "migration between local check and dequeue must not steal directed frames"
+            );
             assert_eq!(drain_softnet_cpu(target_cpu, 8), 2);
             assert_eq!(
                 SOFTNET_DATA[target_cpu]
@@ -22670,6 +22720,21 @@ mod tests {
             );
         } else {
             let _ = drain_softnet_cpu(target_cpu, 8);
+        }
+        // RPS mask pointing exclusively at offline CPUs must fall back to
+        // local unsteered delivery so work is never stranded on offline CPUs.
+        let offline_mask = !cpu_local::online_cpu_mask();
+        if offline_mask != 0 {
+            let offline_cpu = offline_mask.trailing_zeros() as usize;
+            if offline_cpu < cpu_local::MAX_CPUS {
+                rps_set_cpu_mask(1u64 << offline_cpu);
+                let local = current_softnet_cpu();
+                assert_eq!(
+                    rps_select_cpu_with_provenance(0x1234, local),
+                    (local, false),
+                    "RPS mask with no online CPUs must fall back to unsteered local CPU"
+                );
+            }
         }
         rps_set_cpu_mask(saved_rps);
 

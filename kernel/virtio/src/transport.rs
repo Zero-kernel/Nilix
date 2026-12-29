@@ -378,20 +378,45 @@ impl VirtioTransport {
 
     /// Read the transport configuration generation counter (VirtIO 1.2 §2.5.1).
     ///
-    /// Callers reading multi-field or >32-bit device configuration values must
-    /// sample this before and after reading the fields and retry if it changed.
+    /// Preserves the full 32-bit MMIO `ConfigGeneration` register (`0x0FC`) and
+    /// widens the 8-bit PCI `common_cfg.config_generation` field so callers
+    /// reading multi-field or >32-bit device configuration values never miss a
+    /// generation change in the upper MMIO bits.
     ///
     /// # Safety
     /// Caller must ensure the transport is initialized and its registers are mapped.
-    pub unsafe fn config_generation(&self) -> u8 {
+    pub unsafe fn config_generation(&self) -> u32 {
         match self {
             VirtioTransport::Mmio(t) => {
-                (read_volatile(t.base.add(mmio::CONFIG_GENERATION) as *const u32) & 0xFF) as u8
+                read_volatile(t.base.add(mmio::CONFIG_GENERATION) as *const u32)
             }
-            VirtioTransport::Pci(t) => {
-                read_volatile(core::ptr::addr_of!((*t.common_cfg).config_generation))
+            VirtioTransport::Pci(t) => u32::from(read_volatile(core::ptr::addr_of!(
+                (*t.common_cfg).config_generation
+            ))),
+        }
+    }
+
+    /// Read a 4-byte-aligned 32-bit little-endian word from the device-specific
+    /// configuration region using a single aligned volatile 32-bit load
+    /// (VirtIO 1.2 §§4.1.3.1 & 4.2.2.2).
+    ///
+    /// Returns `None` if `offset` is not 4-byte aligned or exceeds the validated
+    /// device-config window.
+    ///
+    /// # Safety
+    /// Caller must ensure the transport is initialized and the region is mapped.
+    pub unsafe fn read_config_u32(&self, offset: usize) -> Option<u32> {
+        if offset & 3 != 0 {
+            return None;
+        }
+        let end = offset.checked_add(4)?;
+        if let Some(window) = self.device_config_len() {
+            if end > window {
+                return None;
             }
         }
+        let ptr = self.device_config_base().add(offset) as *const u32;
+        Some(u32::from_le(read_volatile(ptr)))
     }
 
     /// Read raw bytes from the device-specific configuration region.

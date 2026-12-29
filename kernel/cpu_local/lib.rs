@@ -1870,7 +1870,6 @@ pub fn register_cpu_id(cpu_id: usize, lapic_id: u32) {
         previous_lapic,
         lapic_id
     );
-    PRESENT_CPU_MASK.fetch_or(1u64 << cpu_id, Ordering::Release);
     let claimed_by = LAPIC_ID_REVERSE_MAP[lapic_id as usize].load(Ordering::Acquire);
     assert!(
         claimed_by == INVALID_CPU_ID || claimed_by == cpu_id,
@@ -1901,11 +1900,12 @@ pub fn register_cpu_id(cpu_id: usize, lapic_id: u32) {
         LAPIC_ID_REVERSE_MAP[previous_lapic as usize].store(INVALID_CPU_ID, Ordering::Release);
     }
 
-    // Publish forward first and reverse second. A concurrent reader can only
-    // observe an incomplete mapping and fail closed because it validates both
-    // directions in `registered_cpu_mapping_matches`.
+    // Publish forward first, reverse second, and presence bit last while still
+    // holding `CPU_ID_REGISTRATION_LOCK` so readers never observe a present CPU
+    // with an incomplete or rejected registration.
     LAPIC_ID_MAP[cpu_id].store(lapic_id, Ordering::Release);
     LAPIC_ID_REVERSE_MAP[lapic_id as usize].store(cpu_id, Ordering::Release);
+    PRESENT_CPU_MASK.fetch_or(1u64 << cpu_id, Ordering::Release);
 }
 
 /// Get the maximum number of supported CPUs

@@ -501,44 +501,41 @@ impl VirtQueue {
 /// The physical size is a topology hint and never changes logical or wire LBAs.
 ///
 /// Wraps the multi-field / 64-bit configuration reads in a VirtIO 1.2 §2.5.1
-/// `config_generation` consistency loop with a bounded retry budget so a live
-/// device configuration update can never produce a torn geometry tuple.
+/// `config_generation` consistency loop with a bounded retry budget, using
+/// aligned 32-bit loads for capacity halves and `blk_size` (VirtIO 1.2
+/// §§4.1.3.1 & 4.2.2.2) and a byte read for `physical_block_exp`.
 fn read_geometry(
     features: u64,
-    config_gen: impl Fn() -> u8,
-    read: impl Fn(usize, &mut [u8]) -> bool,
+    config_gen: impl Fn() -> u32,
+    read_u32: impl Fn(usize) -> Option<u32>,
+    read_u8: impl Fn(usize) -> Option<u8>,
 ) -> Result<(BlockGeometry, u32), BlockError> {
     const MAX_CONFIG_GEN_RETRIES: usize = 32;
     for _ in 0..MAX_CONFIG_GEN_RETRIES {
         let gen_before = config_gen();
         core::sync::atomic::fence(Ordering::Acquire);
-        let mut capacity = [0; 8];
-        if !read(0, &mut capacity) {
-            return Err(BlockError::NotSupported);
-        }
+        let cap_lo = read_u32(0).ok_or(BlockError::NotSupported)?;
+        let cap_hi = read_u32(4).ok_or(BlockError::NotSupported)?;
+        let capacity = u64::from(cap_lo) | (u64::from(cap_hi) << 32);
         let logical = if features & blk_features::VIRTIO_BLK_F_BLK_SIZE != 0 {
-            let mut blk_size = [0; 4];
-            if !read(20, &mut blk_size) {
-                return Err(BlockError::NotSupported);
-            }
-            u32::from_le_bytes(blk_size)
+            read_u32(20).ok_or(BlockError::NotSupported)?
         } else {
             crate::DEFAULT_SECTOR_SIZE
         };
         // VirtIO 1.2 §5.2.4 gives log2(logical blocks per physical block).
-        let mut physical_block_exp = [0];
-        if features & blk_features::VIRTIO_BLK_F_TOPOLOGY != 0 && !read(24, &mut physical_block_exp)
-        {
-            return Err(BlockError::NotSupported);
-        }
+        let physical_block_exp = if features & blk_features::VIRTIO_BLK_F_TOPOLOGY != 0 {
+            read_u8(24).ok_or(BlockError::NotSupported)?
+        } else {
+            0
+        };
         core::sync::atomic::fence(Ordering::Acquire);
         if config_gen() != gen_before {
             core::hint::spin_loop();
             continue;
         }
-        let geometry = BlockGeometry::from_virtio(u64::from_le_bytes(capacity), logical)?;
+        let geometry = BlockGeometry::from_virtio(capacity, logical)?;
         let physical = 1u32
-            .checked_shl(u32::from(physical_block_exp[0]))
+            .checked_shl(u32::from(physical_block_exp))
             .and_then(|blocks| logical.checked_mul(blocks))
             .ok_or(BlockError::Invalid)?;
         return Ok((geometry, physical));
@@ -840,7 +837,13 @@ impl VirtioBlkDevice {
         let (geometry, physical_block_size) = match read_geometry(
             driver_features,
             || transport.config_generation(),
-            |offset, buf| transport.read_config_bytes(offset, buf),
+            |offset| transport.read_config_u32(offset),
+            |offset| {
+                let mut byte = [0u8; 1];
+                transport
+                    .read_config_bytes(offset, &mut byte)
+                    .then_some(byte[0])
+            },
         ) {
             Ok(sizes) => sizes,
             Err(error) => {
@@ -1569,7 +1572,13 @@ impl VirtioBlkDevice {
             let reset_geometry = read_geometry(
                 driver_features,
                 || self.transport.config_generation(),
-                |offset, buf| self.transport.read_config_bytes(offset, buf),
+                |offset| self.transport.read_config_u32(offset),
+                |offset| {
+                    let mut byte = [0u8; 1];
+                    self.transport
+                        .read_config_bytes(offset, &mut byte)
+                        .then_some(byte[0])
+                },
             );
             if let Err(err) =
                 validate_reset_geometry((self.geometry, self.physical_block_size), reset_geometry)
@@ -2879,13 +2888,11 @@ mod tests {
         read_geometry(
             offered & SUPPORTED_FEATURES,
             || 0,
-            |offset, buf| {
-                let Some(field) = config.get(offset..offset + buf.len()) else {
-                    return false;
-                };
-                buf.copy_from_slice(field);
-                true
+            |offset| {
+                let bytes: [u8; 4] = config.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
             },
+            |offset| config.get(offset).copied(),
         )
     }
 
@@ -2905,21 +2912,22 @@ mod tests {
         stable[20..24].copy_from_slice(&512u32.to_le_bytes());
         stable[24] = 3;
 
-        // First snapshot experiences a generation bump mid-read; second is stable.
-        let gen_reads = Cell::new(0u8);
-        let attempt = Cell::new(0u8);
+        // First snapshot experiences a 32-bit MMIO generation change whose low
+        // 8 bits match (0x0000_0001 -> 0x0000_0101); second is stable.
+        let gen_reads = Cell::new(0u32);
+        let attempt = Cell::new(0u32);
         let (geom, physical) = read_geometry(
             features,
             || {
                 let call = gen_reads.get();
                 gen_reads.set(call + 1);
                 if call == 0 {
-                    1
+                    0x0000_0001
                 } else {
-                    2
+                    0x0000_0101
                 }
             },
-            |offset, buf| {
+            |offset| {
                 let cur = if offset == 0 {
                     let a = attempt.get();
                     attempt.set(a + 1);
@@ -2928,27 +2936,33 @@ mod tests {
                     attempt.get().saturating_sub(1)
                 };
                 let src = if cur == 0 { &torn } else { &stable };
-                buf.copy_from_slice(&src[offset..offset + buf.len()]);
-                true
+                let bytes: [u8; 4] = src.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
+            },
+            |offset| {
+                let cur = attempt.get().saturating_sub(1);
+                let src = if cur == 0 { &torn } else { &stable };
+                src.get(offset).copied()
             },
         )
-        .expect("retry after config_generation change should succeed with stable snapshot");
+        .expect("retry after 32-bit config_generation change should succeed with stable snapshot");
         assert_eq!(geom.capacity_sectors(), 256);
         assert_eq!((geom.sector_size(), physical), (512, 4096));
 
         // Persistent instability must fail closed after bounded retries.
-        let always_changing = Cell::new(0u8);
+        let always_changing = Cell::new(0u32);
         let err = read_geometry(
             features,
             || {
                 let g = always_changing.get();
-                always_changing.set(g.wrapping_add(1));
+                always_changing.set(g.wrapping_add(0x100));
                 g
             },
-            |offset, buf| {
-                buf.copy_from_slice(&stable[offset..offset + buf.len()]);
-                true
+            |offset| {
+                let bytes: [u8; 4] = stable.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
             },
+            |offset| stable.get(offset).copied(),
         );
         assert_eq!(err, Err(BlockError::Io));
     }

@@ -702,7 +702,7 @@ impl SysFsInode {
             SysFsKind::CpuAttrFile(attr) => {
                 match attr {
                     CpuAttr::Online => {
-                        format_cpu_mask(kernel_core::online_cpu_mask(), out);
+                        format_cpu_mask(sysfs_online_cpu_mask(), out);
                     }
                     CpuAttr::Present => {
                         format_cpu_mask(kernel_core::present_cpu_mask(), out);
@@ -847,7 +847,10 @@ impl SysFsInode {
                     CpuSubAttr::Online => {
                         let on = kernel_core::platform_sysfs_hooks()
                             .map(|h| (h.cpu_is_online)(*cpu_id))
-                            .unwrap_or(*cpu_id == 0);
+                            .unwrap_or_else(|| {
+                                *cpu_id < kernel_core::MAX_CPUS
+                                    && (kernel_core::online_cpu_mask() & (1u64 << *cpu_id)) != 0
+                            });
                         let _ = writeln!(out, "{}", u8::from(on));
                     }
                     CpuSubAttr::ScalingGovernor => {
@@ -1057,6 +1060,30 @@ impl SysFsInode {
             }
             _ => Err(FsError::IsDir),
         }
+    }
+}
+
+fn compute_sysfs_online_cpu_mask(present: u64, mut is_online: impl FnMut(usize) -> bool) -> u64 {
+    let mut mask = 0u64;
+    let mut bits = present;
+    while bits != 0 {
+        let cpu = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        if is_online(cpu) {
+            mask |= 1u64 << cpu;
+        }
+    }
+    mask
+}
+
+/// Derive the aggregate `/sys/devices/system/cpu/online` mask from the same
+/// authoritative hotplug state backing `/sys/devices/system/cpu/cpuN/online`.
+fn sysfs_online_cpu_mask() -> u64 {
+    let present = kernel_core::present_cpu_mask();
+    if let Some(hooks) = kernel_core::platform_sysfs_hooks() {
+        compute_sysfs_online_cpu_mask(present, |cpu| (hooks.cpu_is_online)(cpu))
+    } else {
+        kernel_core::online_cpu_mask() & present
     }
 }
 
@@ -3544,7 +3571,20 @@ mod tests {
                 listed |= 1u64 << cpu;
             }
         }
-        assert_eq!(listed, kernel_core::online_cpu_mask());
+        assert_eq!(listed, kernel_core::present_cpu_mask());
+        // Aggregate `/sys/devices/system/cpu/online` must agree with
+        // `sysfs_online_cpu_mask()` and exclude present-but-offline CPUs.
+        let mut expected_online = StackBuf::new();
+        format_cpu_mask(sysfs_online_cpu_mask(), &mut expected_online);
+        assert_eq!(
+            read_to_string(&fs.lookup(&cpu_dir, "online").expect("cpu online")),
+            core::str::from_utf8(expected_online.as_slice()).unwrap()
+        );
+        assert_eq!(
+            compute_sysfs_online_cpu_mask(0b111, |cpu| cpu != 1),
+            0b101,
+            "present-but-offline CPU 1 must be excluded from aggregate online mask"
+        );
         assert!(matches!(
             fs.lookup(&cpu_dir, "cpu00"),
             Err(FsError::NotFound)

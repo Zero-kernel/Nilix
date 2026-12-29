@@ -238,6 +238,27 @@ class OtherCallerOutcomeTests(unittest.TestCase):
                 1,
             ),
             (
+                "indented_klog_probes",
+                True,
+                self.DISK_PROBES.replace("R180-6", "    R180-6").replace("EXT2-MUT", "    EXT2-MUT"),
+                {},
+                0,
+            ),
+            (
+                "malformed_prefix_rejected",
+                True,
+                self.DISK_PROBES.replace("R180-6", "previous message] R180-6"),
+                {},
+                1,
+            ),
+            (
+                "embedded_cr_rejected",
+                True,
+                self.DISK_PROBES.replace("JBD2", "JB\rD2"),
+                {},
+                1,
+            ),
+            (
                 "crlf_sector_evidence",
                 True,
                 self.DISK_PROBES.replace("\n", "\r\n"),
@@ -263,12 +284,17 @@ class OtherCallerOutcomeTests(unittest.TestCase):
                 args = (self.fixture.work / "qemu.arguments").read_text().splitlines()
                 self.assertIn("q35", args)
                 self.assertIn("intel-iommu,intremap=on", args)
-        with self.subTest(case="incomplete_boot_preserves_rc_2"), mock.patch.dict(
-            os.environ, base_env
+        for name, extra_env in (
+            ("incomplete_boot_preserves_rc_2", {}),
+            (
+                "incomplete_boot_preserves_rc_2_with_v3_and_cpu_id",
+                {"KERNEL_TEST_CPU_MODEL": "x86-64-v3", "KERNEL_TEST_REQUIRE_CPU_ID": "gsbase"},
+            ),
         ):
-            incomplete_serial = gate_fixture.IOMMU + STRICT_SERIAL.split("Process 1", 1)[0]
-            result = self.fixture.run_gate("kernel_test.sh", incomplete_serial)
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            with self.subTest(case=name), mock.patch.dict(os.environ, {**base_env, **extra_env}):
+                incomplete_serial = gate_fixture.IOMMU + STRICT_SERIAL.split("Process 1", 1)[0]
+                result = self.fixture.run_gate("kernel_test.sh", incomplete_serial)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
     def test_final_caller_status_disambiguates_parser_json(self):
         disk = self.fixture.work / "attached disk.img"

@@ -390,8 +390,9 @@ struct Fat32InodeMeta {
     deleted_name: Option<Arc<String>>,
     /// Preserved parent directory inode for an unlinked directory so ancestry
     /// reconstruction remains stable even if the parent is subsequently removed
-    /// and its clusters are reused. Always dropped outside `Fat32Fs::state`.
-    deleted_parent: Option<Arc<dyn Inode>>,
+    /// and its clusters are reused. Always dropped outside `Fat32Fs::state` and
+    /// unwound iteratively in `Fat32Inode::drop`.
+    deleted_parent: Option<Arc<Fat32Inode>>,
     /// Last resolved cluster + Floyd cycle-detection state for O(1) sequential access.
     cluster_cursor: Option<ClusterCursor>,
     /// Cached `(tail_cluster_index, tail_disk_cluster)` for extends and block counts.
@@ -4096,6 +4097,19 @@ impl Fat32Fs {
         }
         Ok((data.len(), start_off + data.len() as u64))
     }
+
+    fn lookup_dir_inode_locked(
+        &self,
+        st: &Fat32State,
+        parent: &Arc<dyn Inode>,
+    ) -> Option<Arc<Fat32Inode>> {
+        let ino = parent.ino();
+        if ino == ROOT_INO {
+            self.root_inode.lock().clone()
+        } else {
+            st.inodes.get(&ino).and_then(|w| w.upgrade())
+        }
+    }
 }
 
 impl FileSystem for Fat32Fs {
@@ -4201,9 +4215,9 @@ impl FileSystem for Fat32Fs {
         if dir.ino() == ROOT_INO {
             return Ok(None);
         }
-        // Keep any cloned parent `Arc<dyn Inode>` declared outside `st` so an
+        // Keep any cloned parent `Arc<Fat32Inode>` declared outside `st` so an
         // error return never drops the final reference while `self.state` is locked.
-        let mut saved_deleted_parent: Option<Arc<dyn Inode>>;
+        let mut saved_deleted_parent: Option<Arc<Fat32Inode>>;
         let mut st = self.state.lock();
         let (is_dir, is_root, unlinked, parent_cluster, short_slot, first_cluster, deleted_name) = {
             let meta = st.metas.get(&dir.ino()).ok_or(FsError::NotFound)?;
@@ -4394,7 +4408,7 @@ impl FileSystem for Fat32Fs {
 
         // Declared strictly before `st` so any unused/displaced parent inode
         // reference drops outside `self.state.lock()`.
-        let mut saved_deleted_parent: Option<Arc<dyn Inode>> = None;
+        let mut saved_deleted_parent: Option<Arc<Fat32Inode>> = None;
         let mut removed_meta: Option<Fat32InodeMeta> = None;
         let mut st = self.state.lock();
         let dir_cluster = self.require_dir_cluster_locked(&st, parent)?;
@@ -4439,7 +4453,7 @@ impl FileSystem for Fat32Fs {
             .get(&live_ino)
             .is_some_and(|w| w.strong_count() > 0);
         let saved_name = if is_dir && still_live_pre {
-            saved_deleted_parent = Some(Arc::clone(parent));
+            saved_deleted_parent = self.lookup_dir_inode_locked(&st, parent);
             Some(Arc::try_new(try_clone_str(&entry.name)?).map_err(|_| FsError::NoMem)?)
         } else {
             None
@@ -4475,11 +4489,7 @@ impl FileSystem for Fat32Fs {
             .get(&live_ino)
             .is_some_and(|w| w.strong_count() > 0);
         let mut post_err = del_res.err();
-        if post_err.is_some() {
-            // Preceding LFN cleanup failed after short-slot deletion;
-            // fault closed so stale LFN entries cannot be reused.
-            self.mark_io_faulted();
-        }
+        let fault_after_cleanup = post_err.is_some();
         if still_live {
             if let Some(meta) = st.metas.get_mut(&live_ino) {
                 meta.unlinked = true;
@@ -4504,6 +4514,12 @@ impl FileSystem for Fat32Fs {
                     }
                 }
             }
+        }
+        if fault_after_cleanup {
+            // Preceding LFN cleanup failed after short-slot deletion;
+            // fault closed AFTER reclaiming the deleted entry's clusters
+            // so stale LFN entries cannot be reused.
+            self.mark_io_faulted();
         }
         drop(st);
         drop(removed_meta);
@@ -4533,7 +4549,7 @@ impl FileSystem for Fat32Fs {
 
         // Declared strictly before `st` so any unused/displaced parent inode
         // reference drops outside `self.state.lock()`.
-        let mut saved_dst_deleted_parent: Option<Arc<dyn Inode>> = None;
+        let mut saved_dst_deleted_parent: Option<Arc<Fat32Inode>> = None;
         let mut removed_dst_meta: Option<Fat32InodeMeta> = None;
         let mut st = self.state.lock();
         let old_dir_cluster = self.require_dir_cluster_locked(&st, old_parent)?;
@@ -4605,11 +4621,18 @@ impl FileSystem for Fat32Fs {
             return Err(FsError::Exists);
         }
 
-        // Renaming onto the same entry via its alias must preserve the LFN.
-        // Only a change of case in the display name needs new directory slots.
+        // Identical path in the same directory is always a POSIX no-op (after
+        // inode & `RENAME_NOREPLACE` validation), even when accessed via a
+        // different-case or 8.3 alias of a mixed-case LFN entry. Renaming onto
+        // the same entry via a distinct non-display alias must also preserve
+        // the LFN; only an explicit case change of the display name allocates
+        // new directory slots.
         if same_dir && dst_info.is_some_and(|(_, slot, _, _)| slot == src_short_slot) {
             let display_name = &old_entries[src_idx].name;
-            if display_name == new_name || !fat_name_eq(display_name, new_name) {
+            if old_name == new_name
+                || display_name == new_name
+                || !fat_name_eq(display_name, new_name)
+            {
                 return Ok(());
             }
         }
@@ -4717,7 +4740,7 @@ impl FileSystem for Fat32Fs {
                     .get(&dst_ino)
                     .is_some_and(|w| w.strong_count() > 0) =>
             {
-                saved_dst_deleted_parent = Some(Arc::clone(new_parent));
+                saved_dst_deleted_parent = self.lookup_dir_inode_locked(&st, new_parent);
                 Some(Arc::try_new(try_clone_str(&dst.name)?).map_err(|_| FsError::NoMem)?)
             }
             _ => None,
@@ -4903,11 +4926,7 @@ impl FileSystem for Fat32Fs {
             _context.mark_rename_committed();
         }
         let mut post_commit_err: Option<FsError> = src_del_res.err();
-        if post_commit_err.is_some() {
-            // Preceding LFN cleanup failed after short-slot deletion;
-            // fault closed so stale LFN entries cannot be reused.
-            self.mark_io_faulted();
-        }
+        let mut fault_after_cleanup = post_commit_err.is_some();
 
         // Update in-memory source inode location immediately after source removal
         // commits so subsequent errors never leave stale `loc_to_ino` state.
@@ -5001,7 +5020,7 @@ impl FileSystem for Fat32Fs {
                 // Source entry was already deleted while the previous destination
                 // entry could not be confirmed deleted, leaving competing names
                 // on disk; transition fail-closed to prevent further corruption.
-                self.mark_io_faulted();
+                fault_after_cleanup = true;
                 // On indeterminate (`Unknown`) destination deletion, mark
                 // `rename_committed` WITHOUT `target_removed` or cluster
                 // reclamation so VFS error reconciliation re-probes `new_name`
@@ -5020,12 +5039,15 @@ impl FileSystem for Fat32Fs {
                 if dst_outcome == SlotDeleteOutcome::Deleted {
                     // Preceding LFN cleanup failed after short-slot deletion;
                     // fault closed so stale LFN entries cannot be reused.
-                    self.mark_io_faulted();
+                    fault_after_cleanup = true;
                 }
                 if post_commit_err.is_none() {
                     post_commit_err = Some(e);
                 }
             }
+        }
+        if fault_after_cleanup {
+            self.mark_io_faulted();
         }
 
         drop(st);
@@ -5091,10 +5113,13 @@ impl FileSystem for Fat32Fs {
     }
 }
 
-impl Drop for Fat32Inode {
-    fn drop(&mut self) {
-        if self.ino == ROOT_INO || !self.published.load(Ordering::Acquire) {
-            return;
+impl Fat32Inode {
+    /// Retire a single published non-root inode from the `Fat32Fs` cache and
+    /// return its preserved `deleted_parent` (if any) so `Drop` can unwind deep
+    /// unlinked-directory chains iteratively in O(1) kernel stack.
+    fn retire_single(&self) -> Option<Arc<Fat32Inode>> {
+        if self.ino == ROOT_INO || !self.published.swap(false, Ordering::AcqRel) {
+            return None;
         }
         let mut retire_fs: Option<Arc<Fat32Fs>> = None;
         let mut removed_meta: Option<Fat32InodeMeta> = None;
@@ -5138,6 +5163,9 @@ impl Drop for Fat32Inode {
                 }
             }
         }
+        let mut next_parent = removed_meta
+            .as_mut()
+            .and_then(|meta| meta.deleted_parent.take());
         drop(removed_meta);
         // Retire inotify/fanotify watches strictly outside `fs.state.lock()` on
         // deferred final reclamation of an unlinked inode, then release the
@@ -5157,7 +5185,32 @@ impl Drop for Fat32Inode {
                     retired_meta = st.metas.remove(&self.ino);
                 }
             }
+            if next_parent.is_none() {
+                next_parent = retired_meta
+                    .as_mut()
+                    .and_then(|meta| meta.deleted_parent.take());
+            }
             drop(retired_meta);
+        }
+        next_parent
+    }
+}
+
+impl Drop for Fat32Inode {
+    fn drop(&mut self) {
+        let mut next_parent = self.retire_single();
+        while let Some(parent_arc) = next_parent {
+            match Arc::try_unwrap(parent_arc) {
+                Ok(parent_inode) => {
+                    next_parent = parent_inode.retire_single();
+                    // `published` is already `false`, so `Drop::drop` returns immediately.
+                    drop(parent_inode);
+                }
+                Err(shared_parent) => {
+                    drop(shared_parent);
+                    break;
+                }
+            }
         }
     }
 }
@@ -6893,6 +6946,7 @@ pub(crate) mod tests {
 
     #[test]
     fn replacing_lfn_by_long_name_preserves_existing_short_alias_across_remount() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
         let img = format_fat32_buffer(4096, 1);
         let mem = MemBlockDevice::test_new("fat32-lfn-short-preserve", img);
         {
@@ -6941,6 +6995,309 @@ pub(crate) mod tests {
             fs2.lookup(&root2, "LONGNA~1.TXT").err(),
             Some(FsError::NotFound)
         );
+    }
+
+    #[test]
+    fn same_name_alias_rename_on_mixed_case_lfn_is_noop() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let img = format_fat32_buffer(4096, 1);
+        let mem = MemBlockDevice::test_new("fat32-same-alias-noop", img);
+        let fs = Fat32Fs::mount(mem).expect("mount fat32");
+        let root = fs.root_inode();
+        let topo = crate::topology::write();
+
+        // Mixed-case short-compatible name has LFN "Foo.exe" and 8.3 alias "FOO.EXE".
+        let f = fs
+            .create(
+                &root,
+                "Foo.exe",
+                FileMode::regular(0o755),
+                &topo.setup(0, 0),
+            )
+            .unwrap();
+        let ctx = topo.setup(0, 0);
+        fs.rename(
+            &root,
+            "FOO.EXE",
+            &root,
+            "FOO.EXE",
+            false,
+            f.ino(),
+            Some(f.ino()),
+            &ctx,
+        )
+        .unwrap();
+        assert!(
+            !ctx.rename_committed(),
+            "rename(FOO.EXE, FOO.EXE) on mixed-case Foo.exe must be a no-op"
+        );
+        let entries = fs.scan_directory(fs.geom.root_cluster).unwrap();
+        assert!(
+            entries.iter().any(|e| e.name == "Foo.exe"),
+            "identical-name alias rename must preserve mixed-case LFN display name"
+        );
+
+        // Long name with numeric tail `~1` alias.
+        let long_f = fs
+            .create(
+                &root,
+                "Foo Long.exe",
+                FileMode::regular(0o755),
+                &topo.setup(0, 0),
+            )
+            .unwrap();
+        let ctx2 = topo.setup(0, 0);
+        fs.rename(
+            &root,
+            "FOOLON~1.EXE",
+            &root,
+            "FOOLON~1.EXE",
+            false,
+            long_f.ino(),
+            Some(long_f.ino()),
+            &ctx2,
+        )
+        .unwrap();
+        assert!(!ctx2.rename_committed());
+        let entries2 = fs.scan_directory(fs.geom.root_cluster).unwrap();
+        assert!(entries2.iter().any(|e| e.name == "Foo Long.exe"));
+    }
+
+    #[test]
+    fn deep_unlinked_directory_chain_drops_iteratively() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let img = format_fat32_buffer(4096, 1);
+        let mem = MemBlockDevice::test_new("fat32-deep-deleted-parent", img);
+        let fs = Fat32Fs::mount(mem).expect("mount fat32");
+        let root = fs.root_inode();
+        let free_before = fs.statfs().unwrap().f_bfree;
+        let topo = crate::topology::write();
+
+        const DEPTH: usize = 64;
+        let mut chain: alloc::vec::Vec<(Arc<dyn Inode>, alloc::string::String)> =
+            alloc::vec::Vec::new();
+        let mut parent = Arc::clone(&root);
+        for level in 0..DEPTH {
+            let name = alloc::format!("d{level}");
+            let dir = fs
+                .create(
+                    &parent,
+                    &name,
+                    FileMode::directory(0o755),
+                    &topo.setup(0, 0),
+                )
+                .unwrap();
+            chain.push((Arc::clone(&dir), name));
+            parent = dir;
+        }
+        // Keep only the leaf open across leaf-to-root rmdir.
+        let leaf = Arc::clone(&chain[DEPTH - 1].0);
+        for level in (0..DEPTH).rev() {
+            let (dir, name) = chain.pop().unwrap();
+            let dir_parent = if level == 0 {
+                Arc::clone(&root)
+            } else {
+                Arc::clone(&chain[level - 1].0)
+            };
+            fs.unlink(&dir_parent, &name, dir.ino(), Some(true), &topo.setup(0, 0))
+                .unwrap();
+            drop(dir);
+        }
+        drop(parent);
+
+        // Walk ancestry from leaf back to root via preserved `deleted_parent` links.
+        let mut cur = Arc::clone(&leaf);
+        let mut hops = 0usize;
+        while let Some(dp) = fs.directory_parent(&cur).unwrap() {
+            assert!(!dp.attached);
+            cur = dp.inode;
+            hops += 1;
+        }
+        assert_eq!(hops, DEPTH);
+        assert_eq!(cur.ino(), root.ino());
+        drop(cur);
+
+        // Dropping the leaf must iteratively retire all 64 unlinked directories
+        // and reclaim all 64 directory clusters.
+        drop(leaf);
+        assert_eq!(fs.statfs().unwrap().f_bfree, free_before);
+    }
+
+    #[test]
+    fn rename_lfn_cleanup_fault_still_reclaims_replaced_dst_before_faulting() {
+        use core::sync::atomic::AtomicU64;
+
+        struct LfnCleanupFaultDisk {
+            inner: Arc<MemBlockDevice>,
+            fail_sector: AtomicU64,
+            fail_slot_offset: AtomicU64,
+            injected: AtomicBool,
+        }
+
+        impl BlockDevice for LfnCleanupFaultDisk {
+            fn name(&self) -> &str {
+                "fat32-lfn-cleanup-fault"
+            }
+            fn capacity_sectors(&self) -> u64 {
+                self.inner.capacity_sectors()
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
+                bio.complete(Err(BlockError::NotSupported));
+                Err(BlockError::NotSupported)
+            }
+            fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+                self.inner.read_sync(sector, buf)
+            }
+            fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+                let target = self.fail_sector.load(Ordering::Acquire);
+                let slot_off = self.fail_slot_offset.load(Ordering::Acquire) as usize;
+                let n_sec = (buf.len() / 512) as u64;
+                if target != u64::MAX
+                    && sector <= target
+                    && target < sector + n_sec
+                    && !self.injected.load(Ordering::Acquire)
+                {
+                    let sec_off = ((target - sector) * 512) as usize + slot_off;
+                    if sec_off < buf.len() && buf[sec_off] == 0xE5 {
+                        self.injected.store(true, Ordering::Release);
+                        return Err(BlockError::Io);
+                    }
+                }
+                self.inner.write_sync(sector, buf)
+            }
+            fn flush(&self) -> Result<(), BlockError> {
+                Ok(())
+            }
+        }
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        // Test both slot orderings: src before dst (`src_first = true`) and
+        // dst before src (`src_first = false`).
+        for src_first in [true, false] {
+            let img = format_fat32_buffer(4096, 1);
+            let mem = MemBlockDevice::test_new("fat32-lfn-fault-mem", img);
+            let disk = Arc::try_new(LfnCleanupFaultDisk {
+                inner: Arc::clone(&mem),
+                fail_sector: AtomicU64::new(u64::MAX),
+                fail_slot_offset: AtomicU64::new(0),
+                injected: AtomicBool::new(false),
+            })
+            .unwrap();
+            let dev: Arc<dyn BlockDevice> = Arc::clone(&disk) as Arc<dyn BlockDevice>;
+            let lease_key = Arc::as_ptr(&dev) as *const () as usize;
+            let fs = Fat32Fs::mount_with_options(dev, lease_key, Fat32MountOptions::default())
+                .expect("mount");
+            let root = fs.root_inode();
+            let topo = crate::topology::write();
+
+            let (src_ino, dst_ino) = if src_first {
+                let s = fs
+                    .create(
+                        &root,
+                        "VeryLongSourceName.txt",
+                        FileMode::regular(0o644),
+                        &topo.setup(0, 0),
+                    )
+                    .unwrap();
+                s.write_at(0, b"src-data").unwrap();
+                let d = fs
+                    .create(
+                        &root,
+                        "DST.TXT",
+                        FileMode::regular(0o644),
+                        &topo.setup(0, 0),
+                    )
+                    .unwrap();
+                d.write_at(0, b"dst-data").unwrap();
+                (s.ino(), d.ino())
+            } else {
+                let d = fs
+                    .create(
+                        &root,
+                        "DST.TXT",
+                        FileMode::regular(0o644),
+                        &topo.setup(0, 0),
+                    )
+                    .unwrap();
+                d.write_at(0, b"dst-data").unwrap();
+                let s = fs
+                    .create(
+                        &root,
+                        "VeryLongSourceName.txt",
+                        FileMode::regular(0o644),
+                        &topo.setup(0, 0),
+                    )
+                    .unwrap();
+                s.write_at(0, b"src-data").unwrap();
+                (s.ino(), d.ino())
+            };
+            let src_entry = fs
+                .scan_directory(fs.geom.root_cluster)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.name == "VeryLongSourceName.txt")
+                .expect("src entry");
+            assert!(
+                src_entry.first_slot < src_entry.short_slot,
+                "source must have at least one LFN slot before its short slot"
+            );
+            let free_before_rename = fs.statfs().unwrap().f_bfree;
+            let root_sec = fs.geom.cluster_byte_offset(fs.geom.root_cluster).unwrap() / 512;
+            let lfn_slot_idx = src_entry.short_slot - 1;
+            let lfn_sec = root_sec + ((lfn_slot_idx * DIR_ENTRY_SIZE) / 512) as u64;
+            let lfn_off = (lfn_slot_idx * DIR_ENTRY_SIZE) % 512;
+
+            // Fail specifically when `mark_slots_deleted_in_chain_tracked` wipes
+            // the source's first preceding LFN slot AFTER its 8.3 short slot
+            // has already been confirmed deleted.
+            disk.injected.store(false, Ordering::Release);
+            disk.fail_slot_offset
+                .store(lfn_off as u64, Ordering::Release);
+            disk.fail_sector.store(lfn_sec, Ordering::Release);
+
+            let ctx = topo.setup(0, 0);
+            let res = fs.rename(
+                &root,
+                "VeryLongSourceName.txt",
+                &root,
+                "DST.TXT",
+                false,
+                src_ino,
+                Some(dst_ino),
+                &ctx,
+            );
+            disk.fail_sector.store(u64::MAX, Ordering::Release);
+
+            assert!(disk.injected.load(Ordering::Acquire));
+            assert_eq!(res, Err(FsError::Io));
+            assert!(
+                ctx.target_removed() && ctx.rename_committed(),
+                "replaced dst must be deleted even when src LFN cleanup fails (src_first={src_first})"
+            );
+            assert!(
+                fs.is_io_faulted(),
+                "volume must transition to io_faulted after cleanup completes"
+            );
+            // Verify replaced destination cluster was reclaimed and dst now holds src-data.
+            assert_eq!(
+                fs.statfs().unwrap().f_bfree,
+                free_before_rename + 1,
+                "replaced dst cluster must be freed before io_faulted (src_first={src_first})"
+            );
+            let remount = Fat32Fs::mount(mem).expect("remount");
+            let r2 = remount.root_inode();
+            let entry = remount.lookup(&r2, "DST.TXT").expect("DST.TXT survives");
+            let mut buf = [0u8; 8];
+            assert_eq!(entry.read_at(0, &mut buf).unwrap(), 8);
+            assert_eq!(&buf, b"src-data");
+            assert_eq!(
+                remount.lookup(&r2, "VeryLongSourceName.txt").err(),
+                Some(FsError::NotFound)
+            );
+        }
     }
 }
 
