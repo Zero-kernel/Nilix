@@ -9420,9 +9420,15 @@ pub struct TailPendingCommit {
     pub unplaced_abort_vdelta_ns: u64,
     pub prior_cgid: u64,
     pub prior_gen: u64,
+    pub placed_tag_gen: u64,
+    pub placed_tag_seq: u64,
+    pub placed_clamp_cgid: u64,
+    pub placed_clamp_gen: u64,
     pub post_scale: u16,
     pub prior_scale: u16,
+    pub placed_clamp_scale: u16,
     pub epoch: u16,
+    pub placed_precedes_pub: bool,
 }
 
 impl TailPendingCommit {
@@ -9441,9 +9447,15 @@ impl TailPendingCommit {
             unplaced_abort_vdelta_ns: 0,
             prior_cgid: 0,
             prior_gen: 0,
+            placed_tag_gen: 0,
+            placed_tag_seq: 0,
+            placed_clamp_cgid: 0,
+            placed_clamp_gen: 0,
             post_scale: 0,
             prior_scale: 0,
+            placed_clamp_scale: 0,
             epoch: 0,
+            placed_precedes_pub: false,
         }
     }
 }
@@ -14891,10 +14903,15 @@ impl Process {
                     ext.unresolved_overflow_head,
                     self.cgroup_id,
                 )
+                || crate::sched_policy::unresolved_weight_hosted_spill_has_cgroup(
+                    ext,
+                    self.cgroup_id,
+                )
                 || (ext.pending_commit_gen != 0 && ext.pending_commit_cgid == self.cgroup_id)
                 || (ext.tail_pending.gen != 0
                     && (ext.tail_pending.cgid == self.cgroup_id
-                        || ext.tail_pending.prior_cgid == self.cgroup_id))
+                        || ext.tail_pending.prior_cgid == self.cgroup_id
+                        || ext.tail_pending.placed_clamp_cgid == self.cgroup_id))
                 || (ext.dual_carry_gen != 0 && ext.dual_commit_cgid == self.cgroup_id)
                 || ext.deferred_pending_commit_count > 0
         };
@@ -15312,11 +15329,13 @@ impl Process {
     /// prior to cgroup migration using ONE `(now_tick, now_ns)` deadline
     /// observation, and return the exact PSI-accounted runnable state.
     #[inline]
-    pub fn reconcile_runnable_for_migration_locked(&self, now_tick: u64) -> bool {
+    pub fn reconcile_runnable_for_migration_locked(&mut self, now_tick: u64) -> bool {
         let now_ns = crate::time::monotonic_ns();
         let deadline = self.active_sleep_deadline_at(now_tick, now_ns);
         if deadline.is_none()
-            && (self.sleep_mode.load(Ordering::Acquire) & Self::SLEEP_MODE_PSI_SLEEPING_BIT) != 0
+            && ((self.sleep_mode.load(Ordering::Acquire) & Self::SLEEP_MODE_PSI_SLEEPING_BIT) != 0
+                || self.sleep_until_tick.load(Ordering::Acquire) != 0
+                || self.sleep_until_ns.load(Ordering::Acquire) != 0)
         {
             self.clear_sleep_deadlines_locked_at(now_tick, now_ns);
         }
@@ -15326,12 +15345,18 @@ impl Process {
     }
 
     #[inline]
-    fn clear_sleep_deadlines_locked_at(&self, now_tick: u64, now_ns: u64) {
+    fn clear_sleep_deadlines_locked_at(&mut self, now_tick: u64, now_ns: u64) {
         let was_runnable = self.is_effectively_runnable_at_ns(now_tick, now_ns);
         let was_psi_sleeping = self.take_psi_sleeping_bit();
-        self.sleep_until_tick.store(0, Ordering::Release);
-        self.sleep_until_ns.store(0, Ordering::Release);
+        let had_sleep_deadline = self.sleep_until_tick.swap(0, Ordering::AcqRel) != 0
+            || self.sleep_until_ns.swap(0, Ordering::AcqRel) != 0;
         self.clear_sleep_mode();
+        if had_sleep_deadline
+            && !self.on_cpu.load(Ordering::Acquire)
+            && self.sched_policy == crate::sched_policy::SCHED_DEADLINE
+        {
+            self.dl.needs_cbs_wakeup = true;
+        }
         self.finish_runnable_transition_locked_at(was_runnable, was_psi_sleeping, now_tick, now_ns);
     }
 
@@ -15339,7 +15364,7 @@ impl Process {
     /// and notify PSI if the task becomes effectively runnable (even after
     /// natural deadline expiration where `active_sleep_deadline` already returned `None`).
     #[inline]
-    pub fn clear_sleep_deadlines_locked(&self, now_tick: u64) {
+    pub fn clear_sleep_deadlines_locked(&mut self, now_tick: u64) {
         let now_ns = crate::time::monotonic_ns();
         self.clear_sleep_deadlines_locked_at(now_tick, now_ns);
     }

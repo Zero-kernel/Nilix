@@ -4659,15 +4659,15 @@ impl AtomicPubMonoChunk {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let g = self.entries[mid].gen.load(Ordering::Relaxed);
-            if weight_gen_is_newer(gen, g) {
-                lo = mid + 1;
-            } else if weight_gen_is_newer(g, gen) {
-                hi = mid;
-            } else {
+            if g == gen {
                 return Some((
                     self.entries[mid].pub_mono_ns.load(Ordering::Relaxed),
                     self.entries[mid].pub_seq.load(Ordering::Relaxed),
                 ));
+            } else if weight_gen_is_newer(gen, g) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
         None
@@ -5305,7 +5305,7 @@ fn prune_non_clamped_archives_provision_locked_with_hook(on_after_pass1: impl Fn
                 keep_count += 1;
             } else {
                 any_drop = true;
-                if cg_max > dropped_max_g {
+                if weight_gen_is_newer(cg_max, dropped_max_g) {
                     dropped_max_g = cg_max;
                 }
             }
@@ -5351,13 +5351,13 @@ fn prune_non_clamped_archives_provision_locked_with_hook(on_after_pass1: impl Fn
                         return;
                     }
                     let g = cg.meta.max_gen.load(Ordering::Relaxed);
-                    if g > retained_max_g {
+                    if weight_gen_is_newer(g, retained_max_g) {
                         retained_max_g = g;
                     }
                     new_by_cg.push((cid, cg));
                 } else {
                     let cg_max = cg.meta.max_gen.load(Ordering::Relaxed);
-                    if cg_max > dropped_max_g {
+                    if weight_gen_is_newer(cg_max, dropped_max_g) {
                         dropped_max_g = cg_max;
                     }
                     drop(cg);
@@ -6189,7 +6189,7 @@ fn try_weight_gen_committed_or_archived_pub_info_inner(
         if let Some((pub_mono_ns, pub_seq)) = arch.lookup_gen(gen) {
             return Ok(Some((pub_mono_ns, pub_seq, true)));
         }
-        if gen <= arch.dropped_max_gen {
+        if arch.dropped_max_gen != 0 && weight_gen_is_newer_or_eq(arch.dropped_max_gen, gen) {
             return Err(());
         }
         Ok(None)
@@ -6338,9 +6338,9 @@ pub(crate) fn with_compact_cgroup_node_charge_for_test<R>(f: impl FnOnce() -> R)
 /// without mutating global `CGROUP_WEIGHT_*` generation counters (`B47-03 / C47-m3`).
 #[cfg(test)]
 pub(crate) fn test_verify_weight_archive_rollover() {
-    // 1. `CgroupHistArchive`: insert across rollover spanning multiple chunks,
-    //    verify dedup/order, `lookup_scale_at_gen`, `max_gen`, and chronological
-    //    `first_pos_after` collection.
+    // 1. `CgroupHistArchive`: fill chunk 0 completely (`HIST_ARCHIVE_CHUNK_CAP`
+    //    = 32 entries) and spill into chunk 1 across `u64::MAX -> 1` rollover so
+    //    `partition_point` genuinely crosses chunks (`B47-03 / C47-m3 / C48-m2`).
     let hist = CgroupHistArchive {
         chunks: alloc::vec![
             AtomicHistChunk::try_new().expect("hist chunk 0"),
@@ -6348,39 +6348,67 @@ pub(crate) fn test_verify_weight_archive_rollover() {
         ],
         meta: Arc::try_new(CgroupHistArchiveMeta::new()).expect("hist meta"),
     };
-    let gens = [u64::MAX - 1, u64::MAX, 1u64, 2u64];
-    for (idx, &g) in gens.iter().enumerate() {
+    let mut hist_gens = alloc::vec::Vec::new();
+    for off in (0..20u64).rev() {
+        hist_gens.push(u64::MAX - off);
+    }
+    for g in 1..=16u64 {
+        hist_gens.push(g);
+    }
+    assert_eq!(hist_gens.len(), HIST_ARCHIVE_CHUNK_CAP + 4);
+    for (idx, &g) in hist_gens.iter().enumerate() {
         assert!(hist.push_prereserved(ArchivedWeightTransition {
             cgroup_id: 77,
             gen: g,
             pub_mono_ns: (idx as u64 + 1) * 1_000_000,
-            new_scale: 100 + (idx as u32 + 1) * 25,
+            new_scale: 100 + (idx as u32 + 1) * 5,
             pub_mono_valid: 1,
         }));
     }
-    // Duplicate/older generation `u64::MAX` after `2` must be ignored cleanly.
+    assert_eq!(hist.meta.active_chunks.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        hist.chunks[0].len.load(Ordering::Relaxed),
+        HIST_ARCHIVE_CHUNK_CAP
+    );
+    assert_eq!(hist.chunks[1].len.load(Ordering::Relaxed), 4);
+    // Duplicate/older generation `u64::MAX` after `16` must be ignored cleanly.
     assert!(hist.push_prereserved(ArchivedWeightTransition {
         cgroup_id: 77,
         gen: u64::MAX,
-        pub_mono_ns: 9_000_000,
+        pub_mono_ns: 99_000_000,
         new_scale: 999,
         pub_mono_valid: 1,
     }));
-    assert_eq!(hist.meta.max_gen.load(Ordering::Relaxed), 2);
+    assert_eq!(hist.chunks[1].len.load(Ordering::Relaxed), 4);
+    assert_eq!(hist.meta.max_gen.load(Ordering::Relaxed), 16);
     assert_eq!(hist.lookup_scale_at_gen(0), None);
-    assert_eq!(hist.lookup_scale_at_gen(u64::MAX - 1), Some(125));
-    assert_eq!(hist.lookup_scale_at_gen(u64::MAX), Some(150));
-    assert_eq!(hist.lookup_scale_at_gen(1), Some(175));
-    assert_eq!(hist.lookup_scale_at_gen(2), Some(200));
-    assert_eq!(hist.lookup_scale_at_gen(3), None);
+    for (idx, &g) in hist_gens.iter().enumerate() {
+        assert_eq!(
+            hist.lookup_scale_at_gen(g),
+            Some(100 + (idx as u64 + 1) * 5),
+            "cross-chunk rollover lookup failed at idx={} gen={}",
+            idx,
+            g
+        );
+    }
+    assert_eq!(hist.lookup_scale_at_gen(17), None);
+    assert_eq!(
+        hist.lookup_scale_at_gen(1u64.wrapping_add(1u64 << 63)),
+        None
+    );
     let ch0 = &hist.chunks[0];
-    assert_eq!(ch0.len.load(Ordering::Relaxed), 4);
-    assert_eq!(ch0.first_pos_after(u64::MAX - 1), 1);
-    assert_eq!(ch0.first_pos_after(u64::MAX), 2);
-    assert_eq!(ch0.first_pos_after(1), 3);
-    assert_eq!(ch0.first_pos_after(2), 4);
+    let ch1 = &hist.chunks[1];
+    assert_eq!(ch0.first_pos_after(u64::MAX - 1), 19);
+    assert_eq!(ch0.first_pos_after(u64::MAX), 20);
+    assert_eq!(ch0.first_pos_after(1), 21);
+    assert_eq!(ch0.first_pos_after(12), HIST_ARCHIVE_CHUNK_CAP);
+    assert_eq!(ch1.first_pos_after(12), 0);
+    assert_eq!(ch1.first_pos_after(13), 1);
+    assert_eq!(ch1.first_pos_after(16), 4);
 
-    // 2. `PubMonoBucket`: insert across rollover, verify `lookup_gen` and dedup.
+    // 2. `PubMonoBucket`: fill chunk 0 completely (`PUB_MONO_ARCHIVE_CHUNK_CAP`
+    //    = 16 entries) and spill into chunk 1 across rollover, verifying
+    //    cross-chunk `lookup_gen`, dedup, and exact half-space rejection (`B48-06`).
     let mut bucket = PubMonoBucket {
         chunks: alloc::vec![
             AtomicPubMonoChunk::try_new().expect("pm chunk 0"),
@@ -6388,7 +6416,14 @@ pub(crate) fn test_verify_weight_archive_rollover() {
         ],
         active_chunks: 0,
     };
-    let pm_gens = [u64::MAX - 256, u64::MAX, 1u64, 257u64];
+    let mut pm_gens = alloc::vec::Vec::new();
+    for off in (0..8u64).rev() {
+        pm_gens.push(u64::MAX - off);
+    }
+    for g in 1..=12u64 {
+        pm_gens.push(g);
+    }
+    assert_eq!(pm_gens.len(), PUB_MONO_ARCHIVE_CHUNK_CAP + 4);
     for (idx, &g) in pm_gens.iter().enumerate() {
         assert!(bucket.push_prereserved(ArchivedPubMono {
             gen: g,
@@ -6396,19 +6431,46 @@ pub(crate) fn test_verify_weight_archive_rollover() {
             pub_seq: (idx as u64 + 1) * 10,
         }));
     }
-    // Re-inserting older `u64::MAX` after `257` must NOT overwrite or duplicate.
+    assert_eq!(bucket.active_chunks, 2);
+    assert_eq!(
+        bucket.chunks[0].len.load(Ordering::Relaxed),
+        PUB_MONO_ARCHIVE_CHUNK_CAP
+    );
+    assert_eq!(bucket.chunks[1].len.load(Ordering::Relaxed), 4);
+    // Re-inserting older `u64::MAX` after `12` must NOT overwrite or duplicate.
     assert!(bucket.push_prereserved(ArchivedPubMono {
         gen: u64::MAX,
-        pub_mono_ns: 99_000_000,
-        pub_seq: 99,
+        pub_mono_ns: 999_000_000,
+        pub_seq: 999,
     }));
-    assert_eq!(bucket.chunks[0].len.load(Ordering::Relaxed), 4);
+    assert_eq!(bucket.chunks[1].len.load(Ordering::Relaxed), 4);
     assert_eq!(bucket.lookup_gen(0), None);
-    assert_eq!(bucket.lookup_gen(u64::MAX - 256), Some((5_000_000, 10)));
-    assert_eq!(bucket.lookup_gen(u64::MAX), Some((10_000_000, 20)));
-    assert_eq!(bucket.lookup_gen(1), Some((15_000_000, 30)));
-    assert_eq!(bucket.lookup_gen(257), Some((20_000_000, 40)));
-    assert_eq!(bucket.lookup_gen(258), None);
+    for (idx, &g) in pm_gens.iter().enumerate() {
+        assert_eq!(
+            bucket.lookup_gen(g),
+            Some(((idx as u64 + 1) * 5_000_000, (idx as u64 + 1) * 10)),
+            "cross-chunk pub-mono lookup failed at idx={} gen={}",
+            idx,
+            g
+        );
+    }
+    assert_eq!(bucket.lookup_gen(13), None);
+    // B48-06: exact half-space (`gen ^ (1 << 63)`) MUST return `None`, NEVER a
+    // colliding entry!
+    assert_eq!(
+        bucket.chunks[0].binary_search_gen(1u64.wrapping_add(1u64 << 63)),
+        None
+    );
+    assert_eq!(bucket.lookup_gen(1u64.wrapping_add(1u64 << 63)), None);
+    assert_eq!(
+        bucket.chunks[0].binary_search_gen(u64::MAX.wrapping_add(1u64 << 63)),
+        None
+    );
+    // A48-05 / B48-05: wrap-safe `dropped_max_gen` / overflow comparisons.
+    assert!(weight_gen_is_newer_or_eq(2, u64::MAX));
+    assert!(!weight_gen_is_newer_or_eq(u64::MAX, 1));
+    assert!(weight_gen_is_newer(1, u64::MAX));
+    assert!(!weight_gen_is_newer(u64::MAX, 1));
 }
 
 #[cfg(test)]
@@ -8204,7 +8266,8 @@ pub fn weight_transition_scale_at_gen(
     if cgroup_id == 0 || target_gen == 0 {
         return Ok(None);
     }
-    if WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire) >= target_gen {
+    let ovf = WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire);
+    if ovf != 0 && weight_gen_is_newer_or_eq(ovf, target_gen) {
         return Err(());
     }
     let Some(slot_idx) = lookup_weight_hist_slot_lockfree(cgroup_id)? else {
@@ -8224,7 +8287,8 @@ pub fn weight_transition_scale_at_gen_via_registry(
     if cgroup_id == 0 || target_gen == 0 {
         return Ok(None);
     }
-    if WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire) >= target_gen {
+    let ovf = WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire);
+    if ovf != 0 && weight_gen_is_newer_or_eq(ovf, target_gen) {
         return Err(());
     }
     let slot_idx = if let Some(registry) = CGROUP_REGISTRY.try_read() {
@@ -24682,7 +24746,7 @@ fn notify_psi_task_migrated_inner(
                 Some(Some(proc_arc)) => {
                     let mut sampled = None;
                     for _ in 0..32 {
-                        if let Some(p) = proc_arc.try_lock() {
+                        if let Some(mut p) = proc_arc.try_lock() {
                             sampled = Some(p.reconcile_runnable_for_migration_locked(now_tick));
                             break;
                         }
