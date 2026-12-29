@@ -204,6 +204,224 @@ enum BlockAttr {
     NrRequests,
 }
 
+mod block_dir {
+    use super::{dir_entry, dynamic_ino, DirEntry, FileType, FsError};
+
+    /// The fixed disk attributes keep their ordinal cookies. Dynamic entries
+    /// resume at the next registry slot, so gaps and filtered partitions do
+    /// not require replaying the prefix or looking up a copied name.
+    pub(super) fn read(
+        registry: &block::BlockDeviceRegistry,
+        disk: Option<&str>,
+        offset: usize,
+    ) -> Result<Option<(usize, DirEntry)>, FsError> {
+        let base = if let Some(disk) = disk {
+            const FIXED: &[(&str, FileType, u64)] = &[
+                ("dev", FileType::Regular, 2),
+                ("queue", FileType::Directory, 3),
+                ("ro", FileType::Regular, 2),
+                ("size", FileType::Regular, 2),
+            ];
+            if let Some(&(name, ftype, tag)) = FIXED.get(offset) {
+                return Ok(Some((
+                    offset + 1,
+                    dir_entry(name, dynamic_ino(tag, disk, name), ftype)?,
+                )));
+            }
+            FIXED.len()
+        } else {
+            0
+        };
+
+        let mut slot = offset - base;
+        while let Some((next, dev)) = registry.next_device_from(slot) {
+            slot = next;
+            if dev.parent_name() != disk {
+                continue;
+            }
+            let name = dev.name();
+            let ino = match disk {
+                Some(disk) => dynamic_ino(4, disk, name),
+                None => dynamic_ino(1, name, ""),
+            };
+            return Ok(Some((
+                base + next,
+                dir_entry(name, ino, FileType::Directory)?,
+            )));
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use alloc::{string::String, sync::Arc};
+        use block::{Bio, BlockDevice, BlockDeviceRegistry, BlockError};
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        struct Device {
+            name: String,
+            parent: Option<&'static str>,
+            names: AtomicUsize,
+            parents: AtomicUsize,
+        }
+
+        impl BlockDevice for Device {
+            fn name(&self) -> &str {
+                self.names.fetch_add(1, Relaxed);
+                &self.name
+            }
+
+            fn parent_name(&self) -> Option<&str> {
+                self.parents.fetch_add(1, Relaxed);
+                self.parent
+            }
+
+            fn capacity_sectors(&self) -> u64 {
+                1
+            }
+
+            fn submit_bio(&self, _bio: Bio) -> Result<(), BlockError> {
+                Err(BlockError::NotSupported)
+            }
+        }
+
+        fn test_device(name: &str, parent: Option<&'static str>) -> Arc<Device> {
+            Arc::new(Device {
+                name: name.into(),
+                parent,
+                names: AtomicUsize::new(0),
+                parents: AtomicUsize::new(0),
+            })
+        }
+
+        #[test]
+        fn sparse_slots_keep_registry_order_and_filter_partitions_by_parent() {
+            let registry = BlockDeviceRegistry::new();
+            for (name, parent) in [
+                ("zd", None),
+                ("gap", None),
+                ("zd2", Some("zd")),
+                ("ad", None),
+                ("ad1", Some("ad")),
+                ("zd1", Some("zd")),
+            ] {
+                registry.register(test_device(name, parent)).unwrap();
+            }
+            registry.unregister("gap").unwrap();
+            assert_eq!(
+                registry.register(test_device("zd", Some("ad"))),
+                Err(BlockError::Invalid)
+            );
+            for (disk, expected) in [
+                (None, &["zd", "ad"][..]),
+                (
+                    Some("zd"),
+                    &["dev", "queue", "ro", "size", "zd2", "zd1"][..],
+                ),
+                (Some("ad"), &["dev", "queue", "ro", "size", "ad1"][..]),
+            ] {
+                let mut offset = 0;
+                for &name in expected {
+                    let (next, entry) = read(&registry, disk, offset).unwrap().unwrap();
+                    assert!(next > offset);
+                    let (kind, ino) = match (disk, name) {
+                        (None, _) => (FileType::Directory, dynamic_ino(1, name, "")),
+                        (Some(d), "dev" | "ro" | "size") => {
+                            (FileType::Regular, dynamic_ino(2, d, name))
+                        }
+                        (Some(d), "queue") => (FileType::Directory, dynamic_ino(3, d, name)),
+                        (Some(d), _) => (FileType::Directory, dynamic_ino(4, d, name)),
+                    };
+                    assert_eq!(
+                        (entry.name.as_str(), entry.file_type, entry.ino),
+                        (name, kind, ino)
+                    );
+                    offset = next;
+                }
+                for end in [offset, offset, usize::MAX] {
+                    assert!(read(&registry, disk, end).unwrap().is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn short_buffer_retry_survives_removal_of_an_earlier_disk() {
+            let registry = BlockDeviceRegistry::new();
+            registry.register(test_device("z", None)).unwrap();
+            registry.register(test_device("z1", Some("z"))).unwrap();
+            registry.register(test_device("long_name", None)).unwrap();
+
+            // Model the VFS lookahead: only commit the cookie of a fitting record.
+            let mut offset = 0;
+            let mut remaining = 48;
+            while let Some((next, entry)) = read(&registry, None, offset).unwrap() {
+                let len = (kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET + entry.name.len() + 1)
+                    .next_multiple_of(8);
+                if len > remaining {
+                    assert_eq!(entry.name, "long_name");
+                    break;
+                }
+                remaining -= len;
+                offset = next;
+            }
+            assert_eq!(remaining, 24);
+            registry.unregister("z").unwrap();
+            let (next, entry) = read(&registry, None, offset).unwrap().unwrap();
+            assert_eq!(entry.name, "long_name");
+            assert!(read(&registry, None, next).unwrap().is_none());
+        }
+
+        #[test]
+        fn whole_disk_walk_through_eof_reads_each_name_and_parent_once() {
+            for count in [0, 1, 16, 64, block::MAX_BLOCK_DEVICES] {
+                let registry = BlockDeviceRegistry::new();
+                let devices: alloc::vec::Vec<_> = (0..count)
+                    .map(|i| test_device(&alloc::format!("d{i}"), None))
+                    .collect();
+                for dev in &devices {
+                    registry.register(dev.clone()).unwrap();
+                }
+                for dev in &devices {
+                    dev.names.store(0, Relaxed);
+                    dev.parents.store(0, Relaxed);
+                }
+                let mut offset = 0;
+                for dev in &devices {
+                    let (next, entry) = read(&registry, None, offset).unwrap().unwrap();
+                    assert_eq!(entry.name, dev.name);
+                    offset = next;
+                }
+                assert!(read(&registry, None, offset).unwrap().is_none());
+                for dev in &devices {
+                    assert_eq!(dev.parents.load(Relaxed), 1);
+                    assert_eq!(dev.names.load(Relaxed), 1);
+                }
+            }
+        }
+
+        #[cfg(feature = "host_harness")]
+        #[test]
+        fn only_the_returned_name_allocates_and_failure_is_retryable() {
+            use crate::allocation_probe;
+            let registry = BlockDeviceRegistry::new();
+            registry.register(test_device("d1", Some("d"))).unwrap();
+            registry.register(test_device("d", None)).unwrap();
+            allocation_probe::fail_allocations_from(0);
+            let result = read(&registry, None, 0);
+            let failed = allocation_probe::finish_failure();
+            assert!(failed && matches!(result, Err(FsError::NoMem)));
+
+            allocation_probe::begin_counting();
+            let (next, entry) = read(&registry, None, 0).unwrap().unwrap();
+            let eof = read(&registry, None, next).unwrap();
+            assert_eq!(allocation_probe::end_counting(), 1);
+            assert_eq!(entry.name, "d");
+            assert!(eof.is_none());
+        }
+    }
+}
+
 #[derive(Clone)]
 enum NetAttr {
     Ifindex,
@@ -2766,56 +2984,9 @@ impl Inode for SysFsInode {
                 _ => Ok(None),
             },
             SysFsKind::FsCgroupDir | SysFsKind::FsBpfDir | SysFsKind::KernelTracingDir => Ok(None),
-            SysFsKind::BlockDir => {
-                let all = block::list_devices().map_err(|_| FsError::NoMem)?;
-                let mut seen = 0usize;
-                for name in all {
-                    if let Some(dev) = block::get_device(&name) {
-                        if dev.parent_name().is_none() {
-                            if seen == offset {
-                                let ino = dynamic_ino(1, &name, "");
-                                return Ok(Some((
-                                    offset + 1,
-                                    dir_entry(&name, ino, FileType::Directory)?,
-                                )));
-                            }
-                            seen += 1;
-                        }
-                    }
-                }
-                Ok(None)
-            }
+            SysFsKind::BlockDir => block_dir::read(&block::BLOCK_REGISTRY, None, offset),
             SysFsKind::BlockDiskDir { disk } => {
-                const FIXED: &[(&str, FileType, u64)] = &[
-                    ("dev", FileType::Regular, 2),
-                    ("queue", FileType::Directory, 3),
-                    ("ro", FileType::Regular, 2),
-                    ("size", FileType::Regular, 2),
-                ];
-                if let Some(&(name, ftype, tag)) = FIXED.get(offset) {
-                    return Ok(Some((
-                        offset + 1,
-                        dir_entry(name, dynamic_ino(tag, disk.as_str(), name), ftype)?,
-                    )));
-                }
-                let target_idx = offset - FIXED.len();
-                let all = block::list_devices().map_err(|_| FsError::NoMem)?;
-                let mut seen = 0usize;
-                for name in all {
-                    if let Some(dev) = block::get_device(&name) {
-                        if dev.parent_name() == Some(disk.as_str()) {
-                            if seen == target_idx {
-                                let ino = dynamic_ino(4, disk.as_str(), &name);
-                                return Ok(Some((
-                                    offset + 1,
-                                    dir_entry(&name, ino, FileType::Directory)?,
-                                )));
-                            }
-                            seen += 1;
-                        }
-                    }
-                }
-                Ok(None)
+                block_dir::read(&block::BLOCK_REGISTRY, Some(disk.as_str()), offset)
             }
             SysFsKind::BlockQueueDir { disk } => {
                 const ENTRIES: &[&str] = &[

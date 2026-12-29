@@ -1673,6 +1673,24 @@ impl BlockDeviceRegistry {
             .map(|registered| Arc::clone(&registered.device))
     }
 
+    /// Pin the first occupied slot at or after `start`, returning the next
+    /// slot as a resume cookie. A scan sees live registrations. Removing an
+    /// earlier device cannot shift any of the remaining slots.
+    ///
+    /// Only clone the reference under the registry lock. Callers can inspect
+    /// device metadata and allocate after the guard has been released.
+    pub fn next_device_from(&self, start: usize) -> Option<(usize, Arc<dyn BlockDevice>)> {
+        let devices = self.devices.read();
+        devices
+            .get(start..)?
+            .iter()
+            .enumerate()
+            .find_map(|(i, slot)| {
+                let registered = slot.as_ref()?;
+                Some((start + i + 1, Arc::clone(&registered.device)))
+            })
+    }
+
     /// Get list of all registered device names.
     pub fn list_devices(&self) -> Result<Vec<String>, BlockError> {
         let devices = self.devices.read();
