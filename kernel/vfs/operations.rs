@@ -20243,7 +20243,6 @@ impl Vfs {
             _charge: holder_charge,
         })
         .map_err(|_| FsError::NoMem)?;
-        mutation.set_late_rename_committed_flag(Some(rename_flag));
         let cb_holder = Arc::clone(&holder);
         // Reserve exact heap admission for the boxed closure (payload + charge).
         let cb_bytes = mm::allocation_charge_bytes(
@@ -20283,6 +20282,10 @@ impl Vfs {
                 }
             })
             .map_err(|_| FsError::NoMem)?;
+        // Attach the shared flag only AFTER every fallible allocation above has
+        // succeeded so an early `NoMem` never leaves `rename_flag` pinned on
+        // `mutation` after `holder`'s heap charge is released.
+        mutation.set_late_rename_committed_flag(Some(rename_flag));
         mutation.set_late_completion(cb);
         match rpc() {
             Ok(val) => {

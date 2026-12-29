@@ -710,6 +710,7 @@ fn write_raw_bytes(
         data,
         rmw_lock,
         None,
+        None,
     )
 }
 
@@ -729,9 +730,32 @@ fn write_raw_bytes_with_scratch(
         data,
         None,
         Some(dev_scratch),
+        None,
     )
 }
 
+fn write_raw_bytes_with_scratch_tracked(
+    dev: &dyn BlockDevice,
+    dev_sector_size: u64,
+    volume_bytes: u64,
+    byte_off: u64,
+    data: &[u8],
+    dev_scratch: &mut [u8],
+    write_submitted: &mut bool,
+) -> Result<(), FsError> {
+    write_raw_bytes_inner(
+        dev,
+        dev_sector_size,
+        volume_bytes,
+        byte_off,
+        data,
+        None,
+        Some(dev_scratch),
+        Some(write_submitted),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_raw_bytes_inner(
     dev: &dyn BlockDevice,
     dev_sector_size: u64,
@@ -740,6 +764,7 @@ fn write_raw_bytes_inner(
     data: &[u8],
     rmw_lock: Option<&Mutex<Fat32RmwScratch>>,
     mut dev_scratch: Option<&mut [u8]>,
+    mut write_submitted: Option<&mut bool>,
 ) -> Result<(), FsError> {
     if data.is_empty() {
         return Ok(());
@@ -789,6 +814,9 @@ fn write_raw_bytes_inner(
             return Err(FsError::Io);
         }
         buf[lead_in_sec..lead_in_sec + take].copy_from_slice(&data[consumed..consumed + take]);
+        if let Some(ref mut submitted) = write_submitted {
+            **submitted = true;
+        }
         let n = dev.write_sync(sector, buf).map_err(map_block_error)?;
         if n < sec_sz {
             return Err(FsError::Io);
@@ -804,6 +832,9 @@ fn write_raw_bytes_inner(
         let chunk = aligned.min(max_bytes);
         let chunk = (chunk / sec_sz) * sec_sz;
         let sector = cur_off / dev_sector_size;
+        if let Some(ref mut submitted) = write_submitted {
+            **submitted = true;
+        }
         let n = dev
             .write_sync(sector, &data[consumed..consumed + chunk])
             .map_err(map_block_error)?;
@@ -834,6 +865,9 @@ fn write_raw_bytes_inner(
             return Err(FsError::Io);
         }
         buf[..take].copy_from_slice(&data[consumed..consumed + take]);
+        if let Some(ref mut submitted) = write_submitted {
+            **submitted = true;
+        }
         let n = dev.write_sync(sector, buf).map_err(map_block_error)?;
         if n < sec_sz {
             return Err(FsError::Io);
@@ -1360,6 +1394,16 @@ fn build_dir_entry_slots_with_short(
     Ok(slots)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fat0WriteStatus {
+    /// No destructive FAT0 write was submitted (validation or pre-write RMW read failed).
+    NotSubmitted,
+    /// A FAT0 write was submitted and failed/short-wrote; on-disk state must be verified.
+    Uncertain,
+    /// Authoritative FAT0 write succeeded on disk.
+    Written,
+}
+
 impl Fat32Fs {
     /// Mount a FAT32 volume using the block device pointer as the exclusive mount lease key.
     pub fn mount(dev: Arc<dyn BlockDevice>) -> Result<Arc<Self>, FsError> {
@@ -1790,7 +1834,8 @@ impl Fat32Fs {
     }
 
     fn write_fat_entry_report_fat0(&self, cluster: u32, val28: u32) -> (bool, Result<(), FsError>) {
-        self.write_fat_entry_report_fat0_inner(cluster, val28, false)
+        let (status, res) = self.write_fat_entry_report_fat0_inner(cluster, val28, false);
+        (status == Fat0WriteStatus::Written, res)
     }
 
     fn write_fat_entry_report_fat0_inner(
@@ -1798,23 +1843,23 @@ impl Fat32Fs {
         cluster: u32,
         val28: u32,
         allow_lfn_fault_reclaim: bool,
-    ) -> (bool, Result<(), FsError>) {
+    ) -> (Fat0WriteStatus, Result<(), FsError>) {
         let gate = if allow_lfn_fault_reclaim {
             self.require_reclaimable_for_confirmed_detach()
         } else {
             self.require_writable()
         };
         if let Err(e) = gate {
-            return (false, Err(e));
+            return (Fat0WriteStatus::NotSubmitted, Err(e));
         }
         let (fat_sec, off_in_sec) = match self.fat0_sector_and_offset(cluster) {
             Ok(v) => v,
-            Err(e) => return (false, Err(e)),
+            Err(e) => return (Fat0WriteStatus::NotSubmitted, Err(e)),
         };
         let mut scratch = self.rmw_lock.lock();
         let existing = match self.read_fat_entry_raw_with_scratch(cluster, &mut scratch) {
             Ok(v) => v,
-            Err(e) => return (false, Err(e)),
+            Err(e) => return (Fat0WriteStatus::NotSubmitted, Err(e)),
         };
         let new_raw = (existing & !FAT32_MASK) | (val28 & FAT32_MASK);
         let encoded = new_raw.to_le_bytes();
@@ -1822,27 +1867,32 @@ impl Fat32Fs {
         // Bump `write_epoch` before modifying FAT0 so any concurrent miss-read
         // cannot refill an older snapshot into `fat_cache`.
         self.fat_cache.lock().bump_write_epoch();
-        let mut fat0_written = false;
+        let mut fat0_status = Fat0WriteStatus::NotSubmitted;
         if self.geom.num_fats > 0 {
             let fat0_off = match self.geom.fat_entry_offset(0, cluster) {
                 Ok(v) => v,
-                Err(e) => return (false, Err(e)),
+                Err(e) => return (Fat0WriteStatus::NotSubmitted, Err(e)),
             };
-            if let Err(e) = write_raw_bytes_with_scratch(
+            let mut write_submitted = false;
+            if let Err(e) = write_raw_bytes_with_scratch_tracked(
                 self.dev.as_ref(),
                 self.geom.dev_sector_size,
                 self.geom.volume_bytes,
                 fat0_off,
                 &encoded,
                 scratch.dev_sec.as_mut_slice(),
+                &mut write_submitted,
             ) {
-                // A short or partial FAT0 write may have modified the on-disk
-                // sector before returning an error; evict it from `fat_cache`
-                // so future reads re-fetch ground truth from disk.
-                self.fat_cache.lock().invalidate_sector(fat_sec);
-                return (false, Err(e));
+                if write_submitted {
+                    // A short or partial FAT0 write may have modified the on-disk
+                    // sector before returning an error; evict it from `fat_cache`
+                    // so future reads re-fetch ground truth from disk.
+                    self.fat_cache.lock().invalidate_sector(fat_sec);
+                    return (Fat0WriteStatus::Uncertain, Err(e));
+                }
+                return (Fat0WriteStatus::NotSubmitted, Err(e));
             }
-            fat0_written = true;
+            fat0_status = Fat0WriteStatus::Written;
             // Update cached FAT0 entry immediately once authoritative FAT0
             // succeeds on disk, so a mirror FAT failure below cannot leave
             // `fat_cache` out of sync with FAT0.
@@ -1853,7 +1903,7 @@ impl Fat32Fs {
         for fat_idx in 1..self.geom.num_fats {
             let off = match self.geom.fat_entry_offset(fat_idx, cluster) {
                 Ok(v) => v,
-                Err(e) => return (fat0_written, Err(e)),
+                Err(e) => return (fat0_status, Err(e)),
             };
             if let Err(e) = write_raw_bytes_with_scratch(
                 self.dev.as_ref(),
@@ -1863,10 +1913,42 @@ impl Fat32Fs {
                 &encoded,
                 scratch.dev_sec.as_mut_slice(),
             ) {
-                return (fat0_written, Err(e));
+                return (fat0_status, Err(e));
             }
         }
-        (fat0_written, Ok(()))
+        (fat0_status, Ok(()))
+    }
+
+    fn write_fat_mirrors_only(
+        &self,
+        cluster: u32,
+        val28: u32,
+        allow_lfn_fault_reclaim: bool,
+    ) -> Result<(), FsError> {
+        if self.geom.num_fats <= 1 {
+            return Ok(());
+        }
+        if allow_lfn_fault_reclaim {
+            self.require_reclaimable_for_confirmed_detach()?;
+        } else {
+            self.require_writable()?;
+        }
+        let mut scratch = self.rmw_lock.lock();
+        let existing = self.read_fat_entry_raw_with_scratch(cluster, &mut scratch)?;
+        let new_raw = (existing & !FAT32_MASK) | (val28 & FAT32_MASK);
+        let encoded = new_raw.to_le_bytes();
+        for fat_idx in 1..self.geom.num_fats {
+            let off = self.geom.fat_entry_offset(fat_idx, cluster)?;
+            write_raw_bytes_with_scratch(
+                self.dev.as_ref(),
+                self.geom.dev_sector_size,
+                self.geom.volume_bytes,
+                off,
+                &encoded,
+                scratch.dev_sec.as_mut_slice(),
+            )?;
+        }
+        Ok(())
     }
 
     fn write_fat_entry(&self, cluster: u32, val28: u32) -> Result<(), FsError> {
@@ -2454,22 +2536,50 @@ impl Fat32Fs {
                 }
                 break;
             };
-            let (fat0_ok, res) =
+            let (fat0_status, res) =
                 self.write_fat_entry_report_fat0_inner(cur, FAT32_FREE, allow_lfn_fault_reclaim);
-            if fat0_ok {
-                if let Some(ref mut free) = st.free_clusters {
-                    *free = (*free).saturating_add(1).min(self.geom.data_clusters);
+            match fat0_status {
+                Fat0WriteStatus::Written => {
+                    if let Some(ref mut free) = st.free_clusters {
+                        *free = (*free).saturating_add(1).min(self.geom.data_clusters);
+                    }
+                    if cur < st.next_free_hint {
+                        st.next_free_hint = cur;
+                    }
+                    st.fsinfo_dirty = true;
+                    if let Err(e) = res {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        // FAT0 freed the cluster, but a secondary FAT mirror failed.
+                        // Retry mirror synchronization once; if still inconsistent,
+                        // fault the volume so `shutdown_sync()` cannot report clean
+                        // durability over divergent FAT copies.
+                        if self
+                            .write_fat_mirrors_only(cur, FAT32_FREE, allow_lfn_fault_reclaim)
+                            .is_err()
+                        {
+                            self.mark_io_faulted();
+                            break;
+                        }
+                    }
                 }
-                if cur < st.next_free_hint {
-                    st.next_free_hint = cur;
+                Fat0WriteStatus::NotSubmitted => {
+                    if let Err(e) = res {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    // Pre-write validation or RMW read failed before any write
+                    // reached the device; FAT0 is untouched, so do not escalate.
+                    break;
                 }
-                st.fsinfo_dirty = true;
-            }
-            if let Err(e) = res {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-                if !fat0_ok {
+                Fat0WriteStatus::Uncertain => {
+                    if let Err(e) = res {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
                     match self.read_fat_entry_noalloc(cur) {
                         Ok(v) if v == FAT32_FREE => {
                             if let Some(ref mut free) = st.free_clusters {
@@ -2479,6 +2589,15 @@ impl Fat32Fs {
                                 st.next_free_hint = cur;
                             }
                             st.fsinfo_dirty = true;
+                            // FAT0 write actually persisted before returning error;
+                            // bring secondary FAT mirrors into sync or fault closed.
+                            if self
+                                .write_fat_mirrors_only(cur, FAT32_FREE, allow_lfn_fault_reclaim)
+                                .is_err()
+                            {
+                                self.mark_io_faulted();
+                                break;
+                            }
                         }
                         Ok(v) if v == next_raw => {
                             // Harmless pre-write failure: FAT0 entry remained intact.
@@ -5237,7 +5356,11 @@ impl FileSystem for Fat32Fs {
             DurabilityGuarantee::FlushBarrier => self.dev.flush().map_err(map_block_error),
             DurabilityGuarantee::Unsupported => Err(FsError::NotSupported),
         };
-        fsinfo_res.and(dev_res)
+        let res = fsinfo_res.and(dev_res);
+        if self.indeterminate_disk_fault.load(Ordering::Acquire) {
+            return Err(FsError::Io);
+        }
+        res
     }
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
@@ -7642,13 +7765,22 @@ pub(crate) mod tests {
             assert_eq!(&buf, b"fresh");
         }
 
-        // 2. Failed FAT0 write followed by failed verification read during
-        //    deferred reclamation must escalate `indeterminate_disk_fault = true`
-        //    so subsequent confirmed-detach reclamations fail closed.
+        // 2. FAT0 failure classification & secondary-FAT mirror divergence during
+        //    deferred reclamation:
+        //    (a) Pre-write RMW read failure (no `write_sync` submitted) must NOT
+        //        escalate `indeterminate_disk_fault`.
+        //    (b) Failed FAT0 `write_sync` followed by failed verification read MUST
+        //        escalate `indeterminate_disk_fault` so subsequent reclamations fail closed.
+        //    (c) Secondary FAT mirror write failure after FAT0 freed the cluster
+        //        must fault closed so `shutdown_sync()` cannot report clean durability.
         {
             struct FatReadWriteFaultDisk {
                 inner: Arc<MemBlockDevice>,
-                fail_sector: AtomicU64,
+                fail_write_sector: AtomicU64,
+                fail_read_sector: AtomicU64,
+                fail_read_after_write_fail: AtomicBool,
+                write_failed: AtomicBool,
+                read_failed: AtomicBool,
             }
             impl BlockDevice for FatReadWriteFaultDisk {
                 fn name(&self) -> &str {
@@ -7665,23 +7797,33 @@ pub(crate) mod tests {
                     Err(BlockError::NotSupported)
                 }
                 fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
-                    let target = self.fail_sector.load(Ordering::Acquire);
+                    let target = self.fail_read_sector.load(Ordering::Acquire);
                     let n_sec = (buf.len() / 512) as u64;
-                    if target != u64::MAX && sector <= target && target < sector + n_sec {
+                    if target != u64::MAX
+                        && sector <= target
+                        && target < sector + n_sec
+                        && (!self.fail_read_after_write_fail.load(Ordering::Acquire)
+                            || self.write_failed.load(Ordering::Acquire))
+                    {
+                        self.read_failed.store(true, Ordering::Release);
                         return Err(BlockError::Io);
                     }
                     self.inner.read_sync(sector, buf)
                 }
                 fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
-                    let target = self.fail_sector.load(Ordering::Acquire);
+                    let target = self.fail_write_sector.load(Ordering::Acquire);
                     let n_sec = (buf.len() / 512) as u64;
                     if target != u64::MAX && sector <= target && target < sector + n_sec {
+                        self.write_failed.store(true, Ordering::Release);
                         return Err(BlockError::Io);
                     }
                     self.inner.write_sync(sector, buf)
                 }
                 fn flush(&self) -> Result<(), BlockError> {
-                    Ok(())
+                    self.inner.flush()
+                }
+                fn durability(&self) -> DurabilityGuarantee {
+                    DurabilityGuarantee::FlushBarrier
                 }
             }
 
@@ -7689,7 +7831,11 @@ pub(crate) mod tests {
             let mem = MemBlockDevice::test_new("fat32-indet-mem", img);
             let disk = Arc::try_new(FatReadWriteFaultDisk {
                 inner: mem,
-                fail_sector: AtomicU64::new(u64::MAX),
+                fail_write_sector: AtomicU64::new(u64::MAX),
+                fail_read_sector: AtomicU64::new(u64::MAX),
+                fail_read_after_write_fail: AtomicBool::new(false),
+                write_failed: AtomicBool::new(false),
+                read_failed: AtomicBool::new(false),
             })
             .unwrap();
             let dev: Arc<dyn BlockDevice> = Arc::clone(&disk) as Arc<dyn BlockDevice>;
@@ -7699,6 +7845,10 @@ pub(crate) mod tests {
             let root = fs.root_inode();
             let topo = crate::topology::write();
 
+            let f0 = fs
+                .create(&root, "F0.TXT", FileMode::regular(0o644), &topo.setup(0, 0))
+                .unwrap();
+            f0.write_at(0, b"zero").unwrap();
             let f1 = fs
                 .create(&root, "F1.TXT", FileMode::regular(0o644), &topo.setup(0, 0))
                 .unwrap();
@@ -7707,6 +7857,8 @@ pub(crate) mod tests {
                 .create(&root, "F2.TXT", FileMode::regular(0o644), &topo.setup(0, 0))
                 .unwrap();
             f2.write_at(0, b"two").unwrap();
+            fs.unlink(&root, "F0.TXT", f0.ino(), Some(false), &topo.setup(0, 0))
+                .unwrap();
             fs.unlink(&root, "F1.TXT", f1.ino(), Some(false), &topo.setup(0, 0))
                 .unwrap();
             fs.unlink(&root, "F2.TXT", f2.ino(), Some(false), &topo.setup(0, 0))
@@ -7715,17 +7867,47 @@ pub(crate) mod tests {
             fs.mark_lfn_cleanup_faulted();
             assert!(!fs.indeterminate_disk_fault.load(Ordering::Acquire));
 
-            // Fail BOTH FAT0 write AND verification read while dropping `f1`:
-            // must escalate `indeterminate_disk_fault = true`!
+            // (a) Pre-write RMW read failure before any `write_sync` must NOT
+            //     escalate `indeterminate_disk_fault`.
+            let f0_cluster = fs.state.lock().metas.get(&f0.ino()).unwrap().first_cluster;
+            let f0_fat0_sec = u64::from(fs.geom.reserved_sectors)
+                + (u64::from(f0_cluster) * 4) / u64::from(fs.geom.bytes_per_sector);
+            let _ = fs.read_fat_entry_noalloc(f0_cluster).unwrap();
+            disk.fail_read_after_write_fail
+                .store(false, Ordering::Release);
+            disk.fail_read_sector.store(f0_fat0_sec, Ordering::Release);
+            drop(f0);
+            disk.fail_read_sector.store(u64::MAX, Ordering::Release);
+            assert!(
+                disk.read_failed.load(Ordering::Acquire)
+                    && !disk.write_failed.load(Ordering::Acquire),
+                "pre-write read fault must fail before write_sync is submitted"
+            );
+            assert!(
+                !fs.indeterminate_disk_fault.load(Ordering::Acquire),
+                "pre-write RMW read failure must NOT escalate indeterminate_disk_fault"
+            );
+
+            // (b) Allow initial RMW read, fail FAT0 `write_sync`, then fail
+            //     verification `read_sync`: MUST escalate `indeterminate_disk_fault`!
             let f1_cluster = fs.state.lock().metas.get(&f1.ino()).unwrap().first_cluster;
             let fat0_sec = u64::from(fs.geom.reserved_sectors)
                 + (u64::from(f1_cluster) * 4) / u64::from(fs.geom.bytes_per_sector);
-            // Warm `fat_cache` for Pass 1, then fault FAT0 sector on Pass 2 write & verify read.
             let _ = fs.read_fat_entry_noalloc(f1_cluster).unwrap();
-            disk.fail_sector.store(fat0_sec, Ordering::Release);
+            disk.write_failed.store(false, Ordering::Release);
+            disk.read_failed.store(false, Ordering::Release);
+            disk.fail_read_after_write_fail
+                .store(true, Ordering::Release);
+            disk.fail_write_sector.store(fat0_sec, Ordering::Release);
+            disk.fail_read_sector.store(fat0_sec, Ordering::Release);
             drop(f1);
-            disk.fail_sector.store(u64::MAX, Ordering::Release);
-
+            disk.fail_write_sector.store(u64::MAX, Ordering::Release);
+            disk.fail_read_sector.store(u64::MAX, Ordering::Release);
+            assert!(
+                disk.write_failed.load(Ordering::Acquire)
+                    && disk.read_failed.load(Ordering::Acquire),
+                "both targeted FAT0 write failure and post-write verification read failure must execute"
+            );
             assert!(
                 fs.indeterminate_disk_fault.load(Ordering::Acquire),
                 "unverified FAT0 write failure during deferred reclamation must escalate to indeterminate_disk_fault"
@@ -7737,6 +7919,65 @@ pub(crate) mod tests {
                 fs.read_fat_entry_noalloc(f2_cluster).unwrap(),
                 FAT32_FREE,
                 "once indeterminate_disk_fault is set, subsequent deferred reclamations must fail closed"
+            );
+            assert_eq!(
+                fs.shutdown_sync(),
+                Err(FsError::Io),
+                "shutdown_sync must fail closed once indeterminate_disk_fault is set"
+            );
+
+            // (c) Secondary FAT mirror failure during deferred reclamation must
+            //     fault closed so `shutdown_sync()` cannot report clean durability.
+            let img_m = format_fat32_buffer(4096, 1);
+            let mem_m = MemBlockDevice::test_new("fat32-mirror-mem", img_m);
+            let disk_m = Arc::try_new(FatReadWriteFaultDisk {
+                inner: mem_m,
+                fail_write_sector: AtomicU64::new(u64::MAX),
+                fail_read_sector: AtomicU64::new(u64::MAX),
+                fail_read_after_write_fail: AtomicBool::new(false),
+                write_failed: AtomicBool::new(false),
+                read_failed: AtomicBool::new(false),
+            })
+            .unwrap();
+            let dev_m: Arc<dyn BlockDevice> = Arc::clone(&disk_m) as Arc<dyn BlockDevice>;
+            let lease_m = Arc::as_ptr(&dev_m) as *const () as usize;
+            let fs_m = Fat32Fs::mount_with_options(dev_m, lease_m, Fat32MountOptions::default())
+                .expect("mount mirror");
+            assert!(fs_m.geom.num_fats >= 2, "test image must have FAT mirror");
+            let root_m = fs_m.root_inode();
+            let fm = fs_m
+                .create(
+                    &root_m,
+                    "FM.TXT",
+                    FileMode::regular(0o644),
+                    &topo.setup(0, 0),
+                )
+                .unwrap();
+            fm.write_at(0, b"mirror").unwrap();
+            fs_m.unlink(&root_m, "FM.TXT", fm.ino(), Some(false), &topo.setup(0, 0))
+                .unwrap();
+            fs_m.mark_lfn_cleanup_faulted();
+            let fm_cluster = fs_m
+                .state
+                .lock()
+                .metas
+                .get(&fm.ino())
+                .unwrap()
+                .first_cluster;
+            let fat1_off = fs_m.geom.fat_entry_offset(1, fm_cluster).unwrap();
+            let fat1_sec = fat1_off / fs_m.geom.dev_sector_size;
+            disk_m.fail_write_sector.store(fat1_sec, Ordering::Release);
+            drop(fm);
+            disk_m.fail_write_sector.store(u64::MAX, Ordering::Release);
+            assert!(disk_m.write_failed.load(Ordering::Acquire));
+            assert!(
+                fs_m.indeterminate_disk_fault.load(Ordering::Acquire),
+                "unresolved secondary FAT mirror failure during deferred reclamation must fault closed"
+            );
+            assert_eq!(
+                fs_m.shutdown_sync(),
+                Err(FsError::Io),
+                "shutdown_sync must NOT report clean durability when FAT mirrors diverged"
             );
         }
     }
