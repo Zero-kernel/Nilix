@@ -95,6 +95,7 @@ pub fn idle_tick(
 pub enum Sample {
     HaltTimeout,
     NoKickAfterExit,
+    RacedExit,
     WrongKickCount(u64),
     ExitTimeout,
     HandlerTimeout { latency: u64 },
@@ -108,6 +109,23 @@ impl Sample {
     }
 }
 
+/// Never credit a prior timer wake to a later kick. The local timer
+/// updates its counter before the AP publishes its halt exit. A handler
+/// observed only after we stopped the clock cannot validate that timestamp.
+#[inline]
+pub fn exit_observation(
+    generation: u64,
+    exits: impl Fn() -> u64,
+    no_timer: impl FnOnce() -> bool,
+    acknowledged: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let seen = exits();
+    if seen == generation {
+        return None;
+    }
+    Some(seen.wrapping_sub(generation) == 1 && acknowledged() && no_timer() && exits() == seen)
+}
+
 /// Time the real flush through the first observed halt exit on the same BSP
 /// clock. Only an exit already observed at the flush can excuse a missing
 /// kick. A later tick while waiting must never turn a missing send into a retry.
@@ -115,7 +133,7 @@ impl Sample {
 pub fn measure(
     now: impl Fn() -> u64,
     flush: impl FnOnce(),
-    mut exited: impl FnMut() -> bool,
+    mut exit: impl FnMut() -> Option<bool>,
     clock: impl FnMut() -> u64,
     limit: u64,
     sent: impl FnOnce() -> u64,
@@ -128,7 +146,7 @@ pub fn measure(
         || {
             let immediate = first;
             first = false;
-            exited().then_some(immediate)
+            exit().map(|valid| (immediate, valid))
         },
         now,
         clock,
@@ -137,16 +155,19 @@ pub fn measure(
     );
     // Inspect counters only after the exit timestamp, even on a delayed wake.
     match sent() {
-        0 if matches!(woke, Some((true, _))) => return Sample::NoKickAfterExit,
+        0 if matches!(woke, Some(((true, _), _))) => return Sample::NoKickAfterExit,
         1 => {}
         n => return Sample::WrongKickCount(n),
     }
-    let Some((_, at)) = woke else {
+    let Some(((_, valid), at)) = woke else {
         return Sample::ExitTimeout;
     };
     let latency = at.wrapping_sub(start);
     if !wait_for_handler() {
         return Sample::HandlerTimeout { latency };
+    }
+    if !valid {
+        return Sample::RacedExit;
     }
     Sample::Latency(latency)
 }
@@ -269,6 +290,53 @@ mod tests {
     }
 
     #[test]
+    fn wait_kick_probe_never_credits_an_earlier_timer_exit() {
+        // Armed at G. Before the flush, a timer advanced the AP to G+1.
+        // A later handler and G+2 must not validate the old short timestamp.
+        let generation = Cell::new(8u64);
+        let time = Cell::new(0);
+        let result = measure(
+            || time.get(),
+            || time.set(5),
+            || exit_observation(7, || generation.get(), || false, || false),
+            || unreachable!(),
+            1000,
+            || 1,
+            || {
+                generation.set(9);
+                time.set(500);
+                true
+            },
+        );
+        assert_eq!(result, Sample::RacedExit);
+        assert!(!result.within_half_tick(100));
+        assert_eq!(generation.get(), 9);
+        let classify = |seen, timer: bool, ack| exit_observation(7, || seen, || !timer, || ack);
+        assert_eq!(classify(7, false, false), None);
+        assert_eq!(classify(8, false, false), Some(false));
+        assert_eq!(classify(8, true, true), Some(false));
+        assert_eq!(classify(9, false, true), Some(false));
+        assert_eq!(classify(8, false, true), Some(true));
+        assert_eq!(
+            exit_observation(u64::MAX, || 0, || true, || true),
+            Some(true)
+        );
+        generation.set(8);
+        assert_eq!(
+            exit_observation(
+                7,
+                || generation.get(),
+                || true,
+                || {
+                    generation.set(9);
+                    true
+                }
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn wait_kick_probe_rejects_all_three_slow_tcg_wakes() {
         let tick = 21_293_698;
         for latency in [11_118_482, 28_334_915, 53_994_643] {
@@ -276,7 +344,7 @@ mod tests {
             let sample = measure(
                 || now.get(),
                 || now.set(latency),
-                || true,
+                || Some(true),
                 || unreachable!(),
                 10_000_000_000,
                 || 1,
@@ -294,7 +362,7 @@ mod tests {
             let sample = measure(
                 || clock.get(),
                 || clock.set(107),
-                || immediate || clock.get() == 111,
+                || (immediate || clock.get() == 111).then_some(true),
                 || {
                     assert!(!immediate);
                     clock.set(111);
@@ -322,7 +390,7 @@ mod tests {
             measure(
                 || clock.get(),
                 || clock.set(if immediate { at } else { 41 }),
-                || immediate || clock.get() == at,
+                || (immediate || clock.get() == at).then_some(true),
                 || {
                     clock.set(at);
                     41
@@ -339,7 +407,7 @@ mod tests {
             assert_eq!(attempt(1, immediate, 50, true), Sample::Latency(10));
             assert_eq!(attempt(1, immediate, 51, true), Sample::ExitTimeout);
         }
-        let stalled = measure(|| 40, || {}, || false, || 51, 10, || 1, || unreachable!());
+        let stalled = measure(|| 40, || {}, || None, || 51, 10, || 1, || unreachable!());
         assert_eq!(stalled, Sample::ExitTimeout);
         let missed = attempt(1, false, 50, false);
         assert_eq!(missed, Sample::HandlerTimeout { latency: 10 });
