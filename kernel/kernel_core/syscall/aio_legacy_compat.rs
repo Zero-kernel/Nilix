@@ -725,8 +725,8 @@ pub(super) fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: *const usize) -> Sysca
     Ok(submitted)
 }
 
-/// Non-blocking fast path for `io_getevents(208)` / `io_pgetevents(333)` (returns `None` only when
-/// fewer than `min_nr` completions are ready and blocking is required).
+/// Non-blocking fast path for `io_getevents(208)` / `io_pgetevents(333)`.
+/// Returning `None` leaves every completion available to the full syscall path.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_io_getevents_nonblock_fast(
@@ -769,36 +769,91 @@ pub(super) fn sys_io_getevents_nonblock_fast(
         }
         is_zero_timeout = tv_sec == 0 && tv_nsec == 0;
     }
-    if max_nr == 0 {
-        return Some(Ok(0));
+    try_getevents_now(&ctx_arc, min_want, max_nr, is_zero_timeout, |index, ev| {
+        let dst = (events_ptr as usize)
+            .checked_add(index * 32)
+            .ok_or(SyscallError::EFAULT)?;
+        copy_to_user(dst as *mut u8, &serialize_io_event(ev))
+    })
+}
+
+fn try_getevents_now(
+    ctx: &AioContext,
+    min_want: usize,
+    max_nr: usize,
+    is_zero_timeout: bool,
+    mut copy_event: impl FnMut(usize, &IoEvent) -> Result<(), SyscallError>,
+) -> Option<SyscallResult> {
+    // Other readers can drain the ring between pops, even if its current
+    // length meets the minimum. Let the wait loop own all partial progress.
+    if min_want > 1 && !is_zero_timeout {
+        return None;
     }
     let mut copied = 0usize;
     while copied < max_nr {
-        let Some(ev) = ctx_arc.pop_front() else {
+        let Some(ev) = ctx.pop_front() else {
             break;
         };
-        let Some(dst) = (events_ptr as usize).checked_add(copied * 32) else {
-            ctx_arc.push_front_infallible(ev);
-            return Some(if copied > 0 {
-                Ok(copied)
-            } else {
-                Err(SyscallError::EFAULT)
-            });
-        };
-        let raw = serialize_io_event(&ev);
-        if let Err(e) = copy_to_user(dst as *mut u8, &raw) {
-            ctx_arc.push_front_infallible(ev);
+        if let Err(e) = copy_event(copied, &ev) {
+            ctx.push_front_infallible(ev);
             return Some(if copied > 0 { Ok(copied) } else { Err(e) });
         }
         copied += 1;
     }
-    if copied >= min_want || is_zero_timeout {
-        return Some(Ok(copied));
+    (copied >= min_want || is_zero_timeout).then_some(Ok(copied))
+}
+
+#[cfg(test)]
+#[test]
+fn aio_getevents_multi_event_wait_defers_before_consuming() {
+    let events = [1, 2].map(|data| IoEvent {
+        data,
+        ..IoEvent::default()
+    });
+    for ready in 0..=2 {
+        let ctx = AioContext::try_new(2).unwrap();
+        for &ev in &events[..ready] {
+            ctx.try_push_event(ev).unwrap();
+        }
+        // A positive or absent timeout allows blocking. Fallback must leave
+        // both the caller's buffer and the FIFO untouched.
+        assert_eq!(
+            try_getevents_now(&ctx, 2, 2, false, |_, _| panic!("copied before fallback")),
+            None
+        );
+        let mut output = [IoEvent::default(); 2];
+        assert_eq!(
+            try_getevents_now(&ctx, 2, 2, true, |index, ev| {
+                output[index] = *ev;
+                Ok(())
+            }),
+            Some(Ok(ready))
+        );
+        assert_eq!(output[..ready], events[..ready]);
+        assert_eq!(ctx.pop_front(), None);
     }
-    if copied > 0 {
-        return Some(Ok(copied));
-    }
-    None
+}
+
+#[cfg(test)]
+#[test]
+fn aio_getevents_poll_and_single_event_fast_paths() {
+    let ctx = AioContext::try_new(1).unwrap();
+    assert_eq!(
+        try_getevents_now(&ctx, 0, 1, false, |_, _| Ok(())),
+        Some(Ok(0))
+    );
+    assert_eq!(try_getevents_now(&ctx, 1, 1, false, |_, _| Ok(())), None);
+    let ev = IoEvent::default();
+    ctx.try_push_event(ev).unwrap();
+    assert_eq!(
+        try_getevents_now(&ctx, 1, 1, false, |_, _| Err(SyscallError::EFAULT)),
+        Some(Err(SyscallError::EFAULT))
+    );
+    assert_eq!(
+        try_getevents_now(&ctx, 1, 1, false, |_, _| Ok(())),
+        Some(Ok(1))
+    );
+    assert_eq!(ctx.pop_front(), None);
 }
 
 /// io_getevents(208) - read asynchronous I/O completion events from a context.
