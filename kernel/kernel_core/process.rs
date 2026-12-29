@@ -9808,6 +9808,27 @@ static EXEC_ACCT_SLOTS: [ExecAcctStorage; PROCESS_ARC_CHARGE_SLOTS] =
     [const { ExecAcctStorage(core::cell::UnsafeCell::new(ExecAcctExt::zeroed())) };
         PROCESS_ARC_CHARGE_SLOTS];
 
+/// Out-of-line per-task KCOV coverage storage in `.bss`, indexed by the same
+/// uniquely owned `ExecAcctSlot(u16)` index as `EXEC_ACCT_SLOTS` so
+/// `size_of::<Process>() <= 3776` holds even under `--features kcov`
+/// (`build-syz-kcov`). Kept in a separate array from `EXEC_ACCT_SLOTS` so
+/// `&mut ExecAcctExt` accounting mutations NEVER alias a live lock-free
+/// `try_with_current_kcov` pointer into `TaskKcovState::buffer`.
+#[cfg(feature = "kcov")]
+struct KcovSlotStorage(core::cell::UnsafeCell<Option<TaskKcovState>>);
+
+// SAFETY: Each slot `i` whose bit is set in `EXEC_ACCT_BANKS[i / 64]` is
+// uniquely owned by one live `ExecAcctSlot(i)`. Once installed (`None -> Some`),
+// the slot is immutable and accessed only via shared `&Mutex<CoverageBuffer>`
+// pointers until recycle or drop (when `on_cpu == false` and no CPU holds its
+// switch token).
+#[cfg(feature = "kcov")]
+unsafe impl Sync for KcovSlotStorage {}
+
+#[cfg(feature = "kcov")]
+static KCOV_TASK_SLOTS: [KcovSlotStorage; PROCESS_ARC_CHARGE_SLOTS] =
+    [const { KcovSlotStorage(core::cell::UnsafeCell::new(None)) }; PROCESS_ARC_CHARGE_SLOTS];
+
 /// Uniquely owned 2-byte handle to an out-of-line [`ExecAcctExt`] slot in `.bss`.
 #[derive(Debug)]
 struct ExecAcctSlot(u16);
@@ -9830,6 +9851,10 @@ impl ExecAcctSlot {
                 // and no other `ExecAcctSlot(index)` exists.
                 unsafe {
                     *EXEC_ACCT_SLOTS[index].0.get() = ExecAcctExt::zeroed();
+                    #[cfg(feature = "kcov")]
+                    {
+                        *KCOV_TASK_SLOTS[index].0.get() = None;
+                    }
                 }
                 return Ok(Self(index as u16));
             }
@@ -9860,6 +9885,10 @@ impl Drop for ExecAcctSlot {
         unsafe {
             let slot = &mut *EXEC_ACCT_SLOTS[index].0.get();
             slot.reset();
+            #[cfg(feature = "kcov")]
+            {
+                *KCOV_TASK_SLOTS[index].0.get() = None;
+            }
         }
         with_irq_safe_lock(&EXEC_ACCT_BANKS[index / 64], |occupied| {
             *occupied &= !(1u64 << (index % 64));
@@ -12925,15 +12954,6 @@ pub struct Process {
     /// corresponding parent wake. Reapers must wait until this handoff clears.
     pub switch_reap_pending: AtomicBool,
 
-    // ========== KCOV (Kernel Code Coverage) ==========
-    /// Coverage buffer for fuzzing infrastructure
-    ///
-    /// When initialized via sys_kcov_init, tracks which code edges were hit
-    /// during task execution. Used for coverage-guided fuzzing.
-    /// None = coverage not initialized for this task.
-    #[cfg(feature = "kcov")]
-    kcov: Option<TaskKcovState>,
-
     /// Aggregate lifetime charge for construction-time shared control blocks
     /// and the retained process-name buffer. The outer PCB Arc has an
     /// independent allocator-owned charge that survives the last strong owner
@@ -13856,8 +13876,6 @@ impl Process {
                 active_stdin_wait_gen: _,
                 on_cpu: _,
                 switch_reap_pending: _,
-                #[cfg(feature = "kcov")]
-                    kcov: _,
                 _name_heap_charge: _,
                 _vfork_mm_heap_charge: _,
                 _heap_charge: _,
@@ -14109,9 +14127,6 @@ impl Process {
         addr_of_mut!((*dst).futex_cleanup_done).write(core::sync::atomic::AtomicBool::new(false));
         addr_of_mut!((*dst).teardown_done).write(core::sync::atomic::AtomicBool::new(false));
         addr_of_mut!((*dst).perf_exit_cpu_ns).write(None);
-        // KCOV: coverage not initialized at birth
-        #[cfg(feature = "kcov")]
-        addr_of_mut!((*dst).kcov).write(None);
         addr_of_mut!((*dst)._name_heap_charge).write(None);
         addr_of_mut!((*dst)._vfork_mm_heap_charge).write(None);
         addr_of_mut!((*dst)._heap_charge).write(heap_charge);
@@ -14119,8 +14134,19 @@ impl Process {
 
     #[cfg(feature = "kcov")]
     #[inline]
+    pub(crate) fn task_kcov_ref(&self) -> Option<&TaskKcovState> {
+        // SAFETY: `self.exec_ext_slot` uniquely owns this index in
+        // `KCOV_TASK_SLOTS`. Once installed (`None -> Some`), the slot is never
+        // mutated again until recycle/drop (when `on_cpu == false` and no CPU
+        // holds its switch token), so reading a shared reference never aliases
+        // any `&mut`.
+        unsafe { (&*KCOV_TASK_SLOTS[self.exec_ext_slot.0 as usize].0.get()).as_ref() }
+    }
+
+    #[cfg(feature = "kcov")]
+    #[inline]
     pub(crate) fn task_kcov_initialized(&self) -> bool {
-        self.kcov.is_some()
+        self.task_kcov_ref().is_some()
     }
 
     /// Install a fully allocated private KCOV state exactly once.
@@ -14132,11 +14158,30 @@ impl Process {
         &mut self,
         state: TaskKcovState,
     ) -> Result<usize, TaskKcovState> {
-        if self.kcov.is_some() {
+        // Check via shared reference first so a rejected duplicate install
+        // never creates `&mut` over an already-published `TaskKcovState`.
+        if self.task_kcov_ref().is_some() {
             return Err(state);
         }
-        self.kcov = Some(state);
+        let idx = self.exec_ext_slot.0 as usize;
+        // SAFETY: `&mut self` holds exclusive PCB ownership, the slot is
+        // currently `None` (so no live KCOV token points into it), and
+        // `KCOV_TASK_SLOTS` is disjoint from `EXEC_ACCT_SLOTS`.
+        unsafe {
+            *KCOV_TASK_SLOTS[idx].0.get() = Some(state);
+        }
         Ok(task_kcov_switch_token(self))
+    }
+
+    #[cfg(feature = "kcov")]
+    #[inline]
+    fn clear_task_kcov_for_recycle(&mut self) {
+        let idx = self.exec_ext_slot.0 as usize;
+        // SAFETY: Called only while recycling a reaped Zombie (`on_cpu == false`)
+        // when no CPU holds a KCOV switch token for this task.
+        unsafe {
+            *KCOV_TASK_SLOTS[idx].0.get() = None;
+        }
     }
 
     /// Reserve an FD number and its hierarchical `files.max` charge
@@ -18104,7 +18149,7 @@ fn try_recycle_reaped_pcb(
             proc.rt_sigqueue = crate::signal::RtSigQueue::new();
             #[cfg(feature = "kcov")]
             {
-                proc.kcov = None;
+                proc.clear_task_kcov_for_recycle();
             }
 
             let reused_fd_table = if fds_to_drop.capacity() > 0
@@ -18539,8 +18584,6 @@ fn try_pop_recycled_pcb_for_fork(
                 active_stdin_wait_gen: _,
                 on_cpu: _,
                 switch_reap_pending: _,
-                #[cfg(feature = "kcov")]
-                    kcov: _,
                 _name_heap_charge: _,
                 _vfork_mm_heap_charge: _,
                 _heap_charge: _,
@@ -19941,15 +19984,16 @@ fn try_pin_kcov_publication_context() -> Option<cpu_local::CurrentCpuPin> {
 
 /// Capture the immutable token for a PCB while its lock is already held.
 ///
-/// Once installed, task KCOV state is never moved or removed. The PCB itself is
-/// stable inside its process Arc, so this pointer remains valid until teardown.
+/// Once installed, task KCOV state is never moved or removed. Its out-of-line
+/// slot in `KCOV_TASK_SLOTS` is pinned in static `.bss` storage for the
+/// lifetime of the PCB's `ExecAcctSlot`, so this pointer remains valid until
+/// recycle or teardown.
 #[inline]
 pub fn task_kcov_switch_token(proc: &Process) -> usize {
     #[cfg(feature = "kcov")]
     {
         return proc
-            .kcov
-            .as_ref()
+            .task_kcov_ref()
             .map(|state| &state.buffer as *const Mutex<coverage::CoverageBuffer> as usize)
             .unwrap_or(0);
     }
@@ -20265,8 +20309,7 @@ mod kcov_task_tests {
         {
             let parent_guard = parent.lock();
             let held_buffer = parent_guard
-                .kcov
-                .as_ref()
+                .task_kcov_ref()
                 .expect("installed parent KCOV")
                 .buffer
                 .lock();
