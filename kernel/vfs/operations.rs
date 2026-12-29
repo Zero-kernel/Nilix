@@ -644,6 +644,7 @@ struct MountCoverageMeta {
 /// synchronous completion and `CancelCleanup::LateCallback`.
 struct LateCommitHolder {
     plan: Mutex<Option<UnlockedCommitPlan>>,
+    rename_committed: core::sync::atomic::AtomicBool,
     _charge: mm::HeapCharge,
 }
 
@@ -20231,6 +20232,7 @@ impl Vfs {
             .map_err(|_| FsError::NoMem)?;
         let holder = Arc::try_new(LateCommitHolder {
             plan: Mutex::new(Some(plan)),
+            rename_committed: core::sync::atomic::AtomicBool::new(false),
             _charge: holder_charge,
         })
         .map_err(|_| FsError::NoMem)?;
@@ -20262,7 +20264,9 @@ impl Vfs {
                                 *created_nodeid = late_nodeid;
                             }
                         } else {
-                            Self::normalize_unlocked_rename_plan(&mut p, false);
+                            let committed = cb_holder.rename_committed.load(Ordering::Acquire)
+                                || late_nodeid.is_some_and(|v| v != 0);
+                            Self::normalize_unlocked_rename_plan(&mut p, committed);
                         }
                         Self::commit_unlocked_plan(p);
                     } else {
@@ -20298,6 +20302,9 @@ impl Vfs {
                 Ok(val)
             }
             Err(err) => {
+                if mutation.rename_committed() {
+                    holder.rename_committed.store(true, Ordering::Release);
+                }
                 let unused_cb = mutation.take_late_completion();
                 drop(unused_cb);
                 if mutation.create_succeeded() || mutation.created_nodeid().is_some() {
@@ -42024,6 +42031,7 @@ mod tests {
         captured_late_cb: spin::Mutex<Option<topology::LateCompletionCallback>>,
         inject_eintr_unlink: core::sync::atomic::AtomicBool,
         inject_eintr_create: core::sync::atomic::AtomicBool,
+        single_link_aliases: core::sync::atomic::AtomicBool,
     }
 
     impl ForeignDetachTestFs {
@@ -42061,6 +42069,7 @@ mod tests {
                 captured_late_cb: spin::Mutex::new(None),
                 inject_eintr_unlink: core::sync::atomic::AtomicBool::new(false),
                 inject_eintr_create: core::sync::atomic::AtomicBool::new(false),
+                single_link_aliases: core::sync::atomic::AtomicBool::new(false),
             })
             .unwrap();
             (
@@ -42094,6 +42103,7 @@ mod tests {
                 captured_late_cb: spin::Mutex::new(None),
                 inject_eintr_unlink: core::sync::atomic::AtomicBool::new(false),
                 inject_eintr_create: core::sync::atomic::AtomicBool::new(false),
+                single_link_aliases: core::sync::atomic::AtomicBool::new(false),
             })
             .unwrap()
         }
@@ -42126,6 +42136,9 @@ mod tests {
         }
         fn is_userspace_blocking(&self) -> bool {
             self.blocking
+        }
+        fn uses_single_link_entry_aliases(&self) -> bool {
+            self.single_link_aliases.load(Ordering::Acquire)
         }
         fn root_inode(&self) -> Arc<dyn Inode> {
             self.inner.root_inode()
@@ -68408,6 +68421,113 @@ mod tests {
             );
         }
 
+        vfs.drain_pending_fs_shutdowns();
+    }
+
+    #[test]
+    fn delayed_alias_rename_completion_preserves_commit_outcome() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let (test_fs, _, _, _) = ForeignDetachTestFs::new(true);
+        test_fs.single_link_aliases.store(true, Ordering::Release);
+        let alias_fs: Arc<dyn FileSystem> = Arc::clone(&test_fs) as Arc<dyn FileSystem>;
+        let root_inode = alias_fs.root_inode();
+        let vfs = fixture();
+        let shared = vfs.shared_if_init().expect("vfs shared");
+        let root_mount = vfs
+            .ensure_namespace_table(&ROOT_MNT_NAMESPACE)
+            .expect("root table")
+            .root()
+            .expect("root mount");
+        let entry_key = UnlockedEntryKey::new(
+            alias_fs.fs_id(),
+            root_inode.ino(),
+            crate::path::ExecEntryName::try_new("foo.txt").unwrap(),
+            true,
+        );
+
+        for (late_detail, mark_ctx_committed, expect_committed) in [
+            (Some(1u64), false, true),
+            (None, true, true),
+            (Some(0u64), false, false),
+            (None, false, false),
+        ] {
+            let topo = topology::write();
+            let mutation = topo.setup(0, 0);
+            let plan = UnlockedCommitPlan {
+                shared: Arc::clone(&shared),
+                caller_ns_id: ROOT_MNT_NAMESPACE.id(),
+                emitter: None,
+                kind: UnlockedMutationKind::Rename {
+                    fs: Arc::clone(&alias_fs),
+                    old_parent: root_mount.clone(),
+                    old_name: crate::path::ExecEntryName::try_new("Foo.txt").unwrap(),
+                    new_parent: root_mount.clone(),
+                    new_name: crate::path::ExecEntryName::try_new("FOO.TXT").unwrap(),
+                    source: Arc::clone(&root_inode),
+                    dest: Some(Arc::clone(&root_inode)),
+                    dest_last_link: false,
+                    case_only_rename: true,
+                    same_inode_noop: false,
+                    emit_fs_notify: false,
+                },
+                _writer_guard: crate::path::MountWriterGuard::try_acquire(&root_mount.mount)
+                    .expect("writer"),
+                _entry_guard: UnlockedEntryGuard::acquire_one(&shared, entry_key.clone())
+                    .expect("entry guard"),
+            };
+            let mut captured_cb: Option<topology::LateCompletionCallback> = None;
+            let res: Result<(), FsError> = Vfs::execute_unlocked_with_late_commit_inner(
+                &mutation,
+                plan,
+                |_| None,
+                || {
+                    if mark_ctx_committed {
+                        mutation.mark_rename_committed();
+                    }
+                    captured_cb = mutation.take_late_completion();
+                    Err(FsError::Interrupted)
+                },
+            );
+            assert_eq!(res, Err(FsError::Interrupted));
+            drop(topo);
+            if let Some(cb) = captured_cb {
+                cb(0, late_detail);
+            }
+
+            // Verify normalization preserves both committed and no-op delayed outcomes.
+            let mut probe_plan = UnlockedCommitPlan {
+                shared: Arc::clone(&shared),
+                caller_ns_id: ROOT_MNT_NAMESPACE.id(),
+                emitter: None,
+                kind: UnlockedMutationKind::Rename {
+                    fs: Arc::clone(&alias_fs),
+                    old_parent: root_mount.clone(),
+                    old_name: crate::path::ExecEntryName::try_new("Foo.txt").unwrap(),
+                    new_parent: root_mount.clone(),
+                    new_name: crate::path::ExecEntryName::try_new("FOO.TXT").unwrap(),
+                    source: Arc::clone(&root_inode),
+                    dest: Some(Arc::clone(&root_inode)),
+                    dest_last_link: false,
+                    case_only_rename: true,
+                    same_inode_noop: false,
+                    emit_fs_notify: false,
+                },
+                _writer_guard: crate::path::MountWriterGuard::try_acquire(&root_mount.mount)
+                    .expect("writer"),
+                _entry_guard: UnlockedEntryGuard::acquire_one(&shared, entry_key.clone())
+                    .expect("entry guard"),
+            };
+            let committed = mark_ctx_committed || late_detail.is_some_and(|v| v != 0);
+            Vfs::normalize_unlocked_rename_plan(&mut probe_plan, committed);
+            let UnlockedMutationKind::Rename {
+                same_inode_noop, ..
+            } = probe_plan.kind
+            else {
+                unreachable!();
+            };
+            assert_eq!(same_inode_noop, !expect_committed);
+        }
+        drop(root_mount);
         vfs.drain_pending_fs_shutdowns();
     }
 }

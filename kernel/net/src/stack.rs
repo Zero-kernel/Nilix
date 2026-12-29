@@ -8345,8 +8345,12 @@ struct SoftnetBacklog {
     /// Slots reserved via `SoftnetSlotReservation` awaiting post-commit publish.
     reserved: usize,
     /// Number of queued entries explicitly steered to this CPU (XDP CPUMAP or
-    /// active RPS). Remote CPUs must never drain a queue while this is non-zero.
+    /// active RPS). Remote CPUs must never drain a queue while this is non-zero
+    /// unless this CPU has been explicitly marked `offline` for teardown.
     directed_count: usize,
+    /// Closed to new admission while this CPU is offline / tearing down;
+    /// serialized strictly under `with_softnet_lock(cpu)`.
+    offline: bool,
 }
 
 impl SoftnetBacklog {
@@ -8358,6 +8362,7 @@ impl SoftnetBacklog {
             len: 0,
             reserved: 0,
             directed_count: 0,
+            offline: false,
         }
     }
 
@@ -8367,7 +8372,7 @@ impl SoftnetBacklog {
         item: LoopbackBacklogItem,
         cpu_directed: bool,
     ) -> Result<(), LoopbackBacklogItem> {
-        if self.len.saturating_add(self.reserved) >= NET_RX_BACKLOG_CAPACITY {
+        if self.offline || self.len.saturating_add(self.reserved) >= NET_RX_BACKLOG_CAPACITY {
             return Err(item);
         }
         self.ring[self.tail] = LoopbackBacklogSlot::Occupied(item, cpu_directed);
@@ -8381,7 +8386,7 @@ impl SoftnetBacklog {
 
     #[inline]
     fn reserve_slot(&mut self) -> bool {
-        if self.len.saturating_add(self.reserved) >= NET_RX_BACKLOG_CAPACITY {
+        if self.offline || self.len.saturating_add(self.reserved) >= NET_RX_BACKLOG_CAPACITY {
             return false;
         }
         self.reserved += 1;
@@ -8395,15 +8400,24 @@ impl SoftnetBacklog {
     }
 
     #[inline]
-    fn publish_reserved(&mut self, item: LoopbackBacklogItem, cpu_directed: bool) {
-        debug_assert!(self.reserved > 0 && self.len < NET_RX_BACKLOG_CAPACITY);
+    fn publish_reserved_or_redirect(
+        &mut self,
+        item: LoopbackBacklogItem,
+        cpu_directed: bool,
+    ) -> Result<(), LoopbackBacklogItem> {
+        debug_assert!(self.reserved > 0);
         self.reserved = self.reserved.saturating_sub(1);
+        if self.offline {
+            return Err(item);
+        }
+        debug_assert!(self.len < NET_RX_BACKLOG_CAPACITY);
         self.ring[self.tail] = LoopbackBacklogSlot::Occupied(item, cpu_directed);
         self.tail = (self.tail + 1) % NET_RX_BACKLOG_CAPACITY;
         self.len += 1;
         if cpu_directed {
             self.directed_count += 1;
         }
+        Ok(())
     }
 
     #[inline]
@@ -8822,19 +8836,34 @@ impl SoftnetSlotReservation {
     fn publish_directed(mut self, item: LoopbackBacklogItem, cpu_directed: bool) {
         debug_assert!(self.active);
         self.active = false;
-        with_softnet_lock(self.cpu, |backlog| {
-            backlog.publish_reserved(item, cpu_directed);
-            if cpu_directed {
-                SOFTNET_DATA[self.cpu]
-                    .directed_pending
-                    .store(backlog.directed_count, Ordering::Release);
+        let redirected = with_softnet_lock(self.cpu, |backlog| {
+            match backlog.publish_reserved_or_redirect(item, cpu_directed) {
+                Ok(()) => {
+                    if cpu_directed {
+                        SOFTNET_DATA[self.cpu]
+                            .directed_pending
+                            .store(backlog.directed_count, Ordering::Release);
+                    }
+                    GLOBAL_NET_RX_PENDING.fetch_add(1, Ordering::AcqRel);
+                    SOFTNET_DATA[self.cpu].pending.store(true, Ordering::SeqCst);
+                    None
+                }
+                Err(offline_item) => Some(offline_item),
             }
-            GLOBAL_NET_RX_PENDING.fetch_add(1, Ordering::AcqRel);
-            SOFTNET_DATA[self.cpu].pending.store(true, Ordering::SeqCst);
         });
-        NET_RX_SOFTIRQ_STATS
-            .enqueued
-            .fetch_add(1, Ordering::Relaxed);
+        if let Some(offline_item) = redirected {
+            // Target CPU went offline between reservation and publication:
+            // redirect as unsteered onto the executing CPU so the packet can
+            // never be stranded on a retired backlog.
+            let local = current_softnet_cpu();
+            if enqueue_loopback_item_directed(local, offline_item, false) {
+                raise_net_rx_softirq();
+            }
+        } else {
+            NET_RX_SOFTIRQ_STATS
+                .enqueued
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -8902,24 +8931,44 @@ fn enqueue_loopback_item_directed(
 
 #[cfg(test)]
 fn pop_loopback_item(cpu: usize) -> Option<LoopbackBacklogItem> {
-    pop_loopback_item_checked(cpu, true, true)
+    pop_loopback_item_checked(cpu, true, true, false)
+}
+
+/// Pin the executing thread to its current CPU via `PerCpuData::preempt_disable`
+/// with a loop re-verification matching `cpu_local::try_enter_soft_progress`,
+/// guaranteeing no migration can occur until the caller calls `preempt_enable`.
+#[inline]
+fn pin_softnet_exec_cpu() -> (&'static cpu_local::PerCpuData, usize) {
+    loop {
+        let per_cpu = cpu_local::current_cpu();
+        per_cpu.preempt_disable();
+        let cpu = current_softnet_cpu();
+        if per_cpu.cpu_id.load(Ordering::Relaxed) % cpu_local::MAX_CPUS == cpu {
+            return (per_cpu, cpu);
+        }
+        per_cpu.preempt_enable();
+    }
 }
 
 /// Dequeue the next item from `SOFTNET_DATA[cpu]`.
 ///
 /// When `allow_directed` is `true` and `force_target_match` is `false`,
 /// execution-CPU locality is re-verified INSIDE the IRQ-masked backlog lock
-/// (`current_softnet_cpu() == cpu`) so a preemptible caller that migrated off
-/// `cpu` after entering the drain can never steal directed items belonging to
-/// a remote CPU.
+/// (`current_softnet_cpu() == cpu || (offline_teardown && backlog.offline)`) so
+/// a caller can never steal directed items from an active remote CPU, while
+/// explicit offline teardown remains strictly serialized with reactivation via
+/// `backlog.offline` under the same lock.
 fn pop_loopback_item_checked(
     cpu: usize,
     allow_directed: bool,
     force_target_match: bool,
+    offline_teardown: bool,
 ) -> Option<LoopbackBacklogItem> {
     with_softnet_lock(cpu, |backlog| {
-        let effective_allow_directed =
-            allow_directed && (force_target_match || current_softnet_cpu() == cpu);
+        let effective_allow_directed = allow_directed
+            && (force_target_match
+                || current_softnet_cpu() == cpu
+                || (offline_teardown && backlog.offline));
         let popped = backlog.pop(effective_allow_directed);
         if let Some((item, was_directed)) = popped {
             if was_directed {
@@ -9313,7 +9362,7 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
 #[inline(never)]
 #[cfg(test)]
 fn drain_softnet_cpu(cpu: usize, budget: usize) -> usize {
-    drain_softnet_cpu_inner(cpu, budget, true, true)
+    drain_softnet_cpu_inner(cpu, budget, true, true, false)
 }
 
 #[inline(never)]
@@ -9322,6 +9371,7 @@ fn drain_softnet_cpu_inner(
     budget: usize,
     allow_directed: bool,
     force_target_match: bool,
+    offline_teardown: bool,
 ) -> usize {
     if budget == 0 || !SOFTNET_DATA[cpu].pending.load(Ordering::Acquire) {
         return 0;
@@ -9330,20 +9380,26 @@ fn drain_softnet_cpu_inner(
         raise_net_rx_softirq_on_cpu(cpu);
         return 0;
     }
+    // Pin execution to a single CPU before sampling `exec_cpu` and hold
+    // preemption disabled across dequeue, packet processing, and recursion-depth
+    // cleanup so migration can neither skew `softirq_depth` nor move a directed
+    // packet off its target CPU mid-drain.
+    let (preempt_cpu, exec_cpu) = pin_softnet_exec_cpu();
     if SOFTNET_DATA[cpu]
         .draining
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        preempt_cpu.preempt_enable();
         return 0;
     }
-    let exec_cpu = current_softnet_cpu();
     SOFTNET_DATA[exec_cpu]
         .softirq_depth
         .fetch_add(1, Ordering::AcqRel);
     struct DrainGuard<'a> {
         draining: &'a AtomicBool,
         exec_depth: &'a AtomicUsize,
+        preempt_cpu: &'static cpu_local::PerCpuData,
     }
     impl Drop for DrainGuard<'_> {
         fn drop(&mut self) {
@@ -9351,17 +9407,21 @@ fn drain_softnet_cpu_inner(
             // Store `draining = false` with SeqCst before the caller re-checks
             // `pending` (also SeqCst) so no concurrent enqueue can be stranded.
             self.draining.store(false, Ordering::SeqCst);
+            self.preempt_cpu.preempt_enable();
         }
     }
     let guard = DrainGuard {
         draining: &SOFTNET_DATA[cpu].draining,
         exec_depth: &SOFTNET_DATA[exec_cpu].softirq_depth,
+        preempt_cpu,
     };
 
     let stats = rx_ingress_net_stats();
     let mut processed = 0usize;
     while processed < budget {
-        let Some(item) = pop_loopback_item_checked(cpu, allow_directed, force_target_match) else {
+        let Some(item) =
+            pop_loopback_item_checked(cpu, allow_directed, force_target_match, offline_teardown)
+        else {
             break;
         };
         process_softirq_item(item, cpu, stats);
@@ -9372,26 +9432,84 @@ fn drain_softnet_cpu_inner(
             .processed
             .fetch_add(processed as u64, Ordering::Relaxed);
     }
-    // Release `draining` BEFORE checking `pending` so any remote CPU woken by
-    // `raise_net_rx_softirq_on_cpu()` (or any late concurrent enqueuer) observes
-    // `draining == false` and cannot drop the wakeup on contention.
+    // Release `draining`, `softirq_depth`, and preemption pin BEFORE checking
+    // `pending` so any remote CPU woken by `raise_net_rx_softirq_on_cpu()` (or
+    // any late concurrent enqueuer) observes `draining == false`.
     drop(guard);
     if SOFTNET_DATA[cpu].pending.load(Ordering::SeqCst) {
         NET_RX_SOFTIRQ_STATS
             .deferred
             .fetch_add(1, Ordering::Relaxed);
-        raise_net_rx_softirq_on_cpu(cpu);
+        if offline_teardown {
+            raise_net_rx_softirq();
+        } else {
+            raise_net_rx_softirq_on_cpu(cpu);
+        }
     }
     processed
 }
 
+/// Close `SOFTNET_DATA[cpu]` admission under its backlog lock prior to offline
+/// teardown so new reservations fail and any in-flight `SoftnetSlotReservation`
+/// redirects its published packet onto the publisher's executing CPU.
+pub fn mark_cpu_net_rx_offline(cpu: usize) {
+    if cpu >= cpu_local::MAX_CPUS {
+        return;
+    }
+    with_softnet_lock(cpu, |backlog| {
+        backlog.offline = true;
+    });
+}
+
 /// Drain any queued `SOFTNET_DATA[cpu]` backlog belonging to a CPU that has
 /// been taken offline (CPU hotplug teardown), preventing stranded packets.
+///
+/// Closes admission under `with_softnet_lock(cpu)` first, serializes directed
+/// draining against concurrent reactivation via `backlog.offline`, and retries
+/// briefly if another drainer momentarily owns the queue.
 pub fn drain_offline_cpu_net_rx_backlog(cpu: usize) -> usize {
     if cpu >= cpu_local::MAX_CPUS || cpu_local::is_cpu_online(cpu) {
         return 0;
     }
-    drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, true, true)
+    mark_cpu_net_rx_offline(cpu);
+    let mut total = 0usize;
+    let mut spin_retries = 0usize;
+    while SOFTNET_DATA[cpu].pending.load(Ordering::SeqCst) {
+        let drained = drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, true, false, true);
+        total = total.saturating_add(drained);
+        if drained == 0 {
+            if !SOFTNET_DATA[cpu].pending.load(Ordering::SeqCst) {
+                break;
+            }
+            if SOFTNET_DATA[cpu].draining.load(Ordering::SeqCst) && spin_retries < 64 {
+                spin_retries += 1;
+                core::hint::spin_loop();
+                continue;
+            }
+            // Another owner is still draining or reactivation re-opened the CPU.
+            raise_net_rx_softirq();
+            break;
+        }
+        spin_retries = 0;
+    }
+    total
+}
+
+/// Re-open `SOFTNET_DATA[cpu]` admission when bringing a CPU back online,
+/// draining any residual offline items before clearing `backlog.offline` under
+/// the backlog lock so reactivation cannot race with offline teardown.
+pub fn mark_cpu_net_rx_online(cpu: usize) {
+    if cpu >= cpu_local::MAX_CPUS {
+        return;
+    }
+    while SOFTNET_DATA[cpu].pending.load(Ordering::SeqCst) {
+        if drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, true, false, true) == 0 {
+            break;
+        }
+    }
+    with_softnet_lock(cpu, |backlog| {
+        backlog.offline = false;
+    });
 }
 
 /// Trigger `NET_RX_SOFTIRQ` processing at the outermost TX exit boundary
@@ -9428,7 +9546,7 @@ fn kick_net_rx_softirq(cpu: usize, cpu_directed: bool) {
         raise_net_rx_softirq_on_cpu(cpu);
         return;
     }
-    let _ = drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, cpu == exec_cpu, false);
+    let _ = drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, cpu == exec_cpu, false, false);
 }
 
 /// Return `true` if the current CPU's `SOFTNET_DATA` loopback backlog still has
@@ -9450,7 +9568,8 @@ pub fn drain_net_rx_softirq() {
     }
     let cur = current_softnet_cpu();
     let mut remaining = NET_RX_SOFTIRQ_BUDGET;
-    remaining = remaining.saturating_sub(drain_softnet_cpu_inner(cur, remaining, true, false));
+    remaining =
+        remaining.saturating_sub(drain_softnet_cpu_inner(cur, remaining, true, false, false));
     let mut woken_mask = 0u64;
     if remaining > 0 && GLOBAL_NET_RX_PENDING.load(Ordering::Acquire) > 0 {
         for (cpu, slot) in SOFTNET_DATA.iter().enumerate() {
@@ -9467,8 +9586,9 @@ pub fn drain_net_rx_softirq() {
                         woken_mask |= 1u64 << cpu;
                     }
                 } else {
-                    remaining = remaining
-                        .saturating_sub(drain_softnet_cpu_inner(cpu, remaining, false, false));
+                    remaining = remaining.saturating_sub(drain_softnet_cpu_inner(
+                        cpu, remaining, false, false, false,
+                    ));
                     if cpu < 64 && slot.pending.load(Ordering::SeqCst) {
                         woken_mask |= 1u64 << cpu;
                     }
@@ -22703,7 +22823,10 @@ mod tests {
             // A migrated caller that already entered `drain_softnet_cpu_inner`
             // with `allow_directed = true` after moving off `target_cpu`
             // must still refuse to dequeue the directed frame under the backlog lock.
-            assert_eq!(drain_softnet_cpu_inner(target_cpu, 8, true, false), 0);
+            assert_eq!(
+                drain_softnet_cpu_inner(target_cpu, 8, true, false, false),
+                0
+            );
             assert_eq!(
                 SOFTNET_DATA[target_cpu]
                     .directed_pending
@@ -22711,13 +22834,55 @@ mod tests {
                 1,
                 "migration between local check and dequeue must not steal directed frames"
             );
+            let preempt_before = cpu_local::current_cpu()
+                .preempt_count
+                .load(Ordering::Relaxed);
             assert_eq!(drain_softnet_cpu(target_cpu, 8), 2);
+            assert_eq!(
+                cpu_local::current_cpu()
+                    .preempt_count
+                    .load(Ordering::Relaxed),
+                preempt_before,
+                "drain_softnet_cpu_inner must restore preemption count cleanly"
+            );
             assert_eq!(
                 SOFTNET_DATA[target_cpu]
                     .directed_pending
                     .load(Ordering::Acquire),
                 0
             );
+            // Deterministic reservation -> offline teardown -> publication race:
+            // a slot reserved BEFORE `target_cpu` goes offline must redirect
+            // onto the publishing CPU instead of stranding on the offline queue.
+            if !cpu_local::is_cpu_online(target_cpu) {
+                let resv = reserve_softnet_slot(target_cpu).expect("reserve before offline");
+                mark_cpu_net_rx_offline(target_cpu);
+                assert!(
+                    reserve_softnet_slot(target_cpu).is_err(),
+                    "offline backlog must reject new reservations"
+                );
+                assert_eq!(drain_offline_cpu_net_rx_backlog(target_cpu), 0);
+                resv.publish_directed(
+                    LoopbackBacklogItem::Ipv4Packet {
+                        net_ns_id: 1,
+                        now_ms: 100,
+                        hop: 0,
+                        pkt: WirePacket::try_copy_from_slice(&[0u8; 20]).unwrap(),
+                    },
+                    true,
+                );
+                assert!(
+                    !SOFTNET_DATA[target_cpu].pending.load(Ordering::Acquire),
+                    "published packet must NOT strand on offline target_cpu"
+                );
+                let local = current_softnet_cpu();
+                assert!(
+                    SOFTNET_DATA[local].pending.load(Ordering::Acquire),
+                    "redirected packet must land on executing CPU backlog"
+                );
+                assert_eq!(drain_softnet_cpu(local, 8), 1);
+                mark_cpu_net_rx_online(target_cpu);
+            }
         } else {
             let _ = drain_softnet_cpu(target_cpu, 8);
         }

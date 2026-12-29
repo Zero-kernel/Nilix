@@ -487,11 +487,18 @@ pub struct Fat32Fs {
     root_inode: Mutex<Option<Arc<Fat32Inode>>>,
     next_dynamic_ino: AtomicU64,
     /// Set irreversibly when an unverified or partially persisted on-disk
-    /// mutation leaves slot/cluster ownership indeterminate. Rejects all
+    /// mutation leaves slot/cluster ownership indeterminate, or when preceding
+    /// LFN cleanup fails after a confirmed short-slot deletion. Rejects all
     /// subsequent mutations, metadata writebacks, slot reuses, and cluster
-    /// allocations/reclamations fail-closed with `FsError::Io` so on-disk
-    /// state can never diverge or suffer double-free/slot-aliasing corruption.
+    /// allocations fail-closed with `FsError::Io`.
     io_faulted: AtomicBool,
+    /// Set irreversibly ONLY when on-disk ownership is genuinely indeterminate
+    /// (`SlotDeleteOutcome::Unknown`, unrestorable `..`/rollback failure, or
+    /// corrupt FAT links). When `io_faulted` is set solely for an LFN-only
+    /// cleanup error (`indeterminate_disk_fault == false`), confirmed detached
+    /// unlinked inodes may still safely reclaim their cluster chains on final
+    /// drop while all other mutations remain frozen fail-closed.
+    indeterminate_disk_fault: AtomicBool,
     _mount_lease: BlockMountLease,
 }
 
@@ -1587,6 +1594,7 @@ impl Fat32Fs {
             root_inode: Mutex::new(None),
             next_dynamic_ino: AtomicU64::new(1u64 << 52),
             io_faulted: AtomicBool::new(false),
+            indeterminate_disk_fault: AtomicBool::new(false),
             _mount_lease: mount_lease,
         })
         .map_err(|_| FsError::NoMem)?;
@@ -1645,6 +1653,12 @@ impl Fat32Fs {
 
     #[inline]
     fn mark_io_faulted(&self) {
+        self.indeterminate_disk_fault.store(true, Ordering::Release);
+        self.io_faulted.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn mark_lfn_cleanup_faulted(&self) {
         self.io_faulted.store(true, Ordering::Release);
     }
 
@@ -1654,6 +1668,17 @@ impl Fat32Fs {
             return Err(FsError::ReadOnly);
         }
         if self.is_io_faulted() {
+            return Err(FsError::Io);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn require_reclaimable_for_confirmed_detach(&self) -> Result<(), FsError> {
+        if self.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        if self.indeterminate_disk_fault.load(Ordering::Acquire) {
             return Err(FsError::Io);
         }
         Ok(())
@@ -1765,7 +1790,21 @@ impl Fat32Fs {
     }
 
     fn write_fat_entry_report_fat0(&self, cluster: u32, val28: u32) -> (bool, Result<(), FsError>) {
-        if let Err(e) = self.require_writable() {
+        self.write_fat_entry_report_fat0_inner(cluster, val28, false)
+    }
+
+    fn write_fat_entry_report_fat0_inner(
+        &self,
+        cluster: u32,
+        val28: u32,
+        allow_lfn_fault_reclaim: bool,
+    ) -> (bool, Result<(), FsError>) {
+        let gate = if allow_lfn_fault_reclaim {
+            self.require_reclaimable_for_confirmed_detach()
+        } else {
+            self.require_writable()
+        };
+        if let Err(e) = gate {
             return (false, Err(e));
         }
         let (fat_sec, off_in_sec) = match self.fat0_sector_and_offset(cluster) {
@@ -2312,10 +2351,35 @@ impl Fat32Fs {
     /// `FAT32_BAD`, reserved cluster 1, out-of-range links, and any cycle)
     /// BEFORE modifying any FAT0 entry or `free_clusters` counter.
     fn free_chain_noalloc(&self, st: &mut Fat32State, start: u32) -> Result<(), FsError> {
+        self.free_chain_noalloc_inner(st, start, false)
+    }
+
+    /// Reclaim a confirmed detached/unlinked inode's cluster chain even if
+    /// `io_faulted` was triggered solely by an LFN-only cleanup fault
+    /// (`indeterminate_disk_fault == false`), while still failing closed on
+    /// readonly mounts or indeterminate on-disk ownership faults.
+    fn free_chain_noalloc_for_confirmed_detach(
+        &self,
+        st: &mut Fat32State,
+        start: u32,
+    ) -> Result<(), FsError> {
+        self.free_chain_noalloc_inner(st, start, true)
+    }
+
+    fn free_chain_noalloc_inner(
+        &self,
+        st: &mut Fat32State,
+        start: u32,
+        allow_lfn_fault_reclaim: bool,
+    ) -> Result<(), FsError> {
         if start == 0 {
             return Ok(());
         }
-        self.require_writable()?;
+        if allow_lfn_fault_reclaim {
+            self.require_reclaimable_for_confirmed_detach()?;
+        } else {
+            self.require_writable()?;
+        }
         if !self.geom.is_valid_cluster(start) {
             return Err(FsError::Io);
         }
@@ -2390,7 +2454,8 @@ impl Fat32Fs {
                 }
                 break;
             };
-            let (fat0_ok, res) = self.write_fat_entry_report_fat0(cur, FAT32_FREE);
+            let (fat0_ok, res) =
+                self.write_fat_entry_report_fat0_inner(cur, FAT32_FREE, allow_lfn_fault_reclaim);
             if fat0_ok {
                 if let Some(ref mut free) = st.free_clusters {
                     *free = (*free).saturating_add(1).min(self.geom.data_clusters);
@@ -2651,6 +2716,13 @@ impl Fat32Fs {
         let mut run_len = 0usize;
         let mut found_start = None;
         let mut eod_slot: Option<usize> = None;
+        let mut tainted_eod_slot: Option<usize> = None;
+        // Track whether the immediately preceding directory slot across the
+        // entire cluster chain is a live LFN record (`ATTR_LFN`). Never reuse
+        // the slot immediately following an orphaned LFN sequence so a later
+        // short-name creation (including after remount) can never inherit and
+        // resurrect the orphaned LFN across a cluster or sector boundary.
+        let mut prev_slot_was_lfn = false;
 
         'outer: for (ci, &cluster) in chain.iter().enumerate() {
             let off = self.geom.cluster_byte_offset(cluster)?;
@@ -2658,10 +2730,22 @@ impl Fat32Fs {
             for si in 0..slots_per_cluster {
                 let slot_idx = ci * slots_per_cluster + si;
                 let lead = cluster_buf[si * DIR_ENTRY_SIZE];
+                let attr = cluster_buf[si * DIR_ENTRY_SIZE + 11];
+                let is_live_lfn = lead != 0x00 && lead != 0xE5 && attr == ATTR_LFN;
                 if lead == 0x00 && eod_slot.is_none() {
                     eod_slot = Some(slot_idx);
                 }
                 if eod_slot.is_some() || lead == 0xE5 {
+                    if prev_slot_was_lfn {
+                        // Reserve this slot as a permanent `0xE5` separator
+                        // after the preceding orphaned LFN slot.
+                        if eod_slot == Some(slot_idx) {
+                            tainted_eod_slot = Some(slot_idx);
+                        }
+                        run_len = 0;
+                        prev_slot_was_lfn = false;
+                        continue;
+                    }
                     if run_len == 0 {
                         run_start = slot_idx;
                     }
@@ -2670,8 +2754,10 @@ impl Fat32Fs {
                         found_start = Some(run_start);
                         break 'outer;
                     }
+                    prev_slot_was_lfn = false;
                 } else {
                     run_len = 0;
+                    prev_slot_was_lfn = is_live_lfn;
                 }
             }
         }
@@ -2799,6 +2885,28 @@ impl Fat32Fs {
                         }
                         return Err(e);
                     }
+                }
+            }
+        }
+
+        if let Some(sep_slot) = tainted_eod_slot {
+            if sep_slot < start_slot {
+                let mut sep_bytes = [0u8; 32];
+                sep_bytes[0] = 0xE5;
+                if let Err(e) = self.write_dir_slot(chain, sep_slot, &sep_bytes) {
+                    if let Some(first_c) = first_new {
+                        let (fat0_ok, tail_res) =
+                            self.write_fat_entry_report_fat0(prev_tail, FAT32_EOC_WRITE);
+                        let tail_confirmed = tail_res.is_ok()
+                            || fat0_ok
+                            || self
+                                .read_fat_entry_noalloc(prev_tail)
+                                .is_ok_and(|v| v >= FAT32_EOC_MIN);
+                        if !tail_confirmed || self.free_chain_noalloc(st, first_c).is_err() {
+                            self.mark_io_faulted();
+                        }
+                    }
+                    return Err(e);
                 }
             }
         }
@@ -4516,10 +4624,10 @@ impl FileSystem for Fat32Fs {
             }
         }
         if fault_after_cleanup {
-            // Preceding LFN cleanup failed after short-slot deletion;
-            // fault closed AFTER reclaiming the deleted entry's clusters
-            // so stale LFN entries cannot be reused.
-            self.mark_io_faulted();
+            // Preceding LFN cleanup failed after confirmed short-slot deletion;
+            // freeze mutations fail-closed while preserving confirmed-detach
+            // reclamation for any still-open unlinked inodes.
+            self.mark_lfn_cleanup_faulted();
         }
         drop(st);
         drop(removed_meta);
@@ -4926,7 +5034,8 @@ impl FileSystem for Fat32Fs {
             _context.mark_rename_committed();
         }
         let mut post_commit_err: Option<FsError> = src_del_res.err();
-        let mut fault_after_cleanup = post_commit_err.is_some();
+        let mut lfn_fault_after_cleanup = post_commit_err.is_some();
+        let mut indeterminate_fault_after_cleanup = false;
 
         // Update in-memory source inode location immediately after source removal
         // commits so subsequent errors never leave stale `loc_to_ino` state.
@@ -5020,7 +5129,7 @@ impl FileSystem for Fat32Fs {
                 // Source entry was already deleted while the previous destination
                 // entry could not be confirmed deleted, leaving competing names
                 // on disk; transition fail-closed to prevent further corruption.
-                fault_after_cleanup = true;
+                indeterminate_fault_after_cleanup = true;
                 // On indeterminate (`Unknown`) destination deletion, mark
                 // `rename_committed` WITHOUT `target_removed` or cluster
                 // reclamation so VFS error reconciliation re-probes `new_name`
@@ -5039,15 +5148,17 @@ impl FileSystem for Fat32Fs {
                 if dst_outcome == SlotDeleteOutcome::Deleted {
                     // Preceding LFN cleanup failed after short-slot deletion;
                     // fault closed so stale LFN entries cannot be reused.
-                    fault_after_cleanup = true;
+                    lfn_fault_after_cleanup = true;
                 }
                 if post_commit_err.is_none() {
                     post_commit_err = Some(e);
                 }
             }
         }
-        if fault_after_cleanup {
+        if indeterminate_fault_after_cleanup {
             self.mark_io_faulted();
+        } else if lfn_fault_after_cleanup {
+            self.mark_lfn_cleanup_faulted();
         }
 
         drop(st);
@@ -5144,7 +5255,8 @@ impl Fat32Inode {
                         .map(|m| core::mem::replace(&mut m.first_cluster, 0))
                         .unwrap_or(0);
                     if cluster_to_free != 0 {
-                        let _ = fs.free_chain_noalloc(&mut st, cluster_to_free);
+                        let _ =
+                            fs.free_chain_noalloc_for_confirmed_detach(&mut st, cluster_to_free);
                     }
                     drop(st);
                     retire_fs = Some(fs);
@@ -5200,16 +5312,15 @@ impl Drop for Fat32Inode {
     fn drop(&mut self) {
         let mut next_parent = self.retire_single();
         while let Some(parent_arc) = next_parent {
-            match Arc::try_unwrap(parent_arc) {
-                Ok(parent_inode) => {
-                    next_parent = parent_inode.retire_single();
-                    // `published` is already `false`, so `Drop::drop` returns immediately.
-                    drop(parent_inode);
-                }
-                Err(shared_parent) => {
-                    drop(shared_parent);
-                    break;
-                }
+            // `Arc::into_inner` atomically releases this reference and yields
+            // ownership ONLY if it dropped the final strong count, eliminating
+            // any concurrent recursive `Drop::drop` race across ancestor links.
+            if let Some(parent_inode) = Arc::into_inner(parent_arc) {
+                next_parent = parent_inode.retire_single();
+                // `published` is already `false`, so `Drop::drop` returns immediately.
+                drop(parent_inode);
+            } else {
+                break;
             }
         }
     }
@@ -7121,6 +7232,39 @@ pub(crate) mod tests {
         // and reclaim all 64 directory clusters.
         drop(leaf);
         assert_eq!(fs.statfs().unwrap().f_bfree, free_before);
+
+        // Also exercise concurrent ancestor release via `Arc::into_inner` across
+        // two threads dropping overlapping handles to an unlinked chain.
+        let mut conc_chain: alloc::vec::Vec<(Arc<dyn Inode>, alloc::string::String)> =
+            alloc::vec::Vec::new();
+        let mut p = Arc::clone(&root);
+        for level in 0..16 {
+            let name = alloc::format!("c{level}");
+            let d = fs
+                .create(&p, &name, FileMode::directory(0o755), &topo.setup(0, 0))
+                .unwrap();
+            conc_chain.push((Arc::clone(&d), name));
+            p = d;
+        }
+        let leaf_a = Arc::clone(&conc_chain[15].0);
+        let mid_b = Arc::clone(&conc_chain[8].0);
+        for level in (0..16).rev() {
+            let (d, name) = conc_chain.pop().unwrap();
+            let dp = if level == 0 {
+                Arc::clone(&root)
+            } else {
+                Arc::clone(&conc_chain[level - 1].0)
+            };
+            fs.unlink(&dp, &name, d.ino(), Some(true), &topo.setup(0, 0))
+                .unwrap();
+            drop(d);
+        }
+        drop(p);
+        extern crate std;
+        let t = std::thread::spawn(move || drop(mid_b));
+        drop(leaf_a);
+        t.join().unwrap();
+        assert_eq!(fs.statfs().unwrap().f_bfree, free_before);
     }
 
     #[test]
@@ -7174,9 +7318,13 @@ pub(crate) mod tests {
         }
 
         let _serial = crate::HEAP_TEST_LOCK.lock();
-        // Test both slot orderings: src before dst (`src_first = true`) and
-        // dst before src (`src_first = false`).
-        for src_first in [true, false] {
+        // Test BOTH destination-shadowing slot orderings AND VFS-pinned
+        // destination inodes:
+        // - `insert_before_dst = false`: newly inserted DST.TXT lands AFTER
+        //   existing DST.TXT (`dest_shadowed_by_dst == true`).
+        // - `insert_before_dst = true`: a deleted earlier placeholder forces
+        //   newly inserted DST.TXT BEFORE existing DST.TXT (`dest_shadowed_by_dst == false`).
+        for insert_before_dst in [false, true] {
             let img = format_fat32_buffer(4096, 1);
             let mem = MemBlockDevice::test_new("fat32-lfn-fault-mem", img);
             let disk = Arc::try_new(LfnCleanupFaultDisk {
@@ -7193,57 +7341,64 @@ pub(crate) mod tests {
             let root = fs.root_inode();
             let topo = crate::topology::write();
 
-            let (src_ino, dst_ino) = if src_first {
-                let s = fs
+            let hole_ino = if insert_before_dst {
+                // Occupy slot 0 while creating `src` and `dst`, then unlink it
+                // right before `rename` so the newly inserted 1-slot `DST.TXT`
+                // lands strictly BEFORE the existing `DST.TXT` slot.
+                let hole = fs
                     .create(
                         &root,
-                        "VeryLongSourceName.txt",
+                        "HOLE.TXT",
                         FileMode::regular(0o644),
                         &topo.setup(0, 0),
                     )
                     .unwrap();
-                s.write_at(0, b"src-data").unwrap();
-                let d = fs
-                    .create(
-                        &root,
-                        "DST.TXT",
-                        FileMode::regular(0o644),
-                        &topo.setup(0, 0),
-                    )
-                    .unwrap();
-                d.write_at(0, b"dst-data").unwrap();
-                (s.ino(), d.ino())
+                Some(hole.ino())
             } else {
-                let d = fs
-                    .create(
-                        &root,
-                        "DST.TXT",
-                        FileMode::regular(0o644),
-                        &topo.setup(0, 0),
-                    )
-                    .unwrap();
-                d.write_at(0, b"dst-data").unwrap();
-                let s = fs
-                    .create(
-                        &root,
-                        "VeryLongSourceName.txt",
-                        FileMode::regular(0o644),
-                        &topo.setup(0, 0),
-                    )
-                    .unwrap();
-                s.write_at(0, b"src-data").unwrap();
-                (s.ino(), d.ino())
+                None
             };
-            let src_entry = fs
-                .scan_directory(fs.geom.root_cluster)
-                .unwrap()
-                .into_iter()
+
+            let src = fs
+                .create(
+                    &root,
+                    "VeryLongSourceName.txt",
+                    FileMode::regular(0o644),
+                    &topo.setup(0, 0),
+                )
+                .unwrap();
+            src.write_at(0, b"src-data").unwrap();
+            // Keep `dst` pinned across `rename` (exact VFS behavior!) to verify
+            // deferred cluster reclamation still succeeds after LFN-only fault.
+            let dst = fs
+                .create(
+                    &root,
+                    "DST.TXT",
+                    FileMode::regular(0o644),
+                    &topo.setup(0, 0),
+                )
+                .unwrap();
+            dst.write_at(0, b"dst-data").unwrap();
+            if let Some(h_ino) = hole_ino {
+                fs.unlink(&root, "HOLE.TXT", h_ino, Some(false), &topo.setup(0, 0))
+                    .unwrap();
+            }
+            let src_ino = src.ino();
+            let dst_ino = dst.ino();
+
+            let entries_pre = fs.scan_directory(fs.geom.root_cluster).unwrap();
+            let src_entry = entries_pre
+                .iter()
                 .find(|e| e.name == "VeryLongSourceName.txt")
                 .expect("src entry");
+            let dst_entry_pre = entries_pre
+                .iter()
+                .find(|e| e.name == "DST.TXT")
+                .expect("dst entry");
             assert!(
                 src_entry.first_slot < src_entry.short_slot,
                 "source must have at least one LFN slot before its short slot"
             );
+            let old_dst_short_slot = dst_entry_pre.short_slot;
             let free_before_rename = fs.statfs().unwrap().f_bfree;
             let root_sec = fs.geom.cluster_byte_offset(fs.geom.root_cluster).unwrap() / 512;
             let lfn_slot_idx = src_entry.short_slot - 1;
@@ -7275,18 +7430,45 @@ pub(crate) mod tests {
             assert_eq!(res, Err(FsError::Io));
             assert!(
                 ctx.target_removed() && ctx.rename_committed(),
-                "replaced dst must be deleted even when src LFN cleanup fails (src_first={src_first})"
+                "replaced dst must be deleted even when src LFN cleanup fails (insert_before_dst={insert_before_dst})"
             );
             assert!(
                 fs.is_io_faulted(),
                 "volume must transition to io_faulted after cleanup completes"
             );
-            // Verify replaced destination cluster was reclaimed and dst now holds src-data.
+            let new_dst_entry = fs
+                .scan_directory(fs.geom.root_cluster)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.name == "DST.TXT")
+                .expect("new DST.TXT entry");
+            if insert_before_dst {
+                assert!(
+                    new_dst_entry.short_slot < old_dst_short_slot,
+                    "placeholder hole must force new DST.TXT strictly before old DST.TXT"
+                );
+            } else {
+                assert!(
+                    new_dst_entry.short_slot > old_dst_short_slot,
+                    "packed dir must place new DST.TXT strictly after old DST.TXT"
+                );
+            }
+            // While `dst` is still pinned (as VFS does across rename), its cluster
+            // remains allocated; once the final reference drops, confirmed-detach
+            // reclamation MUST still free it even though `io_faulted` is set.
+            assert_eq!(fs.statfs().unwrap().f_bfree, free_before_rename);
+            drop(dst);
             assert_eq!(
                 fs.statfs().unwrap().f_bfree,
                 free_before_rename + 1,
-                "replaced dst cluster must be freed before io_faulted (src_first={src_first})"
+                "VFS-pinned replaced dst cluster must be freed on final drop even after LFN-only io_faulted"
             );
+            drop(src);
+
+            // Remount and verify:
+            // 1. DST.TXT holds src-data and VeryLongSourceName.txt is gone.
+            // 2. Creating `VERYLO~1.TXT` does NOT reuse the slot right after the
+            //    orphaned LFN sequence and does NOT resurrect `VeryLongSourceName.txt`.
             let remount = Fat32Fs::mount(mem).expect("remount");
             let r2 = remount.root_inode();
             let entry = remount.lookup(&r2, "DST.TXT").expect("DST.TXT survives");
@@ -7297,6 +7479,26 @@ pub(crate) mod tests {
                 remount.lookup(&r2, "VeryLongSourceName.txt").err(),
                 Some(FsError::NotFound)
             );
+            let fresh = remount
+                .create(
+                    &r2,
+                    "VERYLO~1.TXT",
+                    FileMode::regular(0o644),
+                    &topo.setup(0, 0),
+                )
+                .expect("create VERYLO~1.TXT after remount");
+            fresh.write_at(0, b"new-short").unwrap();
+            assert_eq!(
+                remount.lookup(&r2, "VeryLongSourceName.txt").err(),
+                Some(FsError::NotFound),
+                "orphaned LFN sequence must NEVER resurrect deleted long name on remount"
+            );
+            let short_lookup = remount
+                .lookup(&r2, "VERYLO~1.TXT")
+                .expect("fresh short entry must remain reachable by its own name");
+            let mut sbuf = [0u8; 9];
+            assert_eq!(short_lookup.read_at(0, &mut sbuf).unwrap(), 9);
+            assert_eq!(&sbuf, b"new-short");
         }
     }
 }

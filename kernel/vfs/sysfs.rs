@@ -877,7 +877,7 @@ impl SysFsInode {
                         format_cpu_mask(mm::numa::online_nodes_mask(), out);
                     }
                     NodeAttr::CpuList(nid) => {
-                        let mask = mm::numa::cpu_mask_for_node(nid, kernel_core::online_cpu_mask());
+                        let mask = mm::numa::cpu_mask_for_node(nid, sysfs_online_cpu_mask());
                         if mask != 0 {
                             format_cpu_mask(mask, out);
                         } else {
@@ -3592,6 +3592,23 @@ mod tests {
         let node_dir = fs.lookup(&sys_dir, "node").expect("node");
         assert!(!read_to_string(&fs.lookup(&node_dir, "online").expect("node online")).is_empty());
         let node0 = fs.lookup(&node_dir, "node0").expect("node0");
+        let mut expected_node0 = StackBuf::new();
+        let node0_mask = mm::numa::cpu_mask_for_node(0, sysfs_online_cpu_mask());
+        if node0_mask != 0 {
+            format_cpu_mask(node0_mask, &mut expected_node0);
+        } else {
+            let _ = writeln!(expected_node0);
+        }
+        assert_eq!(
+            read_to_string(&fs.lookup(&node0, "cpulist").expect("node0 cpulist")),
+            core::str::from_utf8(expected_node0.as_slice()).unwrap()
+        );
+        let offline_filtered = compute_sysfs_online_cpu_mask(0b111, |cpu| cpu != 1);
+        assert_eq!(
+            mm::numa::cpu_mask_for_node(0, offline_filtered) & (1u64 << 1),
+            0,
+            "NUMA node cpulist must exclude present-but-offline CPU 1"
+        );
         assert!(!read_to_string(&fs.lookup(&node0, "cpulist").expect("cpulist")).is_empty());
         assert!(!read_to_string(&fs.lookup(&node0, "distance").expect("distance")).is_empty());
         assert!(read_to_string(&fs.lookup(&node0, "meminfo").expect("meminfo")).contains("Node 0"));

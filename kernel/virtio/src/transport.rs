@@ -400,8 +400,9 @@ impl VirtioTransport {
     /// configuration region using a single aligned volatile 32-bit load
     /// (VirtIO 1.2 §§4.1.3.1 & 4.2.2.2).
     ///
-    /// Returns `None` if `offset` is not 4-byte aligned or exceeds the validated
-    /// device-config window.
+    /// Returns `None` if `offset` is not 4-byte aligned, the resulting pointer
+    /// is not 4-byte aligned (e.g. a byte-aligned PCI device-config BAR window),
+    /// or the access exceeds the validated device-config window.
     ///
     /// # Safety
     /// Caller must ensure the transport is initialized and the region is mapped.
@@ -415,7 +416,10 @@ impl VirtioTransport {
                 return None;
             }
         }
-        let ptr = self.device_config_base().add(offset) as *const u32;
+        let ptr = self.device_config_base().add(offset).cast::<u32>();
+        if !ptr.is_aligned() {
+            return None;
+        }
         Some(u32::from_le(read_volatile(ptr)))
     }
 
@@ -944,5 +948,72 @@ mod tests {
             core::ptr::write_volatile(ptr.add(1), crate::VIRTIO_VERSION_MODERN);
             assert!(super::MmioTransport::probe(ptr as u64, 0).is_some());
         }
+    }
+
+    #[test]
+    fn pci_read_config_u32_rejects_misaligned_device_config_base() {
+        let mut backing = [0u64; 1536];
+        let base_addr = backing.as_mut_ptr() as u64;
+        // Write a known LE u32 at byte offset 0x2000 (physical 0x6000) in `backing`.
+        unsafe {
+            let aligned_dev = (base_addr + 0x2000) as *mut u32;
+            core::ptr::write_volatile(aligned_dev, 0x1122_3344u32.to_le());
+        }
+        let common_cfg =
+            VirtioPciBarWindow::try_new(0x4000, 0x1000, 0, 0x80, VirtioPciWindowAccess::Common)
+                .expect("aligned common capability");
+        let notify =
+            VirtioPciBarWindow::try_new(0x5000, 0x1000, 0, 2, VirtioPciWindowAccess::Notify)
+                .expect("aligned notify capability");
+        let virt_offset = base_addr
+            .checked_sub(0x4000)
+            .expect("test buffer address exceeds synthetic physical base");
+
+        // 1. Byte-aligned (misaligned +1) device_cfg window must return `None`
+        //    from `read_config_u32(0)` rather than issuing an unaligned volatile load.
+        let misaligned_dev =
+            VirtioPciBarWindow::try_new(0x6000, 0x1000, 1, 16, VirtioPciWindowAccess::Device)
+                .expect("byte-aligned device capability");
+        let misaligned_transport = unsafe {
+            VirtioPciTransport::from_addrs(
+                VirtioPciAddrs {
+                    virtio_device_type: 2,
+                    common_cfg,
+                    notify,
+                    notify_off_multiplier: 2,
+                    isr: VirtioPciBarWindow::default(),
+                    device_cfg: misaligned_dev,
+                },
+                virt_offset,
+            )
+        }
+        .expect("PCI transport accepts byte-aligned device_cfg window");
+        let wrapped_misaligned = super::VirtioTransport::Pci(misaligned_transport);
+        assert_eq!(unsafe { wrapped_misaligned.read_config_u32(0) }, None);
+
+        // 2. 4-byte-aligned device_cfg window succeeds at offset 0 and rejects unaligned offset 2.
+        let aligned_dev =
+            VirtioPciBarWindow::try_new(0x6000, 0x1000, 0, 16, VirtioPciWindowAccess::Device)
+                .expect("aligned device capability");
+        let aligned_transport = unsafe {
+            VirtioPciTransport::from_addrs(
+                VirtioPciAddrs {
+                    virtio_device_type: 2,
+                    common_cfg,
+                    notify,
+                    notify_off_multiplier: 2,
+                    isr: VirtioPciBarWindow::default(),
+                    device_cfg: aligned_dev,
+                },
+                virt_offset,
+            )
+        }
+        .expect("PCI transport with aligned device_cfg");
+        let wrapped_aligned = super::VirtioTransport::Pci(aligned_transport);
+        assert_eq!(
+            unsafe { wrapped_aligned.read_config_u32(0) },
+            Some(0x1122_3344)
+        );
+        assert_eq!(unsafe { wrapped_aligned.read_config_u32(2) }, None);
     }
 }

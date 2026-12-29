@@ -9008,35 +9008,47 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
         .get(target_global)
         .and_then(Option::as_ref)
         .ok_or(SyscallError::ESRCH)?;
-    let (target_tgid, target_ppid, target_sid, target_execed, target_group) = {
+    let (target_tgid, target_ppid, target_sid, target_execed, target_group, target_local_tgid) = {
         let t = target_arc.lock();
         if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
             return Err(SyscallError::ESRCH);
         }
+        let local_tgid = owning_ns
+            .as_ref()
+            .filter(|ns| !ns.is_root())
+            .and_then(|ns| {
+                crate::pid_namespace::pid_in_namespace(ns, t.tgid)
+                    .or_else(|| t.wait_pid_in_namespace(ns))
+            });
         (
             t.tgid,
             t.ppid,
             t.thread_group.sid(),
             t.thread_group.has_execed(),
             Arc::clone(&t.thread_group),
+            local_tgid,
         )
     };
 
     let (current, current_identity) = target_group.job_and_pgid_ns_identity();
     let mut existing = None;
-    let new_pgid = if pgid == 0 {
-        target_tgid
-    } else {
-        match &owning_ns {
-            Some(ns) if ns.is_root() => pgid as ProcessId,
-            Some(ns) => {
-                // Check surviving same-session process groups via their preserved
-                // `PgidNsIdentity` BEFORE live PID lookup so a reused local PID
-                // held by an unrelated non-leader after leader reap can never
-                // shadow the surviving process group.
-                if current_identity.pid_in(ns.id().raw()) == Some(pgid as ProcessId)
-                    && current.same_session(caller_job)
-                {
+    let new_pgid = match &owning_ns {
+        Some(ns) if !ns.is_root() => {
+            let local_pgid = if pgid == 0 {
+                target_local_tgid
+            } else {
+                Some(pgid as ProcessId)
+            };
+            if let Some(local_pgid) = local_pgid {
+                // Check surviving process groups via their preserved
+                // `PgidNsIdentity` BEFORE live PID lookup / self-group creation
+                // for BOTH explicit `pgid > 0` and implicit `pgid == 0` so a
+                // reused local PID held by an unrelated non-leader after leader
+                // reap can neither shadow nor collide with a surviving group.
+                if current_identity.pid_in(ns.id().raw()) == Some(local_pgid) {
+                    if !current.same_session(caller_job) {
+                        return Err(SyscallError::EPERM);
+                    }
                     existing = Some((current, current_identity.clone()));
                     current.pgid
                 } else {
@@ -9047,9 +9059,10 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
                             continue;
                         }
                         let (job, id) = p.thread_group.job_and_pgid_ns_identity();
-                        if job.same_session(caller_job)
-                            && id.pid_in(ns.id().raw()) == Some(pgid as ProcessId)
-                        {
+                        if id.pid_in(ns.id().raw()) == Some(local_pgid) {
+                            if !job.same_session(caller_job) {
+                                return Err(SyscallError::EPERM);
+                            }
                             found_pgid = Some(job.pgid);
                             existing = Some((job, id));
                             break;
@@ -9057,13 +9070,25 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
                     }
                     if let Some(pg) = found_pgid {
                         pg
+                    } else if pgid == 0 {
+                        target_tgid
                     } else {
-                        crate::pid_namespace::resolve_pid_in_namespace(ns, pgid as ProcessId)
+                        crate::pid_namespace::resolve_pid_in_namespace(ns, local_pgid)
                             .ok_or(SyscallError::EPERM)?
                     }
                 }
+            } else if pgid == 0 {
+                target_tgid
+            } else {
+                return Err(SyscallError::EPERM);
             }
-            None => pgid as ProcessId,
+        }
+        _ => {
+            if pgid == 0 {
+                target_tgid
+            } else {
+                pgid as ProcessId
+            }
         }
     };
 
@@ -11556,6 +11581,23 @@ mod waitid_oracle_tests {
         );
         assert_eq!(joiner.lock().thread_group.pgid(), reaped60_global);
         assert_eq!(joiner.lock().thread_group.pgid_in_namespace(&ns), Some(60));
+        // Both implicit `setpgid(reuser, 0)` and explicit `setpgid(reuser, 60)`
+        // must resolve to the SAME surviving group (`reaped60_global`) rather
+        // than creating a duplicate distinct group with local PGID 60.
+        assert_eq!(
+            setpgid_for_caller(reuser_pid, 0, 0),
+            Ok(0),
+            "implicit pgid=0 for reused local PID 60 must join surviving group"
+        );
+        assert_eq!(reuser.lock().thread_group.pgid(), reaped60_global);
+        assert_eq!(reuser.lock().thread_group.pgid_in_namespace(&ns), Some(60));
+        assert_eq!(
+            setpgid_for_caller(reuser_pid, 0, 60),
+            Ok(0),
+            "explicit pgid=60 for reused local PID 60 must preserve same surviving group"
+        );
+        assert_eq!(reuser.lock().thread_group.pgid(), reaped60_global);
+        assert_eq!(reuser.lock().thread_group.pgid_in_namespace(&ns), Some(60));
         let reuser_chain_detach = core::mem::replace(
             &mut reuser.lock().pid_ns_chain,
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
