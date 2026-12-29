@@ -24696,7 +24696,7 @@ pub fn classify_demand_fault_interrupt(pid: ProcessId) -> DemandFaultInterruptAc
     DemandFaultInterruptAction::ReturnToUser
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "host_harness", not(target_os = "none"))))]
 mod test_irq_ctx {
     extern crate std;
     std::thread_local! {
@@ -24704,26 +24704,41 @@ mod test_irq_ctx {
             const { core::cell::Cell::new(false) };
         pub(super) static FORCE_NON_IRQ_PREEMPTIBLE_BSP: core::cell::Cell<bool> =
             const { core::cell::Cell::new(true) };
+        pub(super) static FORCE_DEFERRED_WORK_READY_OVERRIDE: core::cell::Cell<Option<bool>> =
+            const { core::cell::Cell::new(None) };
     }
 }
 
-#[cfg(test)]
-pub(crate) fn with_forced_irqs_disabled_for_test<R>(
+#[cfg(any(test, all(feature = "host_harness", not(target_os = "none"))))]
+pub fn with_forced_irqs_disabled_for_test<R>(
     irqs_disabled: bool,
     non_irq_preemptible_bsp: bool,
     f: impl FnOnce() -> R,
 ) -> R {
-    struct ResetGuard(bool, bool);
+    with_forced_io_context_for_test(irqs_disabled, non_irq_preemptible_bsp, None, f)
+}
+
+#[cfg(any(test, all(feature = "host_harness", not(target_os = "none"))))]
+pub fn with_forced_io_context_for_test<R>(
+    irqs_disabled: bool,
+    non_irq_preemptible_bsp: bool,
+    deferred_work_ready_override: Option<bool>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard(bool, bool, Option<bool>);
     impl Drop for ResetGuard {
         fn drop(&mut self) {
             test_irq_ctx::FORCE_IRQS_DISABLED.with(|c| c.set(self.0));
             test_irq_ctx::FORCE_NON_IRQ_PREEMPTIBLE_BSP.with(|c| c.set(self.1));
+            test_irq_ctx::FORCE_DEFERRED_WORK_READY_OVERRIDE.with(|c| c.set(self.2));
         }
     }
     let prev_irqs = test_irq_ctx::FORCE_IRQS_DISABLED.with(|c| c.replace(irqs_disabled));
     let prev_bsp =
         test_irq_ctx::FORCE_NON_IRQ_PREEMPTIBLE_BSP.with(|c| c.replace(non_irq_preemptible_bsp));
-    let _guard = ResetGuard(prev_irqs, prev_bsp);
+    let prev_ready = test_irq_ctx::FORCE_DEFERRED_WORK_READY_OVERRIDE
+        .with(|c| c.replace(deferred_work_ready_override));
+    let _guard = ResetGuard(prev_irqs, prev_bsp, prev_ready);
     f()
 }
 
@@ -24758,10 +24773,12 @@ pub(crate) const fn basic_task_context_allows_io(
 #[inline]
 pub fn current_context_is_basic_task_context() -> bool {
     let in_softirq = crate::softirq::in_softirq();
-    let deferred_ready = crate::scheduler_hook::process_deferred_work_ready();
     let has_pid = current_pid().is_some();
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "host_harness", not(target_os = "none"))))]
     {
+        let deferred_ready = test_irq_ctx::FORCE_DEFERRED_WORK_READY_OVERRIDE
+            .with(|c| c.get())
+            .unwrap_or_else(crate::scheduler_hook::process_deferred_work_ready);
         let irqs_disabled = test_irq_ctx::FORCE_IRQS_DISABLED.with(|c| c.get());
         let bsp_preemptible = test_irq_ctx::FORCE_NON_IRQ_PREEMPTIBLE_BSP.with(|c| c.get());
         basic_task_context_allows_io(
@@ -24772,8 +24789,9 @@ pub fn current_context_is_basic_task_context() -> bool {
             has_pid,
         )
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, all(feature = "host_harness", not(target_os = "none")))))]
     {
+        let deferred_ready = crate::scheduler_hook::process_deferred_work_ready();
         basic_task_context_allows_io(
             in_softirq,
             cpu_local::current_cpu_is_preemptible_task_context(),
@@ -24797,6 +24815,10 @@ pub fn current_task_can_sleep_for_io() -> bool {
     }
     #[cfg(not(test))]
     {
+        #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+        if test_irq_ctx::FORCE_IRQS_DISABLED.with(|c| c.get()) {
+            return false;
+        }
         if !cpu_local::current_cpu_is_preemptible_task_context() {
             return false;
         }

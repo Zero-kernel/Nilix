@@ -9924,12 +9924,12 @@ mod durability_tests {
         });
         // lint-fallible: BOUNDED(test-only fixture)
         let mock_fs: Arc<dyn FileSystem> = Arc::new(BootInitMockFs(Arc::clone(&inode)));
-        let fd = inode
+        let fd = Arc::clone(&inode)
             .open(
                 OpenFlags::new(OpenFlags::O_RDONLY),
                 PreparedFileHandle::try_new()
                     .expect("prepared handle")
-                    .bind_filesystem(mock_fs),
+                    .bind_filesystem(Arc::clone(&mock_fs)),
             )
             .expect("open disk init inode");
         let file = fd
@@ -9939,25 +9939,67 @@ mod durability_tests {
 
         let root = kernel_core::cgroup::root_cgroup();
         let before_read = root.get_stats().io_read_bytes;
-        // Mirror `prepare_usermode_from_vfs`: 64 KiB chunked read loop until EOF.
+        // Mirror `prepare_usermode_from_vfs`: 64 KiB chunked read loop until EOF
+        // under the exact early-boot `[9/9]` context (`IF == 0`, `process_deferred_work_ready() == false`,
+        // `current_pid() == None`, BSP non-IRQ preemptible).
         // lint-fallible: BOUNDED(test-only fixture)
         let mut got = alloc::vec::Vec::new();
         // lint-fallible: BOUNDED(test-only fixture)
         let mut chunk = alloc::vec![0u8; 65536];
-        loop {
-            match file.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    got.try_reserve(n).expect("reserve test buffer");
-                    got.extend_from_slice(&chunk[..n]);
+        kernel_core::process::with_forced_io_context_for_test(true, true, Some(false), || {
+            assert!(
+                kernel_core::process::current_context_is_basic_task_context(),
+                "early-boot BSP IF=0 context must allow disk FileHandle::read"
+            );
+            assert!(
+                !kernel_core::process::current_task_can_sleep_for_io(),
+                "early-boot BSP IF=0 context must never permit blocking throttle sleep"
+            );
+            loop {
+                match file.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got.try_reserve(n).expect("reserve test buffer");
+                        got.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e) => panic!("early-boot multi-chunk disk read must not fail: {:?}", e),
                 }
-                Err(e) => panic!("early-boot multi-chunk disk read must not fail: {:?}", e),
             }
-        }
+        });
         assert_eq!(got, expected);
         assert!(
             root.get_stats().io_read_bytes >= before_read + total_len as u64,
             "early-boot FileHandle::read must attribute read bytes to root io.stat"
         );
+
+        // Contrast: the exact same disk `FileHandle::read` with `IF == 0` MUST
+        // fail closed with `FsError::Again` once post-boot readiness is published
+        // or on a non-BSP / IRQ / preempt-disabled context during early boot.
+        let fd_post = inode
+            .open(
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                PreparedFileHandle::try_new()
+                    .expect("prepared handle post")
+                    .bind_filesystem(Arc::clone(&mock_fs)),
+            )
+            .expect("open disk init inode post");
+        let file_post = fd_post
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle post");
+        kernel_core::process::with_forced_io_context_for_test(true, true, Some(true), || {
+            assert_eq!(
+                file_post.read(&mut chunk),
+                Err(FsError::Again),
+                "post-boot FileHandle::read with IF=0 must fail closed with Again"
+            );
+        });
+        kernel_core::process::with_forced_io_context_for_test(true, false, Some(false), || {
+            assert_eq!(
+                file_post.read(&mut chunk),
+                Err(FsError::Again),
+                "early-boot non-BSP/IRQ FileHandle::read with IF=0 must fail closed with Again"
+            );
+        });
     }
 }
