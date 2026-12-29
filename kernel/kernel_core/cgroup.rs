@@ -309,11 +309,18 @@ struct CgroupArcChain {
 }
 
 impl CgroupArcChain {
-    fn empty() -> Self {
+    const fn empty() -> Self {
         Self {
-            nodes: core::array::from_fn(|_| None),
+            nodes: [const { None }; CGROUP_CHAIN_CAPACITY],
             len: 0,
         }
+    }
+
+    fn clear(&mut self) {
+        for i in 0..self.len {
+            self.nodes[i] = None;
+        }
+        self.len = 0;
     }
 
     fn push(&mut self, node: CgroupArc) -> Result<(), CgroupError> {
@@ -9365,7 +9372,8 @@ impl IoPsiStallTracker {
     fn clear_stashed_overflow(&mut self) {
         if let Some(idx) = self.stashed_overflow_slot.take() {
             if let Some(mut g) = PSI_STASH_POOL[idx as usize].state.try_lock() {
-                *g = PsiOverflowState::new();
+                g.clear_active_fields();
+                g.deleted = false;
             }
             PSI_STASH_POOL[idx as usize]
                 .claimed
@@ -10511,6 +10519,9 @@ pub enum IoThrottleStatus {
     /// Caller cannot safely sleep in this execution context; any partial reservation
     /// was refunded cleanly and the caller must retry or fail without bypassing limits.
     WouldBlock,
+    /// Heap admission or allocation failed while creating reservation/lease state;
+    /// fails closed without retrying membership or bypassing limits.
+    OutOfMemory,
 }
 
 /// Maximum burst window for IO token bucket (seconds).
@@ -23016,6 +23027,59 @@ struct IoLevelDebit {
     dev_iops_gen: u64,
 }
 
+impl IoLevelDebit {
+    const fn zero() -> Self {
+        Self {
+            byte_debit: 0,
+            iops_debit: 0,
+            byte_gen: 0,
+            iops_gen: 0,
+            dev_byte_debit: 0,
+            dev_iops_debit: 0,
+            dev_byte_gen: 0,
+            dev_iops_gen: 0,
+        }
+    }
+}
+
+/// Collect the complete IO-controller ancestry chain from `origin` up to root
+/// (`id == 0`) directly into `dst` without materializing a `CgroupArcChain` on
+/// the kernel stack. Clears `dst` on error (depth overflow or orphaned ancestor).
+fn collect_io_chain_to_root_into(
+    origin: &CgroupArc,
+    dst: &mut CgroupArcChain,
+) -> Result<(), CgroupError> {
+    dst.clear();
+    let mut cursor = Some(origin.clone());
+    let mut reached_root = false;
+    for _ in 0..CGROUP_CHAIN_CAPACITY {
+        let Some(node) = cursor else {
+            break;
+        };
+        let is_root = node.id == 0;
+        cursor = node.parent();
+        if is_root || node.controllers.contains(CgroupControllers::IO) {
+            if let Err(err) = dst.push(node) {
+                dst.clear();
+                return Err(err);
+            }
+        }
+        if is_root {
+            reached_root = true;
+            break;
+        }
+    }
+    if cursor.is_some() {
+        dst.clear();
+        return Err(CgroupError::DepthLimit);
+    }
+    if !reached_root {
+        dst.clear();
+        return Err(CgroupError::NotFound);
+    }
+    Ok(())
+}
+
 /// Collect BOTH:
 /// 1. `io_chain`: IO-controller ancestry chain from `origin` up to root (`id == 0`),
 ///    used for `io.max` bucket locking and `io.stat` accounting.
@@ -23264,21 +23328,37 @@ pub fn record_io_discard(cgroup_id: CgroupId, dev: IoDeviceKey, bytes: u64) {
     }
 }
 
-/// Heap-boxed chain + per-level debit payload for [`IoChargeLease`] so holding
-/// or returning an `IoChargeLease` across deep VFS / `io_uring` call stacks
-/// stays compact (40 bytes on stack instead of ~3 KiB).
+/// Heap-boxed or `.bss`-pooled chain + per-level debit payload for [`IoChargeLease`]
+/// so holding or returning an `IoChargeLease` across deep VFS / `io_uring` call
+/// stacks stays compact (`<= 64` bytes on stack instead of ~3 KiB).
 struct IoChargeLeaseBoxed {
     chain: CgroupArcChain,
     debits: [IoLevelDebit; CGROUP_CHAIN_CAPACITY],
 }
 
 impl IoChargeLeaseBoxed {
+    const fn empty() -> Self {
+        Self {
+            chain: CgroupArcChain::empty(),
+            debits: [IoLevelDebit::zero(); CGROUP_CHAIN_CAPACITY],
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        for i in 0..self.chain.len {
+            self.chain.nodes[i] = None;
+            self.debits[i] = IoLevelDebit::zero();
+        }
+        self.chain.len = 0;
+    }
+
     #[inline(never)]
     fn try_new_boxed(chain: CgroupArcChain) -> Option<alloc::boxed::Box<Self>> {
         let mut uninit = alloc::boxed::Box::<Self>::try_new_uninit().ok()?;
         let ptr = uninit.as_mut_ptr();
         // SAFETY: Every field of `IoChargeLeaseBoxed` is initialized before `assume_init`,
-        // and all-zero bytes is a valid `IoLevelDebit::default()` representation (8 `u64`s).
+        // and all-zero bytes is a valid `IoLevelDebit::zero()` representation (8 `u64`s).
         unsafe {
             core::ptr::addr_of_mut!((*ptr).chain).write(chain);
             core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).debits), 0, 1);
@@ -23287,11 +23367,143 @@ impl IoChargeLeaseBoxed {
     }
 }
 
+/// Heap-admitted (`HeapClass::Cgroup`) owner of `Box<IoChargeLeaseBoxed>`.
+///
+/// Field declaration order guarantees `inner` is physically deallocated BEFORE
+/// `_charge` releases its `HeapClass::Cgroup` ledger reservation.
+struct AdmittedIoLeaseBox {
+    inner: alloc::boxed::Box<IoChargeLeaseBoxed>,
+    _charge: mm::HeapCharge,
+}
+
+impl AdmittedIoLeaseBox {
+    #[inline(never)]
+    fn try_new(chain: CgroupArcChain) -> Option<Self> {
+        let charge_bytes = mm::heap_admission::allocation_charge_bytes(
+            core::mem::size_of::<IoChargeLeaseBoxed>(),
+            core::mem::align_of::<IoChargeLeaseBoxed>(),
+        )
+        .ok()?;
+        let reservation = try_reserve_heap(HeapClass::Cgroup, charge_bytes).ok()?;
+        let inner = IoChargeLeaseBoxed::try_new_boxed(chain)?;
+        let _charge = reservation.commit().ok()?;
+        Some(Self { inner, _charge })
+    }
+}
+
+impl core::ops::Deref for AdmittedIoLeaseBox {
+    type Target = IoChargeLeaseBoxed;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl core::ops::DerefMut for AdmittedIoLeaseBox {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+/// Bounded static `.bss` pool backing strictly non-blocking (`try_lock`-only)
+/// non-root `IoChargeLease` admission so callers holding VFS/overlayfs locks
+/// never enter the global slab/buddy allocator or memory reclaim.
+const TRY_IO_LEASE_POOL_CAP: usize = 16;
+
+struct TryIoLeasePoolSlot {
+    claimed: AtomicBool,
+    payload: core::cell::UnsafeCell<IoChargeLeaseBoxed>,
+}
+
+// SAFETY: Access to `payload` is strictly serialized by atomic `claimed`
+// `compare_exchange(false, true, AcqRel, Relaxed)` on claim and
+// `store(false, Release)` in `PooledIoLeaseSlot::drop`; at most one
+// `PooledIoLeaseSlot` owns mutable access to a given slot at any time.
+unsafe impl Sync for TryIoLeasePoolSlot {}
+
+impl TryIoLeasePoolSlot {
+    const fn new() -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+            payload: core::cell::UnsafeCell::new(IoChargeLeaseBoxed::empty()),
+        }
+    }
+}
+
+static TRY_IO_LEASE_POOL: [TryIoLeasePoolSlot; TRY_IO_LEASE_POOL_CAP] =
+    [const { TryIoLeasePoolSlot::new() }; TRY_IO_LEASE_POOL_CAP];
+
+struct PooledIoLeaseSlot {
+    idx: u8,
+}
+
+// SAFETY: `PooledIoLeaseSlot` uniquely owns exclusive access to
+// `TRY_IO_LEASE_POOL[self.idx]` and `IoChargeLeaseBoxed` is `Send`.
+unsafe impl Send for PooledIoLeaseSlot {}
+
+impl PooledIoLeaseSlot {
+    #[inline]
+    fn try_claim() -> Option<Self> {
+        for (idx, slot) in TRY_IO_LEASE_POOL.iter().enumerate() {
+            if slot
+                .claimed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(Self { idx: idx as u8 });
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn get(&self) -> &IoChargeLeaseBoxed {
+        // SAFETY: `self` uniquely owns `TRY_IO_LEASE_POOL[self.idx]` while claimed.
+        unsafe { &*TRY_IO_LEASE_POOL[self.idx as usize].payload.get() }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut IoChargeLeaseBoxed {
+        // SAFETY: `&mut self` uniquely borrows `TRY_IO_LEASE_POOL[self.idx]` while claimed.
+        unsafe { &mut *TRY_IO_LEASE_POOL[self.idx as usize].payload.get() }
+    }
+}
+
+impl Drop for PooledIoLeaseSlot {
+    fn drop(&mut self) {
+        let idx = self.idx as usize;
+        // SAFETY: `self` still holds exclusive ownership (`claimed == true`).
+        // Clear all `CgroupArc` refs and debits BEFORE releasing `claimed`.
+        unsafe {
+            let payload = &mut *TRY_IO_LEASE_POOL[idx].payload.get();
+            payload.clear();
+        }
+        TRY_IO_LEASE_POOL[idx]
+            .claimed
+            .store(false, Ordering::Release);
+    }
+}
+
 enum IoChargeLeaseStorage {
     /// Zero-allocation fast path for unlimited root-cgroup (`id == 0`) I/O.
     RootUnlimited,
-    /// Full up-to-33-level ancestor chain and per-level debits on heap.
-    Boxed(alloc::boxed::Box<IoChargeLeaseBoxed>),
+    /// Strictly non-blocking `.bss` pool slot for try-lock non-root admission.
+    Pooled(PooledIoLeaseSlot),
+    /// Heap-admitted (`HeapClass::Cgroup`) box for blocking / async non-root admission.
+    Boxed(AdmittedIoLeaseBox),
+}
+
+impl IoChargeLeaseStorage {
+    #[inline]
+    fn as_payload(&self) -> Option<&IoChargeLeaseBoxed> {
+        match self {
+            Self::RootUnlimited => None,
+            Self::Pooled(slot) => Some(slot.get()),
+            Self::Boxed(admitted) => Some(admitted),
+        }
+    }
 }
 
 /// Zero-allocation fast path for root-cgroup (`id == 0`) I/O when no root
@@ -23396,14 +23608,14 @@ impl IoChargeLease {
             return;
         }
         self.settled = true;
-        match &self.storage {
-            IoChargeLeaseStorage::RootUnlimited => {
+        match self.storage.as_payload() {
+            None => {
                 if actual_bytes > 0 {
                     let root = root_cgroup();
                     record_io_completion_node(&root, self.dev, actual_bytes, self.op);
                 }
             }
-            IoChargeLeaseStorage::Boxed(b) => {
+            Some(b) => {
                 if actual_bytes < self.reserved_bytes {
                     let unused_bytes = self.reserved_bytes - actual_bytes;
                     let refund_iops = if actual_bytes == 0 { 1 } else { 0 };
@@ -23431,7 +23643,7 @@ impl IoChargeLease {
             return;
         }
         self.settled = true;
-        if let IoChargeLeaseStorage::Boxed(b) = &self.storage {
+        if let Some(b) = self.storage.as_payload() {
             refund_io_debits(
                 &b.chain,
                 self.dev,
@@ -23601,9 +23813,10 @@ pub fn try_acquire_io_lease_nonblocking_for_device(
     }
     let origin = lookup_cgroup(cgroup_id)?;
     let chain = collect_io_chain_to_root(&origin).ok()?;
-    let mut lease_box = IoChargeLeaseBoxed::try_new_boxed(chain)?;
+    let mut admitted_lease = AdmittedIoLeaseBox::try_new(chain)?;
     let now_ns = io_throttle_now_ns();
     {
+        let lease_box = &mut *admitted_lease.inner;
         let mut guards = lock_io_chain_root_to_leaf(&lease_box.chain);
 
         let bucket_ready = |bucket: &mut IoBucketState| -> bool {
@@ -23670,7 +23883,7 @@ pub fn try_acquire_io_lease_nonblocking_for_device(
     Some(IoChargeLease {
         origin_id: origin.id,
         dev,
-        storage: IoChargeLeaseStorage::Boxed(lease_box),
+        storage: IoChargeLeaseStorage::Boxed(admitted_lease),
         reserved_bytes: bytes,
         op,
         settled: false,
@@ -24411,9 +24624,10 @@ struct PartialIoReservation {
     /// disabled intermediate nodes) so PSI settlement never loses surviving
     /// ancestors if an intermediate cgroup is deleted while parked.
     psi_ancestry: CgroupArcChain,
-    /// Heap-boxed IO ancestor chain + per-level debits, transferred directly into
-    /// `IoChargeLease` upon admission with zero extra allocation or stack copy.
-    lease: Option<alloc::boxed::Box<IoChargeLeaseBoxed>>,
+    /// Heap-admitted IO ancestor chain + per-level debits, transferred directly
+    /// (along with its `HeapClass::Cgroup` charge) into `IoChargeLease` upon
+    /// admission with zero extra allocation or stack copy.
+    lease: Option<AdmittedIoLeaseBox>,
     /// Snapshot of every participating level's `(agg_byte_gen, dev_byte_gen)`
     /// (including unlimited ancestors) captured before bytes are reserved so
     /// enabling a previously unlimited ancestor or device limit mid-reservation
@@ -24431,11 +24645,10 @@ impl PartialIoReservation {
         origin_id: CgroupId,
         dev: IoDeviceKey,
         op: IoDirection,
-        chain: CgroupArcChain,
+        lease: AdmittedIoLeaseBox,
         psi_ancestry: CgroupArcChain,
         waiter_id: u64,
     ) -> Option<alloc::boxed::Box<Self>> {
-        let lease = IoChargeLeaseBoxed::try_new_boxed(chain)?;
         let mut uninit = alloc::boxed::Box::<Self>::try_new_uninit().ok()?;
         let ptr = uninit.as_mut_ptr();
         // SAFETY: Every field of `PartialIoReservation` is initialized before `assume_init`,
@@ -24500,6 +24713,71 @@ impl Drop for PartialIoReservation {
     }
 }
 
+/// Heap-admitted (`HeapClass::Cgroup`) owner of `Box<PartialIoReservation>`.
+///
+/// Field declaration order guarantees `inner` is physically deallocated BEFORE
+/// `_charge` releases `PartialIoReservation`'s ledger charge, while its nested
+/// `AdmittedIoLeaseBox` owns an independent charge transferred to `IoChargeLease`.
+struct AdmittedPartialIoReservation {
+    inner: alloc::boxed::Box<PartialIoReservation>,
+    _charge: mm::HeapCharge,
+}
+
+impl AdmittedPartialIoReservation {
+    #[inline(never)]
+    fn try_new(
+        origin_id: CgroupId,
+        dev: IoDeviceKey,
+        op: IoDirection,
+        chain: CgroupArcChain,
+        psi_ancestry: CgroupArcChain,
+        waiter_id: u64,
+    ) -> Option<Self> {
+        let lease = AdmittedIoLeaseBox::try_new(chain)?;
+        let charge_bytes = mm::heap_admission::allocation_charge_bytes(
+            core::mem::size_of::<PartialIoReservation>(),
+            core::mem::align_of::<PartialIoReservation>(),
+        )
+        .ok()?;
+        let reservation = try_reserve_heap(HeapClass::Cgroup, charge_bytes).ok()?;
+        let inner = PartialIoReservation::try_new_boxed(
+            origin_id,
+            dev,
+            op,
+            lease,
+            psi_ancestry,
+            waiter_id,
+        )?;
+        let _charge = reservation.commit().ok()?;
+        Some(Self { inner, _charge })
+    }
+
+    fn into_lease(self, total_bytes: u64) -> IoChargeLease {
+        let Self { inner, _charge } = self;
+        let lease = inner.into_lease(total_bytes);
+        // `inner` (`Box<PartialIoReservation>`) is already deallocated above;
+        // release its charge now while `lease` retains `AdmittedIoLeaseBox`'s charge.
+        drop(_charge);
+        lease
+    }
+}
+
+impl core::ops::Deref for AdmittedPartialIoReservation {
+    type Target = PartialIoReservation;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl core::ops::DerefMut for AdmittedPartialIoReservation {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 /// Outcome of one non-blocking admission step on an [`AsyncIoReservation`].
 #[allow(clippy::large_enum_variant)]
 pub enum AsyncIoStep {
@@ -24512,6 +24790,9 @@ pub enum AsyncIoStep {
     /// refunded; caller MUST re-read authoritative membership and retry rather
     /// than silently admitting under root.
     OriginMissing,
+    /// Heap admission or allocation failed while allocating reservation/lease
+    /// state; caller must fail closed without retrying membership.
+    OutOfMemory,
 }
 
 /// Non-blocking incremental hierarchical `io.max` reservation state shared by
@@ -24534,7 +24815,7 @@ pub struct AsyncIoReservation {
     bytes: u64,
     op: IoDirection,
     dev: IoDeviceKey,
-    partial: Option<alloc::boxed::Box<PartialIoReservation>>,
+    partial: Option<AdmittedPartialIoReservation>,
     waiter_id: u64,
     /// Unified monotonic FIFO priority ticket shared by BOTH byte and IOPS
     /// waiter queues across the entire hierarchy. Rotating this single ticket
@@ -24549,27 +24830,6 @@ pub struct AsyncIoReservation {
 }
 
 impl AsyncIoReservation {
-    /// Worst-case heap admission bytes for a parked `AsyncIoReservation`
-    /// including its lazily boxed `PartialIoReservation` and `IoChargeLeaseBoxed`.
-    pub fn parked_heap_charge_bytes() -> Option<usize> {
-        let a = mm::heap_admission::allocation_charge_bytes(
-            core::mem::size_of::<Self>(),
-            core::mem::align_of::<Self>(),
-        )
-        .ok()?;
-        let b = mm::heap_admission::allocation_charge_bytes(
-            core::mem::size_of::<PartialIoReservation>(),
-            core::mem::align_of::<PartialIoReservation>(),
-        )
-        .ok()?;
-        let c = mm::heap_admission::allocation_charge_bytes(
-            core::mem::size_of::<IoChargeLeaseBoxed>(),
-            core::mem::align_of::<IoChargeLeaseBoxed>(),
-        )
-        .ok()?;
-        a.checked_add(b)?.checked_add(c)
-    }
-
     /// Create a fresh reservation for `bytes` in direction `op` on `dev`.
     pub fn new_for_device(bytes: u64, op: IoDirection, dev: IoDeviceKey) -> Self {
         let waiter_id = NEXT_IO_WAITER_ID.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (monotonic waiter ID)
@@ -24867,7 +25127,7 @@ impl AsyncIoReservation {
                 let Ok((chain, psi_ancestry)) = collect_io_and_psi_chains_to_root(&origin) else {
                     return AsyncIoStep::OriginMissing;
                 };
-                let Some(boxed) = PartialIoReservation::try_new_boxed(
+                let Some(boxed) = AdmittedPartialIoReservation::try_new(
                     origin.id,
                     self.dev,
                     self.op,
@@ -24875,7 +25135,7 @@ impl AsyncIoReservation {
                     psi_ancestry,
                     self.waiter_id,
                 ) else {
-                    return AsyncIoStep::OriginMissing;
+                    return AsyncIoStep::OutOfMemory;
                 };
                 self.partial = Some(boxed);
             }
@@ -25688,6 +25948,10 @@ where
                 reservation.cancel_at(now_fn());
                 return Err(IoThrottleStatus::WouldBlock);
             }
+            AsyncIoStep::OutOfMemory => {
+                reservation.cancel_at(now_fn());
+                return Err(IoThrottleStatus::OutOfMemory);
+            }
             AsyncIoStep::Pending { wait_until_ns } => {
                 origin_missing_retries = 0;
                 post_admit_migration_retries = 0;
@@ -25826,13 +26090,14 @@ fn try_acquire_io_lease_trylock_for_device(
             return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
         }
     };
-    let Ok(chain) = collect_io_chain_to_root(&origin) else {
-        return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
-    };
-    let Some(mut lease_box) = IoChargeLeaseBoxed::try_new_boxed(chain) else {
+    let Some(mut slot) = PooledIoLeaseSlot::try_claim() else {
         return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
     };
     {
+        let lease_box = slot.get_mut();
+        if collect_io_chain_to_root_into(&origin, &mut lease_box.chain).is_err() {
+            return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
+        }
         let Some(mut guards) = try_lock_io_chain_root_to_leaf(&lease_box.chain) else {
             return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
         };
@@ -25937,7 +26202,7 @@ fn try_acquire_io_lease_trylock_for_device(
     Ok(IoChargeLease {
         origin_id: origin.id,
         dev,
-        storage: IoChargeLeaseStorage::Boxed(lease_box),
+        storage: IoChargeLeaseStorage::Pooled(slot),
         reserved_bytes: bytes,
         op,
         settled: false,
@@ -31280,7 +31545,7 @@ mod cgroup_limit_tests {
         t += 4 * NS_PER_SEC;
         let lease_full = match res.try_advance_at(child.id(), t) {
             AsyncIoStep::Admitted(l) => l,
-            AsyncIoStep::Pending { .. } | AsyncIoStep::OriginMissing => {
+            AsyncIoStep::Pending { .. } | AsyncIoStep::OriginMissing | AsyncIoStep::OutOfMemory => {
                 panic!("expected full 800B admission")
             }
         };
@@ -41790,6 +42055,11 @@ mod cgroup_kill_race_tests {
 
     #[test]
     fn test_io_lease_compact_stack_layout_and_root_fast_path() {
+        let _hosted_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _cg_reg = super::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+
         // Guard against stack-frame bloat on deep VFS / io-wq / syscall paths
         // (regression check for kernel stack guard double-fault on SMP disk I/O).
         assert!(
@@ -41807,17 +42077,20 @@ mod cgroup_kill_race_tests {
             "AsyncIoReservation must remain compact on stack, got {} bytes",
             core::mem::size_of::<AsyncIoReservation>()
         );
-        assert!(
-            AsyncIoReservation::parked_heap_charge_bytes().is_some_and(|b| {
-                b >= core::mem::size_of::<AsyncIoReservation>()
-                    + core::mem::size_of::<PartialIoReservation>()
-                    + core::mem::size_of::<IoChargeLeaseBoxed>()
-            }),
-            "parked_heap_charge_bytes must cover AsyncIoReservation + PartialIoReservation + IoChargeLeaseBoxed"
-        );
+
+        let lease_charge = mm::heap_admission::allocation_charge_bytes(
+            core::mem::size_of::<IoChargeLeaseBoxed>(),
+            core::mem::align_of::<IoChargeLeaseBoxed>(),
+        )
+        .expect("lease box charge");
+        let partial_charge = mm::heap_admission::allocation_charge_bytes(
+            core::mem::size_of::<PartialIoReservation>(),
+            core::mem::align_of::<PartialIoReservation>(),
+        )
+        .expect("partial reservation charge");
 
         // Verify unlimited root cgroup takes the zero-allocation RootUnlimited fast path
-        // and records aggregate io.stat counters on finish without leaking or mutating limits.
+        // and records io.stat counters on finish without heap admission.
         let root = root_cgroup();
         let before_read = root.stats.io_read_bytes.load(Ordering::Acquire);
         let mut res =
@@ -41838,26 +42111,117 @@ mod cgroup_kill_race_tests {
             "RootUnlimited lease finish must record io.stat read bytes"
         );
 
-        // Verify non-root cgroups use Boxed lease storage and properly debit/refund.
+        // Verify non-root cgroups use heap-admitted Boxed lease storage, retain
+        // the lease box's HeapCharge AFTER dropping AsyncIoReservation, and
+        // refund unused debits accurately on short completion.
+        let mut scope = TestCgroupScope::new();
         let child = CgroupNode::new_child(&root, CgroupControllers::IO).expect("create io child");
         let child_id = child.id();
+        scope.cgroups.push(child_id);
         let dev = IoDeviceKey::new(253, 91);
         child
             .set_io_max_device_limit(dev, Some(Some(8192)), None, None, None)
             .expect("set child io.max");
-        let mut cres = AsyncIoReservation::new_for_device(2048, IoDirection::Read, dev);
-        match cres.try_advance_at(child_id, 2_000_000) {
-            AsyncIoStep::Admitted(lease) => {
-                assert_eq!(lease.origin_cgroup_id(), child_id);
-                assert!(
-                    matches!(lease.storage, IoChargeLeaseStorage::Boxed(_)),
-                    "non-root cgroup should use heap-boxed lease storage"
-                );
-                lease.finish_at(1024, 2_000_000);
-            }
-            _ => panic!("child reservation within burst must admit immediately"),
+        let t = io_throttle_now_ns().saturating_add(10 * NS_PER_SEC);
+        {
+            let mut inner = child.io_throttle.state.lock();
+            inner
+                .device_bucket_mut(dev, IoDirection::Read)
+                .expect("device read bucket")
+                .refill(t);
         }
+        let read_dev_tokens = |cg: &CgroupNode| -> u64 {
+            let inner = cg.io_throttle.state.lock();
+            inner
+                .device_bucket(dev, IoDirection::Read)
+                .expect("device read bucket")
+                .byte_tokens
+        };
+        let tokens_before = read_dev_tokens(&child);
+        assert_eq!(tokens_before, IoBucketState::byte_burst_cap(8192));
+
+        let lease = {
+            let mut cres = AsyncIoReservation::new_for_device(2048, IoDirection::Read, dev);
+            match cres.try_advance_at(child_id, t) {
+                AsyncIoStep::Admitted(lease) => {
+                    assert_eq!(lease.origin_cgroup_id(), child_id);
+                    lease
+                }
+                _ => panic!("child reservation within burst must admit immediately"),
+            }
+        };
+        // `cres` (`AsyncIoReservation`) and `PartialIoReservation` are now dropped;
+        // verify `IoChargeLease` retains its own `HeapClass::Cgroup` charge while live.
+        match &lease.storage {
+            IoChargeLeaseStorage::Boxed(admitted) => {
+                assert_eq!(admitted._charge.class(), HeapClass::Cgroup);
+                assert_eq!(admitted._charge.bytes(), lease_charge);
+            }
+            _ => panic!("non-root cgroup should use heap-admitted Boxed lease storage"),
+        }
+        assert_eq!(
+            read_dev_tokens(&child),
+            tokens_before - 2048,
+            "admission must debit exact 2048 bytes from device bucket"
+        );
+        lease.finish_at(1024, t);
         assert_eq!(child.stats.io_read_bytes.load(Ordering::Acquire), 1024);
-        assert!(delete_cgroup(child_id).is_ok());
+        assert_eq!(
+            read_dev_tokens(&child),
+            tokens_before - 1024,
+            "short read finish(1024) must refund exact 1024 unused bytes to device bucket"
+        );
+
+        // Verify a parked throttled reservation owns BOTH independent HeapCharges
+        // (`PartialIoReservation` and nested `IoChargeLeaseBoxed`).
+        {
+            let mut parked = AsyncIoReservation::new_for_device(8192 * 10, IoDirection::Read, dev);
+            match parked.try_advance_at(child_id, t) {
+                AsyncIoStep::Pending { .. } => {
+                    let p = parked
+                        .partial
+                        .as_ref()
+                        .expect("parked reservation must retain PartialIoReservation");
+                    assert_eq!(p._charge.class(), HeapClass::Cgroup);
+                    assert_eq!(p._charge.bytes(), partial_charge);
+                    let lb = p
+                        .lease
+                        .as_ref()
+                        .expect("parked reservation must retain AdmittedIoLeaseBox");
+                    assert_eq!(lb._charge.class(), HeapClass::Cgroup);
+                    assert_eq!(lb._charge.bytes(), lease_charge);
+                }
+                _ => panic!("oversized request must park as Pending"),
+            }
+        }
+
+        // Verify strictly non-blocking try-lock admission uses the static .bss pool
+        // with ZERO heap allocation and releases the slot on completion.
+        let tokens_before_try = read_dev_tokens(&child);
+        let pooled_lease = try_acquire_io_lease_trylock_for_device(
+            child_id,
+            dev,
+            1024,
+            IoDirection::Read,
+            t,
+            false,
+        )
+        .expect("try-lock admission within tokens must succeed");
+        let claimed_idx = match &pooled_lease.storage {
+            IoChargeLeaseStorage::Pooled(slot) => slot.idx as usize,
+            _ => panic!("try-lock non-root admission must use non-blocking Pooled storage"),
+        };
+        assert!(TRY_IO_LEASE_POOL[claimed_idx]
+            .claimed
+            .load(Ordering::Acquire));
+        assert_eq!(read_dev_tokens(&child), tokens_before_try - 1024);
+        pooled_lease.finish_at(512, t);
+        assert_eq!(read_dev_tokens(&child), tokens_before_try - 512);
+        assert!(
+            !TRY_IO_LEASE_POOL[claimed_idx]
+                .claimed
+                .load(Ordering::Acquire),
+            "pooled lease slot must be released immediately after completion"
+        );
     }
 }

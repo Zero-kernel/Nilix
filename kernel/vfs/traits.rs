@@ -3462,6 +3462,7 @@ pub(crate) fn cgroup_io_begin_nonblocking_dyn(
         Err((kernel_core::cgroup::IoThrottleStatus::Interrupted, _)) => {
             Err((FsError::Interrupted, 0))
         }
+        Err((kernel_core::cgroup::IoThrottleStatus::OutOfMemory, _)) => Err((FsError::NoMem, 0)),
         Err((_, wait_until_ns)) => Err((FsError::Again, wait_until_ns)),
     }
 }
@@ -3496,6 +3497,7 @@ pub(crate) fn cgroup_io_begin_dyn(
     ) {
         Ok(lease) => Ok(Some(lease)),
         Err(kernel_core::cgroup::IoThrottleStatus::Interrupted) => Err(FsError::Interrupted),
+        Err(kernel_core::cgroup::IoThrottleStatus::OutOfMemory) => Err(FsError::NoMem),
         Err(_) => Err(FsError::Again),
     }
 }
@@ -5017,6 +5019,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                                 kernel_core::cgroup::IoThrottleStatus::Interrupted => {
                                     SyscallError::EINTR
                                 }
+                                kernel_core::cgroup::IoThrottleStatus::OutOfMemory => {
+                                    SyscallError::ENOMEM
+                                }
                                 _ => SyscallError::EAGAIN,
                             })?;
                         }
@@ -5255,6 +5260,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                             .map_err(|st| match st {
                                 kernel_core::cgroup::IoThrottleStatus::Interrupted => {
                                     SyscallError::EINTR
+                                }
+                                kernel_core::cgroup::IoThrottleStatus::OutOfMemory => {
+                                    SyscallError::ENOMEM
                                 }
                                 _ => SyscallError::EAGAIN,
                             })?;
