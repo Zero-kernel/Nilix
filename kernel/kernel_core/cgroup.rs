@@ -40064,9 +40064,25 @@ mod cgroup_limit_tests {
                             !ov_r32c.mid_out_of_order(),
                             "B32-M1: compressed-tail genuine-overflow must interleave 107 before 109 without out_of_order"
                         );
+                        assert_eq!(ov_r32c.mid_len, 4);
                         assert_eq!(ov_r32c.mid_chunks_last_seq(), 109);
                         assert_eq!(g.compressed_heads[0].first_seq, 113);
                         assert_eq!(g.compressed_heads_len as usize, PSI_OVERFLOW_EXT_HEADS_CAP);
+                        // Verify exact conservation of suffix [101, 103, 105, 107, 109] (`B35-m1`).
+                        let mut suffix_seqs = [0u64; 8];
+                        let mut suffix_len = 0usize;
+                        for c in &ov_r32c.mid_chunks[2..4] {
+                            match c.detail {
+                                PsiSummaryDetail::Exact { len, seq, .. } => {
+                                    for i in 0..(len as usize) {
+                                        suffix_seqs[suffix_len] = seq[i];
+                                        suffix_len += 1;
+                                    }
+                                }
+                                _ => panic!("B35-m1: expected exact suffix chunks in ov_r32c"),
+                            }
+                        }
+                        assert_eq!(&suffix_seqs[..suffix_len], &[101, 103, 105, 107, 109]);
                     }
                     drop(ov_r32c);
 
