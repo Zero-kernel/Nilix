@@ -2807,24 +2807,23 @@ impl OverlayFs {
         }
 
         let lower_inode = lower_opt.ok_or(FsError::Io)?;
+        // Route block-IO-throttled data copy-up to unlocked copy-up so `io.max`
+        // admission, refunds, and `io.stat` settlement never execute under
+        // `topology::write()`, regardless of the initial `stat()` size (which
+        // may be zero for stacked metadata or race with concurrent growth).
+        if crate::traits::inode_is_block_io_throttled_dyn(
+            &*lower_inode,
+            kernel_core::cgroup::IoDirection::Read,
+        ) || crate::traits::inode_is_block_io_throttled_dyn(
+            &*upper_inode,
+            kernel_core::cgroup::IoDirection::Write,
+        ) {
+            return Err(FsError::Again);
+        }
         let lower_size = lower_inode
             .stat()
             .map(|s| s.size)
             .unwrap_or(upper_stat.size);
-        // Route non-empty block-IO-throttled data copy-up to unlocked copy-up so
-        // `io.max` admission, refunds, and `io.stat` settlement never execute
-        // under `topology::write()`.
-        if lower_size > 0
-            && (crate::traits::inode_is_block_io_throttled_dyn(
-                &*lower_inode,
-                kernel_core::cgroup::IoDirection::Read,
-            ) || crate::traits::inode_is_block_io_throttled_dyn(
-                &*upper_inode,
-                kernel_core::cgroup::IoDirection::Write,
-            ))
-        {
-            return Err(FsError::Again);
-        }
         upper_inode.truncate(0)?;
 
         let copy_res = copy_file_data_sparse(&*lower_inode, &*upper_inode, lower_size, false);
@@ -2921,18 +2920,18 @@ impl OverlayFs {
 
         let upper_inode: Arc<dyn Inode> = match lower_stat.mode.file_type {
             FileType::Regular => {
-                // Route non-empty block-IO-throttled regular-file copy-up to
-                // unlocked copy-up so `io.max` admission and settlement never
-                // execute under `topology::write()`.
-                if lower_stat.size > 0
-                    && (crate::traits::inode_is_block_io_throttled_dyn(
-                        &*lower_inode,
-                        kernel_core::cgroup::IoDirection::Read,
-                    ) || crate::traits::inode_is_block_io_throttled_dyn(
-                        &*work_layer.root,
-                        kernel_core::cgroup::IoDirection::Write,
-                    ))
-                {
+                // Route block-IO-throttled regular-file copy-up to unlocked
+                // copy-up so `io.max` admission and settlement never execute
+                // under `topology::write()`, even when `lower_meta_inode` is a
+                // 0-byte stacked metacopy pointing to a non-empty lower data
+                // inode or when the lower file grows concurrently.
+                if crate::traits::inode_is_block_io_throttled_dyn(
+                    &*lower_inode,
+                    kernel_core::cgroup::IoDirection::Read,
+                ) || crate::traits::inode_is_block_io_throttled_dyn(
+                    &*work_layer.root,
+                    kernel_core::cgroup::IoDirection::Write,
+                ) {
                     return Err(FsError::Again);
                 }
                 // Stage in `workdir` under a unique temporary name.
@@ -9180,5 +9179,325 @@ mod tests {
                 "concurrent final unlink during promotion must leave metacopy_promos empty"
             );
         }
+    }
+
+    #[test]
+    fn overlay_throttled_copyup_defers_zero_meta_and_fast_link_abs_fallback() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct DiskBackedInode {
+            inner: Arc<dyn Inode>,
+            fs_id: u64,
+        }
+
+        impl Inode for DiskBackedInode {
+            fn ino(&self) -> u64 {
+                self.inner.ino()
+            }
+            fn fs_id(&self) -> u64 {
+                self.fs_id
+            }
+            fn is_file(&self) -> bool {
+                self.inner.is_file()
+            }
+            fn is_dir(&self) -> bool {
+                self.inner.is_dir()
+            }
+            fn is_disk_backed(&self) -> bool {
+                true
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                let mut st = self.inner.stat()?;
+                st.dev = self.fs_id;
+                Ok(st)
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                let inode: Arc<dyn Inode> = self;
+                Ok(prepared.finalize(inode, flags, true))
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+                self.inner.write_at(offset, data)
+            }
+            fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+                self.inner.readdir(offset)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        struct DiskBackedFs {
+            inner: Arc<RamFs>,
+            fs_id: u64,
+        }
+
+        impl FileSystem for DiskBackedFs {
+            fn fs_id(&self) -> u64 {
+                self.fs_id
+            }
+            fn fs_type(&self) -> &'static str {
+                "disk_lower"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                // lint-fallible: BOUNDED(test-only fixture)
+                Arc::new(DiskBackedInode {
+                    inner: self.inner.root_inode(),
+                    fs_id: self.fs_id,
+                })
+            }
+            fn lookup(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                let inner_parent = parent
+                    .as_any()
+                    .downcast_ref::<DiskBackedInode>()
+                    .map(|p| Arc::clone(&p.inner))
+                    .ok_or(FsError::Invalid)?;
+                let child = self.inner.lookup(&inner_parent, name)?;
+                // lint-fallible: BOUNDED(test-only fixture)
+                Ok(Arc::new(DiskBackedInode {
+                    inner: child,
+                    fs_id: self.fs_id,
+                }))
+            }
+            fn create(
+                &self,
+                _parent: &Arc<dyn Inode>,
+                _name: &str,
+                _mode: FileMode,
+                _ctx: &MutationContext<'_>,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::ReadOnly)
+            }
+            fn unlink(
+                &self,
+                _parent: &Arc<dyn Inode>,
+                _name: &str,
+                _expected_ino: u64,
+                _must_be_dir: Option<bool>,
+                _ctx: &MutationContext<'_>,
+            ) -> Result<(), FsError> {
+                Err(FsError::ReadOnly)
+            }
+            fn statfs(&self) -> Result<FsStat, FsError> {
+                self.inner.statfs()
+            }
+        }
+
+        // 1. Stacked-lower metacopy: 0-byte `lower0:/hardened.bin` (metacopy, redirect="/orig.bin")
+        //    pointing to non-empty disk-backed `lower1:/orig.bin`.
+        let lower0 = RamFs::try_new().expect("lower0");
+        let lower1_raw = RamFs::try_new().expect("lower1_raw");
+        let payload = b"disk-backed-lower1-payload";
+        make_ramfs_file(&lower1_raw, &lower1_raw.root_inode(), "orig.bin", payload);
+        make_ramfs_file(&lower0, &lower0.root_inode(), "hardened.bin", b"");
+        let l0_meta = lower0
+            .lookup(&lower0.root_inode(), "hardened.bin")
+            .expect("l0 meta");
+        let cfg = OverlayConfig {
+            redirect_dir: RedirectDirMode::On,
+            metacopy: true,
+            userxattr: false,
+        };
+        mark_file_metacopy_cfg(&cfg, &(lower0.clone() as Arc<dyn FileSystem>), &l0_meta)
+            .expect("mark l0 metacopy");
+        set_redirect_xattr_cfg(
+            &cfg,
+            &(lower0.clone() as Arc<dyn FileSystem>),
+            &l0_meta,
+            "/orig.bin",
+        )
+        .expect("set l0 redirect");
+
+        let lower1_fs_id = lower1_raw.fs_id();
+        // lint-fallible: BOUNDED(test-only fixture)
+        let lower1: Arc<dyn FileSystem> = Arc::new(DiskBackedFs {
+            inner: lower1_raw,
+            fs_id: lower1_fs_id,
+        });
+        let upper = RamFs::try_new().expect("upper");
+        let upper_dir = make_ramfs_dir(&upper, &upper.root_inode(), "upper");
+        let work_dir = make_ramfs_dir(&upper, &upper.root_inode(), "work");
+        let ovl = OverlayFs::try_new_with_config(
+            layers(&[
+                OverlayLayer::standalone(lower0.clone(), lower0.root_inode()),
+                OverlayLayer::standalone(Arc::clone(&lower1), lower1.root_inode()),
+            ]),
+            Some(OverlayLayer::standalone(upper.clone(), upper_dir)),
+            Some(OverlayLayer::standalone(upper.clone(), work_dir)),
+            cfg,
+        )
+        .expect("overlayfs stacked disk lower");
+
+        // Even though `lower0:/hardened.bin` has `stat().size == 0`, locked
+        // `copy_up_full_with_context` must defer with `FsError::Again` so no
+        // disk-backed I/O lease runs under `topology::write()`.
+        let hardened = ovl
+            .lookup(&ovl.root_inode(), "hardened.bin")
+            .expect("lookup hardened.bin");
+        let hardened_node = hardened
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("OverlayInode");
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            assert_eq!(
+                ovl.copy_up_full_with_context(hardened_node, &ctx).err(),
+                Some(FsError::Again),
+                "0-byte stacked metacopy over disk-backed lower must defer copy-up out of topology::write()"
+            );
+        }
+        assert!(
+            hardened
+                .prepare_io_copy_up_unlocked(true)
+                .expect("unlocked copy-up for stacked metacopy"),
+            "unlocked copy-up must promote stacked metacopy file"
+        );
+        let mut buf = [0u8; 64];
+        let n = hardened.read_at(0, &mut buf).expect("read promoted");
+        assert_eq!(&buf[..n], payload);
+
+        // 2. Metacopy upper over disk-backed lower must also defer `copy_up_data_with_context`
+        //    under `topology::write()` regardless of initial size.
+        let orig_ovl = ovl
+            .lookup(&ovl.root_inode(), "orig.bin")
+            .expect("lookup orig.bin");
+        let orig_node = orig_ovl
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("orig OverlayInode");
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            // `setattr` creates a 0-byte upper metacopy first.
+            orig_ovl
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o600),
+                        ..Default::default()
+                    },
+                    &ctx,
+                )
+                .expect("metacopy setattr");
+            assert!(orig_node.inner.read().metacopy);
+            assert_eq!(
+                ovl.copy_up_data_with_context(orig_node, false, &ctx).err(),
+                Some(FsError::Again),
+                "metacopy data promotion over disk-backed lower must defer out of topology::write()"
+            );
+        }
+
+        // 3. `Vfs::fast_link_abs` must translate overlayfs copy-up `FsError::Again`
+        //    into `Ok(None)` fallback instead of returning `EAGAIN` to userspace.
+        let upper2 = RamFs::try_new().expect("upper2");
+        let upper2_dir = make_ramfs_dir(&upper2, &upper2.root_inode(), "upper");
+        let work2_dir = make_ramfs_dir(&upper2, &upper2.root_inode(), "work");
+        let ovl2 = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(
+                Arc::clone(&lower1),
+                lower1.root_inode(),
+            )]),
+            Some(OverlayLayer::standalone(upper2.clone(), upper2_dir)),
+            Some(OverlayLayer::standalone(upper2.clone(), work2_dir)),
+            OverlayConfig::default(),
+        )
+        .expect("overlayfs for fast_link_abs");
+        let root_ramfs = RamFs::try_new().expect("root ramfs");
+        let _ = make_ramfs_dir(&root_ramfs, &root_ramfs.root_inode(), "ovl");
+        let vfs = crate::manager::Vfs::new();
+        vfs.mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/", root_ramfs)
+            .expect("mount root");
+        vfs.mount_in_namespace(
+            &kernel_core::ROOT_MNT_NAMESPACE,
+            "/ovl",
+            Arc::clone(&ovl2) as Arc<dyn FileSystem>,
+        )
+        .expect("mount /ovl");
+        lsm::init();
+        let seq = kernel_core::process::syscall_slow_event_seq();
+        assert_eq!(
+            vfs.fast_link_abs("/ovl/orig.bin", "/ovl/orig_link.bin", false, 0, 0, seq),
+            Ok(None),
+            "fast_link_abs must return Ok(None) fallback when overlayfs defers copy-up with Again"
+        );
+        let root_dir = vfs.test_root_dir_handle().expect("root dir handle");
+        let proc_name = kernel_core::process::ProcessNameSnapshot::from_parts("ovl-link-test", "");
+        let proc_arc =
+            kernel_core::process::Process::try_new_pcb(0, 1, proc_name, 120).expect("test pcb");
+        let pid = {
+            let mut table = kernel_core::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).expect("pid 0 slot");
+            }
+            let slot = table.len();
+            table
+                .try_push(Some(Arc::clone(&proc_arc)))
+                .expect("test pid slot");
+            {
+                let mut pcb = proc_arc.lock();
+                pcb.pid = slot;
+                pcb.tgid = slot;
+                pcb.state = kernel_core::process::ProcessState::Running;
+                let _ = pcb.fs.replace(kernel_core::fs_context::FsContextState {
+                    root: Some(Arc::clone(&root_dir)),
+                    cwd: Some(root_dir),
+                    chrooted: false,
+                    generation: 1,
+                });
+                pcb.shared_credentials().hosted_mutate_credentials(|c| {
+                    c.uid = 0;
+                    c.euid = 0;
+                    c.suid = 0;
+                    c.fsuid = 0;
+                    c.gid = 0;
+                    c.egid = 0;
+                    c.sgid = 0;
+                    c.fsgid = 0;
+                });
+            }
+            slot
+        };
+        let prev_pid = kernel_core::process::current_pid();
+        kernel_core::process::set_current_pid(Some(pid));
+        struct ProcCleanup(usize, Option<usize>);
+        impl Drop for ProcCleanup {
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(self.1);
+                let mut table = kernel_core::process::PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+            }
+        }
+        let _proc_cleanup = ProcCleanup(pid, prev_pid);
+
+        vfs.link_at(
+            -100,
+            "/ovl/orig.bin",
+            -100,
+            "/ovl/orig_link.bin",
+            false,
+            false,
+        )
+        .expect("link_at slow path must complete unlocked copy-up and hardlink");
+        let linked = ovl2
+            .lookup(&ovl2.root_inode(), "orig_link.bin")
+            .expect("lookup linked");
+        let n2 = linked.read_at(0, &mut buf).expect("read linked");
+        assert_eq!(&buf[..n2], payload);
     }
 }

@@ -15867,6 +15867,17 @@ impl Vfs {
         Ok(Some(()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_root_dir_handle(
+        &self,
+    ) -> Result<Arc<dyn kernel_core::fs_context::FsDirectoryHandle>, FsError> {
+        self.ensure_namespace_table(&ROOT_MNT_NAMESPACE)?
+            .view
+            .read()
+            .root_path()?
+            .directory_handle()
+    }
+
     /// Zero-`OperationContext` single-lock fast path for `link`/`linkat(AT_FDCWD, abs, AT_FDCWD, abs, 0)`.
     pub fn fast_link_abs(
         &self,
@@ -16010,11 +16021,15 @@ impl Vfs {
         }
         let mutation = topology.setup(euid, egid);
         crate::cache::invalidate_for_create(&new_parent.mount.fs, new_parent.inode.ino(), new_name);
-        new_parent
+        match new_parent
             .mount
             .fs
-            .link(&new_parent.inode, new_name, &target.inode, &mutation)?;
-        Ok(Some(()))
+            .link(&new_parent.inode, new_name, &target.inode, &mutation)
+        {
+            Ok(()) => Ok(Some(())),
+            Err(FsError::Again) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Zero-`OperationContext` single-lock fast path for `rename`/`renameat(AT_FDCWD, abs, AT_FDCWD, abs)`.
