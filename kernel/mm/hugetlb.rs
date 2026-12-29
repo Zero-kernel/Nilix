@@ -197,6 +197,8 @@ struct HugeTlb2MState {
     /// Physical base addresses of reserved 2 MiB spans currently owned by live
     /// `hugetlbfs` files (verifies ownership on release and prevents double-return).
     hugetlbfs_frames: Vec<u64>,
+    #[cfg(test)]
+    hugetlbfs_release_probes: usize,
     /// Dynamically allocated surplus frames above the static pool (capped by `max_overcommit`).
     surplus: usize,
     /// Subset of `surplus` currently residing in `free_frames` to back unclaimed
@@ -218,6 +220,8 @@ impl HugeTlb2MState {
             total: 0,
             reserved: 0,
             hugetlbfs_frames: Vec::new(),
+            #[cfg(test)]
+            hugetlbfs_release_probes: 0,
             surplus: 0,
             free_surplus: 0,
             max_overcommit: default_overcommit,
@@ -863,10 +867,21 @@ impl<B: HugePage2MBackend> PhysicalHugeTlbPool<B> {
             ScrubAndReturn,
         }
         let action = self.with_state(|st| {
-            let Some(pos) = st.hugetlbfs_frames.iter().position(|&p| p == phys_base) else {
+            let frames = st.hugetlbfs_frames.iter();
+            #[cfg(test)]
+            let frames = frames.inspect(|_| {
+                st.hugetlbfs_release_probes = st.hugetlbfs_release_probes.checked_add(1).unwrap();
+            });
+            // Truncation and inode drop pop pages in reverse acquisition order.
+            // For interleaved files, search only the prefix after a tail miss.
+            let mut candidates = frames.copied();
+            if candidates.next_back() == Some(phys_base) {
+                st.hugetlbfs_frames.pop();
+            } else if let Some(pos) = candidates.position(|p| p == phys_base) {
+                st.hugetlbfs_frames.swap_remove(pos);
+            } else {
                 return Action::NotOwned;
-            };
-            st.hugetlbfs_frames.swap_remove(pos);
+            }
             st.reserved = st.reserved.saturating_sub(1);
             if st.hugetlbfs_surplus() > 0 {
                 st.surplus -= 1;
@@ -1737,6 +1752,60 @@ mod tests {
         assert_eq!(pool.stats().total, 0);
         assert_eq!(pool.stats().reserved, 0);
         assert_eq!(pool.stats().surplus, 0);
+    }
+
+    #[test]
+    fn hugetlbfs_reverse_release_probes_once_per_frame() {
+        const COUNT: usize = 64;
+        let pool = PhysicalHugeTlbPool::new(MockHuge2MBackend::new(COUNT), COUNT, COUNT);
+        let frames: [u64; COUNT] =
+            core::array::from_fn(|_| pool.acquire_hugetlbfs_frame().unwrap());
+        assert_eq!(pool.stats().surplus, COUNT);
+        assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), COUNT);
+
+        for phys in frames.into_iter().rev() {
+            // SAFETY: each acquired span is exclusively owned and returned once.
+            unsafe { pool.release_hugetlbfs_frame(phys) };
+        }
+        assert_eq!(pool.with_state(|st| st.hugetlbfs_release_probes), COUNT);
+        assert_eq!(pool.stats().total, 0);
+        assert_eq!(pool.stats().free, 0);
+        assert_eq!(pool.stats().surplus, 0);
+        assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn hugetlbfs_shuffled_release_preserves_reservations_and_surplus() {
+        // Keep one unclaimed reservation alongside three static and three surplus spans.
+        let pool = PhysicalHugeTlbPool::new(MockHuge2MBackend::new(8), 3, 4);
+        assert_eq!(pool.set_nr_hugepages(4), Ok(4));
+        assert_eq!(pool.reserve(1), Ok(()));
+        let frames: [u64; 6] = core::array::from_fn(|_| pool.acquire_hugetlbfs_frame().unwrap());
+        assert_eq!(pool.acquire_hugetlbfs_frame(), Err(()));
+        assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), 7);
+
+        // Removing index 1 swaps the last frame into its slot. Alternate prefix and tail hits.
+        for (released, index) in [1, 4, 0, 2, 5, 3].into_iter().enumerate() {
+            // SAFETY: the indices form a permutation of the exclusively owned spans.
+            unsafe { pool.release_hugetlbfs_frame(frames[index]) };
+            let remaining = frames.len() - released - 1;
+            let surplus = remaining.saturating_sub(3);
+            let stats = pool.stats();
+            assert_eq!(stats.reserved, 1);
+            assert_eq!(stats.surplus, surplus);
+            assert_eq!(stats.total, 4 + surplus);
+            assert_eq!(stats.free, stats.total - remaining);
+            assert_eq!(
+                pool.backend.live_frames.load(Ordering::Acquire),
+                stats.total
+            );
+        }
+        // The two prefix hits take three and two probes, the four tail hits take one each.
+        assert_eq!(pool.with_state(|st| st.hugetlbfs_release_probes), 9);
+        assert_eq!(pool.backend.zero_calls.load(Ordering::Relaxed), 3);
+        pool.release(1);
+        assert_eq!(pool.set_nr_hugepages(0), Ok(0));
+        assert_eq!(pool.backend.live_frames.load(Ordering::Acquire), 0);
     }
 
     #[test]
