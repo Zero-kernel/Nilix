@@ -5725,6 +5725,8 @@ impl Inode for ProcSysNetDirInode {
     }
 }
 
+const PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO: u64 = 96;
+
 struct ProcSysNetIpv4DirInode {
     fs_id: u64,
     _heap_charge: Option<HeapCharge>,
@@ -5741,6 +5743,11 @@ impl ProcSysNetIpv4DirInode {
                 fs_id: self.fs_id,
                 ino: 56,
                 content: "1024\n",
+                _heap_charge: Some(charge),
+            })?),
+            "ip_local_port_range" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::IpLocalPortRange,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -5806,6 +5813,14 @@ impl Inode for ProcSysNetIpv4DirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("ip_unprivileged_port_start")?,
                     ino: 56,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            2 => Ok(Some((
+                3,
+                DirEntry {
+                    name: crate::types::try_dirent_name("ip_local_port_range")?,
+                    ino: PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -5989,6 +6004,7 @@ enum ProcNetInfoKind {
     Unix,
     IfInet6,
     Ipv6Route,
+    IpLocalPortRange,
 }
 
 struct ProcNetInfoInode {
@@ -6007,6 +6023,7 @@ impl Inode for ProcNetInfoInode {
             ProcNetInfoKind::Unix => 64,
             ProcNetInfoKind::IfInet6 => 65,
             ProcNetInfoKind::Ipv6Route => 66,
+            ProcNetInfoKind::IpLocalPortRange => PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO,
         }
     }
 
@@ -6037,12 +6054,22 @@ impl Inode for ProcNetInfoInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if matches!(self.kind, ProcNetInfoKind::IpLocalPortRange) && flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         match self.kind {
+            ProcNetInfoKind::IpLocalPortRange => {
+                use kernel_core::net_namespace::{EPHEMERAL_PORT_END, EPHEMERAL_PORT_START};
+                let content = try_format_content(format_args!(
+                    "{EPHEMERAL_PORT_START}\t{EPHEMERAL_PORT_END}\n"
+                ))?;
+                read_from_content(&content, offset, buf)
+            }
             ProcNetInfoKind::Dev => {
                 let s = kernel_core::net_namespace::format_current_net_dev()
                     .map_err(|_| FsError::NoMem)?;
@@ -14924,6 +14951,67 @@ mod thread_listing_tests {
                 table[pid] = None;
             }
         }
+    }
+
+    #[test]
+    fn proc_sys_ipv4_local_port_range_is_read_only_and_tracks_allocator() {
+        use kernel_core::net_namespace::{EPHEMERAL_PORT_END, EPHEMERAL_PORT_START};
+
+        let _serial = TEST_LOCK.lock();
+        let fs = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let net = fs.lookup(&sys, "net").expect("sys/net");
+        let ipv4 = fs.lookup(&net, "ipv4").expect("sys/net/ipv4");
+        for (offset, name, ino, mode) in [
+            (0, "ip_forward", 55, 0o644),
+            (1, "ip_unprivileged_port_start", 56, 0o444),
+            (2, "ip_local_port_range", 96, 0o444),
+        ] {
+            let (next, entry) = ipv4.readdir(offset).expect("readdir").expect("entry");
+            assert_eq!(next, offset + 1);
+            assert_eq!(entry.name, name);
+            assert_eq!(entry.file_type, FileType::Regular);
+            assert_eq!(entry.ino, ino);
+            let child = fs.lookup(&ipv4, name).expect("lookup ipv4 entry");
+            let stat = child.stat().expect("stat ipv4 entry");
+            assert_eq!(child.ino(), ino);
+            assert_eq!((stat.dev, stat.ino), (ipv4.fs_id(), ino));
+            assert_eq!(stat.mode, FileMode::regular(mode));
+        }
+        assert!(ipv4.readdir(3).expect("directory EOF").is_none());
+
+        let range = fs.lookup(&ipv4, "ip_local_port_range").expect("port range");
+        let text = read_all(&range);
+        let (start, end) = text.strip_suffix('\n').unwrap().split_once('\t').unwrap();
+        assert_eq!(start.parse::<u16>(), Ok(EPHEMERAL_PORT_START));
+        assert_eq!(end.parse::<u16>(), Ok(EPHEMERAL_PORT_END));
+
+        let prepare = || {
+            PreparedFileHandle::try_new()
+                .expect("prepare")
+                .bind_filesystem(fs.clone())
+        };
+        for flags in [OpenFlags::O_WRONLY, OpenFlags::O_RDWR] {
+            assert!(matches!(
+                range.clone().open(OpenFlags(flags), prepare()),
+                Err(FsError::PermDenied)
+            ));
+        }
+        let fd = range
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepare())
+            .expect("open");
+        let file = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("file handle");
+        let mut buf = [0; 4];
+        for chunk in text.as_bytes().chunks(buf.len()) {
+            assert_eq!(file.read(&mut buf), Ok(chunk.len()));
+            assert_eq!(&buf[..chunk.len()], chunk);
+        }
+        assert_eq!(file.read(&mut buf), Ok(0));
+        assert_eq!(range.read_at(u64::MAX, &mut buf), Ok(0));
     }
 
     #[test]
