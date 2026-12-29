@@ -1073,6 +1073,15 @@ impl PsiResidualRecord {
     }
 }
 
+/// Compact capacity for simple un-timestamped residual records `(start_ns, end_ns, amount_ns)`
+/// (all bursty CPU/Memory credits plus single-gap rate-bounded IO residuals):
+/// 64 slots x 24 B = 1,536 B on heap-allocated `PsiTriggerEntry` (0 B on `CgroupNode`),
+/// retaining >10ms-spaced updates across an entire 500ms window without compaction.
+const PSI_TRIGGER_SIMPLE_RESIDUAL_CAP: usize = 64;
+/// Dedicated capacity for rate-bounded IO residuals that exclude known exact spans
+/// (`gaps_len >= 2`, e.g. `[1,6]` occupied by a completed span): 4 x 192 B = 768 B.
+const PSI_TRIGGER_GAPPED_RESIDUAL_CAP: usize = 4;
+
 /// Registered PSI threshold trigger (`some`/`full <stall_us> <window_us>`),
 /// owned by a single open pressure file description (`trigger_id`).
 #[derive(Debug, Clone, Copy)]
@@ -1129,9 +1138,16 @@ struct PsiTriggerEntry {
     /// True for rate-bounded (`<= 1 ns/ns`) wall-clock stall resources (`io`),
     /// false for burst-credited resources (`cpu`, `memory`) (`A22-M4`).
     rate_bounded: bool,
-    /// Disjoint un-timestamped residual stall records (`C20-M1 / B22-M4 / A22-M4`).
-    residual_intervals: [PsiResidualRecord; PSI_TRIGGER_BUCKETS],
-    residual_len: usize,
+    /// Disjoint single-interval / bursty residual records `(start_ns, end_ns, amount_ns)`
+    /// (`C20-M1 / A22-M4 / A23-M4 / C24-M1`). Beyond 64 live un-timestamped residuals
+    /// inside one rolling window, coalesces the minimum-loss adjacent pair as a
+    /// strict mathematical lower bound (0% false positives).
+    simple_residuals: [(u64, u64, u64); PSI_TRIGGER_SIMPLE_RESIDUAL_CAP],
+    simple_residuals_len: usize,
+    /// Disjoint rate-bounded IO residual records carrying exact uncovered gaps
+    /// around known completed spans (`B22-M4 / B23-m1`).
+    gapped_residuals: [PsiResidualRecord; PSI_TRIGGER_GAPPED_RESIDUAL_CAP],
+    gapped_residuals_len: usize,
 }
 
 impl PsiTriggerEntry {
@@ -1193,9 +1209,17 @@ impl PsiTriggerEntry {
             recent_spans_len: 0,
             bucket_spans_exact: [true; PSI_TRIGGER_BUCKETS],
             rate_bounded,
-            residual_intervals: [PsiResidualRecord::empty(); PSI_TRIGGER_BUCKETS],
-            residual_len: 0,
+            simple_residuals: [(0, 0, 0); PSI_TRIGGER_SIMPLE_RESIDUAL_CAP],
+            simple_residuals_len: 0,
+            gapped_residuals: [PsiResidualRecord::empty(); PSI_TRIGGER_GAPPED_RESIDUAL_CAP],
+            gapped_residuals_len: 0,
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn residual_count(&self) -> usize {
+        self.simple_residuals_len + self.gapped_residuals_len
     }
 
     #[inline]
@@ -1210,31 +1234,60 @@ impl PsiTriggerEntry {
         } else if rec.end_ns < rec.start_ns || rec.start_ns < win_start {
             return;
         }
-        // Prune expired records FIRST (`C23-M1`: bursty records expire once
-        // `start_ns < win_start`; rate-bounded records expire once `end_ns <= win_start`).
+        if !self.rate_bounded || rec.gaps_len <= 1 {
+            // Prune expired simple records first (`C23-M1`).
+            let mut out = 0usize;
+            for i in 0..self.simple_residuals_len {
+                let (s, e, a) = self.simple_residuals[i];
+                let alive = if self.rate_bounded {
+                    e > win_start
+                } else {
+                    s >= win_start
+                };
+                if alive {
+                    self.simple_residuals[out] = (s, e, a);
+                    out += 1;
+                }
+            }
+            self.simple_residuals_len = out;
+            if self.simple_residuals_len == self.simple_residuals.len() {
+                // Beyond 64 live simple residuals in a single window, coalesce the
+                // adjacent pair `(best_i, best_i + 1)` with minimum `r[i+1].amount_ns`
+                // (minimum worst-case expiration loss; strictly lower-bounded, `C24-M1`).
+                let mut best_i = 0usize;
+                let mut best_loss = u64::MAX;
+                for i in 0..(self.simple_residuals_len - 1) {
+                    let loss = self.simple_residuals[i + 1].2;
+                    if loss < best_loss {
+                        best_loss = loss;
+                        best_i = i;
+                    }
+                }
+                let (s0, e0, a0) = self.simple_residuals[best_i];
+                let (s1, e1, a1) = self.simple_residuals[best_i + 1];
+                self.simple_residuals[best_i] = (s0.min(s1), e0.max(e1), a0.saturating_add(a1));
+                self.simple_residuals
+                    .copy_within((best_i + 2)..self.simple_residuals_len, best_i + 1);
+                self.simple_residuals_len -= 1;
+            }
+            self.simple_residuals[self.simple_residuals_len] =
+                (rec.start_ns, rec.end_ns, rec.amount_ns);
+            self.simple_residuals_len += 1;
+            return;
+        }
+        // Multi-gap excluded-span rate-bounded IO residual (`B22-M4 / B23-m1`):
         let mut out = 0usize;
-        for i in 0..self.residual_len {
-            let r = self.residual_intervals[i];
-            let alive = if self.rate_bounded {
-                r.end_ns > win_start
-            } else {
-                r.start_ns >= win_start
-            };
-            if alive {
-                self.residual_intervals[out] = r;
+        for i in 0..self.gapped_residuals_len {
+            if self.gapped_residuals[i].end_ns > win_start {
+                self.gapped_residuals[out] = self.gapped_residuals[i];
                 out += 1;
             }
         }
-        self.residual_len = out;
-        if self.residual_len == self.residual_intervals.len() {
-            // Tail-coalescing compaction (`A23-M5 / B23-m1 / C23-M1`): NEVER merge
-            // `residual_intervals[0]` (the oldest record nearest `win_start` whose
-            // exact gaps / `start_ns` govern imminent expiration). Instead coalesce
-            // the two newest records `[last - 1]` and `[last]` (furthest in the
-            // future from `win_start`), preserving concatenated exact gaps when they fit.
-            let last = self.residual_len - 1;
-            let r0 = self.residual_intervals[last - 1];
-            let r1 = self.residual_intervals[last];
+        self.gapped_residuals_len = out;
+        if self.gapped_residuals_len == self.gapped_residuals.len() {
+            let last = self.gapped_residuals_len - 1;
+            let r0 = self.gapped_residuals[last - 1];
+            let r1 = self.gapped_residuals[last];
             let ms = r0.start_ns.min(r1.start_ns);
             let me = r0.end_ns.max(r1.end_ns);
             let mut merged = PsiResidualRecord::empty();
@@ -1251,11 +1304,11 @@ impl PsiTriggerEntry {
                 merged.gaps[0] = (ms, me);
                 merged.gaps_len = 1;
             }
-            self.residual_intervals[last - 1] = merged;
-            self.residual_len -= 1;
+            self.gapped_residuals[last - 1] = merged;
+            self.gapped_residuals_len -= 1;
         }
-        self.residual_intervals[self.residual_len] = rec;
-        self.residual_len += 1;
+        self.gapped_residuals[self.gapped_residuals_len] = rec;
+        self.gapped_residuals_len += 1;
     }
 
     #[inline]
@@ -1382,7 +1435,8 @@ impl PsiTriggerEntry {
             self.bucket_max_ns = [0; PSI_TRIGGER_BUCKETS];
             self.bucket_spans_exact = [true; PSI_TRIGGER_BUCKETS];
             self.recent_spans_len = 0;
-            self.residual_len = 0;
+            self.simple_residuals_len = 0;
+            self.gapped_residuals_len = 0;
             self.last_bucket_idx = cur_bucket;
         } else if step_delta > 0 {
             for s in 1..=step_delta {
@@ -1638,38 +1692,51 @@ impl PsiTriggerEntry {
             rolling_ns = rolling_ns.saturating_add(contrib);
         }
         // Add mathematically proven lower bound for any retained un-timestamped
-        // residual records, pruning expired ones (`C20-M1 / B22-M4 / A22-M4 / C23-M1`).
-        let mut res_out = 0usize;
-        for i in 0..self.residual_len {
-            let rec = self.residual_intervals[i];
+        // residual records, pruning expired ones (`C20-M1 / B22-M4 / A22-M4 / C23-M1 / C24-M1`).
+        let mut s_out = 0usize;
+        for i in 0..self.simple_residuals_len {
+            let (rs, re, ra) = self.simple_residuals[i];
             let alive = if self.rate_bounded {
-                rec.end_ns > win_start
+                re > win_start
             } else {
-                rec.start_ns >= win_start
+                rs >= win_start
             };
             if alive {
-                self.residual_intervals[res_out] = rec;
-                res_out += 1;
+                self.simple_residuals[s_out] = (rs, re, ra);
+                s_out += 1;
                 let contrib = if self.rate_bounded {
-                    let mut expired_gap = 0u64;
-                    let mut in_win_gap = 0u64;
-                    for &(gs, ge) in &rec.gaps[..(rec.gaps_len as usize)] {
-                        if gs < win_start {
-                            expired_gap = expired_gap.saturating_add(ge.min(win_start) - gs);
-                        }
-                        if ge > win_start {
-                            in_win_gap = in_win_gap
-                                .saturating_add(ge.min(now_ns).saturating_sub(gs.max(win_start)));
-                        }
-                    }
-                    rec.amount_ns.saturating_sub(expired_gap).min(in_win_gap)
+                    let expired = win_start.saturating_sub(rs);
+                    let in_win = re.min(now_ns).saturating_sub(rs.max(win_start));
+                    ra.saturating_sub(expired).min(in_win)
                 } else {
-                    rec.amount_ns
+                    ra
                 };
                 rolling_ns = rolling_ns.saturating_add(contrib);
             }
         }
-        self.residual_len = res_out;
+        self.simple_residuals_len = s_out;
+        let mut g_out = 0usize;
+        for i in 0..self.gapped_residuals_len {
+            let rec = self.gapped_residuals[i];
+            if rec.end_ns > win_start {
+                self.gapped_residuals[g_out] = rec;
+                g_out += 1;
+                let mut expired_gap = 0u64;
+                let mut in_win_gap = 0u64;
+                for &(gs, ge) in &rec.gaps[..(rec.gaps_len as usize)] {
+                    if gs < win_start {
+                        expired_gap = expired_gap.saturating_add(ge.min(win_start) - gs);
+                    }
+                    if ge > win_start {
+                        in_win_gap = in_win_gap
+                            .saturating_add(ge.min(now_ns).saturating_sub(gs.max(win_start)));
+                    }
+                }
+                let contrib = rec.amount_ns.saturating_sub(expired_gap).min(in_win_gap);
+                rolling_ns = rolling_ns.saturating_add(contrib);
+            }
+        }
+        self.gapped_residuals_len = g_out;
         let mut current_rolling_ns = if self.rate_bounded {
             rolling_ns.max(self.continuous_stall_ns.min(self.window_ns))
         } else {
@@ -36680,8 +36747,9 @@ mod cgroup_limit_tests {
                         "C20-M1 residual: 36ms < 51.5ms at 150ms must not fire"
                     );
                     assert_eq!(
-                        trig_res.residual_len, 1,
-                        "B22-m1/C22-m1: delayed eval with 1 evicted span must populate residual_intervals"
+                        trig_res.residual_count(),
+                        1,
+                        "B22-m1/C22-m1: delayed eval with 1 evicted span must populate residual storage"
                     );
                     let mut span_51 = PsiCompletedSpansSnapshot::empty();
                     span_51.spans[0] = (t_res + 550_000_000, t_res + 601_000_000, 87_000_000);
@@ -36739,7 +36807,7 @@ mod cgroup_limit_tests {
                         ),
                         "B22-M4: 44ms < 98ms at 60ms must not fire"
                     );
-                    assert_eq!(trig_gap.residual_len, 1);
+                    assert_eq!(trig_gap.residual_count(), 1);
                     let mut span_60 = PsiCompletedSpansSnapshot::empty();
                     span_60.spans[0] = (t_gap + 446_000_000, t_gap + 506_000_000, 104_000_000);
                     span_60.len = 1;
@@ -36774,7 +36842,7 @@ mod cgroup_limit_tests {
                         None,
                         &empty_spans
                     ));
-                    assert_eq!(trig_mem.residual_len, 1);
+                    assert_eq!(trig_mem.residual_count(), 1);
                     assert!(
                         !trig_mem.update_with_evidence(
                             4_000_000,
@@ -36926,7 +36994,64 @@ mod cgroup_limit_tests {
                             None,
                             &span_60_b23
                         ),
-                        "B23-m1: tail-coalescing residual compaction must preserve r0's exact gaps (110ms must fire)"
+                        "B23-m1: separated gapped residual must preserve r0's exact gaps (110ms must fire)"
+                    );
+
+                    // C24-M1: 13x 1ms increments at 10ms intervals + 12ms at 605ms (`win_start=105ms`)
+                    // MUST retain exact `[110,120]` + `[120,130]` + `12ms` = 14ms for BOTH bursty and
+                    // rate-bounded triggers without premature compaction!
+                    let t_c24 = t_r16 + 31_980_000_000;
+                    let mut trig_c24_b = PsiTriggerEntry::new_with_slot(
+                        908,
+                        false,
+                        14_000_000,
+                        500_000_000,
+                        0,
+                        t_c24,
+                        0,
+                        false,
+                    );
+                    let mut trig_c24_r = PsiTriggerEntry::new_with_slot(
+                        909,
+                        true,
+                        14_000_000,
+                        500_000_000,
+                        0,
+                        t_c24,
+                        0,
+                        true,
+                    );
+                    for k in 1..=13u64 {
+                        assert!(!trig_c24_b.update_with_evidence(
+                            k * 1_000_000,
+                            t_c24 + k * 10_000_000,
+                            None,
+                            &empty_spans
+                        ));
+                        assert!(!trig_c24_r.update_with_evidence(
+                            k * 1_000_000,
+                            t_c24 + k * 10_000_000,
+                            None,
+                            &empty_spans
+                        ));
+                    }
+                    assert!(
+                        trig_c24_b.update_with_evidence(
+                            25_000_000,
+                            t_c24 + 605_000_000,
+                            None,
+                            &empty_spans
+                        ),
+                        "C24-M1: bursty 13x 1ms + 12ms at 605ms must fire 14ms threshold"
+                    );
+                    assert!(
+                        trig_c24_r.update_with_evidence(
+                            25_000_000,
+                            t_c24 + 605_000_000,
+                            None,
+                            &empty_spans
+                        ),
+                        "C24-M1: rate-bounded 13x 1ms + 12ms at 605ms must fire 14ms threshold"
                     );
                 }
 
@@ -37849,6 +37974,51 @@ mod cgroup_limit_tests {
                             true,
                             lc_61,
                             &inf_8,
+                        );
+                    }
+                    // C24-m1: verify BEFORE releasing the 8 withheld seqs that NO summary
+                    // in `mid_chunks` or `compressed_heads` spans across `lc_61`, and that
+                    // separate regions exist on BOTH sides of `lc_61`!
+                    {
+                        let mut saw_before_lc = false;
+                        let mut saw_at_or_after_lc = false;
+                        for c in &ov_r23b.mid_chunks[..(ov_r23b.mid_len as usize)] {
+                            if c.active {
+                                assert!(
+                                    !(c.first_ts_ns < lc_61 && c.last_ts_ns >= lc_61),
+                                    "C24-m1: mid_chunk must NOT merge across pending_lc_min_ts"
+                                );
+                                if c.last_ts_ns < lc_61 {
+                                    saw_before_lc = true;
+                                }
+                                if c.first_ts_ns >= lc_61 {
+                                    saw_at_or_after_lc = true;
+                                }
+                            }
+                        }
+                        if let Some(ext_idx) = ov_r23b.ext_slot {
+                            let g = PSI_OVERFLOW_EXT_POOL[ext_idx as usize].buf.lock();
+                            for c in &g.compressed_heads[..(g.compressed_heads_len as usize)] {
+                                if c.active {
+                                    assert!(
+                                        !(c.first_ts_ns < lc_61 && c.last_ts_ns >= lc_61),
+                                        "C24-m1: compressed_head must NOT merge across pending_lc_min_ts"
+                                    );
+                                    if c.last_ts_ns < lc_61 {
+                                        saw_before_lc = true;
+                                    }
+                                    if c.first_ts_ns >= lc_61 {
+                                        saw_at_or_after_lc = true;
+                                    }
+                                }
+                            }
+                            if g.len > 0 && g.entries[0].ts_ns >= lc_61 {
+                                saw_at_or_after_lc = true;
+                            }
+                        }
+                        assert!(
+                            saw_before_lc && saw_at_or_after_lc,
+                            "C24-m1: separate summaries must survive on both sides of lc_61"
                         );
                     }
                     for &late_s in &[56u64, 51, 46, 41, 36, 31, 26, 21] {
