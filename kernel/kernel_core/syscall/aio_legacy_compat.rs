@@ -770,11 +770,19 @@ pub(super) fn sys_io_getevents_nonblock_fast(
         is_zero_timeout = tv_sec == 0 && tv_nsec == 0;
     }
     try_getevents_now(&ctx_arc, min_want, max_nr, is_zero_timeout, |index, ev| {
-        let dst = (events_ptr as usize)
-            .checked_add(index * 32)
-            .ok_or(SyscallError::EFAULT)?;
-        copy_to_user(dst as *mut u8, &serialize_io_event(ev))
+        copy_io_event_to_user(events_ptr, index, ev)
     })
+}
+
+fn copy_io_event_to_user(
+    events_ptr: *mut u8,
+    index: usize,
+    ev: &IoEvent,
+) -> Result<(), SyscallError> {
+    let dst = (events_ptr as usize)
+        .checked_add(index * 32)
+        .ok_or(SyscallError::EFAULT)?;
+    copy_to_user(dst as *mut u8, &serialize_io_event(ev))
 }
 
 fn try_getevents_now(
@@ -894,28 +902,38 @@ pub(super) fn sys_io_getevents(
         return Ok(0);
     }
 
+    wait_for_io_events(
+        &ctx_arc,
+        min_want,
+        max_nr,
+        deadline_ns,
+        |index, ev| copy_io_event_to_user(events_ptr, index, ev),
+        crate::time::monotonic_ns,
+        net::WaitQueue::wait_with_timeout,
+    )
+}
+
+// Keep partial progress in one loop across scheduler waits. The clock, wait
+// and copy operations can be driven deterministically in hosted tests.
+fn wait_for_io_events(
+    ctx: &AioContext,
+    min_want: usize,
+    max_nr: usize,
+    deadline_ns: Option<u64>,
+    mut copy_event: impl FnMut(usize, &IoEvent) -> Result<(), SyscallError>,
+    now_ns: impl Fn() -> u64,
+    mut wait: impl FnMut(&net::WaitQueue, Option<u64>) -> net::WaitOutcome,
+) -> SyscallResult {
     let mut copied = 0usize;
     loop {
         // Incrementally drain available completions so queue slots free up immediately
         // even when `min_nr > max_events` (single-slot producer/consumer progress).
         while copied < max_nr {
-            let Some(ev) = ctx_arc.pop_front() else {
+            let Some(ev) = ctx.pop_front() else {
                 break;
             };
-            let dst = match (events_ptr as usize).checked_add(copied * 32) {
-                Some(p) => p as *mut u8,
-                None => {
-                    ctx_arc.push_front_infallible(ev);
-                    return if copied > 0 {
-                        Ok(copied)
-                    } else {
-                        Err(SyscallError::EFAULT)
-                    };
-                }
-            };
-            let raw = serialize_io_event(&ev);
-            if let Err(e) = copy_to_user(dst, &raw) {
-                ctx_arc.push_front_infallible(ev);
+            if let Err(e) = copy_event(copied, &ev) {
+                ctx.push_front_infallible(ev);
                 return if copied > 0 { Ok(copied) } else { Err(e) };
             }
             copied += 1;
@@ -924,7 +942,7 @@ pub(super) fn sys_io_getevents(
         if copied >= min_want {
             return Ok(copied);
         }
-        if ctx_arc.is_destroyed() {
+        if ctx.is_destroyed() {
             return if copied > 0 {
                 Ok(copied)
             } else {
@@ -932,7 +950,7 @@ pub(super) fn sys_io_getevents(
             };
         }
         let remaining_ns = if let Some(deadline) = deadline_ns {
-            let now = crate::time::monotonic_ns();
+            let now = now_ns();
             if now >= deadline {
                 return Ok(copied);
             }
@@ -951,18 +969,18 @@ pub(super) fn sys_io_getevents(
             }
         }
 
-        let seq = ctx_arc.notify_seq.load(Ordering::SeqCst);
+        let seq = ctx.notify_seq.load(Ordering::SeqCst);
         // Re-check queue under notify_seq before sleeping to prevent lost wakeups.
-        if ctx_arc.inner.lock().len > 0 || ctx_arc.is_destroyed() {
+        if ctx.inner.lock().len > 0 || ctx.is_destroyed() {
             continue;
         }
-        if ctx_arc.notify_seq.load(Ordering::SeqCst) != seq {
+        if ctx.notify_seq.load(Ordering::SeqCst) != seq {
             continue;
         }
-        match ctx_arc.wait_q.wait_with_timeout(remaining_ns) {
+        match wait(&ctx.wait_q, remaining_ns) {
             net::WaitOutcome::Woken => continue,
             net::WaitOutcome::TimedOut => {
-                if deadline_ns.is_some_and(|d| crate::time::monotonic_ns() >= d) {
+                if deadline_ns.is_some_and(|d| now_ns() >= d) {
                     return Ok(copied);
                 }
                 continue;
@@ -983,6 +1001,62 @@ pub(super) fn sys_io_getevents(
             }
             net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn aio_getevents_waits_for_second_completion_or_returns_partial_at_deadline() {
+    let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    let [first, second] = [1, 2].map(|data| IoEvent {
+        data,
+        ..IoEvent::default()
+    });
+    for deliver_second in [true, false] {
+        // A single slot forces the waiter to drain the first event before
+        // the producer can publish the second.
+        let ctx = AioContext::try_new(1).unwrap();
+        ctx.try_push_event(first).unwrap();
+        let now = core::cell::Cell::new(10);
+        let mut waits = 0;
+        let mut output = [IoEvent::default(); 2];
+        let result = try_getevents_now(&ctx, 2, 2, false, |_, _| panic!("early copy"))
+            .unwrap_or_else(|| {
+                wait_for_io_events(
+                    &ctx,
+                    2,
+                    2,
+                    Some(100),
+                    |index, ev| {
+                        output[index] = *ev;
+                        Ok(())
+                    },
+                    || now.get(),
+                    |queue, remaining| {
+                        assert!(core::ptr::eq(queue, &ctx.wait_q));
+                        assert_eq!(remaining, Some(90));
+                        waits += 1;
+                        assert_eq!(waits, 1);
+                        if deliver_second {
+                            now.set(99);
+                            ctx.try_push_event(second).unwrap();
+                            net::WaitOutcome::Woken
+                        } else {
+                            now.set(100);
+                            net::WaitOutcome::TimedOut
+                        }
+                    },
+                )
+            });
+        assert_eq!(waits, 1);
+        if deliver_second {
+            assert_eq!(result, Ok(2));
+            assert_eq!(output, [first, second]);
+        } else {
+            assert_eq!(result, Ok(1));
+            assert_eq!(output, [first, IoEvent::default()]);
+        }
+        assert_eq!(ctx.pop_front(), None);
     }
 }
 
