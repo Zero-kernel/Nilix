@@ -268,12 +268,16 @@ mod block_dir {
 
         impl BlockDevice for Device {
             fn name(&self) -> &str {
-                self.names.fetch_add(1, Relaxed);
+                self.names
+                    .fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
+                    .expect("test probe count overflow");
                 &self.name
             }
 
             fn parent_name(&self) -> Option<&str> {
-                self.parents.fetch_add(1, Relaxed);
+                self.parents
+                    .fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
+                    .expect("test probe count overflow");
                 self.parent
             }
 
