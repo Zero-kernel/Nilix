@@ -2425,6 +2425,83 @@ impl core::fmt::Debug for AsyncReqEntry {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct PollScanTest {
+    candidate_visits: usize,
+    batches: usize,
+    before_probe: Option<fn(&IoUringState)>,
+}
+
+/// IDs are allocated before publication, so concurrent submitters may arrive
+/// out of order. Keep the admitted storage itself ordered. Only a late arrival
+/// moves entries, and removal preserves the order. IDs never change in place.
+struct AsyncReqTable {
+    entries: mm::AdmittedVec<AsyncReqEntry>,
+    #[cfg(test)]
+    poll_scan: PollScanTest,
+}
+
+impl AsyncReqTable {
+    fn new() -> Self {
+        Self {
+            entries: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            #[cfg(test)]
+            poll_scan: PollScanTest::default(),
+        }
+    }
+
+    // Return ownership for rollback without allocating on an admission failure.
+    #[allow(clippy::result_large_err)]
+    fn try_push(
+        &mut self,
+        entry: AsyncReqEntry,
+    ) -> Result<(), (mm::AdmittedAllocError, AsyncReqEntry)> {
+        let id = entry.req_id;
+        let end = self.entries.len();
+        self.entries.try_push(entry)?;
+        if end != 0 && self.entries[end - 1].req_id > id {
+            let pos = self.entries[..end].partition_point(|r| r.req_id < id);
+            self.entries[pos..].rotate_right(1);
+        }
+        Ok(())
+    }
+
+    fn as_slice(&self) -> &[AsyncReqEntry] {
+        self.entries.as_slice()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [AsyncReqEntry] {
+        self.entries.as_mut_slice()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn position(&self, id: u64) -> Option<usize> {
+        self.entries.binary_search_by_key(&id, |r| r.req_id).ok()
+    }
+
+    fn get_mut(&mut self, id: u64) -> Option<&mut AsyncReqEntry> {
+        let pos = self.position(id)?;
+        self.entries.get_mut(pos)
+    }
+
+    fn remove(&mut self, index: usize) -> Option<AsyncReqEntry> {
+        self.entries.remove(index)
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Heap-admitted `Box<AsyncIoReservation>` charged against `HeapClass::Cgroup`
 /// for the full lifetime of a parked `io_uring` async I/O throttle reservation.
 struct AdmittedAsyncIoReservation {
@@ -5079,7 +5156,7 @@ pub struct IoUringState {
     active_deferred_claims: spin::Mutex<ActiveDeferredClaims>,
     iowq_inflight: AtomicU32,
     pending_iowq: spin::Mutex<mm::AdmittedVec<u64>>,
-    async_reqs: spin::Mutex<mm::AdmittedVec<AsyncReqEntry>>,
+    async_reqs: spin::Mutex<AsyncReqTable>,
     /// FIFO queue of deferred linked SQE chains waiting for iterative execution
     /// on the outermost completion drain (with a dedicated zero-heap
     /// `front_repark` slot so re-parking never allocates or OOMs).
@@ -5156,7 +5233,7 @@ impl Drop for IoUringState {
         self.cq_overflow.lock().clear();
         let drained = {
             let mut reqs = self.async_reqs.lock();
-            core::mem::replace(&mut *reqs, mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
+            core::mem::replace(&mut *reqs, AsyncReqTable::new()).entries
         };
         let io_wq = IO_URING_WQ.get().and_then(|o| o.as_ref());
         let ctrl_wq = IO_URING_CTRL_WQ
@@ -7964,7 +8041,7 @@ fn commit_observed_poll_readiness_inner(
         if terminal {
             let removed = {
                 let mut reqs = state.async_reqs.lock();
-                if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
+                if let Some(pos) = reqs.position(req_id) {
                     let user_data = reqs.as_slice()[pos].user_data;
                     let res = (revents as u16) as i32;
                     let existing_pending = match reqs.as_slice()[pos].kind {
@@ -8045,7 +8122,7 @@ fn commit_observed_poll_readiness_inner(
             let mut retry_needed = false;
             let posted = {
                 let mut reqs = state.async_reqs.lock();
-                if let Some(entry) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id) {
+                if let Some(entry) = reqs.get_mut(req_id) {
                     let user_data = entry.user_data;
                     if let AsyncReqKind::Poll {
                         ref mut notify_pending,
@@ -8133,7 +8210,7 @@ fn commit_observed_poll_readiness_inner(
         // overflow exhaustion retains `PendingPollCqe` without losing readiness.
         let removed = {
             let mut reqs = state.async_reqs.lock();
-            if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
+            if let Some(pos) = reqs.position(req_id) {
                 let already_pending = matches!(
                     reqs.as_slice()[pos].kind,
                     AsyncReqKind::Poll {
@@ -8215,7 +8292,7 @@ fn commit_observed_poll_readiness(
 fn check_async_polls(state: &IoUringState) -> usize {
     resume_ready_iowq_jobs(state);
     let mut completed = flush_pending_poll_cqes(state);
-    let mut cursor_req_id: u64 = 0;
+    let mut cursor: Option<(usize, u64)> = None;
     loop {
         let mut snap: [(
             u64,
@@ -8225,93 +8302,71 @@ fn check_async_polls(state: &IoUringState) -> usize {
             Option<(crate::process::ProcessId, u64)>,
         ); 32] = [const { (0, 0, false, None, None) }; 32];
         let mut snap_len = 0usize;
-        {
+        #[cfg(test)]
+        let before_probe;
+        let exhausted = {
             let mut reqs = state.async_reqs.lock();
-            // Pass 1: Select up to 32 indices of eligible Poll requests with
-            // the SMALLEST `req_id`s strictly `> cursor_req_id`, independent of
-            // vector insertion order (concurrent submitters can push `req_id`s
-            // out of order). Zero heap allocation.
-            let mut picked: [(u64, usize); 32] = [(u64::MAX, usize::MAX); 32];
-            let mut picked_len = 0usize;
-            for (idx, req) in reqs.as_slice().iter().enumerate() {
-                if req.req_id <= cursor_req_id {
-                    continue;
-                }
-                let eligible = match req.kind {
-                    AsyncReqKind::Poll {
-                        multishot,
-                        notify_pending,
-                        pending_cqe,
-                        pending_terminal_cqe,
-                        arm_reprobe_pending,
-                        cancel_pending,
-                        ..
-                    } => {
-                        pending_cqe.is_none()
-                            && pending_terminal_cqe.is_none()
-                            && !arm_reprobe_pending
-                            && !cancel_pending
-                            && (!multishot || notify_pending)
-                    }
-                    _ => false,
-                };
-                if !eligible {
-                    continue;
-                }
-                if picked_len < picked.len() {
-                    let mut pos = picked_len;
-                    while pos > 0 && req.req_id < picked[pos - 1].0 {
-                        picked[pos] = picked[pos - 1];
-                        pos -= 1;
-                    }
-                    picked[pos] = (req.req_id, idx);
-                    picked_len += 1;
-                } else if req.req_id < picked[picked.len() - 1].0 {
-                    let mut pos = picked.len() - 1;
-                    while pos > 0 && req.req_id < picked[pos - 1].0 {
-                        picked[pos] = picked[pos - 1];
-                        pos -= 1;
-                    }
-                    picked[pos] = (req.req_id, idx);
-                }
-            }
-            // Pass 2: Consume `notify_pending = false` ONLY for the selected
-            // ascending batch and snapshot them in ascending `req_id` order so
-            // `cursor_req_id = snap[snap_len - 1].0` can never skip any lower
-            // `req_id` parked later in `state.async_reqs`.
             let slice = reqs.as_mut_slice();
-            for &(_, idx) in picked.iter().take(picked_len) {
-                let req = &mut slice[idx];
-                if let AsyncReqKind::Poll {
+            // The slot is a hint only. Cancellation, completion or a late
+            // insertion can shift it while the previous batch is probed.
+            let start = match cursor {
+                None => 0,
+                Some((idx, id)) if slice.get(idx).is_some_and(|r| r.req_id == id) => idx + 1,
+                Some((_, id)) => slice.partition_point(|r| r.req_id <= id),
+            };
+            let mut next = start;
+            for req in &mut slice[start..] {
+                next += 1;
+                let AsyncReqKind::Poll {
                     watch_mask,
                     multishot,
                     ref mut notify_pending,
+                    pending_cqe: None,
+                    pending_terminal_cqe: None,
+                    arm_reprobe_pending: false,
+                    cancel_pending: false,
                     ref kind,
                     submitter_pid_gen,
                     ..
                 } = req.kind
-                {
-                    if multishot {
-                        // Claim this notification before probing so any concurrent
-                        // notification arriving during `poll_probe` re-sets it.
-                        *notify_pending = false;
+                else {
+                    continue;
+                };
+                if multishot {
+                    if !*notify_pending {
+                        continue;
                     }
-                    snap[snap_len] = (
-                        req.req_id,
-                        watch_mask,
-                        multishot,
-                        Some(Arc::clone(kind)),
-                        submitter_pid_gen,
-                    );
-                    snap_len += 1;
+                    // Claim only this batch. A wake during the unlocked probe
+                    // sets the bit again for the next pass.
+                    *notify_pending = false;
+                }
+                snap[snap_len] = (
+                    req.req_id,
+                    watch_mask,
+                    multishot,
+                    Some(Arc::clone(kind)),
+                    submitter_pid_gen,
+                );
+                snap_len += 1;
+                if snap_len == snap.len() {
+                    cursor = Some((next - 1, req.req_id));
+                    break;
                 }
             }
-        }
-        if snap_len == 0 {
-            break;
-        }
-        cursor_req_id = snap[snap_len - 1].0;
+            let exhausted = next == slice.len();
+            #[cfg(test)]
+            {
+                reqs.poll_scan.candidate_visits += next - start;
+                reqs.poll_scan.batches += 1;
+                before_probe = reqs.poll_scan.before_probe.take();
+            }
+            exhausted
+        };
 
+        #[cfg(test)]
+        if let Some(hook) = before_probe {
+            hook(state);
+        }
         for item in snap.iter_mut().take(snap_len) {
             let req_id = item.0;
             let watch_mask = item.1;
@@ -8327,9 +8382,7 @@ fn check_async_polls(state: &IoUringState) -> usize {
                         drop(kind);
                         {
                             let mut reqs = state.async_reqs.lock();
-                            if let Some(entry) =
-                                reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
-                            {
+                            if let Some(entry) = reqs.get_mut(req_id) {
                                 if let AsyncReqKind::Poll {
                                     ref mut notify_pending,
                                     ..
@@ -8363,7 +8416,7 @@ fn check_async_polls(state: &IoUringState) -> usize {
                 completed += n;
             }
         }
-        if snap_len < snap.len() {
+        if exhausted {
             break;
         }
     }
@@ -11144,6 +11197,8 @@ fn arm_async_timeout(
                 match reqs.try_push(entry) {
                     Ok(()) => {
                         if let Some(pos) = target_pos {
+                            // The target was issued before its timeout. Sorted
+                            // insertion therefore cannot shift the target.
                             reqs.as_mut_slice()[pos].linked_timeout_id = Some(req_id);
                         }
                         Ok(true)
@@ -17308,7 +17363,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
         iowq_inflight: AtomicU32::new(0),
         pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-        async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+        async_reqs: spin::Mutex::new(AsyncReqTable::new()),
         pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
         deferred_chain_slots,
         completion_drain_state: AtomicU8::new(DRAIN_IDLE),
@@ -37325,7 +37380,7 @@ mod uring_wave4_tests {
             active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-            async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            async_reqs: spin::Mutex::new(AsyncReqTable::new()),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
             deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
@@ -37402,6 +37457,148 @@ mod uring_wave4_tests {
         let _ = state
             .ring_pages
             .store_u32_release(RING_OFF_SQ_TAIL, sq_tail.wrapping_add(1));
+    }
+
+    #[cfg(feature = "host_harness")]
+    fn push_scan_poll(
+        state: &IoUringState,
+        req_id: u64,
+        user_data: u64,
+        watch_mask: i16,
+        multishot: bool,
+        notify_pending: bool,
+    ) {
+        let entry = AsyncReqEntry {
+            req_id,
+            user_data,
+            kind: AsyncReqKind::Poll {
+                fd: 7,
+                fixed: false,
+                watch_mask,
+                multishot,
+                notify_pending,
+                notify_seq: 0,
+                pending_cqe: None,
+                pending_terminal_cqe: None,
+                arm_reprobe_pending: false,
+                cancel_pending: false,
+                last_delivered_gen: None,
+                kind: Arc::new(super::poll::FdKind::AlwaysReady),
+                file: None,
+                wait_key: None,
+                submitter_pid_gen: None,
+                submitter_mm: None,
+            },
+            poll_arm_gen: 0,
+            linked_timeout_id: None,
+            work_id: None,
+            deferred_chain: None,
+        };
+        state.async_reqs.lock().try_push(entry).unwrap();
+        crate::wait_key::inc_active_io_uring_polls();
+        state
+            .inflight_sqes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .unwrap();
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_poll_scan_visits_each_idle_candidate_once() {
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        for n in [31usize, 32, 33, 64, 128] {
+            let state = make_test_io_uring_state(99_071, 64, 64);
+            // AlwaysReady reports normal read/write readiness, never POLLPRI.
+            for i in 0..n {
+                push_scan_poll(
+                    &state,
+                    next_async_req_id().unwrap(),
+                    i as u64,
+                    crate::poll::POLLPRI,
+                    false,
+                    false,
+                );
+            }
+            assert_eq!(check_async_polls(&state), 0);
+            let reqs = state.async_reqs.lock();
+            assert_eq!(reqs.len(), n);
+            assert_eq!(reqs.poll_scan.candidate_visits, n);
+            assert_eq!(reqs.poll_scan.batches, n.div_ceil(32));
+        }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_poll_scan_reseeks_after_cancel_and_preserves_multishot_wakes() {
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let state = make_test_io_uring_state(99_072, 64, 64);
+        let ids: [u64; 36] = core::array::from_fn(|_| next_async_req_id().unwrap());
+        for (idx, &id) in ids.iter().enumerate().rev() {
+            let user_data = idx as u64 + 1;
+            push_scan_poll(
+                &state,
+                id,
+                user_data,
+                crate::poll::POLLIN,
+                true,
+                user_data != 36,
+            );
+        }
+
+        state.async_reqs.lock().poll_scan.before_probe = Some(|state| {
+            {
+                let mut reqs = state
+                    .async_reqs
+                    .try_lock()
+                    .expect("probe outside request lock");
+                let slice = reqs.as_mut_slice();
+                // The first 32 notifications were claimed. The last batch is untouched.
+                assert!(matches!(
+                    slice[34].kind,
+                    AsyncReqKind::Poll {
+                        notify_pending: true,
+                        ..
+                    }
+                ));
+                let AsyncReqKind::Poll {
+                    ref mut notify_pending,
+                    ..
+                } = slice[0].kind
+                else {
+                    panic!("expected poll");
+                };
+                assert!(!*notify_pending);
+                *notify_pending = true;
+            }
+            // Remove the cursor itself and one still-unclaimed request.
+            for addr in [32, 34] {
+                let remove = IoUringSqe {
+                    opcode: IORING_OP_POLL_REMOVE,
+                    addr,
+                    ..IoUringSqe::default()
+                };
+                assert_eq!(cancel_async_reqs(state, &remove), Ok(0));
+            }
+        });
+        assert_eq!(check_async_polls(&state), 33);
+        for ud in [32, 34] {
+            assert_eq!(pop_test_cqe(&state), Some((ud, IORING_ERR_ECANCELED, 0)));
+        }
+        let more = |ud| Some((ud, i32::from(crate::poll::POLLIN), IORING_CQE_F_MORE));
+        for ud in (1..=31).chain([33, 35]) {
+            assert_eq!(pop_test_cqe(&state), more(ud));
+        }
+        assert_eq!(pop_test_cqe(&state), None);
+        assert_eq!(check_async_polls(&state), 1);
+        assert_eq!(pop_test_cqe(&state), more(1));
+        assert_eq!(check_async_polls(&state), 0);
+        assert_eq!(pop_test_cqe(&state), None);
     }
 
     #[cfg(feature = "host_harness")]
@@ -37948,8 +38145,8 @@ mod uring_wave4_tests {
 
         {
             let mut reqs = state.async_reqs.lock();
-            if let Some(prepared) = reqs.prepare_exact_capacity(CHAINS).unwrap() {
-                reqs.install_prepared(prepared).unwrap();
+            if let Some(prepared) = reqs.entries.prepare_exact_capacity(CHAINS).unwrap() {
+                reqs.entries.install_prepared(prepared).unwrap();
             }
         }
 
@@ -38984,8 +39181,8 @@ mod uring_wave4_tests {
                 let s0 = r.cq_non_timeout_seq.load(Ordering::Acquire);
                 {
                     let mut reqs = r.async_reqs.lock();
-                    if let Some(prepared) = reqs.prepare_exact_capacity(1).unwrap() {
-                        reqs.install_prepared(prepared).unwrap();
+                    if let Some(prepared) = reqs.entries.prepare_exact_capacity(1).unwrap() {
+                        reqs.entries.install_prepared(prepared).unwrap();
                     }
                     reqs.try_push(AsyncReqEntry {
                         req_id: 77_100 + i,
@@ -39298,7 +39495,7 @@ mod uring_wave4_tests {
                 active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
                 iowq_inflight: AtomicU32::new(0),
                 pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-                async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                async_reqs: spin::Mutex::new(AsyncReqTable::new()),
                 pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
                 deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
                 completion_drain_state: AtomicU8::new(DRAIN_IDLE),
@@ -50530,9 +50727,8 @@ mod uring_wave4_tests {
         drop(ow2);
 
         // Part B (A10-M3 / B10-M4): `check_async_polls` MUST select the 32
-        // smallest eligible `req_id`s strictly `> cursor_req_id` independent of
-        // `state.async_reqs` vector order so an out-of-order lower `req_id`
-        // (`101`) parked after 32 higher `req_id`s (`102..=133`) is NEVER skipped!
+        // smallest eligible `req_id`s regardless of publication order. A lower
+        // `req_id` (101) published after 32 higher IDs (102..=133) must be seen.
         let r_ooo = make_test_io_uring_state(999_403, 64, 64);
         IO_URING_RINGS
             .lock()
@@ -50620,7 +50816,7 @@ mod uring_wave4_tests {
                 .expect("push hi req");
                 crate::wait_key::inc_active_io_uring_polls();
             }
-            // Park lower `req_id = 101` (retired perf multishot!) AT INDEX 32!
+            // Publish the retired perf multishot last, with the lowest ID.
             reqs.try_push(AsyncReqEntry {
                 req_id: 101,
                 user_data: 0xDEAD_0101,
@@ -50664,7 +50860,7 @@ mod uring_wave4_tests {
                 .as_slice()
                 .iter()
                 .any(|r| r.req_id == 101),
-            "retired perf req_id 101 parked at index 32 MUST NOT be skipped by cursor_req_id"
+            "retired perf req_id 101 published last MUST NOT be skipped"
         );
         drop(fi_ooo);
         drop(ow_ooo);
@@ -52319,7 +52515,7 @@ mod uring_wave4_tests {
             active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-            async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            async_reqs: spin::Mutex::new(AsyncReqTable::new()),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
             deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
@@ -52824,7 +53020,7 @@ mod uring_wave4_tests {
             active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-            async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            async_reqs: spin::Mutex::new(AsyncReqTable::new()),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
             deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
@@ -53616,7 +53812,7 @@ mod uring_wave4_tests {
             active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-            async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            async_reqs: spin::Mutex::new(AsyncReqTable::new()),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
             deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
@@ -54088,7 +54284,7 @@ mod uring_wave4_tests {
             active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-            async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            async_reqs: spin::Mutex::new(AsyncReqTable::new()),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
             deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
@@ -54592,7 +54788,7 @@ mod uring_wave4_tests {
             active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-            async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            async_reqs: spin::Mutex::new(AsyncReqTable::new()),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
             deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
@@ -55070,7 +55266,7 @@ mod uring_wave4_tests {
 
         // Part D (`A15-M1 / B15-M4 / C-M1`):
         // `ASYNC_CANCEL_ALL` with out-of-order `req_id`s `[300, 100, 200]` under
-        // CQ saturation (where highest ID `300` is parked first in the vector)
+        // CQ saturation (where highest ID `300` is published first)
         // MUST cancel ALL 3 matching requests without skipping `100` or `200`!
         let r_d = make_test_io_uring_state(999_953, 4, 4);
         cleanup.ring_ids.push(999_953);
@@ -55078,7 +55274,7 @@ mod uring_wave4_tests {
         let d_id_200 = next_async_req_id().expect("id2");
         let d_id_300 = next_async_req_id().expect("id3");
         assert!(d_id_100 < d_id_200 && d_id_200 < d_id_300);
-        // Insert deliberately in reversed/out-of-order storage order: [300, 100, 200].
+        // Publish deliberately out of order: [300, 100, 200].
         for &(rid, ud) in &[
             (d_id_300, 0x15_D300u64),
             (d_id_100, 0x15_D100),
@@ -55693,7 +55889,7 @@ mod uring_wave4_tests {
             active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-            async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            async_reqs: spin::Mutex::new(AsyncReqTable::new()),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
             deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
@@ -57402,7 +57598,7 @@ mod uring_wave4_tests {
             active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-            async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            async_reqs: spin::Mutex::new(AsyncReqTable::new()),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
             deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
@@ -57948,7 +58144,7 @@ mod uring_wave4_tests {
                 active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
                 iowq_inflight: AtomicU32::new(0),
                 pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-                async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                async_reqs: spin::Mutex::new(AsyncReqTable::new()),
                 pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
                 deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
                 completion_drain_state: AtomicU8::new(DRAIN_IDLE),
