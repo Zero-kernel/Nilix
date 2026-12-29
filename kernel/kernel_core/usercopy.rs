@@ -928,16 +928,18 @@ pub fn force_init_usercopy_locals() {}
 
 /// Combined SMAP + per-CPU fault-tracking scope for hot usercopy paths.
 ///
-/// Perf Phase 6:
-/// - `enter_fast`: used for small copies (`<= 256` bytes), C-string scans, and
-///   atomic scalar loads/stores. Executes `STAC` / `CLAC` WITHOUT `pushfq` /
-///   `cli` / `sti`, matching Linux x86-64 `user_access_begin`/`user_access_end`.
-///   This is safe because Nilix Ring-0 execution is strictly non-preemptible
-///   (timer IRQ only preempts `RPL==3`), every IDT entry executes `clac_if_smap()`
-///   before touching any kernel code, and `IRETQ` atomically restores `RFLAGS.AC`.
-/// - `enter_irq_disabled`: used for bulk chunked copies (`> 256` bytes) and
-///   `compare_exchange_user_u32`, preserving the `IF=0` `#PF` retry path tested
-///   by `ST-K2-FORCED-BUSY-USERCOPY-IF0`.
+/// Perf Phase 6/7:
+/// - `enter_fast`: used for production `copy_from_user`/`copy_to_user` (both
+///   small copies `<= USERCOPY_SMALL_FAST_MAX` and chunked copies), C-string
+///   scans, and atomic scalar loads/stores. Executes `STAC` / `CLAC` WITHOUT
+///   `pushfq` / `cli` / `sti`, matching Linux x86-64 `user_access_begin` /
+///   `user_access_end`. This is safe because Nilix Ring-0 execution is strictly
+///   non-preemptible (timer IRQ only preempts `RPL==3`), every IDT entry
+///   executes `clac_if_smap()` before touching any kernel code, and `IRETQ`
+///   atomically restores `RFLAGS.AC`.
+/// - `enter_irq_disabled`: used for `compare_exchange_user_u32` and for the
+///   `syscall_test`-only `IF=0` shared-fault Busy/remote-holder probes
+///   (`ST-K2-FORCED-BUSY-USERCOPY-IF0`, `ST-K2-REMOTE-HOLDER-ACK`).
 #[inline(always)]
 fn read_rflags_raw() -> u64 {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -1035,21 +1037,17 @@ impl UserCopyScope {
         })
     }
 
-    /// Interrupt-disabled usercopy scope for bulk chunked copies (`> 256` bytes)
-    /// and `compare_exchange_user_u32`.
+    /// Interrupt-disabled usercopy scope for `compare_exchange_user_u32` and
+    /// `syscall_test` `IF=0` shared-fault Busy probes.
     #[inline]
     fn enter_irq_disabled(buffer_start: usize, len: usize, nofault: bool) -> Option<Self> {
         let smap_active = smap_enabled_cached();
-        let mut restore_interrupts = false;
-        let mut did_stac = false;
-        if smap_active {
-            let saved_rflags = read_rflags_raw();
-            restore_interrupts = (saved_rflags & RFLAGS_IF_BIT) != 0;
-            if restore_interrupts {
-                x86_64::instructions::interrupts::disable();
-            }
-            did_stac = (saved_rflags & RFLAGS_AC_BIT) == 0;
+        let saved_rflags = read_rflags_raw();
+        let restore_interrupts = (saved_rflags & RFLAGS_IF_BIT) != 0;
+        if restore_interrupts {
+            x86_64::instructions::interrupts::disable();
         }
+        let did_stac = smap_active && (saved_rflags & RFLAGS_AC_BIT) == 0;
         let cpu_id = current_cpu_id();
         if !ensure_user_address_space_active(cpu_id) {
             if restore_interrupts {
@@ -1121,9 +1119,9 @@ impl Drop for UserCopyScope {
                     core::arch::asm!("clac", options(nostack, nomem));
                 }
             }
-            if self.restore_interrupts {
-                x86_64::instructions::interrupts::enable();
-            }
+        }
+        if self.restore_interrupts {
+            x86_64::instructions::interrupts::enable();
         }
     }
 }
@@ -1781,6 +1779,106 @@ fn try_fault_in_user_range(pid: usize, base: usize, len: usize, is_write: bool) 
     count
 }
 
+/// Pure fallback helper for [`try_fault_in_user_range_with_last_fault`]:
+/// tries the whole range first and, if a racing sibling resolved it before the
+/// scan (or the fault landed on a specific page), falls back to the saved
+/// page-aligned `fault_va` when it lies in valid user VA space.
+#[inline]
+fn resolve_user_range_with_last_fault(
+    base: usize,
+    len: usize,
+    fault_va: usize,
+    mut fault_range: impl FnMut(usize, usize) -> usize,
+) -> usize {
+    let swapped = fault_range(base, len);
+    if swapped > 0 {
+        return swapped;
+    }
+    if fault_va >= MMAP_MIN_ADDR && fault_va < USER_SPACE_TOP {
+        return fault_range(fault_va & !0xfff, 4096);
+    }
+    0
+}
+
+#[inline]
+fn try_fault_in_user_range_with_last_fault(
+    pid: usize,
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> usize {
+    let Some(slot) = fault_in_usercopy_slot(pid) else {
+        return 0;
+    };
+    // Consume per-CPU fault metadata BEFORE any blocking call (`usercopy.rs:1722`)
+    // so migration or another usercopy cannot overwrite it if a sibling resolved
+    // the faulting page before our range scan.
+    let fault_va = slot.last_fault_addr.swap(0, Ordering::Relaxed);
+    let swapped = resolve_user_range_with_last_fault(base, len, fault_va, |scan_base, scan_len| {
+        if crate::cgroup::has_deferred_nonblocking_io_throttle() {
+            return 0;
+        }
+        try_fault_in_user_range(pid, scan_base, scan_len, is_write)
+    });
+    if swapped == 0 && crate::cgroup::has_deferred_nonblocking_io_throttle() {
+        let target_base = if fault_va >= MMAP_MIN_ADDR && fault_va < USER_SPACE_TOP {
+            fault_va & !0xfff
+        } else {
+            base
+        };
+        let target_len = if fault_va >= MMAP_MIN_ADDR && fault_va < USER_SPACE_TOP {
+            4096
+        } else {
+            len
+        };
+        crate::cgroup::note_nonblocking_io_throttle_user_range(target_base, target_len, is_write);
+    }
+    swapped
+}
+
+/// Fault in a user virtual address range OUTSIDE OFD/filesystem locks (used
+/// when a nested demand-paged file fault deferred `io.max` throttling under an
+/// OFD position guard). When `target` is `Some((target_pid, target_gen, exec_gen))`
+/// (e.g. an `io-wq` worker copying into its owner's address space), delegates
+/// directly to generation- and `mm_exec_gen`-pinned
+/// `try_fault_in_elf_demand_range_checked` so an intervening `exec` or PID
+/// replacement can never fault a different address space. Returns
+/// `Ok(pages_faulted)` or `Err(EINTR)` on fatal signal interruption.
+pub fn prefault_user_range_blocking_for_target(
+    target: Option<(usize, u64, u64)>,
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> Result<usize, crate::syscall::SyscallError> {
+    let caller_pid = crate::process::current_pid();
+    let n = match target {
+        Some((tpid, tgen, texec_gen)) => crate::fork::try_fault_in_elf_demand_range_checked(
+            tpid, tgen, texec_gen, base, len, is_write,
+        ),
+        None => match caller_pid {
+            Some(pid) => try_fault_in_user_range(pid, base, len, is_write),
+            None => return Ok(0),
+        },
+    };
+    if n == 0 {
+        if let Some(cpid) = caller_pid {
+            if crate::process::wait_should_abort(cpid) || crate::signal::has_pending_sigkill(cpid) {
+                return Err(crate::syscall::SyscallError::EINTR);
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Fault in the current task's user virtual address range OUTSIDE OFD/filesystem locks.
+pub fn prefault_user_range_blocking(
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> Result<usize, crate::syscall::SyscallError> {
+    prefault_user_range_blocking_for_target(None, base, len, is_write)
+}
+
 #[inline]
 fn retry_last_usercopy_fault(pid: usize, is_write: bool) -> bool {
     let Some(slot) = fault_in_usercopy_slot(pid) else {
@@ -2037,7 +2135,8 @@ pub fn copy_from_user_safe_on_cpu(
     if fault_in_usercopy_slot(pid).is_some() {
         let mut swapped_total = 0usize;
         while swapped_total < 1024 {
-            let swapped = try_fault_in_user_range(pid, src as usize, dst.len(), false);
+            let swapped =
+                try_fault_in_user_range_with_last_fault(pid, src as usize, dst.len(), false);
             if swapped == 0 {
                 break;
             }
@@ -2172,7 +2271,8 @@ pub fn copy_from_user_uninit_on_cpu(
     if fault_in_usercopy_slot(pid).is_some() {
         let mut swapped_total = 0usize;
         while swapped_total < 1024 {
-            let swapped = try_fault_in_user_range(pid, src as usize, dst.len(), false);
+            let swapped =
+                try_fault_in_user_range_with_last_fault(pid, src as usize, dst.len(), false);
             if swapped == 0 {
                 break;
             }
@@ -2270,14 +2370,77 @@ fn copy_from_user_uninit_once(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyPathFastFault {
+    Read,
+    Write,
+    InvalidRange,
+}
+
+/// Pure retry state machine for [`check_empty_path_and_copy_to_user_on_cpu`].
+///
+/// Retries `path[0]` read faults before any write happens; once `path[0] == 0`
+/// is observed and destination copying begins, retries ONLY `copy_dst_only` so
+/// a partial write overlapping `path` can never flip the result to `Ok(false)`.
+#[inline]
+fn drive_empty_path_copy_retries(
+    len: usize,
+    mut attempt_fused: impl FnMut() -> Result<bool, EmptyPathFastFault>,
+    mut copy_dst_only: impl FnMut() -> Result<(), ()>,
+    mut retry_fault: impl FnMut(bool) -> bool,
+) -> Result<bool, ()> {
+    let mut err = match attempt_fused() {
+        Ok(v) => return Ok(v),
+        Err(EmptyPathFastFault::InvalidRange) => return Err(()),
+        Err(e) => e,
+    };
+    // Retry reading `path[0]` before any destination write occurs.
+    if matches!(err, EmptyPathFastFault::Read) {
+        for _ in 0..2 {
+            if !retry_fault(false) {
+                return Err(());
+            }
+            match attempt_fused() {
+                Ok(v) => return Ok(v),
+                Err(EmptyPathFastFault::InvalidRange) => return Err(()),
+                Err(EmptyPathFastFault::Read) => {}
+                Err(EmptyPathFastFault::Write) => {
+                    err = EmptyPathFastFault::Write;
+                    break;
+                }
+            }
+        }
+    }
+    if !matches!(err, EmptyPathFastFault::Write) {
+        return Err(());
+    }
+    // Once `path[0] == 0` has been observed and destination copying began,
+    // preserve that decision and retry ONLY the destination copy so a partial
+    // write overlapping `path` can never flip the result to `Ok(false)`.
+    let max_write_retries = (len / 4096).saturating_add(4).min(64);
+    for _ in 0..max_write_retries {
+        if !retry_fault(true) {
+            break;
+        }
+        if copy_dst_only().is_ok() {
+            return Ok(true);
+        }
+    }
+    Err(())
+}
+
 /// Verify that `path[0] == 0` and copy `src` (`<= 256` bytes) to `dst` under ONE
-/// single `UserCopyScope` (`1× STAC` + `1× CLAC`), used by `newfstatat(AT_EMPTY_PATH)`
-/// (musl `fstat()`).
+/// single `UserCopyScope` (`1× STAC` + `1× CLAC`) on the resident fast path, used
+/// by `newfstatat(AT_EMPTY_PATH)` (musl `fstat()`).
+///
+/// On a user page fault (e.g., unfaulted demand-zero ELF BSS or swapped-out page),
+/// exits `UserCopyScope`, faults in the missing page outside SMAP with `IF=1`, and
+/// retries (retaining the `path[0] == 0` decision once destination writes start).
 ///
 /// Returns:
 /// - `Ok(true)` if `path[0] == 0` and `src` was copied to `dst`
 /// - `Ok(false)` if `path[0] != 0` (`dst` untouched; caller falls back to path lookup)
-/// - `Err(())` on invalid address range or user page fault (`EFAULT`)
+/// - `Err(())` on invalid address range or unrecoverable user page fault (`EFAULT`)
 #[inline]
 pub fn check_empty_path_and_copy_to_user_on_cpu(
     _cpu_hint: usize,
@@ -2290,21 +2453,13 @@ pub fn check_empty_path_and_copy_to_user_on_cpu(
     if !validate_user_range(path_addr, 1) {
         return Err(());
     }
-    let scope = UserCopyScope::enter_fast_for_pid(Some(pid), path_addr, 1, false).ok_or(())?;
-    let mut first = 0u8;
-    if unsafe { call_get_u8(&mut first, path_addr as *const u8) } != 0 {
-        return Err(());
-    }
-    if first != 0 {
-        return Ok(false);
-    }
     let dst_base = dst as usize;
     let len = src.len();
-    if !validate_user_range(dst_base, len) {
-        return Err(());
-    }
-    if len > 0 {
-        scope.set_range(dst_base, len);
+    let copy_dst_only = || -> Result<(), ()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let _scope = UserCopyScope::enter_fast_for_pid(Some(pid), dst_base, len, false).ok_or(())?;
         if len <= USERCOPY_SMALL_FAST_MAX {
             if unsafe { __zero_os_usercopy_copy_small(dst_base as *mut u8, src.as_ptr(), len) } != 0
             {
@@ -2317,8 +2472,43 @@ pub fn check_empty_path_and_copy_to_user_on_cpu(
                 return Err(());
             }
         }
-    }
-    Ok(true)
+        Ok(())
+    };
+    let attempt_fused = || -> Result<bool, EmptyPathFastFault> {
+        let scope = UserCopyScope::enter_fast_for_pid(Some(pid), path_addr, 1, false)
+            .ok_or(EmptyPathFastFault::InvalidRange)?;
+        let mut first = 0u8;
+        if unsafe { call_get_u8(&mut first, path_addr as *const u8) } != 0 {
+            return Err(EmptyPathFastFault::Read);
+        }
+        if first != 0 {
+            return Ok(false);
+        }
+        if !validate_user_range(dst_base, len) {
+            return Err(EmptyPathFastFault::InvalidRange);
+        }
+        if len > 0 {
+            scope.set_range(dst_base, len);
+            if len <= USERCOPY_SMALL_FAST_MAX {
+                if unsafe { __zero_os_usercopy_copy_small(dst_base as *mut u8, src.as_ptr(), len) }
+                    != 0
+                {
+                    return Err(EmptyPathFastFault::Write);
+                }
+            } else {
+                let remaining = unsafe {
+                    __zero_os_usercopy_copy_bytes(dst_base as *mut u8, src.as_ptr(), len)
+                };
+                if remaining != 0 {
+                    return Err(EmptyPathFastFault::Write);
+                }
+            }
+        }
+        Ok(true)
+    };
+    drive_empty_path_copy_retries(len, attempt_fused, copy_dst_only, |is_write| {
+        retry_last_usercopy_fault(pid, is_write)
+    })
 }
 
 /// Fault-tolerant copy from kernel buffer to user space
@@ -2362,7 +2552,8 @@ pub fn copy_to_user_safe_on_cpu(
     if fault_in_usercopy_slot(pid).is_some() {
         let mut swapped_total = 0usize;
         while swapped_total < 1024 {
-            let swapped = try_fault_in_user_range(pid, dst as usize, src.len(), true);
+            let swapped =
+                try_fault_in_user_range_with_last_fault(pid, dst as usize, src.len(), true);
             if swapped == 0 {
                 break;
             }
@@ -2388,10 +2579,20 @@ fn copy_to_user_safe_once(pid: usize, dst: *mut u8, src: &[u8]) -> Result<(), ()
         return Err(());
     }
 
-    // Perf Phase 6/8: Zero-CLI fast paths for small copies (<= 256 bytes),
+    #[cfg(feature = "syscall_test")]
+    let force_irq_disabled = crate::fork::is_shared_fault_busy_usercopy_probe_armed()
+        || crate::fork::shared_fault_test::is_remote_holder_target(dst_base, len);
+    #[cfg(not(feature = "syscall_test"))]
+    let force_irq_disabled = false;
+
+    // Perf Phase 6/8: Zero-CLI fast paths for small copies (<= USERCOPY_SMALL_FAST_MAX),
     // avoiding `pushfq`/`cli`/`sti`, `CpuLocal` indirection, and `rep movsb` startup.
     if len <= USERCOPY_SMALL_FAST_MAX {
-        let _scope = UserCopyScope::enter_fast_for_pid(Some(pid), dst_base, len, false).ok_or(())?;
+        let _scope = if force_irq_disabled {
+            UserCopyScope::enter_irq_disabled(dst_base, len, false).ok_or(())?
+        } else {
+            UserCopyScope::enter_fast_for_pid(Some(pid), dst_base, len, false).ok_or(())?
+        };
         match len {
             1 => {
                 if unsafe { call_put_u8(dst_base as *mut u8, src[0]) } != 0 {
@@ -2477,9 +2678,12 @@ fn copy_to_user_safe_once(pid: usize, dst: *mut u8, src: &[u8]) -> Result<(), ()
         let chunk_len = chunk_end - offset;
         let user_chunk_start = dst_base.wrapping_add(offset);
 
-        let _scope =
+        let _scope = if force_irq_disabled {
+            UserCopyScope::enter_irq_disabled(user_chunk_start, chunk_len, false).ok_or(())?
+        } else {
             UserCopyScope::enter_fast_for_pid(Some(pid), user_chunk_start, chunk_len, false)
-                .ok_or(())?;
+                .ok_or(())?
+        };
 
         // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
         // src is a disjoint kernel slice; `.ex_table` recovers any user #PF.
@@ -4446,5 +4650,132 @@ mod robust_usercopy_tests {
         assert!(!validate_user_range(USER_SPACE_TOP, 1));
         assert!(!validate_user_range(USER_SPACE_TOP - 8, 16));
         assert!(!validate_user_range(MMAP_MIN_ADDR, usize::MAX));
+    }
+
+    #[test]
+    fn usercopy_demand_fault_fallback_and_empty_path_retry_contract() {
+        // 1. Range scan returns > 0: saved fault_va fallback is not invoked.
+        let mut calls = alloc::vec::Vec::new();
+        let res = resolve_user_range_with_last_fault(0x40_0000, 0x2000, 0x40_1234, |base, len| {
+            calls.push((base, len));
+            2
+        });
+        assert_eq!(res, 2);
+        assert_eq!(calls, alloc::vec![(0x40_0000, 0x2000)]);
+
+        // 2. Range scan returns 0 (e.g. sibling resolved range or single saved fault):
+        //    falls back to page-aligned `fault_va` when inside valid user VA space.
+        calls.clear();
+        let res = resolve_user_range_with_last_fault(0x40_0000, 0x2000, 0x40_1234, |base, len| {
+            calls.push((base, len));
+            usize::from(base == 0x40_1000 && len == 4096)
+        });
+        assert_eq!(res, 1);
+        assert_eq!(calls, alloc::vec![(0x40_0000, 0x2000), (0x40_1000, 4096)]);
+
+        // Invalid saved fault addresses (0, below MMAP_MIN_ADDR, >= USER_SPACE_TOP) do not retry.
+        for bad_va in [0usize, MMAP_MIN_ADDR - 1, USER_SPACE_TOP] {
+            calls.clear();
+            let res = resolve_user_range_with_last_fault(0x40_0000, 0x1000, bad_va, |b, l| {
+                calls.push((b, l));
+                0
+            });
+            assert_eq!(res, 0);
+            assert_eq!(calls, alloc::vec![(0x40_0000, 0x1000)]);
+        }
+
+        // 3. Fused empty-path copy: read-fault recovery -> write-fault recovery -> Ok(true),
+        //    preserving empty-path decision (never re-invoking `attempt_fused` after a write
+        //    fault even when overlapping partial writes would have clobbered `path[0]`).
+        let mut fused_calls = 0usize;
+        let mut dst_calls = 0usize;
+        let mut faults = alloc::vec::Vec::new();
+        let ok = drive_empty_path_copy_retries(
+            144,
+            || {
+                fused_calls += 1;
+                match fused_calls {
+                    1 => Err(EmptyPathFastFault::Read),
+                    2 => Err(EmptyPathFastFault::Write),
+                    _ => Ok(false), // would flip if erroneously re-invoked after Write
+                }
+            },
+            || {
+                dst_calls += 1;
+                if dst_calls == 1 {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            },
+            |is_write| {
+                faults.push(is_write);
+                true
+            },
+        );
+        assert_eq!(ok, Ok(true));
+        assert_eq!(fused_calls, 2);
+        assert_eq!(dst_calls, 2);
+        assert_eq!(faults, alloc::vec![false, true, true]);
+
+        // 4. Non-empty path returns Ok(false) without faulting; invalid range fails closed.
+        assert_eq!(
+            drive_empty_path_copy_retries(144, || Ok(false), || Ok(()), |_| unreachable!()),
+            Ok(false)
+        );
+        assert_eq!(
+            drive_empty_path_copy_retries(
+                144,
+                || Err(EmptyPathFastFault::InvalidRange),
+                || Ok(()),
+                |_| unreachable!(),
+            ),
+            Err(())
+        );
+
+        // 5. Unrecoverable read fault, read retry exhaustion, and write retry exhaustion all EFAULT.
+        assert_eq!(
+            drive_empty_path_copy_retries(
+                144,
+                || Err(EmptyPathFastFault::Read),
+                || Ok(()),
+                |is_write| {
+                    assert!(!is_write);
+                    false
+                },
+            ),
+            Err(())
+        );
+        let mut read_retries = 0usize;
+        assert_eq!(
+            drive_empty_path_copy_retries(
+                144,
+                || Err(EmptyPathFastFault::Read),
+                || Ok(()),
+                |is_write| {
+                    assert!(!is_write);
+                    read_retries += 1;
+                    true
+                },
+            ),
+            Err(())
+        );
+        assert_eq!(read_retries, 2);
+
+        let mut write_retries = 0usize;
+        assert_eq!(
+            drive_empty_path_copy_retries(
+                144,
+                || Err(EmptyPathFastFault::Write),
+                || Err(()),
+                |is_write| {
+                    assert!(is_write);
+                    write_retries += 1;
+                    true
+                },
+            ),
+            Err(())
+        );
+        assert_eq!(write_retries, 4);
     }
 }

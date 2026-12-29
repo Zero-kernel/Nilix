@@ -173,6 +173,10 @@ impl HugePage2MBackend for BuddyHuge2MBackend {
     }
 
     unsafe fn zero_2m(&self, phys_base: u64) {
+        // Reconcile any sticky per-frame rmap overflow bits or residual anon
+        // metadata across all 512 subpages while this 2 MiB span is exclusively
+        // owned and before it is re-exposed to the HugeTLB free pool.
+        crate::rmap::rmap_reconcile_frame_on_free(phys_base, 512);
         zero_2m_phys_span(phys_base);
     }
 }
@@ -1819,5 +1823,93 @@ mod tests {
             try_alloc_2m_hugepage_nonblocking(),
             Err(AllocError::Exhausted)
         );
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn hugetlb_buddy_backend_clears_rmap_overflow_and_stale_meta_on_recycle() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
+        const OVERFLOW_BITS: u64 =
+            (1u64 << 58) | (1u64 << 59) | (1u64 << 60) | (1u64 << 61) | (1u64 << 62);
+        let pool = PhysicalHugeTlbPool::new(BuddyHuge2MBackend, 0, 4);
+        assert_eq!(pool.set_nr_hugepages(2), Ok(2));
+
+        let used_span = pool.pop_pooled().expect("pop 2M span for MAP_HUGETLB");
+        let fs_span = pool
+            .acquire_hugetlbfs_frame()
+            .expect("acquire retained 2M span for hugetlbfs");
+        assert_ne!(used_span, fs_span);
+
+        let min_span = used_span.min(fs_span);
+        let max_span = used_span.max(fs_span);
+        // Cover `[min_span - 4096, max_span + 2MiB + 4096)` so we have guard
+        // pages directly adjacent to both 2 MiB spans.
+        let zone_base = min_span - 4096;
+        let zone_pages =
+            ((max_span + HugePageSize::Size2M.bytes() as u64 + 4096 - zone_base) / 4096) as usize;
+        let low_guard = zone_base;
+        let high_guard = max_span + HugePageSize::Size2M.bytes() as u64;
+
+        crate::memory::with_test_anon_mapcount_zone(zone_base, zone_pages, |_| {
+            let slot_for = |phys: u64| {
+                crate::memory::anon_mapcount_slot_for_phys(phys).expect("managed hugetlb slot")
+            };
+
+            // Seed adjacent guard frames and all 512 subpages of both 2 MiB spans
+            // (including a stale non-zero anon count on subpage 0 of `used_span`).
+            slot_for(low_guard).store(OVERFLOW_BITS | 3, Ordering::Release);
+            slot_for(high_guard).store(OVERFLOW_BITS | 7, Ordering::Release);
+            for i in 0..512u64 {
+                let extra = if i == 0 { 2 } else { 0 };
+                slot_for(used_span + i * 4096).store(OVERFLOW_BITS | extra, Ordering::Release);
+                slot_for(fs_span + i * 4096).store(OVERFLOW_BITS, Ordering::Release);
+            }
+
+            // 1. MAP_HUGETLB `try_return_used` path calls `BuddyHuge2MBackend::zero_2m`,
+            //    clearing overflow bits and stale metadata on all 512 subpages of
+            //    `used_span` without touching `fs_span` or either guard page.
+            assert!(unsafe { pool.try_return_used(used_span) });
+            for i in 0..512u64 {
+                assert_eq!(
+                    slot_for(used_span + i * 4096).load(Ordering::Acquire),
+                    0,
+                    "subpage {i} of recycled MAP_HUGETLB span must be cleared"
+                );
+                assert_eq!(
+                    slot_for(fs_span + i * 4096).load(Ordering::Acquire),
+                    OVERFLOW_BITS,
+                    "unreturned hugetlbfs span subpage {i} must remain untouched"
+                );
+            }
+            assert_eq!(
+                slot_for(low_guard).load(Ordering::Acquire),
+                OVERFLOW_BITS | 3
+            );
+            assert_eq!(
+                slot_for(high_guard).load(Ordering::Acquire),
+                OVERFLOW_BITS | 7
+            );
+
+            // 2. Retained `release_hugetlbfs_frame` path also calls `zero_2m`
+            //    before re-exposing `fs_span` to the free pool.
+            unsafe {
+                pool.release_hugetlbfs_frame(fs_span);
+            }
+            for i in 0..512u64 {
+                assert_eq!(
+                    slot_for(fs_span + i * 4096).load(Ordering::Acquire),
+                    0,
+                    "subpage {i} of retained hugetlbfs span must be cleared"
+                );
+            }
+            assert_eq!(
+                slot_for(low_guard).load(Ordering::Acquire),
+                OVERFLOW_BITS | 3
+            );
+            assert_eq!(
+                slot_for(high_guard).load(Ordering::Acquire),
+                OVERFLOW_BITS | 7
+            );
+        });
     }
 }

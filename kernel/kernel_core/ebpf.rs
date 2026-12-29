@@ -20,6 +20,8 @@ pub const BPF_STACK_SIZE: usize = 512;
 pub const BPF_STATIC_CTX_SIZE: usize = 64;
 pub const BPF_MAX_VERIFIER_STATES: usize = 16384;
 pub const BPF_MAX_LOOKUP_SLOTS: usize = 32;
+/// Update flag: the entry must exist.
+const BPF_EXIST: u64 = 2;
 pub const BPF_MAX_RINGBUF_SLOTS: usize = 16;
 pub const BPF_MAX_RINGBUF_RESERVE: u32 = 4096;
 pub const BPF_MAX_CALL_FRAMES: usize = 8;
@@ -2600,6 +2602,15 @@ pub trait BpfMapRuntime: Send + Sync {
     fn lookup_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, out: &mut [u8]) -> bool {
         self.lookup_copy_cpu(key, cpu_id, out)
     }
+    /// Non-blocking IRQ-safe `DEVMAP` target lookup returning `(ifindex, link_gen)`.
+    fn lookup_devmap_target_irq(&self, key: &[u8]) -> Option<(u32, u64)> {
+        let mut out = [0u8; 4];
+        if self.lookup_copy_cpu_irq(key, 0, &mut out) {
+            Some((u32::from_ne_bytes(out), 0))
+        } else {
+            None
+        }
+    }
     /// Non-blocking, zero-allocation IRQ/trap-safe per-CPU map update (`try_lock`-only).
     fn update_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, val: &[u8], flags: u64) -> i64 {
         self.update_copy_cpu(key, cpu_id, val, flags)
@@ -2607,6 +2618,22 @@ pub trait BpfMapRuntime: Send + Sync {
     /// Non-blocking, zero-allocation IRQ/trap-safe key deletion (`try_lock`-only).
     fn delete_key_irq(&self, key: &[u8]) -> i64 {
         self.delete_key(key)
+    }
+    /// Writes a program's copy `val` of a value back to its entry. `orig` is what
+    /// the lookup returned: only 8-byte words that differ from it are written, so
+    /// the others keep what was stored since. A deleted entry stays deleted.
+    ///
+    /// The entry is found by its key, so one that was deleted and created again
+    /// gets the changed words. A program that stores the value it looked up
+    /// changes nothing.
+    ///
+    /// The default writes the whole value.
+    fn write_back(&self, key: &[u8], cpu_id: u32, _orig: &[u8], val: &[u8]) -> i64 {
+        self.update_copy_cpu(key, cpu_id, val, BPF_EXIST)
+    }
+    /// Non-blocking, zero-allocation IRQ/trap-safe `write_back` (`try_lock`-only).
+    fn write_back_irq(&self, key: &[u8], cpu_id: u32, _orig: &[u8], val: &[u8]) -> i64 {
+        self.update_copy_cpu_irq(key, cpu_id, val, BPF_EXIST)
     }
     /// Non-blocking, zero-allocation IRQ/trap-safe ringbuf output (`try_lock`-only).
     fn ringbuf_output_irq(&self, data: &[u8], flags: u64) -> i64 {
@@ -2645,7 +2672,12 @@ pub struct BpfIrqLookupSlot {
     val_len: u16,
     key: [u8; BPF_IRQ_MAX_KEY_SIZE],
     val: [u8; BPF_IRQ_MAX_VAL_SIZE],
+    /// `val` as the lookup returned it.
+    orig: [u8; BPF_IRQ_MAX_VAL_SIZE],
     active: bool,
+    /// No longer written back, but the program may still hold a pointer to
+    /// `val`. Until the run ends, only the same entry may use the slot again.
+    retired: bool,
 }
 
 impl BpfIrqLookupSlot {
@@ -2658,7 +2690,9 @@ impl BpfIrqLookupSlot {
             val_len: 0,
             key: [0u8; BPF_IRQ_MAX_KEY_SIZE],
             val: [0u8; BPF_IRQ_MAX_VAL_SIZE],
+            orig: [0u8; BPF_IRQ_MAX_VAL_SIZE],
             active: false,
+            retired: false,
         }
     }
 
@@ -2709,11 +2743,20 @@ impl BpfIrqScratch {
     pub fn reset_slots(&mut self) {
         for s in self.lookup_slots.iter_mut() {
             s.active = false;
+            s.retired = false;
         }
         for r in self.ringbuf_slots.iter_mut() {
             r.active = false;
         }
     }
+}
+
+/// Whether an update or delete that returned `rc` settled the entry, so that an
+/// earlier lookup of it must not be written back. After any other error the
+/// entry is as before, and so are the program's writes to it.
+#[inline]
+fn ends_lookup_writeback(rc: i64) -> bool {
+    rc == 0 || rc == SyscallError::ENOENT as i64
 }
 
 struct LookupSlot {
@@ -2722,6 +2765,8 @@ struct LookupSlot {
     cpu_id: u32,
     key: mm::AdmittedVec<u8>,
     val: mm::AdmittedVec<u8>,
+    /// `val` as the lookup returned it.
+    orig: mm::AdmittedVec<u8>,
     active: bool,
 }
 
@@ -2779,6 +2824,9 @@ pub struct BpfExecEnv<'a> {
     /// Packed `(kind: u32 << 32) | (target: u32)` populated by `bpf_redirect`
     /// and `bpf_redirect_map` (`0` = none, `1` = dev ifindex, `2` = cpu index).
     xdp_redirect: core::sync::atomic::AtomicU64,
+    /// Optional monotonic virtual-link generation pinned by `BPF_MAP_TYPE_DEVMAP`
+    /// (`u64::MAX` means unpinned direct `bpf_redirect`).
+    xdp_redirect_link_gen: core::sync::atomic::AtomicU64,
 }
 
 const _: () = assert!(core::mem::offset_of!(BpfExecEnv<'_>, tail_active) == 0);
@@ -2814,13 +2862,26 @@ impl<'a> BpfExecEnv<'a> {
             pending_tail_ctx: [0u8; BPF_STATIC_CTX_SIZE],
             irq_scratch: core::ptr::null_mut(),
             xdp_redirect: core::sync::atomic::AtomicU64::new(0),
+            xdp_redirect_link_gen: core::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
     /// Record an `XDP_REDIRECT` target (`BPF_XDP_REDIRECT_{NONE,DEV,CPU}`).
     #[inline]
     pub fn set_xdp_redirect(&self, kind: u32, target: u32) {
+        self.xdp_redirect_link_gen
+            .store(u64::MAX, core::sync::atomic::Ordering::Release);
         let packed = (u64::from(kind) << 32) | u64::from(target);
+        self.xdp_redirect
+            .store(packed, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Record a `DEVMAP` `XDP_REDIRECT` target pinned to monotonic `link_gen`.
+    #[inline]
+    pub fn set_xdp_redirect_dev_gen(&self, target: u32, link_gen: u64) {
+        self.xdp_redirect_link_gen
+            .store(link_gen, core::sync::atomic::Ordering::Release);
+        let packed = (u64::from(BPF_XDP_REDIRECT_DEV) << 32) | u64::from(target);
         self.xdp_redirect
             .store(packed, core::sync::atomic::Ordering::Release);
     }
@@ -2832,6 +2893,19 @@ impl<'a> BpfExecEnv<'a> {
             .xdp_redirect
             .load(core::sync::atomic::Ordering::Acquire);
         ((packed >> 32) as u32, packed as u32)
+    }
+
+    /// Read the optional `DEVMAP` link generation pinned for the current redirect.
+    #[inline]
+    pub fn xdp_redirect_link_gen(&self) -> Option<u64> {
+        let gen = self
+            .xdp_redirect_link_gen
+            .load(core::sync::atomic::Ordering::Acquire);
+        if gen == u64::MAX {
+            None
+        } else {
+            Some(gen)
+        }
     }
 
     /// Attach a per-CPU static [`BpfIrqScratch`] buffer to switch this execution
@@ -2989,15 +3063,11 @@ impl<'a> BpfExecEnv<'a> {
             for slot in lookup_slots.iter_mut() {
                 if slot.active {
                     if let Some(map) = self.maps.get(slot.map_idx) {
-                        if map.can_write() {
-                            let klen = slot.key_len as usize;
-                            let vlen = slot.val_len as usize;
-                            let _ = map.update_copy_cpu_irq(
-                                &slot.key[..klen],
-                                slot.cpu_id,
-                                &slot.val[..vlen],
-                                0,
-                            );
+                        let klen = slot.key_len as usize;
+                        let vlen = slot.val_len as usize;
+                        let (orig, val) = (&slot.orig[..vlen], &slot.val[..vlen]);
+                        if map.can_write() && val != orig {
+                            let _ = map.write_back_irq(&slot.key[..klen], slot.cpu_id, orig, val);
                         }
                     }
                     slot.active = false;
@@ -3018,13 +3088,9 @@ impl<'a> BpfExecEnv<'a> {
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active {
                 if let Some(map) = self.maps.get(slot.map_idx) {
-                    if map.can_write() {
-                        let _ = map.update_copy_cpu(
-                            slot.key.as_slice(),
-                            slot.cpu_id,
-                            slot.val.as_slice(),
-                            0,
-                        );
+                    let (orig, val) = (slot.orig.as_slice(), slot.val.as_slice());
+                    if map.can_write() && val != orig {
+                        let _ = map.write_back(slot.key.as_slice(), slot.cpu_id, orig, val);
                     }
                 }
                 slot.active = false;
@@ -3082,24 +3148,37 @@ impl<'a> BpfExecEnv<'a> {
                     return slot.val.as_mut_ptr() as u64;
                 }
             }
-            for slot in lookup_slots.iter_mut() {
-                if !slot.active {
-                    slot.key[..ksz].copy_from_slice(key_slice);
-                    slot.val[..vsz].fill(0);
-                    if !map.lookup_copy_cpu_irq(&slot.key[..ksz], self.cpu_id, &mut slot.val[..vsz])
-                    {
-                        return 0;
-                    }
-                    slot.map_idx = map_idx;
-                    slot.map_id = map_id;
-                    slot.cpu_id = self.cpu_id;
-                    slot.key_len = ksz as u16;
-                    slot.val_len = vsz as u16;
-                    slot.active = true;
-                    return slot.val.as_mut_ptr() as u64;
-                }
+            let same_entry = lookup_slots.iter().position(|slot| {
+                slot.retired
+                    && slot.matches_map(map_idx, map_id)
+                    && slot.cpu_id == self.cpu_id
+                    && slot.key_len as usize == ksz
+                    && &slot.key[..ksz] == key_slice
+            });
+            let Some(free) = same_entry.or_else(|| {
+                lookup_slots
+                    .iter()
+                    .position(|slot| !slot.active && !slot.retired)
+            }) else {
+                return 0;
+            };
+            let mut val_copy = [0u8; BPF_IRQ_MAX_VAL_SIZE];
+            val_copy[..vsz].fill(0);
+            if !map.lookup_copy_cpu_irq(key_slice, self.cpu_id, &mut val_copy[..vsz]) {
+                return 0;
             }
-            return 0;
+            let slot = &mut lookup_slots[free];
+            slot.key[..ksz].copy_from_slice(key_slice);
+            slot.val[..vsz].clone_from_slice(&val_copy[..vsz]);
+            slot.orig[..vsz].clone_from_slice(&val_copy[..vsz]);
+            slot.map_idx = map_idx;
+            slot.map_id = map_id;
+            slot.cpu_id = self.cpu_id;
+            slot.key_len = ksz as u16;
+            slot.val_len = vsz as u16;
+            slot.active = true;
+            slot.retired = false;
+            return slot.val.as_mut_ptr() as u64;
         }
         let Ok(mut key_buf) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz) else {
             return 0;
@@ -3135,6 +3214,11 @@ impl<'a> BpfExecEnv<'a> {
         if !map.lookup_copy_cpu(key_buf.as_slice(), self.cpu_id, val_buf.as_mut_slice()) {
             return 0;
         }
+        let Ok(orig) =
+            mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, val_buf.as_slice())
+        else {
+            return 0;
+        };
         let val_ptr = val_buf.as_mut_slice().as_mut_ptr() as u64;
         if self
             .lookup_slots
@@ -3144,6 +3228,7 @@ impl<'a> BpfExecEnv<'a> {
                 cpu_id: self.cpu_id,
                 key: key_buf,
                 val: val_buf,
+                orig,
                 active: true,
             })
             .is_err()
@@ -3173,7 +3258,10 @@ impl<'a> BpfExecEnv<'a> {
             // Round-5 P1-1: Copy key to stack and drop `&mut lookup_slots` BEFORE
             // borrowing `key_ptr`/`val_ptr` slices so a `PTR_TO_MAP_VALUE` argument
             // into `irq_scratch.lookup_slots` never aliases `&mut lookup_slots`.
-            if ksz <= BPF_IRQ_MAX_KEY_SIZE {
+            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
+            let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
+            let rc = map.update_copy_cpu_irq(key_slice, self.cpu_id, val_slice, flags);
+            if ksz <= BPF_IRQ_MAX_KEY_SIZE && ends_lookup_writeback(rc) {
                 let mut key_copy = [0u8; BPF_IRQ_MAX_KEY_SIZE];
                 core::ptr::copy_nonoverlapping(key_ptr, key_copy.as_mut_ptr(), ksz);
                 let key_tmp = &key_copy[..ksz];
@@ -3186,15 +3274,18 @@ impl<'a> BpfExecEnv<'a> {
                         && &slot.key[..ksz] == key_tmp
                     {
                         slot.active = false;
+                        slot.retired = true;
                     }
                 }
             }
-            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
-            let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
-            return map.update_copy_cpu_irq(key_slice, self.cpu_id, val_slice, flags) as u64;
+            return rc as u64;
         }
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
+        let rc = map.update_copy_cpu(key_slice, self.cpu_id, val_slice, flags);
+        if !ends_lookup_writeback(rc) {
+            return rc as u64;
+        }
         // Deactivate any older lookup writeback for this exact `(map_id|map_idx, cpu_id, key)`.
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active
@@ -3205,7 +3296,7 @@ impl<'a> BpfExecEnv<'a> {
                 slot.active = false;
             }
         }
-        map.update_copy_cpu(key_slice, self.cpu_id, val_slice, flags) as u64
+        rc as u64
     }
 
     unsafe fn helper_map_delete(&mut self, map_idx: usize, key_ptr: *const u8) -> u64 {
@@ -3220,7 +3311,9 @@ impl<'a> BpfExecEnv<'a> {
         if !self.irq_scratch.is_null() {
             // Round-5 P1-1: Copy key to stack and drop `&mut lookup_slots` BEFORE
             // borrowing `key_ptr` slice.
-            if ksz <= BPF_IRQ_MAX_KEY_SIZE {
+            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
+            let rc = map.delete_key_irq(key_slice);
+            if ksz <= BPF_IRQ_MAX_KEY_SIZE && ends_lookup_writeback(rc) {
                 let mut key_copy = [0u8; BPF_IRQ_MAX_KEY_SIZE];
                 core::ptr::copy_nonoverlapping(key_ptr, key_copy.as_mut_ptr(), ksz);
                 let key_tmp = &key_copy[..ksz];
@@ -3232,20 +3325,24 @@ impl<'a> BpfExecEnv<'a> {
                         && &slot.key[..ksz] == key_tmp
                     {
                         slot.active = false;
+                        slot.retired = true;
                     }
                 }
             }
-            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
-            return map.delete_key_irq(key_slice) as u64;
+            return rc as u64;
         }
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
+        let rc = map.delete_key(key_slice);
+        if !ends_lookup_writeback(rc) {
+            return rc as u64;
+        }
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active && slot.matches_map(map_idx, map_id) && slot.key.as_slice() == key_slice
             {
                 slot.active = false;
             }
         }
-        map.delete_key(key_slice) as u64
+        rc as u64
     }
 
     unsafe fn helper_tail_call(&mut self, ctx_ptr: *const u8, map_idx: usize, index: u64) -> u64 {
@@ -4091,22 +4188,30 @@ extern "C" fn jit_helper_redirect_map(
             return fallback;
         }
         let key_bytes = (key as u32).to_ne_bytes();
-        let mut val_bytes = [0u8; 4];
-        if !map.lookup_copy_cpu_irq(&key_bytes, env.cpu_id, &mut val_bytes) {
-            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
-            return fallback;
-        }
-        let val = u32::from_ne_bytes(val_bytes);
-        if val == 0 {
-            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
-            return fallback;
-        }
         match map.map_type() {
             BPF_MAP_TYPE_DEVMAP => {
-                env.set_xdp_redirect(BPF_XDP_REDIRECT_DEV, val);
+                let Some((val, link_gen)) = map.lookup_devmap_target_irq(&key_bytes) else {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                };
+                if val == 0 {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                }
+                env.set_xdp_redirect_dev_gen(val, link_gen);
                 4 // XDP_REDIRECT
             }
             BPF_MAP_TYPE_CPUMAP => {
+                let mut val_bytes = [0u8; 4];
+                if !map.lookup_copy_cpu_irq(&key_bytes, env.cpu_id, &mut val_bytes) {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                }
+                let val = u32::from_ne_bytes(val_bytes);
+                if val == 0 {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                }
                 env.set_xdp_redirect(BPF_XDP_REDIRECT_CPU, key as u32);
                 4 // XDP_REDIRECT
             }
@@ -4705,12 +4810,16 @@ fn bpf_to_hw(bpf_reg: u8) -> u8 {
 
 struct X86Emitter {
     buf: mm::AdmittedVec<u8>,
+    thunk_fixups: mm::AdmittedVec<usize>,
+    placement_sensitive: bool,
 }
 
 impl X86Emitter {
     fn new() -> Self {
         Self {
             buf: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            thunk_fixups: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            placement_sensitive: false,
         }
     }
 
@@ -4918,6 +5027,41 @@ impl X86Emitter {
         Ok(patch_off)
     }
 
+    fn call_helper(&mut self, rx_base: Option<u64>, target: u64) -> Result<(), SyscallError> {
+        if let Some(base) = rx_base {
+            let next_rip = i128::from(base) + self.len() as i128 + 5;
+            if let Ok(rel) = i32::try_from(i128::from(target) - next_rip) {
+                self.placement_sensitive = true;
+                self.emit(0xe8)?;
+                return self.emit_slice(&rel.to_le_bytes());
+            }
+            // A miss near the rel32 boundary may become reachable in another
+            // slot. Skip remapping when no RIP in the JIT region could reach it.
+            let lowest = i128::from(mm::BPF_JIT_REGION_BASE) + i128::from(i32::MIN);
+            let highest = i128::from(mm::BPF_JIT_REGION_END) + i128::from(i32::MAX);
+            self.placement_sensitive |= (lowest..=highest).contains(&i128::from(target));
+        }
+        self.mov_ri64(HW_RAX, target)?;
+        let patch = self.call_rel32_placeholder()?;
+        self.thunk_fixups
+            .try_push(patch)
+            .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    /// The outer call supplies the helper's return address. The thunk's inner
+    /// call feeds the capture loop to the RSB, then replaces only its own
+    /// stack slot with RAX. At helper entry RSP is identical to a direct call.
+    fn emit_rax_retpoline(&mut self) -> Result<(), SyscallError> {
+        self.emit_slice(&[
+            0xe8, 7, 0, 0, 0, // call setup
+            0xf3, 0x90, // capture: pause
+            0x0f, 0xae, 0xe8, // lfence
+            0xeb, 0xf9, // jmp capture (-7)
+            0x48, 0x89, 0x04, 0x24, // setup: mov [rsp], rax
+            0xc3, // ret
+        ])
+    }
+
     /// Emit `lea dst64, [rip + disp32]` with a rel32 placeholder for `BPF_PSEUDO_FUNC`.
     fn lea_rip_rel32_placeholder(&mut self, dst: u8) -> Result<usize, SyscallError> {
         self.emit_rex(true, dst, 0, false)?;
@@ -5060,6 +5204,16 @@ impl X86Emitter {
 /// Generated helper subprogram signature (`subprog_idx > 0`):
 /// `extern "C" fn(r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, env_ptr: *mut ()) -> u64`
 pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<u8>, SyscallError> {
+    // Raw output can be copied anywhere. Its heap address is never an RX base.
+    Ok(jit_compile_x86_64_at(prog, None)?.0)
+}
+
+/// Compile for a proposed RX address. The flag indicates that placement can
+/// affect helper calls and must be checked against the actual mapping.
+fn jit_compile_x86_64_at(
+    prog: &VerifiedEbpfProgram,
+    rx_base: Option<u64>,
+) -> Result<(mm::AdmittedVec<u8>, bool), SyscallError> {
     let insns = prog.insns.as_slice();
     let subprog_starts = prog.subprog_starts.as_slice();
     if subprog_starts.is_empty() || subprog_starts[0] != 0 {
@@ -5393,8 +5547,7 @@ pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<
                                 let fn_addr =
                                     helper_fn_address(insn.imm).ok_or(SyscallError::EACCES)?;
                                 e.mov_rr(true, HW_R9, HW_R12)?;
-                                e.mov_ri64(HW_RAX, fn_addr)?;
-                                e.emit_slice(&[0xff, 0xd0])?;
+                                e.call_helper(rx_base, fn_addr)?;
                                 if insn.imm == BPF_FUNC_TAIL_CALL
                                     || (insn.imm == BPF_FUNC_LOOP && prog.has_tail_call)
                                 {
@@ -5485,6 +5638,16 @@ pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<
         }
     }
 
+    // Verified subprograms cannot fall through. EXIT fixups skip the thunk.
+    if !e.thunk_fixups.is_empty() {
+        let thunk = e.len();
+        e.emit_rax_retpoline()?;
+        while let Some(patch) = e.thunk_fixups.pop() {
+            let rel = i32::try_from(thunk - (patch + 4)).map_err(|_| SyscallError::E2BIG)?;
+            e.patch_i32(patch, rel);
+        }
+    }
+
     // ---- Shared Epilogue (identical frame layout across main & all subprograms) ----
     let epilogue_off = e.len();
     e.alu_ri32(true, 0, HW_RSP, 8)?; // add rsp, 8
@@ -5525,7 +5688,7 @@ pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<
         e.patch_i32(patch_off, rel32);
     }
 
-    Ok(e.buf)
+    Ok((e.buf, e.placement_sensitive))
 }
 
 // ============================================================================
@@ -5540,9 +5703,20 @@ pub struct BpfJitImage {
 impl BpfJitImage {
     /// Compile `prog` and seal the emitted x86_64 machine code into `mm::BPF_JIT_REGION`.
     pub fn compile_and_seal(prog: &VerifiedEbpfProgram) -> Result<Self, SyscallError> {
-        let machine_code = jit_compile_x86_64(prog)?;
-        let region =
-            mm::map_bpf_jit_code(machine_code.as_slice()).map_err(|_| SyscallError::ENOMEM)?;
+        // The first-fit mapper selects the RX slot only after copying the bytes.
+        // Never publish a direct call at the wrong base or write to sealed code.
+        // Retry at the observed slot, then use relocatable code if it moves again.
+        let mut base = mm::BPF_JIT_REGION_BASE;
+        for _ in 0..2 {
+            let (code, placement_sensitive) = jit_compile_x86_64_at(prog, Some(base))?;
+            let region = mm::map_bpf_jit_code(code.as_slice()).map_err(|_| SyscallError::ENOMEM)?;
+            if !placement_sensitive || region.entry_addr() == base {
+                return Ok(Self { region });
+            }
+            base = region.entry_addr();
+        }
+        let code = jit_compile_x86_64(prog)?;
+        let region = mm::map_bpf_jit_code(code.as_slice()).map_err(|_| SyscallError::ENOMEM)?;
         Ok(Self { region })
     }
 
@@ -5986,7 +6160,11 @@ pub(crate) fn verify_socket_cbpf(raw: &[[u8; 8]]) -> Result<VerifiedEbpfProgram,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::boxed::Box;
     use spin::Mutex;
+
+    const NOEXIST: u64 = 1;
+    const EXIST: u64 = BPF_EXIST;
 
     struct MockHashMap {
         key_size: u32,
@@ -6023,14 +6201,23 @@ mod tests {
                 false
             }
         }
-        fn update_copy(&self, key: &[u8], val: &[u8], _flags: u64) -> i64 {
+        fn update_copy(&self, key: &[u8], val: &[u8], flags: u64) -> i64 {
             let mut guard = self.entries.lock();
             if let Some((_, existing)) = guard.iter_mut().find(|(k, _)| k.as_slice() == key) {
+                if flags == NOEXIST {
+                    return SyscallError::EEXIST as i64;
+                }
                 existing.copy_from_slice(val);
+            } else if flags == EXIST {
+                return SyscallError::ENOENT as i64;
             } else {
                 guard.push((key.to_vec(), val.to_vec()));
             }
             0
+        }
+        fn delete_key_irq(&self, _key: &[u8]) -> i64 {
+            // Like the real map, which never frees memory in an interrupt.
+            SyscallError::EAGAIN as i64
         }
         fn delete_key(&self, key: &[u8]) -> i64 {
             let mut guard = self.entries.lock();
@@ -6041,6 +6228,205 @@ mod tests {
                 -2
             }
         }
+    }
+
+    impl MockHashMap {
+        fn get(&self, key: u32) -> Option<u32> {
+            let mut out = [0u8; 4];
+            self.lookup_copy(&key.to_ne_bytes(), &mut out)
+                .then(|| u32::from_ne_bytes(out))
+        }
+        fn set(&self, key: u32, val: u32) {
+            assert_eq!(
+                self.update_copy(&key.to_ne_bytes(), &val.to_ne_bytes(), 0),
+                0
+            );
+        }
+    }
+
+    /// Calls the map helpers as one run of a program would, and then ends the
+    /// run, in task context (`irq == false`) or with the interrupt scratchpad.
+    fn with_map_helpers(
+        irq: bool,
+        maps: &[Arc<MockHashMap>],
+        run: impl FnOnce(&mut MapHelpers<'_, '_>),
+    ) {
+        let maps: Vec<Arc<dyn BpfMapRuntime>> = maps
+            .iter()
+            .map(|m| m.clone() as Arc<dyn BpfMapRuntime>)
+            .collect();
+        let mut scratch = Box::new(BpfIrqScratch::empty());
+        let mut env = BpfExecEnv::new(&maps, 0, 0, 0);
+        if irq {
+            // SAFETY: `scratch` outlives `env`, and nothing else uses it.
+            env = unsafe { env.with_irq_scratch(&mut *scratch) };
+        }
+        run(&mut MapHelpers(&mut env));
+        env.flush_lookup_writebacks();
+    }
+
+    struct MapHelpers<'a, 'm>(&'a mut BpfExecEnv<'m>);
+
+    impl MapHelpers<'_, '_> {
+        fn lookup(&mut self, map: usize, key: u32) -> *mut u32 {
+            // SAFETY: every map here has 4-byte keys.
+            unsafe { self.0.helper_map_lookup(map, (&raw const key).cast()) as *mut u32 }
+        }
+        fn update(&mut self, map: usize, key: u32, val: u32, flags: u64) -> i64 {
+            let (key, val) = ((&raw const key).cast(), (&raw const val).cast());
+            // SAFETY: every map here has 4-byte keys and values.
+            unsafe { self.0.helper_map_update(map, key, val, flags) as i64 }
+        }
+        fn delete(&mut self, map: usize, key: u32) -> i64 {
+            // SAFETY: every map here has 4-byte keys.
+            unsafe { self.0.helper_map_delete(map, (&raw const key).cast()) as i64 }
+        }
+    }
+
+    #[test]
+    fn ebpf_failed_update_or_delete_keeps_the_earlier_write() {
+        mm::publish_heap_budgets();
+        let map = MockHashMap::new(4, 4);
+        for irq in [false, true] {
+            map.set(1, 10);
+            with_map_helpers(irq, &[map.clone()], |env| {
+                let value = env.lookup(0, 1);
+                // SAFETY: a successful lookup returns the 4-byte value.
+                unsafe { value.write_unaligned(11) };
+                assert_eq!(env.update(0, 1, 99, NOEXIST), SyscallError::EEXIST as i64);
+            });
+            assert_eq!(map.get(1), Some(11), "update, irq={irq}");
+        }
+        with_map_helpers(true, &[map.clone()], |env| {
+            let value = env.lookup(0, 1);
+            // SAFETY: as above.
+            unsafe { value.write_unaligned(12) };
+            assert_eq!(env.delete(0, 1), SyscallError::EAGAIN as i64);
+        });
+        assert_eq!(map.get(1), Some(12), "delete in an interrupt");
+    }
+
+    #[test]
+    fn ebpf_update_or_delete_replaces_the_earlier_write() {
+        mm::publish_heap_budgets();
+        let map = MockHashMap::new(4, 4);
+        for irq in [false, true] {
+            map.set(1, 10);
+            with_map_helpers(irq, &[map.clone()], |env| {
+                let value = env.lookup(0, 1);
+                // SAFETY: a successful lookup returns the 4-byte value.
+                unsafe { value.write_unaligned(11) };
+                assert_eq!(env.update(0, 1, 99, EXIST), 0);
+            });
+            assert_eq!(map.get(1), Some(99), "irq={irq}");
+        }
+        with_map_helpers(false, &[map.clone()], |env| {
+            assert!(!env.lookup(0, 1).is_null());
+            assert_eq!(env.delete(0, 1), 0);
+        });
+        assert_eq!(map.get(1), None);
+
+        // The entry goes away between the lookup and the call that fails. The
+        // end of the run must not bring it back.
+        for update in [false, true] {
+            map.set(1, 10);
+            with_map_helpers(false, &[map.clone()], |env| {
+                assert!(!env.lookup(0, 1).is_null());
+                assert_eq!(map.delete_key(&1u32.to_ne_bytes()), 0);
+                let rc = if update {
+                    env.update(0, 1, 99, EXIST)
+                } else {
+                    env.delete(0, 1)
+                };
+                assert_eq!(rc, SyscallError::ENOENT as i64);
+            });
+            assert_eq!(map.get(1), None, "update={update}");
+        }
+    }
+
+    #[test]
+    fn ebpf_lookup_alone_changes_nothing() {
+        mm::publish_heap_budgets();
+        let map = MockHashMap::new(4, 4);
+        for irq in [false, true] {
+            map.set(1, 10);
+            with_map_helpers(irq, &[map.clone()], |env| {
+                assert!(!env.lookup(0, 1).is_null());
+                // User space or another CPU updates the entry meanwhile.
+                map.set(1, 20);
+            });
+            assert_eq!(map.get(1), Some(20), "irq={irq}");
+        }
+        with_map_helpers(false, &[map.clone()], |env| {
+            assert!(!env.lookup(0, 1).is_null());
+            assert_eq!(map.delete_key(&1u32.to_ne_bytes()), 0);
+        });
+        assert_eq!(map.get(1), None);
+    }
+
+    #[test]
+    fn ebpf_write_to_a_deleted_entry_is_dropped() {
+        mm::publish_heap_budgets();
+        let map = MockHashMap::new(4, 4);
+        map.set(1, 10);
+        with_map_helpers(false, &[map.clone()], |env| {
+            let value = env.lookup(0, 1);
+            // SAFETY: a successful lookup returns the 4-byte value.
+            unsafe { value.write_unaligned(11) };
+            assert_eq!(map.delete_key(&1u32.to_ne_bytes()), 0);
+        });
+        assert_eq!(map.get(1), None);
+    }
+
+    #[test]
+    fn ebpf_irq_lookup_buffer_serves_one_entry_per_run() {
+        mm::publish_heap_budgets();
+        let (a, b) = (MockHashMap::new(4, 4), MockHashMap::new(4, 4));
+        for key in 0..8 {
+            a.set(key, 10 + key);
+            b.set(key, 20 + key);
+        }
+        with_map_helpers(true, &[a.clone(), b.clone()], |env| {
+            let old = env.lookup(0, 1);
+            assert_eq!(env.update(0, 1, 99, 0), 0);
+            let other = env.lookup(1, 2);
+            assert!(!old.is_null() && !other.is_null() && old != other);
+            // SAFETY: a successful lookup returns the 4-byte value, and the
+            // verifier lets a program keep using it after the update.
+            unsafe { old.write_unaligned(77) };
+            // SAFETY: as above.
+            assert_eq!(unsafe { other.read_unaligned() }, 22);
+
+            // A failed refresh of the retired slot must not clobber the
+            // retained pointer's bytes before returning null.
+            assert_eq!(a.delete_key(&1u32.to_ne_bytes()), 0);
+            assert!(env.lookup(0, 1).is_null());
+            // SAFETY: as above.
+            assert_eq!(unsafe { old.read_unaligned() }, 77);
+            a.set(1, 99);
+
+            // The same entry gets its buffer back, with the current value.
+            assert_eq!(env.lookup(0, 1), old);
+            // SAFETY: as above.
+            assert_eq!(unsafe { old.read_unaligned() }, 99);
+        });
+        assert_eq!((a.get(1), b.get(2)), (Some(99), Some(22)));
+
+        // A run that needs more buffers than there are finds nothing, instead
+        // of taking one that the program can still write to.
+        with_map_helpers(true, &[a.clone()], |env| {
+            for key in 0..BPF_IRQ_LOOKUP_SLOTS as u32 {
+                assert!(!env.lookup(0, key).is_null());
+                assert_eq!(env.update(0, key, 50 + key, 0), 0);
+            }
+            assert!(env.lookup(0, 7).is_null());
+            assert!(!env.lookup(0, 0).is_null());
+        });
+        // The next run starts with all of them.
+        with_map_helpers(true, &[a.clone()], |env| {
+            assert!(!env.lookup(0, 7).is_null());
+        });
+        assert_eq!((a.get(0), a.get(7)), (Some(50), Some(17)));
     }
 
     fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
@@ -6163,6 +6549,100 @@ mod tests {
             insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
         ];
         assert!(verify_ebpf_program(&ptr_leak_jset, no_maps, None).is_err());
+    }
+
+    // Branch across the call so both layouts exercise instruction and EXIT fixups.
+    fn helper_program() -> VerifiedEbpfProgram {
+        mm::publish_heap_budgets();
+        let raw = [
+            insn(BPF_LDX | BPF_W | BPF_MEM, 0, 1, 0, 0),
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1, 0),
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_KTIME_GET_NS),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        verify_ebpf_program(&raw, |_| Err(SyscallError::EBADF), None).unwrap()
+    }
+
+    fn rel32(code: &[u8], end: usize) -> i32 {
+        i32::from_le_bytes(code[end - 4..end].try_into().unwrap())
+    }
+
+    fn helper_site(code: &[u8], call_len: usize) -> usize {
+        let je = code.windows(2).position(|w| w == [0x0f, 0x84]).unwrap();
+        let site = je + 6 + 3;
+        assert_eq!(&code[je + 6..site], &[0x4d, 0x89, 0xe1]); // mov r9,r12
+        assert_eq!(je + 6 + rel32(code, je + 6) as usize, site + call_len);
+        assert_eq!(code[site + call_len], 0xe9); // EXIT
+        site
+    }
+
+    #[test]
+    fn jit_near_helper_calls_exact_target() {
+        let prog = helper_program();
+        let target = helper_fn_address(BPF_FUNC_KTIME_GET_NS).unwrap();
+        let base = target - 4096;
+        let (code, sensitive) = jit_compile_x86_64_at(&prog, Some(base)).unwrap();
+        assert!(sensitive);
+        let code = code.as_slice();
+        let site = helper_site(code, 5);
+        assert_eq!(code[site], 0xe8);
+        let end = site + 5;
+        assert_eq!(
+            (base + end as u64).wrapping_add_signed(rel32(code, end) as i64),
+            target
+        );
+        assert!(!code.windows(2).any(|w| w == [0xff, 0xd0]));
+        assert_eq!(rel32(code, end + 5), 0); // EXIT directly precedes epilogue
+    }
+
+    #[test]
+    fn jit_far_helper_calls_rax_retpoline() {
+        let prog = helper_program();
+        let target = helper_fn_address(BPF_FUNC_KTIME_GET_NS).unwrap();
+        let base = target + (1 << 32);
+        let (code, _) = jit_compile_x86_64_at(&prog, Some(base)).unwrap();
+        let code = code.as_slice();
+        assert_eq!(code, jit_compile_x86_64(&prog).unwrap().as_slice());
+        let site = helper_site(code, 15);
+        assert_eq!(&code[site..site + 2], &[0x48, 0xb8]);
+        assert_eq!(&code[site + 2..site + 10], &target.to_le_bytes());
+        assert_eq!(code[site + 10], 0xe8);
+        let end = site + 15;
+        let thunk = end + rel32(code, end) as usize;
+        assert_eq!(thunk, end + 5);
+        // Exclude the address literal, which can contain arbitrary byte pairs.
+        assert!(!code[site + 10..thunk + 17].contains(&0xff));
+        assert_eq!(rel32(code, end + 5), 17); // EXIT skips the entire thunk
+        assert_eq!(&code[thunk..thunk + 5], &[0xe8, 7, 0, 0, 0]);
+        assert_eq!(
+            &code[thunk + 5..thunk + 12],
+            &[0xf3, 0x90, 0x0f, 0xae, 0xe8, 0xeb, 0xf9]
+        );
+        assert_eq!(
+            &code[thunk + 12..thunk + 17],
+            &[0x48, 0x89, 0x04, 0x24, 0xc3]
+        );
+    }
+
+    #[test]
+    fn jit_helper_rel32_limits() {
+        mm::publish_heap_budgets();
+        let base = mm::BPF_JIT_REGION_BASE;
+        let min = i64::from(i32::MIN);
+        let max = i64::from(i32::MAX);
+        for delta in [min - 1, min, max, max + 1] {
+            let mut e = X86Emitter::new();
+            e.call_helper(Some(base), (base + 5).wrapping_add_signed(delta))
+                .unwrap();
+            if (min..=max).contains(&delta) {
+                assert_eq!(e.len(), 5);
+                assert_eq!(e.buf.as_slice()[0], 0xe8);
+                assert_eq!(i64::from(rel32(e.buf.as_slice(), 5)), delta);
+            } else {
+                assert_eq!(e.len(), 15);
+                assert_eq!(e.thunk_fixups.as_slice(), &[11]);
+            }
+        }
     }
 
     #[test]
@@ -7365,5 +7845,203 @@ mod tests {
             translate_cbpf_to_ebpf(&dead_div_zero).err(),
             Some(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn cbpf_diamond_verifies_in_linear_time_and_memory() {
+        struct CurrentOwnerGuard;
+        impl Drop for CurrentOwnerGuard {
+            fn drop(&mut self) {
+                mm::heap_admission::set_current_owner(None);
+            }
+        }
+
+        fn cbpf(code: u16, jt: u8, jf: u8, k: u32) -> [u8; 8] {
+            let mut out = [0u8; 8];
+            out[0..2].copy_from_slice(&code.to_ne_bytes());
+            out[2] = jt;
+            out[3] = jf;
+            out[4..8].copy_from_slice(&k.to_ne_bytes());
+            out
+        }
+
+        mm::publish_heap_budgets();
+        let owner =
+            mm::heap_admission::HeapOwner::try_new_for_uid(44101).expect("cbpf test heap owner");
+        mm::heap_admission::set_current_owner(Some(Arc::clone(&owner)));
+        let _owner_guard = CurrentOwnerGuard;
+
+        // 64-stage classic BPF diamond: 2^64 control-flow paths under naive DFS,
+        // verified in O(n) time and O(n) admitted CoreProcess memory by `verify_socket_cbpf`.
+        const STAGES: usize = 64;
+        let mut diamond = Vec::with_capacity(1 + STAGES * 2 + 1);
+        diamond.push(cbpf(0x0020, 0, 0, 0)); // LD W [0]
+        for stage in 0..STAGES {
+            // If A == stage: fall through to ADD K 1; else skip ADD K 1.
+            diamond.push(cbpf(0x0015, 0, 1, stage as u32));
+            diamond.push(cbpf(0x0004, 0, 0, 1));
+        }
+        diamond.push(cbpf(0x0016, 0, 0, 0)); // RET A
+
+        let verified = verify_socket_cbpf(&diamond).expect("64-stage cBPF diamond verifies");
+        // Admitted memory for the verified program must be linear in instruction count.
+        let retained = owner.snapshot().used_bytes;
+        assert!(
+            retained > 0 && retained < 32 * 1024,
+            "expected linear CoreProcess footprint for 64-stage cBPF diamond, got {retained} bytes"
+        );
+
+        let mut env = BpfExecEnv::new(&[], 0, 1, 0);
+        let mut ctx_zero = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_zero[0..4].copy_from_slice(&16u32.to_ne_bytes());
+        ctx_zero[16..20].copy_from_slice(&0u32.to_be_bytes());
+        // Starting at 0 matches every stage 0..64 in sequence -> returns 64.
+        assert_eq!(
+            interpret_ebpf(&verified, &ctx_zero, &mut env),
+            STAGES as u64
+        );
+
+        let mut ctx_miss = ctx_zero;
+        ctx_miss[16..20].copy_from_slice(&999u32.to_be_bytes());
+        // Starting at 999 misses every stage -> returns 999 unchanged.
+        assert_eq!(interpret_ebpf(&verified, &ctx_miss, &mut env), 999);
+
+        drop(verified);
+        assert_eq!(
+            owner.snapshot().used_bytes,
+            0,
+            "dropping verified cBPF program must return CoreProcess charge to zero"
+        );
+
+        // Scratch memory (`BPF_ST` 0x0002) and out-of-range jumps remain rejected fail-closed.
+        let scratch_store = [cbpf(0x0002, 0, 0, 0), cbpf(0x0006, 0, 0, 1)];
+        assert_eq!(
+            verify_socket_cbpf(&scratch_store).err(),
+            Some(SyscallError::EINVAL)
+        );
+        let oob_jump = [cbpf(0x0015, 5, 0, 0), cbpf(0x0006, 0, 0, 1)];
+        assert_eq!(
+            verify_socket_cbpf(&oob_jump).err(),
+            Some(SyscallError::EINVAL)
+        );
+    }
+
+    #[test]
+    fn ebpf_verifier_accounts_frames_and_bounds_diamond_states() {
+        struct CurrentOwnerGuard;
+        impl Drop for CurrentOwnerGuard {
+            fn drop(&mut self) {
+                mm::heap_admission::set_current_owner(None);
+            }
+        }
+
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let owner =
+            mm::heap_admission::HeapOwner::try_new_for_uid(44102).expect("ebpf test heap owner");
+        mm::heap_admission::set_current_owner(Some(Arc::clone(&owner)));
+        let _owner_guard = CurrentOwnerGuard;
+
+        // 24-stage eBPF diamond where both branches leave registers identical at
+        // reconvergence: PC-indexed `visits` must deduplicate linearly instead of
+        // exploring 2^24 states and hitting `BPF_MAX_VERIFIER_STATES`.
+        const STAGES: usize = 24;
+        let mut prog = Vec::with_capacity(2 + STAGES * 2 + 1);
+        prog.push(insn(BPF_LDX | BPF_MEM | BPF_W, 2, 1, 0, 0)); // r2 = *(u32*)(ctx + 0)
+        prog.push(insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 7)); // r0 = 7
+        for _ in 0..STAGES {
+            // If r2 == 0, skip the redundant `r0 = 7`; both paths reconverge with r0 = 7.
+            prog.push(insn(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, 1, 0));
+            prog.push(insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 7));
+        }
+        prog.push(insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+
+        let verified = verify_ebpf_program(&prog, |_| Err(SyscallError::EBADF), None)
+            .expect("24-stage eBPF diamond must deduplicate linearly");
+        let mut env = BpfExecEnv::new(&[], 0, 1, 0);
+        let ctx = [0u8; BPF_STATIC_CTX_SIZE];
+        assert_eq!(interpret_ebpf(&verified, &ctx, &mut env), 7);
+        drop(verified);
+        assert_eq!(owner.snapshot().used_bytes, 0);
+
+        // Directly verify that `VerifierState` frames are admitted under `owner`
+        // (and released cleanly on drop).
+        let entry_state = VerifierState::entry().expect("verifier entry state");
+        let single_frame_bytes = owner.snapshot().used_bytes;
+        assert!(
+            single_frame_bytes >= core::mem::size_of::<CallFrame>(),
+            "VerifierState::entry must charge CallFrame backing, got {single_frame_bytes} bytes"
+        );
+        let cloned_state = entry_state.try_clone().expect("clone verifier state");
+        assert!(
+            owner.snapshot().used_bytes >= single_frame_bytes.saturating_mul(2),
+            "VerifierState::try_clone must charge cloned CallFrame backing"
+        );
+        drop((cloned_state, entry_state));
+        assert_eq!(owner.snapshot().used_bytes, 0);
+
+        // Leave calibrated headroom on `owner` that is large enough for Pass 1
+        // decode (`insns` + `is_imm64_second` + `subprog_starts`) and a tiny
+        // 2-instruction program to verify cleanly, but strictly smaller than
+        // the Pass 2 `visits` + `CallFrame` snapshots needed for the 51-insn
+        // diamond program (`prog`).
+        let headroom = single_frame_bytes
+            .saturating_mul(6)
+            .saturating_add(prog.len().saturating_mul(64));
+        let non_exec = mm::heap_admission::runtime_owner_non_exec_bytes();
+        assert!(
+            non_exec > headroom,
+            "owner non-exec budget ({non_exec}) must exceed calibrated headroom ({headroom})"
+        );
+        let fill = non_exec - headroom;
+        let p_part = (fill / 2).min(256 * 1024);
+        let r_part = (fill - p_part) / 2;
+        let c_part = fill - p_part - r_part;
+        let f_pipe = mm::heap_admission::try_reserve_owned(
+            mm::HeapClass::Pipe,
+            p_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("pipe filler");
+        let f_ram = mm::heap_admission::try_reserve_owned(
+            mm::HeapClass::RamFs,
+            r_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("ramfs filler");
+        let f_cov = mm::heap_admission::try_reserve_owned(
+            mm::HeapClass::Coverage,
+            c_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("coverage filler");
+
+        // 1) A tiny 2-instruction program still verifies cleanly inside `headroom`.
+        let tiny_prog = [
+            insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 7),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let tiny_verified = verify_ebpf_program(&tiny_prog, |_| Err(SyscallError::EBADF), None)
+            .expect("tiny program must succeed within calibrated headroom");
+        drop(tiny_verified);
+
+        // 2) A same-length program with an invalid register on its final slot
+        //    completes all Pass 1 allocations (`insns`/`is_imm64_second`/`subprog_starts`)
+        //    and fails with `EACCES` (not `ENOMEM`), proving Pass 1 fits in `headroom`.
+        let mut bad_reg_prog = prog.clone();
+        bad_reg_prog[prog.len() - 1] = insn(BPF_ALU64 | BPF_MOV | BPF_K, 15, 0, 0, 0);
+        assert_eq!(
+            verify_ebpf_program(&bad_reg_prog, |_| Err(SyscallError::EBADF), None).err(),
+            Some(SyscallError::EACCES)
+        );
+
+        // 3) The full 51-insn diamond program now fails with `ENOMEM` specifically
+        //    when Pass 2 allocates admitted verifier frames and `visits` state tables.
+        assert_eq!(
+            verify_ebpf_program(&prog, |_| Err(SyscallError::EBADF), None).err(),
+            Some(SyscallError::ENOMEM)
+        );
+        drop((f_pipe, f_ram, f_cov));
+        assert_eq!(owner.snapshot().used_bytes, 0);
     }
 }

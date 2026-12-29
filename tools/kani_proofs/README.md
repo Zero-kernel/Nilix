@@ -14,9 +14,12 @@ for Rust, on the kernel's real source, which `build.rs` reads at build time:
   store checks, and the interpreter's code for the same instructions. The match
   arms are lifted into functions of their own, with two edits: multiplication,
   division and remainder return arbitrary values, but the same value for the same
-  inputs; and loads and stores record the access instead of performing it.
+  inputs; and loads and stores record the access instead of performing it. The
+  helpers that take a pointer are used whole, with the environment in
+  `src/ebpf/call.rs`. They too record each access, and leave buffers unfilled.
 
-Each edit must match exactly once, so a change to these seams stops the build.
+Each edit must match a fixed number of times, so most changes to these seams stop
+the build. So does a new eBPF helper, which needs cases of its own.
 
 ```
 cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
@@ -93,6 +96,10 @@ values, immediates and offsets.
 | `stack_reads_need_written_bytes` | A stack read is accepted only if every byte was written before |
 | `loads_stay_inside_the_object`, `stores_stay_inside_the_object`, `register_stores_stay_inside_the_object` | Each accepted load or store touches only the object its pointer refers to, for every offset and object address; loads read only written stack bytes, and stores never reach the context or a read-only map |
 | `unsafe_accesses_are_refused` | A base that is a number, may be null, or is not a data pointer is refused; so is loading into the frame pointer or storing a pointer |
+| `helper_calls_are_safe` | Through the program's pointers, a helper reads only written stack bytes and the program's own objects, and never writes to the context or a read-only map. The exception is the source of `probe_read`, which may be any address and needs permission. What a helper returns is what the verifier claims; a submitted or discarded record is ended once and cannot be used again |
+| `map_sizes_are_safe`, `large_keys_are_not_found_in_interrupts` | The map helpers stay inside their own buffers for keys of up to 256 and values of up to 4096 bytes |
+| `wrong_arguments_are_refused` | A helper call with a pointer, number or uninitialized register in the wrong place is refused |
+| `other_ids_are_refused` | A call with an id that is not a helper is refused |
 
 ## What is not proven
 
@@ -111,11 +118,21 @@ the capability, seccomp or eBPF code, or Nilix, is secure.
   leaves out multiplication, division and remainder.
 - **The limit of 65535 slots.** Growth just below it takes a path that no rule
   reaches.
-- **eBPF.** The rules cover one instruction at a time. Not covered: helper calls,
-  how long a map value or ring buffer record stays valid, subprograms, loops,
+- **eBPF.** The rules cover one instruction at a time. Not covered: how
+  long a map value stays valid, subprograms, loops (`bpf_loop` included),
   whether the verifier visits every path, and the native code compiler. The
   interpreter is the reference, so a difference between it and the compiled code
   is not found. Loads and stores are proven with a call stack of two frames.
+- **eBPF helper calls.** Each proof makes one call at the start of a program. A
+  record to submit or discard exists by then, but no earlier lookup, so the reuse
+  of lookup buffers is not covered. Stack ranges have up to 16 bytes, or more
+  than 512, which must be refused. The maps are stand-ins that answer anything,
+  and are what the verifier claims: resolving a map is not covered. The values
+  returned by `redirect`, `redirect_map` and the helpers for time, random numbers
+  and identity are not checked. For a wrong argument, the right ones next to it
+  have fixed sizes and places.
+- **Other eBPF instructions.** Loading a map or a constant (`LD_IMM64`), `EXIT`
+  and the unconditional jump are not covered.
 - **eBPF jumps.** They are checked with two registers in each of two call frames,
   because the code treats all registers alike. Refusing a program because
   memory runs out is not modelled.

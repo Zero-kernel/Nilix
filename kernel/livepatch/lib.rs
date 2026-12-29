@@ -79,7 +79,7 @@ pub const SYS_KPATCH_LOAD: u64 = 509;
 pub const SYS_KPATCH_ENABLE: u64 = 510;
 pub const SYS_KPATCH_DISABLE: u64 = 511;
 pub const SYS_KPATCH_UNLOAD: u64 = 512;
-/// Enable all loaded patches in topological dependency order.
+/// Enable eligible patches in topological dependency order.
 pub const SYS_KPATCH_ENABLE_ALL: u64 = 514;
 /// Disable all enabled patches in reverse topological dependency order.
 pub const SYS_KPATCH_DISABLE_ALL: u64 = 515;
@@ -278,12 +278,29 @@ static KERNEL_OPS: Once<&'static dyn KernelOps> = Once::new();
 // Build-time provisioned ECDSA P-256 trust root keys and kernel build ID.
 include!(concat!(env!("OUT_DIR"), "/trusted_p256_keys.rs"));
 
-/// Live patching is enabled automatically once production P-256 trust keys are
-/// provisioned at build time (`NILIX_LIVEPATCH_PUBKEYS_FILE`) and kernel hooks
-/// are registered via [`init`]. Unprovisioned builds stay strictly fail-closed.
-pub const SUPPORTED: bool = PROVISIONED_TRUST_KEYS;
+const fn build_id_is_non_zero(id: &[u8; 32]) -> bool {
+    let mut i = 0;
+    while i < id.len() {
+        if id[i] != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const _: () = assert!(
+    !PROVISIONED_TRUST_KEYS || build_id_is_non_zero(&KERNEL_BUILD_ID),
+    "livepatch: PROVISIONED_TRUST_KEYS requires a non-zero KERNEL_BUILD_ID"
+);
+
+/// Live patching is enabled automatically once production P-256 trust keys AND
+/// a non-zero kernel build ID are provisioned at build time
+/// (`NILIX_LIVEPATCH_PUBKEYS_FILE` + `NILIX_LIVEPATCH_BUILD_ID`) and kernel
+/// hooks are registered via [`init`]. Unprovisioned builds stay strictly fail-closed.
+pub const SUPPORTED: bool = PROVISIONED_TRUST_KEYS && build_id_is_non_zero(&KERNEL_BUILD_ID);
 pub const UNSUPPORTED_REASON: &str =
-    "production P-256 trust keys are not provisioned (set NILIX_LIVEPATCH_PUBKEYS_FILE at build time)";
+    "production P-256 trust keys and build ID are not provisioned (set NILIX_LIVEPATCH_PUBKEYS_FILE and NILIX_LIVEPATCH_BUILD_ID at build time)";
 
 /// Number of non-zero trusted P-256 public keys embedded in `.rodata`.
 pub fn trusted_key_count() -> usize {
@@ -295,7 +312,7 @@ pub fn trusted_key_count() -> usize {
 
 /// Initialize the livepatch module and install kernel hooks.
 pub fn init(ops: &'static dyn KernelOps) -> Result<(), Errno> {
-    if !SUPPORTED || has_placeholder_keys() {
+    if !SUPPORTED || has_placeholder_keys() || !build_id_is_non_zero(&KERNEL_BUILD_ID) {
         return Err(Errno::ENOSYS);
     }
     if !ecdsa_p256::run_kat_if_needed() {
@@ -358,6 +375,10 @@ pub fn has_placeholder_keys() -> bool {
 
 #[inline]
 fn ops() -> Result<&'static dyn KernelOps, Errno> {
+    #[cfg(test)]
+    if tests::HOSTED_TABLE.get().is_some() {
+        return Ok(&tests::HostedOps);
+    }
     if !SUPPORTED {
         return Err(Errno::ENOSYS);
     }
@@ -848,12 +869,20 @@ fn init_patch_table() -> &'static [PatchSlot] {
 
 #[inline]
 fn patch_table() -> &'static [PatchSlot] {
+    #[cfg(test)]
+    if let Some(table) = tests::HOSTED_TABLE.get() {
+        return table;
+    }
     PATCH_TABLE.call_once(init_patch_table);
     PATCH_TABLE.get().copied().unwrap_or(&[])
 }
 
 #[inline]
 fn patch_table_get() -> Option<&'static [PatchSlot]> {
+    #[cfg(test)]
+    if let Some(table) = tests::HOSTED_TABLE.get() {
+        return Some(table);
+    }
     PATCH_TABLE.get().copied()
 }
 
@@ -874,9 +903,7 @@ fn find_slot_index_by_id_locked(
 
 /// Query current state for a loaded patch id.
 pub fn patch_state(id: u64) -> Option<PatchState> {
-    if !SUPPORTED {
-        return None;
-    }
+    ops().ok()?;
     let table = patch_table();
     let _guard = PATCH_REG_LOCK.lock();
     find_slot_index_by_id_locked(table, id)
@@ -887,62 +914,89 @@ pub fn patch_state(id: u64) -> Option<PatchState> {
 // Dependency enforcement
 // ============================================================================
 
-/// Verify that all dependencies of the patch at `slot_index` are currently `Enabled`.
-///
-/// Returns `ENOENT` if a required dependency UID is not loaded at all,
-/// or `EBUSY` if a dependency is loaded but not in `Enabled` state.
-///
-/// Caller MUST hold `PATCH_REG_LOCK`.
-fn check_dependencies_locked(table: &'static [PatchSlot], slot_index: usize) -> Result<(), Errno> {
+/// Check prerequisites under PATCH_REG_LOCK. Batch preflight runs before the
+/// prerequisites are enabled. An epoch advance also requires the entire chain
+/// to be re-signed at or above the new floor so it can be enabled again.
+fn check_dependencies_locked(
+    table: &[PatchSlot],
+    slot_index: usize,
+    new_floor: Option<u64>,
+    require_enabled: bool,
+) -> Result<(), Errno> {
     let meta_table = PATCH_META_TABLE.lock();
-
-    let meta = match meta_table.get(slot_index).copied().flatten() {
-        Some(m) => m,
-        None => return Err(Errno::EINVAL),
-    };
-
-    let dep_count = meta.dep_count as usize;
-    if dep_count == 0 {
-        return Ok(());
-    }
-
-    for dep_uid in meta.deps.iter().take(dep_count) {
-        let mut found = false;
-        let mut enabled = false;
-
-        for (other_idx, other_slot) in table.iter().enumerate() {
-            if other_idx == slot_index {
-                continue;
+    // Bound the walk by MAX_PATCHES even for shared prerequisites or cycles.
+    let mut seen = [false; MAX_PATCHES];
+    let mut pending = [0usize; MAX_PATCHES];
+    seen[slot_index] = true;
+    pending[0] = slot_index;
+    let mut len = 1;
+    while len != 0 {
+        len -= 1;
+        let meta = meta_table[pending[len]].as_ref().ok_or(Errno::EINVAL)?;
+        for uid in meta.deps.iter().take(meta.dep_count as usize) {
+            let idx = meta_table
+                .iter()
+                .position(|entry| entry.as_ref().is_some_and(|m| ct_eq(&m.patch_uid, uid)))
+                .ok_or(Errno::ENOENT)?;
+            let dep = &table[idx];
+            let state = PatchState::from_u8(dep.state.load(Ordering::Acquire));
+            if matches!(state, PatchState::Empty | PatchState::Retired) {
+                return Err(Errno::ENOENT);
             }
-            let st = PatchState::from_u8(other_slot.state.load(Ordering::Acquire));
-            if matches!(st, PatchState::Empty | PatchState::Retired) {
-                continue;
+            if require_enabled && state != PatchState::Enabled {
+                return Err(Errno::EBUSY);
             }
-            // SAFETY: PATCH_REG_LOCK is held.
-            let other_meta = match meta_table.get(other_idx).copied().flatten() {
-                Some(m) => m,
-                None => continue,
-            };
-            if ct_eq(&other_meta.patch_uid, dep_uid) {
-                found = true;
-                if st == PatchState::Enabled {
-                    enabled = true;
+            if let Some(floor) = new_floor {
+                if dep.patch_epoch.load(Ordering::Acquire) < floor {
+                    return Err(Errno::EINVAL);
                 }
-                break;
+                if !seen[idx] {
+                    seen[idx] = true;
+                    pending[len] = idx;
+                    len += 1;
+                }
             }
         }
-
-        if !found {
-            return Err(Errno::ENOENT);
-        }
-        if !enabled {
-            return Err(Errno::EBUSY);
-        }
     }
-
     Ok(())
 }
 
+/// Verify that advancing the anti-rollback floor to `new_floor` does not strand
+/// `candidate_slot` or any active/planned patch whose own epoch is `>= new_floor`
+/// by leaving a direct or transitive prerequisite below `new_floor`.
+///
+/// Caller MUST hold `PATCH_REG_LOCK`.
+fn check_epoch_advance_closure_locked(
+    table: &[PatchSlot],
+    candidate_slot: usize,
+    new_floor: u64,
+    require_candidate_enabled: bool,
+    batch_ids: Option<&[u64]>,
+) -> Result<(), Errno> {
+    check_dependencies_locked(
+        table,
+        candidate_slot,
+        Some(new_floor),
+        require_candidate_enabled,
+    )?;
+    for (idx, slot) in table.iter().enumerate() {
+        if idx == candidate_slot {
+            continue;
+        }
+        let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
+        let in_scope = matches!(st, PatchState::Enabled | PatchState::Enabling)
+            || batch_ids.is_some_and(|ids| {
+                !matches!(
+                    st,
+                    PatchState::Empty | PatchState::Retired | PatchState::Failed
+                ) && ids.contains(&slot.id.load(Ordering::Acquire))
+            });
+        if in_scope && slot.patch_epoch.load(Ordering::Acquire) >= new_floor {
+            check_dependencies_locked(table, idx, Some(new_floor), false)?;
+        }
+    }
+    Ok(())
+}
 /// Verify that no active (`Enabled`/`Enabling`/`Disabling`) patch depends on
 /// `slot_index` in the given tables.
 fn check_no_dependents_in_tables(
@@ -1009,16 +1063,24 @@ struct PatchTopoNode {
     advance_epoch: bool,
 }
 
-/// Collect all non-empty patch slots into a list of [`PatchTopoNode`] entries.
+/// Only active patches participate in disable ordering. Inactive patches may
+/// legitimately reference prerequisites that have already been unloaded.
 ///
-/// Requires `PATCH_REG_LOCK` to be held by the caller.
-/// Returns `EBUSY` if any slot is in a transitional state.
-fn collect_patch_nodes(table: &'static [PatchSlot]) -> Result<Vec<PatchTopoNode>, Errno> {
+/// Take the snapshot under `PATCH_REG_LOCK`, then release it before sorting
+/// and logging. The caller holds `EPOCH_TX_LOCK` to prevent unload and reuse.
+fn collect_patch_nodes(
+    table: &[PatchSlot],
+    enabled_only: bool,
+) -> Result<Vec<PatchTopoNode>, Errno> {
+    let _reg = PATCH_REG_LOCK.lock();
     let meta_table = PATCH_META_TABLE.lock();
     let mut nodes = Vec::new();
+    nodes
+        .try_reserve_exact(table.len().min(MAX_PATCHES))
+        .map_err(|_| Errno::ENOMEM)?;
     for (slot_index, slot) in table.iter().enumerate() {
         let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
-        if st == PatchState::Empty {
+        if st == PatchState::Empty || (enabled_only && st != PatchState::Enabled) {
             continue;
         }
         if matches!(
@@ -1049,30 +1111,41 @@ fn collect_patch_nodes(table: &'static [PatchSlot]) -> Result<Vec<PatchTopoNode>
     Ok(nodes)
 }
 
-/// Pure Kahn topological sort prioritizing epoch-compatible enable order among
+/// Kahn topological sort prioritizing epoch-compatible enable order among
 /// ready nodes:
 /// 1. Already-enabled patches (no-op that may unlock dependents),
 /// 2. Non-advancing patches (never raise `MIN_PATCH_EPOCH`),
 /// 3. Advancing patches ordered by lowest `patch_epoch` first.
-fn topo_sort_nodes(nodes: &[PatchTopoNode]) -> Result<Vec<u64>, Errno> {
+fn topo_sort_nodes(nodes: &[PatchTopoNode]) -> Result<Vec<&PatchTopoNode>, Errno> {
     let n = nodes.len();
     if n == 0 {
         return Ok(Vec::new());
     }
+    if n > MAX_PATCHES {
+        return Err(Errno::EINVAL);
+    }
 
-    // Build adjacency: for each node, compute in-degree and dependents list.
-    let mut indegree = vec![0u16; n];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    // Fixed-size stack adjacency structures bounded by MAX_PATCHES (= 64) so
+    // sorting never performs infallible heap allocations mid-batch.
+    let mut unresolved = [false; MAX_PATCHES];
+    let mut indegree = [0u16; MAX_PATCHES];
+    let mut dependents = [0u64; MAX_PATCHES];
 
     for (i, node) in nodes.iter().enumerate() {
         let dep_count = node.meta.dep_count as usize;
         for dep_uid in node.meta.deps.iter().take(dep_count) {
-            let dep_idx = nodes
+            let Some(dep_idx) = nodes
                 .iter()
                 .position(|other| ct_eq(&other.meta.patch_uid, dep_uid))
-                .ok_or(Errno::ENOENT)?;
-            dependents[dep_idx].push(i);
-            indegree[i] = indegree[i].checked_add(1).ok_or(Errno::EINVAL)?;
+            else {
+                unresolved[i] = true;
+                continue;
+            };
+            let bit = 1u64 << i;
+            if (dependents[dep_idx] & bit) == 0 {
+                dependents[dep_idx] |= bit;
+                indegree[i] = indegree[i].checked_add(1).ok_or(Errno::EINVAL)?;
+            }
         }
     }
 
@@ -1088,8 +1161,9 @@ fn topo_sort_nodes(nodes: &[PatchTopoNode]) -> Result<Vec<u64>, Errno> {
     };
 
     // Kahn's algorithm: repeatedly pick the highest-priority zero-indegree node.
-    let mut processed = vec![false; n];
-    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut processed = [false; MAX_PATCHES];
+    let mut order = Vec::new();
+    order.try_reserve_exact(n).map_err(|_| Errno::ENOMEM)?;
 
     for _ in 0..n {
         let next = (0..n)
@@ -1097,35 +1171,33 @@ fn topo_sort_nodes(nodes: &[PatchTopoNode]) -> Result<Vec<u64>, Errno> {
             .min_by_key(|&i| priority_key(i));
         let i = next.ok_or(Errno::EINVAL)?; // Cycle detected
         processed[i] = true;
-        order.push(i);
-        for &child in dependents[i].iter() {
+        // Propagate missing UIDs to all descendants without masking cycles.
+        if unresolved[i] {
+            if nodes[i].is_enabled {
+                return Err(Errno::ENOENT);
+            }
+            klog!(
+                Warn,
+                "livepatch: skipping id={} (missing dependency)",
+                nodes[i].id
+            );
+        } else {
+            order.push(&nodes[i]);
+        }
+        let mut mask = dependents[i];
+        while mask != 0 {
+            let child = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            unresolved[child] |= unresolved[i];
             indegree[child] = indegree[child].saturating_sub(1);
         }
     }
 
-    let ids: Vec<u64> = order.iter().map(|&idx| nodes[idx].id).collect();
-    Ok(ids)
+    Ok(order)
 }
 
-/// Build an epoch-compatible topological order of all non-empty patches by UID
-/// dependency.
-///
-/// Uses Kahn's algorithm.  Returns patch IDs in dependency-first order
-/// (roots first, leaves last), selecting already-enabled and non-advancing
-/// ready patches before advancing patches (lowest advancing epoch first).
-///
-/// - Returns `ENOENT` if a dependency UID is not loaded.
-/// - Returns `EINVAL` on dependency cycle.
-/// - Returns `EBUSY` if any patch is in a transitional state.
-fn topo_sort_patch_ids() -> Result<Vec<u64>, Errno> {
-    let table = patch_table();
-    let _guard = PATCH_REG_LOCK.lock();
-
-    let nodes = collect_patch_nodes(table)?;
-    topo_sort_nodes(&nodes)
-}
-
-/// Enable all loaded patches in topological dependency order.
+/// Enable eligible patches in dependency order. Skip unresolved chains and
+/// unrelated patches below the epoch floor.
 ///
 /// Patches that are already `Enabled` are skipped.  On failure, all patches
 /// enabled by this batch are rolled back (disabled) in reverse order.
@@ -1170,47 +1242,90 @@ fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
     // patch in the batch succeeds.
     let _epoch_tx = EPOCH_TX_LOCK.lock();
 
-    let order = topo_sort_patch_ids()?;
-
     // Preflight state, LSM authorization, and sequential anti-rollback floor
     // in topological order before mutating any kernel text or advancing
-    // `MIN_PATCH_EPOCH`.
-    let mut to_enable: Vec<u64> = Vec::new();
+    // `MIN_PATCH_EPOCH`. Fixed-capacity stack arrays guarantee zero heap
+    // allocation during mutation and rollback.
+    let mut to_enable = [0u64; MAX_PATCHES];
+    let mut to_enable_len = 0usize;
     let initial_floor = MIN_PATCH_EPOCH.load(Ordering::Acquire);
     {
+        let nodes = collect_patch_nodes(table, false)?;
+        let order = topo_sort_nodes(&nodes)?;
+        // Propagate prerequisite requirements backward from eligible nodes
+        // (`is_enabled || patch_epoch >= initial_floor`) so wholly stale chains
+        // are skipped while stale prerequisites of eligible patches still fail.
+        let mut needed = [false; MAX_PATCHES];
+        for pos in (0..order.len()).rev() {
+            let node = order[pos];
+            if needed[pos] || node.is_enabled || node.patch_epoch >= initial_floor {
+                needed[pos] = true;
+                for dep_uid in node.meta.deps.iter().take(node.meta.dep_count as usize) {
+                    if let Some(dep_pos) = order[..pos]
+                        .iter()
+                        .position(|other| ct_eq(&other.meta.patch_uid, dep_uid))
+                    {
+                        needed[dep_pos] = true;
+                    }
+                }
+            }
+        }
         let _reg = PATCH_REG_LOCK.lock();
         let mut projected_floor = initial_floor;
-        for &id in order.iter() {
-            let Some((_, slot)) = find_slot_index_by_id_locked(table, id) else {
-                return Err(Errno::ENOENT);
-            };
-            let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
-            if st == PatchState::Enabled {
+        let mut advancing_slots = [0usize; MAX_PATCHES];
+        let mut advancing_floors = [0u64; MAX_PATCHES];
+        let mut advancing_len = 0usize;
+        for (pos, node) in order.iter().enumerate() {
+            if node.is_enabled {
                 continue;
             }
-            if !matches!(st, PatchState::Registered | PatchState::Disabled) {
-                return Err(Errno::EBUSY);
+            if node.patch_epoch < projected_floor && !needed[pos] {
+                continue;
             }
-            let ep = slot.patch_epoch.load(Ordering::Acquire);
-            let advance = slot.advance_epoch.load(Ordering::Acquire) != 0;
-            step_projected_epoch_floor(&mut projected_floor, ep, advance)?;
-            to_enable.push(id);
+            if node.advance_epoch {
+                let (index, _) =
+                    find_slot_index_by_id_locked(table, node.id).ok_or(Errno::ENOENT)?;
+                let target_floor = projected_floor.max(node.patch_epoch);
+                check_dependencies_locked(table, index, Some(target_floor), false)?;
+                advancing_slots[advancing_len] = index;
+                advancing_floors[advancing_len] = target_floor;
+                advancing_len += 1;
+            } else if projected_floor > 0 {
+                let (index, _) =
+                    find_slot_index_by_id_locked(table, node.id).ok_or(Errno::ENOENT)?;
+                check_dependencies_locked(table, index, Some(projected_floor), false)?;
+            }
+            step_projected_epoch_floor(&mut projected_floor, node.patch_epoch, node.advance_epoch)?;
+            to_enable[to_enable_len] = node.id;
+            to_enable_len += 1;
+        }
+        // Verify that any epoch advance in this batch does not strand any
+        // already-enabled or batch-planned patch whose own epoch meets the new floor.
+        for i in 0..advancing_len {
+            check_epoch_advance_closure_locked(
+                table,
+                advancing_slots[i],
+                advancing_floors[i],
+                false,
+                Some(&to_enable[..to_enable_len]),
+            )?;
         }
     }
-    for &id in to_enable.iter() {
+    for &id in &to_enable[..to_enable_len] {
         ops.check_lsm_kpatch_enable(id)?;
     }
 
-    let mut enabled_by_batch: Vec<u64> = Vec::new();
+    let mut enabled_by_batch = [0u64; MAX_PATCHES];
+    let mut enabled_len = 0usize;
     let mut batch_floor = initial_floor;
 
-    for &id in to_enable.iter() {
+    for &id in &to_enable[..to_enable_len] {
         // Recheck state — another thread could have changed it.
         let st = match patch_state(id) {
             Some(s) => s,
             None => {
                 // Patch disappeared (unloaded concurrently); rollback and fail.
-                rollback_batch(&enabled_by_batch);
+                rollback_batch(&enabled_by_batch[..enabled_len], table);
                 return Err(Errno::ENOENT);
             }
         };
@@ -1220,21 +1335,22 @@ fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
         }
         if !matches!(st, PatchState::Registered | PatchState::Disabled) {
             // Not in an enable-able state — rollback and fail.
-            rollback_batch(&enabled_by_batch);
+            rollback_batch(&enabled_by_batch[..enabled_len], table);
             return Err(Errno::EBUSY);
         }
 
         if let Err(e) = ops.check_lsm_kpatch_enable(id) {
-            rollback_batch(&enabled_by_batch);
+            rollback_batch(&enabled_by_batch[..enabled_len], table);
             return Err(e);
         }
         if let Err(e) =
             kpatch_enable_inner(id, EnableEpochPolicy::DeferredInBatch(&mut batch_floor))
         {
-            rollback_batch(&enabled_by_batch);
+            rollback_batch(&enabled_by_batch[..enabled_len], table);
             return Err(e);
         }
-        enabled_by_batch.push(id);
+        enabled_by_batch[enabled_len] = id;
+        enabled_len += 1;
     }
 
     // All patches in the batch are enabled; atomically publish the deferred
@@ -1264,7 +1380,7 @@ pub fn sys_kpatch_disable_all() -> i64 {
 
 fn do_sys_kpatch_disable_all() -> Result<(), Errno> {
     let ops = ops()?;
-    let _ = patch_table();
+    let table = patch_table();
 
     if !ops.is_privileged() {
         return Err(Errno::EPERM);
@@ -1274,31 +1390,33 @@ fn do_sys_kpatch_disable_all() -> Result<(), Errno> {
     // transitions from before the snapshot through completion or rollback.
     let _epoch_tx = EPOCH_TX_LOCK.lock();
 
-    let order = topo_sort_patch_ids()?;
+    let mut to_disable = [0u64; MAX_PATCHES];
+    let mut to_disable_len = 0usize;
+    {
+        let nodes = collect_patch_nodes(table, true)?;
+        let order = topo_sort_nodes(&nodes)?;
+        for node in order.into_iter().rev() {
+            to_disable[to_disable_len] = node.id;
+            to_disable_len += 1;
+        }
+    }
 
     // Preflight every currently enabled patch's LSM authorization before
     // modifying any kernel text so an LSM denial on a root patch never
     // leaves leaf patches disabled.
-    let mut to_disable: Vec<u64> = Vec::new();
-    for &id in order.iter().rev() {
-        let Some(st) = patch_state(id) else {
-            return Err(Errno::ENOENT);
-        };
-        if st != PatchState::Enabled {
-            continue;
-        }
+    for &id in &to_disable[..to_disable_len] {
         ops.check_lsm_kpatch_disable(id)?;
-        to_disable.push(id);
     }
 
-    let mut disabled_by_batch: Vec<u64> = Vec::new();
+    let mut disabled_by_batch = [0u64; MAX_PATCHES];
+    let mut disabled_len = 0usize;
 
     // Disable in reverse topological order (leaves first, roots last).
-    for &id in to_disable.iter() {
+    for &id in &to_disable[..to_disable_len] {
         let st = match patch_state(id) {
             Some(s) => s,
             None => {
-                reenable_batch(&disabled_by_batch);
+                reenable_batch(&disabled_by_batch[..disabled_len]);
                 return Err(Errno::ENOENT);
             }
         };
@@ -1308,14 +1426,15 @@ fn do_sys_kpatch_disable_all() -> Result<(), Errno> {
         }
 
         if let Err(e) = ops.check_lsm_kpatch_disable(id) {
-            reenable_batch(&disabled_by_batch);
+            reenable_batch(&disabled_by_batch[..disabled_len]);
             return Err(e);
         }
         if let Err(e) = kpatch_disable_inner(id) {
-            reenable_batch(&disabled_by_batch);
+            reenable_batch(&disabled_by_batch[..disabled_len]);
             return Err(e);
         }
-        disabled_by_batch.push(id);
+        disabled_by_batch[disabled_len] = id;
+        disabled_len += 1;
     }
 
     Ok(())
@@ -1323,10 +1442,35 @@ fn do_sys_kpatch_disable_all() -> Result<(), Errno> {
 
 /// Rollback helper: disable patches enabled by a failed enable-all batch.
 ///
+/// If an advancing patch fails to disable and remains `Enabled`, reconciles
+/// `MIN_PATCH_EPOCH` with its epoch so the global floor never lags behind an
+/// active advancing patch.
+///
 /// Caller must already hold `EPOCH_TX_LOCK`.
-fn rollback_batch(enabled_ids: &[u64]) {
+fn rollback_batch(enabled_ids: &[u64], table: &'static [PatchSlot]) {
+    let mut surviving_floor = 0u64;
     for &id in enabled_ids.iter().rev() {
-        let _ = kpatch_disable_inner(id);
+        if let Err(err) = kpatch_disable_inner(id) {
+            klog!(
+                Error,
+                "livepatch: batch enable rollback failed for id={} err={:?}",
+                id,
+                err
+            );
+            let _reg = PATCH_REG_LOCK.lock();
+            if let Some((_, slot)) = find_slot_index_by_id_locked(table, id) {
+                let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
+                if st == PatchState::Enabled && slot.advance_epoch.load(Ordering::Acquire) != 0 {
+                    surviving_floor = surviving_floor.max(slot.patch_epoch.load(Ordering::Acquire));
+                }
+            }
+        }
+    }
+    if surviving_floor > MIN_PATCH_EPOCH.load(Ordering::Acquire) {
+        let _text_guard = TEXT_PATCH_LOCK.lock();
+        let _ = MIN_PATCH_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some(cur.max(surviving_floor))
+        });
     }
 }
 
@@ -1337,7 +1481,14 @@ fn rollback_batch(enabled_ids: &[u64]) {
 /// an earlier patch's epoch.
 fn reenable_batch(disabled_ids: &[u64]) {
     for &id in disabled_ids.iter().rev() {
-        let _ = kpatch_enable_inner(id, EnableEpochPolicy::DisableRollback);
+        if let Err(err) = kpatch_enable_inner(id, EnableEpochPolicy::DisableRollback) {
+            klog!(
+                Error,
+                "livepatch: batch disable rollback re-enable failed for id={} err={:?}",
+                id,
+                err
+            );
+        }
     }
 }
 
@@ -1518,6 +1669,12 @@ fn verify_patch_authenticity_with_keys(
     img: &PatchImage<'_>,
     trusted_keys: &[[u8; 65]],
 ) -> Result<(), Errno> {
+    // SECURITY (FIPS fail-closed): Refuse livepatch verification whenever
+    // FIPS policy disallows SHA-256 or ECDSA P-256 (e.g. FipsState::Failed).
+    if !crypto::fips::is_sha256_permitted() || !crypto::fips::is_ecdsa_p256_permitted() {
+        return Err(Errno::ENOSYS);
+    }
+
     // SECURITY: Fail-closed if all trusted public keys are all-zero placeholders.
     if trusted_keys.iter().all(|k| k.iter().all(|&b| b == 0)) {
         return Err(Errno::ENOSYS);
@@ -1552,6 +1709,9 @@ fn verify_patch_authenticity_with_keys(
 /// Insecure development-only verifier. Never enable in production.
 #[cfg(feature = "insecure-ecdsa-stub")]
 fn verify_patch_authenticity(img: &PatchImage<'_>) -> Result<(), Errno> {
+    if !crypto::fips::is_sha256_permitted() || !crypto::fips::is_ecdsa_p256_permitted() {
+        return Err(Errno::ENOSYS);
+    }
     // Refuse to run with an unconfigured (all-zero) public key.
     if TRUSTED_P256_PUBKEYS_UNCOMPRESSED
         .iter()
@@ -1620,17 +1780,17 @@ fn validate_build_and_epoch(
     expected_build_id: &[u8; 32],
     min_epoch: u64,
 ) -> Result<(), Errno> {
-    let kernel_has_build_id = !expected_build_id.iter().all(|&b| b == 0);
-    if !hdr.is_v3 {
-        // Prevent downgrading from build-bound or epoch-enforced kernels via legacy ZLP2.
-        if kernel_has_build_id || min_epoch > 0 {
-            return Err(Errno::EINVAL);
-        }
-        return Ok(());
+    // Fail closed: livepatch targets raw kernel text offsets/addresses, so
+    // every loaded patch must be a ZLP3 image bound to a non-zero build ID
+    // matching this exact kernel image. All-zero never means "skip check".
+    if !build_id_is_non_zero(expected_build_id) {
+        return Err(Errno::EINVAL);
     }
-    let patch_has_build_id = !hdr.kernel_build_id.iter().all(|&b| b == 0);
-    if (kernel_has_build_id || patch_has_build_id)
-        && !ct_eq(&hdr.kernel_build_id, expected_build_id)
+    if !hdr.is_v3 {
+        return Err(Errno::EINVAL);
+    }
+    if !build_id_is_non_zero(&hdr.kernel_build_id)
+        || !ct_eq(&hdr.kernel_build_id, expected_build_id)
     {
         return Err(Errno::EINVAL);
     }
@@ -1918,6 +2078,8 @@ enum EnableEpochPolicy<'a> {
 ///
 /// Before enabling, verifies all declared dependencies are in `Enabled` state.
 /// Returns `ENOENT` if a dependency UID is not loaded, `EBUSY` if not yet enabled.
+/// An advancing patch returns `EINVAL` if any direct or transitive prerequisite
+/// needs to be re-signed at the new epoch.
 pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
     let _ = ops()?;
     let _epoch_tx = EPOCH_TX_LOCK.lock();
@@ -1937,7 +2099,30 @@ fn kpatch_enable_inner(id: u64, epoch_policy: EnableEpochPolicy<'_>) -> Result<(
         let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
         match st {
             PatchState::Registered | PatchState::Disabled => {
-                check_dependencies_locked(table, slot_index)?;
+                if matches!(epoch_policy, EnableEpochPolicy::DisableRollback) {
+                    check_dependencies_locked(table, slot_index, None, true)?;
+                } else {
+                    let current_floor = match &epoch_policy {
+                        EnableEpochPolicy::Immediate => MIN_PATCH_EPOCH.load(Ordering::Acquire),
+                        EnableEpochPolicy::DeferredInBatch(floor) => **floor,
+                        EnableEpochPolicy::DisableRollback => 0,
+                    };
+                    if slot.advance_epoch.load(Ordering::Acquire) != 0 {
+                        let target_floor =
+                            current_floor.max(slot.patch_epoch.load(Ordering::Acquire));
+                        check_epoch_advance_closure_locked(
+                            table,
+                            slot_index,
+                            target_floor,
+                            true,
+                            None,
+                        )?;
+                    } else if current_floor > 0 {
+                        check_dependencies_locked(table, slot_index, Some(current_floor), true)?;
+                    } else {
+                        check_dependencies_locked(table, slot_index, None, true)?;
+                    }
+                }
                 if slot
                     .state
                     .compare_exchange(
@@ -2687,6 +2872,10 @@ static text_end: u8 = 0;
 
 #[inline]
 fn kernel_text_bounds() -> (usize, usize) {
+    #[cfg(test)]
+    if tests::HOSTED_TABLE.get().is_some() {
+        return (tests::TEXT_BASE, tests::TEXT_BASE + MAX_PATCHES);
+    }
     let start = core::ptr::addr_of!(text_start) as usize;
     let end = core::ptr::addr_of!(text_end) as usize;
     (start, end)
@@ -2695,6 +2884,313 @@ fn kernel_text_bounds() -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    extern crate std;
+
+    // Keep the mock local to the calling thread so the unprovisioned syscall
+    // test still observes the real, uninitialized KERNEL_OPS and PATCH_TABLE.
+    std::thread_local! {
+        pub(super) static HOSTED_TABLE: core::cell::Cell<Option<&'static [PatchSlot]>> =
+            const { core::cell::Cell::new(None) };
+    }
+    static LIFECYCLE_TEST: Mutex<()> = Mutex::new(());
+    pub(super) const TEXT_BASE: usize = 0xffff_ffff_8000_0000;
+    static TEXT: [AtomicU8; MAX_PATCHES] = [const { AtomicU8::new(0x90) }; MAX_PATCHES];
+
+    pub(super) struct HostedOps;
+    impl KernelOps for HostedOps {
+        fn is_privileged(&self) -> bool {
+            true
+        }
+        fn check_lsm_kpatch_enable(&self, _: u64) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn check_lsm_kpatch_disable(&self, _: u64) -> Result<(), Errno> {
+            Ok(())
+        }
+        unsafe fn text_poke_u8(
+            &self,
+            target: usize,
+            expected: Option<u8>,
+            new_byte: u8,
+            mismatch_err: Errno,
+            before_write: &dyn Fn(),
+        ) -> Result<u8, Errno> {
+            let byte = &TEXT[target - TEXT_BASE];
+            let old = byte.load(Ordering::Acquire);
+            if old != expected.unwrap_or(0x90) {
+                return Err(mismatch_err);
+            }
+            before_write();
+            byte.store(new_byte, Ordering::Release);
+            Ok(old)
+        }
+        unsafe fn copy_from_user(&self, _: *mut u8, _: usize, _: usize) -> Result<(), Errno> {
+            unreachable!()
+        }
+        unsafe fn alloc_exec(&self, _: usize) -> Result<usize, Errno> {
+            unreachable!()
+        }
+        unsafe fn seal_exec(&self, _: usize, _: usize) -> Result<(), Errno> {
+            unreachable!()
+        }
+        unsafe fn free_exec(&self, _: usize, _: usize) {
+            unreachable!()
+        }
+        unsafe fn make_text_writable(&self, _: usize, _: usize) -> Result<(), Errno> {
+            unreachable!()
+        }
+        unsafe fn make_text_readonly(&self, _: usize, _: usize) {
+            unreachable!()
+        }
+        fn sync_cores(&self) {}
+        fn flush_icache(&self, _: usize, _: usize) {}
+    }
+
+    static SHARED_HOSTED_TABLE: spin::Once<&'static [PatchSlot]> = spin::Once::new();
+
+    struct HostedBatch {
+        _guard: spin::MutexGuard<'static, ()>,
+        table: &'static [PatchSlot],
+    }
+
+    impl HostedBatch {
+        fn new() -> Self {
+            let guard = LIFECYCLE_TEST.lock();
+            let table = *SHARED_HOSTED_TABLE.call_once(init_patch_table);
+            for slot in table {
+                slot.state.store(PatchState::Empty as u8, Ordering::Release);
+                slot.id.store(0, Ordering::Release);
+                slot.target.store(0, Ordering::Release);
+                slot.handler.store(0, Ordering::Release);
+                slot.bp_armed.store(0, Ordering::Release);
+                slot.patch_epoch.store(0, Ordering::Release);
+                slot.advance_epoch.store(0, Ordering::Release);
+                slot.enabled_tsc.store(0, Ordering::Release);
+            }
+            HOSTED_TABLE.set(Some(table));
+            Self {
+                _guard: guard,
+                table,
+            }
+        }
+
+        fn register(&self, uid: u8, epoch: u64, advance: bool, dep: Option<u8>) -> u64 {
+            let mut deps = [[0; 32]; MAX_PATCH_DEPS];
+            if let Some(parent) = dep {
+                deps[0] = [parent; 32];
+            }
+            register_loaded_patch(&LoadedPatch {
+                target: TEXT_BASE + uid as usize,
+                handler: TEXT_BASE + MAX_PATCHES - 1,
+                exec_addr: 0,
+                exec_len: 0,
+                meta: PatchMeta {
+                    patch_uid: [uid; 32],
+                    dep_count: u8::from(dep.is_some()),
+                    deps,
+                },
+                patch_epoch: epoch,
+                advance_epoch: advance,
+            })
+            .unwrap()
+        }
+    }
+
+    impl Drop for HostedBatch {
+        fn drop(&mut self) {
+            for slot in self.table {
+                slot.state.store(PatchState::Empty as u8, Ordering::Release);
+                slot.id.store(0, Ordering::Release);
+                slot.target.store(0, Ordering::Release);
+                slot.handler.store(0, Ordering::Release);
+                slot.bp_armed.store(0, Ordering::Release);
+                slot.patch_epoch.store(0, Ordering::Release);
+                slot.advance_epoch.store(0, Ordering::Release);
+                slot.enabled_tsc.store(0, Ordering::Release);
+            }
+            HOSTED_TABLE.set(None);
+            PATCH_META_TABLE.lock().fill(None);
+            ACTIVE_PATCH_COUNT.store(0, Ordering::Release);
+            MIN_PATCH_EPOCH.store(0, Ordering::Release);
+            for byte in &TEXT {
+                byte.store(0x90, Ordering::Release);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_skips_missing_dependency_and_its_dependents() {
+        let batch = HostedBatch::new();
+        let a = batch.register(1, 1, false, None);
+        let b = batch.register(2, 1, false, Some(1));
+        kpatch_enable(a).unwrap();
+        kpatch_enable(b).unwrap();
+        let missing = batch.register(3, 1, false, Some(9));
+        assert_eq!(do_sys_kpatch_disable_all(), Ok(()));
+        assert_eq!(patch_state(a), Some(PatchState::Disabled));
+        assert_eq!(patch_state(b), Some(PatchState::Disabled));
+        assert_eq!(patch_state(missing), Some(PatchState::Registered));
+
+        let child = batch.register(4, 1, false, Some(3));
+        assert_eq!(do_sys_kpatch_enable_all(), Ok(()));
+        assert_eq!(patch_state(a), Some(PatchState::Enabled));
+        assert_eq!(patch_state(b), Some(PatchState::Enabled));
+        assert_eq!(patch_state(missing), Some(PatchState::Registered));
+        assert_eq!(patch_state(child), Some(PatchState::Registered));
+        assert_eq!(kpatch_enable(missing), Err(Errno::ENOENT));
+    }
+
+    #[test]
+    fn epoch_advance_rejects_old_direct_and_transitive_prerequisites() {
+        let batch = HostedBatch::new();
+        let a = batch.register(1, 1, false, None);
+        let b = batch.register(2, 2, true, Some(1));
+        assert_eq!(do_sys_kpatch_enable_all(), Err(Errno::EINVAL));
+        assert_eq!(patch_state(a), Some(PatchState::Registered));
+        kpatch_enable(a).unwrap();
+        assert_eq!(kpatch_enable(b), Err(Errno::EINVAL));
+        assert_eq!(patch_state(b), Some(PatchState::Registered));
+        assert_eq!(min_patch_epoch(), 0);
+
+        kpatch_unload(b).unwrap();
+        let middle = batch.register(3, 2, false, Some(1));
+        let leaf = batch.register(4, 2, true, Some(3));
+        kpatch_enable(middle).unwrap();
+        assert_eq!(kpatch_enable(leaf), Err(Errno::EINVAL));
+        assert_eq!(do_sys_kpatch_enable_all(), Err(Errno::EINVAL));
+        assert_eq!(min_patch_epoch(), 0);
+    }
+
+    #[test]
+    fn matching_epochs_allow_reenable_with_an_unrelated_stale_patch() {
+        let batch = HostedBatch::new();
+        let a = batch.register(1, 2, false, None);
+        let b = batch.register(2, 2, true, Some(1));
+        let stale = batch.register(3, 1, false, None);
+        assert_eq!(do_sys_kpatch_enable_all(), Ok(()));
+        assert_eq!(min_patch_epoch(), 2);
+        assert_eq!(patch_state(stale), Some(PatchState::Enabled));
+        assert_eq!(do_sys_kpatch_disable_all(), Ok(()));
+        assert_eq!(do_sys_kpatch_enable_all(), Ok(()));
+        assert_eq!(patch_state(a), Some(PatchState::Enabled));
+        assert_eq!(patch_state(b), Some(PatchState::Enabled));
+        assert_eq!(patch_state(stale), Some(PatchState::Disabled));
+        assert_eq!(kpatch_enable(stale), Err(Errno::EACCES));
+
+        // Once required, the stale prerequisite must still fail preflight.
+        let child = batch.register(4, 2, false, Some(3));
+        assert_eq!(do_sys_kpatch_enable_all(), Err(Errno::EACCES));
+        assert_eq!(patch_state(child), Some(PatchState::Registered));
+        assert_eq!(min_patch_epoch(), 2);
+    }
+
+    #[test]
+    fn wholly_stale_dependency_chain_does_not_block_eligible_patch() {
+        let batch = HostedBatch::new();
+        let stale_a = batch.register(1, 1, false, None);
+        let stale_b = batch.register(2, 1, false, Some(1));
+        let fresh = batch.register(3, 2, true, None);
+
+        assert_eq!(do_sys_kpatch_enable_all(), Ok(()));
+        assert_eq!(min_patch_epoch(), 2);
+        assert_eq!(do_sys_kpatch_disable_all(), Ok(()));
+
+        // Both stale_a and stale_b are below floor 2; neither is needed by fresh.
+        assert_eq!(do_sys_kpatch_enable_all(), Ok(()));
+        assert_eq!(patch_state(fresh), Some(PatchState::Enabled));
+        assert_eq!(patch_state(stale_a), Some(PatchState::Disabled));
+        assert_eq!(patch_state(stale_b), Some(PatchState::Disabled));
+        assert!(patch_table_get().is_some());
+    }
+
+    #[test]
+    fn independent_epoch_advance_rejects_stranding_eligible_dependent_chain() {
+        let batch = HostedBatch::new();
+        let a = batch.register(1, 1, false, None);
+        let b = batch.register(2, 2, false, Some(1));
+        let c = batch.register(3, 2, true, None);
+
+        // Batch enable must refuse advancing floor to 2 while B(epoch 2) depends on A(epoch 1).
+        assert_eq!(do_sys_kpatch_enable_all(), Err(Errno::EINVAL));
+        assert_eq!(patch_state(a), Some(PatchState::Registered));
+        assert_eq!(patch_state(b), Some(PatchState::Registered));
+        assert_eq!(patch_state(c), Some(PatchState::Registered));
+        assert_eq!(min_patch_epoch(), 0);
+
+        // Standalone enable of C must also refuse once A and B are active.
+        kpatch_enable(a).unwrap();
+        kpatch_enable(b).unwrap();
+        assert_eq!(kpatch_enable(c), Err(Errno::EINVAL));
+        assert_eq!(patch_state(c), Some(PatchState::Registered));
+        assert_eq!(min_patch_epoch(), 0);
+    }
+
+    #[test]
+    fn failed_enable_rollback_reconciles_epoch_floor_for_surviving_advancing_patch() {
+        let batch = HostedBatch::new();
+        let adv = batch.register(1, 3, true, None);
+        let fail_target = batch.register(2, 3, true, None);
+        // Corrupt fail_target's first byte so enabling patch 2 fails after patch 1 succeeds.
+        TEXT[2].store(0xCC, Ordering::Release);
+        // After enabling patch 1 (0x90 -> 0xCC), simulate an external byte mismatch
+        // during rollback by pre-enabling patch 1 only via enable_all where patch 2 fails:
+        // first verify normal rollback succeeds when text is intact.
+        assert_eq!(do_sys_kpatch_enable_all(), Err(Errno::EBUSY));
+        assert_eq!(patch_state(adv), Some(PatchState::Disabled));
+        assert_eq!(patch_state(fail_target), Some(PatchState::Registered));
+        assert_eq!(min_patch_epoch(), 0);
+
+        // Now enable adv directly in DeferredInBatch rollback scenario where disabling adv fails.
+        let mut deferred_floor = 0u64;
+        kpatch_enable_inner(adv, EnableEpochPolicy::DeferredInBatch(&mut deferred_floor)).unwrap();
+        assert_eq!(deferred_floor, 3);
+        assert_eq!(min_patch_epoch(), 0);
+        // Corrupt adv's armed INT3 byte so rollback disable fails and adv remains Enabled.
+        TEXT[1].store(0x00, Ordering::Release);
+        rollback_batch(&[adv], patch_table());
+        assert_eq!(patch_state(adv), Some(PatchState::Enabled));
+        assert_eq!(min_patch_epoch(), 3);
+    }
+
+    #[test]
+    fn duplicate_dependency_uid_and_enabled_stale_prereq_are_handled_safely() {
+        let batch = HostedBatch::new();
+        // 1. Duplicate dependency UID on a patch must not trigger a false cycle.
+        let a = batch.register(1, 1, false, None);
+        let mut dup_deps = [[0u8; 32]; MAX_PATCH_DEPS];
+        dup_deps[0] = [1u8; 32];
+        dup_deps[1] = [1u8; 32];
+        let dup_child = register_loaded_patch(&LoadedPatch {
+            target: TEXT_BASE + 2,
+            handler: TEXT_BASE + MAX_PATCHES - 1,
+            exec_addr: 0,
+            exec_len: 0,
+            meta: PatchMeta {
+                patch_uid: [2u8; 32],
+                dep_count: 2,
+                deps: dup_deps,
+            },
+            patch_epoch: 1,
+            advance_epoch: false,
+        })
+        .unwrap();
+        assert_eq!(do_sys_kpatch_enable_all(), Ok(()));
+        assert_eq!(patch_state(a), Some(PatchState::Enabled));
+        assert_eq!(patch_state(dup_child), Some(PatchState::Enabled));
+        assert_eq!(do_sys_kpatch_disable_all(), Ok(()));
+
+        // 2. Already-enabled stale prerequisite cannot be depended on by a new epoch-2 patch.
+        let _ = kpatch_unload(dup_child);
+        kpatch_enable(a).unwrap();
+        let adv = batch.register(3, 2, true, None);
+        kpatch_enable(adv).unwrap();
+        assert_eq!(min_patch_epoch(), 2);
+        let new_dep = batch.register(4, 2, false, Some(1));
+        assert_eq!(kpatch_enable(new_dep), Err(Errno::EINVAL));
+        assert_eq!(do_sys_kpatch_enable_all(), Err(Errno::EINVAL));
+        assert_eq!(patch_state(new_dep), Some(PatchState::Registered));
+    }
 
     #[test]
     fn unsupported_syscalls_fail_before_usercopy_or_patch_state() {
@@ -2804,7 +3300,8 @@ mod tests {
         bad_flag[8..12].copy_from_slice(&(1u32 << 15).to_le_bytes());
         assert_eq!(PatchImage::parse(&bad_flag).unwrap_err(), Errno::EINVAL);
 
-        // Legacy ZLP2 must be rejected when kernel pins a build ID or epoch floor > 0.
+        // Legacy ZLP2 has no build ID and must always be rejected (even with
+        // an all-zero expected build ID and epoch 0).
         let mut zlp2 = vec![0u8; PATCH_HEADER_LEN_V2 + PATCH_SIGNATURE_LEN + payload.len()];
         zlp2[0..4].copy_from_slice(&PATCH_MAGIC_V2);
         zlp2[4..6].copy_from_slice(&PATCH_VERSION.to_le_bytes());
@@ -2813,7 +3310,10 @@ mod tests {
         zlp2[40..72].copy_from_slice(&payload_sha);
         zlp2[PATCH_HEADER_LEN_V2 + PATCH_SIGNATURE_LEN..].copy_from_slice(&payload);
         let parsed_v2 = PatchImage::parse(&zlp2).expect("valid ZLP2 image");
-        assert!(validate_build_and_epoch(&parsed_v2.header, &[0u8; 32], 0).is_ok());
+        assert_eq!(
+            validate_build_and_epoch(&parsed_v2.header, &[0u8; 32], 0),
+            Err(Errno::EINVAL)
+        );
         assert_eq!(
             validate_build_and_epoch(&parsed_v2.header, &build_id, 0),
             Err(Errno::EINVAL)
@@ -2928,6 +3428,7 @@ mod tests {
 
     #[test]
     fn validate_patch_target_rejects_livepatch_runtime_functions() {
+        let _guard = LIFECYCLE_TEST.lock();
         let protected = protected_runtime_ranges();
         let dispatch_helper_addr = dispatch_from_table as *const () as usize;
         assert!(
@@ -2994,8 +3495,7 @@ mod tests {
             0xffff_ffff_8010_4000
         ));
 
-        // Sequential topological epoch preflight: prerequisite A (epoch 1)
-        // followed by dependent B (epoch 2, advance=true) succeeds from floor 0.
+        // Independent patches can run before a later epoch advance.
         let mut floor = 0u64;
         assert_eq!(step_projected_epoch_floor(&mut floor, 1, false), Ok(()));
         assert_eq!(floor, 0);
@@ -3085,7 +3585,10 @@ mod tests {
             mk_node(3, 0x22, None, 2, true), // slot 0: reused for epoch-2 advancing
             mk_node(2, 0x11, None, 1, false), // slot 1: independent epoch-1 non-advancing
         ];
-        assert_eq!(topo_sort_nodes(&slot_reuse_nodes), Ok(vec![2, 3]));
+        let sorted_ids = |nodes: &[PatchTopoNode]| {
+            topo_sort_nodes(nodes).map(|order| order.iter().map(|n| n.id).collect::<Vec<_>>())
+        };
+        assert_eq!(sorted_ids(&slot_reuse_nodes), Ok(vec![2, 3]));
         let mut floor_sim = 0u64;
         for &id in &[2u64, 3u64] {
             let n = slot_reuse_nodes.iter().find(|n| n.id == id).unwrap();
@@ -3103,7 +3606,137 @@ mod tests {
             mk_node(11, 0x30, Some(0x20), 3, false),
             mk_node(12, 0x20, None, 2, true),
         ];
-        assert_eq!(topo_sort_nodes(&multi_adv_nodes), Ok(vec![12, 11, 10]));
+        assert_eq!(sorted_ids(&multi_adv_nodes), Ok(vec![12, 11, 10]));
+    }
+
+    #[test]
+    fn validate_build_and_epoch_rejects_zero_build_id_and_legacy_zlp2() {
+        let payload = [0x90u8, 0xc3u8];
+        let payload_sha = sha256::sha256(&payload);
+        let kernel_bid = [0xA5u8; 32];
+        let other_bid = [0x5Au8; 32];
+
+        let make_zlp3 = |bid: [u8; 32], epoch: u64| -> PatchHeader {
+            let mut img = vec![0u8; PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN + payload.len()];
+            img[0..4].copy_from_slice(&PATCH_MAGIC_V3);
+            img[4..6].copy_from_slice(&PATCH_VERSION.to_le_bytes());
+            img[6..8].copy_from_slice(&(PATCH_HEADER_LEN_V3 as u16).to_le_bytes());
+            img[8..12].copy_from_slice(&PATCH_FLAG_REL_TARGET.to_le_bytes());
+            img[16..24].copy_from_slice(&0x120u64.to_le_bytes());
+            img[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            img[40..72].copy_from_slice(&payload_sha);
+            img[72..104].copy_from_slice(&bid);
+            img[104..112].copy_from_slice(&epoch.to_le_bytes());
+            img[PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN..].copy_from_slice(&payload);
+            PatchImage::parse(&img).expect("parse zlp3").header
+        };
+
+        let zero_bid_hdr = make_zlp3([0u8; 32], 1);
+        let bound_hdr = make_zlp3(kernel_bid, 3);
+
+        // Zero never means "skip": all-zero kernel build ID or all-zero patch
+        // build ID must always be rejected.
+        assert_eq!(
+            validate_build_and_epoch(&zero_bid_hdr, &[0u8; 32], 0),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            validate_build_and_epoch(&zero_bid_hdr, &kernel_bid, 0),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            validate_build_and_epoch(&bound_hdr, &[0u8; 32], 0),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            validate_build_and_epoch(&bound_hdr, &other_bid, 0),
+            Err(Errno::EINVAL)
+        );
+        // Matching non-zero build ID enforces epoch floor.
+        assert_eq!(validate_build_and_epoch(&bound_hdr, &kernel_bid, 3), Ok(()));
+        assert_eq!(
+            validate_build_and_epoch(&bound_hdr, &kernel_bid, 4),
+            Err(Errno::EACCES)
+        );
+    }
+
+    #[cfg(not(feature = "insecure-ecdsa-stub"))]
+    #[test]
+    fn verify_patch_authenticity_refuses_valid_image_when_fips_failed() {
+        use p256::elliptic_curve::ops::Reduce;
+        use p256::elliptic_curve::point::AffineCoordinates;
+        use p256::elliptic_curve::scalar::IsHigh;
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        use p256::{FieldBytes, ProjectivePoint, Scalar, U256};
+
+        struct FipsResetGuard;
+        impl Drop for FipsResetGuard {
+            fn drop(&mut self) {
+                crypto::fips::reset_fips_state_for_test();
+            }
+        }
+        let _reset = FipsResetGuard;
+        crypto::fips::reset_fips_state_for_test();
+
+        // Deterministic test-only P-256 keypair + deterministic test nonce k.
+        let d = Scalar::from(0x1357_9BDF_2468_ACE1u64);
+        let pub_affine = (ProjectivePoint::GENERATOR * d).to_affine();
+        let pub_point = pub_affine.to_encoded_point(false);
+        let pub_key: [u8; 65] = pub_point
+            .as_bytes()
+            .try_into()
+            .expect("uncompressed P-256 SEC1 key is 65 bytes");
+
+        // Construct a valid ZLP3 patch image and compute SHA-256(header || payload).
+        let payload = [0x90u8, 0xc3u8];
+        let payload_sha = sha256::sha256(&payload);
+        let build_id = [0x7Au8; 32];
+        let mut raw = vec![0u8; PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN + payload.len()];
+        raw[0..4].copy_from_slice(&PATCH_MAGIC_V3);
+        raw[4..6].copy_from_slice(&PATCH_VERSION.to_le_bytes());
+        raw[6..8].copy_from_slice(&(PATCH_HEADER_LEN_V3 as u16).to_le_bytes());
+        raw[8..12].copy_from_slice(&PATCH_FLAG_REL_TARGET.to_le_bytes());
+        raw[16..24].copy_from_slice(&0x120u64.to_le_bytes());
+        raw[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw[40..72].copy_from_slice(&payload_sha);
+        raw[72..104].copy_from_slice(&build_id);
+        raw[104..112].copy_from_slice(&1u64.to_le_bytes());
+        raw[PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN..].copy_from_slice(&payload);
+
+        let mut h = sha256::Sha256::new();
+        h.update(&raw[..PATCH_HEADER_LEN_V3]);
+        h.update(&payload);
+        let digest = h.finalize();
+
+        let k = Scalar::from(0x2468_ACE1_1357_9BDFu64);
+        let r_point = (ProjectivePoint::GENERATOR * k).to_affine();
+        let r = <Scalar as Reduce<U256>>::reduce_bytes(&r_point.x());
+        let z = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(digest));
+        let k_inv = k.invert().expect("non-zero nonce is invertible");
+        let mut s = k_inv * (z + r * d);
+        if bool::from(s.is_high()) {
+            s = -s;
+        }
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r.to_bytes());
+        sig[32..].copy_from_slice(&s.to_bytes());
+        raw[PATCH_HEADER_LEN_V3..PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN].copy_from_slice(&sig);
+
+        let parsed = PatchImage::parse(&raw).expect("valid signed ZLP3 image");
+        let keys = [pub_key];
+
+        // Validly signed image passes while FIPS is Disabled (0) or Enabled (1).
+        assert_eq!(verify_patch_authenticity_with_keys(&parsed, &keys), Ok(()));
+        crypto::fips::set_fips_state_for_test(1);
+        assert_eq!(verify_patch_authenticity_with_keys(&parsed, &keys), Ok(()));
+
+        // Once FipsState::Failed (2) is forced, the exact same validly signed
+        // image MUST be refused fail-closed.
+        crypto::fips::set_fips_state_for_test(2);
+        assert_eq!(
+            verify_patch_authenticity_with_keys(&parsed, &keys),
+            Err(Errno::ENOSYS)
+        );
     }
 }
 

@@ -601,8 +601,19 @@ impl SecurityTest for SpectreStatusTest {
         // Check if we have any mitigation
         if !status.hardened() {
             // Check if hardware doesn't support mitigations
-            if !status.ibrs_supported && !status.stibp_supported {
+            if !status.ibrs_supported
+                && !status.auto_ibrs_supported
+                && !status.stibp_supported
+                && !status.ibpb_supported
+                && status.retpoline_safe
+            {
                 return TestResult::Deferred("CPU lacks hardware Spectre mitigations");
+            }
+
+            if !status.retpoline_safe {
+                return TestResult::Fail(
+                    "CPU requires hardware eIBRS/AutoIBRS (retpoline unsafe on RSBA/Retbleed)",
+                );
             }
 
             // Mitigations supported but not enabled
@@ -679,10 +690,10 @@ impl SecurityTest for SpectreV2RetpolineTest {
 
     fn run(&self, _ctx: &TestContext) -> TestResult {
         let status = spectre::current_cpu_status();
-        if (status.enhanced_ibrs && status.ibrs_enabled) || status.retpoline_compiler {
+        if status.hardened() {
             return TestResult::Pass;
         }
-        TestResult::Fail("Neither eIBRS nor compiler retpoline is active")
+        TestResult::Fail("Neither eIBRS, AutoIBRS, nor safe compiler retpoline is active")
     }
 }
 

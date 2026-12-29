@@ -21,8 +21,13 @@
 //!   `inner` lock while calling `wait_q.wake_*`, `wait_key::notify_wait_key`,
 //!   `epoll::detach_watches_for_wait_key`, or locking any `Process`.
 
+use crate::resource_owner::{current_effective_host_principal, resolve_process_host_euid};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use mm::resource_ledger::{
+    LedgerError, LedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
+    ResourcePrincipal, UNMAPPED_HOST_UID,
+};
 use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock};
 
@@ -66,9 +71,124 @@ pub const CLOCK_BOOTTIME: i32 = 7;
 pub const EVENTFD_MAX_INSTANCES: usize = 4096;
 pub const TIMERFD_MAX_INSTANCES: usize = 4096;
 pub const SIGNALFD_MAX_INSTANCES: usize = 4096;
+/// Minimum non-zero periodic `timerfd` interval (10 us) to prevent 1 ns storm DoS (#442).
+pub const MIN_TIMERFD_INTERVAL_NS: u64 = 10_000;
+/// Root reserve per descriptor family so colluding unprivileged UIDs cannot starve root.
+pub const EVENT_FD_ROOT_RESERVE: usize = 256;
 
 const NS_PER_SEC: u64 = 1_000_000_000;
 const O_NONBLOCK_FLAG: u32 = 0o4000;
+
+/// Shared S7 ledgers for `eventfd`, `timerfd`, `signalfd`, and `pidfd`
+/// instance quotas (effective host UID, 1/4 per-UID share, `EVENT_FD_ROOT_RESERVE`
+/// reserved exclusively for initial-`user_ns` host root).
+static EVENTFD_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::EventFdInstance, HeapClass::SocketObject);
+static TIMERFD_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::TimerFdInstance, HeapClass::SocketObject);
+static SIGNALFD_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::SignalFdInstance, HeapClass::SocketObject);
+static PIDFD_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::PidFdInstance, HeapClass::SocketObject);
+
+#[inline]
+fn map_eventfd_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::ENFILE,
+    }
+}
+
+struct RegisteredEventInstance<T> {
+    inst: Arc<T>,
+    _quota: LedgerGuard<'static>,
+}
+
+/// Generic registry table enforcing a global cap, a per-unprivileged-host-UID
+/// 1/4 share, and an initial-`user_ns` root reserve via S7 [`ResourceLedger`] (#442, #685).
+struct QuotaInstanceTable<T, const MAX: usize> {
+    instances: AdmittedMap<u64, RegisteredEventInstance<T>>,
+    ledger: &'static ResourceLedger,
+}
+
+impl<T, const MAX: usize> QuotaInstanceTable<T, MAX> {
+    const PER_UID_CAP: usize = MAX / 4;
+    const ROOT_RESERVE: usize = EVENT_FD_ROOT_RESERVE;
+    const POLICY: QuotaPolicy = QuotaPolicy::global_with_root_reserve(
+        MAX as u64,
+        Self::ROOT_RESERVE as u64,
+        Self::PER_UID_CAP as u64,
+    );
+
+    const fn new(ledger: &'static ResourceLedger) -> Self {
+        Self {
+            instances: AdmittedMap::new(HeapClass::SocketObject),
+            ledger,
+        }
+    }
+
+    #[cfg(test)]
+    fn check_quota(total_live: usize, uid_live: usize, host_uid: u32) -> Result<(), SyscallError> {
+        let principal = ResourcePrincipal::effective_host_uid(host_uid, true);
+        ResourceLedger::check_policy_only(
+            total_live as u64,
+            uid_live as u64,
+            principal,
+            1,
+            Self::POLICY,
+        )
+        .map_err(map_eventfd_ledger_err)
+    }
+
+    #[cfg(test)]
+    fn uid_count(&self, host_uid: u32) -> usize {
+        self.ledger.owner_used(OwnerKey::EffectiveHostUid(host_uid)) as usize
+    }
+
+    fn try_register(
+        &mut self,
+        id: u64,
+        inst: Arc<T>,
+        principal: ResourcePrincipal,
+    ) -> Result<
+        Option<mm::admitted::RetiredAdmittedMapCapacity<u64, RegisteredEventInstance<T>>>,
+        SyscallError,
+    > {
+        let prepared = self
+            .instances
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let quota = self
+            .ledger
+            .try_reserve(principal, 1, Self::POLICY)
+            .map_err(map_eventfd_ledger_err)?;
+        let retired = if let Some(p) = prepared {
+            Some(
+                self.instances
+                    .install_prepared_deferred(p)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            )
+        } else {
+            None
+        };
+        self.instances
+            .insert_unique_reserved(
+                id,
+                RegisteredEventInstance {
+                    inst,
+                    _quota: quota,
+                },
+            )
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(retired)
+    }
+
+    fn unregister(&mut self, id: u64) -> Option<Arc<T>> {
+        self.instances
+            .remove_retaining_capacity(&id)
+            .map(|entry| entry.inst)
+    }
+}
 
 /// Exact Linux x86-64 wire size of `struct signalfd_siginfo`.
 pub const SIGNALFD_SIGINFO_SIZE: usize = 128;
@@ -88,6 +208,7 @@ struct EventFdInner {
 pub struct EventFdInstance {
     pub id: u64,
     semaphore: bool,
+    quota_host_uid: u32,
     nonblock: AtomicBool,
     refcount: AtomicUsize,
     rx_seq: AtomicU64,
@@ -153,6 +274,7 @@ impl EventFdInstance {
         initval: u32,
         semaphore: bool,
         nonblock: bool,
+        quota_host_uid: u32,
     ) -> Result<Arc<Self>, SyscallError> {
         let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
         let reservation =
@@ -161,6 +283,7 @@ impl EventFdInstance {
         Arc::try_new(Self {
             id,
             semaphore,
+            quota_host_uid,
             nonblock: AtomicBool::new(nonblock),
             refcount: AtomicUsize::new(1),
             rx_seq: AtomicU64::new(0),
@@ -593,12 +716,16 @@ impl EventFdInstance {
     }
 }
 
-static EVENTFD_TABLE: RwLock<AdmittedMap<u64, Arc<EventFdInstance>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+static EVENTFD_TABLE: RwLock<QuotaInstanceTable<EventFdInstance, EVENTFD_MAX_INSTANCES>> =
+    RwLock::new(QuotaInstanceTable::new(&EVENTFD_LEDGER));
 static NEXT_EVENTFD_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn get_eventfd(id: u64) -> Option<Arc<EventFdInstance>> {
-    EVENTFD_TABLE.read().get(&id).cloned()
+    EVENTFD_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|e| Arc::clone(&e.inst))
 }
 
 const EVENTFD_RECYCLE_CAP: usize = 4;
@@ -709,6 +836,43 @@ pub fn create_eventfd(
     semaphore: bool,
     nonblock: bool,
 ) -> Result<Arc<EventFdInstance>, SyscallError> {
+    create_eventfd_for_principal(
+        initval,
+        semaphore,
+        nonblock,
+        current_effective_host_principal(),
+    )
+}
+
+#[cfg(test)]
+fn create_eventfd_for_host_uid(
+    initval: u32,
+    semaphore: bool,
+    nonblock: bool,
+    host_uid: u32,
+) -> Result<Arc<EventFdInstance>, SyscallError> {
+    create_eventfd_for_principal(
+        initval,
+        semaphore,
+        nonblock,
+        ResourcePrincipal::effective_host_uid(host_uid, true),
+    )
+}
+
+fn create_eventfd_for_principal(
+    initval: u32,
+    semaphore: bool,
+    nonblock: bool,
+    principal: ResourcePrincipal,
+) -> Result<Arc<EventFdInstance>, SyscallError> {
+    let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
+    EVENTFD_LEDGER
+        .check_reserve(
+            principal,
+            1,
+            QuotaInstanceTable::<EventFdInstance, EVENTFD_MAX_INSTANCES>::POLICY,
+        )
+        .map_err(map_eventfd_ledger_err)?;
     let id = NEXT_EVENTFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::ENFILE)?;
@@ -716,6 +880,7 @@ pub fn create_eventfd(
         if let Some(inst) = Arc::get_mut(&mut reused) {
             inst.id = id;
             inst.semaphore = semaphore;
+            inst.quota_host_uid = host_uid;
             *inst.nonblock.get_mut() = nonblock;
             *inst.refcount.get_mut() = 1;
             *inst.rx_seq.get_mut() = 0;
@@ -728,27 +893,28 @@ pub fn create_eventfd(
             reused
         } else {
             drop(reused);
-            EventFdInstance::try_new_arc(id, initval, semaphore, nonblock)?
+            EventFdInstance::try_new_arc(id, initval, semaphore, nonblock, host_uid)?
         }
     } else {
-        EventFdInstance::try_new_arc(id, initval, semaphore, nonblock)?
+        EventFdInstance::try_new_arc(id, initval, semaphore, nonblock, host_uid)?
     };
-    let mut table = EVENTFD_TABLE.write();
-    if table.len() >= EVENTFD_MAX_INSTANCES {
-        drop(table);
-        drop(efd);
-        return Err(SyscallError::ENFILE);
-    }
-    if table.try_insert(id, efd.clone()).is_err() {
-        drop(table);
-        drop(efd);
-        return Err(SyscallError::ENOMEM);
-    }
+    let retired = {
+        let mut table = EVENTFD_TABLE.write();
+        match table.try_register(id, efd.clone(), principal) {
+            Ok(retired) => retired,
+            Err(err) => {
+                drop(table);
+                drop(efd);
+                return Err(err);
+            }
+        }
+    };
+    drop(retired);
     Ok(efd)
 }
 
 pub fn close_eventfd(id: u64) {
-    let Some(efd) = EVENTFD_TABLE.write().remove_retaining_capacity(&id) else {
+    let Some(efd) = EVENTFD_TABLE.write().unregister(id) else {
         return;
     };
     let fast_uncontended = Arc::strong_count(&efd) == 1
@@ -816,6 +982,7 @@ impl TimerFdInner {
 pub struct TimerFdInstance {
     pub id: u64,
     pub clockid: i32,
+    quota_host_uid: u32,
     nonblock: AtomicBool,
     refcount: AtomicUsize,
     notify_seq: AtomicU64,
@@ -825,7 +992,12 @@ pub struct TimerFdInstance {
 }
 
 impl TimerFdInstance {
-    fn try_new_arc(id: u64, clockid: i32, nonblock: bool) -> Result<Arc<Self>, SyscallError> {
+    fn try_new_arc(
+        id: u64,
+        clockid: i32,
+        nonblock: bool,
+        quota_host_uid: u32,
+    ) -> Result<Arc<Self>, SyscallError> {
         let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
         let reservation =
             try_reserve_heap(HeapClass::SocketObject, bytes).map_err(|_| SyscallError::ENOMEM)?;
@@ -833,6 +1005,7 @@ impl TimerFdInstance {
         Arc::try_new(Self {
             id,
             clockid,
+            quota_host_uid,
             nonblock: AtomicBool::new(nonblock),
             refcount: AtomicUsize::new(1),
             notify_seq: AtomicU64::new(0),
@@ -950,24 +1123,32 @@ impl TimerFdInstance {
                 // Disarm timer.
                 g.expiry_mono_ns = None;
                 g.interval_ns = 0;
+                sync_timerfd_deadline(self.id, None);
                 (old_int, old_rem, false)
             } else {
-                g.interval_ns = new_interval_ns;
-                if abstime && new_value_ns <= now_clock {
+                // Clamp non-zero periodic intervals to MIN_TIMERFD_INTERVAL_NS (10 us)
+                // to prevent 1 ns periodic timer storms (#442).
+                let effective_interval = if new_interval_ns == 0 {
+                    0
+                } else {
+                    new_interval_ns.max(MIN_TIMERFD_INTERVAL_NS)
+                };
+                g.interval_ns = effective_interval;
+                let fired = if abstime && new_value_ns <= now_clock {
                     // Exact past-deadline math in the timer's clock domain (including
                     // CLOCK_REALTIME and positive-offset TimeNamespace clocks), never
                     // clamping at boot-time 0 in monotonic space.
                     let overdue = now_clock.saturating_sub(new_value_ns);
-                    if new_interval_ns == 0 {
+                    if effective_interval == 0 {
                         g.expirations = 1;
                         g.expiry_mono_ns = None;
                     } else {
-                        let ticks = (overdue / new_interval_ns).saturating_add(1);
-                        let rem_to_next = new_interval_ns - (overdue % new_interval_ns);
+                        let ticks = (overdue / effective_interval).saturating_add(1);
+                        let rem_to_next = effective_interval - (overdue % effective_interval);
                         g.expirations = ticks;
                         g.expiry_mono_ns = Some(now_mono.saturating_add(rem_to_next));
                     }
-                    (old_int, old_rem, true)
+                    true
                 } else {
                     let target_mono = if abstime {
                         now_mono.saturating_add(new_value_ns.saturating_sub(now_clock))
@@ -975,13 +1156,12 @@ impl TimerFdInstance {
                         now_mono.saturating_add(new_value_ns)
                     };
                     g.expiry_mono_ns = Some(target_mono);
-                    let fired = g.advance(now_mono);
-                    (old_int, old_rem, fired)
-                }
+                    g.advance(now_mono)
+                };
+                sync_timerfd_deadline(self.id, g.expiry_mono_ns);
+                (old_int, old_rem, fired)
             }
         };
-
-        recompute_next_timerfd_expiry();
 
         if expired_now {
             self.bump_notify_seq();
@@ -1001,6 +1181,9 @@ impl TimerFdInstance {
                 return Err(SyscallError::EBADF);
             }
             let fired = g.advance(now_mono);
+            if fired {
+                sync_timerfd_deadline(self.id, g.expiry_mono_ns);
+            }
             let rem = match g.expiry_mono_ns {
                 Some(exp) => exp.saturating_sub(now_mono),
                 None => 0,
@@ -1008,7 +1191,6 @@ impl TimerFdInstance {
             (g.interval_ns, rem, fired)
         };
         if fired {
-            recompute_next_timerfd_expiry();
             self.bump_notify_seq();
             self.wait_q.wake_all();
             wait_key::notify_wait_key(WaitKey::TimerFd(self.id));
@@ -1025,11 +1207,13 @@ impl TimerFdInstance {
                 (true, true, false)
             } else {
                 let fired = g.advance(now_mono);
+                if fired {
+                    sync_timerfd_deadline(self.id, g.expiry_mono_ns);
+                }
                 (false, g.expirations > 0, fired)
             }
         };
         if fired {
-            recompute_next_timerfd_expiry();
             // Wake any thread blocked in `read(timerfd)` since we already
             // advanced `expiry_mono_ns` ahead of `drain_deferred_timerfds()`.
             self.bump_notify_seq();
@@ -1068,26 +1252,26 @@ impl TimerFdInstance {
         loop {
             let seq = self.notify_seq.load(Ordering::SeqCst);
             let now_mono = crate::time::monotonic_ns();
-            let (claimed, remaining_ns, fired) = {
+            let (claimed, remaining_ns) = {
                 let mut g = self.inner.lock();
                 if g.closed {
                     return Err(SyscallError::EBADF);
                 }
                 let fired = g.advance(now_mono);
+                if fired {
+                    sync_timerfd_deadline(self.id, g.expiry_mono_ns);
+                }
                 if g.expirations > 0 {
                     let count = g.expirations;
                     g.expirations = 0;
-                    (Some(count), None, fired)
+                    (Some(count), None)
                 } else {
                     let rem = g
                         .expiry_mono_ns
                         .map(|exp| exp.saturating_sub(now_mono).max(1_000_000));
-                    (None, rem, fired)
+                    (None, rem)
                 }
             };
-            if fired {
-                recompute_next_timerfd_expiry();
-            }
 
             if let Some(count) = claimed {
                 let bytes = count.to_ne_bytes();
@@ -1140,8 +1324,8 @@ impl TimerFdInstance {
     }
 }
 
-static TIMERFD_TABLE: RwLock<AdmittedMap<u64, Arc<TimerFdInstance>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+static TIMERFD_TABLE: RwLock<QuotaInstanceTable<TimerFdInstance, TIMERFD_MAX_INSTANCES>> =
+    RwLock::new(QuotaInstanceTable::new(&TIMERFD_LEDGER));
 static NEXT_TIMERFD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Earliest armed `timerfd` monotonic expiry in nanoseconds (`u64::MAX` when idle).
@@ -1149,13 +1333,46 @@ static NEXT_TIMERFD_EXPIRY_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 static TIMERFD_DEFERRED: AtomicBool = AtomicBool::new(false);
 
 pub fn get_timerfd(id: u64) -> Option<Arc<TimerFdInstance>> {
-    TIMERFD_TABLE.read().get(&id).cloned()
+    TIMERFD_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|e| Arc::clone(&e.inst))
 }
 
 pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstance>, SyscallError> {
+    create_timerfd_for_principal(clockid, nonblock, current_effective_host_principal())
+}
+
+#[cfg(test)]
+fn create_timerfd_for_host_uid(
+    clockid: i32,
+    nonblock: bool,
+    host_uid: u32,
+) -> Result<Arc<TimerFdInstance>, SyscallError> {
+    create_timerfd_for_principal(
+        clockid,
+        nonblock,
+        ResourcePrincipal::effective_host_uid(host_uid, true),
+    )
+}
+
+fn create_timerfd_for_principal(
+    clockid: i32,
+    nonblock: bool,
+    principal: ResourcePrincipal,
+) -> Result<Arc<TimerFdInstance>, SyscallError> {
     if !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
         return Err(SyscallError::EINVAL);
     }
+    let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
+    TIMERFD_LEDGER
+        .check_reserve(
+            principal,
+            1,
+            QuotaInstanceTable::<TimerFdInstance, TIMERFD_MAX_INSTANCES>::POLICY,
+        )
+        .map_err(map_eventfd_ledger_err)?;
     let id = NEXT_TIMERFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::ENFILE)?;
@@ -1163,6 +1380,7 @@ pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstanc
         if let Some(inst) = Arc::get_mut(&mut reused) {
             inst.id = id;
             inst.clockid = clockid;
+            inst.quota_host_uid = host_uid;
             *inst.nonblock.get_mut() = nonblock;
             *inst.refcount.get_mut() = 1;
             *inst.notify_seq.get_mut() = 0;
@@ -1174,38 +1392,38 @@ pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstanc
             reused
         } else {
             drop(reused);
-            TimerFdInstance::try_new_arc(id, clockid, nonblock)?
+            TimerFdInstance::try_new_arc(id, clockid, nonblock, host_uid)?
         }
     } else {
-        TimerFdInstance::try_new_arc(id, clockid, nonblock)?
+        TimerFdInstance::try_new_arc(id, clockid, nonblock, host_uid)?
     };
-    let mut table = TIMERFD_TABLE.write();
-    if table.len() >= TIMERFD_MAX_INSTANCES {
-        drop(table);
-        drop(tfd);
-        return Err(SyscallError::ENFILE);
-    }
-    if table.try_insert(id, tfd.clone()).is_err() {
-        drop(table);
-        drop(tfd);
-        return Err(SyscallError::ENOMEM);
-    }
+    let retired = {
+        let mut table = TIMERFD_TABLE.write();
+        match table.try_register(id, tfd.clone(), principal) {
+            Ok(retired) => retired,
+            Err(err) => {
+                drop(table);
+                drop(tfd);
+                return Err(err);
+            }
+        }
+    };
+    drop(retired);
     Ok(tfd)
 }
 
 pub fn close_timerfd(id: u64) {
-    let Some(tfd) = TIMERFD_TABLE.write().remove_retaining_capacity(&id) else {
+    let Some(tfd) = TIMERFD_TABLE.write().unregister(id) else {
         return;
     };
-    let was_armed = {
+    {
         let mut g = tfd.inner.lock();
         let armed = g.expiry_mono_ns.is_some();
         g.closed = true;
         g.expiry_mono_ns = None;
-        armed
-    };
-    if was_armed {
-        recompute_next_timerfd_expiry();
+        if armed {
+            sync_timerfd_deadline(id, None);
+        }
     }
     if Arc::strong_count(&tfd) == 1
         && !wait_key::has_active_waiters()
@@ -1223,24 +1441,240 @@ pub fn close_timerfd(id: u64) {
     drop(tfd);
 }
 
-/// Serializes `NEXT_TIMERFD_EXPIRY_NS` recomputation & publication across
-/// concurrent `timerfd_settime`, `close_timerfd`, and `drain_deferred_timerfds`
-/// so a stale table scan can never overwrite a newly armed shorter deadline.
-/// Lock order: `TIMERFD_EXPIRY_LOCK` -> `TIMERFD_TABLE` -> `TimerFdInstance::inner`.
-static TIMERFD_EXPIRY_LOCK: Mutex<()> = Mutex::new(());
+/// Ordered deadline index for armed `timerfd`s (#442 `kc-events-tty-6`).
+///
+/// Pure leaf lock (lock order: `TimerFdInstance::inner` -> `TIMERFD_DEADLINES`;
+/// never acquires `TIMERFD_TABLE` or any `TimerFdInstance::inner`), providing:
+/// - O(log N) single-timer deadline updates without scanning or locking siblings.
+/// - O(1) `NEXT_TIMERFD_EXPIRY_NS` publication from the minimum B-tree key.
+/// - O(k log N) deferred drain touching ONLY the `k` expired timers.
+struct TimerFdDeadlineIndex {
+    by_deadline: AdmittedMap<(u64, u64), ()>,
+    by_id: AdmittedMap<u64, u64>,
+    /// Set when an index allocation failed under OOM so `drain_deferred_timerfds`
+    /// runs a zero-allocation stack-chunked recovery scan over `TIMERFD_TABLE`
+    /// until all armed timerfds are re-indexed.
+    unindexed_fallback: bool,
+    /// Earliest deadline among timers that failed index insertion.
+    unindexed_earliest_ns: u64,
+    /// Incremented on every external `update()` OOM so a concurrent fallback
+    /// scan cannot clear `unindexed_fallback` if a newer OOM raced with it.
+    unindexed_gen: u64,
+}
 
-fn recompute_next_timerfd_expiry() {
-    let _expiry_guard = TIMERFD_EXPIRY_LOCK.lock();
-    let mut earliest = u64::MAX;
-    let table = TIMERFD_TABLE.read();
-    for tfd in table.values() {
-        if let Some(exp) = tfd.inner.lock().expiry_mono_ns {
-            if exp < earliest {
-                earliest = exp;
-            }
+impl TimerFdDeadlineIndex {
+    const fn new() -> Self {
+        Self {
+            by_deadline: AdmittedMap::new(HeapClass::SocketObject),
+            by_id: AdmittedMap::new(HeapClass::SocketObject),
+            unindexed_fallback: false,
+            unindexed_earliest_ns: u64::MAX,
+            unindexed_gen: 0,
         }
     }
-    NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
+
+    #[inline]
+    fn earliest(&self) -> u64 {
+        let indexed = self
+            .by_deadline
+            .keys()
+            .next()
+            .map(|&(exp, _)| exp)
+            .unwrap_or(u64::MAX);
+        if self.unindexed_fallback {
+            indexed.min(self.unindexed_earliest_ns)
+        } else {
+            indexed
+        }
+    }
+
+    fn update_inner(
+        &mut self,
+        id: u64,
+        new_expiry: Option<u64>,
+        record_external_oom: bool,
+    ) -> bool {
+        if let Some(old_exp) = self.by_id.remove(&id) {
+            let _ = self.by_deadline.remove(&(old_exp, id));
+        }
+        if let Some(exp) = new_expiry {
+            if self.by_deadline.try_insert((exp, id), ()).is_ok() {
+                if self.by_id.try_insert(id, exp).is_err() {
+                    let _ = self.by_deadline.remove(&(exp, id));
+                    self.record_unindexed_oom(exp, record_external_oom);
+                    return false;
+                }
+            } else {
+                self.record_unindexed_oom(exp, record_external_oom);
+                return false;
+            }
+        }
+        NEXT_TIMERFD_EXPIRY_NS.store(self.earliest(), Ordering::Release);
+        true
+    }
+
+    #[inline]
+    fn record_unindexed_oom(&mut self, exp: u64, record_external_oom: bool) {
+        self.unindexed_fallback = true;
+        self.unindexed_earliest_ns = self.unindexed_earliest_ns.min(exp);
+        if record_external_oom {
+            self.unindexed_gen = self.unindexed_gen.wrapping_add(1);
+        }
+        NEXT_TIMERFD_EXPIRY_NS.store(self.earliest(), Ordering::Release);
+    }
+
+    fn update(&mut self, id: u64, new_expiry: Option<u64>) {
+        let _ = self.update_inner(id, new_expiry, true);
+    }
+
+    fn try_ensure_indexed_during_recovery(&mut self, id: u64, exp: u64) -> bool {
+        if self.by_id.get(&id).copied() == Some(exp) {
+            return true;
+        }
+        self.update_inner(id, Some(exp), false)
+    }
+
+    fn pop_due_batch(&mut self, now_mono: u64, out: &mut [u64]) -> (usize, bool) {
+        let mut n = 0usize;
+        while n < out.len() {
+            let Some(&(exp, id)) = self.by_deadline.keys().next() else {
+                break;
+            };
+            if exp > now_mono {
+                break;
+            }
+            let _ = self.by_deadline.remove(&(exp, id));
+            let _ = self.by_id.remove(&id);
+            out[n] = id;
+            n += 1;
+        }
+        let earliest = self.earliest();
+        NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
+        let indexed_more_due = self
+            .by_deadline
+            .keys()
+            .next()
+            .is_some_and(|&(exp, _)| exp <= now_mono);
+        (n, indexed_more_due)
+    }
+}
+
+/// Serializes `drain_unindexed_timerfds_fallback` so two concurrent fallback
+/// scans cannot race on `unindexed_gen` / `unindexed_fallback` teardown.
+/// Lock order: `TIMERFD_FALLBACK_DRAIN_LOCK` -> `TIMERFD_TABLE` /
+/// `TimerFdInstance::inner` -> `TIMERFD_DEADLINES`.
+static TIMERFD_FALLBACK_DRAIN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Zero-allocation fallback drain invoked ONLY when `TIMERFD_DEADLINES`
+/// previously experienced an allocation failure while indexing an armed timerfd.
+/// Scans a bounded snapshot of `TIMERFD_TABLE` in 64-ID stack chunks, fires any
+/// due timers, attempts to re-index armed timers, and clears `unindexed_fallback`
+/// once all armed timerfds are back in the O(log N) deadline index.
+fn drain_unindexed_timerfds_fallback(now_mono: u64) {
+    let _fallback_guard = TIMERFD_FALLBACK_DRAIN_LOCK.lock();
+
+    let start_gen = {
+        let idx = TIMERFD_DEADLINES.lock();
+        if !idx.unindexed_fallback {
+            return;
+        }
+        idx.unindexed_gen
+    };
+
+    const CHUNK: usize = 64;
+    const MAX_BATCHES: usize = (TIMERFD_MAX_INSTANCES / CHUNK) + 2;
+    let max_id = TIMERFD_TABLE.read().instances.keys().next_back().copied();
+    let mut cursor = 0u64;
+    let mut batches = 0usize;
+    let mut any_still_unindexed = false;
+    let mut fallback_min = u64::MAX;
+
+    if let Some(max_id) = max_id {
+        loop {
+            let mut ids = [0u64; CHUNK];
+            let mut count = 0usize;
+            {
+                let table = TIMERFD_TABLE.read();
+                for (&id, _) in table.instances.range(cursor..=max_id) {
+                    ids[count] = id;
+                    count += 1;
+                    if count == CHUNK {
+                        break;
+                    }
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            let last_id = ids[count - 1];
+            for &id in &ids[..count] {
+                let Some(tfd) = get_timerfd(id) else {
+                    continue;
+                };
+                let fired = {
+                    let mut g = tfd.inner.lock();
+                    if g.closed {
+                        false
+                    } else {
+                        let fired = g.advance(now_mono);
+                        if let Some(exp) = g.expiry_mono_ns {
+                            if !TIMERFD_DEADLINES
+                                .lock()
+                                .try_ensure_indexed_during_recovery(id, exp)
+                            {
+                                any_still_unindexed = true;
+                                fallback_min = fallback_min.min(exp);
+                            }
+                        }
+                        fired
+                    }
+                };
+                if fired {
+                    tfd.bump_notify_seq();
+                    tfd.wait_q.wake_all();
+                    wait_key::notify_wait_key(WaitKey::TimerFd(id));
+                }
+            }
+            batches += 1;
+            if count < CHUNK || last_id >= max_id {
+                break;
+            }
+            if batches >= MAX_BATCHES {
+                any_still_unindexed = true;
+                fallback_min = fallback_min.min(now_mono);
+                break;
+            }
+            let Some(next_cursor) = last_id.checked_add(1) else {
+                break;
+            };
+            cursor = next_cursor;
+        }
+    }
+
+    let mut idx = TIMERFD_DEADLINES.lock();
+    if idx.unindexed_gen == start_gen {
+        if any_still_unindexed {
+            idx.unindexed_fallback = true;
+            idx.unindexed_earliest_ns = fallback_min;
+        } else {
+            idx.unindexed_fallback = false;
+            idx.unindexed_earliest_ns = u64::MAX;
+        }
+    } else {
+        idx.unindexed_fallback = true;
+        idx.unindexed_earliest_ns = idx.unindexed_earliest_ns.min(fallback_min);
+    }
+    NEXT_TIMERFD_EXPIRY_NS.store(idx.earliest(), Ordering::Release);
+}
+
+static TIMERFD_DEADLINES: Mutex<TimerFdDeadlineIndex> = Mutex::new(TimerFdDeadlineIndex::new());
+
+/// Synchronize `id`'s armed deadline in `TIMERFD_DEADLINES` and publish
+/// `NEXT_TIMERFD_EXPIRY_NS` in O(log N) without locking any other `timerfd`.
+/// Caller MUST hold `tfd.inner.lock()` to serialize concurrent updates to `id`.
+#[inline]
+fn sync_timerfd_deadline(id: u64, new_expiry: Option<u64>) {
+    TIMERFD_DEADLINES.lock().update(id, new_expiry);
 }
 
 /// Lock-free query returning the earliest armed `timerfd` deadline in
@@ -1268,8 +1702,9 @@ pub fn check_timerfd_tick_irq(now_mono: Option<u64>) {
 }
 
 /// Process-context deferred drain called from `scheduler_hook::process_deferred_work()`.
-/// Advances all expired timerfds, recomputes `NEXT_TIMERFD_EXPIRY_NS`, and wakes
-/// all blocked `read`/`poll`/`select`/`epoll` waiters strictly outside locks.
+/// Pops ONLY expired timerfds from `TIMERFD_DEADLINES` in bounded 64-entry batches,
+/// advances them, re-indexes periodic next deadlines, and wakes blocked waiters
+/// strictly outside locks (#442 `kc-events-tty-6`).
 pub fn drain_deferred_timerfds() {
     // Read-before-swap avoids an unconditional global `lock xchg` on every syscall return.
     if !TIMERFD_DEFERRED.load(Ordering::Acquire) || !TIMERFD_DEFERRED.swap(false, Ordering::AcqRel)
@@ -1278,82 +1713,48 @@ pub fn drain_deferred_timerfds() {
     }
     let now_mono = crate::time::monotonic_ns();
     const DRAIN_CHUNK: usize = 64;
-    let mut fired_ids = [0u64; DRAIN_CHUNK];
-    let mut fired_len = 0usize;
-    let mut fired_overflow = false;
-    let mut earliest = u64::MAX;
+    // Bounded batches prevent an attacker with thousands of periodic timers from
+    // monopolizing a single deferred-work drain pass; remaining due timers
+    // re-arm `TIMERFD_DEFERRED` via `NEXT_TIMERFD_EXPIRY_NS <= now_mono`.
+    const MAX_BATCHES: usize = (TIMERFD_MAX_INSTANCES / DRAIN_CHUNK) + 1;
 
-    {
-        let _expiry_guard = TIMERFD_EXPIRY_LOCK.lock();
-        let table = TIMERFD_TABLE.read();
-        for (&id, tfd) in table.iter() {
-            let mut g = tfd.inner.lock();
-            if g.closed {
-                continue;
-            }
-            if g.advance(now_mono) {
-                if fired_len < fired_ids.len() {
-                    fired_ids[fired_len] = id;
-                    fired_len += 1;
-                } else {
-                    fired_overflow = true;
-                }
-            }
-            if let Some(exp) = g.expiry_mono_ns {
-                if exp < earliest {
-                    earliest = exp;
-                }
-            }
+    for _ in 0..MAX_BATCHES {
+        let mut due_ids = [0u64; DRAIN_CHUNK];
+        let (due_len, more_due) = TIMERFD_DEADLINES
+            .lock()
+            .pop_due_batch(now_mono, &mut due_ids);
+        if due_len == 0 {
+            break;
         }
-        NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
-    }
-
-    if !fired_overflow {
-        for &id in &fired_ids[..fired_len] {
-            if let Some(tfd) = get_timerfd(id) {
+        for &id in &due_ids[..due_len] {
+            let Some(tfd) = get_timerfd(id) else {
+                continue;
+            };
+            let fired = {
+                let mut g = tfd.inner.lock();
+                if g.closed {
+                    false
+                } else {
+                    let fired = g.advance(now_mono);
+                    if let Some(next_exp) = g.expiry_mono_ns {
+                        sync_timerfd_deadline(id, Some(next_exp));
+                    }
+                    fired
+                }
+            };
+            if fired {
                 tfd.bump_notify_seq();
                 tfd.wait_q.wake_all();
-            }
-            wait_key::notify_wait_key(WaitKey::TimerFd(id));
-        }
-    } else {
-        // Overflow fallback (>64 timerfds expired in one tick): sweep in fixed
-        // 64-entry chunks so stack usage stays O(1) while waking every expired
-        // timerfd strictly outside locks.
-        let mut cursor = 0u64;
-        loop {
-            let mut chunk = [0u64; DRAIN_CHUNK];
-            let mut chunk_len = 0usize;
-            let mut last_seen = 0u64;
-            {
-                let table = TIMERFD_TABLE.read();
-                for (&id, tfd) in table.range(cursor..) {
-                    last_seen = id;
-                    let g = tfd.inner.lock();
-                    if !g.closed && g.expirations > 0 {
-                        chunk[chunk_len] = id;
-                        chunk_len += 1;
-                        if chunk_len == DRAIN_CHUNK {
-                            break;
-                        }
-                    }
-                }
-            }
-            for &id in &chunk[..chunk_len] {
-                if let Some(tfd) = get_timerfd(id) {
-                    tfd.bump_notify_seq();
-                    tfd.wait_q.wake_all();
-                }
                 wait_key::notify_wait_key(WaitKey::TimerFd(id));
             }
-            if chunk_len < DRAIN_CHUNK {
-                break;
-            }
-            let Some(next) = last_seen.checked_add(1) else {
-                break;
-            };
-            cursor = next;
         }
+        if !more_due {
+            break;
+        }
+    }
+
+    if TIMERFD_DEADLINES.lock().unindexed_fallback {
+        drain_unindexed_timerfds_fallback(now_mono);
     }
 }
 
@@ -1400,6 +1801,7 @@ pub fn encode_signalfd_siginfo(sig: Signal, info: SigInfo, dst: &mut [u8; SIGNAL
 /// Core kernel object for one `signalfd(2)` instance.
 pub struct SignalFdInstance {
     pub id: u64,
+    quota_host_uid: u32,
     mask: AtomicU64,
     nonblock: AtomicBool,
     closed: AtomicBool,
@@ -1410,7 +1812,12 @@ pub struct SignalFdInstance {
 }
 
 impl SignalFdInstance {
-    fn try_new_arc(id: u64, raw_mask: u64, nonblock: bool) -> Result<Arc<Self>, SyscallError> {
+    fn try_new_arc(
+        id: u64,
+        raw_mask: u64,
+        nonblock: bool,
+        quota_host_uid: u32,
+    ) -> Result<Arc<Self>, SyscallError> {
         let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
         let reservation =
             try_reserve_heap(HeapClass::SocketObject, bytes).map_err(|_| SyscallError::ENOMEM)?;
@@ -1418,6 +1825,7 @@ impl SignalFdInstance {
         let clean_mask = raw_mask & !crate::signal::uncatchable_mask();
         Arc::try_new(Self {
             id,
+            quota_host_uid,
             mask: AtomicU64::new(clean_mask),
             nonblock: AtomicBool::new(nonblock),
             closed: AtomicBool::new(false),
@@ -1719,6 +2127,10 @@ impl SignalFdInstance {
             if self.closed.load(Ordering::Acquire) {
                 return Err(SyscallError::EBADF);
             }
+            // Snapshot wait_q wake_epoch BEFORE checking pending signals so a
+            // concurrent `notify_signalfds_for_signal` wakeup cannot be missed
+            // in the window before sleeping (#442 `kc-events-tty-7`).
+            let wait_epoch = self.wait_q.wake_epoch();
             let seq = self.notify_seq.load(Ordering::SeqCst);
             let mask = self.mask();
 
@@ -1828,7 +2240,7 @@ impl SignalFdInstance {
             if self.notify_seq.load(Ordering::SeqCst) != seq {
                 continue;
             }
-            match self.wait_q.wait_with_timeout(None) {
+            match self.wait_q.wait_since(wait_epoch, None) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
                 net::WaitOutcome::Interrupted => {
@@ -1846,8 +2258,8 @@ impl SignalFdInstance {
     }
 }
 
-static SIGNALFD_TABLE: RwLock<AdmittedMap<u64, Arc<SignalFdInstance>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+static SIGNALFD_TABLE: RwLock<QuotaInstanceTable<SignalFdInstance, SIGNALFD_MAX_INSTANCES>> =
+    RwLock::new(QuotaInstanceTable::new(&SIGNALFD_LEDGER));
 static NEXT_SIGNALFD_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_SIGNALFDS: AtomicUsize = AtomicUsize::new(0);
 static SIGNALFD_BLOCKING_WAITERS: AtomicUsize = AtomicUsize::new(0);
@@ -1860,24 +2272,57 @@ pub fn has_active_signalfds() -> bool {
 #[inline]
 pub fn has_active_signalfd_waiters() -> bool {
     ACTIVE_SIGNALFDS.load(Ordering::Acquire) != 0
-        && (SIGNALFD_BLOCKING_WAITERS.load(Ordering::Acquire) != 0
-            || wait_key::has_active_waiters())
+        && (SIGNALFD_BLOCKING_WAITERS.load(Ordering::SeqCst) != 0 || wait_key::has_active_waiters())
 }
 
 pub fn get_signalfd(id: u64) -> Option<Arc<SignalFdInstance>> {
-    SIGNALFD_TABLE.read().get(&id).cloned()
+    SIGNALFD_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|e| Arc::clone(&e.inst))
 }
 
 pub fn create_signalfd(
     raw_mask: u64,
     nonblock: bool,
 ) -> Result<Arc<SignalFdInstance>, SyscallError> {
+    create_signalfd_for_principal(raw_mask, nonblock, current_effective_host_principal())
+}
+
+#[cfg(test)]
+fn create_signalfd_for_host_uid(
+    raw_mask: u64,
+    nonblock: bool,
+    host_uid: u32,
+) -> Result<Arc<SignalFdInstance>, SyscallError> {
+    create_signalfd_for_principal(
+        raw_mask,
+        nonblock,
+        ResourcePrincipal::effective_host_uid(host_uid, true),
+    )
+}
+
+fn create_signalfd_for_principal(
+    raw_mask: u64,
+    nonblock: bool,
+    principal: ResourcePrincipal,
+) -> Result<Arc<SignalFdInstance>, SyscallError> {
+    let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
+    SIGNALFD_LEDGER
+        .check_reserve(
+            principal,
+            1,
+            QuotaInstanceTable::<SignalFdInstance, SIGNALFD_MAX_INSTANCES>::POLICY,
+        )
+        .map_err(map_eventfd_ledger_err)?;
     let id = NEXT_SIGNALFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::ENFILE)?;
     let sfd = if let Some(mut reused) = try_pop_recycled_arc(&SIGNALFD_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
             inst.id = id;
+            inst.quota_host_uid = host_uid;
             *inst.mask.get_mut() = raw_mask & !crate::signal::uncatchable_mask();
             *inst.nonblock.get_mut() = nonblock;
             *inst.closed.get_mut() = false;
@@ -1886,22 +2331,23 @@ pub fn create_signalfd(
             reused
         } else {
             drop(reused);
-            SignalFdInstance::try_new_arc(id, raw_mask, nonblock)?
+            SignalFdInstance::try_new_arc(id, raw_mask, nonblock, host_uid)?
         }
     } else {
-        SignalFdInstance::try_new_arc(id, raw_mask, nonblock)?
+        SignalFdInstance::try_new_arc(id, raw_mask, nonblock, host_uid)?
     };
-    let mut table = SIGNALFD_TABLE.write();
-    if table.len() >= SIGNALFD_MAX_INSTANCES {
-        drop(table);
-        drop(sfd);
-        return Err(SyscallError::ENFILE);
-    }
-    if table.try_insert(id, sfd.clone()).is_err() {
-        drop(table);
-        drop(sfd);
-        return Err(SyscallError::ENOMEM);
-    }
+    let retired = {
+        let mut table = SIGNALFD_TABLE.write();
+        match table.try_register(id, sfd.clone(), principal) {
+            Ok(retired) => retired,
+            Err(err) => {
+                drop(table);
+                drop(sfd);
+                return Err(err);
+            }
+        }
+    };
+    drop(retired);
     let _ =
         ACTIVE_SIGNALFDS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
     Ok(sfd)
@@ -1910,7 +2356,7 @@ pub fn create_signalfd(
 pub fn close_signalfd(id: u64) {
     let Some(sfd) = ({
         let mut table = SIGNALFD_TABLE.write();
-        let removed = table.remove_retaining_capacity(&id);
+        let removed = table.unregister(id);
         if removed.is_some() {
             let prev = ACTIVE_SIGNALFDS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "ACTIVE_SIGNALFDS underflow");
@@ -1942,7 +2388,9 @@ pub fn notify_signalfds_for_signal(signal: Signal) {
     if !has_active_signalfds() {
         return;
     }
-    if SIGNALFD_BLOCKING_WAITERS.load(Ordering::Acquire) == 0 && !wait_key::has_active_waiters() {
+    let has_blocking = SIGNALFD_BLOCKING_WAITERS.load(Ordering::SeqCst) != 0;
+    let has_poll = wait_key::has_active_waiters();
+    if !has_blocking && !has_poll {
         return;
     }
     let bit = signal.bit();
@@ -1951,16 +2399,18 @@ pub fn notify_signalfds_for_signal(signal: Signal) {
     let mut overflow = false;
     {
         let table = SIGNALFD_TABLE.read();
-        for (&id, sfd) in table.iter() {
+        for (&id, entry) in table.instances.iter() {
+            let sfd = &entry.inst;
             if (sfd.mask() & bit) != 0 {
                 sfd.bump_notify_seq();
-                if sfd.wait_q.has_waiters() || wait_key::has_active_waiters() {
-                    if wake_n < wake_ids.len() {
-                        wake_ids[wake_n] = id;
-                        wake_n += 1;
-                    } else {
-                        overflow = true;
-                    }
+                // Always wake when any blocking signalfd reader is active (even if
+                // it has not yet registered in `wait_q`), so `wait_q.wake_all()`
+                // advances `wake_epoch` for `wait_since` (#442 `kc-events-tty-7`).
+                if wake_n < wake_ids.len() {
+                    wake_ids[wake_n] = id;
+                    wake_n += 1;
+                } else {
+                    overflow = true;
                 }
             }
         }
@@ -1974,7 +2424,8 @@ pub fn notify_signalfds_for_signal(signal: Signal) {
             let mut last_seen = 0u64;
             {
                 let table = SIGNALFD_TABLE.read();
-                for (&id, sfd) in table.range(cursor..) {
+                for (&id, entry) in table.instances.range(cursor..) {
+                    let sfd = &entry.inst;
                     last_seen = id;
                     if (sfd.mask() & bit) != 0 {
                         chunk[chunk_len] = id;
@@ -1986,10 +2437,14 @@ pub fn notify_signalfds_for_signal(signal: Signal) {
                 }
             }
             for &id in &chunk[..chunk_len] {
-                if let Some(sfd) = get_signalfd(id) {
-                    sfd.wait_q.wake_all();
+                if has_blocking {
+                    if let Some(sfd) = get_signalfd(id) {
+                        sfd.wait_q.wake_all();
+                    }
                 }
-                wait_key::notify_wait_key(WaitKey::SignalFd(id));
+                if has_poll {
+                    wait_key::notify_wait_key(WaitKey::SignalFd(id));
+                }
             }
             if chunk_len < WAKE_CHUNK {
                 break;
@@ -2002,12 +2457,14 @@ pub fn notify_signalfds_for_signal(signal: Signal) {
         return;
     }
     for &id in &wake_ids[..wake_n] {
-        if let Some(sfd) = get_signalfd(id) {
-            if sfd.wait_q.has_waiters() {
+        if has_blocking {
+            if let Some(sfd) = get_signalfd(id) {
                 sfd.wait_q.wake_all();
             }
         }
-        wait_key::notify_wait_key(WaitKey::SignalFd(id));
+        if has_poll {
+            wait_key::notify_wait_key(WaitKey::SignalFd(id));
+        }
     }
 }
 
@@ -2038,6 +2495,7 @@ pub struct PidFdInstance {
     pub id: u64,
     pub target_tgid: crate::process::ProcessId,
     pub target_generation: u64,
+    quota_host_uid: u32,
     nonblock: AtomicBool,
     refcount: AtomicUsize,
     _arc_charge: HeapCharge,
@@ -2049,6 +2507,7 @@ impl PidFdInstance {
         target_tgid: crate::process::ProcessId,
         target_generation: u64,
         nonblock: bool,
+        quota_host_uid: u32,
     ) -> Result<Arc<Self>, SyscallError> {
         let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
         let reservation =
@@ -2058,6 +2517,7 @@ impl PidFdInstance {
             id,
             target_tgid,
             target_generation,
+            quota_host_uid,
             nonblock: AtomicBool::new(nonblock),
             refcount: AtomicUsize::new(1),
             _arc_charge: charge,
@@ -2134,12 +2594,16 @@ impl PidFdInstance {
     }
 }
 
-static PIDFD_TABLE: RwLock<AdmittedMap<u64, Arc<PidFdInstance>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+static PIDFD_TABLE: RwLock<QuotaInstanceTable<PidFdInstance, PIDFD_MAX_INSTANCES>> =
+    RwLock::new(QuotaInstanceTable::new(&PIDFD_LEDGER));
 static NEXT_PIDFD_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn get_pidfd(id: u64) -> Option<Arc<PidFdInstance>> {
-    PIDFD_TABLE.read().get(&id).cloned()
+    PIDFD_TABLE
+        .read()
+        .instances
+        .get(&id)
+        .map(|e| Arc::clone(&e.inst))
 }
 
 pub fn create_pidfd(
@@ -2147,26 +2611,64 @@ pub fn create_pidfd(
     target_generation: u64,
     nonblock: bool,
 ) -> Result<Arc<PidFdInstance>, SyscallError> {
+    create_pidfd_for_principal(
+        target_tgid,
+        target_generation,
+        nonblock,
+        current_effective_host_principal(),
+    )
+}
+
+#[cfg(test)]
+fn create_pidfd_for_host_uid(
+    target_tgid: crate::process::ProcessId,
+    target_generation: u64,
+    nonblock: bool,
+    host_uid: u32,
+) -> Result<Arc<PidFdInstance>, SyscallError> {
+    create_pidfd_for_principal(
+        target_tgid,
+        target_generation,
+        nonblock,
+        ResourcePrincipal::effective_host_uid(host_uid, true),
+    )
+}
+
+fn create_pidfd_for_principal(
+    target_tgid: crate::process::ProcessId,
+    target_generation: u64,
+    nonblock: bool,
+    principal: ResourcePrincipal,
+) -> Result<Arc<PidFdInstance>, SyscallError> {
+    let host_uid = principal.host_uid().unwrap_or(UNMAPPED_HOST_UID);
+    PIDFD_LEDGER
+        .check_reserve(
+            principal,
+            1,
+            QuotaInstanceTable::<PidFdInstance, PIDFD_MAX_INSTANCES>::POLICY,
+        )
+        .map_err(map_eventfd_ledger_err)?;
     let id = NEXT_PIDFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::ENFILE)?;
-    let pfd = PidFdInstance::try_new_arc(id, target_tgid, target_generation, nonblock)?;
-    let mut table = PIDFD_TABLE.write();
-    if table.len() >= PIDFD_MAX_INSTANCES {
-        drop(table);
-        drop(pfd);
-        return Err(SyscallError::ENFILE);
-    }
-    if table.try_insert(id, pfd.clone()).is_err() {
-        drop(table);
-        drop(pfd);
-        return Err(SyscallError::ENOMEM);
-    }
+    let pfd = PidFdInstance::try_new_arc(id, target_tgid, target_generation, nonblock, host_uid)?;
+    let retired = {
+        let mut table = PIDFD_TABLE.write();
+        match table.try_register(id, pfd.clone(), principal) {
+            Ok(retired) => retired,
+            Err(err) => {
+                drop(table);
+                drop(pfd);
+                return Err(err);
+            }
+        }
+    };
+    drop(retired);
     Ok(pfd)
 }
 
 pub fn close_pidfd(id: u64) {
-    let removed = { PIDFD_TABLE.write().remove_retaining_capacity(&id) };
+    let removed = PIDFD_TABLE.write().unregister(id);
     drop(removed);
 }
 
@@ -2402,4 +2904,124 @@ mod tests {
         close_pidfd(pfd.id);
         assert!(get_pidfd(pfd.id).is_none());
     }
+
+    #[test]
+    fn signalfd_notify_advances_wait_epoch_for_blocking_reader_before_sleep() {
+        mm::publish_heap_budgets();
+
+        let sfd = create_signalfd(Signal::SIGUSR1.bit(), false).expect("signalfd");
+        // Simulate a blocking reader inside `read_with_commit` that has entered
+        // `BlockingWaiterGuard` and snapshotted `wait_epoch`, but has NOT yet
+        // registered in `sfd.wait_q` (`has_waiters() == false`).
+        let _guard = BlockingWaiterGuard::enter(&SIGNALFD_BLOCKING_WAITERS);
+        let epoch_before = sfd.wait_q.wake_epoch();
+        let seq_before = sfd.notify_seq.load(Ordering::SeqCst);
+        assert!(!sfd.wait_q.has_waiters());
+
+        notify_signalfds_for_signal(Signal::SIGUSR1);
+
+        assert_ne!(
+            sfd.notify_seq.load(Ordering::SeqCst),
+            seq_before,
+            "notify_seq must advance"
+        );
+        assert_ne!(
+            sfd.wait_q.wake_epoch(),
+            epoch_before,
+            "wait_q wake_epoch must advance even before reader registers in wait_q"
+        );
+
+        drop(_guard);
+        close_signalfd(sfd.id);
+    }
+
+    /// Serializes host tests that mutate `TIMERFD_DEADLINES.unindexed_fallback`
+    /// or hold an unrelated `TimerFdInstance::inner` lock across
+    /// `drain_deferred_timerfds()`.
+    pub(super) static TIMERFD_DRAIN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn timerfd_deadline_index_skips_unrelated_timers_and_clamps_tiny_interval() {
+        mm::publish_heap_budgets();
+        let _drain_test_guard = TIMERFD_DRAIN_TEST_LOCK.lock();
+
+        let unrelated = create_timerfd(CLOCK_MONOTONIC, true).expect("unrelated timerfd");
+        let near = create_timerfd(CLOCK_MONOTONIC, true).expect("near timerfd");
+
+        // Arm `unrelated` far in the future (100 seconds).
+        unrelated
+            .settime(0, 0, 100 * NS_PER_SEC)
+            .expect("arm unrelated");
+
+        // Hold `unrelated.inner.lock()` on the CURRENT thread while arming,
+        // polling, and draining `near`. If timerfd updates or drains still
+        // scanned all timerfds, acquiring `unrelated.inner.lock()` recursively
+        // would deadlock immediately; returning cleanly proves O(log N) isolation.
+        {
+            let _hold = unrelated.inner.lock();
+            // 1 ns periodic interval must be clamped to MIN_TIMERFD_INTERVAL_NS.
+            near.settime(0, 1, 1_000_000).expect("arm near");
+            let (interval, _) = near.gettime().expect("gettime near");
+            assert_eq!(interval, MIN_TIMERFD_INTERVAL_NS);
+
+            for _ in 0..3 {
+                crate::time::on_timer_tick();
+            }
+            TIMERFD_DEFERRED.store(true, Ordering::Release);
+            drain_deferred_timerfds();
+            assert!(near.poll_readiness().readable);
+        }
+
+        close_timerfd(near.id);
+        close_timerfd(unrelated.id);
+    }
+
+    #[test]
+    fn eventfd_family_per_uid_quotas_and_root_reserve() {
+        mm::publish_heap_budgets();
+
+        // 1) Boundary contract for per-UID share (1/4) and root reserve (256).
+        type EfdTable = QuotaInstanceTable<EventFdInstance, EVENTFD_MAX_INSTANCES>;
+        assert_eq!(
+            EfdTable::check_quota(EfdTable::PER_UID_CAP, EfdTable::PER_UID_CAP, 1000),
+            Err(SyscallError::ENFILE)
+        );
+        assert_eq!(
+            EfdTable::check_quota(EfdTable::PER_UID_CAP, 0, 1001),
+            Ok(())
+        );
+        assert_eq!(
+            EfdTable::check_quota(EVENTFD_MAX_INSTANCES - EVENT_FD_ROOT_RESERVE, 0, 1001),
+            Err(SyscallError::ENFILE)
+        );
+        assert_eq!(
+            EfdTable::check_quota(EVENTFD_MAX_INSTANCES - EVENT_FD_ROOT_RESERVE, 0, 0),
+            Ok(())
+        );
+
+        // 2) End-to-end UID tracking and cleanup on close across all 4 families.
+        let efd = create_eventfd_for_host_uid(0, false, true, 3100).expect("efd");
+        let tfd = create_timerfd_for_host_uid(CLOCK_MONOTONIC, true, 3100).expect("tfd");
+        let sfd = create_signalfd_for_host_uid(Signal::SIGUSR1.bit(), true, 3100).expect("sfd");
+        let pfd = create_pidfd_for_host_uid(999_998, 1, true, 3100).expect("pfd");
+
+        assert_eq!(EVENTFD_TABLE.read().uid_count(3100), 1);
+        assert_eq!(TIMERFD_TABLE.read().uid_count(3100), 1);
+        assert_eq!(SIGNALFD_TABLE.read().uid_count(3100), 1);
+        assert_eq!(PIDFD_TABLE.read().uid_count(3100), 1);
+
+        close_eventfd(efd.id);
+        close_timerfd(tfd.id);
+        close_signalfd(sfd.id);
+        close_pidfd(pfd.id);
+
+        assert_eq!(EVENTFD_TABLE.read().uid_count(3100), 0);
+        assert_eq!(TIMERFD_TABLE.read().uid_count(3100), 0);
+        assert_eq!(SIGNALFD_TABLE.read().uid_count(3100), 0);
+        assert_eq!(PIDFD_TABLE.read().uid_count(3100), 0);
+    }
 }
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/event_fd_timer_uid.rs"]
+mod event_fd_timer_uid_regression_tests;

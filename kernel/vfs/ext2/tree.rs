@@ -182,14 +182,27 @@ impl Ext2Fs {
         let current = self.mapping_bytes.load(Ordering::Acquire);
         let bytes = self.block_size as usize;
         match delta {
-            1 => current
-                .checked_add(bytes)
-                .filter(|next| *next <= MAX_OWNERSHIP_MAPPING_BYTES)
-                .ok_or(FsError::NoSpace),
+            1 => self.check_mapping_budget(1),
             -1 => current.checked_sub(bytes).ok_or(FsError::Invalid),
             0 => Ok(current),
             _ => Err(FsError::Invalid),
         }
+    }
+
+    /// Return the committed usage after growth, leaving all other promises intact.
+    pub(super) fn check_mapping_budget(&self, blocks: usize) -> Result<usize, FsError> {
+        let bytes = blocks
+            .checked_mul(self.block_size as usize)
+            .ok_or(FsError::NoSpace)?;
+        let reserved = self.reserved_mapping_bytes.load(Ordering::Acquire);
+        self.mapping_bytes
+            .load(Ordering::Acquire)
+            .checked_add(bytes)
+            .filter(|next| {
+                next.checked_add(reserved)
+                    .is_some_and(|total| total <= MAX_OWNERSHIP_MAPPING_BYTES)
+            })
+            .ok_or(FsError::NoSpace)
     }
 
     /// Full ownership admission accounts for every allocated bitmap bit.
@@ -201,22 +214,23 @@ impl Ext2Fs {
             .checked_sub(sb.first_data_block)
             .ok_or(FsError::Invalid)?
             .saturating_sub(MAX_OWNERSHIP_REFERENCES as u32);
+        let reserved = u32::try_from(self.reserved_blocks.load(Ordering::Acquire))
+            .map_err(|_| FsError::NoSpace)?;
         sb.free_blocks_count
-            .checked_sub(blocks)
+            .checked_sub(reserved)
+            .and_then(|available| available.checked_sub(blocks))
             .filter(|remaining| *remaining >= free_floor)
             .ok_or(FsError::NoSpace)?;
         Ok(())
     }
 
-    /// Check the complete missing path, including its data leaf, before any
-    /// sparse-gap zeroing or mapping initialization. The metadata lock keeps
-    /// these budgets stable through allocation and publication.
-    pub(super) fn check_tree_allocation_budget(
+    /// Return the data pointer (zero for a hole) and missing ancestor count.
+    pub(super) fn tree_allocation_need(
         &self,
         raw: &Ext2InodeRaw,
         logical: u32,
         scratch: &mut Ext2MutationScratch,
-    ) -> Result<(), FsError> {
+    ) -> Result<(u32, usize), FsError> {
         let path = self.block_path(logical)?;
         let mut physical = raw.block[path.root];
         let mut missing = 0;
@@ -228,19 +242,29 @@ impl Ext2Fs {
             self.read_block(physical, scratch.block_mut())?;
             physical = read_u32_le(scratch.block(), path.indices[usize::from(hop)])?;
         }
+        Ok((physical, missing))
+    }
+
+    /// Check the complete missing path, including its data leaf, before any
+    /// sparse-gap zeroing or mapping initialization. The metadata lock keeps
+    /// these budgets stable through allocation and publication. Return the
+    /// number of missing mapping blocks for delayed-allocation reservations.
+    pub(super) fn check_tree_allocation_budget(
+        &self,
+        raw: &Ext2InodeRaw,
+        logical: u32,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<usize, FsError> {
+        let (physical, missing) = self.tree_allocation_need(raw, logical, scratch)?;
         if physical == 0 {
-            self.mapping_bytes
-                .load(Ordering::Acquire)
-                .checked_add(missing * self.block_size as usize)
-                .filter(|next| *next <= MAX_OWNERSHIP_MAPPING_BYTES)
-                .ok_or(FsError::NoSpace)?;
+            self.check_mapping_budget(missing)?;
             let blocks = missing as u32 + 1;
             self.check_allocation_budget(blocks)?;
             raw.blocks_lo
                 .checked_add(blocks * (self.block_size / 512))
                 .ok_or(FsError::Invalid)?;
         }
-        Ok(())
+        Ok(missing)
     }
 
     /// Writers and recovery must admit the same live parent shape. Reject
@@ -712,21 +736,25 @@ impl Ext2Fs {
             empty_dir[4..6].copy_from_slice(&(self.block_size as u16).to_le_bytes());
             let ts = super::ext2_now_timestamp();
             let inode_target = self.inode_write_target(parent.ino)?;
-            return self.extent_write_chunk_locked(
+            let cursor = u64::from(raw.size_lo);
+            self.extent_mutate_block_locked(
                 parent,
                 raw,
                 journal,
                 inode_target,
                 scratch,
-                u64::from(raw.size_lo),
                 logical,
-                0,
-                &empty_dir,
-                u64::from(size),
                 ts,
-                false,
-                None,
-            );
+                Some(super::extents::ExtentWrite {
+                    cursor,
+                    offset_in_block: 0,
+                    chunk: &empty_dir,
+                    published_size: u64::from(size),
+                    preserve_mapped_cache: false,
+                    expected_dirty_gen: None,
+                }),
+            )?;
+            return Ok(());
         }
         self.ensure_tree_path(parent, raw, logical, journal, scratch, None)?;
         let edge = self.tree_edge(raw, logical, 0, &[], &[], scratch)?;
