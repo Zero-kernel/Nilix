@@ -11597,19 +11597,19 @@ fn arm_async_poll_add(
         fixed,
         force_async,
         owner_ctx,
-        deferred_chain,
+        || Ok(deferred_chain),
         None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn arm_async_poll_add_with_credit(
+fn arm_async_poll_add_with_credit<'tail>(
     state: &IoUringState,
     sqe: &IoUringSqe,
     fixed: bool,
     force_async: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: &mut Option<DeferredLinkChain>,
+    prepare_tail: impl FnOnce() -> Result<&'tail mut Option<DeferredLinkChain>, SyscallError>,
     credit: Option<&mut CqeCreditGuard<'_>>,
 ) -> Result<PollAddOutcome, SyscallError> {
     if (sqe.len & !IORING_POLL_ADD_MULTI) != 0 {
@@ -11720,27 +11720,31 @@ fn arm_async_poll_add_with_credit(
             // For CgroupPsi, fall through to async arming on CQ+overflow saturation
             // so the PSI trigger generation remains unconsumed until CQ drains.
             if psi_consume.is_none() {
-                // CQ + overflow exhausted: first park in the preallocated zero-heap
-                // `pending_nodrop_cqes` FIFO (independent of `IORING_MAX_ASYNC_REQS`
-                // and heap admission); only if all 32 emergency slots are also full
-                // fall through to an armed `PendingPollCqe`.
-                if try_push_pending_nodrop_cqe(
-                    state,
-                    sqe.user_data,
-                    res,
-                    0,
-                    false,
-                    Some(deferred_chain),
-                ) {
-                    drop(file);
-                    return Ok(PollAddOutcome::DeferredPending(res));
-                }
                 initial_pending_cqe = Some(PendingPollCqe {
                     res,
                     flags: 0,
                     terminal: true,
                 });
             }
+        }
+    }
+
+    // An immediate CQE leaves the batch cursor and all successor snapshots
+    // with the submitter. Only materialize the tail when ownership must pass
+    // to the nodrop FIFO or an async request, before publishing either one
+    // and outside all graph, submission and request locks.
+    let deferred_chain = prepare_tail()?;
+    if let Some(pending) = initial_pending_cqe {
+        if try_push_pending_nodrop_cqe(
+            state,
+            sqe.user_data,
+            pending.res,
+            pending.flags,
+            false,
+            Some(deferred_chain),
+        ) {
+            drop(file);
+            return Ok(PollAddOutcome::DeferredPending(pending.res));
         }
     }
 
@@ -16412,44 +16416,29 @@ fn submit_sqe_batch_inner<'a>(
             batch.len()
         };
 
-        // Async `IORING_OP_POLL_ADD`.
+        // Async `IORING_OP_POLL_ADD`. A failed arm leaves any prepared
+        // snapshots in our slot for restoration before a hardlink continues.
         if sqe.opcode == IORING_OP_POLL_ADD {
-            let mut deferred = match build_deferred_chain(
-                state,
-                batch,
-                preimported_iovecs.as_deref_mut(),
-                preimported_meta.as_deref_mut(),
-                deferred_tail_start,
-                is_hardlink,
-                owner_ctx,
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    publish_sqe_cqe_with_credit(
-                        state,
-                        sqe,
-                        e as i32,
-                        0,
-                        from_async_ctx,
-                        owner_ctx,
-                        active_credit.as_deref_mut(),
-                    );
-                    if is_link && !is_hardlink {
-                        link_broken = true;
-                    }
-                    in_link_chain = is_link || is_hardlink;
-                    last_async_req_id = None;
-                    idx += 1;
-                    continue;
-                }
-            };
+            let mut deferred = None;
+            let slot = &mut deferred;
             match arm_async_poll_add_with_credit(
                 state,
                 sqe,
                 fixed,
                 is_async_flag || from_async_ctx,
                 owner_ctx,
-                &mut deferred,
+                || {
+                    *slot = build_deferred_chain(
+                        state,
+                        batch,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                        deferred_tail_start,
+                        is_hardlink,
+                        owner_ctx,
+                    )?;
+                    Ok(slot)
+                },
                 active_credit.as_deref_mut(),
             ) {
                 Ok(PollAddOutcome::Armed(req_id)) => {
@@ -16498,12 +16487,6 @@ fn submit_sqe_batch_inner<'a>(
                     continue;
                 }
                 Ok(PollAddOutcome::ImmediatePosted(r, _cf)) => {
-                    restore_deferred_chain_snapshots(
-                        deferred,
-                        deferred_tail_start,
-                        preimported_iovecs.as_deref_mut(),
-                        preimported_meta.as_deref_mut(),
-                    );
                     audit_io_uring_sqe_result(sqe.opcode, &sqe_audit_args(sqe), r, owner_ctx);
                     notify_cqe_published(state, from_async_ctx);
                     drain_ring_completions(state);
@@ -37799,6 +37782,148 @@ mod uring_wave4_tests {
             .lock()
             .get(&crate::wait_key::WaitKey::Inotify(id))
             .is_none());
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_linked_poll_materializes_only_the_deferred_suffix() {
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let proc = crate::process::Process::try_new_pcb(
+            4308,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("linked-poll", ""),
+            120,
+        )
+        .expect("poll owner");
+        let owner = IoUringOwnerCtx::from_process(4308, &proc);
+        let ring = make_test_io_uring_state(763_080, 32, 32);
+        let ready = make_test_io_uring_state(763_081, 4, 4);
+        let delayed = make_test_io_uring_state(763_082, 4, 4);
+        let install = |target: &Arc<IoUringState>| {
+            let desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .expect("ring fd")
+                .finalize(IoUringFile {
+                    state: Arc::clone(target),
+                });
+            proc.lock().allocate_fd(desc).expect("install ring fd")
+        };
+        let ready_fd = install(&ready);
+        let delayed_fd = install(&delayed);
+        assert!(write_cqe_slot(&ready, 1, 0, 0).is_some());
+
+        let submit = |batch: &[IoUringSqe]| {
+            let mut credit = {
+                let _guard = ring.submit_lock.lock();
+                try_reserve_cqe_credits_locked(&ring, batch.len()).expect("batch credits")
+            };
+            let outcome = submit_sqe_batch_inner(
+                &ring,
+                batch,
+                None,
+                None,
+                false,
+                false,
+                Some(&owner),
+                Some(&mut credit),
+            );
+            assert_eq!(outcome.submitted, batch.len());
+            assert!(outcome.repark.is_none());
+            let unused = credit.remaining;
+            credit.release_returning_unused();
+            assert_eq!(ring.reserved_cqe_slots.load(Ordering::Acquire), 0);
+            unused
+        };
+        let assert_idle = || {
+            assert_eq!(pop_test_cqe(&ring), None);
+            assert!(ring.async_reqs.lock().is_empty());
+            assert!(ring.pending_deferred_chains.lock().is_empty());
+            assert_eq!(ring.deferred_chain_slots.load(Ordering::Acquire), 0);
+            assert_eq!(ring.inflight_sqes.load(Ordering::Acquire), 0);
+            assert_eq!(ring.reserved_cqe_slots.load(Ordering::Acquire), 0);
+        };
+        let readable = i32::from(crate::poll::POLLIN);
+        let mut batch: [IoUringSqe; 32] = core::array::from_fn(|i| IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            flags: if i == 31 { 0 } else { IOSQE_IO_LINK },
+            fd: ready_fd,
+            op_flags: crate::poll::POLLIN as u32,
+            user_data: i as u64,
+            ..IoUringSqe::default()
+        });
+
+        // Refuse every tail reservation. The old eager builder would fail at
+        // SQE 0, before copying the first of 496 redundant successor entries.
+        {
+            struct ResetReserve;
+            impl Drop for ResetReserve {
+                fn drop(&mut self) {
+                    TEST_FAIL_DEFERRED_CHAIN_SLOT_RESERVE.store(false, Ordering::Release);
+                }
+            }
+            let _reset = ResetReserve;
+            TEST_FAIL_DEFERRED_CHAIN_SLOT_RESERVE.store(true, Ordering::Release);
+            assert_eq!(submit(&batch), 0);
+            for sqe in &batch {
+                assert_eq!(pop_test_cqe(&ring), Some((sqe.user_data, readable, 0)));
+            }
+            assert_idle();
+
+            // A real handoff still needs a slot. On failure only a hardlink
+            // may run its successor, and no pending poll may escape.
+            batch[1].fd = delayed_fd;
+            batch[2].flags = 0;
+            for (flags, expected) in [
+                (IOSQE_IO_LINK, IORING_ERR_ECANCELED),
+                (IOSQE_IO_HARDLINK, readable),
+            ] {
+                batch[1].flags = flags;
+                assert_eq!(submit(&batch[..3]), 0);
+                assert_eq!(pop_test_cqe(&ring), Some((0, readable, 0)));
+                assert_eq!(
+                    pop_test_cqe(&ring),
+                    Some((1, SyscallError::ENOMEM as i32, 0))
+                );
+                assert_eq!(pop_test_cqe(&ring), Some((2, expected, 0)));
+                assert_idle();
+            }
+        }
+
+        // Delay a middle poll. Only its predecessors post now, and the
+        // request owns exactly the untouched suffix until readiness changes.
+        batch[1].fd = ready_fd;
+        batch[1].flags = IOSQE_IO_LINK;
+        batch[2].flags = IOSQE_IO_LINK;
+        batch[2].fd = delayed_fd;
+        batch[4].flags = 0;
+        assert_eq!(submit(&batch[..5]), 3);
+        for id in 0..2 {
+            assert_eq!(pop_test_cqe(&ring), Some((id, readable, 0)));
+        }
+        assert_eq!(check_async_polls(&ring), 0);
+        assert_eq!(pop_test_cqe(&ring), None);
+        assert_eq!(ring.inflight_sqes.load(Ordering::Acquire), 1);
+        assert_eq!(ring.deferred_chain_slots.load(Ordering::Acquire), 1);
+        {
+            let reqs = ring.async_reqs.lock();
+            assert_eq!(reqs.len(), 1);
+            let req = &reqs.as_slice()[0];
+            assert_eq!(req.user_data, 2);
+            let tail = req.deferred_chain.as_ref().expect("poll successors");
+            assert_eq!(tail.sqes.len(), 2);
+            assert_eq!(tail.sqes.as_slice()[0].user_data, 3);
+            assert_eq!(tail.sqes.as_slice()[1].user_data, 4);
+        }
+        assert!(write_cqe_slot(&delayed, 2, 0, 0).is_some());
+        assert_eq!(check_async_polls(&ring), 1);
+        for id in 2..5 {
+            assert_eq!(pop_test_cqe(&ring), Some((id, readable, 0)));
+        }
+        assert_eq!(check_async_polls(&ring), 0);
+        assert_idle();
     }
 
     #[cfg(feature = "host_harness")]
