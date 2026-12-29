@@ -7,12 +7,15 @@ adapter rewrite must match exactly once; source drift stops the build. Kernel
 globals and kernel-dependent unit tests are excluded. No production method is
 reimplemented in the model crate.
 
-CI runs two named tests, checks actual JSON test events and retains the result:
-publication vs a stale conclusive scan, and concurrent publication increments.
-Exploration uses two threads and a preemption bound of 2. This is bounded model
-checking, not a proof of all interleavings, the entire scheduler, or all Rust
-memory-model behaviors. The queue lock in the first test represents the lock
-under which ready-state inspection/publication must occur.
+CI checks JSON test events for two required races, publication vs a stale
+conclusive scan and concurrent publication increments. Each uses two worker
+threads and a preemption bound of 2. The scanner inspects readiness under the
+queue lock, releases it as `steal_from` does, then passes the original sequence
+to `scan_end` as `steal_pass` does. A third, single-threaded test replays a
+publisher in that gap. It must acquire the queue immediately, and the next
+ordinary scan must see the new sequence. The model covers successful queue
+inspection and abstracts away the scheduler's lock-contention path. Its bounds
+limit coverage of interleavings and Rust memory-model behaviors.
 
 An attempted concurrent membership-store/removal-CAS model exposed a tool
 limitation. It also fails after reducing the case to a single atomic initialized
