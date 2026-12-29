@@ -11111,12 +11111,112 @@ fn next_process_fd_from_locked(
     next
 }
 
-/// Resolve a file descriptor target for /proc/[pid]/fd/<n>
-///
-/// Now returns actual FD type from process
-/// Generate /proc/[pid]/status content
-///
-/// Now uses real process data
+/// A bounded snapshot of the PID columns visible through one procfs mount.
+/// Formatting (and growing the procfs string) happens after releasing PCB locks.
+#[derive(Clone, Copy)]
+struct StatusPidPath {
+    ids: [u32; kernel_core::MAX_PID_NS_LEVEL as usize + 1],
+    len: usize,
+}
+
+impl StatusPidPath {
+    fn capture(
+        task: &process::Process,
+        viewer: Option<&kernel_core::PidNamespaceArc>,
+    ) -> Result<Self, FsError> {
+        let mut path = Self {
+            ids: [0; kernel_core::MAX_PID_NS_LEVEL as usize + 1],
+            len: 0,
+        };
+        // Only an unnamespaced view of an unnamespaced task uses global IDs.
+        if viewer.is_none() && task.pid_ns_chain.is_empty() {
+            path.ids[0] = u32::try_from(task.pid).map_err(|_| FsError::Invalid)?;
+            path.len = 1;
+            return Ok(path);
+        }
+        let first = match viewer {
+            Some(ns) => task
+                .pid_ns_chain
+                .iter()
+                .position(|m| Arc::ptr_eq(&m.ns, ns))
+                .ok_or(FsError::NotFound)?,
+            None => 0,
+        };
+        for member in &task.pid_ns_chain.as_slice()[first..] {
+            let id = path.ids.get_mut(path.len).ok_or(FsError::Invalid)?;
+            *id = u32::try_from(member.pid).map_err(|_| FsError::Invalid)?;
+            path.len += 1;
+        }
+        Ok(path)
+    }
+}
+
+impl core::fmt::Display for StatusPidPath {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for id in &self.ids[..self.len] {
+            write!(out, "\t{id}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Workers share the leader's namespace hierarchy but have their own TIDs.
+/// Read the retained leader chain even for a zombie with surviving workers.
+/// Never follow a reused numeric TGID into a different thread group.
+fn status_pid_paths(
+    identity: &ProcIdentity,
+    bound: &BoundProcess,
+    ns_tgid: usize,
+) -> Result<(StatusPidPath, StatusPidPath), FsError> {
+    let viewer = identity.viewer_ns.as_ref();
+    let task = bound.lock();
+    let tids = StatusPidPath::capture(&task, viewer)?;
+    if tids.ids[0] != identity.display_pid || !proc_task_visible(&task) {
+        return Err(FsError::NotFound);
+    }
+    if task.pid == task.tgid {
+        return Ok((tids, tids));
+    }
+    let tgid = task.tgid;
+    let group = Arc::clone(&task.thread_group);
+    let owner = kernel_core::owning_namespace(&task.pid_ns_chain);
+    let cached = task.ns_tgid;
+    drop(task);
+
+    let table = PROCESS_TABLE.read();
+    let Some(leader) = table.get(tgid).and_then(Option::as_ref) else {
+        // Only the owning namespace has a cached group ID. It cannot supply
+        // the missing ancestor columns of a wider mount.
+        if let (Some(ns), Some(own)) = (viewer, owner.as_ref()) {
+            if Arc::ptr_eq(ns, own) && cached != 0 && cached == ns_tgid {
+                let mut tgids = tids;
+                tgids.ids[0] = u32::try_from(cached).map_err(|_| FsError::Invalid)?;
+                return Ok((tgids, tids));
+            }
+        }
+        return Err(FsError::NotFound);
+    };
+    let leader = leader.lock();
+    if !Arc::ptr_eq(&leader.thread_group, &group)
+        || leader.pid != tgid
+        || leader.tgid != tgid
+        || !proc_task_visible(&leader)
+    {
+        return Err(FsError::NotFound);
+    }
+    match (owner.as_ref(), leader.pid_ns_chain.last()) {
+        (Some(own), Some(last)) if Arc::ptr_eq(own, &last.ns) => {}
+        (None, None) => {}
+        _ => return Err(FsError::NotFound),
+    }
+    let tgids = StatusPidPath::capture(&leader, viewer)?;
+    if tgids.len != tids.len || tgids.ids[0] as usize != ns_tgid {
+        return Err(FsError::NotFound);
+    }
+    Ok((tgids, tids))
+}
+
+/// Generate /proc/[pid]/status content from the bound task.
 fn generate_status(
     identity: &ProcIdentity,
     bound: &BoundProcess,
@@ -11194,6 +11294,7 @@ fn generate_status(
     };
     // G8: Tgid, PPid and Threads describe the task's thread group.
     let group = task_group_fields(identity, bound)?;
+    let (tgids, tids) = status_pid_paths(identity, bound, group.ns_tgid)?;
 
     {
         let s = snap;
@@ -11208,6 +11309,8 @@ fn generate_status(
                  PPid:\t{}\n\
                  Uid:\t{}\t{}\t{}\t{}\n\
                  Gid:\t{}\t{}\t{}\t{}\n\
+                 NStgid:{tgids}\n\
+                 NSpid:{tids}\n\
                  Threads:\t{}\n\
                  VmRSS:\t{:8} kB\n\
                  CapInh:\t{:016x}\n\
@@ -12881,6 +12984,108 @@ mod thread_listing_tests {
         out
     }
 
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn status_pid_columns_start_at_the_procfs_mount() {
+        use kernel_core::pid_namespace::assign_pid_chain_with_requested;
+        use kernel_core::{PidNamespace, ROOT_PID_NAMESPACE};
+
+        let _serial = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        process::force_init_current_pid();
+        let outer = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
+        let inner = PidNamespace::new_child(outer.clone()).unwrap();
+        let [parent, pid, tid] = process::reserve_test_pids();
+        struct Restore(Option<usize>, [(usize, ProcessArc); 3]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                process::set_current_pid(self.0);
+                for (id, task) in self.1.iter().rev() {
+                    process::remove_process_for_test(*id, task);
+                    let chain = core::mem::replace(
+                        &mut task.lock().pid_ns_chain,
+                        AdmittedVec::new(HeapClass::CoreProcess),
+                    );
+                    kernel_core::detach_pid_chain(&chain, *id);
+                }
+            }
+        }
+        let fixture = Restore(
+            process::current_pid(),
+            [parent, pid, tid].map(|id| {
+                let name = ProcessNameSnapshot::from_parts("ns-status", "");
+                let task = Process::try_new_pcb(id, 0, name, 120).unwrap();
+                task.lock().state = ProcessState::Ready;
+                process::insert_process_for_test(id, task.clone());
+                (id, task)
+            }),
+        );
+        let [(_, init), (_, leader), (_, worker)] = &fixture.1;
+        init.lock().pid_ns_chain =
+            assign_pid_chain_with_requested(outer.clone(), parent, &[1]).unwrap();
+        leader.lock().pid_ns_chain =
+            assign_pid_chain_with_requested(inner.clone(), pid, &[1, 41]).unwrap();
+        worker.lock().pid_ns_chain =
+            assign_pid_chain_with_requested(inner.clone(), tid, &[7, 52]).unwrap();
+        let group = leader.lock().thread_group.clone();
+        {
+            let mut task = worker.lock();
+            task.tgid = pid;
+            task.ns_tgid = 1;
+            task.thread_group = group;
+            task.is_thread = true;
+        }
+        process::set_current_pid(Some(tid));
+
+        // A reader in the innermost namespace sees the mount's suffix.
+        let check = |ns, tgid: usize, thread: usize, groups: &str, tasks: &str| {
+            let fs = ProcFs::try_new_for_pid_ns(ns).unwrap();
+            let mut buf = [0; 12];
+            let dir = fs
+                .lookup(&fs.root_inode(), format_u32_decimal(tgid as u32, &mut buf))
+                .unwrap();
+            let status = read_all(&fs.lookup(&dir, "status").unwrap());
+            assert!(
+                status.contains(&format!("NStgid:\t{groups}\nNSpid:\t{groups}\n")),
+                "{status}"
+            );
+            let task = fs.lookup(&dir, "task").unwrap();
+            let task = fs
+                .lookup(&task, format_u32_decimal(thread as u32, &mut buf))
+                .unwrap();
+            let file = fs.lookup(&task, "status").unwrap();
+            let status = read_all(&file);
+            assert!(
+                status.contains(&format!("Tgid:\t{tgid}\nPid:\t{thread}\n")),
+                "{status}"
+            );
+            assert!(
+                status.contains(&format!("NStgid:\t{groups}\nNSpid:\t{tasks}\n")),
+                "{status}"
+            );
+            file
+        };
+        check(
+            ROOT_PID_NAMESPACE.clone(),
+            pid,
+            tid,
+            &format!("{pid}\t41\t1"),
+            &format!("{tid}\t52\t7"),
+        );
+        leader.lock().state = ProcessState::Zombie;
+        let ancestor = check(outer, 41, 52, "41\t1", "52\t7");
+        let own = check(inner, 1, 7, "1", "7");
+
+        // A detached leader's cached local TGID cannot fill ancestor columns.
+        process::remove_process_for_test(pid, leader);
+        assert_eq!(ancestor.read_at(0, &mut [0; 128]), Err(FsError::NotFound));
+        assert!(read_all(&own).contains("NStgid:\t1\nNSpid:\t7\n"));
+        process::insert_process_for_test(pid, leader.clone());
+        let unrelated = init.lock().thread_group.clone();
+        leader.lock().thread_group = unrelated;
+        assert_eq!(ancestor.read_at(0, &mut [0; 128]), Err(FsError::NotFound));
+    }
+
     #[test]
     fn root_lists_leaders_and_task_dir_lists_members() {
         let _serial = TEST_LOCK.lock();
@@ -13030,6 +13235,10 @@ mod thread_listing_tests {
             "{status}"
         );
         assert!(status.contains("PPid:\t1\n"), "{status}");
+        assert!(
+            status.contains(&format!("NStgid:\t{leader_pid}\nNSpid:\t{thread_pid}\n")),
+            "{status}"
+        );
         assert!(status.contains("Threads:\t3\n"), "{status}");
         let stat = read_all(&fs.lookup(&tid_dir, "stat").expect("task stat"));
         let fields: Vec<&str> = stat.trim_end().split(' ').collect();
