@@ -111,6 +111,8 @@ pub enum WaitKey {
     FilePos(u64),
     /// Striped sleepable disk-inode metadata lock contention wait key.
     DiskMeta(u64),
+    /// Filesystem lifecycle finalization completion wait key.
+    FsShutdown(u64),
     /// Per-entry sleepable userspace-blocking VFS mutation serialization wait key.
     VfsUnlockedEntry(u64),
     /// Linux `perf_event_open(2)` FD readiness (sample available or retirement `POLLHUP`).
@@ -165,6 +167,7 @@ impl WaitKey {
             Self::DiskMeta(id) => (36, id),
             Self::VfsUnlockedEntry(id) => (37, id),
             Self::PerfEvent(id) => (38, id),
+            Self::FsShutdown(id) => (39, id),
         }
     }
 
@@ -210,6 +213,7 @@ impl WaitKey {
             36 => Some(Self::DiskMeta(id)),
             37 => Some(Self::VfsUnlockedEntry(id)),
             38 => Some(Self::PerfEvent(id)),
+            39 => Some(Self::FsShutdown(id)),
             _ => None,
         }
     }
@@ -650,11 +654,35 @@ impl PollWaitGuard {
     }
 }
 
+#[cfg(test)]
+static TEST_DROP_PRE_DRAIN_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_DROP_PRE_DRAIN_TARGET_SLOT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+#[cfg(test)]
+static TEST_DROP_PRE_DRAIN_SLOT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+#[cfg(test)]
+static TEST_DROP_PRE_DRAIN_RELEASE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 impl Drop for PollWaitGuard {
     fn drop(&mut self) {
         PollSlotMeta::empty().install(self.slot);
         let prev = ACTIVE_POLL_WAITERS.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "ACTIVE_POLL_WAITERS underflow");
+        #[cfg(test)]
+        if TEST_DROP_PRE_DRAIN_TARGET_SLOT.load(Ordering::Acquire) == self.slot
+            && TEST_DROP_PRE_DRAIN_ARMED
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            TEST_DROP_PRE_DRAIN_SLOT.store(self.slot, Ordering::Release);
+            while !TEST_DROP_PRE_DRAIN_RELEASE.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
         // Drain before releasing ownership so we cannot consume a new owner's wake.
         POLL_WAIT_QUEUES[self.slot].drain_wakeups();
         with_irq_disabled(|| {
@@ -2299,6 +2327,105 @@ mod tests {
             unsubscribe_epoll(key, ep.id, false);
             crate::epoll::close_epoll_instance(ep.id);
         }
+    }
+
+    #[test]
+    fn poll_wait_guard_slot_reuse_preserves_fs_shutdown_wakeup_after_drop() {
+        extern crate std;
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let old_key = WaitKey::FsShutdown(0xF500_0001);
+        let new_key = WaitKey::FsShutdown(0xF500_0002);
+
+        // Prime a stale wakeup on a slot, then pause `Drop` right between
+        // uninstalling `PollSlotMeta` and calling `drain_wakeups()`. Because
+        // `FREE_POLL_SLOTS` is not updated until AFTER `drain_wakeups()`, a
+        // competing waiter attempting `PollWaitGuard::try_acquire` MUST NOT
+        // reuse `reused_slot` early (preventing the old guard's trailing drain
+        // from wiping a new waiter's fresh `FsShutdown` notification).
+        let old_guard = PollWaitGuard::try_acquire(&[old_key]).expect("acquire old slot");
+        let reused_slot = old_guard.slot;
+        old_guard.prepare_scan();
+        notify_wait_key_direct(old_key);
+
+        TEST_DROP_PRE_DRAIN_SLOT.store(usize::MAX, Ordering::Release);
+        TEST_DROP_PRE_DRAIN_TARGET_SLOT.store(reused_slot, Ordering::Release);
+        TEST_DROP_PRE_DRAIN_RELEASE.store(false, Ordering::Release);
+        TEST_DROP_PRE_DRAIN_ARMED.store(true, Ordering::Release);
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                TEST_DROP_PRE_DRAIN_ARMED.store(false, Ordering::Release);
+                TEST_DROP_PRE_DRAIN_TARGET_SLOT.store(usize::MAX, Ordering::Release);
+                TEST_DROP_PRE_DRAIN_RELEASE.store(true, Ordering::Release);
+            }
+        }
+        let _reset = ResetHook;
+
+        let t_drop = std::thread::spawn(move || {
+            drop(old_guard);
+        });
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut paused_slot = usize::MAX;
+        while std::time::Instant::now() < dl {
+            let s = TEST_DROP_PRE_DRAIN_SLOT.load(Ordering::Acquire);
+            if s != usize::MAX {
+                paused_slot = s;
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        // Only probe competing acquisition if `t_drop` actually paused on
+        // `reused_slot`. Never panic before disarming, releasing, and joining
+        // `t_drop` (so `t_drop` can never be orphaned on any failure).
+        let (slot_still_reserved, competing_slot) = if paused_slot == reused_slot {
+            let reserved =
+                (FREE_POLL_SLOTS.lock()[reused_slot / 64] & (1u64 << (reused_slot % 64))) == 0;
+            let competing = PollWaitGuard::try_acquire(&[new_key]);
+            let cslot = competing.as_ref().map(|g| g.slot);
+            drop(competing);
+            (reserved, cslot)
+        } else {
+            TEST_DROP_PRE_DRAIN_ARMED.store(false, Ordering::Release);
+            (false, None)
+        };
+
+        // Always disarm, release `t_drop`, and join before asserting.
+        TEST_DROP_PRE_DRAIN_ARMED.store(false, Ordering::Release);
+        TEST_DROP_PRE_DRAIN_TARGET_SLOT.store(usize::MAX, Ordering::Release);
+        TEST_DROP_PRE_DRAIN_RELEASE.store(true, Ordering::Release);
+        let drop_res = t_drop.join();
+        drop_res.unwrap();
+
+        assert_eq!(paused_slot, reused_slot, "drop must pause on reused slot");
+        assert!(
+            slot_still_reserved,
+            "FREE_POLL_SLOTS must keep slot reserved across drain_wakeups()"
+        );
+        let competing_slot = competing_slot.expect("acquire competing slot");
+        assert_ne!(
+            competing_slot, reused_slot,
+            "competing waiter must not reuse slot before old guard drains wakeups"
+        );
+
+        let new_guard = PollWaitGuard::try_acquire(&[new_key]).expect("acquire reused slot");
+        assert_eq!(
+            new_guard.slot, reused_slot,
+            "must deterministically reuse slot once drop completes"
+        );
+        assert!(
+            !POLL_WAIT_QUEUES[reused_slot].try_consume_wakeup(),
+            "old guard drop must drain stale wakeups before releasing slot"
+        );
+
+        // Simulate finalization completing between `prepare_scan()` and wait.
+        new_guard.prepare_scan();
+        notify_wait_key_direct(new_key);
+        assert_eq!(
+            new_guard.wait_with_timeout(Some(1_000_000)),
+            net::WaitOutcome::Woken,
+            "FsShutdown notification after prepare_scan must never be lost on reused slot"
+        );
     }
 }
 

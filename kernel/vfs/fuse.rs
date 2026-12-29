@@ -299,6 +299,8 @@ pub struct FuseFs {
     inodes: Mutex<FallibleOrderedMap<u64, Weak<FuseInode>>>,
     self_ref: Mutex<Option<Weak<FuseFs>>>,
     root: Mutex<Option<Arc<FuseInode>>>,
+    destroyed: core::sync::atomic::AtomicBool,
+    channel_bound: core::sync::atomic::AtomicBool,
 }
 
 /// A VFS inode representing a remote node served by a FUSE daemon.
@@ -320,22 +322,30 @@ pub struct FuseInode {
 }
 
 impl FuseFs {
-    /// Mount a FUSE filesystem on an already-opened `/dev/fuse` channel.
-    ///
-    /// Enqueues `FUSE_INIT` asynchronously without blocking so single-process
-    /// daemons can enter their `/dev/fuse` read loop immediately after `mount(2)`.
-    pub fn mount(channel: Arc<FuseChannel>, opts: FuseMountOptions) -> Result<Arc<Self>, FsError> {
+    /// Prepare a `FuseFs` and pre-allocate its `FUSE_INIT` request without
+    /// irreversibly marking the `/dev/fuse` channel mounted, so a pre-commit
+    /// retry (`EAGAIN`) can drop the unpublished `FuseFs` without aborting the
+    /// channel.
+    pub fn prepare(
+        channel: Arc<FuseChannel>,
+        opts: FuseMountOptions,
+    ) -> Result<(Arc<Self>, kernel_core::fuse_channel::PreparedFuseMount), FsError> {
         let root_ftype = file_type_from_mode(opts.root_mode).map_err(|_| FsError::Invalid)?;
         if root_ftype != FileType::Directory {
             return Err(FsError::Invalid);
         }
         let fs_id = crate::identity::allocate_fs_id()?;
-        channel.bind_mount().map_err(|e| match e {
+        let prepared = channel.prepare_mount().map_err(|e| match e {
             SyscallError::ENOMEM => FsError::NoMem,
             SyscallError::EBUSY => FsError::Busy,
             _ => FsError::Invalid,
         })?;
 
+        // Increment `ACTIVE_FUSE_MOUNTS` BEFORE constructing `Self` inside
+        // fallible `Arc::try_new`: if allocation fails, Rust drops `Self` and
+        // `FuseFs::drop` balances the counter back to its exact prior value.
+        let _ = ACTIVE_FUSE_MOUNTS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
         let fs = Arc::try_new(Self {
             fs_id,
             channel,
@@ -343,10 +353,10 @@ impl FuseFs {
             inodes: Mutex::new(FallibleOrderedMap::new()),
             self_ref: Mutex::new(None),
             root: Mutex::new(None),
+            destroyed: core::sync::atomic::AtomicBool::new(false),
+            channel_bound: core::sync::atomic::AtomicBool::new(false),
         })
         .map_err(|_| FsError::NoMem)?;
-        let _ = ACTIVE_FUSE_MOUNTS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
 
         let root = Arc::try_new(FuseInode {
             fs: Arc::downgrade(&fs),
@@ -367,6 +377,56 @@ impl FuseFs {
         *fs.self_ref.lock() = Some(Arc::downgrade(&fs));
         *fs.root.lock() = Some(root);
 
+        Ok((fs, prepared))
+    }
+
+    /// Exclusively reserve this `FuseFs`'s channel for mount publication
+    /// without making `FUSE_INIT` visible to the daemon yet. Dropping the
+    /// returned reservation cancels cleanly if VFS mount insertion or
+    /// propagation fails.
+    pub fn reserve_prepared_mount(
+        &self,
+        prepared: kernel_core::fuse_channel::PreparedFuseMount,
+    ) -> Result<kernel_core::fuse_channel::ReservedFuseMount, FsError> {
+        self.channel
+            .reserve_mount_commit(prepared)
+            .map_err(|e| match e {
+                SyscallError::ENOMEM => FsError::NoMem,
+                SyscallError::EBUSY => FsError::Busy,
+                _ => FsError::Invalid,
+            })
+    }
+
+    /// Infallibly finalize a reserved mount immediately before VFS lifecycle
+    /// publication, marking `channel_bound` and exposing `FUSE_INIT` to the
+    /// daemon. Enforces channel identity in all builds.
+    pub fn finalize_reserved_mount(&self, reserved: kernel_core::fuse_channel::ReservedFuseMount) {
+        assert!(
+            reserved.belongs_to(&self.channel),
+            "FuseFs::finalize_reserved_mount called with reservation from another FuseChannel"
+        );
+        self.channel_bound.store(true, Ordering::Release);
+        reserved.finalize();
+    }
+
+    /// Commit a reservation returned by [`Self::prepare`], marking the channel
+    /// mounted and enqueuing `FUSE_INIT`.
+    pub fn commit_prepared_mount(
+        &self,
+        prepared: kernel_core::fuse_channel::PreparedFuseMount,
+    ) -> Result<(), FsError> {
+        let reserved = self.reserve_prepared_mount(prepared)?;
+        self.finalize_reserved_mount(reserved);
+        Ok(())
+    }
+
+    /// Mount a FUSE filesystem on an already-opened `/dev/fuse` channel.
+    ///
+    /// Enqueues `FUSE_INIT` asynchronously without blocking so single-process
+    /// daemons can enter their `/dev/fuse` read loop immediately after `mount(2)`.
+    pub fn mount(channel: Arc<FuseChannel>, opts: FuseMountOptions) -> Result<Arc<Self>, FsError> {
+        let (fs, prepared) = Self::prepare(channel, opts)?;
+        fs.commit_prepared_mount(prepared)?;
         Ok(fs)
     }
 
@@ -1491,10 +1551,19 @@ impl FileSystem for FuseFs {
     }
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
-        self.channel
-            .enqueue_async(FUSE_DESTROY, FUSE_ROOT_ID, 0, 0, 0, &[]);
-        self.channel.abort();
+        if !self.channel_bound.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if !self.destroyed.swap(true, Ordering::AcqRel) {
+            self.channel
+                .enqueue_async(FUSE_DESTROY, FUSE_ROOT_ID, 0, 0, 0, &[]);
+            self.channel.abort();
+        }
         Ok(())
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire) || self.channel.is_aborted()
     }
 }
 
@@ -1503,7 +1572,9 @@ impl Drop for FuseFs {
         let _ = ACTIVE_FUSE_MOUNTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
             Some(c.saturating_sub(1))
         });
-        self.channel.abort();
+        if self.channel_bound.load(Ordering::Acquire) {
+            self.channel.abort();
+        }
     }
 }
 
@@ -4064,6 +4135,75 @@ mod tests {
         assert!(!file_exists.load(Ordering::Acquire));
 
         drop((vfs, fs, hung_fs, hung_dev));
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn test_fuse_prepare_oom_preserves_active_fuse_mounts_counter() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Keep one live `FuseFs` mounted/prepared so `ACTIVE_FUSE_MOUNTS` is
+        // non-zero (preventing saturating_sub(1) at 0 from masking an underflow!).
+        let base_count = ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire);
+        let dev1 = FuseDevEndpoint::open_new().expect("open /dev/fuse 1");
+        let ch1 = dev1.channel();
+        let (fs1, prep1) = FuseFs::prepare(Arc::clone(&ch1), FuseMountOptions::default())
+            .expect("prepare live fs1");
+        assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count + 1);
+        assert!(has_active_fuse_mounts());
+
+        // Inject allocation failure at successive allocation indices `k` during
+        // a second `FuseFs::prepare()` with a FRESH `/dev/fuse` endpoint and
+        // channel per iteration (so channel request-tracking capacity is never
+        // reused across probes), deterministically hitting EVERY fallible step
+        // (`prepare_mount`, `Arc::try_new(Self)`, `Arc::try_new(FuseInode)`,
+        // `inodes.try_insert`) and confirming `ACTIVE_FUSE_MOUNTS` remains
+        // EXACTLY `base_count + 1` after every failed prepare!
+        let mut hit_oom_count = 0usize;
+        let mut eventually_succeeded = false;
+        for fail_at in 0..16usize {
+            let dev2 = FuseDevEndpoint::open_new().expect("open /dev/fuse 2");
+            let ch2 = dev2.channel();
+            crate::allocation_probe::begin_counting();
+            crate::allocation_probe::fail_allocations_from(fail_at);
+            let res = FuseFs::prepare(Arc::clone(&ch2), FuseMountOptions::default());
+            let failed_alloc = crate::allocation_probe::finish_failure();
+            let _ = crate::allocation_probe::end_counting();
+            match res {
+                Err(FsError::NoMem) => {
+                    assert!(
+                        failed_alloc,
+                        "NoMem at fail_at={fail_at} must come from OOM probe"
+                    );
+                    hit_oom_count += 1;
+                    assert_eq!(
+                        ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire),
+                        base_count + 1,
+                        "failed FuseFs::prepare at fail_at={fail_at} must leave ACTIVE_FUSE_MOUNTS strictly unchanged"
+                    );
+                    assert!(has_active_fuse_mounts());
+                }
+                Ok((fs2, prep2)) => {
+                    assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count + 2);
+                    drop((prep2, fs2));
+                    assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count + 1);
+                    eventually_succeeded = true;
+                    drop((ch2, dev2));
+                    break;
+                }
+                Err(other) => {
+                    panic!("unexpected FuseFs::prepare error at fail_at={fail_at}: {other:?}")
+                }
+            }
+            drop((ch2, dev2));
+        }
+        assert!(
+            hit_oom_count >= 4 && eventually_succeeded,
+            "fresh-channel probe must exercise all fallible FuseFs::prepare steps (prepare_mount, Arc::try_new(Self), Arc::try_new(FuseInode), inodes.try_insert) before succeeding (hit_oom_count={hit_oom_count})"
+        );
+        drop((prep1, fs1, ch1, dev1));
+        assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count);
     }
 }
 

@@ -71,6 +71,11 @@ struct ExternalPtmxLeafState {
     leaf: Option<crate::traits::PinnedLeafName>,
     generation: u64,
     invalidated: bool,
+    /// When `true` (mount-placement / `O_PATH` entry trackers), cross-directory
+    /// renames and `RENAME_EXCHANGE` update `(parent_ino, leaf)` in place
+    /// instead of invalidating the tracker. External `devpts` `ptmx` trackers
+    /// set this to `false` so moving `ptmx` away from sibling `pts` fails closed.
+    follow_cross_dir: bool,
 }
 
 struct ExternalPtmxLeafTrackInner {
@@ -92,11 +97,29 @@ impl ExternalPtmxLeafTrack {
         }
         Some((st.generation, st.leaf?))
     }
+
+    /// Atomically snapshot `(parent_ino, leaf, generation)` while live; returns
+    /// `None` once invalidated by unlink or overwrite.
+    pub(crate) fn snapshot_location(&self) -> Option<(u64, crate::traits::PinnedLeafName, u64)> {
+        let st = self.inner.state.as_ref()?.lock();
+        if st.invalidated {
+            return None;
+        }
+        Some((st.parent_ino, st.leaf?, st.generation))
+    }
+
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.inner
+            .state
+            .as_ref()
+            .is_none_or(|s| s.lock().invalidated)
+    }
 }
 
 /// Verify that `track`'s live leaf still resolves to `ptmx` under `parent_inode`.
 /// Retries if a concurrent same-directory rename updated `track` between reading
-/// the leaf snapshot and running `fs.lookup()`.
+/// the leaf snapshot and running `fs.lookup()`. Fails closed with `NoSuchDevice`
+/// if `track` was invalidated or moved to a different parent directory.
 pub(crate) fn verify_tracked_ptmx_leaf(
     track: &ExternalPtmxLeafTrack,
     locks: &mut crate::path::ViewLock<'_>,
@@ -105,32 +128,37 @@ pub(crate) fn verify_tracked_ptmx_leaf(
     parent_inode: &Arc<dyn Inode>,
     ptmx: &Arc<dyn Inode>,
 ) -> Result<(), FsError> {
+    let expected_parent_ino = parent_inode.ino();
     for _ in 0..8 {
-        let Some((gen, leaf)) = track.current_leaf_with_gen() else {
+        let Some((cur_parent_ino, leaf, gen)) = track.snapshot_location() else {
             return Err(FsError::NoSuchDevice);
         };
+        if cur_parent_ino != expected_parent_ino {
+            return Err(FsError::NoSuchDevice);
+        }
         let Some(leaf_str) = leaf.as_str() else {
             return Err(FsError::NoSuchDevice);
         };
         match locks.with_released_if(blocking, || fs.lookup(parent_inode, leaf_str)) {
             Ok(cur) if cur.ino() == ptmx.ino() && cur.fs_id() == ptmx.fs_id() => {
-                match track.current_leaf_with_gen() {
-                    Some((gen2, _)) if gen2 == gen => return Ok(()),
-                    Some(_) => continue,
-                    None => return Err(FsError::NoSuchDevice),
+                match track.snapshot_location() {
+                    Some((parent2, _, gen2)) if parent2 == expected_parent_ino && gen2 == gen => {
+                        return Ok(());
+                    }
+                    Some((parent2, _, _)) if parent2 == expected_parent_ino => continue,
+                    _ => return Err(FsError::NoSuchDevice),
                 }
             }
-            Ok(_) | Err(FsError::NotFound) => {
+            Ok(_) | Err(FsError::NotFound | FsError::NotDir) => {
                 if track
-                    .current_leaf_with_gen()
-                    .is_some_and(|(gen2, _)| gen2 != gen)
+                    .snapshot_location()
+                    .is_some_and(|(parent2, _, gen2)| parent2 == expected_parent_ino && gen2 != gen)
                 {
                     continue;
                 }
                 return Err(FsError::NoSuchDevice);
             }
-            Err(err @ (FsError::PermDenied | FsError::NoMem | FsError::Io)) => return Err(err),
-            Err(_) => return Err(FsError::NoSuchDevice),
+            Err(err) => return Err(err),
         }
     }
     Err(FsError::NoSuchDevice)
@@ -159,6 +187,28 @@ pub(crate) fn register_external_ptmx_tracker(
     ptmx_ino: u64,
     leaf: Option<crate::traits::PinnedLeafName>,
 ) -> Result<ExternalPtmxLeafTrack, FsError> {
+    register_leaf_tracker_inner(fs_id, parent_ino, ptmx_ino, leaf, false)
+}
+
+/// Register a dentry tracker for single-file mountpoints or `O_PATH` handles
+/// that follows both same-directory and cross-directory renames/exchanges while
+/// still invalidating immediately on unlink or overwrite.
+pub(crate) fn register_mount_leaf_tracker(
+    fs_id: u64,
+    parent_ino: u64,
+    ptmx_ino: u64,
+    leaf: Option<crate::traits::PinnedLeafName>,
+) -> Result<ExternalPtmxLeafTrack, FsError> {
+    register_leaf_tracker_inner(fs_id, parent_ino, ptmx_ino, leaf, true)
+}
+
+fn register_leaf_tracker_inner(
+    fs_id: u64,
+    parent_ino: u64,
+    ptmx_ino: u64,
+    leaf: Option<crate::traits::PinnedLeafName>,
+    follow_cross_dir: bool,
+) -> Result<ExternalPtmxLeafTrack, FsError> {
     let state_bytes =
         arc_charge_bytes::<spin::Mutex<ExternalPtmxLeafState>>().map_err(|_| FsError::NoMem)?;
     let inner_bytes =
@@ -173,6 +223,7 @@ pub(crate) fn register_external_ptmx_tracker(
         leaf,
         generation: 0,
         invalidated: leaf.is_none(),
+        follow_cross_dir,
     }))
     .map_err(|_| FsError::NoMem)?;
     let weak_state = Arc::downgrade(&state);
@@ -201,12 +252,23 @@ pub(crate) fn register_external_ptmx_tracker(
     Ok(ExternalPtmxLeafTrack { inner })
 }
 
-/// Update tracked external `ptmx` open descriptors when an entry is unlinked.
+#[inline]
+fn leaf_name_matches(stored: Option<&str>, target: &str, case_insensitive: bool) -> bool {
+    match stored {
+        Some(s) if case_insensitive => s.eq_ignore_ascii_case(target),
+        Some(s) => s == target,
+        None => false,
+    }
+}
+
+/// Update tracked external `ptmx` open descriptors and single-file mount/O_PATH
+/// trackers when an entry is unlinked.
 pub(crate) fn notify_external_ptmx_unlink(
     fs_id: u64,
     parent_ino: u64,
     name: &str,
     unlinked_ino: u64,
+    case_insensitive: bool,
 ) {
     if EXTERNAL_PTMX_ACTIVE.load(Ordering::Acquire) == 0 {
         return;
@@ -221,7 +283,11 @@ pub(crate) fn notify_external_ptmx_unlink(
             && st.fs_id == fs_id
             && st.parent_ino == parent_ino
             && st.ptmx_ino == unlinked_ino
-            && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name)
+            && leaf_name_matches(
+                st.leaf.as_ref().and_then(|l| l.as_str()),
+                name,
+                case_insensitive,
+            )
         {
             st.invalidated = true;
             st.leaf = None;
@@ -230,8 +296,10 @@ pub(crate) fn notify_external_ptmx_unlink(
     });
 }
 
-/// Update tracked external `ptmx` open descriptors when an entry is renamed (and
-/// invalidate any tracked entry overwritten as the rename destination victim).
+/// Update tracked external `ptmx` open descriptors and single-file mount/O_PATH
+/// trackers when an entry is renamed (and invalidate any tracked entry
+/// overwritten as the rename destination victim).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn notify_external_ptmx_rename(
     fs_id: u64,
     old_parent_ino: u64,
@@ -240,6 +308,7 @@ pub(crate) fn notify_external_ptmx_rename(
     new_name: &str,
     moved_ino: u64,
     victim_ino: Option<u64>,
+    case_insensitive: bool,
 ) {
     if EXTERNAL_PTMX_ACTIVE.load(Ordering::Acquire) == 0 {
         return;
@@ -253,15 +322,24 @@ pub(crate) fn notify_external_ptmx_rename(
         if !st.invalidated && st.fs_id == fs_id {
             if victim_ino == Some(st.ptmx_ino)
                 && st.parent_ino == new_parent_ino
-                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(new_name)
+                && leaf_name_matches(
+                    st.leaf.as_ref().and_then(|l| l.as_str()),
+                    new_name,
+                    case_insensitive,
+                )
             {
                 st.invalidated = true;
                 st.leaf = None;
             } else if st.parent_ino == old_parent_ino
                 && st.ptmx_ino == moved_ino
-                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(old_name)
+                && leaf_name_matches(
+                    st.leaf.as_ref().and_then(|l| l.as_str()),
+                    old_name,
+                    case_insensitive,
+                )
             {
-                if old_parent_ino == new_parent_ino {
+                if old_parent_ino == new_parent_ino || st.follow_cross_dir {
+                    st.parent_ino = new_parent_ino;
                     st.leaf = crate::traits::PinnedLeafName::from_path(new_name);
                     st.generation = st.generation.wrapping_add(1);
                     if st.leaf.is_none() {
@@ -277,8 +355,9 @@ pub(crate) fn notify_external_ptmx_rename(
     });
 }
 
-/// Update tracked external `ptmx` open descriptors when two entries are atomically
-/// swapped via `RENAME_EXCHANGE`.
+/// Update tracked external `ptmx` open descriptors and single-file mount/O_PATH
+/// trackers when two entries are atomically swapped via `RENAME_EXCHANGE`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn notify_external_ptmx_rename_exchange(
     fs_id: u64,
     parent_a: u64,
@@ -287,6 +366,7 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
     parent_b: u64,
     name_b: &str,
     ino_b: u64,
+    case_insensitive: bool,
 ) {
     if EXTERNAL_PTMX_ACTIVE.load(Ordering::Acquire) == 0 {
         return;
@@ -300,9 +380,14 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
         if !st.invalidated && st.fs_id == fs_id {
             if st.parent_ino == parent_a
                 && st.ptmx_ino == ino_a
-                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name_a)
+                && leaf_name_matches(
+                    st.leaf.as_ref().and_then(|l| l.as_str()),
+                    name_a,
+                    case_insensitive,
+                )
             {
-                if parent_a == parent_b {
+                if parent_a == parent_b || st.follow_cross_dir {
+                    st.parent_ino = parent_b;
                     st.leaf = crate::traits::PinnedLeafName::from_path(name_b);
                     st.generation = st.generation.wrapping_add(1);
                     if st.leaf.is_none() {
@@ -314,9 +399,14 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
                 }
             } else if st.parent_ino == parent_b
                 && st.ptmx_ino == ino_b
-                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name_b)
+                && leaf_name_matches(
+                    st.leaf.as_ref().and_then(|l| l.as_str()),
+                    name_b,
+                    case_insensitive,
+                )
             {
-                if parent_a == parent_b {
+                if parent_a == parent_b || st.follow_cross_dir {
+                    st.parent_ino = parent_a;
                     st.leaf = crate::traits::PinnedLeafName::from_path(name_a);
                     st.generation = st.generation.wrapping_add(1);
                     if st.leaf.is_none() {
@@ -656,10 +746,10 @@ fn revalidate_sibling_devpts_mount(
                     continue;
                 }
                 leaf_res.map_err(|err| match err {
-                    FsError::PermDenied => SyscallError::EACCES,
-                    FsError::NoMem => SyscallError::ENOMEM,
-                    FsError::Io => SyscallError::EIO,
-                    _ => SyscallError::ENODEV,
+                    FsError::NoSuchDevice | FsError::NotFound | FsError::NotDir => {
+                        SyscallError::ENODEV
+                    }
+                    other => crate::manager::fs_error_to_syscall(other),
                 })?;
             } else if let Some(ptmx) = ptmx_inode {
                 let Some(track) = ptmx_track else {
@@ -677,10 +767,10 @@ fn revalidate_sibling_devpts_mount(
                     continue;
                 }
                 leaf_res.map_err(|err| match err {
-                    FsError::PermDenied => SyscallError::EACCES,
-                    FsError::NoMem => SyscallError::ENOMEM,
-                    FsError::Io => SyscallError::EIO,
-                    _ => SyscallError::ENODEV,
+                    FsError::NoSuchDevice | FsError::NotFound | FsError::NotDir => {
+                        SyscallError::ENODEV
+                    }
+                    other => crate::manager::fs_error_to_syscall(other),
                 })?;
             }
             let pts_res =
@@ -690,10 +780,10 @@ fn revalidate_sibling_devpts_mount(
             }
             let pts_inode = pts_res.map_err(|err| match err {
                 FsError::NotFound => SyscallError::ENOENT,
-                FsError::PermDenied => SyscallError::EACCES,
-                FsError::NoMem => SyscallError::ENOMEM,
-                FsError::Io => SyscallError::EIO,
-                _ => SyscallError::ENODEV,
+                FsError::NotDir | FsError::NoSuchDevice | FsError::SymlinkLoop => {
+                    SyscallError::ENODEV
+                }
+                other => crate::manager::fs_error_to_syscall(other),
             })?;
             if blocking {
                 if let Some(ref cov) = blocking_bind_cov {
@@ -712,10 +802,10 @@ fn revalidate_sibling_devpts_mount(
                         continue;
                     }
                     recheck.map_err(|err| match err {
-                        FsError::PermDenied => SyscallError::EACCES,
-                        FsError::NoMem => SyscallError::ENOMEM,
-                        FsError::Io => SyscallError::EIO,
-                        _ => SyscallError::ENODEV,
+                        FsError::NoSuchDevice | FsError::NotFound | FsError::NotDir => {
+                            SyscallError::ENODEV
+                        }
+                        other => crate::manager::fs_error_to_syscall(other),
                     })?;
                 } else if let (Some(ptmx), Some(track)) = (ptmx_inode, ptmx_track) {
                     let recheck = verify_tracked_ptmx_leaf(
@@ -730,10 +820,10 @@ fn revalidate_sibling_devpts_mount(
                         continue;
                     }
                     recheck.map_err(|err| match err {
-                        FsError::PermDenied => SyscallError::EACCES,
-                        FsError::NoMem => SyscallError::ENOMEM,
-                        FsError::Io => SyscallError::EIO,
-                        _ => SyscallError::ENODEV,
+                        FsError::NoSuchDevice | FsError::NotFound | FsError::NotDir => {
+                            SyscallError::ENODEV
+                        }
+                        other => crate::manager::fs_error_to_syscall(other),
                     })?;
                 }
             }
@@ -765,16 +855,21 @@ fn revalidate_sibling_devpts_mount(
         let Some(child) = next else {
             break;
         };
+        if child.is_unmounting() {
+            return Err(SyscallError::ENODEV);
+        }
         cur_inode = child.root_inode();
         cur_mount = child;
     }
-    if cur_mount.fs.fs_type() != "devpts"
+    if cur_mount.is_unmounting()
+        || cur_mount.fs.fs_type() != "devpts"
         || cur_mount.fs.fs_id() != expected_fs_id
         || !cur_inode.is_dir()
         || cur_inode.ino() != cur_mount.fs.root_inode().ino()
     {
         return Err(SyscallError::ENODEV);
     }
+    cur_mount.clear_expire_mark();
     Ok(cur_mount)
 }
 
@@ -797,9 +892,10 @@ pub fn open_slave_peer(
         let mount = match &po.source {
             DevPtsPeerSource::DirectMount(weak_mount) => {
                 let m = weak_mount.upgrade().ok_or(SyscallError::ENODEV)?;
-                if m.fs.fs_id() != devpts_instance {
+                if m.fs.fs_id() != devpts_instance || m.is_unmounting() {
                     return Err(SyscallError::ENODEV);
                 }
+                m.clear_expire_mark();
                 Some(m)
             }
             DevPtsPeerSource::ExternalSibling {

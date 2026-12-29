@@ -653,6 +653,27 @@ pub trait FileSystem: Send + Sync {
         self.sync()
     }
 
+    /// Terminal finalization teardown hook invoked strictly OUTSIDE all VFS
+    /// locks (topology, mount-view, and `fs_registry`), after `shutdown_sync()`
+    /// completes and strictly BEFORE transitioning `FINALIZING(_) ->
+    /// FINALIZED(0)` and waking waiters.
+    ///
+    /// Stackable filesystems (such as OverlayFS) override this to mark
+    /// themselves permanently shut down (`is_shutdown() == true`, preventing
+    /// fresh lifecycle readmission via retained snapshots) and release pinned
+    /// backing `Arc<Mount>` references and writer guards immediately upon
+    /// terminal unmount, even if transient `Arc<dyn FileSystem>` snapshots
+    /// (`sync(2)`, writeback, diagnostics) outlive finalization (B-R25-1 /
+    /// A-R26-2 / B-R26-3).
+    fn on_finalized(&self) {}
+
+    /// True if this filesystem instance has undergone irreversible terminal
+    /// teardown (e.g. an aborted/destroyed FUSE connection) and must not be
+    /// admitted into a fresh lifecycle generation.
+    fn is_shutdown(&self) -> bool {
+        false
+    }
+
     /// Best-effort bounded dirty-page writeback for memory-pressure reclaim and
     /// periodic background flushing.
     ///
@@ -1539,6 +1560,7 @@ struct SharedFileExtra {
     endpoint_peer: Option<SharedFileOffset>,
     parent_dir: Option<Arc<dyn Inode>>,
     parent_leaf: Option<PinnedLeafName>,
+    entry_track: Option<crate::devpts::ExternalPtmxLeafTrack>,
     pending_context: spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>,
     charge: MaybeUninit<HeapCharge>,
 }
@@ -1572,6 +1594,7 @@ impl OwnedSharedFileExtra {
             endpoint_peer: None,
             parent_dir: None,
             parent_leaf: None,
+            entry_track: None,
             pending_context: spin::Mutex::new(None),
             charge: MaybeUninit::uninit(),
         })
@@ -2114,6 +2137,11 @@ impl SharedFileOffset {
     #[inline]
     fn parent_leaf_raw(&self) -> Option<PinnedLeafName> {
         self.extra().and_then(|e| e.parent_leaf)
+    }
+
+    #[inline]
+    pub(crate) fn entry_track(&self) -> Option<&crate::devpts::ExternalPtmxLeafTrack> {
+        self.extra().and_then(|e| e.entry_track.as_ref())
     }
 
     #[inline]
@@ -2718,6 +2746,16 @@ impl PreparedFileHandle {
     ) -> Result<Self, FsError> {
         if let Some(leaf) = leaf {
             self.ensure_extra()?.parent_leaf = Some(leaf);
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn try_with_entry_track(
+        mut self,
+        track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+    ) -> Result<Self, FsError> {
+        if let Some(track) = track {
+            self.ensure_extra()?.entry_track = Some(track);
         }
         Ok(self)
     }

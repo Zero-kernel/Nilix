@@ -565,13 +565,7 @@ impl AcctV3 {
 
 fn complete_pid1_shutdown_request(req: Pid1ShutdownRequest) {
     crate::syscall::invoke_vfs_shutdown_sync();
-    if req.teardown_completed {
-        klog_always!(
-            "CI-EXIT pid=1 code={} stage=teardown-complete",
-            req.exit_code
-        );
-    }
-    drivers::vga_buffer::flush_serial_sync();
+    crate::process::complete_pid1_group_shutdown_marker(req.exit_code, req.teardown_completed);
 }
 
 /// Recover from a failed `kacctd` startup: transition matching `Starting`
