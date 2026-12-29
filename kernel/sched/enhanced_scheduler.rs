@@ -6179,7 +6179,7 @@ impl Scheduler {
     /// context when migrating off a disallowed CPU).
     #[inline]
     fn save_outgoing_tls_and_fpu(old_pid: Pid, old: &mut process::Process) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         {
             use x86_64::registers::model_specific::Msr;
             const MSR_FS_BASE: u32 = 0xC000_0100;
@@ -11069,6 +11069,227 @@ mod exact_exec_integration_tests {
                 sched_policy::rt_bandwidth_throttled_until_ns(0),
                 Some(orig_until_ns)
             );
+        }
+    }
+
+    #[test]
+    fn prepare_switch_records_and_resolves_deferred_dequeue_lag() {
+        // C29-m3 / B-02: Real `Scheduler::prepare_switch_inner` dequeue of a
+        // blocking Fair task whose switch-out settlement buffers unresolved
+        // staged weight execution (`1024 -> 512 @ base_ns + 1ms` across
+        // `[base_ns, base_ns + 3ms)`) MUST capture the exact `(peer_avg,
+        // peer_weight, VoluntaryBlock)` snapshot via
+        // `record_deferred_dequeue_lag_locked()` and resolve `vlag == 0` with
+        // 0 Fair peers and exact resolved-average `vlag` with 1 Fair peer!
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        install_sched_test_callbacks();
+
+        struct CurrentSlotGuard(Option<Pid>);
+        impl Drop for CurrentSlotGuard {
+            fn drop(&mut self) {
+                *Scheduler::current_process_slot().lock() = self.0;
+            }
+        }
+        struct ProcessTableEntryGuard {
+            pid: Pid,
+            prev: Option<process::ProcessArc>,
+        }
+        impl Drop for ProcessTableEntryGuard {
+            fn drop(&mut self) {
+                let mut table = process::PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.pid) {
+                    *slot = self.prev.take();
+                }
+            }
+        }
+        struct CgroupCleanupGuard(Option<kernel_core::cgroup::CgroupId>);
+        impl Drop for CgroupCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(id) = self.0.take() {
+                    let _ = kernel_core::cgroup::delete_cgroup(id);
+                }
+            }
+        }
+
+        if kernel_core::get_ticks() < 40 {
+            kernel_core::time::on_timer_tick_delta(40);
+        }
+
+        for has_peer in [false, true] {
+            let cg =
+                kernel_core::cgroup::create_cgroup(0, kernel_core::cgroup::CgroupControllers::CPU)
+                    .expect("C29-m3 cg");
+            let _cg_guard = CgroupCleanupGuard(Some(cg.id()));
+            let g0 = kernel_core::cgroup::cpu_weight_generation();
+
+            let base_tick = kernel_core::get_ticks();
+            let base_ns = sched_policy::rt_clock_now_ns(
+                kernel_core::time::monotonic_ns(),
+                base_tick.saturating_mul(TICK_NS),
+            );
+            let old_pid: Pid = if has_peer { 213 } else { 211 };
+            let next_pid: Pid = if has_peer { 214 } else { 212 };
+            let old_pcb = Process::try_new_pcb(
+                old_pid,
+                0,
+                ProcessNameSnapshot::from_parts("b02_sw_old", ""),
+                120,
+            )
+            .expect("b02_sw_old pcb");
+            let next_pcb = Process::try_new_pcb(
+                next_pid,
+                0,
+                ProcessNameSnapshot::from_parts("b02_sw_nxt", ""),
+                if has_peer { 120 } else { 10 },
+            )
+            .expect("b02_sw_nxt pcb");
+
+            {
+                let mut old = old_pcb.lock();
+                old.state = ProcessState::Blocked;
+                old.cgroup_id = cg.id();
+                old.sched_policy = sched_policy::SCHED_OTHER;
+                old.eevdf.short_burst = false;
+                old.eevdf.slice_ns = sched_policy::DEFAULT_SLICE_NS;
+                old.apply_eevdf_weight_scale(100, g0);
+                old.eevdf.place(10_000_000, false);
+                old.on_cpu.store(true, Ordering::Release);
+                sched_policy::arm_task_exec(&mut old, 0, base_ns, base_ns);
+            }
+            {
+                let mut nxt = next_pcb.lock();
+                nxt.state = ProcessState::Ready;
+                nxt.context.cs = 0x1b;
+                nxt.context.rip = 0x1000;
+                if has_peer {
+                    nxt.sched_policy = sched_policy::SCHED_OTHER;
+                    nxt.eevdf.short_burst = false;
+                    nxt.eevdf.slice_ns = sched_policy::DEFAULT_SLICE_NS;
+                    nxt.eevdf.place(10_000_000, false);
+                } else {
+                    nxt.sched_policy = sched_policy::SCHED_FIFO;
+                    nxt.dynamic_priority = 10;
+                    nxt.priority = 10;
+                }
+            }
+
+            let prev_old_slot = {
+                let mut table = process::PROCESS_TABLE.lock();
+                let need_len = old_pid.max(next_pid) + 1;
+                if table.len() < need_len {
+                    let need = need_len - table.len();
+                    table
+                        .try_reserve_exact(need)
+                        .expect("reserve PROCESS_TABLE for C29-m3");
+                    for _ in 0..need {
+                        table
+                            .push_reserved(None)
+                            .unwrap_or_else(|_| panic!("push_reserved failed"));
+                    }
+                }
+                table[old_pid].replace(old_pcb.clone())
+            };
+            let _old_table_guard = ProcessTableEntryGuard {
+                pid: old_pid,
+                prev: prev_old_slot,
+            };
+            let prev_next_slot = {
+                let mut table = process::PROCESS_TABLE.lock();
+                table[next_pid].replace(next_pcb.clone())
+            };
+            let _next_table_guard = ProcessTableEntryGuard {
+                pid: next_pid,
+                prev: prev_next_slot,
+            };
+            let saved_cur_slot = {
+                let mut cur = Scheduler::current_process_slot().lock();
+                cur.replace(old_pid)
+            };
+            let _cur_guard = CurrentSlotGuard(saved_cur_slot);
+            process::set_current_pid(Some(old_pid));
+            CURRENT_GENERATION[0].store(old_pcb.lock().generation, Ordering::Release);
+
+            let next_prio: u8 = if has_peer { 120 } else { 10 };
+            {
+                let q0 = Scheduler::ready_queue_for_cpu(0).expect("rq 0");
+                let mut queue = q0.lock();
+                queue
+                    .bucket_mut(next_prio)
+                    .try_insert(next_pid, next_pcb.clone())
+                    .expect("insert next");
+                steal_hint::hint().note_enqueued(next_pid, 0, queue.len());
+            }
+            let _next_queue_guard = QueueEntryGuard {
+                cpu: 0,
+                prio: next_prio,
+                pid: next_pid,
+            };
+
+            // Advance 3ms: `[base_ns, base_ns + 1ms)` at weight 1024 (1ms vns) +
+            // `[base_ns + 1ms, base_ns + 3ms)` at staged weight 512 (4ms vns) =
+            // 5ms total vns (`v_resolved = 15_000_000`).
+            kernel_core::time::on_timer_tick_delta(3);
+            let boundary_ns = base_ns.saturating_add(1_000_000);
+            cg.set_limit_with_clock_and_hooks(
+                kernel_core::cgroup::CgroupLimits {
+                    cpu_weight: Some(50),
+                    ..Default::default()
+                },
+                || (boundary_ns, boundary_ns),
+                || {},
+                || {
+                    let outcome = Scheduler::prepare_switch_with_pre_recheck_hook(
+                        kernel_core::ReschedOrigin::Process,
+                        false,
+                        || {},
+                    );
+                    assert!(
+                        matches!(outcome, PrepareSwitchOutcome::Switch(_)),
+                        "blocked old task must switch to next inside prepare_switch_inner (C29-m3)"
+                    );
+                    let old = old_pcb.lock();
+                    assert!(
+                        old.exec_ext().has_unresolved_weight_work(),
+                        "switch-out settlement during active staging must leave unresolved work pending"
+                    );
+                    assert_eq!(
+                        old.exec_ext().deferred_lag_reason,
+                        1,
+                        "prepare_switch_inner must record VoluntaryBlock deferred dequeue lag (C29-m3)"
+                    );
+                },
+            )
+            .expect("C29-m3 commit 50 @ base+1ms");
+
+            // Release `next` on_cpu before flushing `old`.
+            next_pcb.lock().on_cpu.store(false, Ordering::Release);
+            let mut old = old_pcb.lock();
+            let _ = sched_policy::flush_unresolved_fair_weight_exec(&mut old, TICK_NS);
+            assert!(!old.exec_ext().has_unresolved_weight_work());
+            assert_eq!(old.eevdf.weight, 512);
+            assert_eq!(old.exec_ext().deferred_lag_reason, 0);
+            assert_eq!(old.eevdf.vruntime, 15_000_000);
+            if !has_peer {
+                assert_eq!(
+                    old.eevdf.vlag, 0,
+                    "real prepare_switch_inner 0-peer dequeue must resolve vlag == 0 (C29-m3 / B-02)"
+                );
+            } else {
+                let expected_avg = sched_policy::compute_weighted_avg_vruntime(
+                    &[(10_000_000, 1024), (15_000_000, 512)],
+                    15_000_000,
+                );
+                let expected_lag = sched_policy::clamp_wakeup_lag(
+                    expected_avg.wrapping_sub(15_000_000),
+                    old.eevdf.slice_ns,
+                    512,
+                );
+                assert_eq!(
+                    old.eevdf.vlag, expected_lag,
+                    "real prepare_switch_inner 1-peer dequeue must resolve exact weighted-average lag (C29-m3 / B-02)"
+                );
+            }
         }
     }
 }

@@ -9297,21 +9297,41 @@ pub struct ExecAcctExt {
     pub pending_prior_cgid: u64,
     pub pending_prior_gen: u64,
     pub pending_prior_scale: u64,
-    /// Deferred dequeue-time peer snapshot (`B-02`): when a Fair/Idle task
-    /// switches out while unresolved weight execution is pending, record the
-    /// remaining runqueue peers' `(avg_vruntime, total_weight)` and dequeue
-    /// reason so lag is recalculated and clamped ONCE against the resolved
-    /// `vruntime` and resolved `weight` after replay finishes.
+    /// Deferred dequeue-time peer & entity snapshot (`B-02 / A-05 / A-06`):
+    /// when a Fair/Idle task switches out while unresolved weight execution is
+    /// pending, record the remaining runqueue peers' `(avg_vruntime,
+    /// total_weight)` AND the dequeued entity's own historical cgroup/policy/
+    /// nice/slice/base_vruntime/provisional_vlag so lag is recalculated and
+    /// clamped ONCE against the resolved `vruntime` and resolved historical
+    /// `weight` after replay completes — even across early wakeup or migration.
     pub deferred_lag_peer_avg: i64,
     pub deferred_lag_peer_weight: u64,
+    pub deferred_lag_cgid: u64,
+    pub deferred_lag_base_vruntime: i64,
+    pub deferred_lag_provisional_vlag: i64,
+    pub deferred_lag_replayed_vdelta: u64,
+    pub deferred_lag_entity_weight: u64,
+    pub deferred_lag_slice_ns: u64,
+    pub deferred_lag_policy: u32,
+    pub deferred_lag_nice: i8,
+    /// Number of queued (inline + overflow + hosted spill) segments that
+    /// existed at dequeue time so post-wakeup unresolved segments are never
+    /// conflated with pre-dequeue virtual runtime (`A-05 / B29-06`).
+    pub deferred_lag_pre_seg_rem: u32,
+    /// True if a scalar `pending_commit_*` accumulator existed at dequeue time.
+    pub deferred_lag_pre_has_pending: bool,
     /// Encoded [`DequeueReason`] (`0` = inactive, `1` = VoluntaryBlock,
-    /// `2` = Throttle, `3` = Migration).
+    /// `2` = Throttle, `3` = Migration, `4` = Stop, `5` = Exit).
     pub deferred_lag_reason: u8,
-    /// Set when `set_cgroup_id` entered a non-root cgroup while committed
-    /// weight lookup was contended (`B-03`), preventing execution from being
-    /// consumed at a guessed neutral weight until the destination baseline is
-    /// resolved.
-    pub weight_baseline_unresolved: bool,
+    /// True if `place_eevdf_and_apply_unplaced()` placed this task before the
+    /// pre-dequeue unresolved work resolved (`A-05 / B29-06`), so finalization
+    /// applies the exact `(provisional_vlag - resolved_vlag)` delta once.
+    pub deferred_lag_placed_early: bool,
+    /// Hosted-only flag mirror of `sched_policy::HOSTED_PRESAMPLE_SPILL` so
+    /// `has_unresolved_weight_work()` never overlooks spilled segments
+    /// (`A-10 / B29-11`; zero bytes in bare-metal builds).
+    #[cfg(any(test, feature = "host_harness"))]
+    pub hosted_spill_nonempty: bool,
 }
 
 impl ExecAcctExt {
@@ -9356,16 +9376,33 @@ impl ExecAcctExt {
             pending_prior_scale: 0,
             deferred_lag_peer_avg: 0,
             deferred_lag_peer_weight: 0,
+            deferred_lag_cgid: 0,
+            deferred_lag_base_vruntime: 0,
+            deferred_lag_provisional_vlag: 0,
+            deferred_lag_replayed_vdelta: 0,
+            deferred_lag_entity_weight: 0,
+            deferred_lag_slice_ns: 0,
+            deferred_lag_policy: 0,
+            deferred_lag_nice: 0,
+            deferred_lag_pre_seg_rem: 0,
+            deferred_lag_pre_has_pending: false,
             deferred_lag_reason: 0,
-            weight_baseline_unresolved: false,
+            deferred_lag_placed_early: false,
+            #[cfg(any(test, feature = "host_harness"))]
+            hosted_spill_nonempty: false,
         }
     }
 
     #[inline]
     pub const fn has_unresolved_weight_work(&self) -> bool {
+        #[cfg(any(test, feature = "host_harness"))]
+        let has_spill = self.hosted_spill_nonempty;
+        #[cfg(not(any(test, feature = "host_harness")))]
+        let has_spill = false;
         self.unresolved_weight_len > 0
             || self.unresolved_overflow_head != 0
             || self.pending_commit_gen != 0
+            || has_spill
     }
 
     #[inline]
@@ -13654,12 +13691,9 @@ impl Process {
         let resolved = pre_resolved_weight
             .or_else(|| crate::cgroup::try_effective_committed_cpu_weight_scale(cgroup_id));
         if let Some((cg_scale, com_gen)) = resolved {
-            self.exec_ext_mut().weight_baseline_unresolved = false;
             self.apply_eevdf_weight_scale(cg_scale, com_gen);
         } else {
-            let ext = self.exec_ext_mut();
-            ext.weight_gen = 0;
-            ext.weight_baseline_unresolved = cgroup_id != 0;
+            self.exec_ext_mut().weight_gen = 0;
             self.apply_eevdf_weight_scale(100, 0);
         }
         self.bump_task_slow_event_seq();
@@ -14235,7 +14269,6 @@ impl Process {
             ext.committed_cg_scale = clamped_scale as u16;
             if weight_gen != 0 {
                 ext.weight_gen = weight_gen;
-                ext.weight_baseline_unresolved = false;
             }
         }
         let base_slice = crate::sched_policy::uclamp_adjusted_slice_ns(

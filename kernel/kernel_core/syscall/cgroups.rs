@@ -544,6 +544,12 @@ where
         });
     }
 
+    // Sample destination's committed `(cg_scale, com_gen)` BEFORE settling
+    // source execution (`B29-03`) so the destination baseline generation is
+    // strictly <= the migration execution clock anchor; any subsequent weight
+    // change at the destination splits accurately on the next accounting call.
+    let dest_weight_before = cgroup::effective_committed_cpu_weight_scale_blocking(cgroup_id);
+
     // Settle any active self-execution interval and flush any accumulated
     // source cgroup debt BEFORE `migrate_task` releases `from_id`'s membership
     // freeze so `from_id` cannot be deleted before its deferred cpuacct/quota
@@ -594,8 +600,7 @@ where
     cgroup::commit_memory_peak(cgroup_id);
     cgroup::uncharge_fds(from_id, fd_count);
 
-    let dest_weight = cgroup::effective_committed_cpu_weight_scale_blocking(cgroup_id);
-    proc.set_cgroup_id_with_weight(cgroup_id, dest_weight);
+    proc.set_cgroup_id_with_weight(cgroup_id, dest_weight_before);
     drop(proc);
     if is_self {
         // Revalidate the destination cgroup's quota/throttle state before
