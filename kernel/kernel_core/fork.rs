@@ -2505,6 +2505,12 @@ impl PreparedUserWordWrites {
                             false,
                         ) {
                             Ok(_) => SwPageResolve::Progressed,
+                            Err(ElfDemandFaultError::DeferredIoThrottle) => {
+                                SwPageResolve::Failed(crate::syscall::SyscallError::EAGAIN)
+                            }
+                            Err(ElfDemandFaultError::Interrupted) => {
+                                SwPageResolve::Failed(crate::syscall::SyscallError::EINTR)
+                            }
                             Err(ElfDemandFaultError::Retry) => {
                                 crate::scheduler_hook::force_reschedule();
                                 SwPageResolve::Retry
@@ -6013,6 +6019,30 @@ unsafe fn probe_uffd_missing_fault_locked(
     }
 }
 
+/// Revalidate process cgroup membership and address-space generation while
+/// holding `Process -> MmState` after potentially sleeping backing I/O (e.g.
+/// `io.max` throttling) and before charging a demand-faulted page. If a
+/// concurrent migration or exec occurred, returns `Retry` instead of
+/// misclassifying the fault as `Fatal`.
+fn charge_demand_fault_page_locked(
+    proc: &crate::process::Process,
+    mm: &crate::process::MmState,
+    cgroup_id: u64,
+    expected_exec_gen: u64,
+    bytes: u64,
+) -> Result<(), ElfDemandFaultError> {
+    if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
+        return Err(ElfDemandFaultError::Fatal);
+    }
+    if proc.cgroup_id != cgroup_id {
+        return Err(ElfDemandFaultError::Retry);
+    }
+    if mm.mm_exec_gen != expected_exec_gen || mm.fork_in_progress {
+        return Err(ElfDemandFaultError::Retry);
+    }
+    crate::cgroup::try_charge_memory(cgroup_id, bytes).map_err(|_| ElfDemandFaultError::OutOfMemory)
+}
+
 /// Inspect `MmState::elf_demand_segments` while holding `Process -> MmState`
 /// inside `#PF` (`IF=0`). Never allocates or invokes VFS I/O.
 unsafe fn probe_elf_demand_fault_locked(
@@ -6089,6 +6119,14 @@ pub enum ElfDemandFaultError {
     /// Concurrent `fork`, `execve`, cgroup migration, or PT contention;
     /// caller should retry cleanly.
     Retry,
+    /// Non-blocking cgroup `io.max` admission deferred sleeping under an outer
+    /// [`crate::cgroup::NonBlockingIoThrottleGuard`]; caller MUST unwind
+    /// immediately without retrying so the outer lock holder can release locks
+    /// and wait outside.
+    DeferredIoThrottle,
+    /// Blocking backing I/O (e.g. cgroup `io.max` throttle wait) was interrupted
+    /// by a pending fatal signal (`SIGKILL`) or `exec_handoff`.
+    Interrupted,
     /// Access landed past current backing EOF (e.g. post-`mmap` truncation) or
     /// hit a backing I/O error; Ring-3 faults should receive `SIGBUS`.
     Bus,
@@ -6183,7 +6221,10 @@ pub(crate) fn populate_locked_shared_file(
         }
         if !ok {
             return Err(match last_err {
-                ElfDemandFaultError::Retry => SyscallError::EAGAIN,
+                ElfDemandFaultError::Retry | ElfDemandFaultError::DeferredIoThrottle => {
+                    SyscallError::EAGAIN
+                }
+                ElfDemandFaultError::Interrupted => SyscallError::EINTR,
                 _ => SyscallError::ENOMEM,
             });
         }
@@ -6208,7 +6249,14 @@ fn map_prepared_parent_output_err(err: crate::syscall::SyscallError) -> ForkErro
 fn classify_shared_file_fault_err(err: crate::syscall::SyscallError) -> ElfDemandFaultError {
     match err {
         crate::syscall::SyscallError::ENOMEM => ElfDemandFaultError::OutOfMemory,
-        crate::syscall::SyscallError::EAGAIN => ElfDemandFaultError::Retry,
+        crate::syscall::SyscallError::EINTR => ElfDemandFaultError::Interrupted,
+        crate::syscall::SyscallError::EAGAIN => {
+            if crate::cgroup::has_deferred_nonblocking_io_throttle() {
+                ElfDemandFaultError::DeferredIoThrottle
+            } else {
+                ElfDemandFaultError::Retry
+            }
+        }
         _ => ElfDemandFaultError::Bus,
     }
 }
@@ -6799,6 +6847,22 @@ fn handle_elf_demand_page_fault_inner(
                 Ok(n) if n <= copy_len - done => {
                     done += n;
                 }
+                Err(crate::syscall::SyscallError::EINTR) => {
+                    frame_alloc.deallocate_frame(frame);
+                    return Err(ElfDemandFaultError::Interrupted);
+                }
+                Err(crate::syscall::SyscallError::ENOMEM) => {
+                    frame_alloc.deallocate_frame(frame);
+                    return Err(ElfDemandFaultError::OutOfMemory);
+                }
+                Err(crate::syscall::SyscallError::EAGAIN) => {
+                    frame_alloc.deallocate_frame(frame);
+                    return Err(if crate::cgroup::has_deferred_nonblocking_io_throttle() {
+                        ElfDemandFaultError::DeferredIoThrottle
+                    } else {
+                        ElfDemandFaultError::Retry
+                    });
+                }
                 _ => {
                     frame_alloc.deallocate_frame(frame);
                     return Err(if matches!(demand_source, DemandSource::Elf) {
@@ -6930,10 +6994,16 @@ fn handle_elf_demand_page_fault_inner(
                     InstallOutcome::AlreadyMapped
                 } else if already_mapped.is_none() {
                     InstallOutcome::Retry
-                } else if needs_per_page_charge
-                    && crate::cgroup::try_charge_memory(cgroup_id, 4096).is_err()
-                {
-                    InstallOutcome::OutOfMemory
+                } else if let Err(err) = if needs_per_page_charge {
+                    charge_demand_fault_page_locked(&proc, &mm, cgroup_id, expected_exec_gen, 4096)
+                } else {
+                    Ok(())
+                } {
+                    match err {
+                        ElfDemandFaultError::Retry => InstallOutcome::Retry,
+                        ElfDemandFaultError::OutOfMemory => InstallOutcome::OutOfMemory,
+                        _ => InstallOutcome::Fatal,
+                    }
                 } else {
                     charged_data = needs_per_page_charge;
                     // Demand-paged read-only `MAP_SHARED` file frames are classified as shared
@@ -7153,7 +7223,7 @@ fn try_fault_in_elf_demand_range_inner(
     let mut scan_va = page_start;
     let mut batches_run = 0usize;
 
-    while scan_va < page_end && batches_run < max_batches {
+    'outer: while scan_va < page_end && batches_run < max_batches {
         batches_run += 1;
         let mut batch = [0usize; 64];
         let mut batch_len = 0usize;
@@ -7250,6 +7320,10 @@ fn try_fault_in_elf_demand_range_inner(
                         total_faulted += 1;
                         break;
                     }
+                    Err(ElfDemandFaultError::DeferredIoThrottle) => {
+                        crate::cgroup::note_nonblocking_io_throttle_user_range(va, 4096, is_write);
+                        break 'outer;
+                    }
                     Err(ElfDemandFaultError::Retry) if retries < 512 => {
                         retries += 1;
                         crate::scheduler_hook::force_reschedule();
@@ -7313,8 +7387,11 @@ pub fn materialize_elf_demand_range(
                         retries += 1;
                         crate::scheduler_hook::force_reschedule();
                     }
-                    Err(ElfDemandFaultError::Retry) => {
+                    Err(ElfDemandFaultError::Retry | ElfDemandFaultError::DeferredIoThrottle) => {
                         return Err(crate::syscall::SyscallError::EAGAIN);
+                    }
+                    Err(ElfDemandFaultError::Interrupted) => {
+                        return Err(crate::syscall::SyscallError::EINTR);
                     }
                     Err(ElfDemandFaultError::Bus) => {
                         return Err(crate::syscall::SyscallError::EFAULT);
@@ -13178,6 +13255,77 @@ mod tests {
         drop(resv);
         assert!(!mm.lock().fork_in_progress);
         releaser.join().unwrap();
+    }
+
+    #[test]
+    fn elf_demand_fault_post_io_migration_retries_instead_of_fatal_charge() {
+        mm::publish_heap_budgets();
+        let old_cg = crate::cgroup::create_cgroup(0, crate::cgroup::CgroupControllers::MEMORY)
+            .expect("create old_cg");
+        let new_cg = crate::cgroup::create_cgroup(0, crate::cgroup::CgroupControllers::MEMORY)
+            .expect("create new_cg");
+        old_cg
+            .set_limit(crate::cgroup::CgroupLimits {
+                memory_max: Some(1),
+                ..Default::default()
+            })
+            .expect("set old_cg memory_max");
+
+        let mut proc = crate::process::Process::new(901, 0, "elf-mig".into(), 0);
+        proc.state = crate::process::ProcessState::Running;
+        proc.memory_space = 0x2000;
+        proc.cgroup_id = old_cg.id();
+        let exec_gen = proc.mm.lock().mm_exec_gen;
+        let proc_arc = crate::owner_lock::OwnerCpuMutex::new(proc);
+
+        // 1. Still in exhausted `old_cg`: memory charge fails OutOfMemory.
+        {
+            let p = proc_arc.lock();
+            let mm = p.mm.lock();
+            assert!(matches!(
+                charge_demand_fault_page_locked(&p, &mm, old_cg.id(), exec_gen, 4096),
+                Err(ElfDemandFaultError::OutOfMemory)
+            ));
+        }
+
+        // 2. Migrated to `new_cg` during throttled backing read and `old_cg` deleted:
+        //    charging against stale `old_cg` MUST return Retry instead of Fatal!
+        proc_arc.lock().cgroup_id = new_cg.id();
+        let _ = crate::cgroup::delete_cgroup(old_cg.id());
+        {
+            let p = proc_arc.lock();
+            let mm = p.mm.lock();
+            assert!(matches!(
+                charge_demand_fault_page_locked(&p, &mm, old_cg.id(), exec_gen, 4096),
+                Err(ElfDemandFaultError::Retry)
+            ));
+        }
+
+        // 3. Retry under `new_cg` succeeds cleanly.
+        {
+            let p = proc_arc.lock();
+            let mm = p.mm.lock();
+            assert!(charge_demand_fault_page_locked(&p, &mm, new_cg.id(), exec_gen, 4096).is_ok());
+        }
+        crate::cgroup::uncharge_memory(new_cg.id(), 4096);
+
+        // 4. Stale `mm_exec_gen` also returns Retry.
+        {
+            let p = proc_arc.lock();
+            let mm = p.mm.lock();
+            assert!(matches!(
+                charge_demand_fault_page_locked(
+                    &p,
+                    &mm,
+                    new_cg.id(),
+                    exec_gen.wrapping_add(1),
+                    4096
+                ),
+                Err(ElfDemandFaultError::Retry)
+            ));
+        }
+
+        let _ = crate::cgroup::delete_cgroup(new_cg.id());
     }
 
     #[test]

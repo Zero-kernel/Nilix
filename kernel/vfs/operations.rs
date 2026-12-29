@@ -15867,6 +15867,17 @@ impl Vfs {
         Ok(Some(()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_root_dir_handle(
+        &self,
+    ) -> Result<Arc<dyn kernel_core::fs_context::FsDirectoryHandle>, FsError> {
+        self.ensure_namespace_table(&ROOT_MNT_NAMESPACE)?
+            .view
+            .read()
+            .root_path()?
+            .directory_handle()
+    }
+
     /// Zero-`OperationContext` single-lock fast path for `link`/`linkat(AT_FDCWD, abs, AT_FDCWD, abs, 0)`.
     pub fn fast_link_abs(
         &self,
@@ -16010,11 +16021,15 @@ impl Vfs {
         }
         let mutation = topology.setup(euid, egid);
         crate::cache::invalidate_for_create(&new_parent.mount.fs, new_parent.inode.ino(), new_name);
-        new_parent
+        match new_parent
             .mount
             .fs
-            .link(&new_parent.inode, new_name, &target.inode, &mutation)?;
-        Ok(Some(()))
+            .link(&new_parent.inode, new_name, &target.inode, &mutation)
+        {
+            Ok(()) => Ok(Some(())),
+            Err(FsError::Again) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Zero-`OperationContext` single-lock fast path for `rename`/`renameat(AT_FDCWD, abs, AT_FDCWD, abs)`.
@@ -16242,6 +16257,12 @@ impl Vfs {
             dest.as_ref().map(|d| d.ino()),
             &mutation,
         ) {
+            if matches!(err, FsError::Again) {
+                drop(mutation);
+                drop(topology);
+                foreign_detach.finish_with_shared(self.shared_if_init().map(Arc::as_ref));
+                return Ok(None);
+            }
             self.maybe_reconcile_rename_on_error_locked(
                 &mut foreign_detach,
                 &mutation,
@@ -20922,6 +20943,7 @@ impl Vfs {
             ))
         };
         let mut force_preflight = false;
+        let mut copyup_retries = 0u8;
         loop {
             let preflight = if !force_preflight
                 && lsm::is_permissive_noop()
@@ -21276,6 +21298,17 @@ impl Vfs {
                 current_dest.as_ref().map(|dest| dest.ino()),
                 &mutation,
             ) {
+                if matches!(err, FsError::Again) && copyup_retries < 4 {
+                    let prep_src = Arc::clone(&current_source);
+                    drop(mutation);
+                    drop(topology);
+                    foreign_detach.finish_with_shared(self.shared_if_init().map(Arc::as_ref));
+                    if prep_src.prepare_io_copy_up_unlocked(true)? {
+                        copyup_retries += 1;
+                        continue;
+                    }
+                    return Err(FsError::Again);
+                }
                 let err_outcome = self.maybe_reconcile_rename_on_error_locked(
                     &mut foreign_detach,
                     &mutation,
@@ -26004,6 +26037,7 @@ impl Vfs {
             ))
         };
         let mut force_preflight = false;
+        let mut copyup_retries = 0u8;
         loop {
             let preflight = if !force_preflight
                 && lsm::is_permissive_noop()
@@ -26412,6 +26446,17 @@ impl Vfs {
                 )
             };
             if let Err(err) = rename_res {
+                if matches!(err, FsError::Again) && copyup_retries < 4 {
+                    let prep_src = Arc::clone(&current_source);
+                    drop(mutation);
+                    drop(topology);
+                    foreign_detach.finish_with_shared(self.shared_if_init().map(Arc::as_ref));
+                    if prep_src.prepare_io_copy_up_unlocked(true)? {
+                        copyup_retries += 1;
+                        continue;
+                    }
+                    return Err(FsError::Again);
+                }
                 let err_outcome = self.maybe_reconcile_rename_on_error_locked(
                     &mut foreign_detach,
                     &mutation,
@@ -31522,23 +31567,36 @@ impl Vfs {
             }
             return res;
         }
-        let mut topology = topology::write_inode_metadata();
-        let stat = inode.stat()?;
-        if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
-            topology.mark_structural();
+        for copyup_attempt in 0..4u8 {
+            let mut topology = topology::write_inode_metadata();
+            let stat = inode.stat()?;
+            if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
+                topology.mark_structural();
+            }
+            if stat.mode.is_symlink() {
+                return Err(FsError::OpNotSupp);
+            }
+            let new_perm = check_and_mask(&stat)?;
+            lsm::hook_file_chmod(&context.subject, stat.ino, u32::from(new_perm))
+                .map_err(|_| FsError::PermDenied)?;
+            let mutation = topology.context(context);
+            let attr = crate::types::SetAttr {
+                mode: Some(new_perm),
+                ..Default::default()
+            };
+            match inode.setattr(&attr, &mutation) {
+                Ok(()) => return Ok(()),
+                Err(FsError::Again) if copyup_attempt < 3 => {
+                    drop(mutation);
+                    drop(topology);
+                    if !inode.prepare_io_copy_up_unlocked(false)? {
+                        return Err(FsError::Again);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
-        if stat.mode.is_symlink() {
-            return Err(FsError::OpNotSupp);
-        }
-        let new_perm = check_and_mask(&stat)?;
-        lsm::hook_file_chmod(&context.subject, stat.ino, u32::from(new_perm))
-            .map_err(|_| FsError::PermDenied)?;
-        let mutation = topology.context(context);
-        let attr = crate::types::SetAttr {
-            mode: Some(new_perm),
-            ..Default::default()
-        };
-        inode.setattr(&attr, &mutation)
+        Err(FsError::Again)
     }
 
     pub fn chmod_at(
@@ -31704,22 +31762,35 @@ impl Vfs {
             }
             return res;
         }
-        let mut topology = topology::write_inode_metadata();
-        let stat = inode.stat()?;
-        if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
-            topology.mark_structural();
+        for copyup_attempt in 0..4u8 {
+            let mut topology = topology::write_inode_metadata();
+            let stat = inode.stat()?;
+            if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
+                topology.mark_structural();
+            }
+            let (target_uid, target_gid) = check_chown(&stat)?;
+            lsm::hook_file_chown(&context.subject, stat.ino, target_uid, target_gid)
+                .map_err(|_| FsError::PermDenied)?;
+            let mutation = topology.context(context);
+            let attr = crate::types::SetAttr {
+                uid: req_fs_uid,
+                gid: req_fs_gid,
+                clear_setid: req_fs_uid.is_some() || req_fs_gid.is_some(),
+                ..Default::default()
+            };
+            match inode.setattr(&attr, &mutation) {
+                Ok(()) => return Ok(()),
+                Err(FsError::Again) if copyup_attempt < 3 => {
+                    drop(mutation);
+                    drop(topology);
+                    if !inode.prepare_io_copy_up_unlocked(false)? {
+                        return Err(FsError::Again);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let (target_uid, target_gid) = check_chown(&stat)?;
-        lsm::hook_file_chown(&context.subject, stat.ino, target_uid, target_gid)
-            .map_err(|_| FsError::PermDenied)?;
-        let mutation = topology.context(context);
-        let attr = crate::types::SetAttr {
-            uid: req_fs_uid,
-            gid: req_fs_gid,
-            clear_setid: req_fs_uid.is_some() || req_fs_gid.is_some(),
-            ..Default::default()
-        };
-        inode.setattr(&attr, &mutation)
+        Err(FsError::Again)
     }
 
     pub fn chown_at(
@@ -31975,27 +32046,40 @@ impl Vfs {
             }
             return res;
         }
-        let mut topology = topology::write_inode_metadata();
-        let stat = inode.stat()?;
-        if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
-            topology.mark_structural();
-        }
-        check_utimens(&stat)?;
-        let now = crate::types::TimeSpec::realtime_now();
-        let to_ts = |spec: VfsUtimeSpec| -> Option<crate::types::TimeSpec> {
-            match spec {
-                VfsUtimeSpec::Omit => None,
-                VfsUtimeSpec::Now => Some(now),
-                VfsUtimeSpec::Set { sec, nsec } => Some(crate::types::TimeSpec { sec, nsec }),
+        for copyup_attempt in 0..4u8 {
+            let mut topology = topology::write_inode_metadata();
+            let stat = inode.stat()?;
+            if stat.mode.is_dir() || inode.as_any().is::<crate::overlayfs::OverlayInode>() {
+                topology.mark_structural();
             }
-        };
-        let mutation = topology.context(&context);
-        let attr = crate::types::SetAttr {
-            atime: to_ts(atime),
-            mtime: to_ts(mtime),
-            ..Default::default()
-        };
-        inode.setattr(&attr, &mutation)
+            check_utimens(&stat)?;
+            let now = crate::types::TimeSpec::realtime_now();
+            let to_ts = |spec: VfsUtimeSpec| -> Option<crate::types::TimeSpec> {
+                match spec {
+                    VfsUtimeSpec::Omit => None,
+                    VfsUtimeSpec::Now => Some(now),
+                    VfsUtimeSpec::Set { sec, nsec } => Some(crate::types::TimeSpec { sec, nsec }),
+                }
+            };
+            let mutation = topology.context(&context);
+            let attr = crate::types::SetAttr {
+                atime: to_ts(atime),
+                mtime: to_ts(mtime),
+                ..Default::default()
+            };
+            match inode.setattr(&attr, &mutation) {
+                Ok(()) => return Ok(()),
+                Err(FsError::Again) if copyup_attempt < 3 => {
+                    drop(mutation);
+                    drop(topology);
+                    if !inode.prepare_io_copy_up_unlocked(false)? {
+                        return Err(FsError::Again);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(FsError::Again)
     }
 
     pub fn link_at(
@@ -32090,6 +32174,7 @@ impl Vfs {
             Ok((target, new_parent, new_name, locks.touched_blocking()))
         };
         let mut force_preflight = false;
+        let mut copyup_retries = 0u8;
         loop {
             let preflight = if !force_preflight
                 && lsm::is_permissive_noop()
@@ -32212,12 +32297,25 @@ impl Vfs {
                 cur_parent.inode.ino(),
                 &cur_name,
             );
-            return cur_parent.mount.fs.link(
+            match cur_parent.mount.fs.link(
                 &cur_parent.inode,
                 &cur_name,
                 &cur_target.inode,
                 &mutation,
-            );
+            ) {
+                Ok(()) => return Ok(()),
+                Err(FsError::Again) if copyup_retries < 4 => {
+                    let prep_target = Arc::clone(&cur_target.inode);
+                    drop(mutation);
+                    drop(topology);
+                    if prep_target.prepare_io_copy_up_unlocked(true)? {
+                        copyup_retries += 1;
+                        continue;
+                    }
+                    return Err(FsError::Again);
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 

@@ -283,6 +283,45 @@ impl SocketWaiters {
         count
     }
 
+    pub(super) fn peek_batch(
+        &self,
+        queue_addr: usize,
+        out: &mut [(usize, ProcessId, u64)],
+    ) -> (usize, bool) {
+        if self.active_count == 0 || out.is_empty() {
+            return (0, false);
+        }
+        let mut count = 0usize;
+        let limit = self.high_water;
+        for i in 0..limit {
+            if self.slots[i].is_occupied() && self.slots[i].queue_addr == queue_addr {
+                if count >= out.len() {
+                    return (count, true);
+                }
+                out[count] = (i, self.slots[i].pid, self.slots[i].generation);
+                count += 1;
+            }
+        }
+        (count, false)
+    }
+
+    pub(super) fn clear_slot_if_matching(
+        &mut self,
+        idx: usize,
+        queue_addr: usize,
+        pid: ProcessId,
+        generation: u64,
+    ) {
+        if idx < self.slots.len()
+            && self.slots[idx].is_occupied()
+            && self.slots[idx].queue_addr == queue_addr
+            && self.slots[idx].pid == pid
+            && self.slots[idx].generation == generation
+        {
+            self.clear_slot(idx);
+        }
+    }
+
     /// Check and wake timed-out waiters. Called from the timer interrupt.
     pub(super) fn check_timeouts(&mut self, current_ticks: u64) {
         if self.active_count == 0 {
@@ -1335,7 +1374,7 @@ pub(super) static KERNEL_SOCKET_WAIT_HOOKS: KernelSocketWaitHooks = KernelSocket
 /// `SOCKET_WAITERS` slots are occupied during a kernel wait.
 ///
 /// Consumes zero global table slots. For `Uninterruptible` and `Killable` waits,
-/// marks `Process::sleep_uninterruptible` so catchable signals do not spin the
+/// updates `Process::sleep_mode` so catchable signals do not spin the
 /// task while sleeping until `queue` is notified/closed or the bounded tick expires.
 fn sleep_current_bounded_step(
     pid: ProcessId,
@@ -1346,15 +1385,16 @@ fn sleep_current_bounded_step(
 ) -> net::WaitOutcome {
     struct BoundedSleepGuard {
         pid: ProcessId,
-        suppress_signals: bool,
+        mode: SocketWaitMode,
     }
     impl BoundedSleepGuard {
         fn arm(&self, wake_tick: u64) {
             let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
                 let proc = proc_arc.lock();
-                if self.suppress_signals {
-                    proc.sleep_uninterruptible
-                        .store(true, core::sync::atomic::Ordering::Release);
+                match self.mode {
+                    SocketWaitMode::Uninterruptible => proc.set_sleep_uninterruptible(true),
+                    SocketWaitMode::Killable => proc.set_sleep_killable(true),
+                    SocketWaitMode::Interruptible => {}
                 }
                 proc.sleep_until_tick
                     .store(wake_tick, core::sync::atomic::Ordering::Release);
@@ -1367,9 +1407,8 @@ fn sleep_current_bounded_step(
                 let proc = proc_arc.lock();
                 proc.sleep_until_tick
                     .store(0, core::sync::atomic::Ordering::Release);
-                if self.suppress_signals {
-                    proc.sleep_uninterruptible
-                        .store(false, core::sync::atomic::Ordering::Release);
+                if self.mode != SocketWaitMode::Interruptible {
+                    proc.clear_sleep_mode();
                 }
             });
         }
@@ -1386,10 +1425,7 @@ fn sleep_current_bounded_step(
         Some(dl) => dl.min(now.saturating_add(2)).max(now.saturating_add(1)),
         None => now.saturating_add(2),
     };
-    let guard = BoundedSleepGuard {
-        pid,
-        suppress_signals: mode != SocketWaitMode::Interruptible,
-    };
+    let guard = BoundedSleepGuard { pid, mode };
     struct FallbackUninterruptibleGuard {
         handle: Option<trace::watchdog::WatchdogHandle>,
         since_ms: u64,
@@ -1503,6 +1539,183 @@ fn sleep_current_bounded_step(
 /// Called during kernel initialization after process module is ready.
 pub fn register_socket_hooks() {
     net::register_socket_wait_hooks(&KERNEL_SOCKET_WAIT_HOOKS);
+}
+
+/// Non-blocking, zero-allocation wake for a [`net::WaitQueue`].
+///
+/// Always bumps the queue's monotonic wake epoch (`SeqCst`), then uses strictly
+/// `try_lock()` / `try_get_process()` to wake queued waiters without spinning
+/// or re-entering blocking wait-key hooks. Returns `false` if any lock was
+/// contended (leaving unwoken waiters registered for deferred retry).
+pub(crate) fn try_wake_all_socket_waiters(queue: &net::WaitQueue) -> bool {
+    queue.bump_wake_epoch();
+    let mut all_ok = true;
+    if queue.has_waiters() {
+        let queue_addr = queue as *const _ as usize;
+        let now = crate::get_ticks();
+        let mut batch = [(0usize, 0usize, 0u64); 64];
+        let snap = x86_64::instructions::interrupts::without_interrupts(|| {
+            let waiters = SOCKET_WAITERS.try_lock()?;
+            Some(waiters.peek_batch(queue_addr, &mut batch))
+        });
+        let Some((count, truncated)) = snap else {
+            return false;
+        };
+        if truncated {
+            all_ok = false;
+        }
+        let mut cleared = [false; 64];
+        let mut any_cleared = false;
+        for i in 0..count {
+            let (_slot_idx, pid, wait_gen) = batch[i];
+            match crate::process::try_get_process(pid) {
+                None => {
+                    all_ok = false;
+                }
+                Some(None) => {
+                    cleared[i] = true;
+                    any_cleared = true;
+                }
+                Some(Some(proc_arc)) => {
+                    if let Some(mut proc) = proc_arc.try_lock() {
+                        if proc.state == ProcessState::Blocked
+                            && proc
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == wait_gen
+                        {
+                            proc.active_socket_wait_gen
+                                .store(0, core::sync::atomic::Ordering::Release);
+                            proc.enter_ready_at(now);
+                            cpu_local::current_cpu()
+                                .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+                        }
+                        cleared[i] = true;
+                        any_cleared = true;
+                    } else {
+                        all_ok = false;
+                    }
+                }
+            }
+        }
+        if any_cleared {
+            let cleared_ok = x86_64::instructions::interrupts::without_interrupts(|| {
+                let Some(mut waiters) = SOCKET_WAITERS.try_lock() else {
+                    return false;
+                };
+                for i in 0..count {
+                    if cleared[i] {
+                        let (slot_idx, pid, wait_gen) = batch[i];
+                        waiters.clear_slot_if_matching(slot_idx, queue_addr, pid, wait_gen);
+                    }
+                }
+                SOCKET_WAITER_COUNT
+                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                true
+            });
+            if !cleared_ok {
+                all_ok = false;
+            }
+        }
+    }
+    let sid = queue.socket_id();
+    if sid != 0 && !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid))
+    {
+        all_ok = false;
+    }
+    all_ok
+}
+
+/// Non-blocking, zero-allocation single-waiter wake for `EPOLLEXCLUSIVE` /
+/// single-waiter `net::WaitQueue` wakes from deferred/softirq paths.
+///
+/// Always bumps the queue's monotonic wake epoch (`SeqCst`). Returns `false` if
+/// any lock (`SOCKET_WAITERS`, `PROCESS_TABLE`, or a candidate PCB) contended so
+/// the caller preserves its deferred retry obligation.
+pub(crate) fn try_wake_one_socket_waiter(queue: &net::WaitQueue) -> bool {
+    queue.bump_wake_epoch();
+    let mut ok = true;
+    if queue.has_waiters() {
+        let queue_addr = queue as *const _ as usize;
+        let now = crate::get_ticks();
+        let mut batch = [(0usize, 0usize, 0u64); 16];
+        let snap = x86_64::instructions::interrupts::without_interrupts(|| {
+            let waiters = SOCKET_WAITERS.try_lock()?;
+            Some(waiters.peek_batch(queue_addr, &mut batch))
+        });
+        let Some((count, truncated)) = snap else {
+            return false;
+        };
+        let mut cleared = [false; 16];
+        let mut any_cleared = false;
+        let mut woke_one = false;
+        for i in 0..count {
+            let (_slot_idx, pid, wait_gen) = batch[i];
+            match crate::process::try_get_process(pid) {
+                None => {
+                    ok = false;
+                    break;
+                }
+                Some(None) => {
+                    cleared[i] = true;
+                    any_cleared = true;
+                }
+                Some(Some(proc_arc)) => {
+                    if let Some(mut proc) = proc_arc.try_lock() {
+                        let was_waiting = proc.state == ProcessState::Blocked
+                            && proc
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == wait_gen;
+                        if was_waiting {
+                            proc.active_socket_wait_gen
+                                .store(0, core::sync::atomic::Ordering::Release);
+                            proc.enter_ready_at(now);
+                            cpu_local::current_cpu()
+                                .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+                            woke_one = true;
+                        }
+                        cleared[i] = true;
+                        any_cleared = true;
+                        if woke_one {
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !woke_one && truncated {
+            ok = false;
+        }
+        if any_cleared {
+            let cleared_ok = x86_64::instructions::interrupts::without_interrupts(|| {
+                let Some(mut waiters) = SOCKET_WAITERS.try_lock() else {
+                    return false;
+                };
+                for i in 0..count {
+                    if cleared[i] {
+                        let (slot_idx, pid, wait_gen) = batch[i];
+                        waiters.clear_slot_if_matching(slot_idx, queue_addr, pid, wait_gen);
+                    }
+                }
+                SOCKET_WAITER_COUNT
+                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                true
+            });
+            if !cleared_ok {
+                ok = false;
+            }
+        }
+    }
+    let sid = queue.socket_id();
+    if sid != 0 && !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid))
+    {
+        ok = false;
+    }
+    ok
 }
 
 /// Perform an epoch-aware uninterruptible wait on a [`net::WaitQueue`].
@@ -8337,6 +8550,7 @@ pub(super) fn sys_recvmmsg(
                                 events: crate::poll::POLLIN,
                                 revents: 0,
                                 kind: FdKind::Nval,
+                                psi_event_gen: 0,
                             }];
                             match poll_wait_loop(pid, &mut entry, Some(rem_ms), false, None) {
                                 Ok(0) => {

@@ -294,7 +294,10 @@ pub use socket::{
     register_netns_device_hooks, register_socket_hooks, run_socket_waiter_deferred_free_self_test,
     KernelSocketWaitHooks,
 };
-pub(crate) use socket::{wait_queue_killable_since, wait_queue_uninterruptible_since};
+pub(crate) use socket::{
+    try_wake_all_socket_waiters, try_wake_one_socket_waiter, wait_queue_killable_since,
+    wait_queue_uninterruptible_since,
+};
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
 pub(crate) use uring_security::{detach_xdp_for_ifindex, drain_xdp_for_netns};

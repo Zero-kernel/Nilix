@@ -280,6 +280,20 @@ fn classify_epoll_target_from_files(
                 target_owner_pin,
             ))
         }
+        crate::poll::PollArm::CgroupPsi {
+            cgroup_id,
+            resource,
+            trigger_id,
+        } => Ok((
+            owner_tgid,
+            WaitKey::CgroupPsi(trigger_id),
+            EpollTarget::CgroupPsi {
+                cgroup_id,
+                resource,
+                trigger_id,
+            },
+            None,
+        )),
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => cap_table
             .with_entry(cap_id, |entry| match entry.object {
                 cap::CapObject::Epoll(id) if id == epoll_id => Ok((
@@ -669,6 +683,20 @@ fn classify_epoll_target_locked(
                 target_owner_pin,
             ))
         }
+        crate::poll::PollArm::CgroupPsi {
+            cgroup_id,
+            resource,
+            trigger_id,
+        } => Ok((
+            owner_tgid,
+            WaitKey::CgroupPsi(trigger_id),
+            EpollTarget::CgroupPsi {
+                cgroup_id,
+                resource,
+                trigger_id,
+            },
+            None,
+        )),
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
             let entry = proc
                 .capability_lookup(cap_id)

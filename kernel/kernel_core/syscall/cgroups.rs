@@ -485,7 +485,10 @@ pub(super) fn sys_cgroup_attach(
         });
     }
 
-    if let Err(error) = cgroup::migrate_task(pid as u64, from_id, cgroup_id) {
+    let task_is_runnable = proc.reconcile_runnable_for_migration_locked(crate::get_ticks());
+    if let Err(error) =
+        cgroup::migrate_task_with_runnable(pid as u64, from_id, cgroup_id, Some(task_is_runnable))
+    {
         cgroup::uncharge_memory(cgroup_id, total_charged_bytes);
         cgroup::uncharge_fds(cgroup_id, fd_count);
         return match error {
@@ -641,14 +644,14 @@ pub(super) fn sys_cgroup_set_limit(
             limits.pids_max = Some(value);
         }
         CGROUP_LIMIT_IO_MAX_BPS => {
-            // value is bytes per second limit (0 means unlimited)
+            // value is bytes per second limit (u64::MAX means unlimited; 0 is rejected)
             if value == 0 {
                 return Err(SyscallError::EINVAL);
             }
             limits.io_max_bytes_per_sec = Some(value);
         }
         CGROUP_LIMIT_IO_MAX_IOPS => {
-            // value is IOPS limit (0 means unlimited)
+            // value is IOPS limit (u64::MAX means unlimited; 0 is rejected)
             if value == 0 {
                 return Err(SyscallError::EINVAL);
             }

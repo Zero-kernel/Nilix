@@ -173,6 +173,11 @@ pub enum EpollTarget {
     Evdev {
         client_id: u64,
     },
+    CgroupPsi {
+        cgroup_id: u64,
+        resource: crate::cgroup::PsiResource,
+        trigger_id: u64,
+    },
     Epoll {
         epoll_id: u64,
     },
@@ -524,6 +529,24 @@ fn probe_epoll_target_visited(
         }
         EpollTarget::Evdev { client_id } => {
             poll_status_to_epoll_bits(&crate::evdev::poll_evdev_client(*client_id))
+        }
+        EpollTarget::CgroupPsi {
+            cgroup_id,
+            resource,
+            trigger_id,
+        } => {
+            // Linux `psi_trigger_poll()` semantics:
+            // - Unconfigured monitor (no trigger registered on this open FD):
+            //   `DEFAULT_POLLMASK | EPOLLERR | EPOLLPRI`
+            // - Configured monitor: `DEFAULT_POLLMASK` plus `EPOLLPRI` when fired.
+            let default_mask = EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
+            match crate::cgroup::lookup_cgroup(*cgroup_id)
+                .and_then(|cg| cg.probe_psi_trigger_gen(*resource, *trigger_id))
+            {
+                None => default_mask | EPOLLERR | EPOLLPRI,
+                Some(Some(_)) => default_mask | EPOLLPRI,
+                Some(None) => default_mask,
+            }
         }
         EpollTarget::Pty { pty_gen, is_master } => {
             poll_status_to_epoll_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
@@ -1431,8 +1454,26 @@ impl EpollInstance {
                 if leaf && matches!(target, EpollTarget::Epoll { .. }) {
                     return Err(SyscallError::EAGAIN);
                 }
-                let computed = EpollProbeScan::new(crate::current_pid()).probe(&target, 0)?;
-                drop(target);
+                let (computed, psi_event_gen) = match &target {
+                    EpollTarget::CgroupPsi {
+                        cgroup_id,
+                        resource,
+                        trigger_id,
+                    } => {
+                        let default_mask = EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
+                        match crate::cgroup::lookup_cgroup(*cgroup_id)
+                            .and_then(|cg| cg.probe_psi_trigger_gen(*resource, *trigger_id))
+                        {
+                            None => (default_mask | EPOLLERR | EPOLLPRI, 0),
+                            Some(Some(ev_gen)) => (default_mask | EPOLLPRI, ev_gen),
+                            Some(None) => (default_mask, 0),
+                        }
+                    }
+                    _ => (
+                        EpollProbeScan::new(crate::current_pid()).probe(&target, 0)?,
+                        0,
+                    ),
+                };
                 let masked = mask_epoll_events(events, computed);
                 if masked == 0 {
                     return Ok(0);
@@ -1442,6 +1483,19 @@ impl EpollInstance {
                     data,
                 };
                 commit_fn(&out[..1])?;
+                if (masked & EPOLLPRI) != 0 && psi_event_gen != 0 {
+                    if let EpollTarget::CgroupPsi {
+                        cgroup_id,
+                        resource,
+                        trigger_id,
+                    } = target
+                    {
+                        if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
+                            let _ =
+                                cg.consume_psi_trigger_if_gen(resource, trigger_id, psi_event_gen);
+                        }
+                    }
+                }
                 return Ok(1);
             }
             // Fall back before claiming any event or copying to user memory.
@@ -1482,6 +1536,7 @@ impl EpollInstance {
             console_in_epoch: u64,
             console_out_epoch: u64,
             masked: u32,
+            psi_event_gen: u64,
         }
 
         #[derive(Clone, Copy)]
@@ -1609,9 +1664,37 @@ impl EpollInstance {
                 && (s.events & (EPOLLET | EPOLLONESHOT)) == 0
                 && s.last_ready_bits == 0
             {
-                let computed = scan.probe(&s.target, 0)?;
+                let (computed, psi_gen) = match s.target {
+                    EpollTarget::CgroupPsi {
+                        cgroup_id,
+                        resource,
+                        trigger_id,
+                    } => {
+                        let default_mask = EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
+                        match crate::cgroup::lookup_cgroup(cgroup_id)
+                            .and_then(|cg| cg.probe_psi_trigger_gen(resource, trigger_id))
+                        {
+                            None => (default_mask | EPOLLERR | EPOLLPRI, 0u64),
+                            Some(Some(gen)) => (default_mask | EPOLLPRI, gen),
+                            Some(None) => (default_mask, 0u64),
+                        }
+                    }
+                    _ => (scan.probe(&s.target, 0)?, 0u64),
+                };
                 let masked = mask_epoll_events(s.events, computed);
                 let data = s.data;
+                let psi_target = if (masked & EPOLLPRI) != 0 && psi_gen != 0 {
+                    match s.target {
+                        EpollTarget::CgroupPsi {
+                            cgroup_id,
+                            resource,
+                            trigger_id,
+                        } if trigger_id != 0 => Some((cgroup_id, resource, trigger_id, psi_gen)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 drop(snaps);
                 if masked == 0 {
                     return Ok(0);
@@ -1621,6 +1704,11 @@ impl EpollInstance {
                     data,
                 };
                 commit_fn(&out[..1])?;
+                if let Some((cgroup_id, resource, trigger_id, expected_gen)) = psi_target {
+                    if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
+                        let _ = cg.consume_psi_trigger_if_gen(resource, trigger_id, expected_gen);
+                    }
+                }
                 return Ok(1);
             }
         }
@@ -1632,6 +1720,7 @@ impl EpollInstance {
             console_in_epoch: 0,
             console_out_epoch: 0,
             masked: 0,
+            psi_event_gen: 0,
         };
         let mut stack_probed = [zero_probe; EPOLL_STACK_WATCHES];
         let mut stack_probed_len = 0usize;
@@ -1658,61 +1747,78 @@ impl EpollInstance {
             // directional epochs before probing so a concurrent `MOD` that
             // changes interest bits still commits the exact pre-probe epoch for
             // the live mask without discarding ready probes.
-            let (pre_epoch, console_in_epoch, console_out_epoch, computed) = match &s.target {
-                EpollTarget::Console {
-                    readable: true,
-                    writable: true,
-                } => {
-                    let in_ep = wait_key::current_epoch(WaitKey::ConsoleStdin);
-                    let out_ep = wait_key::current_epoch(WaitKey::ConsoleOut);
-                    let combined = (if (s.events & (EPOLLIN | EPOLLRDNORM)) != 0 {
-                        in_ep
-                    } else {
-                        0
-                    })
-                    .wrapping_add(
-                        if (s.events & (EPOLLOUT | EPOLLWRNORM)) != 0 {
-                            out_ep
+            let (pre_epoch, console_in_epoch, console_out_epoch, computed, psi_event_gen) =
+                match &s.target {
+                    EpollTarget::Console {
+                        readable: true,
+                        writable: true,
+                    } => {
+                        let in_ep = wait_key::current_epoch(WaitKey::ConsoleStdin);
+                        let out_ep = wait_key::current_epoch(WaitKey::ConsoleOut);
+                        let combined = (if (s.events & (EPOLLIN | EPOLLRDNORM)) != 0 {
+                            in_ep
                         } else {
                             0
-                        },
-                    );
-                    let bits = scan.probe(&s.target, combined)?;
-                    (combined, in_ep, out_ep, bits)
-                }
-                EpollTarget::Dyn {
-                    probe,
-                    write_end: false,
-                } => {
-                    if let Some((status, exact_epoch)) = probe.poll_status_read_with_epoch() {
-                        (exact_epoch, 0, 0, poll_status_to_epoll_bits(&status))
-                    } else {
-                        let ep = scan.watch_epoch(&s.target, EPOLL_MAX_DEPTH, s.wait_key);
-                        let bits = scan.probe(&s.target, ep)?;
-                        (ep, 0, 0, bits)
+                        })
+                        .wrapping_add(
+                            if (s.events & (EPOLLOUT | EPOLLWRNORM)) != 0 {
+                                out_ep
+                            } else {
+                                0
+                            },
+                        );
+                        let bits = scan.probe(&s.target, combined)?;
+                        (combined, in_ep, out_ep, bits, 0u64)
                     }
-                }
-                EpollTarget::Epoll { epoll_id } => {
-                    let ep = scan.watch_epoch(&s.target, EPOLL_MAX_DEPTH, s.wait_key);
-                    #[cfg(test)]
-                    {
-                        let hook = *TEST_NESTED_EPOLL_BEFORE_PROBE_HOOK.lock();
-                        if let Some(f) = hook {
-                            f(*epoll_id);
+                    EpollTarget::Dyn {
+                        probe,
+                        write_end: false,
+                    } => {
+                        if let Some((status, exact_epoch)) = probe.poll_status_read_with_epoch() {
+                            (exact_epoch, 0, 0, poll_status_to_epoll_bits(&status), 0u64)
+                        } else {
+                            let ep = scan.watch_epoch(&s.target, EPOLL_MAX_DEPTH, s.wait_key);
+                            let bits = scan.probe(&s.target, ep)?;
+                            (ep, 0, 0, bits, 0u64)
                         }
                     }
-                    let bits = scan.probe(&s.target, ep)?;
-                    let committed = scan
-                        .observation((*epoll_id, EPOLL_MAX_DEPTH - 1))
-                        .map_or(ep, |(obs_ep, _, _, _)| ep.max(obs_ep));
-                    (committed, 0, 0, bits)
-                }
-                _ => {
-                    let ep = scan.watch_epoch(&s.target, EPOLL_MAX_DEPTH, s.wait_key);
-                    let bits = scan.probe(&s.target, ep)?;
-                    (ep, 0, 0, bits)
-                }
-            };
+                    EpollTarget::Epoll { epoll_id } => {
+                        let ep = scan.watch_epoch(&s.target, EPOLL_MAX_DEPTH, s.wait_key);
+                        #[cfg(test)]
+                        {
+                            let hook = *TEST_NESTED_EPOLL_BEFORE_PROBE_HOOK.lock();
+                            if let Some(f) = hook {
+                                f(*epoll_id);
+                            }
+                        }
+                        let bits = scan.probe(&s.target, ep)?;
+                        let committed = scan
+                            .observation((*epoll_id, EPOLL_MAX_DEPTH - 1))
+                            .map_or(ep, |(obs_ep, _, _, _)| ep.max(obs_ep));
+                        (committed, 0, 0, bits, 0u64)
+                    }
+                    EpollTarget::CgroupPsi {
+                        cgroup_id,
+                        resource,
+                        trigger_id,
+                    } => {
+                        let ep = scan.watch_epoch(&s.target, EPOLL_MAX_DEPTH, s.wait_key);
+                        let default_mask = EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
+                        let (bits, gen) = match crate::cgroup::lookup_cgroup(*cgroup_id)
+                            .and_then(|cg| cg.probe_psi_trigger_gen(*resource, *trigger_id))
+                        {
+                            None => (default_mask | EPOLLERR | EPOLLPRI, 0u64),
+                            Some(Some(gen)) => (default_mask | EPOLLPRI, gen),
+                            Some(None) => (default_mask, 0u64),
+                        };
+                        (ep, 0, 0, bits, gen)
+                    }
+                    _ => {
+                        let ep = scan.watch_epoch(&s.target, EPOLL_MAX_DEPTH, s.wait_key);
+                        let bits = scan.probe(&s.target, ep)?;
+                        (ep, 0, 0, bits, 0u64)
+                    }
+                };
             let masked = mask_epoll_events(s.events, computed);
 
             if masked == 0 {
@@ -1725,6 +1831,7 @@ impl EpollInstance {
                         console_in_epoch,
                         console_out_epoch,
                         masked: 0,
+                        psi_event_gen: 0,
                     };
                     if let Some(ref mut v) = heap_probed {
                         let _ = v.try_push(res);
@@ -1765,6 +1872,11 @@ impl EpollInstance {
                 console_in_epoch,
                 console_out_epoch,
                 masked,
+                psi_event_gen: if (masked & EPOLLPRI) != 0 {
+                    psi_event_gen
+                } else {
+                    0
+                },
             };
             if let Some(ref mut v) = heap_probed {
                 let _ = v.try_push(res);
@@ -1811,6 +1923,19 @@ impl EpollInstance {
 
         let mut delivered_count = 0usize;
         let mut next_cursor = start_cursor;
+        let mut stack_psi = [None; EPOLL_STACK_WATCHES];
+        let mut stack_psi_len = 0usize;
+        // Pre-reserve PSI consumption tracking capacity BEFORE modifying watch
+        // delivery state so memory pressure can never deliver a PSI event
+        // without consuming its event generation afterward.
+        let mut heap_psi: Option<AdmittedVec<(u64, crate::cgroup::PsiResource, u64, u64)>> =
+            if cap > EPOLL_STACK_WATCHES {
+                let mut v = AdmittedVec::new(HeapClass::BlockingIo);
+                v.try_reserve_exact(cap).map_err(|_| SyscallError::ENOMEM)?;
+                Some(v)
+            } else {
+                None
+            };
 
         {
             let mut inner = self.inner.lock();
@@ -1967,6 +2092,25 @@ impl EpollInstance {
                     events: live_masked,
                     data: w.data,
                 };
+                if (live_masked & EPOLLPRI) != 0 && p.psi_event_gen != 0 {
+                    if let EpollTarget::CgroupPsi {
+                        cgroup_id,
+                        resource,
+                        trigger_id,
+                    } = w.target
+                    {
+                        if trigger_id != 0 {
+                            if stack_psi_len < stack_psi.len() {
+                                stack_psi[stack_psi_len] =
+                                    Some((cgroup_id, resource, trigger_id, p.psi_event_gen));
+                                stack_psi_len += 1;
+                            } else if let Some(ref mut v) = heap_psi {
+                                let _ =
+                                    v.try_push((cgroup_id, resource, trigger_id, p.psi_event_gen));
+                            }
+                        }
+                    }
+                }
                 delivered_count += 1;
                 next_cursor = (p.idx + 1) % total;
             }
@@ -2015,6 +2159,21 @@ impl EpollInstance {
                 self.wait_q.wake_all();
             }
             return Err(err);
+        }
+
+        for (cgroup_id, resource, trigger_id, expected_gen) in
+            stack_psi[..stack_psi_len].iter().flatten().copied()
+        {
+            if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
+                let _ = cg.consume_psi_trigger_if_gen(resource, trigger_id, expected_gen);
+            }
+        }
+        if let Some(ref extra) = heap_psi {
+            for &(cgroup_id, resource, trigger_id, expected_gen) in extra.as_slice() {
+                if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
+                    let _ = cg.consume_psi_trigger_if_gen(resource, trigger_id, expected_gen);
+                }
+            }
         }
 
         Ok(delivered_count)
@@ -2650,11 +2809,35 @@ pub(crate) fn epoll_instance_notify_seq(epoll_id: u64) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Non-blocking, zero-allocation counterpart to [`notify_epoll_instance_ref`].
+///
+/// Returns `None` if waking any waiter on `ep.wait_q` contended on
+/// `SOCKET_WAITERS`, `PROCESS_TABLE`, or a waiter PCB so callers preserve
+/// their deferred retry obligation.
+#[inline]
+pub fn try_notify_epoll_instance_ref(ep: &EpollInstance, exclusive: bool) -> Option<bool> {
+    ep.bump_notify_seq();
+    let had_waiter = ep.waiters_count.load(Ordering::SeqCst) > 0;
+    if had_waiter {
+        let ok = if exclusive {
+            crate::syscall::try_wake_one_socket_waiter(&ep.wait_q)
+        } else {
+            crate::syscall::try_wake_all_socket_waiters(&ep.wait_q)
+        };
+        if !ok {
+            return None;
+        }
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
 /// Non-blocking IRQ-safe variant of [`notify_epoll_instance`] used by
 /// `wait_key::try_notify_wait_key`.
 ///
-/// Returns `None` when `EPOLL_TABLE` is write-locked so callers can re-arm
-/// their deferred wake flag instead of silently dropping the wakeup.
+/// Returns `None` when `EPOLL_TABLE` or any waiter wake lock is contended so
+/// callers can re-arm their deferred wake flag instead of spinning or dropping.
 pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> Option<bool> {
     try_notify_epoll_instance_dedup(epoll_id, exclusive, (0, 0), 0).map(|(_, woke, _)| woke)
 }
@@ -4111,15 +4294,39 @@ pub fn detach_watches_for_evdev_client(client_id: u64) {
 /// MUST be called strictly outside `Process` lock.
 pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, write_end: bool) {
     // Evdev clients share `WaitKey::Evdev(0)` across independent opens and
-    // detach in `EvdevClientInner::drop`; perf_event open file descriptions
-    // can outlive one process's local FD across `fork`/`dup`/`CLOEXEC` and
-    // detach globally in `PerfEventFdOwner::drop`.
-    if matches!(wait_key, WaitKey::Evdev(_) | WaitKey::PerfEvent(_)) || !has_active_watches() {
+    // detach in `EvdevClientInner::drop`; cgroup PSI and perf_event open file
+    // descriptions can outlive one process's local FD across `fork`/`dup`/`CLOEXEC`
+    // and detach globally in `CgroupPsiOpenInode::drop` / `PerfEventFdOwner::drop`.
+    if matches!(
+        wait_key,
+        WaitKey::Evdev(_) | WaitKey::CgroupPsi(_) | WaitKey::PerfEvent(_)
+    ) || !has_active_watches()
+    {
         return;
     }
 
     detach_watches_for_key_matching(wait_key, |w| {
         w.owner_tgid == owner_tgid && w.wait_key == wait_key && w.target.is_write_end() == write_end
+    });
+}
+
+/// Detach all epoll watches referencing a per-open PSI `trigger_id` globally
+/// when the last open file description owning that PSI trigger closes.
+///
+/// MUST be called strictly outside `Process` and cgroup PSI locks.
+pub fn detach_watches_for_psi_trigger(trigger_id: u64) {
+    if trigger_id == 0 || !has_active_watches() {
+        return;
+    }
+    let key = WaitKey::CgroupPsi(trigger_id);
+    detach_watches_for_key_matching(key, |w| {
+        matches!(
+            w.target,
+            EpollTarget::CgroupPsi {
+                trigger_id: tid,
+                ..
+            } if tid == trigger_id
+        )
     });
 }
 

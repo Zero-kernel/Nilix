@@ -3454,10 +3454,13 @@ fn send_signal_inner_with_arc(
         // (sub-slice 1a does NOT wake a blocked-in-syscall target — that is 1b); its
         // default action is NOT executed at send time.
         let disposition = pre_resolved_disposition;
-        let should_wake = if direct_self_handler {
-            matches!(disposition, Disposition::Handler { .. })
-                && proc.state == ProcessState::Blocked
-                && !proc.stopped
+        let (should_wake, clear_sleep_on_handler) = if direct_self_handler {
+            (
+                matches!(disposition, Disposition::Handler { .. })
+                    && proc.state == ProcessState::Blocked
+                    && !proc.stopped,
+                !proc.sleep_blocks_nonfatal_signal(),
+            )
         } else if matches!(disposition, Disposition::Handler { .. }) {
             let sa = proc.sigactions.lock();
             let wake_for_ptrace = proc.tracer_pid.is_some()
@@ -3469,28 +3472,29 @@ fn send_signal_inner_with_arc(
                     DeliveryMode::AnyUnblocked,
                 )
                 .is_some();
-            let wake_sleeping = proc.is_sleep_armed()
-                && !proc.sleep_uninterruptible.load(Ordering::Acquire)
-                && !proc.stopped
-                && !proc.ptrace_stopped;
+            let sleep_blocks =
+                proc.sleep_blocks_signal_wake(signal == Signal::SIGKILL, wake_for_ptrace);
+            let wake_sleeping =
+                proc.is_sleep_armed() && !sleep_blocks && !proc.stopped && !proc.ptrace_stopped;
             let sigwait_match = (proc.sigwait_mask & signal.bit()) != 0;
-            (proc.state == ProcessState::Blocked || wake_sleeping)
+            let wake = (proc.state == ProcessState::Blocked || wake_sleeping)
                 && !proc.stopped
                 && (signal_is_deliverable(proc.pending_bits(), proc.blocked, &sa)
                     || wake_for_ptrace
-                    || sigwait_match)
+                    || sigwait_match);
+            (wake, !sleep_blocks)
         } else {
-            false
+            (false, false)
         };
         match disposition {
             Disposition::Handler { .. } => {
                 if should_wake {
-                    if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
-                        proc.sleep_until_tick.store(0, Ordering::Release);
-                        proc.sleep_until_ns.store(0, Ordering::Release);
+                    let now_tick = crate::get_ticks();
+                    if clear_sleep_on_handler {
+                        proc.clear_sleep_deadlines_locked(now_tick);
                     }
                     if proc.state == ProcessState::Blocked {
-                        proc.enter_ready_at(crate::get_ticks());
+                        proc.enter_ready_at(now_tick);
                     } else if let Some(queue_cpu) = crate::steal_hint::hint().queue_cpu(pid) {
                         crate::wait_kick::note_ready_on(queue_cpu);
                     }
@@ -3500,9 +3504,9 @@ fn send_signal_inner_with_arc(
             Disposition::Ignored if proc.tracer_pid.is_some() && signal != Signal::SIGKILL => {
                 // Wave 4 (Linux ptrace(2)): Ignored signals still stop a traced
                 // thread for debugger observation/substitution before disposition
-                // is applied. Retain pending and wake if unblocked.
-                let is_sleeping =
-                    proc.is_sleep_armed() && !proc.sleep_uninterruptible.load(Ordering::Acquire);
+                // is applied. Retain pending and wake interruptible/killable sleepers.
+                let ptrace_sleep_blocks = proc.sleep_blocks_signal_wake(false, true);
+                let is_sleeping = proc.is_sleep_armed() && !ptrace_sleep_blocks;
                 if (proc.blocked & signal.bit() == 0
                     || uncatchable_mask() & signal.bit() != 0
                     || proc.sigwait_mask & signal.bit() != 0)
@@ -3510,12 +3514,12 @@ fn send_signal_inner_with_arc(
                     && !proc.stopped
                     && !proc.ptrace_stopped
                 {
-                    if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
-                        proc.sleep_until_tick.store(0, Ordering::Release);
-                        proc.sleep_until_ns.store(0, Ordering::Release);
+                    let now_tick = crate::get_ticks();
+                    if !ptrace_sleep_blocks {
+                        proc.clear_sleep_deadlines_locked(now_tick);
                     }
                     if proc.state == ProcessState::Blocked {
-                        proc.enter_ready_at(crate::get_ticks());
+                        proc.enter_ready_at(now_tick);
                     } else if let Some(queue_cpu) = crate::steal_hint::hint().queue_cpu(pid) {
                         crate::wait_kick::note_ready_on(queue_cpu);
                     }
@@ -3536,18 +3540,18 @@ fn send_signal_inner_with_arc(
                 // MUST stop for ptrace signal-delivery-stop BEFORE applying its
                 // default Terminate/Stop disposition, allowing the debugger to
                 // observe, modify, or suppress the signal.
-                let is_sleeping =
-                    proc.is_sleep_armed() && !proc.sleep_uninterruptible.load(Ordering::Acquire);
+                let ptrace_sleep_blocks = proc.sleep_blocks_signal_wake(false, true);
+                let is_sleeping = proc.is_sleep_armed() && !ptrace_sleep_blocks;
                 if (proc.state == ProcessState::Blocked || is_sleeping)
                     && !proc.stopped
                     && !proc.ptrace_stopped
                 {
-                    if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
-                        proc.sleep_until_tick.store(0, Ordering::Release);
-                        proc.sleep_until_ns.store(0, Ordering::Release);
+                    let now_tick = crate::get_ticks();
+                    if !ptrace_sleep_blocks {
+                        proc.clear_sleep_deadlines_locked(now_tick);
                     }
                     if proc.state == ProcessState::Blocked {
-                        proc.enter_ready_at(crate::get_ticks());
+                        proc.enter_ready_at(now_tick);
                     } else if let Some(queue_cpu) = crate::steal_hint::hint().queue_cpu(pid) {
                         crate::wait_kick::note_ready_on(queue_cpu);
                     }
@@ -3562,15 +3566,14 @@ fn send_signal_inner_with_arc(
                 // Wake a task actively awaiting this signal in `rt_sigtimedwait`.
                 if (proc.sigwait_mask & signal.bit()) != 0 && !proc.stopped && !proc.ptrace_stopped
                 {
-                    let is_sleeping = proc.is_sleep_armed()
-                        && !proc.sleep_uninterruptible.load(Ordering::Acquire);
+                    let is_sleeping = proc.is_sleep_armed() && !proc.sleep_blocks_nonfatal_signal();
                     if proc.state == ProcessState::Blocked || is_sleeping {
-                        if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
-                            proc.sleep_until_tick.store(0, Ordering::Release);
-                            proc.sleep_until_ns.store(0, Ordering::Release);
+                        let now_tick = crate::get_ticks();
+                        if !proc.sleep_blocks_nonfatal_signal() {
+                            proc.clear_sleep_deadlines_locked(now_tick);
                         }
                         if proc.state == ProcessState::Blocked {
-                            proc.enter_ready_at(crate::get_ticks());
+                            proc.enter_ready_at(now_tick);
                         } else if let Some(queue_cpu) = crate::steal_hint::hint().queue_cpu(pid) {
                             crate::wait_kick::note_ready_on(queue_cpu);
                         }
