@@ -4553,6 +4553,18 @@ static DISABLE_HOSTED_PRESAMPLE_SPILL: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
+static TEST_STEP1_WATCHDOG_PID: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+#[cfg(test)]
+static TEST_STEP1_WATCHDOG_LIMIT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_STEP1_WATCHDOG_ITERS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
 static PUB_EXHAUST_BLOCKING_FOLD_ENTERED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
@@ -10021,7 +10033,22 @@ fn flush_unresolved_fair_weight_exec_bounded_with_mode(
         Finished(u64, u64),
         Active,
     }
+    #[cfg(test)]
+    let mut step1_watchdog_iters = 0usize;
     loop {
+        #[cfg(test)]
+        if TEST_STEP1_WATCHDOG_PID.load(AtomicOrdering::Acquire) == proc.pid {
+            step1_watchdog_iters += 1;
+            TEST_STEP1_WATCHDOG_ITERS.store(step1_watchdog_iters, AtomicOrdering::Release);
+            let limit = TEST_STEP1_WATCHDOG_LIMIT.load(AtomicOrdering::Acquire);
+            assert!(
+                limit == 0 || step1_watchdog_iters <= limit,
+                "Step 1 flush exceeded test iteration watchdog for pid={} ({} > {})",
+                proc.pid,
+                step1_watchdog_iters,
+                limit
+            );
+        }
         refill_inline_unresolved_segs(proc.exec_ext_mut());
         let seg_len = (proc.exec_ext().unresolved_weight_len as usize)
             .min(crate::process::MAX_UNRESOLVED_WEIGHT_SEGS);
@@ -34654,9 +34681,37 @@ mod tests {
                                                         dequeue_epoch: 0,
                                                     };
                                                 p.exec_ext_mut().unresolved_weight_len = 1;
+                                                // C53-m1: Arm per-PID Step 1 iteration watchdog
+                                                // so any regression back into the C52-M1 no-progress
+                                                // loop panics deterministically instead of hanging!
+                                                struct Step1WatchdogGuard;
+                                                impl Drop for Step1WatchdogGuard {
+                                                    fn drop(&mut self) {
+                                                        TEST_STEP1_WATCHDOG_PID
+                                                            .store(usize::MAX, AtomicOrdering::Release);
+                                                        TEST_STEP1_WATCHDOG_LIMIT
+                                                            .store(0, AtomicOrdering::Release);
+                                                        TEST_STEP1_WATCHDOG_ITERS
+                                                            .store(0, AtomicOrdering::Release);
+                                                    }
+                                                }
+                                                TEST_STEP1_WATCHDOG_ITERS
+                                                    .store(0, AtomicOrdering::Release);
+                                                TEST_STEP1_WATCHDOG_LIMIT
+                                                    .store(8, AtomicOrdering::Release);
+                                                TEST_STEP1_WATCHDOG_PID
+                                                    .store(p.pid, AtomicOrdering::Release);
+                                                let _step1_watchdog = Step1WatchdogGuard;
                                                 let _ = flush_unresolved_fair_weight_exec(
                                                     &mut p, TICK_NS,
                                                 );
+                                                assert_eq!(
+                                                    TEST_STEP1_WATCHDOG_ITERS
+                                                        .load(AtomicOrdering::Acquire),
+                                                    1,
+                                                    "C52-M1/C53-m1: Step 1 must exit in exactly 1 bounded iteration"
+                                                );
+                                                drop(_step1_watchdog);
                                                 assert_eq!(
                                                     p.exec_ext().deferred_pending_commit_count,
                                                     1,
