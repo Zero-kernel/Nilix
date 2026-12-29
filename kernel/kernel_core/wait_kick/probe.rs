@@ -109,11 +109,14 @@ impl Sample {
     }
 }
 
-/// Never credit a prior timer wake to a later kick. The local timer
-/// updates its counter before the AP publishes its halt exit. A handler
-/// observed only after we stopped the clock cannot validate that timestamp.
+/// Record a handler seen before any timer while waiting for the AP to
+/// publish its exit. A timer can interrupt the AP *after* the IPI but before
+/// that publication. An acquire of the handled counter must precede the
+/// timer read so an earlier timer cannot be mistaken for a later one.
+/// Never reuse this witness across attempts, or credit a late handler.
 #[inline]
 pub fn exit_observation(
+    ipi_first: &mut bool,
     generation: u64,
     exits: impl Fn() -> u64,
     no_timer: impl FnOnce() -> bool,
@@ -121,9 +124,17 @@ pub fn exit_observation(
 ) -> Option<bool> {
     let seen = exits();
     if seen == generation {
+        if !*ipi_first && acknowledged() && no_timer() {
+            *ipi_first = true;
+        }
         return None;
     }
-    Some(seen.wrapping_sub(generation) == 1 && acknowledged() && no_timer() && exits() == seen)
+    Some(
+        seen.wrapping_sub(generation) == 1
+            && acknowledged()
+            && (*ipi_first || no_timer())
+            && exits() == seen,
+    )
 }
 
 /// Time the real flush through the first observed halt exit on the same BSP
@@ -290,6 +301,56 @@ mod tests {
     }
 
     #[test]
+    fn wait_kick_probe_distinguishes_timer_order_before_exit() {
+        // IPI seen first, timer arrives while the AP is still cleaning up.
+        // The completion timestamp must still be the actual halt exit.
+        for (early_ack, early_timer, final_ack, expected) in [
+            (true, false, true, Sample::Latency(51)),
+            (true, true, true, Sample::RacedExit),
+            (false, false, true, Sample::RacedExit),
+            (true, false, false, Sample::RacedExit),
+        ] {
+            let mut ipi_first = false;
+            let at = Cell::new(0);
+            let result = measure(
+                || at.get(),
+                || at.set(3),
+                || {
+                    let early = at.get() == 3;
+                    exit_observation(
+                        &mut ipi_first,
+                        7,
+                        || if early { 7 } else { 8 },
+                        || early && !early_timer,
+                        || if early { early_ack } else { final_ack },
+                    )
+                },
+                || {
+                    at.set(51);
+                    51
+                },
+                100,
+                || 1,
+                || true,
+            );
+            assert_eq!(result, expected);
+            assert!(!result.within_half_tick(100));
+        }
+
+        let mut first = false;
+        assert_eq!(
+            exit_observation(&mut first, 7, || 7, || true, || true),
+            None
+        );
+        assert!(first);
+        // Even a known early IPI cannot validate a skipped exit.
+        assert_eq!(
+            exit_observation(&mut first, 7, || 9, || false, || true),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn wait_kick_probe_never_credits_an_earlier_timer_exit() {
         // Armed at G. Before the flush, a timer advanced the AP to G+1.
         // A later handler and G+2 must not validate the old short timestamp.
@@ -298,7 +359,7 @@ mod tests {
         let result = measure(
             || time.get(),
             || time.set(5),
-            || exit_observation(7, || generation.get(), || false, || false),
+            || exit_observation(&mut false, 7, || generation.get(), || false, || false),
             || unreachable!(),
             1000,
             || 1,
@@ -311,19 +372,21 @@ mod tests {
         assert_eq!(result, Sample::RacedExit);
         assert!(!result.within_half_tick(100));
         assert_eq!(generation.get(), 9);
-        let classify = |seen, timer: bool, ack| exit_observation(7, || seen, || !timer, || ack);
+        let classify =
+            |seen, timer: bool, ack| exit_observation(&mut false, 7, || seen, || !timer, || ack);
         assert_eq!(classify(7, false, false), None);
         assert_eq!(classify(8, false, false), Some(false));
         assert_eq!(classify(8, true, true), Some(false));
         assert_eq!(classify(9, false, true), Some(false));
         assert_eq!(classify(8, false, true), Some(true));
         assert_eq!(
-            exit_observation(u64::MAX, || 0, || true, || true),
+            exit_observation(&mut false, u64::MAX, || 0, || true, || true),
             Some(true)
         );
         generation.set(8);
         assert_eq!(
             exit_observation(
+                &mut false,
                 7,
                 || generation.get(),
                 || true,

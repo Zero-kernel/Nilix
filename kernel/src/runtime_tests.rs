@@ -2095,7 +2095,7 @@ impl WaitKickHaltedCpuTest {
     fn probe(this: usize, target: usize) -> Result<(), String> {
         use kernel_core::process::{cpu_interrupts, cpu_ipi_counters};
         use kernel_core::wait_kick::probe::{
-            armed_halt, exit_observation, idle_tick, measure, Sample,
+            armed_halt, exit_observation, idle_tick, measure, observe, Sample,
         };
         use kernel_core::wait_kick::{flush_wake_kicks, kicks, note_ready_on};
         let kicks = kicks();
@@ -2120,28 +2120,38 @@ impl WaitKickHaltedCpuTest {
             attempted += 1;
             // Only retry observations before publishing. Keep the exact exit
             // generation that surrounded both the arm and the counter reads.
-            let Some((exits, (before, (sent, handled), interrupts))) = Self::wait_for_value(|| {
-                armed_halt(
-                    || kicks.halt_exits(target),
-                    || kicks.is_halted(target),
-                    || trace::watchdog::observed_idle_sequence(target),
-                    || {
-                        (
-                            kicks.flush_kicks_from(this),
-                            cpu_ipi_counters(target),
-                            cpu_interrupts(target),
-                        )
-                    },
-                )
-            }) else {
+            // As with calibration, a PAUSE here can yield an entire halt to
+            // the VMM. Poll only up to the original readiness deadline.
+            let Some(((exits, (before, (sent, handled), interrupts)), _)) = observe(
+                || {
+                    armed_halt(
+                        || kicks.halt_exits(target),
+                        || kicks.is_halted(target),
+                        || trace::watchdog::observed_idle_sequence(target),
+                        || {
+                            (
+                                kicks.flush_kicks_from(this),
+                                cpu_ipi_counters(target),
+                                cpu_interrupts(target),
+                            )
+                        },
+                    )
+                },
+                Self::timestamp,
+                kernel_core::time::read_tsc,
+                Self::timestamp(),
+                Self::WAIT_TSC,
+            ) else {
                 break;
             };
+            let mut ipi_first = false;
             note_ready_on(target);
             *sample = measure(
                 Self::timestamp,
                 flush_wake_kicks,
                 || {
                     exit_observation(
+                        &mut ipi_first,
                         exits,
                         || kicks.halt_exits(target),
                         || cpu_interrupts(target) == interrupts,

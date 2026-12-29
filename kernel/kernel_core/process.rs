@@ -20952,7 +20952,8 @@ pub fn total_task_migrations() -> u64 {
 /// temporarily exceed sent because send accounting follows the ICR write or
 /// events occur between reads. The LAPIC can also coalesce sends, so their
 /// difference is not a pending- or dropped-IPI count.
-/// Statistics only: Relaxed, wrapping modulo 2^64.
+/// Both counters wrap modulo 2^64. The handled counter also publishes
+/// preceding local timer accounting to the BSP's boot-time wake probe.
 static CPU_IPIS_SENT: [AtomicU64; cpu_local::max_cpus()] =
     [const { AtomicU64::new(0) }; cpu_local::max_cpus()];
 static CPU_IPIS_HANDLED: [AtomicU64; cpu_local::max_cpus()] =
@@ -20970,7 +20971,7 @@ pub fn note_ipi_sent(cpu: usize) {
 pub fn note_ipi_handled(cpu: usize) {
     if let Some(counter) = CPU_IPIS_HANDLED.get(cpu) {
         // lint-fetch-add: allow (statistics counter)
-        counter.fetch_add(1, Ordering::Relaxed);
+        counter.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -20980,12 +20981,12 @@ pub fn note_ipi_handled(cpu: usize) {
 /// compare each counter's wrapping interval delta separately; subtracting the
 /// two fields does not measure outstanding or lost IPIs.
 pub fn cpu_ipi_counters(cpu: usize) -> (u64, u64) {
-    let load = |counters: &[AtomicU64]| {
-        counters
-            .get(cpu)
-            .map_or(0, |counter| counter.load(Ordering::Relaxed))
-    };
-    (load(&CPU_IPIS_SENT), load(&CPU_IPIS_HANDLED))
+    let load =
+        |counters: &[AtomicU64], order| counters.get(cpu).map_or(0, |counter| counter.load(order));
+    (
+        load(&CPU_IPIS_SENT, Ordering::Relaxed),
+        load(&CPU_IPIS_HANDLED, Ordering::Acquire),
+    )
 }
 
 #[cfg(any(test, feature = "host_harness"))]
