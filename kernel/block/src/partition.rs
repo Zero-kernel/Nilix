@@ -1049,6 +1049,10 @@ impl BlockDevice for PartitionBlockDevice {
         self.sector_size
     }
 
+    fn physical_block_size(&self) -> u32 {
+        self.parent.physical_block_size()
+    }
+
     fn max_sectors_per_bio(&self) -> u32 {
         self.parent.max_sectors_per_bio()
     }
@@ -1424,6 +1428,10 @@ mod tests {
             self.sector_size
         }
 
+        fn physical_block_size(&self) -> u32 {
+            4096
+        }
+
         fn capacity_sectors(&self) -> u64 {
             (self.data.lock().len() / self.sector_size as usize) as u64
         }
@@ -1534,6 +1542,8 @@ mod tests {
         // Verify PartitionBlockDevice I/O translation and bounds enforcement.
         let p1 = PartitionBlockDevice::try_new(dev.clone(), parts[0]).expect("wrap p1");
         assert_eq!(p1.name(), "vda1");
+        assert_eq!(p1.sector_size(), 512);
+        assert_eq!(p1.physical_block_size(), 4096);
         assert_eq!(p1.parent_name(), Some("vda"));
         assert_eq!(p1.partition_number(), Some(1));
         assert_eq!(p1.partition_start_lba(), Some(100));

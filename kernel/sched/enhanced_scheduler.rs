@@ -855,6 +855,28 @@ impl SwitchSentinel {
     }
 }
 
+/// Republish the task's live per-CPU syscall-frame binding upon returning from
+/// `execute_switch` on the resumed CPU (which may differ from the departing CPU
+/// after migration). Runs with `IF=0` immediately after `SwitchSentinel::verify_resumed`
+/// confirms this CPU's identity matches `resumed_pid`.
+///
+/// Only non-null bindings owned by `resumed_pid` are republished: kernel threads,
+/// idle/bootstrap contexts (`resumed_pid == 0`), and tasks preempted in Ring 3 or
+/// non-syscall Ring-0 handlers (`#PF`/IRQ) depart with `departing_fp == 0` and
+/// remain unbound (`D1-ARC-ENTRY-STATE`).
+#[inline]
+fn restore_resumed_syscall_frame_binding(
+    resumed_pid: Pid,
+    departing_fp: u64,
+    departing_owner: u64,
+) {
+    if resumed_pid != 0
+        && kernel_core::syscall::is_valid_frame_binding(departing_fp, departing_owner, resumed_pid)
+    {
+        kernel_core::syscall::publish_syscall_frame_binding(departing_fp, departing_owner);
+    }
+}
+
 /// Complete a reaper wake that could not become final until the exiting task's
 /// context save published `on_cpu=false`.
 fn wake_reaper_after_switch(
@@ -7671,6 +7693,14 @@ impl Scheduler {
                     return;
                 }
                 current_cpu().need_resched.store(false, Ordering::SeqCst);
+                // Capture the outgoing task's live syscall-frame binding BEFORE
+                // `prepare_switch` / `switch_context` zeroes this CPU's `frame_ptr`.
+                // Kept on this task's private kernel stack so a syscall that yields
+                // or is preempted (e.g. `clone`/`clone3`/`fork` waiting on
+                // `ForkMmReservation`) restores its own valid binding on resume,
+                // even after migrating to another CPU.
+                let (departing_fp, departing_owner) =
+                    kernel_core::syscall::current_syscall_frame_binding();
                 match Self::prepare_switch(attempt_origin, debt.dl_exhausted) {
                     PrepareSwitchOutcome::Switch(prepared) => {
                         // F6: these locals live on the outgoing task's own stack,
@@ -7680,6 +7710,11 @@ impl Scheduler {
                             SwitchSentinel::departing(prepared.old_pid, prepared.old_generation);
                         Self::execute_switch(prepared);
                         sentinel.verify_resumed();
+                        restore_resumed_syscall_frame_binding(
+                            sentinel.pid,
+                            departing_fp,
+                            departing_owner,
+                        );
                         // This line runs on the restored task/bootstrap stack, after
                         // the outgoing save has completed. It is now safe to release
                         // the previous task's on_cpu gate and finish its reaper wake.
@@ -9060,6 +9095,52 @@ pub fn run_identity_resume_self_test() {
         ));
         assert_eq!(proc.state, terminal);
     }
+
+    // Resumed syscall-frame binding restoration: valid task-owned binding is
+    // republished on the resumed CPU, while null frames (kernel/IRQ/#PF context),
+    // foreign owners, and idle (`pid == 0`) remain fail-closed (`frame_ptr == 0`).
+    let (res_valid, res_null, res_mismatch, res_idle) = interrupts::without_interrupts(|| {
+        let (orig_fp, orig_owner) = kernel_core::syscall::current_syscall_frame_binding();
+
+        kernel_core::syscall::publish_syscall_frame_binding(0, 77);
+        restore_resumed_syscall_frame_binding(77, 0xDEAD_BEE0, 77);
+        let valid = kernel_core::syscall::current_syscall_frame_binding();
+
+        kernel_core::syscall::publish_syscall_frame_binding(0, 77);
+        restore_resumed_syscall_frame_binding(77, 0, 77);
+        let null_fp = kernel_core::syscall::current_syscall_frame_binding();
+
+        kernel_core::syscall::publish_syscall_frame_binding(0, 77);
+        restore_resumed_syscall_frame_binding(77, 0xDEAD_BEE0, 88);
+        let mismatch = kernel_core::syscall::current_syscall_frame_binding();
+
+        kernel_core::syscall::publish_syscall_frame_binding(0, 0);
+        restore_resumed_syscall_frame_binding(0, 0xDEAD_BEE0, 0);
+        let idle = kernel_core::syscall::current_syscall_frame_binding();
+
+        kernel_core::syscall::publish_syscall_frame_binding(orig_fp, orig_owner);
+        (valid, null_fp, mismatch, idle)
+    });
+    assert_eq!(
+        res_valid,
+        (0xDEAD_BEE0, 77),
+        "resumed syscall task must republish its own live frame binding"
+    );
+    assert_eq!(
+        res_null,
+        (0, 77),
+        "non-syscall resumed task must keep frame_ptr == 0"
+    );
+    assert_eq!(
+        res_mismatch,
+        (0, 77),
+        "owner mismatch must not republish foreign frame_ptr"
+    );
+    assert_eq!(
+        res_idle,
+        (0, 0),
+        "bootstrap/idle pid 0 must never republish a syscall frame"
+    );
 }
 
 /// force-init the scheduler's per-CPU CpuLocal statics (READY_QUEUE,

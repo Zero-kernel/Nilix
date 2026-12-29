@@ -1538,12 +1538,18 @@ pub(crate) struct CoveredEntry {
     pub parent_ino: u64,
     pub name: ExecEntryName,
     pub case_insensitive: bool,
+    /// True on single-link filesystems with multiple alias spellings per
+    /// directory entry (e.g. FAT32 8.3 short alias + LFN), so once `(fs_id,
+    /// covered_ino, parent_ino)` match, any alias spelling refers to the same
+    /// covered directory entry.
+    pub single_link_aliases: bool,
 }
 
 impl CoveredEntry {
     #[inline]
     pub(crate) fn matches_name(&self, name: &str) -> bool {
-        entry_name_matches(self.name.as_str(), name, self.case_insensitive)
+        self.single_link_aliases
+            || entry_name_matches(self.name.as_str(), name, self.case_insensitive)
     }
 }
 
@@ -4019,11 +4025,13 @@ impl ExecFileHandle {
             }
         }
         let ci = parent.mount.fs.is_case_insensitive();
+        let alias_match =
+            expected_ino.is_some() && parent.mount.fs.uses_single_link_entry_aliases();
         let mut guard = self.location.write();
         if let Some(loc) = guard.as_mut() {
             if !loc.unlinked
                 && loc.parent.same_inode(parent)
-                && entry_name_matches(loc.name.as_str(), name, ci)
+                && (entry_name_matches(loc.name.as_str(), name, ci) || alias_match)
             {
                 loc.unlinked = true;
             }
@@ -4043,7 +4051,9 @@ impl ExecFileHandle {
     ///   mark it unlinked even when other hard links keep `nlink > 0`.
     /// - If this handle was attached to the moved source entry, move its
     ///   tracked `(parent_inode, name)` to the destination (including case-only
-    ///   spelling updates on case-insensitive filesystems).
+    ///   spelling updates on case-insensitive filesystems and 8.3 short-alias
+    ///   renames on single-link filesystems such as FAT32).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_rename(
         &self,
         old_parent: &ResolvedPath,
@@ -4058,13 +4068,14 @@ impl ExecFileHandle {
             return None;
         }
         let ci = old_parent.mount.fs.is_case_insensitive();
+        let single_link_aliases = old_parent.mount.fs.uses_single_link_entry_aliases();
         let mut guard = self.location.write();
         let loc = guard.as_mut()?;
         if loc.unlinked {
             return None;
         }
         if loc.parent.same_inode(old_parent)
-            && entry_name_matches(loc.name.as_str(), old_name, ci)
+            && (entry_name_matches(loc.name.as_str(), old_name, ci) || single_link_aliases)
             && self.target.inode.fs_id() == moved_inode.fs_id()
             && self.target.inode.ino() == moved_inode.ino()
         {
@@ -4081,7 +4092,7 @@ impl ExecFileHandle {
             return None;
         }
         if loc.parent.same_inode(new_parent)
-            && entry_name_matches(loc.name.as_str(), new_name.as_str(), ci)
+            && (entry_name_matches(loc.name.as_str(), new_name.as_str(), ci) || single_link_aliases)
             && expected_overwritten_ino.is_some_and(|ino| {
                 self.target.inode.fs_id() == new_parent.inode.fs_id()
                     && self.target.inode.ino() == ino
@@ -4718,6 +4729,7 @@ fn parent_with_locks_raw(
     boundary: &ResolvedPath,
     locks: &mut ViewLock<'_>,
     visible: bool,
+    allow_deleted: bool,
     no_xdev: bool,
 ) -> Result<Option<(ResolvedPath, String, bool)>, FsError> {
     if path.same(boundary) && Arc::ptr_eq(&path.mount.state, &boundary.mount.state) {
@@ -4775,7 +4787,7 @@ fn parent_with_locks_raw(
     else {
         return Ok(None);
     };
-    if visible && !observed.attached {
+    if visible && !allow_deleted && !observed.attached {
         return Err(FsError::NotFound);
     }
     let epoch = locks.view().epoch;
@@ -4799,7 +4811,7 @@ pub(crate) fn parent_with_locks(
 ) -> Result<Option<(ResolvedPath, String, bool)>, FsError> {
     let mut work = ParentWork::new(false);
     let Some((up, name, attached)) =
-        parent_with_locks_raw(&mut work, path, boundary, locks, visible, no_xdev)?
+        parent_with_locks_raw(&mut work, path, boundary, locks, visible, false, no_xdev)?
     else {
         return Ok(None);
     };
@@ -5821,7 +5833,8 @@ fn is_beneath_counted(
         if path.same(root) {
             return Ok(true);
         }
-        let Some((up, _, _)) = parent_with_locks_raw(work, &path, root, locks, visible, false)?
+        let Some((up, _, _)) =
+            parent_with_locks_raw(work, &path, root, locks, visible, false, false)?
         else {
             return Ok(false);
         };
@@ -5886,7 +5899,19 @@ pub(crate) fn render_directory_locks(
     root: &ResolvedPath,
     locks: &mut ViewLock<'_>,
 ) -> Result<String, FsError> {
-    render_directory_counted(&mut ParentWork::new(false), start, root, locks)
+    render_directory_counted_mode(&mut ParentWork::new(false), start, root, locks, false)
+}
+
+/// Render a directory path for `/proc/<pid>/cwd` and `/proc/<pid>/root`,
+/// preserving Linux `d_path()` `" (deleted)"` formatting when any edge along
+/// the retained directory chain has been unlinked while still enforcing mount
+/// view and bind-mount boundaries.
+pub(crate) fn render_directory_proc_locks(
+    start: &ResolvedPath,
+    root: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+) -> Result<String, FsError> {
+    render_directory_counted_mode(&mut ParentWork::new(false), start, root, locks, true)
 }
 
 fn render_directory_counted(
@@ -5895,17 +5920,38 @@ fn render_directory_counted(
     root: &ResolvedPath,
     locks: &mut ViewLock<'_>,
 ) -> Result<String, FsError> {
+    render_directory_counted_mode(work, start, root, locks, false)
+}
+
+fn render_directory_counted_mode(
+    work: &mut ParentWork,
+    start: &ResolvedPath,
+    root: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+    allow_deleted: bool,
+) -> Result<String, FsError> {
     let mut path = start.clone();
     let mut proven_bind = false;
+    let mut deleted = false;
     let mut rendered = ReversePath::new();
     for _ in 0..MAX_ANCESTORS {
         if path.same(root) {
-            return rendered.finish();
+            let mut out = rendered.finish()?;
+            if deleted {
+                const SUFFIX: &str = " (deleted)";
+                out.try_reserve(SUFFIX.len()).map_err(|_| FsError::NoMem)?;
+                out.push_str(SUFFIX);
+            }
+            return Ok(out);
         }
-        let Some((up, name, _)) = parent_with_locks_raw(work, &path, root, locks, true, false)?
+        let Some((up, name, attached)) =
+            parent_with_locks_raw(work, &path, root, locks, true, allow_deleted, false)?
         else {
             return Err(FsError::NotFound);
         };
+        if !attached {
+            deleted = true;
+        }
         // Check attachment and visibility for every edge. Only reuse a
         // bind proof within one uninterrupted static mount.
         if !proven_bind || !work.same_chain(&path, &up, locks) {
@@ -7319,9 +7365,15 @@ fn resolve_at_inner(
                 }
                 // The clamp still performed DAC and consumed a component.
                 work.visit()?;
-            } else if let Some((up, _, _)) =
-                parent_with_locks_raw(&mut work, &current, boundary, locks, false, flags.no_xdev())?
-            {
+            } else if let Some((up, _, _)) = parent_with_locks_raw(
+                &mut work,
+                &current,
+                boundary,
+                locks,
+                false,
+                true,
+                flags.no_xdev(),
+            )? {
                 // A successful same-mount ancestry walk also proved each
                 // successive parent on its way to the boundary. Only reuse
                 // that suffix for consecutive ".." under uninterrupted

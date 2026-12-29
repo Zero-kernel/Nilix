@@ -7391,7 +7391,9 @@ fn recv_socket_into_iovecs_with_control(
         return Err(SyscallError::EINVAL);
     }
 
-    if total_cap != 0 {
+    let is_peek = (flag_bits & MSG_PEEK) != 0;
+    let is_trunc = (flag_bits & MSG_TRUNC) != 0;
+    if total_cap != 0 && !(is_tcp && is_trunc) {
         validate_iovecs_writable(iovs, total_cap)?;
     }
 
@@ -7405,7 +7407,6 @@ fn recv_socket_into_iovecs_with_control(
         net::RecvTransactionError::Commit(error) => error,
     };
 
-    let is_peek = (flag_bits & MSG_PEEK) != 0;
     if is_tcp {
         let mut wrote_msghdr = false;
         let copied = net::socket_table()
@@ -7417,7 +7418,7 @@ fn recv_socket_into_iovecs_with_control(
                 timeout,
                 is_peek,
                 |data, rx_ts| {
-                    if !data.is_empty() {
+                    if !is_trunc && !data.is_empty() {
                         copy_slice_to_iovecs(iovs, data)?;
                     }
                     if let Some(user_msg) = msg_hdr_user {
@@ -7491,7 +7492,13 @@ fn recv_socket_into_iovecs_with_control(
                 }
                 write_msghdr_out_fields_full(user_msg, out_namelen, ctrl_written, out_flags)?;
             }
-            Ok(copied)
+            // The caller may request the datagram length even when the iovecs
+            // hold only a prefix. This also supplies recvmmsg's msg_len.
+            Ok(if flag_bits & MSG_TRUNC != 0 {
+                payload.len()
+            } else {
+                copied
+            })
         })
         .map_err(map_recv_err)
 }
@@ -7654,8 +7661,7 @@ fn send_tcp_fastopen_to_addr(
 
 /// sys_sendmsg - Send message on a socket using scatter-gather `msghdr` (syscall 46).
 ///
-/// Supports `msg_iov` gather for both TCP and UDP. Returns `EOPNOTSUPP` when
-/// `msg_controllen != 0` (ancillary control messages / SCM_RIGHTS deferred to N4).
+/// Supports TCP and UDP scatter-gather and parses protocol-specific ancillary data.
 pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallResult {
     sys_sendmsg_inner(fd, msg, flags).map(|(sent, _)| sent)
 }
@@ -7999,7 +8005,7 @@ fn sys_sendmsg_inner(
 /// sys_recvmsg - Receive message from a socket into scatter-gather `msghdr` (syscall 47).
 ///
 /// Supports `msg_iov` scatter for both TCP and UDP (sharing iovec helpers with
-/// `sys_readv`). Returns `EOPNOTSUPP` when `msg_controllen != 0`.
+/// `sys_readv`). Ancillary data and truncation are reported in the output header.
 pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResult {
     let flag_bits = flags as u32;
     if let Some((cap_id, netlink_id, nonblock)) = try_netlink_handle_from_fd(fd)? {
@@ -8067,7 +8073,7 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
             Some(msg),
         );
     }
-    if flag_bits & !(MSG_DONTWAIT | MSG_PEEK | MSG_ERRQUEUE) != 0 {
+    if flag_bits & !(MSG_DONTWAIT | MSG_PEEK | MSG_ERRQUEUE | MSG_TRUNC) != 0 {
         return Err(SyscallError::EINVAL);
     }
 

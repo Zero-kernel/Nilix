@@ -874,20 +874,24 @@ pub struct SyscallFrame {
 ///
 /// 返回 Some(&SyscallFrame) 如果在 syscall 上下文中，否则返回 None
 fn get_current_syscall_frame_inner() -> Option<&'static kernel_core::SyscallFrame> {
-    // Use current_cpu_id() instead of hardcoded slot 0
-    let cpu_id = cpu_local::current_cpu_id();
-    if cpu_id >= SYSCALL_MAX_CPUS {
-        return None;
-    }
-    unsafe {
-        let ptr = SYSCALL_PERCPU[cpu_id].frame_ptr;
-        if ptr == 0 {
-            None
-        } else {
-            // 类型转换安全：arch::SyscallFrame 和 kernel_core::SyscallFrame 布局完全相同
-            Some(&*(ptr as *const kernel_core::SyscallFrame))
+    // Keep `current_cpu_id()` and the `SYSCALL_PERCPU[cpu_id]` read atomic with
+    // respect to preemption/CPU migration so a migrated task never observes
+    // another CPU's `frame_ptr` slot.
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu_id = cpu_local::current_cpu_id();
+        if cpu_id >= SYSCALL_MAX_CPUS {
+            return None;
         }
-    }
+        unsafe {
+            let ptr = SYSCALL_PERCPU[cpu_id].frame_ptr;
+            if ptr == 0 {
+                None
+            } else {
+                // 类型转换安全：arch::SyscallFrame 和 kernel_core::SyscallFrame 布局完全相同
+                Some(&*(ptr as *const kernel_core::SyscallFrame))
+            }
+        }
+    })
 }
 
 /// Execute a closure with the current syscall frame.
@@ -919,14 +923,16 @@ where
 /// window (the dispatcher runs in the task's own context); a plain write is safe
 /// (single writer per CPU, no concurrent reader on the same CPU).
 fn set_frame_owner_inner(pid: u64) {
-    let cpu_id = cpu_local::current_cpu_id();
-    if cpu_id >= SYSCALL_MAX_CPUS {
-        return;
-    }
-    // SAFETY: per-CPU slot, single-writer in this CPU's syscall context.
-    unsafe {
-        SYSCALL_PERCPU[cpu_id].frame_owner_pid = pid;
-    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu_id = cpu_local::current_cpu_id();
+        if cpu_id >= SYSCALL_MAX_CPUS {
+            return;
+        }
+        // SAFETY: per-CPU slot, single-writer with IRQs disabled on this CPU.
+        unsafe {
+            SYSCALL_PERCPU[cpu_id].frame_owner_pid = pid;
+        }
+    });
 }
 
 /// M0 item 5 (1b-2): read this CPU's raw `(frame_ptr, frame_owner_pid)` binding.
@@ -936,17 +942,19 @@ fn set_frame_owner_inner(pid: u64) {
 /// is zeroed by `switch_context` on a block). Returns `(0, 0)` for an out-of-range
 /// CPU index. Reads only — never mutates per-CPU state.
 fn get_frame_binding_inner() -> (u64, u64) {
-    let cpu_id = cpu_local::current_cpu_id();
-    if cpu_id >= SYSCALL_MAX_CPUS {
-        return (0, 0);
-    }
-    // SAFETY: per-CPU slot, this CPU's own syscall context (single reader/writer).
-    unsafe {
-        (
-            SYSCALL_PERCPU[cpu_id].frame_ptr,
-            SYSCALL_PERCPU[cpu_id].frame_owner_pid,
-        )
-    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu_id = cpu_local::current_cpu_id();
+        if cpu_id >= SYSCALL_MAX_CPUS {
+            return (0, 0);
+        }
+        // SAFETY: per-CPU slot, atomic w.r.t. migration with IRQs disabled.
+        unsafe {
+            (
+                SYSCALL_PERCPU[cpu_id].frame_ptr,
+                SYSCALL_PERCPU[cpu_id].frame_owner_pid,
+            )
+        }
+    })
 }
 
 /// M0 item 5 (1b-2): REPUBLISH this CPU's `(frame_ptr, frame_owner_pid)` binding.
@@ -966,15 +974,17 @@ fn get_frame_binding_inner() -> (u64, u64) {
 /// (`get_current_syscall_frame_inner`, used by clone/fork) runs ONLY mid-syscall, where the
 /// entry ASM has already overwritten `frame_ptr` with that task's own live frame.
 fn set_frame_binding_inner(frame_ptr: u64, owner_pid: u64) {
-    let cpu_id = cpu_local::current_cpu_id();
-    if cpu_id >= SYSCALL_MAX_CPUS {
-        return;
-    }
-    // SAFETY: per-CPU slot, single-writer in this CPU's syscall context.
-    unsafe {
-        SYSCALL_PERCPU[cpu_id].frame_ptr = frame_ptr;
-        SYSCALL_PERCPU[cpu_id].frame_owner_pid = owner_pid;
-    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu_id = cpu_local::current_cpu_id();
+        if cpu_id >= SYSCALL_MAX_CPUS {
+            return;
+        }
+        // SAFETY: per-CPU slot, single-writer with IRQs disabled on this CPU.
+        unsafe {
+            SYSCALL_PERCPU[cpu_id].frame_ptr = frame_ptr;
+            SYSCALL_PERCPU[cpu_id].frame_owner_pid = owner_pid;
+        }
+    });
 }
 
 /// Hardware debug register state stored in `SyscallPerCpu::dr_dirty`:
@@ -1118,19 +1128,21 @@ pub fn stage_pending_tls_bases(fs_base: u64, gs_base: u64) {
 fn get_current_syscall_frame_mut_inner(
     expected_pid: u64,
 ) -> Option<*mut kernel_core::SyscallFrame> {
-    let cpu_id = cpu_local::current_cpu_id();
-    if cpu_id >= SYSCALL_MAX_CPUS {
-        return None;
-    }
-    unsafe {
-        let ptr = SYSCALL_PERCPU[cpu_id].frame_ptr;
-        let owner = SYSCALL_PERCPU[cpu_id].frame_owner_pid;
-        if ptr == 0 || owner != expected_pid {
-            None
-        } else {
-            Some(ptr as *mut kernel_core::SyscallFrame)
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu_id = cpu_local::current_cpu_id();
+        if cpu_id >= SYSCALL_MAX_CPUS {
+            return None;
         }
-    }
+        unsafe {
+            let ptr = SYSCALL_PERCPU[cpu_id].frame_ptr;
+            let owner = SYSCALL_PERCPU[cpu_id].frame_owner_pid;
+            if ptr == 0 || owner != expected_pid {
+                None
+            } else {
+                Some(ptr as *mut kernel_core::SyscallFrame)
+            }
+        }
+    })
 }
 
 /// 注册 syscall 帧回调到 kernel_core

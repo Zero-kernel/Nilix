@@ -603,7 +603,18 @@ if [ "$?" != "0" ]; then FAILS=$((FAILS + 1)); fi
 echo "=== [3] P1 SquashFS + OverlayFS Read-Only MAP_SHARED (v1.5.0 Weston XKB Guard) ==="
 mkdir -p /var/tmp/ci_reg/sq_src/xkb/rules /var/tmp/ci_reg/sq_low /var/tmp/ci_reg/sq_tmp /var/tmp/ci_reg/sq_mrg
 printf "evdev_rule_payload_for_xkb_mmap_shared_test\n" > /var/tmp/ci_reg/sq_src/xkb/rules/evdev
-if command -v mksquashfs >/dev/null 2>&1 && mksquashfs /var/tmp/ci_reg/sq_src /var/tmp/ci_reg/test.sqfs -comp gzip -noappend >/dev/null 2>&1; then
+if ! command -v mksquashfs >/dev/null 2>&1; then
+    echo "GATE_CHECK FAIL p1_squashfs_overlay_mmap_shared_mksquashfs_missing"
+    FAILS=$((FAILS + 1))
+else
+    mksquashfs /var/tmp/ci_reg/sq_src /var/tmp/ci_reg/test.sqfs -comp gzip -noappend >/var/tmp/ci_reg/mksquashfs.log 2>&1
+    mk_rc=$?
+    if [ "$mk_rc" != "0" ]; then
+        echo "mksquashfs failed (rc=$mk_rc):"
+        cat /var/tmp/ci_reg/mksquashfs.log
+        echo "GATE_CHECK FAIL p1_squashfs_overlay_mmap_shared_mksquashfs_exec"
+        FAILS=$((FAILS + 1))
+    else
     cat <<'EOF' > test_sqfs_mmap.c
 #define _GNU_SOURCE
 #include <errno.h>
@@ -656,9 +667,7 @@ int main(void) {
 EOF
     gcc -O2 test_sqfs_mmap.c -o test_sqfs_mmap && ./test_sqfs_mmap
     record_check p1_squashfs_overlay_mmap_shared $?
-else
-    echo "GATE_CHECK FAIL p1_squashfs_overlay_mmap_shared_mksquashfs_missing"
-    FAILS=$((FAILS + 1))
+    fi
 fi
 
 echo "=== [4] stress-ng P1 Regression Stressors ==="

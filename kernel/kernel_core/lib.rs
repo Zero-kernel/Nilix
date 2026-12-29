@@ -279,7 +279,7 @@ pub use cap::{
     CapEntry, CapError, CapFlags, CapId, CapObject, CapRights, CapTable, EndpointId, NamespaceId,
     Shm, Socket, Timer, DEFAULT_CAP_SLOTS,
 };
-pub use cpu_local::{current_cpu_id, num_online_cpus, online_cpu_mask, MAX_CPUS};
+pub use cpu_local::{current_cpu_id, num_online_cpus, online_cpu_mask, present_cpu_mask, MAX_CPUS};
 
 /// Lock-free check of the current CPU's `need_resched` flag for bounded SMP
 /// pre-park adaptive polling in sibling crates (e.g., `ipc::pipe`).

@@ -639,8 +639,11 @@ impl SysFsInode {
                         let num = dev.partition_number().ok_or(FsError::NotFound)?;
                         let _ = writeln!(out, "{}", num);
                     }
-                    BlockAttr::LogicalBlockSize | BlockAttr::PhysicalBlockSize => {
+                    BlockAttr::LogicalBlockSize => {
                         let _ = writeln!(out, "{}", dev.sector_size());
+                    }
+                    BlockAttr::PhysicalBlockSize => {
+                        let _ = writeln!(out, "{}", dev.physical_block_size());
                     }
                     BlockAttr::MaxSectorsKb => {
                         let kb =
@@ -698,8 +701,11 @@ impl SysFsInode {
             }
             SysFsKind::CpuAttrFile(attr) => {
                 match attr {
-                    CpuAttr::Online | CpuAttr::Present => {
-                        format_cpu_mask(kernel_core::online_cpu_mask(), out);
+                    CpuAttr::Online => {
+                        format_cpu_mask(sysfs_online_cpu_mask(), out);
+                    }
+                    CpuAttr::Present => {
+                        format_cpu_mask(kernel_core::present_cpu_mask(), out);
                     }
                     CpuAttr::Possible => {
                         let max_cpus = kernel_core::MAX_CPUS.min(64);
@@ -841,7 +847,10 @@ impl SysFsInode {
                     CpuSubAttr::Online => {
                         let on = kernel_core::platform_sysfs_hooks()
                             .map(|h| (h.cpu_is_online)(*cpu_id))
-                            .unwrap_or(*cpu_id == 0);
+                            .unwrap_or_else(|| {
+                                *cpu_id < kernel_core::MAX_CPUS
+                                    && (kernel_core::online_cpu_mask() & (1u64 << *cpu_id)) != 0
+                            });
                         let _ = writeln!(out, "{}", u8::from(on));
                     }
                     CpuSubAttr::ScalingGovernor => {
@@ -868,7 +877,7 @@ impl SysFsInode {
                         format_cpu_mask(mm::numa::online_nodes_mask(), out);
                     }
                     NodeAttr::CpuList(nid) => {
-                        let mask = mm::numa::cpu_mask_for_node(nid, kernel_core::online_cpu_mask());
+                        let mask = mm::numa::cpu_mask_for_node(nid, sysfs_online_cpu_mask());
                         if mask != 0 {
                             format_cpu_mask(mask, out);
                         } else {
@@ -1052,6 +1061,44 @@ impl SysFsInode {
             _ => Err(FsError::IsDir),
         }
     }
+}
+
+fn compute_sysfs_online_cpu_mask(present: u64, mut is_online: impl FnMut(usize) -> bool) -> u64 {
+    let mut mask = 0u64;
+    let mut bits = present;
+    while bits != 0 {
+        let cpu = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        if is_online(cpu) {
+            mask |= 1u64 << cpu;
+        }
+    }
+    mask
+}
+
+/// Derive the aggregate `/sys/devices/system/cpu/online` mask from the same
+/// authoritative hotplug state backing `/sys/devices/system/cpu/cpuN/online`.
+fn sysfs_online_cpu_mask() -> u64 {
+    let present = kernel_core::present_cpu_mask();
+    if let Some(hooks) = kernel_core::platform_sysfs_hooks() {
+        compute_sysfs_online_cpu_mask(present, |cpu| (hooks.cpu_is_online)(cpu))
+    } else {
+        kernel_core::online_cpu_mask() & present
+    }
+}
+
+fn cpu_unit_ino(cpu_id: usize) -> Result<u64, FsError> {
+    let mut sb = StackBuf::new();
+    let _ = write!(sb, "cpu{}", cpu_id);
+    let name = core::str::from_utf8(sb.as_slice()).map_err(|_| FsError::Invalid)?;
+    Ok(dynamic_ino(11, "cpu", name))
+}
+
+fn cpu_sub_ino(tag: u64, cpu_id: usize, name: &str) -> Result<u64, FsError> {
+    let mut sb = StackBuf::new();
+    let _ = write!(sb, "cpu{}", cpu_id);
+    let cpu_name = core::str::from_utf8(sb.as_slice()).map_err(|_| FsError::Invalid)?;
+    Ok(dynamic_ino(tag, cpu_name, name))
 }
 
 impl FileSystem for SysFs {
@@ -1359,7 +1406,7 @@ impl FileSystem for SysFs {
             SysFsKind::CpuFreqDir(cpu_id) => (
                 alloc_sysfs_inode(
                     self.fs_id,
-                    dynamic_ino(11, "cpu", if *cpu_id == 0 { "cpu0" } else { "cpuN" }),
+                    cpu_unit_ino(*cpu_id)?,
                     SysFsKind::CpuUnitDir(*cpu_id),
                 )?,
                 "cpufreq",
@@ -2071,10 +2118,14 @@ impl FileSystem for SysFs {
             SysFsKind::DevicesSystemCpuDir => {
                 if let Some(num_str) = name.strip_prefix("cpu") {
                     if let Ok(cpu_id) = num_str.parse::<usize>() {
-                        if cpu_id < kernel_core::MAX_CPUS {
+                        if cpu_id < kernel_core::MAX_CPUS
+                            && kernel_core::present_cpu_mask() & (1u64 << cpu_id) != 0
+                            && num_str.as_bytes()[0].is_ascii_digit()
+                            && (num_str.len() == 1 || !num_str.starts_with('0'))
+                        {
                             return Ok(alloc_sysfs_inode(
                                 self.fs_id,
-                                dynamic_ino(11, "cpu", name),
+                                cpu_unit_ino(cpu_id)?,
                                 SysFsKind::CpuUnitDir(cpu_id),
                             )? as Arc<dyn Inode>);
                         }
@@ -2095,7 +2146,7 @@ impl FileSystem for SysFs {
             SysFsKind::CpuUnitDir(cpu_id) => match name {
                 "online" => alloc_sysfs_inode(
                     self.fs_id,
-                    dynamic_ino(15, "cpu_online", if *cpu_id == 0 { "0" } else { "N" }),
+                    cpu_sub_ino(15, *cpu_id, "online")?,
                     SysFsKind::CpuSubAttrFile {
                         cpu_id: *cpu_id,
                         attr: CpuSubAttr::Online,
@@ -2103,7 +2154,7 @@ impl FileSystem for SysFs {
                 )?,
                 "cpufreq" => alloc_sysfs_inode(
                     self.fs_id,
-                    dynamic_ino(16, "cpufreq", if *cpu_id == 0 { "0" } else { "N" }),
+                    cpu_sub_ino(16, *cpu_id, "cpufreq")?,
                     SysFsKind::CpuFreqDir(*cpu_id),
                 )?,
                 _ => return Err(FsError::NotFound),
@@ -2117,7 +2168,7 @@ impl FileSystem for SysFs {
                 };
                 alloc_sysfs_inode(
                     self.fs_id,
-                    dynamic_ino(17, "cpufreq", name),
+                    cpu_sub_ino(17, *cpu_id, name)?,
                     SysFsKind::CpuSubAttrFile {
                         cpu_id: *cpu_id,
                         attr,
@@ -3114,38 +3165,48 @@ impl Inode for SysFsInode {
                 )))
             }
             SysFsKind::DevicesSystemCpuDir => {
-                const ENTRIES: &[(&str, FileType)] = &[
-                    ("cpu0", FileType::Directory),
-                    ("online", FileType::Regular),
-                    ("possible", FileType::Regular),
-                    ("present", FileType::Regular),
-                ];
-                let Some(&(name, ftype)) = ENTRIES.get(offset) else {
+                const ATTRS: &[&str] = &["online", "possible", "present"];
+                if let Some(&name) = ATTRS.get(offset) {
+                    return Ok(Some((
+                        offset + 1,
+                        dir_entry(name, dynamic_ino(9, "cpu", name), FileType::Regular)?,
+                    )));
+                }
+
+                // Use CPU IDs as directory cookies so gaps in the mask are stable.
+                // Enumerate present (not merely online) CPUs so offline CPUs keep
+                // their `/sys/devices/system/cpu/cpuN/online` hotplug control.
+                let first = offset - ATTRS.len();
+                if first >= kernel_core::MAX_CPUS {
                     return Ok(None);
-                };
+                }
+                let remaining = kernel_core::present_cpu_mask() & (u64::MAX << first);
+                if remaining == 0 {
+                    return Ok(None);
+                }
+                let cpu = remaining.trailing_zeros() as usize;
+                let mut buf = StackBuf::new();
+                let _ = write!(buf, "cpu{}", cpu);
+                let name = core::str::from_utf8(buf.as_slice()).map_err(|_| FsError::Invalid)?;
                 Ok(Some((
-                    offset + 1,
-                    dir_entry(name, dynamic_ino(9, "cpu", name), ftype)?,
+                    ATTRS.len() + cpu + 1,
+                    dir_entry(name, cpu_unit_ino(cpu)?, FileType::Directory)?,
                 )))
             }
             SysFsKind::CpuUnitDir(cpu_id) => {
-                const ENTRIES: &[(&str, FileType)] = &[
-                    ("cpufreq", FileType::Directory),
-                    ("online", FileType::Regular),
+                const ENTRIES: &[(&str, FileType, u64)] = &[
+                    ("cpufreq", FileType::Directory, 16),
+                    ("online", FileType::Regular, 15),
                 ];
-                let Some(&(name, ftype)) = ENTRIES.get(offset) else {
+                let Some(&(name, ftype, tag)) = ENTRIES.get(offset) else {
                     return Ok(None);
                 };
                 Ok(Some((
                     offset + 1,
-                    dir_entry(
-                        name,
-                        dynamic_ino(15, if *cpu_id == 0 { "cpu0" } else { "cpuN" }, name),
-                        ftype,
-                    )?,
+                    dir_entry(name, cpu_sub_ino(tag, *cpu_id, name)?, ftype)?,
                 )))
             }
-            SysFsKind::CpuFreqDir(_) => {
+            SysFsKind::CpuFreqDir(cpu_id) => {
                 const ENTRIES: &[&str] = &[
                     "scaling_available_governors",
                     "scaling_cur_freq",
@@ -3156,7 +3217,7 @@ impl Inode for SysFsInode {
                 };
                 Ok(Some((
                     offset + 1,
-                    dir_entry(name, dynamic_ino(17, "cpufreq", name), FileType::Regular)?,
+                    dir_entry(name, cpu_sub_ino(17, *cpu_id, name)?, FileType::Regular)?,
                 )))
             }
             SysFsKind::DevicesSystemNodeDir => {
@@ -3497,9 +3558,57 @@ mod tests {
         // /sys/devices/system/node/{online,possible,node0/{cpulist,distance,meminfo}}
         let dev_dir = fs.lookup(&root, "devices").expect("devices");
         let sys_dir = fs.lookup(&dev_dir, "system").expect("system");
+        let cpu_dir = fs.lookup(&sys_dir, "cpu").expect("cpu");
+        let mut offset = 0;
+        let mut listed = 0u64;
+        while let Some((next, entry)) = cpu_dir.readdir(offset).unwrap() {
+            assert!(next > offset);
+            offset = next;
+            if let Some(id) = entry.name.strip_prefix("cpu") {
+                let cpu = id.parse::<usize>().unwrap();
+                let inode = fs.lookup(&cpu_dir, &entry.name).unwrap();
+                assert_eq!(inode.ino(), entry.ino);
+                listed |= 1u64 << cpu;
+            }
+        }
+        assert_eq!(listed, kernel_core::present_cpu_mask());
+        // Aggregate `/sys/devices/system/cpu/online` must agree with
+        // `sysfs_online_cpu_mask()` and exclude present-but-offline CPUs.
+        let mut expected_online = StackBuf::new();
+        format_cpu_mask(sysfs_online_cpu_mask(), &mut expected_online);
+        assert_eq!(
+            read_to_string(&fs.lookup(&cpu_dir, "online").expect("cpu online")),
+            core::str::from_utf8(expected_online.as_slice()).unwrap()
+        );
+        assert_eq!(
+            compute_sysfs_online_cpu_mask(0b111, |cpu| cpu != 1),
+            0b101,
+            "present-but-offline CPU 1 must be excluded from aggregate online mask"
+        );
+        assert!(matches!(
+            fs.lookup(&cpu_dir, "cpu00"),
+            Err(FsError::NotFound)
+        ));
         let node_dir = fs.lookup(&sys_dir, "node").expect("node");
         assert!(!read_to_string(&fs.lookup(&node_dir, "online").expect("node online")).is_empty());
         let node0 = fs.lookup(&node_dir, "node0").expect("node0");
+        let mut expected_node0 = StackBuf::new();
+        let node0_mask = mm::numa::cpu_mask_for_node(0, sysfs_online_cpu_mask());
+        if node0_mask != 0 {
+            format_cpu_mask(node0_mask, &mut expected_node0);
+        } else {
+            let _ = writeln!(expected_node0);
+        }
+        assert_eq!(
+            read_to_string(&fs.lookup(&node0, "cpulist").expect("node0 cpulist")),
+            core::str::from_utf8(expected_node0.as_slice()).unwrap()
+        );
+        let offline_filtered = compute_sysfs_online_cpu_mask(0b111, |cpu| cpu != 1);
+        assert_eq!(
+            mm::numa::cpu_mask_for_node(0, offline_filtered) & (1u64 << 1),
+            0,
+            "NUMA node cpulist must exclude present-but-offline CPU 1"
+        );
         assert!(!read_to_string(&fs.lookup(&node0, "cpulist").expect("cpulist")).is_empty());
         assert!(!read_to_string(&fs.lookup(&node0, "distance").expect("distance")).is_empty());
         assert!(read_to_string(&fs.lookup(&node0, "meminfo").expect("meminfo")).contains("Node 0"));
@@ -3738,5 +3847,67 @@ mod tests {
             }
             assert!(process_has_root_audit_read_cap(&pcb.lock()));
         }
+    }
+
+    #[test]
+    fn sysfs_cpu_subdirectories_have_unique_consistent_inodes() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().expect("create sysfs");
+
+        let cpu0 = alloc_sysfs_inode(fs.fs_id, cpu_unit_ino(0).unwrap(), SysFsKind::CpuUnitDir(0))
+            .unwrap() as Arc<dyn Inode>;
+        let cpu1 = alloc_sysfs_inode(fs.fs_id, cpu_unit_ino(1).unwrap(), SysFsKind::CpuUnitDir(1))
+            .unwrap() as Arc<dyn Inode>;
+        let cpu2 = alloc_sysfs_inode(fs.fs_id, cpu_unit_ino(2).unwrap(), SysFsKind::CpuUnitDir(2))
+            .unwrap() as Arc<dyn Inode>;
+        assert_ne!(cpu0.ino(), cpu1.ino());
+        assert_ne!(cpu1.ino(), cpu2.ino());
+
+        let online1 = fs.lookup(&cpu1, "online").unwrap();
+        let online2 = fs.lookup(&cpu2, "online").unwrap();
+        assert_ne!(online1.ino(), online2.ino());
+
+        let cpufreq1 = fs.lookup(&cpu1, "cpufreq").unwrap();
+        let cpufreq2 = fs.lookup(&cpu2, "cpufreq").unwrap();
+        assert_ne!(cpufreq1.ino(), cpufreq2.ino());
+
+        let gov1 = fs.lookup(&cpufreq1, "scaling_governor").unwrap();
+        let gov2 = fs.lookup(&cpufreq2, "scaling_governor").unwrap();
+        assert_ne!(gov1.ino(), gov2.ino());
+
+        // directory_parent of cpu1/cpufreq must match lookup inode of cpu1.
+        let parent1 = fs
+            .directory_parent(&cpufreq1)
+            .unwrap()
+            .expect("cpu1/cpufreq parent");
+        assert_eq!(parent1.inode.ino(), cpu1.ino());
+
+        // readdir inode numbers must match lookup inode numbers.
+        let mut off = 0;
+        let mut saw_online = false;
+        let mut saw_cpufreq = false;
+        while let Some((next, ent)) = cpu1.readdir(off).unwrap() {
+            off = next;
+            if ent.name == "online" {
+                assert_eq!(ent.ino, online1.ino());
+                saw_online = true;
+            } else if ent.name == "cpufreq" {
+                assert_eq!(ent.ino, cpufreq1.ino());
+                saw_cpufreq = true;
+            }
+        }
+        assert!(saw_online && saw_cpufreq);
+
+        let mut off = 0;
+        let mut saw_gov = false;
+        while let Some((next, ent)) = cpufreq1.readdir(off).unwrap() {
+            off = next;
+            if ent.name == "scaling_governor" {
+                assert_eq!(ent.ino, gov1.ino());
+                saw_gov = true;
+            }
+        }
+        assert!(saw_gov);
     }
 }
