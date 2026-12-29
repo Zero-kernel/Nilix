@@ -1579,6 +1579,33 @@ pub fn active_cpu_quota_count_for_test() -> u32 {
 }
 
 #[cfg(test)]
+mod test_quota_delta_tracker {
+    extern crate std;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static DELTA: Cell<isize> = const { Cell::new(0) };
+    }
+
+    #[inline]
+    pub(super) fn add(d: isize) {
+        DELTA.with(|c| c.set(c.get().wrapping_add(d)));
+    }
+
+    #[inline]
+    pub(super) fn get() -> isize {
+        DELTA.with(|c| c.get())
+    }
+}
+
+/// Thread-local net delta applied to `ACTIVE_CPU_QUOTA_COUNT` by the calling
+/// thread (`C33-m2`), immune to unrelated parallel test threads.
+#[cfg(test)]
+pub fn thread_local_active_cpu_quota_delta_for_test() -> isize {
+    test_quota_delta_tracker::get()
+}
+
+#[cfg(test)]
 mod test_weight_archive_oom {
     extern crate std;
     use core::cell::Cell;
@@ -3078,20 +3105,47 @@ pub fn invalidate_weight_scale_cache_for_test(cgroup_id: CgroupId) {
     invalidate_weight_scale_cache(cgroup_id);
 }
 
+#[inline]
+fn find_weight_hist_slot_for_clamp(cgroup_id: CgroupId) -> Option<usize> {
+    match lookup_weight_hist_slot_lockfree(cgroup_id) {
+        Ok(opt) => opt,
+        Err(()) => {
+            // Index seqlock contended (`C33-M2`): fall back to O(1) registry
+            // slot hint (if readable) or direct lock-free slot scan so
+            // `future_clamp_boundary_ns` can NEVER be bypassed under contention!
+            if let Some(registry) = CGROUP_REGISTRY.try_read() {
+                if let Some(node) = registry.get(&cgroup_id) {
+                    let s1 = node.weight_hist_slot_plus_one.load(Ordering::Acquire) as usize;
+                    if s1 >= 1 && s1 <= MAX_CGROUPS {
+                        return Some(s1 - 1);
+                    }
+                    return None;
+                }
+            }
+            for (idx, slot) in WEIGHT_HIST_SLOTS.iter().enumerate() {
+                if slot.cgroup_id.load(Ordering::Acquire) == cgroup_id {
+                    return Some(idx);
+                }
+            }
+            None
+        }
+    }
+}
+
 /// Returns `Some((prev_scale, prev_gen))` iff `cgroup_id` currently has an
 /// unreached future canonical weight boundary from a regressed publication
-/// clock (`B32-07`).
+/// clock (`B32-07 / C33-M2`).
 #[inline]
 fn future_weight_clamp_override(cgroup_id: CgroupId) -> Option<(u64, u64)> {
     if cgroup_id == 0 || cgroup_id >= CGROUP_WEIGHT_ID48_LIMIT {
         return None;
     }
-    let slot_idx = lookup_weight_hist_slot_lockfree(cgroup_id).ok()??;
+    let slot_idx = find_weight_hist_slot_for_clamp(cgroup_id)?;
     let slot = &WEIGHT_HIST_SLOTS[slot_idx];
     if slot.future_clamp_boundary_ns.load(Ordering::Acquire) == 0 {
         return None;
     }
-    for _ in 0..4 {
+    for _ in 0..16 {
         let s1 = slot.seq.load(Ordering::Acquire);
         if (s1 & 1) != 0 {
             core::hint::spin_loop();
@@ -3114,13 +3168,13 @@ fn future_weight_clamp_override(cgroup_id: CgroupId) -> Option<(u64, u64)> {
 }
 
 /// Clear `cgroup_id`'s pending future canonical weight boundary once execution
-/// clock reaches `now_mono_ns >= future_clamp_boundary_ns` (`B32-07`).
+/// clock reaches `now_mono_ns >= future_clamp_boundary_ns` (`B32-07 / C33-M2`).
 #[inline]
 pub fn clear_future_weight_clamp_if_reached(cgroup_id: CgroupId, now_mono_ns: u64) {
     if cgroup_id == 0 || now_mono_ns == 0 || cgroup_id >= CGROUP_WEIGHT_ID48_LIMIT {
         return;
     }
-    let Ok(Some(slot_idx)) = lookup_weight_hist_slot_lockfree(cgroup_id) else {
+    let Some(slot_idx) = find_weight_hist_slot_for_clamp(cgroup_id) else {
         return;
     };
     let slot = &WEIGHT_HIST_SLOTS[slot_idx];
@@ -6103,6 +6157,8 @@ impl Drop for CpuQuotaState {
             let _ = ACTIVE_CPU_QUOTA_COUNT.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(1))
             });
+            #[cfg(test)]
+            test_quota_delta_tracker::add(-1);
         }
     }
 }
@@ -6158,6 +6214,8 @@ impl CpuQuotaState {
                     ACTIVE_CPU_QUOTA_COUNT.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
                         Some(v.saturating_sub(1))
                     });
+                #[cfg(test)]
+                test_quota_delta_tracker::add(-1);
             }
         });
     }
@@ -6196,6 +6254,8 @@ impl CpuQuotaState {
                         Ordering::Relaxed,
                         |v| Some(v.saturating_sub(1)),
                     );
+                    #[cfg(test)]
+                    test_quota_delta_tracker::add(-1);
                 }
                 was_throttled
             } else {
@@ -6215,6 +6275,8 @@ impl CpuQuotaState {
                         Ordering::Relaxed,
                         |v| Some(v.saturating_add(1)),
                     );
+                    #[cfg(test)]
+                    test_quota_delta_tracker::add(1);
                 }
                 if inner.throttled_until_ns != 0 {
                     let old_deadline = inner.throttled_until_ns;
@@ -8437,6 +8499,13 @@ impl CgroupNode {
             (max_raw != u64::MAX).then_some(max_raw),
             (high_raw != u64::MAX).then_some(high_raw),
         )
+    }
+
+    /// Returns whether this cgroup currently holds a finite `cpu.max` quota
+    /// registered in `ACTIVE_CPU_QUOTA_COUNT` (`C33-m2`).
+    #[cfg(test)]
+    pub fn has_active_cpu_quota_for_test(&self) -> bool {
+        self.cpu_quota.has_finite_limit.load(Ordering::Acquire)
     }
 
     /// Returns a snapshot of current statistics (including live CPU quota stats).

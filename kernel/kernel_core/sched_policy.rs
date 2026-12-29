@@ -3508,11 +3508,15 @@ const fn dequeue_epoch_lt(a: u16, b: u16) -> bool {
 /// Bounded `.bss` intrusive FIFO pool preserving >8 consecutive unresolved
 /// dequeue/wakeup epochs losslessly without discarding oldest epochs or
 /// adding any bytes to `Process` (`A31-07 / B31-06 / C31-M2`).
-const DEFERRED_EPOCH_OVERFLOW_CAP: usize = 256;
+const DEFERRED_EPOCH_OVERFLOW_GENERAL: usize = 256;
+const DEFERRED_EPOCH_OVERFLOW_PRESAMPLE: usize = 64;
+const DEFERRED_EPOCH_OVERFLOW_CAP: usize =
+    DEFERRED_EPOCH_OVERFLOW_GENERAL + DEFERRED_EPOCH_OVERFLOW_PRESAMPLE;
 
 struct DeferredEpochOverflowPool {
     initialized: bool,
     free_head: u16,
+    free_head_presample: u16,
     epochs: [crate::process::DeferredDequeueEpoch; DEFERRED_EPOCH_OVERFLOW_CAP],
     next: [u16; DEFERRED_EPOCH_OVERFLOW_CAP],
     // Per-batch atomic staging scratch (reset at start of each replay batch and
@@ -3522,6 +3526,7 @@ struct DeferredEpochOverflowPool {
     stage_post_scale: [u64; DEFERRED_EPOCH_OVERFLOW_CAP],
     stage_best_prior_gen: [u64; DEFERRED_EPOCH_OVERFLOW_CAP],
     stage_best_prior_scale: [u64; DEFERRED_EPOCH_OVERFLOW_CAP],
+    stage_place_resolved_scale: [u32; DEFERRED_EPOCH_OVERFLOW_CAP],
 }
 
 impl DeferredEpochOverflowPool {
@@ -3529,6 +3534,7 @@ impl DeferredEpochOverflowPool {
         Self {
             initialized: false,
             free_head: 0,
+            free_head_presample: 0,
             epochs: [crate::process::DeferredDequeueEpoch::zeroed(); DEFERRED_EPOCH_OVERFLOW_CAP],
             next: [0u16; DEFERRED_EPOCH_OVERFLOW_CAP],
             stage_vdelta: [0u64; DEFERRED_EPOCH_OVERFLOW_CAP],
@@ -3536,6 +3542,7 @@ impl DeferredEpochOverflowPool {
             stage_post_scale: [0u64; DEFERRED_EPOCH_OVERFLOW_CAP],
             stage_best_prior_gen: [0u64; DEFERRED_EPOCH_OVERFLOW_CAP],
             stage_best_prior_scale: [0u64; DEFERRED_EPOCH_OVERFLOW_CAP],
+            stage_place_resolved_scale: [0u32; DEFERRED_EPOCH_OVERFLOW_CAP],
         }
     }
 
@@ -3544,7 +3551,14 @@ impl DeferredEpochOverflowPool {
         if self.initialized {
             return;
         }
-        for i in 0..DEFERRED_EPOCH_OVERFLOW_CAP {
+        for i in 0..DEFERRED_EPOCH_OVERFLOW_GENERAL {
+            self.next[i] = if i + 1 < DEFERRED_EPOCH_OVERFLOW_GENERAL {
+                (i + 2) as u16
+            } else {
+                0
+            };
+        }
+        for i in DEFERRED_EPOCH_OVERFLOW_GENERAL..DEFERRED_EPOCH_OVERFLOW_CAP {
             self.next[i] = if i + 1 < DEFERRED_EPOCH_OVERFLOW_CAP {
                 (i + 2) as u16
             } else {
@@ -3552,18 +3566,29 @@ impl DeferredEpochOverflowPool {
             };
         }
         self.free_head = 1;
+        self.free_head_presample = (DEFERRED_EPOCH_OVERFLOW_GENERAL + 1) as u16;
         self.initialized = true;
     }
 
     #[inline]
-    fn alloc_node(&mut self, ep: crate::process::DeferredDequeueEpoch) -> Option<u16> {
+    fn alloc_node(
+        &mut self,
+        ep: crate::process::DeferredDequeueEpoch,
+        allow_presample_reserve: bool,
+    ) -> Option<u16> {
         self.ensure_init();
-        let node_1 = self.free_head;
-        if node_1 == 0 {
+        let node_1 = if self.free_head != 0 {
+            let n = self.free_head;
+            self.free_head = self.next[(n - 1) as usize];
+            n
+        } else if allow_presample_reserve && self.free_head_presample != 0 {
+            let n = self.free_head_presample;
+            self.free_head_presample = self.next[(n - 1) as usize];
+            n
+        } else {
             return None;
-        }
+        };
         let idx = (node_1 - 1) as usize;
-        self.free_head = self.next[idx];
         self.epochs[idx] = ep;
         self.next[idx] = 0;
         self.stage_vdelta[idx] = 0;
@@ -3571,14 +3596,20 @@ impl DeferredEpochOverflowPool {
         self.stage_post_scale[idx] = 0;
         self.stage_best_prior_gen[idx] = 0;
         self.stage_best_prior_scale[idx] = 0;
+        self.stage_place_resolved_scale[idx] = 0;
         Some(node_1)
     }
 
     #[inline]
     fn return_node(&mut self, node_1: u16, idx: usize) {
         self.epochs[idx] = crate::process::DeferredDequeueEpoch::zeroed();
-        self.next[idx] = self.free_head;
-        self.free_head = node_1;
+        if idx < DEFERRED_EPOCH_OVERFLOW_GENERAL {
+            self.next[idx] = self.free_head;
+            self.free_head = node_1;
+        } else {
+            self.next[idx] = self.free_head_presample;
+            self.free_head_presample = node_1;
+        }
     }
 }
 
@@ -3592,7 +3623,22 @@ pub(crate) fn deferred_epoch_overflow_free_count() -> usize {
         pool.ensure_init();
         let mut free = 0usize;
         let mut cur = pool.free_head;
-        while cur != 0 && free <= DEFERRED_EPOCH_OVERFLOW_CAP {
+        while cur != 0 && free <= DEFERRED_EPOCH_OVERFLOW_GENERAL {
+            free += 1;
+            cur = pool.next[(cur - 1) as usize];
+        }
+        free
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn deferred_epoch_overflow_presample_free_count() -> usize {
+    without_irqs(|| {
+        let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+        pool.ensure_init();
+        let mut free = 0usize;
+        let mut cur = pool.free_head_presample;
+        while cur != 0 && free <= DEFERRED_EPOCH_OVERFLOW_PRESAMPLE {
             free += 1;
             cur = pool.next[(cur - 1) as usize];
         }
@@ -3629,6 +3675,7 @@ fn pop_head_and_push_tail_deferred_epoch_overflow(
         pool.stage_post_scale[head_idx] = 0;
         pool.stage_best_prior_gen[head_idx] = 0;
         pool.stage_best_prior_scale[head_idx] = 0;
+        pool.stage_place_resolved_scale[head_idx] = 0;
         if next_head == 0 {
             // Chain had length 1: `head_1` remains both head and tail.
             ext.deferred_epoch_overflow_head = head_1;
@@ -3851,13 +3898,14 @@ fn fold_epoch_into_dual_carry(
 }
 
 #[inline]
-fn push_deferred_epoch_overflow_back(
+fn push_deferred_epoch_overflow_back_tiered(
     ext: &mut crate::process::ExecAcctExt,
     ep: crate::process::DeferredDequeueEpoch,
+    allow_presample_reserve: bool,
 ) -> bool {
     without_irqs(|| {
         let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
-        let Some(node_1) = pool.alloc_node(ep) else {
+        let Some(node_1) = pool.alloc_node(ep, allow_presample_reserve) else {
             return false;
         };
         if ext.deferred_epoch_overflow_tail == 0 {
@@ -3872,6 +3920,15 @@ fn push_deferred_epoch_overflow_back(
         }
         true
     })
+}
+
+#[cfg(test)]
+#[inline]
+fn push_deferred_epoch_overflow_back(
+    ext: &mut crate::process::ExecAcctExt,
+    ep: crate::process::DeferredDequeueEpoch,
+) -> bool {
+    push_deferred_epoch_overflow_back_tiered(ext, ep, false)
 }
 
 /// Release an intrusive deferred-epoch overflow chain owned by a resetting or
@@ -4133,6 +4190,7 @@ pub fn record_deferred_dequeue_lag_locked(
             ext.pending_commit_max_end_ns = 0;
         }
     }
+    let mut stored_epoch = true;
     let len = (ext.deferred_lag_len as usize).min(crate::process::MAX_DEFERRED_LAG_EPOCHS);
     if len < crate::process::MAX_DEFERRED_LAG_EPOCHS && ext.deferred_epoch_overflow_head == 0 {
         ext.deferred_lag_epochs[len] = ep;
@@ -4161,10 +4219,15 @@ pub fn record_deferred_dequeue_lag_locked(
                 ext.deferred_lag_epochs[len - 1] = ep;
             }
         } else {
-            let _ = push_deferred_epoch_overflow_back(ext, ep);
+            // Pre-sample raw epochs may draw from the dedicated 64-node
+            // pre-sample reserve even if all 256 general overflow nodes are
+            // occupied (`C33-M1`).
+            stored_epoch = push_deferred_epoch_overflow_back_tiered(ext, ep, true);
         }
     }
-    ext.cur_dequeue_epoch = ext.cur_dequeue_epoch.wrapping_add(1);
+    if stored_epoch {
+        ext.cur_dequeue_epoch = ext.cur_dequeue_epoch.wrapping_add(1);
+    }
 }
 
 #[inline]
@@ -6609,6 +6672,24 @@ fn buffer_unresolved_fair_weight_exec(
         return BufferStageOutcome::Handled(slice_expired);
     }
 
+    // Exhausted-reserve post-sample scalar fallback (`C31-M1 / C33-M4`): ONLY
+    // reachable when ALL 4 inline + 512 General + 256 DeferredReserve slots are
+    // simultaneously occupied AND `final_state` is confirmed `PostSample` with
+    // permanent unarchived eviction (transient contention still returns
+    // `Err(Contended)` and is NEVER mispriced). `compute_staged_commit_and_abort_vdeltas`
+    // includes `overlapping_pre_ring` + all retained transitions + the active
+    // staged transition so this matches finished raw replay bit-for-bit rather
+    // than falling through to stale cached-weight accounting.
+    if let StagedPubState::PostSample(pub_mono_ns, staged_seq) = final_state {
+        if matches!(
+            try_fold_post_sample(proc, pub_mono_ns, staged_seq, false),
+            FoldOutcome::Folded
+        ) {
+            slice_expired |= consume_placed_once(proc);
+            return BufferStageOutcome::Handled(slice_expired);
+        }
+    }
+
     // Hosted-only fallible FIFO spill when even the 256-node pre-sample or
     // deferred reserve is exhausted under a same-thread test hook (`B-05 /
     // A-09 / A-10 / B30-13`).
@@ -6728,6 +6809,7 @@ fn replay_unresolved_weight_batch(
                 pool.stage_post_scale[idx] = 0;
                 pool.stage_best_prior_gen[idx] = 0;
                 pool.stage_best_prior_scale[idx] = 0;
+                pool.stage_place_resolved_scale[idx] = 0;
                 cur = pool.next[idx];
                 steps += 1;
             }
@@ -7299,24 +7381,36 @@ fn replay_unresolved_weight_batch(
         }
     }
 
-    // Resolve any overflow epoch scales before mutating state (fallible lookup
-    // outside `DEFERRED_EPOCH_OVERFLOW` lock).
+    // Resolve any overflow epoch source AND affected-sibling early-placement
+    // destination scales before mutating state (fallible lookup outside
+    // `DEFERRED_EPOCH_OVERFLOW` lock — `B32-08 / C33-M3`).
     if def_overflow_head != 0 && target_gen != 0 {
         let mut cur = def_overflow_head;
         let mut steps = 0usize;
         while cur != 0 && steps < DEFERRED_EPOCH_OVERFLOW_CAP {
-            let (need_lookup_cgid, next_1) = without_irqs(|| {
+            let (need_lookup_cgid, need_place_cgid, next_1) = without_irqs(|| {
                 let pool = DEFERRED_EPOCH_OVERFLOW.lock();
                 let idx = (cur - 1) as usize;
                 if idx >= DEFERRED_EPOCH_OVERFLOW_CAP {
-                    return (0u64, 0u16);
+                    return (0u64, 0u64, 0u16);
                 }
+                let ep = pool.epochs[idx];
                 let need = if pool.stage_any_reached[idx] && pool.stage_post_scale[idx] == 0 {
-                    pool.epochs[idx].cgid
+                    ep.cgid
                 } else {
                     0
                 };
-                (need, pool.next[idx])
+                let need_place = if any_reached_boundary
+                    && ep.placed_early
+                    && ep.place_cgid != 0
+                    && ep.place_cgid != ep.cgid
+                    && ep.place_weight_gen < target_gen
+                {
+                    ep.place_cgid
+                } else {
+                    0
+                };
+                (need, need_place, pool.next[idx])
             });
             if need_lookup_cgid != 0 {
                 if let Some(scale) =
@@ -7327,6 +7421,19 @@ fn replay_unresolved_weight_batch(
                         let idx = (cur - 1) as usize;
                         if idx < DEFERRED_EPOCH_OVERFLOW_CAP {
                             pool.stage_post_scale[idx] = scale;
+                        }
+                    });
+                }
+            }
+            if need_place_cgid != 0 {
+                if let Some(dest_s) =
+                    lookup_weight_transition_scale_retry(need_place_cgid, target_gen)?
+                {
+                    without_irqs(|| {
+                        let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+                        let idx = (cur - 1) as usize;
+                        if idx < DEFERRED_EPOCH_OVERFLOW_CAP {
+                            pool.stage_place_resolved_scale[idx] = dest_s as u32;
                         }
                     });
                 }
@@ -7417,6 +7524,7 @@ fn replay_unresolved_weight_batch(
                     let st_ps = pool.stage_post_scale[idx];
                     let st_pg = pool.stage_best_prior_gen[idx];
                     let st_prs = pool.stage_best_prior_scale[idx];
+                    let st_place_s = pool.stage_place_resolved_scale[idx];
                     let resolved = if st_ps != 0 {
                         if st_pg > target_gen && st_prs != 0 {
                             Some(st_prs)
@@ -7442,6 +7550,9 @@ fn replay_unresolved_weight_batch(
                         } else {
                             carried_cg_scale = None;
                         }
+                    }
+                    if st_place_s != 0 {
+                        ep.place_resolved_scale = st_place_s;
                     }
                     if st_v > 0 {
                         let cap = st_v.min(*vdelta_budget);
@@ -24208,9 +24319,18 @@ mod tests {
                             } else {
                                 20_000_000
                             };
+                            struct JoinOnDrop(Option<std::thread::JoinHandle<()>>);
+                            impl Drop for JoinOnDrop {
+                                fn drop(&mut self) {
+                                    if let Some(h) = self.0.take() {
+                                        let _ = h.join();
+                                    }
+                                }
+                            }
                             let pcb_clone = pcb_cur.clone();
                             let remote_timed_out = AtomicBool::new(false);
-                            let mut remote_handle: Option<std::thread::JoinHandle<()>> = None;
+                            let mut remote_handle = JoinOnDrop(None);
+                            let presample_after_hook = AtomicU64::new(0);
                             cg_a01
                                 .set_limit_with_clock_and_hooks(
                                     CgroupLimits {
@@ -24241,24 +24361,26 @@ mod tests {
                                             {
                                                 remote_timed_out
                                                     .store(true, AtomicOrdering::Release);
-                                                remote_handle = Some(h);
+                                                remote_handle.0 = Some(h);
                                             } else {
                                                 let _ = h.join();
                                             }
                                         } else {
                                             submit_five();
                                         }
-                                        assert_eq!(
-                                            unresolved_weight_presample_free_count(),
-                                            pre_free_a01,
-                                            "post-eviction intervals must NEVER touch pre-sample reserve (A-01 / B29-01)"
+                                        presample_after_hook.store(
+                                            unresolved_weight_presample_free_count() as u64,
+                                            AtomicOrdering::Release,
                                         );
                                     },
                                 )
                                 .expect("A-01 T12 commit without hang");
-                            if let Some(h) = remote_handle.take() {
-                                let _ = h.join();
-                            }
+                            drop(remote_handle);
+                            assert_eq!(
+                                presample_after_hook.load(AtomicOrdering::Acquire) as usize,
+                                pre_free_a01,
+                                "post-eviction intervals must NEVER touch pre-sample reserve (A-01 / B29-01 / C33-m1)"
+                            );
                             assert!(
                                 !remote_timed_out.load(AtomicOrdering::Acquire),
                                 "remote worker must complete within timeout without spinning (C31-m1 / C32-m2)"
@@ -24306,43 +24428,65 @@ mod tests {
                         for (is_abort_261, is_unplaced_261) in
                             [(false, false), (true, false), (false, true), (true, true)]
                         {
-                            let cg_261 = cgroup::create_cgroup(0, CgroupControllers::CPU)
-                                .expect("C31-M1 cg");
-                            cleanup.cgs.push(cg_261.id());
-                            let g0_261 = cgroup::cpu_weight_generation();
-                            // Commit 11 transitions at 10ms..110ms with ZERO pending tasks:
-                            // T1@10ms moves to `slot.pre_ring` with `pre_ring_prev_max == 0 <= g0`,
-                            // so history remains 100% COMPLETE (`B32-01 / B32-02`)!
-                            assert_eq!(unresolved_weight_pending_count(), 0);
-                            for k in 0..11u64 {
-                                let w = if k == 10 { 100 } else { 110 + (k as u32) * 5 };
-                                let ts = (k + 1) * 10_000_000;
-                                cg_261
-                                    .set_limit_with_clock(
-                                        CgroupLimits {
-                                            cpu_weight: Some(w),
-                                            ..Default::default()
-                                        },
-                                        || (ts, ts),
-                                    )
-                                    .expect("C31-M1 T1..T11");
-                            }
-                            // Exhaust all 512 general overflow nodes.
-                            {
-                                let mut h = hog_a01.lock();
-                                h.cgroup_id = cg_261.id();
-                                h.sched_policy = SCHED_OTHER;
-                                h.eevdf.short_burst = false;
-                                h.apply_eevdf_weight_scale(100, g0_261);
-                                let free_before_hog = unresolved_weight_overflow_free_count();
-                                for k in 0..free_before_hog {
+                            // C33-M4: Exercise BOTH complete history AND genuinely
+                            // overlapping incomplete history (`T_pre@1ms=95`,
+                            // `T0@2ms=100` evicted unarchived before `T1@10ms=110`
+                            // `pre_ring`) with ALL 512 General + ALL 256 DeferredReserve
+                            // nodes held continuously at 0 free by `hog_a01` so `flush`
+                            // CANNOT free any reserve node!
+                            for incomplete_overlap in [false, true] {
+                                let cg_261 = cgroup::create_cgroup(0, CgroupControllers::CPU)
+                                    .expect("C31-M1 cg");
+                                cleanup.cgs.push(cg_261.id());
+                                let g0_261 = cgroup::cpu_weight_generation();
+                                assert_eq!(unresolved_weight_pending_count(), 0);
+                                if incomplete_overlap {
+                                    cg_261
+                                        .set_limit_with_clock(
+                                            CgroupLimits {
+                                                cpu_weight: Some(95),
+                                                ..Default::default()
+                                            },
+                                            || (1_000_000, 1_000_000),
+                                        )
+                                        .expect("C33-M4 T_pre");
+                                    cg_261
+                                        .set_limit_with_clock(
+                                            CgroupLimits {
+                                                cpu_weight: Some(100),
+                                                ..Default::default()
+                                            },
+                                            || (2_000_000, 2_000_000),
+                                        )
+                                        .expect("C33-M4 T0");
+                                }
+                                for k in 0..11u64 {
+                                    let w = if k == 10 { 100 } else { 110 + (k as u32) * 5 };
+                                    let ts = (k + 1) * 10_000_000;
+                                    cg_261
+                                        .set_limit_with_clock(
+                                            CgroupLimits {
+                                                cpu_weight: Some(w),
+                                                ..Default::default()
+                                            },
+                                            || (ts, ts),
+                                        )
+                                        .expect("C31-M1 T1..T11");
+                                }
+                                let def_free_261 = unresolved_weight_deferred_free_count();
+                                {
+                                    let mut h = hog_a01.lock();
+                                    h.cgroup_id = cg_261.id();
+                                    h.sched_policy = SCHED_OTHER;
+                                    h.eevdf.short_burst = false;
+                                    h.apply_eevdf_weight_scale(100, g0_261);
                                     let seg = crate::process::UnresolvedWeightSeg {
                                         cgroup_id: cg_261.id(),
                                         target_gen: 0,
                                         pub_seq: 0,
                                         old_weight_gen: g0_261,
-                                        start_ns: k as u64 * 1_000,
-                                        end_ns: (k as u64 + 1) * 1_000,
+                                        start_ns: 0,
+                                        end_ns: 1_000,
                                         pre_zero_ns: 0,
                                         pre_weight: 1024,
                                         post_weight: 1024,
@@ -24354,72 +24498,95 @@ mod tests {
                                         prepriced: false,
                                         dequeue_epoch: 0,
                                     };
-                                    assert!(push_unresolved_overflow_back(
+                                    while push_unresolved_overflow_back_tiered(
                                         h.exec_ext_mut(),
                                         seg,
-                                        false
-                                    ));
+                                        OverflowStoreTier::General,
+                                    ) {}
+                                    while push_unresolved_overflow_back_tiered(
+                                        h.exec_ext_mut(),
+                                        seg,
+                                        OverflowStoreTier::DeferredReserve,
+                                    ) {}
+                                    inc_unresolved_weight_pending();
+                                    assert_eq!(unresolved_weight_overflow_free_count(), 0);
+                                    assert_eq!(unresolved_weight_deferred_free_count(), 0);
                                 }
-                                inc_unresolved_weight_pending();
-                                assert_eq!(unresolved_weight_overflow_free_count(), 0);
-                            }
-                            let pid_261 = 910_790
-                                + if is_abort_261 { 1 } else { 0 }
-                                + if is_unplaced_261 { 2 } else { 0 };
-                            let pcb_261 = Process::try_new_pcb(
-                                pid_261,
-                                0,
-                                ProcessNameSnapshot::from_parts("c31_m1", ""),
-                                120,
-                            )
-                            .expect("c31_m1");
-                            let vr0_261 = {
-                                let mut p = pcb_261.lock();
-                                p.cgroup_id = cg_261.id();
-                                p.sched_policy = SCHED_OTHER;
-                                p.eevdf.short_burst = false;
-                                p.eevdf.slice_ns = 4_000_000;
-                                p.apply_eevdf_weight_scale(100, g0_261);
-                                if is_unplaced_261 {
-                                    p.eevdf.needs_vruntime_place = true;
-                                } else {
-                                    p.eevdf.place(10_000_000, false);
+                                let pid_261 = 910_790
+                                    + if is_abort_261 { 1 } else { 0 }
+                                    + if is_unplaced_261 { 2 } else { 0 }
+                                    + if incomplete_overlap { 20 } else { 0 };
+                                let pcb_261 = Process::try_new_pcb(
+                                    pid_261,
+                                    0,
+                                    ProcessNameSnapshot::from_parts("c31_m1", ""),
+                                    120,
+                                )
+                                .expect("c31_m1");
+                                let vr0_261 = {
+                                    let mut p = pcb_261.lock();
+                                    p.cgroup_id = cg_261.id();
+                                    p.sched_policy = SCHED_OTHER;
+                                    p.eevdf.short_burst = false;
+                                    p.eevdf.slice_ns = 4_000_000;
+                                    p.apply_eevdf_weight_scale(100, g0_261);
+                                    if is_unplaced_261 {
+                                        p.eevdf.needs_vruntime_place = true;
+                                    } else {
+                                        p.eevdf.place(10_000_000, false);
+                                    }
+                                    p.eevdf.vruntime
+                                };
+                                let pre_free_261 = unresolved_weight_presample_free_count();
+                                let p_c = pcb_261.clone();
+                                let timed_out_261 = AtomicBool::new(false);
+                                let scalar_admitted_261 = AtomicBool::new(false);
+                                let slice_expirations_261 = AtomicU64::new(0);
+                                let presample_after_261 = AtomicU64::new(0);
+                                let def_after_261 = AtomicU64::new(u64::MAX);
+                                struct JoinGuard261(Option<std::thread::JoinHandle<()>>);
+                                impl Drop for JoinGuard261 {
+                                    fn drop(&mut self) {
+                                        if let Some(h) = self.0.take() {
+                                            let _ = h.join();
+                                        }
+                                    }
                                 }
-                                p.eevdf.vruntime
-                            };
-                            let pre_free_261 = unresolved_weight_presample_free_count();
-                            let def_free_261 = unresolved_weight_deferred_free_count();
-                            let p_c = pcb_261.clone();
-                            let timed_out_261 = AtomicBool::new(false);
-                            let scalar_admitted_261 = AtomicBool::new(false);
-                            let slice_expirations_261 = AtomicU64::new(0);
-                            let mut worker_handle_261: Option<std::thread::JoinHandle<()>> = None;
-                            // T12: 100 -> 50 @ 120ms. Submit 260 intervals under
-                            // contended index seq (saturating 4 inline + 256
-                            // DeferredReserve), then clear contention and submit
-                            // the 261st interval -> MUST admit via lossless O(1)
-                            // scalar fallback with full completeness validation!
-                            let run_pub = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                || {
-                                    cg_261
-                                        .set_limit_with_clock_and_hooks(
-                                            CgroupLimits {
-                                                cpu_weight: Some(50),
-                                                ..Default::default()
-                                            },
-                                            || (120_000_000, 120_000_000),
-                                            || {},
-                                            || {
-                                                let (tx, rx) = std::sync::mpsc::channel();
-                                                let exp_ref = &slice_expirations_261;
-                                                let exp_cnt = std::sync::Arc::new(AtomicU64::new(0));
-                                                let exp_cnt_c = exp_cnt.clone();
-                                                let adm_flag = std::sync::Arc::new(AtomicBool::new(false));
-                                                let adm_flag_c = adm_flag.clone();
-                                                let h = std::thread::spawn(move || {
-                                                    let mut p = p_c.lock();
-                                                    cgroup::with_weight_hist_index_odd_seq_already_locked(|| {
-                                                        for _ in 0..260u64 {
+                                let mut worker_handle_261 = JoinGuard261(None);
+                                let run_pub = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| {
+                                        cg_261
+                                            .set_limit_with_clock_and_hooks(
+                                                CgroupLimits {
+                                                    cpu_weight: Some(50),
+                                                    ..Default::default()
+                                                },
+                                                || (120_000_000, 120_000_000),
+                                                || {},
+                                                || {
+                                                    let (tx, rx) = std::sync::mpsc::channel();
+                                                    let exp_cnt =
+                                                        std::sync::Arc::new(AtomicU64::new(0));
+                                                    let exp_cnt_c = exp_cnt.clone();
+                                                    let adm_flag =
+                                                        std::sync::Arc::new(AtomicBool::new(false));
+                                                    let adm_flag_c = adm_flag.clone();
+                                                    let h = std::thread::spawn(move || {
+                                                        let mut p = p_c.lock();
+                                                        let n_iters = if incomplete_overlap {
+                                                            8u64
+                                                        } else {
+                                                            261u64
+                                                        };
+                                                        for _ in 0..n_iters {
+                                                            assert_eq!(
+                                                                unresolved_weight_overflow_free_count(),
+                                                                0
+                                                            );
+                                                            assert_eq!(
+                                                                unresolved_weight_deferred_free_count(),
+                                                                0
+                                                            );
                                                             if is_unplaced_261 {
                                                                 record_unplaced_fair_exec_at(
                                                                     &mut p,
@@ -24438,136 +24605,135 @@ mod tests {
                                                                 );
                                                             }
                                                         }
-                                                    });
-                                                    // 261st interval with all 256 DeferredReserve
-                                                    // nodes saturated -> MUST fold into scalar
-                                                    // `pending_commit_*` with `require_complete == true`!
-                                                    assert_eq!(
-                                                        unresolved_weight_deferred_free_count(),
-                                                        0,
-                                                        "260 intervals must saturate all 256 DeferredReserve nodes"
-                                                    );
-                                                    assert_eq!(p.exec_ext().pending_commit_gen, 0);
-                                                    if is_unplaced_261 {
-                                                        record_unplaced_fair_exec_at(
-                                                            &mut p,
-                                                            116_000_000,
-                                                            121_000_000,
+                                                        adm_flag_c.store(
+                                                            p.exec_ext().pending_commit_gen != 0,
+                                                            AtomicOrdering::Release,
                                                         );
-                                                    } else if account_fair_slice_update_at(
-                                                        &mut p,
-                                                        116_000_000,
-                                                        121_000_000,
-                                                        TICK_NS,
-                                                    ) {
-                                                        exp_cnt_c.fetch_add(
-                                                            1,
-                                                            AtomicOrdering::Relaxed,
+                                                        let _ = tx.send(());
+                                                    });
+                                                    if rx
+                                                        .recv_timeout(
+                                                            std::time::Duration::from_secs(5),
+                                                        )
+                                                        .is_err()
+                                                    {
+                                                        timed_out_261
+                                                            .store(true, AtomicOrdering::Release);
+                                                        worker_handle_261.0 = Some(h);
+                                                    } else {
+                                                        let _ = h.join();
+                                                        slice_expirations_261.store(
+                                                            exp_cnt.load(AtomicOrdering::Acquire),
+                                                            AtomicOrdering::Release,
+                                                        );
+                                                        scalar_admitted_261.store(
+                                                            adm_flag.load(AtomicOrdering::Acquire),
+                                                            AtomicOrdering::Release,
                                                         );
                                                     }
-                                                    adm_flag_c.store(
-                                                        p.exec_ext().pending_commit_gen != 0,
+                                                    presample_after_261.store(
+                                                        unresolved_weight_presample_free_count()
+                                                            as u64,
                                                         AtomicOrdering::Release,
                                                     );
-                                                    let _ = tx.send(());
-                                                });
-                                                if rx
-                                                    .recv_timeout(std::time::Duration::from_secs(5))
-                                                    .is_err()
-                                                {
-                                                    timed_out_261
-                                                        .store(true, AtomicOrdering::Release);
-                                                    worker_handle_261 = Some(h);
-                                                } else {
-                                                    let _ = h.join();
-                                                    exp_ref.store(
-                                                        exp_cnt.load(AtomicOrdering::Acquire),
+                                                    def_after_261.store(
+                                                        unresolved_weight_deferred_free_count()
+                                                            as u64,
                                                         AtomicOrdering::Release,
                                                     );
-                                                    scalar_admitted_261.store(
-                                                        adm_flag.load(AtomicOrdering::Acquire),
-                                                        AtomicOrdering::Release,
-                                                    );
-                                                }
-                                                assert_eq!(
-                                                    unresolved_weight_presample_free_count(),
-                                                    pre_free_261,
-                                                    "261-interval DeferredReserve exhaustion must NEVER touch pre-sample reserve"
-                                                );
-                                                if is_abort_261 {
-                                                    panic!("intentional C31-M1 abort");
-                                                }
-                                            },
-                                        )
-                                        .expect("C31-M1 commit");
-                                },
-                            ));
-                            if let Some(h) = worker_handle_261.take() {
-                                let _ = h.join();
-                            }
-                            if is_abort_261 {
-                                assert_expected_panic(run_pub, "intentional C31-M1 abort");
-                            } else {
-                                assert!(run_pub.is_ok(), "C31-M1 commit must not panic");
-                            }
-                            assert!(!timed_out_261.load(AtomicOrdering::Acquire));
-                            assert!(
-                                scalar_admitted_261.load(AtomicOrdering::Acquire),
-                                "261st interval under exhausted DeferredReserve (abort={}, unplaced={}) must admit via O(1) scalar fallback (C32-M2)",
-                                is_abort_261,
-                                is_unplaced_261
-                            );
-                            let mut p = pcb_261.lock();
-                            let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
-                            assert!(!p.exec_ext().has_unresolved_weight_work());
-                            let expected_one = if is_abort_261 {
-                                oracle_one_abort
-                            } else {
-                                oracle_one_commit
-                            };
-                            let expected_261 = 261 * expected_one;
-                            if is_unplaced_261 {
+                                                    if is_abort_261 {
+                                                        panic!("intentional C31-M1 abort");
+                                                    }
+                                                },
+                                            )
+                                            .expect("C31-M1 commit");
+                                    }),
+                                );
+                                drop(worker_handle_261);
+                                if is_abort_261 {
+                                    assert_expected_panic(run_pub, "intentional C31-M1 abort");
+                                } else {
+                                    assert!(run_pub.is_ok(), "C31-M1 commit must not panic");
+                                }
+                                assert!(!timed_out_261.load(AtomicOrdering::Acquire));
                                 assert_eq!(
-                                    p.exec_ext().unplaced_fair_exec_ns,
-                                    261 * 116_000_000,
-                                    "all 261 unplaced intervals (abort={}) must preserve exact physical exec (C32-M2)",
-                                    is_abort_261
+                                    presample_after_261.load(AtomicOrdering::Acquire) as usize,
+                                    pre_free_261,
+                                    "sustained reserve exhaustion must NEVER touch pre-sample reserve (C33-m1)"
                                 );
                                 assert_eq!(
-                                    p.exec_ext().unplaced_fair_vruntime_ns,
-                                    expected_261,
-                                    "all 261 unplaced intervals (abort={}) must match independent oracle {} (B32-01 / C32-M2)",
+                                    def_after_261.load(AtomicOrdering::Acquire),
+                                    0,
+                                    "DeferredReserve must remain continuously saturated at 0 free throughout (C33-M4)"
+                                );
+                                assert!(
+                                    scalar_admitted_261.load(AtomicOrdering::Acquire),
+                                    "sustained exhaustion (incomplete={}, abort={}, unplaced={}) must admit via O(1) scalar fallback (C32-M2 / C33-M4)",
+                                    incomplete_overlap,
                                     is_abort_261,
-                                    expected_261
+                                    is_unplaced_261
                                 );
-                            } else {
+                                let n_iters = if incomplete_overlap { 8u64 } else { 261u64 };
+                                let mut p = pcb_261.lock();
+                                let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                                assert!(!p.exec_ext().has_unresolved_weight_work());
+                                let expected_one = if is_abort_261 {
+                                    oracle_one_abort
+                                } else {
+                                    oracle_one_commit
+                                };
+                                let expected_tot = n_iters * expected_one;
+                                if is_unplaced_261 {
+                                    assert_eq!(
+                                        p.exec_ext().unplaced_fair_exec_ns,
+                                        n_iters * 116_000_000,
+                                        "all {} unplaced intervals (incomplete={}, abort={}) must preserve exact physical exec (C32-M2 / C33-M4)",
+                                        n_iters,
+                                        incomplete_overlap,
+                                        is_abort_261
+                                    );
+                                    assert_eq!(
+                                        p.exec_ext().unplaced_fair_vruntime_ns,
+                                        expected_tot,
+                                        "all {} unplaced intervals (incomplete={}, abort={}) must match independent oracle {} (B32-01 / C32-M2 / C33-M4)",
+                                        n_iters,
+                                        incomplete_overlap,
+                                        is_abort_261,
+                                        expected_tot
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        slice_expirations_261.load(AtomicOrdering::Acquire),
+                                        n_iters,
+                                        "every 116ms placed interval (incomplete={}, abort={}) must expire its 4ms physical slice (C32-M2)",
+                                        incomplete_overlap,
+                                        is_abort_261
+                                    );
+                                    assert_eq!(
+                                        p.eevdf.slice_remaining_ns, 4_000_000,
+                                        "{}x 116ms (divisible by 4ms) must wrap slice_remaining_ns back to 4ms (C32-M2)",
+                                        n_iters
+                                    );
+                                    assert_eq!(
+                                        p.eevdf.vruntime - vr0_261,
+                                        expected_tot as i64,
+                                        "all {} placed intervals (incomplete={}, abort={}) must match independent oracle {} (B32-01 / C32-M2 / C33-M4)",
+                                        n_iters,
+                                        incomplete_overlap,
+                                        is_abort_261,
+                                        expected_tot
+                                    );
+                                }
+                                assert_eq!(p.eevdf.weight, if is_abort_261 { 1024 } else { 512 });
+                                {
+                                    let mut h = hog_a01.lock();
+                                    h.exec_ext_mut().reset();
+                                }
                                 assert_eq!(
-                                    slice_expirations_261.load(AtomicOrdering::Acquire),
-                                    261,
-                                    "every 116ms placed interval (abort={}) must expire its 4ms physical slice (C32-M2)",
-                                    is_abort_261
+                                    unresolved_weight_deferred_free_count(),
+                                    def_free_261,
+                                    "all 256 DeferredReserve nodes must be reclaimed cleanly (C31-M1)"
                                 );
-                                assert_eq!(
-                                    p.eevdf.slice_remaining_ns, 4_000_000,
-                                    "261x 116ms (divisible by 4ms) must wrap slice_remaining_ns back to 4ms (C32-M2)"
-                                );
-                                assert_eq!(
-                                    p.eevdf.vruntime - vr0_261,
-                                    expected_261 as i64,
-                                    "all 261 placed intervals (abort={}) must match independent oracle {} (B32-01 / C32-M2)",
-                                    is_abort_261,
-                                    expected_261
-                                );
-                            }
-                            assert_eq!(p.eevdf.weight, if is_abort_261 { 1024 } else { 512 });
-                            assert_eq!(
-                                unresolved_weight_deferred_free_count(),
-                                def_free_261,
-                                "all 256 DeferredReserve nodes must be reclaimed cleanly (C31-M1)"
-                            );
-                            {
-                                let mut h = hog_a01.lock();
-                                h.exec_ext_mut().reset();
                             }
                         }
                     }
@@ -28771,6 +28937,154 @@ mod tests {
                             }
                             assert_eq!(deferred_epoch_overflow_free_count(), ovf_free_start);
                         }
+
+                        // (g3) C33-M1: Pre-sample raw epoch + 100%-occupied general
+                        //      `DEFERRED_EPOCH_OVERFLOW` pool (commit AND abort) with
+                        //      distinguishable peer averages -> draws cleanly from the
+                        //      64-node pre-sample reserve without losing any epoch!
+                        for is_abort_ps in [false, true] {
+                            let ps_free_start = deferred_epoch_overflow_presample_free_count();
+                            let cg_ps = cgroup::create_cgroup(0, CgroupControllers::CPU)
+                                .expect("C33-M1 cg");
+                            cleanup.cgs.push(cg_ps.id());
+                            let g0_ps = cgroup::cpu_weight_generation();
+                            let pcb_ps = Process::try_new_pcb(
+                                if is_abort_ps { 910_821 } else { 910_820 },
+                                0,
+                                ProcessNameSnapshot::from_parts("c33_m1", ""),
+                                120,
+                            )
+                            .expect("c33_m1");
+                            let pcb_hog_ps = Process::try_new_pcb(
+                                if is_abort_ps { 910_823 } else { 910_822 },
+                                0,
+                                ProcessNameSnapshot::from_parts("c33_m1_h", ""),
+                                120,
+                            )
+                            .expect("c33_m1_h");
+                            {
+                                let mut p = pcb_ps.lock();
+                                p.cgroup_id = cg_ps.id();
+                                p.sched_policy = SCHED_OTHER;
+                                p.eevdf.short_burst = false;
+                                p.eevdf.slice_ns = 4_000_000;
+                                p.apply_eevdf_weight_scale(100, g0_ps);
+                                p.eevdf.place(10_000_000, false);
+                                let mut h = pcb_hog_ps.lock();
+                                let n_free = deferred_epoch_overflow_free_count();
+                                for _ in 0..n_free {
+                                    assert!(push_deferred_epoch_overflow_back(
+                                        h.exec_ext_mut(),
+                                        crate::process::DeferredDequeueEpoch::zeroed()
+                                    ));
+                                }
+                                assert_eq!(deferred_epoch_overflow_free_count(), 0);
+                            }
+                            let peers = [10_000_000i64, 11_000_000, 12_000_000, 13_000_000];
+                            let res_ps = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || {
+                                    cg_ps
+                                        .set_limit_with_clock_and_hooks(
+                                            CgroupLimits {
+                                                cpu_weight: Some(50),
+                                                ..Default::default()
+                                            },
+                                            || {
+                                                let mut p = pcb_ps.lock();
+                                                let _ = account_fair_slice_update_at(
+                                                    &mut p, 2_000_000, 3_000_000, TICK_NS,
+                                                );
+                                                p.eevdf.save_lag_for_reason(
+                                                    peers[0],
+                                                    DequeueReason::VoluntaryBlock,
+                                                );
+                                                record_deferred_dequeue_lag_locked(
+                                                    &mut p,
+                                                    peers[0],
+                                                    1024,
+                                                    DequeueReason::VoluntaryBlock,
+                                                );
+                                                for &peer_avg in &peers[1..] {
+                                                    let _ = place_eevdf_and_apply_unplaced(
+                                                        &mut p, peer_avg, false, TICK_NS,
+                                                    );
+                                                    p.eevdf.save_lag_for_reason(
+                                                        peer_avg,
+                                                        DequeueReason::VoluntaryBlock,
+                                                    );
+                                                    record_deferred_dequeue_lag_locked(
+                                                        &mut p,
+                                                        peer_avg,
+                                                        1024,
+                                                        DequeueReason::VoluntaryBlock,
+                                                    );
+                                                }
+                                                assert_ne!(
+                                                    p.exec_ext().deferred_epoch_overflow_head,
+                                                    0,
+                                                    "pre-sample overflow under 0-free general pool must draw from pre-sample reserve (C33-M1)"
+                                                );
+                                                assert!(
+                                                    deferred_epoch_overflow_presample_free_count()
+                                                        < ps_free_start
+                                                );
+                                                (1_000_000, 1_000_000)
+                                            },
+                                            || {},
+                                            || {
+                                                if is_abort_ps {
+                                                    panic!("intentional C33-M1 abort");
+                                                }
+                                            },
+                                        )
+                                        .expect("C33-M1 commit");
+                                },
+                            ));
+                            if is_abort_ps {
+                                assert_expected_panic(res_ps, "intentional C33-M1 abort");
+                            } else {
+                                assert!(res_ps.is_ok());
+                            }
+                            let mut p = pcb_ps.lock();
+                            let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                            assert!(!p.exec_ext().has_unresolved_weight_work());
+                            assert_eq!(p.exec_ext().deferred_epoch_overflow_head, 0);
+                            let (w_exp, v0_exp) = if is_abort_ps {
+                                (1024u64, 12_000_000i64)
+                            } else {
+                                (512u64, 14_000_000i64)
+                            };
+                            let mut vr_sim = v0_exp;
+                            let mut lag_sim = 0i64;
+                            for (idx_p, &peer_avg) in peers.iter().enumerate() {
+                                let avg = compute_weighted_avg_vruntime(
+                                    &[(peer_avg, 1024), (vr_sim, w_exp)],
+                                    vr_sim,
+                                );
+                                lag_sim = clamp_wakeup_lag(
+                                    avg.wrapping_sub(vr_sim),
+                                    p.eevdf.slice_ns,
+                                    w_exp,
+                                );
+                                if idx_p + 1 < peers.len() {
+                                    vr_sim = peers[idx_p + 1].wrapping_sub(lag_sim);
+                                }
+                            }
+                            assert_eq!(
+                                p.eevdf.vlag, lag_sim,
+                                "pre-sample overflow under 0-free general pool (abort={}) must match exact chronological lag across distinct peers (C33-M1)",
+                                is_abort_ps
+                            );
+                            {
+                                let mut h = pcb_hog_ps.lock();
+                                h.exec_ext_mut().reset();
+                            }
+                            assert_eq!(deferred_epoch_overflow_free_count(), ovf_free_start);
+                            assert_eq!(
+                                deferred_epoch_overflow_presample_free_count(),
+                                ps_free_start
+                            );
+                        }
                     }
 
                     // (h) A31-10 / B31-09 & A31-11 / B31-10: Crossed-placement
@@ -28908,6 +29222,8 @@ mod tests {
                                 .expect("C31-M4 fill ring");
                         }
                         let gen_before = cgroup::cpu_weight_generation();
+                        let quota_delta_before =
+                            cgroup::thread_local_active_cpu_quota_delta_for_test();
                         let lim_before = cg_oom_p.limits();
                         let err = cgroup::with_weight_archive_alloc_oom(|| {
                             cg_oom_p.set_limit_with_clock(
@@ -28923,6 +29239,15 @@ mod tests {
                             err,
                             Err(cgroup::CgroupError::OutOfMemory),
                             "combined finite cpu.max + cpu.weight must abort with OutOfMemory on archive OOM (C31-M4)"
+                        );
+                        assert_eq!(
+                            cgroup::thread_local_active_cpu_quota_delta_for_test(),
+                            quota_delta_before,
+                            "failed archive preflight must NOT leak ACTIVE_CPU_QUOTA_COUNT (C31-M4 / C33-m2)"
+                        );
+                        assert!(
+                            !cg_oom_p.has_active_cpu_quota_for_test(),
+                            "failed archive preflight must NOT activate parent cpu_quota state (C31-M4 / C33-m2)"
                         );
                         let gen_after = cgroup::cpu_weight_generation();
                         let mut probe_tr = [cgroup::WeightTransition::default(); 2];
@@ -29083,34 +29408,42 @@ mod tests {
                                 "weight must stay 1024 until execution clock reaches canonical boundary 10ms (B31-11)"
                             );
                         }
-                        // B32-07: Off-CPU refresh & migration into Child B before 10ms
-                        // MUST preserve preceding weight 1024 and charge `[6ms, 7ms)` = 1ms!
+                        // B32-07 & C33-M2: Off-CPU refresh & migration into Child B
+                        // before 10ms (INCLUDING under `with_weight_hist_index_odd_seq`
+                        // with registry readable!) MUST preserve preceding weight 1024
+                        // and charge `[6ms, 7ms)` = 1ms!
                         {
+                            cgroup::with_weight_hist_index_odd_seq(|| {
+                                let mut o = pcb_off.lock();
+                                o.refresh_eevdf_weight();
+                                assert_eq!(
+                                    o.eevdf.weight, 1024,
+                                    "off-CPU refresh before canonical 10ms under contended index must stay at weight 1024 (B32-07 / C33-M2)"
+                                );
+                                let mut m = pcb_mig.lock();
+                                m.set_cgroup_id(ch_b_id);
+                                assert_eq!(
+                                    m.eevdf.weight, 1024,
+                                    "migration into Child B before canonical 10ms under contended index must install weight 1024 (B32-07 / C33-M2)"
+                                );
+                            });
                             let mut o = pcb_off.lock();
                             o.refresh_eevdf_weight();
-                            assert_eq!(
-                                o.eevdf.weight, 1024,
-                                "off-CPU refresh before canonical 10ms must stay at weight 1024 (B32-07)"
-                            );
+                            assert_eq!(o.eevdf.weight, 1024);
                             let _ =
                                 account_fair_slice_update_at(&mut o, 1_000_000, 7_000_000, TICK_NS);
                             assert_eq!(
                                 o.eevdf.vruntime, 11_000_000,
-                                "off-CPU task [6ms,7ms) after refresh before 10ms must charge 1ms, NOT 2ms (B32-07)"
+                                "off-CPU task [6ms,7ms) after refresh before 10ms must charge 1ms, NOT 2ms (B32-07 / C33-M2)"
                             );
                             assert_eq!(o.eevdf.weight, 1024);
 
                             let mut m = pcb_mig.lock();
-                            m.set_cgroup_id(ch_b_id);
-                            assert_eq!(
-                                m.eevdf.weight, 1024,
-                                "migration into Child B before canonical 10ms must install weight 1024 (B32-07)"
-                            );
                             let _ =
                                 account_fair_slice_update_at(&mut m, 1_000_000, 7_000_000, TICK_NS);
                             assert_eq!(
                                 m.eevdf.vruntime, 11_000_000,
-                                "migrated task [6ms,7ms) before 10ms must charge 1ms, NOT 2ms (B32-07)"
+                                "migrated task [6ms,7ms) before 10ms must charge 1ms, NOT 2ms (B32-07 / C33-M2)"
                             );
                             assert_eq!(m.eevdf.weight, 1024);
                         }
@@ -29510,6 +29843,127 @@ mod tests {
                             10_000_000i64.wrapping_sub(expected_lag),
                             "same-cgroup early placement must clamp at resolved weight 512 (-5_333_334 -> 15_333_334), NOT provisional -4ms (B32-08)"
                         );
+
+                        // (o) C33-M3: Overflow-backed dequeue in Child A followed by
+                        //     early placement into affected sibling Child B under the
+                        //     SAME parent publication MUST resolve Child B's destination
+                        //     weight (512 -> cap -8ms -> lag -5_333_334 -> vruntime
+                        //     15_333_334), NOT provisional weight 1024 (cap -4ms)!
+                        let cg_p33 =
+                            cgroup::create_cgroup(0, CgroupControllers::CPU).expect("C33-M3 par");
+                        let cg_a33 = cgroup::create_cgroup(cg_p33.id(), CgroupControllers::CPU)
+                            .expect("C33-M3 a");
+                        let cg_b33 = cgroup::create_cgroup(cg_p33.id(), CgroupControllers::CPU)
+                            .expect("C33-M3 b");
+                        let p33_id = cg_p33.id();
+                        let a33_id = cg_a33.id();
+                        let b33_id = cg_b33.id();
+                        cleanup.cgs.push(p33_id);
+                        cleanup.cgs.push(a33_id);
+                        cleanup.cgs.push(b33_id);
+                        let g0_33 = cgroup::cpu_weight_generation();
+                        let pcb_o33 = Process::try_new_pcb(
+                            910_824,
+                            0,
+                            ProcessNameSnapshot::from_parts("c33_m3", ""),
+                            120,
+                        )
+                        .expect("c33_m3");
+                        {
+                            let mut p = pcb_o33.lock();
+                            p.cgroup_id = a33_id;
+                            p.sched_policy = SCHED_OTHER;
+                            p.eevdf.short_burst = false;
+                            p.eevdf.slice_ns = 4_000_000;
+                            p.apply_eevdf_weight_scale(100, g0_33);
+                            p.eevdf.place(10_000_000, false);
+                        }
+                        cg_p33
+                            .set_limit_with_clock_and_hooks(
+                                CgroupLimits {
+                                    cpu_weight: Some(50),
+                                    ..Default::default()
+                                },
+                                || {
+                                    let mut p = pcb_o33.lock();
+                                    // Epoch 0 (inline[0]): pre-sample raw seg keeps inline[0] pinned
+                                    // so Epoch 2 overflows into `DEFERRED_EPOCH_OVERFLOW`!
+                                    let _ = account_fair_slice_update_at(
+                                        &mut p, 1_000_000, 2_000_000, TICK_NS,
+                                    );
+                                    p.eevdf.save_lag_for_reason(
+                                        10_000_000,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    record_deferred_dequeue_lag_locked(
+                                        &mut p,
+                                        0,
+                                        0,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    // Epoch 1 (inline[1]): 0ms exec, 0 peers
+                                    let _ = place_eevdf_and_apply_unplaced(
+                                        &mut p, 10_000_000, false, TICK_NS,
+                                    );
+                                    p.eevdf.save_lag_for_reason(
+                                        10_000_000,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    record_deferred_dequeue_lag_locked(
+                                        &mut p,
+                                        0,
+                                        0,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    // Epoch 2 (OVERFLOW!): 4ms @ 512 (8ms vns -> 18ms), block with
+                                    // peer (10ms, 1024), migrate to affected sibling Child B, wake early!
+                                    let _ = place_eevdf_and_apply_unplaced(
+                                        &mut p, 10_000_000, false, TICK_NS,
+                                    );
+                                    let _ = account_fair_slice_update_at(
+                                        &mut p, 4_000_000, 6_000_000, TICK_NS,
+                                    );
+                                    p.eevdf.save_lag_for_reason(
+                                        10_000_000,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    record_deferred_dequeue_lag_locked(
+                                        &mut p,
+                                        10_000_000,
+                                        1024,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    assert_ne!(
+                                        p.exec_ext().deferred_epoch_overflow_head,
+                                        0,
+                                        "Epoch 2 must reside in DEFERRED_EPOCH_OVERFLOW (C33-M3)"
+                                    );
+                                    p.set_cgroup_id(b33_id);
+                                    let _ = place_eevdf_and_apply_unplaced(
+                                        &mut p, 10_000_000, false, TICK_NS,
+                                    );
+                                    (1_000_000, 1_000_000)
+                                },
+                                || {},
+                                || {},
+                            )
+                            .expect("C33-M3 parent commit");
+                        {
+                            let mut p = pcb_o33.lock();
+                            let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                            assert!(!p.exec_ext().has_unresolved_weight_work());
+                            assert_eq!(p.exec_ext().deferred_epoch_overflow_head, 0);
+                            assert_eq!(
+                                p.eevdf.vruntime, 15_333_334,
+                                "overflow-backed early placement into affected sibling Child B must clamp at resolved weight 512 (-5_333_334 -> 15_333_334), NOT provisional -4ms (C33-M3)"
+                            );
+                        }
+                        drop(cg_a33);
+                        drop(cg_b33);
+                        drop(cg_p33);
+                        assert_eq!(cgroup::delete_cgroup(a33_id), Ok(()));
+                        assert_eq!(cgroup::delete_cgroup(b33_id), Ok(()));
+                        assert_eq!(cgroup::delete_cgroup(p33_id), Ok(()));
                     }
                 }
             }
