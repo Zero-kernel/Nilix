@@ -9523,11 +9523,6 @@ pub struct ExecAcctExt {
     /// (`A-10 / B29-11`; zero bytes in bare-metal builds).
     #[cfg(any(test, feature = "host_harness"))]
     pub hosted_spill_nonempty: bool,
-    /// Hosted-only flag mirror of `sched_policy::HOSTED_DEFERRED_EPOCH_SPILL`
-    /// for sustained pre-sample reserve exhaustion testing (`B-03 / C34-M1`;
-    /// zero bytes in bare-metal builds).
-    #[cfg(any(test, feature = "host_harness"))]
-    pub hosted_epoch_spill_nonempty: bool,
 }
 
 impl ExecAcctExt {
@@ -9597,8 +9592,6 @@ impl ExecAcctExt {
             has_unplaced_unresolved: false,
             #[cfg(any(test, feature = "host_harness"))]
             hosted_spill_nonempty: false,
-            #[cfg(any(test, feature = "host_harness"))]
-            hosted_epoch_spill_nonempty: false,
         }
     }
 
@@ -9637,11 +9630,9 @@ impl ExecAcctExt {
             crate::sched_policy::release_deferred_epoch_overflow(self.deferred_epoch_overflow_head);
         }
         #[cfg(any(test, feature = "host_harness"))]
-        {
-            let ext_key = self as *const ExecAcctExt as usize;
-            crate::sched_policy::clear_hosted_presample_spill_for_ext(ext_key);
-            crate::sched_policy::clear_hosted_deferred_epoch_spill_for_ext(ext_key);
-        }
+        crate::sched_policy::clear_hosted_presample_spill_for_ext(
+            self as *const ExecAcctExt as usize,
+        );
         if self.exec_pi_fallback_rt_epoch != 0 {
             crate::sched_policy::release_pi_fallback_handle(self.exec_pi_fallback_rt_epoch);
         }
