@@ -9805,6 +9805,11 @@ impl SharedAnonRegion {
     pub fn resident_pages(&self) -> usize {
         self.backing.resident_pages()
     }
+
+    /// Like `resident_pages`, this counts the whole backing even for a slice.
+    pub(crate) fn backing_page_count(&self) -> usize {
+        self.backing.page_count()
+    }
 }
 
 impl CowPageRelease {

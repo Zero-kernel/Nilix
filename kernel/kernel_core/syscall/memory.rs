@@ -8950,9 +8950,26 @@ fn check_shared_anon_mprotect(
     Ok(())
 }
 
+/// Setting the transient claim leaves the VMA's resident contribution
+/// unchanged. Account for this guard so the next commit can detect other writers.
+fn claim_mprotect_entry(
+    mm: &mut crate::process::MmLockGuard<'_>,
+    base: usize,
+    rss: &mut crate::process::MprotectRss,
+) {
+    if let Some(slot) = mm.mmap_regions.get_mut(&base) {
+        slot.set_pending_mprotect();
+        rss.observe_write(mm);
+    }
+}
+
 /// Complete a claimed shared-anonymous demotion after the PTE shootdown.
 /// Dropping MLOCKED and its charge is a single commit under MmState.
-pub(super) fn commit_shared_anon_prot_none(mm: &mut crate::process::MmState, region_base: usize) {
+pub(super) fn commit_shared_anon_prot_none(
+    mm: &mut crate::process::MmLockGuard<'_>,
+    region_base: usize,
+    rss: &mut crate::process::MprotectRss,
+) {
     let Some(old) = mm.mmap_regions.get(&region_base).copied() else {
         return;
     };
@@ -8963,7 +8980,7 @@ pub(super) fn commit_shared_anon_prot_none(mm: &mut crate::process::MmState, reg
     if let Some(sr) = mm.shared_regions.get(&region_base) {
         sr.set_prot(PROT_NONE);
     }
-    let _ = mm.sample_hiwater_rss();
+    rss.before_demotion(mm);
     if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
         *slot = MmapEntry::from_len_flags(
             live_len,
@@ -8982,7 +8999,7 @@ mod shared_anon_mprotect_tests {
         SyscallError, MMAP_REGION_FLAG_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
     };
     use crate::fork::{SharedAnonPages, SharedAnonRegion};
-    use crate::process::MmState;
+    use crate::process::{MmLock, MmState, MprotectRss};
     use alloc::sync::Arc;
 
     #[test]
@@ -9035,7 +9052,9 @@ mod shared_anon_mprotect_tests {
         for locked in [false, true] {
             let base = 0x4000;
             let length = 0x2000;
-            let mut mm = MmState::new(0x1000_0000);
+            let lock = MmLock::new(MmState::new(0x1000_0000));
+            let mut mm = lock.lock();
+            let mut rss = MprotectRss::default();
             let region = SharedAnonRegion::try_new(base, length, PROT_READ).unwrap();
             let mut entry = MmapEntry::from_len_flags(
                 length,
@@ -9052,15 +9071,258 @@ mod shared_anon_mprotect_tests {
                 .shared_regions
                 .try_insert(base, Arc::clone(&region))
                 .is_ok());
-            commit_shared_anon_prot_none(&mut mm, base);
+            commit_shared_anon_prot_none(&mut mm, base, &mut rss);
             let after = mm.mmap_regions.get(&base).unwrap();
             assert!(after.is_prot_none() && after.is_shared());
             assert!(!after.is_mlocked() && !after.is_pending_mprotect());
             assert_eq!(region.prot(), PROT_NONE);
             assert_eq!(mm.locked_vm_bytes, 0x1000);
-            commit_shared_anon_prot_none(&mut mm, base);
+            commit_shared_anon_prot_none(&mut mm, base, &mut rss);
             assert_eq!(mm.locked_vm_bytes, 0x1000);
         }
+    }
+}
+
+#[cfg(test)]
+mod mprotect_rss_tests {
+    use super::*;
+    use crate::fork::{SharedAnonRegion, SharedPage};
+    use crate::process::{FileMmapRegion, MmLock, MmState, MmapFileBacking, MprotectRss};
+
+    const BASE: usize = 0x10000;
+    const PAGE: usize = 4096;
+
+    // Synthetic slots exercise the backing-wide resident count without a
+    // physical allocator. Clear them before the last backing reference drops.
+    struct Pages(Arc<SharedAnonRegion>);
+
+    impl Pages {
+        fn new(count: usize) -> Self {
+            mm::publish_heap_budgets();
+            Self(SharedAnonRegion::try_new(BASE, count * PAGE, PROT_READ).unwrap())
+        }
+
+        fn fault(&self, index: usize) {
+            self.0.with_slot_mut(index, |slot| {
+                *slot = Some(SharedPage {
+                    phys_addr: 0,
+                    owner: 0,
+                    secret_aliases: 0,
+                    is_alias: false,
+                });
+            });
+        }
+
+        fn map(&self, mm: &mut MmState, base: usize, count: usize, prot: i32) {
+            let view = self.0.try_slice(base, 0, count).unwrap();
+            view.set_prot(prot);
+            let entry = MmapEntry::from_len_flags(
+                count * PAGE,
+                MMAP_REGION_FLAG_SHARED | mmap_prot_to_flags(prot),
+            );
+            mm.mmap_regions.try_insert(base, entry).unwrap();
+            mm.shared_regions.try_insert(base, view).unwrap();
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            for i in 0..self.0.page_count {
+                self.0.with_slot_mut(i, |slot| *slot = None);
+            }
+        }
+    }
+
+    #[test]
+    fn split_shared_demotions_sample_once_and_keep_both_tails() {
+        const N: usize = 32;
+        let pages = Pages::new(3);
+        let mut state = MmState::new(0);
+        for i in 0..3 {
+            pages.fault(i);
+        }
+        for i in 0..N {
+            let prot = if i % 2 == 0 {
+                PROT_READ
+            } else {
+                PROT_READ | PROT_WRITE
+            };
+            pages.map(&mut state, BASE + i * 3 * PAGE, 3, prot);
+        }
+        let end = BASE + (3 * N - 1) * PAGE;
+        split_mmap_boundaries_with_sfps(
+            &mut state,
+            BASE + PAGE,
+            end,
+            false,
+            None,
+            &mut [None, None],
+        )
+        .unwrap();
+        let mm = MmLock::new(state);
+        let mut rss = MprotectRss::default();
+        for i in 0..N {
+            let base = if i == 0 {
+                BASE + PAGE
+            } else {
+                BASE + i * 3 * PAGE
+            };
+            claim_mprotect_entry(&mut mm.lock(), base, &mut rss);
+            commit_shared_anon_prot_none(&mut mm.lock(), base, &mut rss);
+            // The existing OOM fold counts every slice's whole backing.
+            assert_eq!(mm.lock().hiwater_rss_kb, (N as u32 + 2) * 3 * 4);
+        }
+        assert_eq!(rss.slow_samples, 1);
+        let guard = mm.lock();
+        assert!(guard.mmap_regions.get(&BASE).unwrap().prot_read());
+        assert!(guard.mmap_regions.get(&end).unwrap().prot_write());
+        assert!(guard
+            .mmap_regions
+            .range(BASE + PAGE..end)
+            .all(|(_, e)| e.is_prot_none()));
+    }
+
+    #[test]
+    fn sparse_shared_peer_faults_can_raise_the_peak_between_commits() {
+        let pages = Pages::new(4);
+        pages.fault(0);
+        let mut state = MmState::new(0);
+        for i in 0..3 {
+            pages.map(&mut state, BASE + i * PAGE, 1, PROT_READ);
+        }
+        let mm = MmLock::new(state);
+        let mut rss = MprotectRss::default();
+        for (i, peak) in [12, 32, 32].into_iter().enumerate() {
+            let base = BASE + i * PAGE;
+            claim_mprotect_entry(&mut mm.lock(), base, &mut rss);
+            if i == 1 {
+                // A forked attachment can materialize pages outside this
+                // slice without acquiring the local address-space lock.
+                for j in 1..4 {
+                    pages.fault(j);
+                }
+            }
+            commit_shared_anon_prot_none(&mut mm.lock(), base, &mut rss);
+            assert_eq!(mm.lock().hiwater_rss_kb, peak);
+        }
+        assert_eq!(rss.slow_samples, 2);
+    }
+
+    #[test]
+    fn lockless_faults_and_same_size_sibling_replacements_are_visible() {
+        let pages = Pages::new(1);
+        pages.fault(0);
+        let mut state = MmState::new(0);
+        for i in 0..3 {
+            pages.map(&mut state, BASE + i * PAGE, 1, PROT_READ);
+        }
+        let read = mmap_prot_to_flags(PROT_READ);
+        state
+            .mmap_regions
+            .try_insert(
+                BASE + 3 * PAGE,
+                MmapEntry::from_len_flags(4 * PAGE, read | MMAP_REGION_FLAG_LAZY_ANON),
+            )
+            .unwrap();
+        let sibling = BASE + 7 * PAGE;
+        state
+            .mmap_regions
+            .try_insert(sibling, MmapEntry::prot_none(4 * PAGE))
+            .unwrap();
+        let mm = MmLock::new(state);
+        let mut rss = MprotectRss::default();
+        for (i, peak) in [12, 20, 32].into_iter().enumerate() {
+            let base = BASE + i * PAGE;
+            claim_mprotect_entry(&mut mm.lock(), base, &mut rss);
+            if i == 1 {
+                assert!(mm.vma_table().is_some());
+                mm.record_vma_locked_resident_bytes(3 * PAGE as u64);
+                // A read-only acquisition may already have drained the delta.
+                assert_eq!(
+                    mm.try_lock().unwrap().lazy_anon_resident_bytes,
+                    3 * PAGE as u64
+                );
+            } else if i == 2 {
+                *mm.lock().mmap_regions.get_mut(&sibling).unwrap() =
+                    MmapEntry::from_len_flags(4 * PAGE, read);
+            }
+            commit_shared_anon_prot_none(&mut mm.lock(), base, &mut rss);
+            assert_eq!(mm.lock().hiwater_rss_kb, peak);
+        }
+        assert_eq!(rss.slow_samples, 3);
+    }
+
+    #[test]
+    fn private_file_promotions_preserve_precommit_peaks_on_partial_failure() {
+        struct Backing;
+        impl MmapFileBacking for Backing {
+            fn dev_ino(&self) -> (u64, u64) {
+                (1, 2)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(3 * PAGE as u64)
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> Result<usize, SyscallError> {
+                Ok(0)
+            }
+        }
+        mm::publish_heap_budgets();
+        let mut state = MmState::new(0);
+        let read = mmap_prot_to_flags(PROT_READ);
+        state
+            .mmap_regions
+            .try_insert(BASE - PAGE, MmapEntry::from_len_flags(PAGE, read))
+            .unwrap();
+        for i in 0..3 {
+            let base = BASE + i * PAGE;
+            state
+                .mmap_regions
+                .try_insert(base, MmapEntry::prot_none_file(PAGE))
+                .unwrap();
+            let file = FileMmapRegion::new(
+                Arc::new(Backing),
+                (i * PAGE) as u64,
+                PAGE,
+                false,
+                3 * PAGE as u64,
+                None,
+                false,
+            );
+            state.file_regions.try_insert(base, file).unwrap();
+        }
+        let mm = MmLock::new(state);
+        let mut rss = MprotectRss::default();
+        for i in 0..3 {
+            let base = BASE + i * PAGE;
+            claim_mprotect_entry(&mut mm.lock(), base, &mut rss);
+            let mut guard = mm.lock();
+            if i == 2 {
+                // Population failed before commit. Roll back just this claim.
+                guard
+                    .mmap_regions
+                    .get_mut(&base)
+                    .unwrap()
+                    .clear_pending_mprotect();
+                break;
+            }
+            let new_entry = MmapEntry::from_len_flags(PAGE, MMAP_REGION_FLAG_FILE | read);
+            rss.before_promotion(&mut guard, new_entry, false);
+            *guard.mmap_regions.get_mut(&base).unwrap() = new_entry;
+            if i == 0 {
+                guard.pt_charged_bytes = PAGE as u64;
+            }
+            assert_eq!(guard.hiwater_rss_kb, [4, 12][i]);
+        }
+        assert_eq!(rss.slow_samples, 1);
+        let mut guard = mm.lock();
+        assert!(guard
+            .mmap_regions
+            .get(&(BASE + 2 * PAGE))
+            .unwrap()
+            .is_prot_none());
+        assert_eq!(guard.hiwater_rss_kb, 12);
+        // A subsequent ordinary sample sees both successfully installed VMAs.
+        assert_eq!(guard.sample_hiwater_rss(), 16);
     }
 }
 
@@ -9773,6 +10035,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     // not a spec violation. Callers MUST NOT assume all-or-nothing atomicity
     // for multi-region mprotect operations.
     // ---------------------------------------------------------------
+    let mut rss = crate::process::MprotectRss::default();
     if !is_target_prot_none && !prot_none_regions.is_empty() {
         for &(region_base, region_len) in &prot_none_regions {
             // Step 1: Charge cgroup for the reservation being materialized.
@@ -9888,9 +10151,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     {
                         return Err(SyscallError::ENOMEM);
                     }
-                    if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
-                        slot.set_pending_mprotect();
-                    }
+                    claim_mprotect_entry(&mut mm, region_base, &mut rss);
                     PathAPlan::Eager {
                         file: Some(fr),
                         mm_peer_id: mm.peer_mm_id(),
@@ -9987,9 +10248,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     }
                     mm.mprotect_pending_bytes =
                         mm.mprotect_pending_bytes.saturating_add(region_len as u64);
-                    if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
-                        slot.set_pending_mprotect();
-                    }
+                    claim_mprotect_entry(&mut mm, region_base, &mut rss);
                     PathAPlan::Eager {
                         file: file_opt,
                         mm_peer_id: mm.peer_mm_id(),
@@ -10356,7 +10615,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         // next-phase #11: `region_base` is present (matched just
                         // above under this same lock hold), so replace in place —
                         // get_mut cannot allocate, keeping this commit infallible.
-                        let _ = mm.sample_hiwater_rss();
+                        rss.before_promotion(&mut mm, new_entry, demand_file);
                         if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                             *slot = new_entry;
                         }
@@ -10549,9 +10808,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             } else {
                                 PathBClaim::Private
                             };
-                            if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
-                                slot.set_pending_mprotect();
-                            }
+                            claim_mprotect_entry(&mut mm, region_base, &mut rss);
                             Some(claim)
                         }
                     }
@@ -10606,7 +10863,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     if removed_any {
                         mm::flush_current_as_range(VirtAddr::new(region_base as u64), region_len);
                     }
-                    commit_shared_anon_prot_none(&mut mm_arc.lock(), region_base);
+                    commit_shared_anon_prot_none(&mut mm_arc.lock(), region_base, &mut rss);
                     continue;
                 }
                 PathBClaim::SharedFile { sfp_info, is_mmio } => {
@@ -10647,7 +10904,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             match mm.mmap_regions.get(&region_base).copied() {
                                 Some(old) if old.is_pending_mprotect() => {
                                     let live_len = old.len();
-                                    let _ = mm.sample_hiwater_rss();
+                                    rss.before_demotion(&mut mm);
                                     if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                                         *slot = MmapEntry::prot_none_shared_file(live_len);
                                     }
@@ -10948,7 +11205,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         // next-phase #11: `region_base` is present (matched just
                         // above under this same lock hold), so replace in place —
                         // get_mut cannot allocate, keeping this commit infallible.
-                        let _ = mm.sample_hiwater_rss();
+                        rss.before_demotion(&mut mm);
                         if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                             *slot = if old.is_file() && old.is_shared() {
                                 MmapEntry::prot_none_shared_file(live_len)

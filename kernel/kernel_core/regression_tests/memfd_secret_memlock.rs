@@ -249,7 +249,7 @@ fn secretmem_rlimit_memlock_lifecycle_and_map_fixed_displacement() {
             .get_mut(&vma_base)
             .unwrap()
             .set_pending_mprotect();
-        commit_shared_anon_prot_none(&mut mm, vma_base);
+        commit_shared_anon_prot_none(&mut mm, vma_base, &mut Default::default());
         assert_eq!(mm.locked_vm_bytes, 0);
         assert_eq!(mm.secret_locked_vm_bytes(), 0x4000);
 
