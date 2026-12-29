@@ -24,6 +24,28 @@ pub fn armed_halt<T>(
     Some((generation, counters))
 }
 
+/// Use the same bounded polling loop to observe idle exits and kicked exits.
+/// PAUSE may hand control back to a virtual CPU monitor. A yield while timing
+/// either side of the comparison can skew the result. Keep the usual spin
+/// hints in the untimed readiness and handler waits.
+#[inline]
+pub fn observe_exit(
+    exited: impl Fn() -> bool,
+    ordered: impl Fn() -> u64,
+    clock: impl Fn() -> u64,
+    limit: u64,
+) -> Option<u64> {
+    let start = ordered();
+    loop {
+        if exited() {
+            return Some(ordered());
+        }
+        if clock().saturating_sub(start) > limit {
+            return None;
+        }
+    }
+}
+
 /// One attempt, recorded without formatting or allocating during the probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
@@ -78,6 +100,38 @@ pub fn measure(
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn wait_kick_probe_observes_exits_on_one_bounded_clock() {
+        let now = Cell::new(100);
+        let probes = Cell::new(0);
+        let exit_at = Cell::new(103);
+        let observe = || {
+            observe_exit(
+                || {
+                    probes.set(probes.get() + 1);
+                    now.get() >= exit_at.get()
+                },
+                || now.get(),
+                || {
+                    now.set(now.get() + 1);
+                    now.get()
+                },
+                3,
+            )
+        };
+        // The success timestamp is the first observed exit, even at the bound.
+        assert_eq!(observe(), Some(103));
+        assert_eq!(probes.get(), 4);
+        // Immediate exit needs no timeout clock sample.
+        assert_eq!(observe(), Some(103));
+        assert_eq!(probes.get(), 5);
+        // The deadline must not slide with each unsuccessful observation.
+        exit_at.set(108);
+        assert_eq!(observe(), None);
+        assert_eq!(now.get(), 107);
+        assert_eq!(probes.get(), 9);
+    }
 
     #[test]
     fn wait_kick_probe_requires_a_stable_armed_halt() {

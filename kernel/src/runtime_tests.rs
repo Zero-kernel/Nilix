@@ -2096,17 +2096,23 @@ impl WaitKickHaltedCpuTest {
         flush_wake_kicks();
         Self::wait_for("the other CPU did not halt", || kicks.is_halted(target))?;
 
+        let wait_exit = |generation| {
+            kernel_core::wait_kick::probe::observe_exit(
+                || kicks.halt_exits(target) > generation,
+                Self::timestamp,
+                kernel_core::time::read_tsc,
+                Self::WAIT_TSC,
+            )
+        };
+        let idle_exit = |generation| {
+            wait_exit(generation)
+                .ok_or_else(|| String::from("the other CPU's halt did not end within the wait"))
+        };
         // Its idle wake-ups: the longest gap between halt exits is the tick.
-        let mut exits = kicks.halt_exits(target);
-        let mut last = Self::wait_for("the other CPU's halt did not end", || {
-            kicks.halt_exits(target) > exits
-        })?;
+        let mut last = idle_exit(kicks.halt_exits(target))?;
         let mut tick = 0u64;
         for _ in 0..Self::INTERVALS {
-            exits = kicks.halt_exits(target);
-            let at = Self::wait_for("the other CPU's halt did not end", || {
-                kicks.halt_exits(target) > exits
-            })?;
+            let at = idle_exit(kicks.halt_exits(target))?;
             tick = tick.max(at.saturating_sub(last));
             last = at;
         }
@@ -2133,7 +2139,7 @@ impl WaitKickHaltedCpuTest {
                 Self::timestamp,
                 flush_wake_kicks,
                 exited,
-                || Self::wait_until(exited),
+                || wait_exit(exits),
                 || kicks.flush_kicks_from(this).wrapping_sub(before),
                 || Self::wait_until(|| cpu_ipi_counters(target).1 > handled).is_some(),
             );
