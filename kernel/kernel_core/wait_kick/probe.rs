@@ -1,6 +1,29 @@
 //! Sender-side timing for the halted-CPU runtime test. The callbacks let
 //! hosted tests control the order of observations without scheduling an AP.
 
+/// The AP reserves `halted` before it finishes preparing to halt. Require
+/// the same late idle announcement on both sides of the counter snapshot.
+/// A tick can also complete between the first reservation check and the
+/// first announcement, so bracket the entire observation with halt exits.
+#[inline]
+pub fn armed_halt<T>(
+    exits: impl Fn() -> u64,
+    halted: impl Fn() -> bool,
+    idle_sequence: impl Fn() -> Option<u64>,
+    snapshot: impl FnOnce() -> T,
+) -> Option<(u64, T)> {
+    let generation = exits();
+    if !halted() {
+        return None;
+    }
+    let idle = idle_sequence()?;
+    let counters = snapshot();
+    if !halted() || idle_sequence() != Some(idle) || exits() != generation {
+        return None;
+    }
+    Some((generation, counters))
+}
+
 /// One attempt, recorded without formatting or allocating during the probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
@@ -55,6 +78,52 @@ pub fn measure(
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn wait_kick_probe_requires_a_stable_armed_halt() {
+        let exits = Cell::new(7);
+        let halted = Cell::new(true);
+        let idle = Cell::new(None);
+        let observe = || armed_halt(|| exits.get(), || halted.get(), || idle.get(), || (3, 5));
+        // An early reservation alone cannot launch an attempt.
+        assert_eq!(observe(), None);
+        idle.set(Some(12));
+        halted.set(false);
+        assert_eq!(observe(), None);
+        halted.set(true);
+        assert_eq!(observe(), Some((7, (3, 5))));
+        for next in [None, Some(14)] {
+            idle.set(Some(12));
+            assert_eq!(
+                armed_halt(|| 7, || true, || idle.get(), || idle.set(next)),
+                None
+            );
+        }
+
+        // A tick after observing halted but before reading the idle bit can
+        // leave both idle reads looking stable in the *next* halt.
+        let raced = armed_halt(
+            || exits.get(),
+            || {
+                exits.set(8);
+                true
+            },
+            || Some(14),
+            || (3, 5),
+        );
+        assert_eq!(raced, None);
+        assert_eq!(observe(), Some((8, (3, 5))));
+    }
+
+    #[test]
+    fn wait_kick_probe_rejects_all_three_slow_tcg_wakes() {
+        let tick = 21_293_698;
+        for latency in [11_118_482, 28_334_915, 53_994_643] {
+            let sample = measure(|| 0, || {}, || false, || Some(latency), || 1, || true);
+            assert_eq!(sample, Sample::Latency(latency));
+            assert!(!sample.within_half_tick(tick));
+        }
+    }
 
     #[test]
     fn wait_kick_probe_excludes_accounting_and_handler_wait() {

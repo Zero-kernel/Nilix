@@ -1005,6 +1005,23 @@ pub fn cpu_enter_idle(cpu_id: usize, now_ms: u64) {
     slot.state.store(CPU_IDLE_BIT | encoded, Ordering::Release);
 }
 
+/// Observe the last pre-HLT idle announcement for a runtime probe. An IRQ
+/// can already be running while the idle bit is still set. As in the
+/// neighbour check, reject an IRQ or a change of idle episode during the read.
+/// This is an observation only, never a reason to skip a wakeup.
+#[inline]
+pub fn observed_idle_sequence(cpu_id: usize) -> Option<u64> {
+    let slot = state().cpu_slots.get(cpu_id)?;
+    let seq = slot.idle_seq.load(Ordering::Acquire);
+    if slot.state.load(Ordering::Acquire) & CPU_IDLE_BIT == 0
+        || cpu_local::is_cpu_in_irq(cpu_id)
+        || slot.idle_seq.load(Ordering::Acquire) != seq
+    {
+        return None;
+    }
+    Some(seq)
+}
+
 /// Clear `CPU_IDLE_BIT` once if a kernel-mode timer tick interrupts a CPU that
 /// was previously marked halted in `sti; hlt`.
 ///
@@ -1505,6 +1522,28 @@ mod tests {
         st.poll_cursor.store(0, Ordering::Release);
         st.next_poll_ms.store(0, Ordering::Release);
         TEST_POLL_SLOT_VISITS.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn observed_idle_sequence_tracks_arm_irq_tick_and_heartbeat() {
+        let _lock = WATCHDOG_TEST_LOCK.lock();
+        reset_watchdog_state_for_test();
+        let cpu = cpu_local::current_cpu_id();
+        assert_eq!(observed_idle_sequence(cpu_local::MAX_CPUS), None);
+        assert_eq!(observed_idle_sequence(cpu), None);
+        cpu_enter_idle(cpu, 42);
+        let first = observed_idle_sequence(cpu).unwrap();
+        cpu_local::current_cpu().irq_enter();
+        let in_irq = observed_idle_sequence(cpu);
+        cpu_local::current_cpu().irq_exit();
+        assert_eq!(in_irq, None);
+        cpu_exit_idle_on_tick(cpu, 42);
+        assert_eq!(observed_idle_sequence(cpu), None);
+        cpu_enter_idle(cpu, 42);
+        assert_ne!(observed_idle_sequence(cpu).unwrap(), first);
+        cpu_heartbeat(cpu, 42);
+        assert_eq!(observed_idle_sequence(cpu), None);
+        reset_watchdog_state_for_test();
     }
 
     #[test]

@@ -2066,11 +2066,11 @@ impl WaitKickHaltedCpuTest {
         at
     }
 
-    fn wait_until(mut done: impl FnMut() -> bool) -> Option<u64> {
+    fn wait_for_value<T>(mut observe: impl FnMut() -> Option<T>) -> Option<T> {
         let start = Self::timestamp();
         loop {
-            if done() {
-                return Some(Self::timestamp());
+            if let Some(value) = observe() {
+                return Some(value);
             }
             if kernel_core::time::read_tsc().saturating_sub(start) > Self::WAIT_TSC {
                 return None;
@@ -2079,13 +2079,17 @@ impl WaitKickHaltedCpuTest {
         }
     }
 
+    fn wait_until(mut done: impl FnMut() -> bool) -> Option<u64> {
+        Self::wait_for_value(|| done().then(Self::timestamp))
+    }
+
     fn wait_for(what: &str, done: impl FnMut() -> bool) -> Result<u64, String> {
         Self::wait_until(done).ok_or_else(|| alloc::format!("{} within the wait", what))
     }
 
     fn probe(this: usize, target: usize) -> Result<(), String> {
         use kernel_core::process::cpu_ipi_counters;
-        use kernel_core::wait_kick::probe::{measure, Sample};
+        use kernel_core::wait_kick::probe::{armed_halt, measure, Sample};
         use kernel_core::wait_kick::{flush_wake_kicks, kicks, note_ready_on};
         let kicks = kicks();
         // Kicks this CPU recorded during boot are not part of the probe.
@@ -2111,14 +2115,18 @@ impl WaitKickHaltedCpuTest {
         let mut attempted = 0;
         for sample in &mut samples {
             attempted += 1;
-            if Self::wait_until(|| kicks.is_halted(target)).is_none() {
+            // Only retry observations before publishing. Keep the exact exit
+            // generation that surrounded both the arm and the counter reads.
+            let Some((exits, (before, handled))) = Self::wait_for_value(|| {
+                armed_halt(
+                    || kicks.halt_exits(target),
+                    || kicks.is_halted(target),
+                    || trace::watchdog::observed_idle_sequence(target),
+                    || (kicks.flush_kicks_from(this), cpu_ipi_counters(target).1),
+                )
+            }) else {
                 break;
-            }
-            // With BSP interrupts masked and no tasks admitted, only this
-            // flush can advance the BSP's counter. Other CPUs are irrelevant.
-            let before = kicks.flush_kicks_from(this);
-            let handled = cpu_ipi_counters(target).1;
-            let exits = kicks.halt_exits(target);
+            };
             let exited = || kicks.halt_exits(target) > exits;
             note_ready_on(target);
             *sample = measure(
