@@ -11216,6 +11216,30 @@ fn status_pid_paths(
     Ok((tgids, tids))
 }
 
+/// A ptrace attachment belongs to one task. Resolve its generation and
+/// namespace membership together so a reused tracer PID cannot change the
+/// result. The tracee's PCB lock must already have been released.
+fn status_tracer_pid(identity: &ProcIdentity, tracer: Option<(usize, u64)>) -> usize {
+    let Some((pid, generation)) = tracer else {
+        return 0;
+    };
+    process::with_process_ref(pid, |task| {
+        let task = task.lock();
+        if task.generation != generation || !proc_task_visible(&task) {
+            return 0;
+        }
+        match &identity.viewer_ns {
+            Some(ns) => task
+                .pid_ns_chain
+                .iter()
+                .find(|membership| Arc::ptr_eq(&membership.ns, ns))
+                .map_or(0, |membership| membership.pid),
+            None => pid,
+        }
+    })
+    .unwrap_or(0)
+}
+
 /// Generate /proc/[pid]/status content from the bound task.
 fn generate_status(
     identity: &ProcIdentity,
@@ -11223,7 +11247,9 @@ fn generate_status(
 ) -> Result<AdmittedString, FsError> {
     // Snapshot the bound process Arc, never a raw PID relookup.
     struct StatusSnap {
-        name: AdmittedString,
+        name: process::ProcessNameSnapshot,
+        tracer: Option<(usize, u64)>,
+        fd_size: usize,
         umask: u16,
         state_char: char,
         state_name: &'static str,
@@ -11241,7 +11267,11 @@ fn generate_status(
         vm_rss_kb: u64,
     }
 
-    let snap = {
+    // GIDs follow the reader's user namespace independently of the proc
+    // mount's PID namespace. Take this lock before locking the target.
+    let reader_ns = process::current_pid()
+        .and_then(|pid| process::with_process_ref(pid, |p| Arc::clone(&p.lock().user_ns)));
+    let (snap, groups) = {
         let process = bound.lock();
         let (state_char, state_name) = match process.state {
             ProcessState::Zombie => ('Z', "zombie"),
@@ -11262,7 +11292,9 @@ fn generate_status(
                 ('S', "sleeping")
             }
         };
-        let creds = process.try_credentials_read().ok_or(FsError::Busy)?;
+        let target_ns = Arc::clone(&process.user_ns);
+        let credentials = process.shared_credentials();
+        let creds = credentials.try_read().ok_or(FsError::Busy)?;
         let seccomp_mode = if process.seccomp_state.has_filters() {
             2
         } else {
@@ -11272,9 +11304,12 @@ fn generate_status(
             let mm = process.mm.lock();
             mm.elf_charged_bytes.saturating_add(mm.vm_charged_bytes) / 1024
         };
-        StatusSnap {
-            name: AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
-                .map_err(|_| FsError::NoMem)?,
+        let snap = StatusSnap {
+            name: process::ProcessNameSnapshot::from_parts(&process.name, ""),
+            tracer: process
+                .tracer_pid
+                .map(|pid| (pid, process.tracer_generation)),
+            fd_size: process.fd_table_size(),
             umask: process.fs.umask(),
             state_char,
             state_name,
@@ -11290,7 +11325,23 @@ fn generate_status(
             no_new_privs: u8::from(process.seccomp_state.no_new_privs),
             seccomp_mode,
             vm_rss_kb,
+        };
+        drop(process);
+
+        // Preserve inherited groups' original mapping and one output entry
+        // per group, including those unmapped in the reader's namespace.
+        let mut groups = AdmittedVec::try_copy_from_slice(
+            HeapClass::Procfs,
+            creds.supplementary_groups.as_slice(),
+        )
+        .map_err(|_| FsError::NoMem)?;
+        for gid in groups.iter_mut() {
+            *gid = creds
+                .host_group(&target_ns, *gid)
+                .and_then(|host| reader_ns.as_ref()?.map_gid_to_ns(host))
+                .unwrap_or(65534);
         }
+        (snap, groups)
     };
     // G8: Tgid, PPid and Threads describe the task's thread group.
     let group = task_group_fields(identity, bound)?;
@@ -11307,9 +11358,36 @@ fn generate_status(
                  Tgid:\t{}\n\
                  Pid:\t{}\n\
                  PPid:\t{}\n\
+                 TracerPid:\t{}\n\
                  Uid:\t{}\t{}\t{}\t{}\n\
                  Gid:\t{}\t{}\t{}\t{}\n\
-                 NStgid:{tgids}\n\
+                 FDSize:\t{}\n\
+                 Groups:\t",
+            s.name.as_str(),
+            s.umask,
+            s.state_char,
+            s.state_name,
+            group.ns_tgid,
+            identity.display_pid,
+            group.ns_ppid,
+            status_tracer_pid(identity, s.tracer),
+            s.uid,
+            s.euid,
+            s.uid,
+            s.uid,
+            s.gid,
+            s.egid,
+            s.gid,
+            s.gid,
+            s.fd_size,
+        )
+        .map_err(|_| FsError::NoMem)?;
+        for gid in groups.iter() {
+            write!(&mut output, "{gid} ").map_err(|_| FsError::NoMem)?;
+        }
+        write!(
+            &mut output,
+            "\nNStgid:{tgids}\n\
                  NSpid:{tids}\n\
                  Threads:\t{}\n\
                  VmRSS:\t{:8} kB\n\
@@ -11320,21 +11398,6 @@ fn generate_status(
                  CapAmb:\t{:016x}\n\
                  NoNewPrivs:\t{}\n\
                  Seccomp:\t{}\n",
-            s.name,
-            s.umask,
-            s.state_char,
-            s.state_name,
-            group.ns_tgid,
-            identity.display_pid,
-            group.ns_ppid,
-            s.uid,
-            s.euid,
-            s.uid,
-            s.uid,
-            s.gid,
-            s.egid,
-            s.gid,
-            s.gid,
             group.threads,
             s.vm_rss_kb,
             s.cap_inh,
@@ -13086,9 +13149,31 @@ mod thread_listing_tests {
         assert_eq!(ancestor.read_at(0, &mut [0; 128]), Err(FsError::NotFound));
     }
 
-    #[test]
-    fn root_lists_leaders_and_task_dir_lists_members() {
-        let _serial = TEST_LOCK.lock();
+    struct ListingTasks {
+        tasks: [ProcessArc; 4],
+        saved_pid: Option<usize>,
+    }
+
+    impl Drop for ListingTasks {
+        fn drop(&mut self) {
+            process::set_current_pid(self.saved_pid);
+            for task in self.tasks.iter().rev() {
+                let (pid, chain) = {
+                    let mut pcb = task.lock();
+                    let chain = core::mem::replace(
+                        &mut pcb.pid_ns_chain,
+                        AdmittedVec::new(HeapClass::CoreProcess),
+                    );
+                    (pcb.pid, chain)
+                };
+                let removed = PROCESS_TABLE.lock()[pid].take();
+                kernel_core::detach_pid_chain(&chain, pid);
+                drop(removed);
+            }
+        }
+    }
+
+    fn listing_tasks() -> ListingTasks {
         let root_user_ns = user_namespace::root_user_namespace();
 
         // Four free consecutive slots: a leader, two threads of its group, and
@@ -13164,6 +13249,138 @@ mod thread_listing_tests {
             }
         }
 
+        ListingTasks {
+            tasks: [leader, thread, second, impostor],
+            saved_pid: process::current_pid(),
+        }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn status_reports_task_groups_fd_size_and_viewer_tracer_pid() {
+        use kernel_core::pid_namespace::assign_pid_chain_with_requested;
+        use user_namespace::{UidGidMapping, UserNamespace};
+
+        let _serial = TEST_LOCK.lock();
+        let fixture = listing_tasks();
+        let [leader, worker, second, tracer] = &fixture.tasks;
+        let pid_ns = kernel_core::PidNamespace::new_child(kernel_core::ROOT_PID_NAMESPACE.clone())
+            .expect("mounted PID namespace");
+        let attach = |task: &ProcessArc, local_pid| {
+            let pid = task.lock().pid;
+            let chain = assign_pid_chain_with_requested(pid_ns.clone(), pid, &[local_pid])
+                .expect("publish PID mapping");
+            task.lock().pid_ns_chain = chain;
+        };
+        attach(leader, 1);
+        attach(worker, 12);
+        attach(second, 13);
+        let (tracer_pid, tracer_generation) = {
+            let pcb = tracer.lock();
+            (pcb.pid, pcb.generation)
+        };
+        {
+            let mut pcb = worker.lock();
+            pcb.tracer_pid = Some(tracer_pid);
+            pcb.tracer_generation = tracer_generation;
+        }
+        let root_ns = user_namespace::root_user_namespace();
+        let reader_ns = UserNamespace::new_child(root_ns.clone()).unwrap();
+        reader_ns
+            .set_gid_map_from_parent(
+                alloc::vec![UidGidMapping {
+                    ns_id: 41,
+                    host_id: 7000,
+                    count: 2,
+                }],
+                &root_ns,
+                0,
+                true,
+                true,
+            )
+            .unwrap();
+        let creds = worker.lock().shared_credentials();
+        creds.hosted_mutate_credentials(|c| {
+            c.supplementary_groups
+                .try_extend_from_slice(&[7000, 7001, 7002, 7003])
+                .unwrap();
+        });
+        // The worker inherited its groups from the root user namespace.
+        creds
+            .hosted_inherit_dac_ids(&root_ns, creds.generation())
+            .unwrap();
+        let target_ns = UserNamespace::new_child(root_ns).unwrap();
+        worker.lock().user_ns = target_ns;
+        let leader_pid = leader.lock().pid;
+        process::set_current_pid(Some(leader_pid));
+        let fs = ProcFs::try_new_for_pid_ns(pid_ns.clone()).unwrap();
+        let leader_dir = fs.lookup(&fs.root_inode(), "1").unwrap();
+        let task_dir = fs.lookup(&leader_dir, "task").unwrap();
+        let worker_dir = fs.lookup(&task_dir, "12").unwrap();
+        let status = fs.lookup(&worker_dir, "status").unwrap();
+        let leader_status = read_all(&fs.lookup(&leader_dir, "status").unwrap());
+        assert!(
+            leader_status.contains("\nTracerPid:\t0\n"),
+            "{leader_status}"
+        );
+        assert!(
+            leader_status.contains("\nFDSize:\t128\nGroups:\t\n"),
+            "{leader_status}"
+        );
+
+        let hidden = read_all(&status);
+        assert!(hidden.contains("\nTracerPid:\t0\n"), "{hidden}");
+        assert!(
+            hidden.contains("\nGroups:\t7000 7001 7002 7003 \n"),
+            "{hidden}"
+        );
+        attach(tracer, 37);
+        leader.lock().user_ns = reader_ns;
+        // A sparse dup2-style publication does not grow the reservation bitmap.
+        let ramfs = crate::RamFs::try_new().unwrap();
+        let prepared = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(ramfs.clone());
+        let desc = ramfs
+            .root_inode()
+            .open(OpenFlags::new(OpenFlags::O_RDONLY), prepared)
+            .unwrap();
+        let installed = worker.lock().replace_fd_charged(901, desc);
+        assert!(matches!(installed, Ok(None)));
+        let visible = read_all(&status);
+        let direct = fs.lookup(&fs.root_inode(), "12").unwrap();
+        let direct_status = read_all(&fs.lookup(&direct, "status").unwrap());
+        let removed = worker.lock().remove_fd(901);
+        drop(removed);
+        assert_eq!(direct_status, visible);
+        assert!(visible.contains("\nTracerPid:\t37\n"), "{visible}");
+        assert!(
+            visible.contains("\nFDSize:\t960\nGroups:\t41 42 65534 65534 \n"),
+            "{visible}"
+        );
+        assert!(visible.contains("\nThreads:\t3\n"), "{visible}");
+
+        // Keep the expanded bitmap after cancelling the open. The stale
+        // attachment must not be attributed to a recycled tracer slot.
+        let fd = worker
+            .lock()
+            .reserve_fd_from_with_cloexec(160, false)
+            .unwrap();
+        assert!(worker.lock().cancel_fd_reservation(fd));
+        worker.lock().tracer_generation = tracer_generation.wrapping_add(1);
+        let stale = read_all(&status);
+        assert!(stale.contains("\nTracerPid:\t0\n"), "{stale}");
+        assert!(stale.contains("\nFDSize:\t640\n"), "{stale}");
+    }
+
+    #[test]
+    fn root_lists_leaders_and_task_dir_lists_members() {
+        let _serial = TEST_LOCK.lock();
+        let fixture = listing_tasks();
+        let [leader, thread, second, _] = &fixture.tasks;
+        let [leader_pid, thread_pid, second_pid, impostor_pid] =
+            fixture.tasks.each_ref().map(|task| task.lock().pid);
+        let group = Arc::clone(&leader.lock().thread_group);
         process::set_current_pid(Some(leader_pid));
         let fs = ProcFs::try_new().expect("procfs fixture");
         let root = fs.root_inode();
@@ -13369,17 +13586,6 @@ mod thread_listing_tests {
             p.state = ProcessState::Ready;
             p.stopped = false;
         }
-
-        process::set_current_pid(None);
-        drop((self_link, thread_self, up, tid_dir, via_thread, task_dir));
-        drop((leader_dir, thread_dir, root, fs));
-        let detached = {
-            let mut table = PROCESS_TABLE.lock();
-            [leader_pid, thread_pid, second_pid, impostor_pid].map(|pid| table[pid].take())
-        };
-        drop(detached);
-        drop(group);
-        drop((leader, thread, second, impostor));
     }
 
     #[test]
