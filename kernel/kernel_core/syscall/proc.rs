@@ -8878,13 +8878,27 @@ pub(super) fn sys_getsid(
     Ok(translate_id_for_caller(global_sid, &owning_ns))
 }
 
+/// A worker's job uses its thread-group leader's PID path, including a
+/// detached zombie's exit identity. A reused numeric TGID is not that leader.
+/// The caller holds PROCESS_TABLE and no PCB lock.
+fn with_job_leader<T>(
+    slot: Option<&ProcessArc>,
+    tgid: ProcessId,
+    group: &Arc<crate::process::ThreadGroup>,
+    read: impl FnOnce(&crate::process::Process) -> T,
+) -> Option<T> {
+    let leader = slot?.lock();
+    (leader.pid == tgid && leader.tgid == tgid && Arc::ptr_eq(&leader.thread_group, group))
+        .then(|| read(&leader))
+}
+
 /// sys_setsid - create a new session and process group (syscall 112, N2.5).
 ///
 /// Fails with `EPERM` if any live process already belongs to a process group
 /// whose PGID equals the caller's TGID (including the caller itself).
 pub(super) fn sys_setsid() -> SyscallResult {
     let caller = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (caller_tgid, owning_ns) = crate::process::with_process_ref(caller, |arc| {
+    let (caller_tgid, owning_ns, group) = crate::process::with_process_ref(caller, |arc| {
         let p = arc.lock();
         // Fast reject: if the caller itself is already a process group leader,
         // `setsid()` always returns `EPERM` without scanning `PROCESS_TABLE`.
@@ -8894,6 +8908,7 @@ pub(super) fn sys_setsid() -> SyscallResult {
         Ok((
             p.tgid,
             crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
+            Arc::clone(&p.thread_group),
         ))
     })
     .ok_or(SyscallError::ESRCH)??;
@@ -8913,18 +8928,19 @@ pub(super) fn sys_setsid() -> SyscallResult {
         let Some(caller_arc) = table.get(caller).and_then(Option::as_ref) else {
             return Err(SyscallError::ESRCH);
         };
-        // Capture the thread-group leader's PID-namespace identity (even if a
-        // non-leader worker thread invoked `setsid`), falling back to `caller`.
-        let leader_identity = if caller != caller_tgid {
-            match table.get(caller_tgid).and_then(Option::as_ref) {
-                Some(leader_arc) => leader_arc.lock().try_capture_pid_ns_identity()?,
-                None => crate::pid_namespace::PgidNsIdentity::empty(),
-            }
-        } else {
-            caller_arc.lock().try_capture_pid_ns_identity()?
-        };
+        let leader_identity = with_job_leader(
+            table.get(caller_tgid).and_then(Option::as_ref),
+            caller_tgid,
+            &group,
+            crate::process::Process::try_capture_pid_ns_identity,
+        )
+        .transpose()?
+        .unwrap_or_default();
         let caller_proc = caller_arc.lock();
         let tg = &caller_proc.thread_group;
+        if caller_proc.tgid != caller_tgid || !Arc::ptr_eq(tg, &group) {
+            return Err(SyscallError::ESRCH);
+        }
         tg.set_job_with_pgid_identity(
             crate::process::JobGroup::new_session(caller_tgid),
             leader_identity,
@@ -9039,20 +9055,17 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
         .as_ref()
         .filter(|ns| !ns.is_root())
         .and_then(|ns| {
-            crate::pid_namespace::pid_in_namespace(ns, target_tgid).or_else(|| {
-                // Only use `target_self_local` when target IS the thread-group
-                // leader; for a non-leader worker thread whose leader is already
-                // detached/zombie, read the leader PCB's preserved local TGID
-                // instead of the worker's local TID.
-                if target_pid == target_tgid {
-                    target_self_local
-                } else {
-                    table
-                        .get(target_tgid)
-                        .and_then(Option::as_ref)
-                        .and_then(|leader| leader.lock().wait_pid_in_namespace(ns))
-                }
-            })
+            if target_pid == target_tgid {
+                target_self_local
+            } else {
+                with_job_leader(
+                    table.get(target_tgid).and_then(Option::as_ref),
+                    target_tgid,
+                    &target_group,
+                    |leader| leader.wait_pid_in_namespace(ns),
+                )
+                .flatten()
+            }
         });
 
     let (current, current_identity) = target_group.job_and_pgid_ns_identity();
@@ -9169,14 +9182,14 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
             // group's ID is `target_tgid` (the thread-group leader), so capture
             // the leader's namespace identity only now that all validation
             // succeeded and a new group actually requires it.
-            let target_identity = if target_global != target_tgid {
-                match table.get(target_tgid).and_then(Option::as_ref) {
-                    Some(leader_arc) => leader_arc.lock().try_capture_pid_ns_identity()?,
-                    None => crate::pid_namespace::PgidNsIdentity::empty(),
-                }
-            } else {
-                target_arc.lock().try_capture_pid_ns_identity()?
-            };
+            let target_identity = with_job_leader(
+                table.get(target_tgid).and_then(Option::as_ref),
+                target_tgid,
+                &target_group,
+                crate::process::Process::try_capture_pid_ns_identity,
+            )
+            .transpose()?
+            .unwrap_or_default();
             (current.new_group(new_pgid), target_identity)
         }
     };
@@ -9420,6 +9433,31 @@ pub(super) fn sys_waitid(
 #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
 mod waitid_oracle_tests {
     use super::*;
+
+    #[test]
+    fn job_leader_path_rejects_recycled_tgid() {
+        use crate::process::{Process, ProcessNameSnapshot};
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let name = || ProcessNameSnapshot::from_parts("job-leader", "");
+        let leader = Process::try_new_pcb(740, 0, name(), 120).unwrap();
+        let replacement = Process::try_new_pcb(740, 0, name(), 120).unwrap();
+        let group = leader.lock().thread_group.clone();
+        let saved = crate::pid_namespace::ExitPidIdentity::capture([(0, 740), (42, 17)]);
+        {
+            let mut p = leader.lock();
+            p.state = ProcessState::Zombie;
+            p.set_exit_pid_identity_for_test(saved);
+        }
+        let capture = |slot| {
+            with_job_leader(slot, 740, &group, |p| {
+                p.try_capture_pid_ns_identity().unwrap().pid_in(42)
+            })
+        };
+        assert_eq!(capture(Some(&leader)), Some(Some(17)));
+        assert_eq!(capture(Some(&replacement)), None);
+        assert_eq!(capture(None), None);
+    }
 
     #[test]
     fn waitid_selectors_resolve_or_fail_closed() {
