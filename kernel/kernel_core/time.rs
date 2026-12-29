@@ -353,22 +353,31 @@ static LAST_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
 /// for `CLOCK_REALTIME` / `gettimeofday` (seeded from CMOS RTC at boot).
 static WALL_CLOCK_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 
-/// Serialize offset/revision snapshots for absolute realtime timerfds. Ordinary
-/// clock reads and IRQ handlers continue to use the lock-free offset alone.
-static WALL_CLOCK_REVISION: Mutex<u64> = Mutex::new(0);
-
+/// Ordinary clock reads and IRQ handlers use the lock-free offset alone.
+/// Timerfds also need the exact endpoints of the most recent clock step.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WallClockSnapshot {
     pub offset_ns: u64,
-    revision: u64,
+    pub revision: u64,
+    /// Later of the wall times immediately before and after publication.
+    pub reached_ns: u64,
 }
 
+static WALL_CLOCK_STATE: Mutex<WallClockSnapshot> = Mutex::new(WallClockSnapshot {
+    offset_ns: 0,
+    revision: 0,
+    reached_ns: 0,
+});
+
 pub(crate) fn wall_clock_snapshot() -> WallClockSnapshot {
-    let revision = WALL_CLOCK_REVISION.lock();
-    WallClockSnapshot {
-        offset_ns: wall_clock_offset_ns(),
-        revision: *revision,
-    }
+    *WALL_CLOCK_STATE.lock()
+}
+
+/// Pair the arm's monotonic sample with its wall projection. A clock step
+/// must not split the observation and charge time to the wrong offset.
+pub(crate) fn sample_wall_clock() -> (u64, WallClockSnapshot) {
+    let wall = WALL_CLOCK_STATE.lock();
+    (monotonic_ns(), *wall)
 }
 
 /// Earliest armed process timer (ITIMER_REAL or POSIX timer) expiry in
@@ -443,9 +452,7 @@ pub fn register_monotonic_ns_provider(provider: MonotonicNsProvider, resolution_
 /// from the boot-time CMOS RTC reading (UTC Unix epoch seconds).
 pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
     let epoch_ns = unix_secs.saturating_mul(1_000_000_000);
-    let mono = monotonic_ns();
-    let wall_off = epoch_ns.saturating_sub(mono);
-    publish_wall_clock(mono, wall_off);
+    let _ = publish_wall_clock(|mono| Ok(epoch_ns.saturating_sub(mono)));
 }
 
 /// Set the `CLOCK_REALTIME` wall-clock time to `target_ns` (nanoseconds
@@ -454,29 +461,34 @@ pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
 /// Rejects values strictly below current monotonic uptime (`Err(())`) so the
 /// unsigned `WALL_CLOCK_OFFSET_NS` never saturates to a wrong timestamp.
 pub fn set_wall_clock_ns(target_ns: u64) -> Result<(), ()> {
-    let mono = monotonic_ns();
-    let wall_off = target_ns.checked_sub(mono).ok_or(())?;
-    publish_wall_clock(mono, wall_off);
-    Ok(())
+    publish_wall_clock(|mono| target_ns.checked_sub(mono).ok_or(()))
 }
 
-fn publish_wall_clock(mono: u64, wall_off: u64) {
-    let changed = {
-        let mut revision = WALL_CLOCK_REVISION.lock();
-        let changed = wall_off != wall_clock_offset_ns();
+fn publish_wall_clock(offset_at: impl FnOnce(u64) -> Result<u64, ()>) -> Result<(), ()> {
+    let step = {
+        let mut wall = WALL_CLOCK_STATE.lock();
+        // Sample the boundary while publications are serialized. Using the
+        // walk's later monotonic time with the old offset invents elapsed time.
+        let mono = monotonic_ns();
+        let wall_off = offset_at(mono)?;
+        let changed = wall_off != wall.offset_ns;
         if changed {
+            *wall = WallClockSnapshot {
+                offset_ns: wall_off,
+                revision: wall.revision.wrapping_add(1),
+                reached_ns: mono.saturating_add(wall.offset_ns.max(wall_off)),
+            };
             WALL_CLOCK_OFFSET_NS.store(wall_off, Ordering::Release);
-            // Two concurrent steps can restore the original offset before the
-            // first timerfd is visited. Cancellation still observes a step.
-            *revision = revision.wrapping_add(1);
         }
         crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
-        changed
+        changed.then_some(*wall)
     };
-    // Never nest a timerfd lock or a wake callback under the clock writer.
-    if changed {
-        crate::event_fd::timerfd_clock_was_set();
+    // Each walk carries its own boundary even if a newer publication wins
+    // the race. No timerfd lock or wake callback nests under the clock writer.
+    if let Some(step) = step {
+        crate::event_fd::timerfd_clock_was_set(step);
     }
+    Ok(())
 }
 
 /// Current wall-clock offset (`realtime_ns - monotonic_ns`).

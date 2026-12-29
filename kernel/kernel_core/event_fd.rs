@@ -958,6 +958,8 @@ struct TimerFdInner {
     /// Every other arm uses host monotonic time, including relative realtime.
     expiry_ns: Option<u64>,
     realtime: Option<crate::time::WallClockSnapshot>,
+    /// Unlike the live projection, this revision is fixed until rearm.
+    armed_revision: u64,
     cancel_on_set: bool,
     canceled: bool,
     /// A racing lazy observation may rebase before the clock setter visits us.
@@ -978,17 +980,37 @@ impl TimerFdInner {
         self.expiry_ns.map(|exp| exp.saturating_sub(offset))
     }
 
-    fn observe_wall_clock(&mut self, wall: crate::time::WallClockSnapshot) {
-        if self.expiry_ns.is_some() && self.realtime.is_some_and(|prev| prev != wall) {
-            self.realtime = Some(wall);
-            if self.cancel_on_set {
-                self.canceled = true;
-                self.arm_seq = self.arm_seq.wrapping_add(1);
-                self.clock_wake = ClockWake::Readable;
-            } else if self.clock_wake == ClockWake::None {
-                self.clock_wake = ClockWake::RefreshTimeout;
-            }
+    /// Deadlines advance only forward in wall time. Replaying an older
+    /// boundary is therefore idempotent, even for out-of-order walks. Skip
+    /// events from before this arm, including a delayed walk after rearm.
+    fn account_step(&mut self, step: crate::time::WallClockSnapshot) -> bool {
+        if (step.revision.wrapping_sub(self.armed_revision) as i64) <= 0 {
+            return false;
         }
+        let unread = self.expirations;
+        let crossed = self.expire_at(step.reached_ns);
+        if self.cancel_on_set {
+            // Advance the phase but never resurrect ticks superseded by an
+            // ECANCELED that a racing reader may have consumed already.
+            self.expirations = unread;
+            return false;
+        }
+        crossed
+    }
+
+    fn observe_wall_clock(&mut self, wall: crate::time::WallClockSnapshot) -> bool {
+        if self.expiry_ns.is_none() || self.realtime.is_none_or(|prev| prev == wall) {
+            return false;
+        }
+        self.realtime = Some(wall);
+        if self.cancel_on_set {
+            self.canceled = true;
+            self.arm_seq = self.arm_seq.wrapping_add(1);
+            self.clock_wake = ClockWake::Readable;
+        } else if self.clock_wake == ClockWake::None {
+            self.clock_wake = ClockWake::RefreshTimeout;
+        }
+        self.account_step(wall) || self.canceled
     }
 
     /// Run in the deadline's own domain so a forward step past multiple periods
@@ -1019,11 +1041,11 @@ impl TimerFdInner {
     }
 
     fn advance(&mut self, now_mono: u64) -> bool {
-        if self.realtime.is_some() && self.expiry_ns.is_some() {
-            self.observe_wall_clock(crate::time::wall_clock_snapshot());
-        }
+        let crossed = self.realtime.is_some()
+            && self.expiry_ns.is_some()
+            && self.observe_wall_clock(crate::time::wall_clock_snapshot());
         let offset = self.realtime.map_or(0, |wall| wall.offset_ns);
-        let fired = self.expire_at(now_mono.saturating_add(offset));
+        let fired = self.expire_at(now_mono.saturating_add(offset)) || crossed;
         if fired && self.clock_wake == ClockWake::RefreshTimeout {
             self.clock_wake = ClockWake::Readable;
         }
@@ -1032,9 +1054,21 @@ impl TimerFdInner {
 
     /// Lazy readers may win the race with the clock-change walk. Publish a
     /// moved deadline even if the timer did not fire (notably a backward step).
-    fn refresh_deadline(&mut self, id: u64, now_mono: u64) -> bool {
+    fn refresh_deadline(
+        &mut self,
+        id: u64,
+        now_mono: u64,
+        step: Option<crate::time::WallClockSnapshot>,
+    ) -> bool {
         let old = self.expiry_mono_ns();
-        let fired = self.advance(now_mono);
+        let mut fired = self.advance(now_mono);
+        if let Some(step) = step {
+            if self.realtime != Some(step) {
+                // A newer step supplies the projection, but its two endpoints
+                // need not cover the earlier wall time reached by this walk.
+                fired |= self.account_step(step);
+            }
+        }
         let new = self.expiry_mono_ns();
         if old != new {
             sync_timerfd_deadline(id, new);
@@ -1173,15 +1207,18 @@ impl TimerFdInstance {
             }
             // One locked observation covers both the previous and new arms.
             // A setter publishing after this snapshot will visit the new arm.
-            let wall = (self.clockid == CLOCK_REALTIME && (abstime || g.realtime.is_some()))
-                .then(crate::time::wall_clock_snapshot);
-            if let Some(wall) = wall {
-                g.observe_wall_clock(wall);
-            }
-            let (now_mono, now_namespace) = namespace_sample.unwrap_or_else(|| {
-                let mono = crate::time::monotonic_ns();
-                (mono, mono)
-            });
+            let (wall, now_mono, now_namespace) =
+                if self.clockid == CLOCK_REALTIME && (abstime || g.realtime.is_some()) {
+                    let (mono, wall) = crate::time::sample_wall_clock();
+                    g.observe_wall_clock(wall);
+                    (Some(wall), mono, mono)
+                } else {
+                    let (mono, clock) = namespace_sample.unwrap_or_else(|| {
+                        let mono = crate::time::monotonic_ns();
+                        (mono, mono)
+                    });
+                    (None, mono, clock)
+                };
             let old_offset = g.realtime.map_or(0, |w| w.offset_ns);
             g.expire_at(now_mono.saturating_add(old_offset));
             let old_int = g.interval_ns;
@@ -1195,6 +1232,7 @@ impl TimerFdInstance {
             let report_cancel = g.canceled && cancel_on_set;
             *g = TimerFdInner {
                 realtime,
+                armed_revision: realtime.map_or(0, |wall| wall.revision),
                 cancel_on_set,
                 arm_seq: g.arm_seq.wrapping_add(1),
                 ..TimerFdInner::default()
@@ -1251,7 +1289,7 @@ impl TimerFdInstance {
                 return Err(SyscallError::EBADF);
             }
             let now_mono = crate::time::monotonic_ns();
-            let fired = g.refresh_deadline(self.id, now_mono);
+            let fired = g.refresh_deadline(self.id, now_mono, None);
             if fired {
                 g.clock_wake = ClockWake::None;
             }
@@ -1273,7 +1311,7 @@ impl TimerFdInstance {
             if g.closed {
                 (true, true, false)
             } else {
-                let fired = g.refresh_deadline(self.id, crate::time::monotonic_ns());
+                let fired = g.refresh_deadline(self.id, crate::time::monotonic_ns(), None);
                 (false, g.readable(), fired)
             }
         };
@@ -1322,7 +1360,7 @@ impl TimerFdInstance {
                     return Err(SyscallError::EBADF);
                 }
                 let now_mono = crate::time::monotonic_ns();
-                g.refresh_deadline(self.id, now_mono);
+                g.refresh_deadline(self.id, now_mono, None);
                 if core::mem::take(&mut g.canceled) {
                     // Cancellation takes precedence over accumulated ticks,
                     // and is consumed exactly once, without calling copyout.
@@ -1410,7 +1448,7 @@ pub fn get_timerfd(id: u64) -> Option<Arc<TimerFdInstance>> {
 /// Pin bounded batches without allocating or nesting the table and inner
 /// locks. Each timer samples the latest revision under its own lock, so a
 /// stale walk cannot rewind a newer arm or a concurrent clock change.
-pub(crate) fn timerfd_clock_was_set() {
+pub(crate) fn timerfd_clock_was_set(step: crate::time::WallClockSnapshot) {
     const CHUNK: usize = 32;
     let Some(last) = TIMERFD_TABLE.read().instances.keys().next_back().copied() else {
         return;
@@ -1438,7 +1476,7 @@ pub(crate) fn timerfd_clock_was_set() {
                 if g.closed || g.realtime.is_none() {
                     continue;
                 }
-                let fired = g.refresh_deadline(tfd.id, crate::time::monotonic_ns());
+                let fired = g.refresh_deadline(tfd.id, crate::time::monotonic_ns(), Some(step));
                 let wake = core::mem::take(&mut g.clock_wake);
                 // Moving a future deadline must not manufacture a new
                 // EPOLLET edge for an older, unread periodic expiration.
@@ -1730,6 +1768,7 @@ fn drain_unindexed_timerfds_fallback(now_mono: u64) {
                     if g.closed {
                         false
                     } else {
+                        let was_armed = g.expiry_ns.is_some();
                         let fired = g.advance(now_mono);
                         if fired {
                             g.clock_wake = ClockWake::None;
@@ -1742,7 +1781,9 @@ fn drain_unindexed_timerfds_fallback(now_mono: u64) {
                                 any_still_unindexed = true;
                                 fallback_min = fallback_min.min(exp);
                             }
-                        } else if fired {
+                        } else if was_armed {
+                            // A clock step can disarm a canceled one-shot
+                            // without delivering an ordinary expiration.
                             sync_timerfd_deadline(id, None);
                         }
                         fired
