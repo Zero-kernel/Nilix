@@ -6650,11 +6650,13 @@ impl PsiOverflowExtEntry {
 /// lifecycle boundary (`A23-M2 / B23-M2 / C23-M2 / A25-M2`).
 const PSI_OVERFLOW_EXT_HEADS_CAP: usize = MAX_INFLIGHT_PSI_PRODUCERS - PSI_OVERFLOW_MID_CHUNKS + 2;
 /// Static `.bss` storage headroom above `PSI_OVERFLOW_EXT_HEADS_CAP` so multi-cut
-/// exact partitioning (`C27-M1 / A28-M1 / B28-M1 / C28-M1`) never has to merge
-/// multiple excess evictions together: excess heads above `PSI_OVERFLOW_EXT_HEADS_CAP`
-/// are drained one-by-one into `mid_chunks` after releasing the ext lock.
+/// exact partitioning (`C27-M1 / A28-M1 / B28-M1 / C28-M1`) and deferred pending
+/// exact-event reconciliation (`A34-M1`) never exhaust storage before synthetic
+/// pending gaps resolve: up to `32` real gaps + `1` lifecycle cut + `4` pending
+/// exact events (`<= 38` reconciled heads) plus `4` transient single-event split
+/// headroom = `42` slots (`30 + 12`), drained `<= 4` heads per lock window.
 const PSI_OVERFLOW_EXT_HEADS_STORAGE: usize =
-    PSI_OVERFLOW_EXT_HEADS_CAP + PSI_SUMMARY_EXACT_CAP * 2;
+    PSI_OVERFLOW_EXT_HEADS_CAP + PSI_SUMMARY_EXACT_CAP * 3;
 
 struct PsiOverflowExtBuf {
     /// Chronologically ordered compressed summaries absorbing entries evicted
@@ -7782,31 +7784,46 @@ impl PsiOverflowState {
                         let mut excess =
                             [PsiOverflowSummary::zeroed_inactive(); PSI_SUMMARY_EXACT_CAP];
                         let mut excess_len = 0usize;
+                        let mut still_over_cap = false;
                         let mut done = false;
                         let mut lock_failed = false;
                         if let Some(mut g) = PSI_OVERFLOW_EXT_POOL[ext_idx as usize].buf.try_lock()
                         {
-                            if unit_ev_len > 0 {
+                            if (g.compressed_heads_len as usize) > PSI_OVERFLOW_EXT_HEADS_CAP {
+                                excess_len = g.drain_excess_compressed_heads_into(&mut excess);
+                                still_over_cap =
+                                    (g.compressed_heads_len as usize) > PSI_OVERFLOW_EXT_HEADS_CAP;
+                                done = !still_over_cap
+                                    && ((unit_ev_len > 0 && unit_ev_idx >= unit_ev_len)
+                                        || (unit_ev_len == 0 && !unit.active));
+                            } else if unit_ev_len > 0 {
                                 while unit_ev_idx < unit_ev_len {
-                                    // Protect remaining pending events in `unit_evs[(unit_ev_idx+1)..]`
-                                    // while inserting `unit_evs[unit_ev_idx]` so local neighbor merges
-                                    // never compress across a still-pending event (`A30-M1 / A33-M1`).
-                                    let eff_inflight = inflight.with_pending_exact(
-                                        &unit_evs[(unit_ev_idx + 1)..unit_ev_len],
-                                    );
+                                    // Protect ALL still-uninserted pending events in
+                                    // `unit_evs[unit_ev_idx..]` while popping older `g.entries`
+                                    // (`A30-M1 / A33-M1 / A34-M1`).
+                                    let pop_inflight = inflight
+                                        .with_pending_exact(&unit_evs[unit_ev_idx..unit_ev_len]);
                                     while g.len > 0 && g.entries[0].before(&unit_evs[unit_ev_idx]) {
                                         let Some(popped) = g.pop_head() else {
                                             break;
                                         };
-                                        if g.insert_compressed_entry(
+                                        let over_cap = g.insert_compressed_entry(
                                             popped,
                                             pending_lc_min_ts,
-                                            &eff_inflight,
+                                            &pop_inflight,
                                             base_full_total,
                                             trigger_mirrors,
-                                        ) {
+                                        );
+                                        if over_cap
+                                            && (pop_inflight.any_overflow_or_reserving
+                                                || (g.compressed_heads_len as usize)
+                                                    + PSI_SUMMARY_EXACT_CAP
+                                                    > PSI_OVERFLOW_EXT_HEADS_STORAGE)
+                                        {
                                             excess_len =
                                                 g.drain_excess_compressed_heads_into(&mut excess);
+                                            still_over_cap = (g.compressed_heads_len as usize)
+                                                > PSI_OVERFLOW_EXT_HEADS_CAP;
                                             break;
                                         }
                                     }
@@ -7815,19 +7832,55 @@ impl PsiOverflowState {
                                     }
                                     let cur_ev = unit_evs[unit_ev_idx];
                                     unit_ev_idx += 1;
-                                    if g.insert_compressed_entry(
+                                    // Protect remaining pending events in `unit_evs[unit_ev_idx..]`
+                                    // while inserting `cur_ev`, deferring eviction while non-overflow
+                                    // pending events remain so synthetic pending partitions resolve
+                                    // before any eviction into `mid_chunks` (`A30-M1 / A33-M1 / A34-M1`).
+                                    let eff_inflight = inflight
+                                        .with_pending_exact(&unit_evs[unit_ev_idx..unit_ev_len]);
+                                    let over_cap = g.insert_compressed_entry(
                                         cur_ev,
                                         pending_lc_min_ts,
                                         &eff_inflight,
                                         base_full_total,
                                         trigger_mirrors,
-                                    ) {
+                                    );
+                                    let has_more_pending = unit_ev_idx < unit_ev_len;
+                                    if over_cap
+                                        && (!has_more_pending
+                                            || eff_inflight.any_overflow_or_reserving
+                                            || (g.compressed_heads_len as usize)
+                                                + PSI_SUMMARY_EXACT_CAP
+                                                > PSI_OVERFLOW_EXT_HEADS_STORAGE)
+                                    {
                                         excess_len =
                                             g.drain_excess_compressed_heads_into(&mut excess);
+                                        still_over_cap = (g.compressed_heads_len as usize)
+                                            > PSI_OVERFLOW_EXT_HEADS_CAP;
                                         break;
                                     }
                                 }
-                                done = unit_ev_idx >= unit_ev_len;
+                                if unit_ev_idx >= unit_ev_len && excess_len == 0 {
+                                    if (g.compressed_heads_len as usize)
+                                        > PSI_OVERFLOW_EXT_HEADS_CAP
+                                    {
+                                        g.reconcile_compressed_heads(
+                                            pending_lc_min_ts,
+                                            inflight,
+                                            base_full_total,
+                                            trigger_mirrors,
+                                        );
+                                        if (g.compressed_heads_len as usize)
+                                            > PSI_OVERFLOW_EXT_HEADS_CAP
+                                        {
+                                            excess_len =
+                                                g.drain_excess_compressed_heads_into(&mut excess);
+                                            still_over_cap = (g.compressed_heads_len as usize)
+                                                > PSI_OVERFLOW_EXT_HEADS_CAP;
+                                        }
+                                    }
+                                }
+                                done = unit_ev_idx >= unit_ev_len && !still_over_cap;
                             } else {
                                 while g.len > 0 {
                                     let head = g.entries[0];
@@ -7851,6 +7904,8 @@ impl PsiOverflowState {
                                     ) {
                                         excess_len =
                                             g.drain_excess_compressed_heads_into(&mut excess);
+                                        still_over_cap = (g.compressed_heads_len as usize)
+                                            > PSI_OVERFLOW_EXT_HEADS_CAP;
                                         break;
                                     }
                                 }
@@ -7864,8 +7919,11 @@ impl PsiOverflowState {
                                     ) {
                                         excess_len =
                                             g.drain_excess_compressed_heads_into(&mut excess);
+                                        still_over_cap = (g.compressed_heads_len as usize)
+                                            > PSI_OVERFLOW_EXT_HEADS_CAP;
                                     }
-                                    done = true;
+                                    unit.active = false;
+                                    done = !still_over_cap;
                                 }
                             }
                         } else {
@@ -7971,13 +8029,20 @@ impl PsiOverflowState {
                                 false,
                             );
                         }
-                        if done {
+                        if done
+                            || (!still_over_cap && unit_ev_len > 0 && unit_ev_idx >= unit_ev_len)
+                        {
                             return;
                         }
                         // Any remaining pending events strictly follow `excess[excess_len - 1]`:
-                        // re-route each through `push_into_mid` so placement is revalidated
-                        // against the updated mid/ext boundary.
-                        if excess_len > 0 && unit_ev_len > 0 && unit_ev_idx < unit_ev_len {
+                        // once `g.compressed_heads_len <= PSI_OVERFLOW_EXT_HEADS_CAP`, re-route
+                        // each through `push_into_mid` so placement is revalidated against the
+                        // updated mid/ext boundary.
+                        if !still_over_cap
+                            && excess_len > 0
+                            && unit_ev_len > 0
+                            && unit_ev_idx < unit_ev_len
+                        {
                             while unit_ev_idx < unit_ev_len {
                                 let cur_ev = unit_evs[unit_ev_idx];
                                 unit_ev_idx += 1;
@@ -39571,34 +39636,15 @@ mod cgroup_limit_tests {
                     ov_r31.insert_summary_into_mid(u3_7_r31, lc_35_r31, &inf_32_r31, 0, None, true);
                     {
                         let g = PSI_OVERFLOW_EXT_POOL[ext_31 as usize].buf.lock();
-                        assert!(ov_r31.mid_len > 0);
-                        assert!(
-                            ov_r31.mid_chunks_last_seq() < g.compressed_heads[0].first_seq,
-                            "A31-M1/B31-M1/C31-M1: max(mid_chunks)={} must be < min(compressed_heads)={}",
-                            ov_r31.mid_chunks_last_seq(),
-                            g.compressed_heads[0].first_seq
-                        );
+                        // With reserved pending-event headroom (`A33-M1`) and deferred
+                        // pending-partition resolution (`A34-M1`), inserting `3` then `7`
+                        // resolves the synthetic pending split `[1,3,5]|[9,13]` back into
+                        // one compressed head `[1..13]` with ZERO unnecessary eviction!
+                        assert_eq!(ov_r31.mid_len, 0);
                         assert!(!ov_r31.mid_out_of_order());
                         assert_eq!(g.compressed_heads_len as usize, PSI_OVERFLOW_EXT_HEADS_CAP);
-                        // With reserved pending-event headroom (`A33-M1`), adding pending `7`
-                        // does NOT trigger spurious overflow: `[1, 3, 5]` drains into mid_chunks,
-                        // `7` routes to mid_chunks (`[1, 3, 5, 7]`), and `[9, 13]` stays in head 0.
-                        assert_eq!(g.compressed_heads[0].first_seq, 9);
+                        assert_eq!(g.compressed_heads[0].first_seq, 1);
                         assert_eq!(g.compressed_heads[0].last_seq, 13);
-                        let mut mid_seqs = [0u64; 8];
-                        let mut mid_seq_len = 0usize;
-                        for c in &ov_r31.mid_chunks[..(ov_r31.mid_len as usize)] {
-                            match c.detail {
-                                PsiSummaryDetail::Exact { len, seq, .. } => {
-                                    for i in 0..(len as usize) {
-                                        mid_seqs[mid_seq_len] = seq[i];
-                                        mid_seq_len += 1;
-                                    }
-                                }
-                                _ => panic!("A31-M1: expected exact mid_chunks"),
-                            }
-                        }
-                        assert_eq!(&mid_seqs[..mid_seq_len], &[1, 3, 5, 7]);
                     }
                     drop(ov_r31);
 
@@ -39662,15 +39708,33 @@ mod cgroup_limit_tests {
                         assert!(!ov_r31_ovf.mid_out_of_order());
                         assert_eq!(ov_r31_ovf.mid_chunks_last_seq(), 9);
                         assert_eq!(g.compressed_heads[0].first_seq, 13);
+                        assert_eq!(g.compressed_heads_len as usize, PSI_OVERFLOW_EXT_HEADS_CAP);
+                        // Verify all 5 events [1, 3, 5, 7, 9] were conserved in strict order (`B34-m1 / C34-m1`).
+                        let mut mid_seqs = [0u64; 8];
+                        let mut mid_seq_len = 0usize;
+                        for c in &ov_r31_ovf.mid_chunks[..(ov_r31_ovf.mid_len as usize)] {
+                            match c.detail {
+                                PsiSummaryDetail::Exact { len, seq, .. } => {
+                                    for i in 0..(len as usize) {
+                                        mid_seqs[mid_seq_len] = seq[i];
+                                        mid_seq_len += 1;
+                                    }
+                                }
+                                _ => panic!("A31-M1/B34-m1: expected exact mid_chunks"),
+                            }
+                        }
+                        assert_eq!(&mid_seqs[..mid_seq_len], &[1, 3, 5, 7, 9]);
                     }
                     drop(ov_r31_ovf);
 
-                    // (b12g) A32-M1 / B32-M1 / C32-M1: full 4-chunk `mid_chunks` (`[1..4]`,
-                    //        `[6..9]`, `[11..14]`, `[16..19]` AND compressed-tail variant
-                    //        `[1]`, `[11]`, `[21]`, `[31..35]`) with 30 ext heads and saturated
-                    //        32-entry snapshot + incoming `Exact([23, 27])` / `Exact([103, 107])`
-                    //        MUST interleave drained excess and pending events chronologically
-                    //        so `mid_chunks` NEVER compresses across the pending event (`!mid_out_of_order`)!
+                    // (b12g) A32-M1 / B32-M1 / C32-M1 / A33-M1 / A34-M1: full 4-chunk `mid_chunks`
+                    //        (`[1..4]`, `[6..9]`, `[11..14]`, `[16..19]` WITH lifecycle boundary at 20
+                    //        AND compressed-tail variant `[1]`, `[11]`, `[21]`, `[31..35]`) with 30
+                    //        ext heads and saturated 32-entry snapshot + incoming `Exact([23, 27])` /
+                    //        `Exact([103, 107])` MUST resolve synthetic pending partitions before
+                    //        committing any eviction (preserving ALL genuine gaps AND lifecycle
+                    //        boundary 20!), AND under genuine overflow MUST chronologically interleave
+                    //        drained excess and pending events (`!mid_out_of_order`)!
                     let t_r32a = t_r16 + 63_970_000_000;
                     let mut ov_r32a = PsiOverflowState::new();
                     let ext_32a = claim_psi_overflow_ext_slot().expect("ext slot for A32-M1");
@@ -39737,14 +39801,16 @@ mod cgroup_limit_tests {
                             None,
                         );
                     }
-                    ov_r32a.insert_summary_into_mid(u23_27, u64::MAX, &inf_32a, 0, None, true);
+                    let lc_20_r34 = t_r32a + 20_000_000;
+                    ov_r32a.insert_summary_into_mid(u23_27, lc_20_r34, &inf_32a, 0, None, true);
                     {
                         let g = PSI_OVERFLOW_EXT_POOL[ext_32a as usize].buf.lock();
                         assert!(
                             !ov_r32a.mid_out_of_order(),
-                            "A32-M1/C32-M1: chronological interleave must keep full mid_chunks strictly ordered"
+                            "A32-M1/A34-M1: deferred pending resolution must keep full mid_chunks strictly ordered"
                         );
-                        // A33-M1: reserved pending headroom preserves genuine gaps 5, 10, 15!
+                        // A33-M1 / A34-M1: ALL 4 mid_chunks (`[1..4], [6..9], [11..14], [16..19]`),
+                        // genuine gaps `5, 10, 15`, AND lifecycle boundary `20` stay 100% intact!
                         assert_eq!(ov_r32a.mid_len, 4);
                         assert_eq!(
                             (
@@ -39772,21 +39838,23 @@ mod cgroup_limit_tests {
                                 ov_r32a.mid_chunks[3].first_seq,
                                 ov_r32a.mid_chunks[3].last_seq
                             ),
-                            (16, 27)
+                            (16, 19)
                         );
                         assert!(
                             ov_r32a.mid_chunks[0].is_exact()
                                 && ov_r32a.mid_chunks[1].is_exact()
-                                && ov_r32a.mid_chunks[2].is_exact(),
-                            "A33-M1: genuine in-flight gaps 5, 10, 15 must NOT be merged"
+                                && ov_r32a.mid_chunks[2].is_exact()
+                                && ov_r32a.mid_chunks[3].is_exact(),
+                            "A34-M1: genuine gaps 5, 10, 15 and lifecycle boundary 20 must NOT be merged"
                         );
-                        assert_eq!(g.compressed_heads[0].first_seq, 29);
+                        assert_eq!(g.compressed_heads[0].first_seq, 21);
+                        assert_eq!(g.compressed_heads[0].last_seq, 33);
                         assert_eq!(g.compressed_heads_len as usize, PSI_OVERFLOW_EXT_HEADS_CAP);
                     }
                     drop(ov_r32a);
 
-                    // Compressed-tail full-mid variant (`B32-M1`): `[1]`, `[11]`, `[21]`,
-                    // compressed `[31..35]`, ext starting `[101, 105, 109, 113]`, incoming `[103, 107]`.
+                    // Compressed-tail full-mid variants (`B32-M1 / A34-M1`): non-overflow preserves
+                    // all 4 mid_chunks without eviction; genuine-overflow interleaves 107 before 109.
                     let t_r32b = t_r16 + 63_980_000_000;
                     let mut ov_r32b = PsiOverflowState::new();
                     let ext_32b = claim_psi_overflow_ext_slot().expect("ext slot for B32-M1");
@@ -39873,9 +39941,8 @@ mod cgroup_limit_tests {
                         let g = PSI_OVERFLOW_EXT_POOL[ext_32b as usize].buf.lock();
                         assert!(
                             !ov_r32b.mid_out_of_order(),
-                            "B32-M1: compressed-tail full mid_chunks must interleave 107 before 109 without out_of_order"
+                            "B32-M1/A34-M1: compressed-tail non-overflow must resolve pending 107 cleanly"
                         );
-                        // A33-M1: genuine gaps 10, 20, 30 must remain intact!
                         assert_eq!(ov_r32b.mid_len, 4);
                         assert_eq!(
                             (
@@ -39903,12 +39970,105 @@ mod cgroup_limit_tests {
                                 ov_r32b.mid_chunks[3].first_seq,
                                 ov_r32b.mid_chunks[3].last_seq
                             ),
-                            (31, 107)
+                            (31, 35)
                         );
-                        assert_eq!(g.compressed_heads[0].first_seq, 109);
+                        assert_eq!(g.compressed_heads[0].first_seq, 101);
+                        assert_eq!(g.compressed_heads[0].last_seq, 113);
                         assert_eq!(g.compressed_heads_len as usize, PSI_OVERFLOW_EXT_HEADS_CAP);
                     }
                     drop(ov_r32b);
+
+                    // Genuine-overflow compressed-tail full-mid interleave check (`B32-M1`):
+                    let t_r32c = t_r16 + 63_990_000_000;
+                    let mut ov_r32c = PsiOverflowState::new();
+                    let ext_32c = claim_psi_overflow_ext_slot().expect("ext slot for B32-ovf");
+                    ov_r32c.ext_slot = Some(ext_32c);
+                    for &s in &[1u64, 11, 21] {
+                        let mut c = PsiOverflowSummary::new();
+                        c.record_with_stalled_pid_with_mirrors(
+                            Some(pid_b as u64),
+                            (s & 1) == 0,
+                            false,
+                            true,
+                            s,
+                            t_r32c + s * 1_000_000,
+                            0,
+                            None,
+                        );
+                        ov_r32c.mid_chunks[ov_r32c.mid_len as usize] = c;
+                        ov_r32c.mid_len += 1;
+                    }
+                    let mut comp_tail_c = PsiOverflowSummary::new();
+                    for s in 31..=35u64 {
+                        comp_tail_c.record_with_stalled_pid_with_mirrors(
+                            Some(pid_b as u64),
+                            (s & 1) == 0,
+                            false,
+                            true,
+                            s,
+                            t_r32c + s * 1_000_000,
+                            0,
+                            None,
+                        );
+                    }
+                    ov_r32c.mid_chunks[3] = comp_tail_c;
+                    ov_r32c.mid_len = 4;
+                    {
+                        let mut g = PSI_OVERFLOW_EXT_POOL[ext_32c as usize].buf.lock();
+                        for k in 0..PSI_OVERFLOW_EXT_HEADS_CAP {
+                            let base = 101 + (k as u64) * 16;
+                            for j in 0..4u64 {
+                                let s = base + j * 4;
+                                let ev = PsiOverflowExtEntry::new(
+                                    s,
+                                    t_r32c + s * 1_000_000,
+                                    pid_b as u64,
+                                    (s & 1) == 0,
+                                    false,
+                                    true,
+                                );
+                                assert!(!g.insert_compressed_entry(
+                                    ev,
+                                    u64::MAX,
+                                    &inf_32b,
+                                    0,
+                                    None
+                                ));
+                            }
+                        }
+                    }
+                    let mut u103_107_c = PsiOverflowSummary::new();
+                    for &s in &[103u64, 107] {
+                        u103_107_c.record_with_stalled_pid_with_mirrors(
+                            Some(pid_b as u64),
+                            (s & 1) == 0,
+                            false,
+                            true,
+                            s,
+                            t_r32c + s * 1_000_000,
+                            0,
+                            None,
+                        );
+                    }
+                    ov_r32c.insert_summary_into_mid(
+                        u103_107_c,
+                        t_r32c + 135_000_000,
+                        &inf_ovf_r31,
+                        0,
+                        None,
+                        true,
+                    );
+                    {
+                        let g = PSI_OVERFLOW_EXT_POOL[ext_32c as usize].buf.lock();
+                        assert!(
+                            !ov_r32c.mid_out_of_order(),
+                            "B32-M1: compressed-tail genuine-overflow must interleave 107 before 109 without out_of_order"
+                        );
+                        assert_eq!(ov_r32c.mid_chunks_last_seq(), 109);
+                        assert_eq!(g.compressed_heads[0].first_seq, 113);
+                        assert_eq!(g.compressed_heads_len as usize, PSI_OVERFLOW_EXT_HEADS_CAP);
+                    }
+                    drop(ov_r32c);
 
                     // (b13) A26-M2 / B26-M1: changing snapshots that leave 30 compressed heads
                     //       with cleared historical gaps MUST reclaim cleared boundaries instead
