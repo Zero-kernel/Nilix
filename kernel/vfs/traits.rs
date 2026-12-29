@@ -9808,6 +9808,7 @@ mod durability_tests {
         let _ = kernel_core::cgroup::delete_cgroup(cg.id());
     }
 
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
     #[test]
     fn early_boot_multi_chunk_disk_file_read_without_current_pid() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
