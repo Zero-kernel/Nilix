@@ -219,6 +219,13 @@ pub trait FileSystem: Send + Sync {
         true
     }
 
+    /// Whether a single directory entry can be addressed under multiple name
+    /// spellings (such as case-insensitive or 8.3 short-name aliases on FAT32)
+    /// without supporting multiple hard links to the same inode.
+    fn uses_single_link_entry_aliases(&self) -> bool {
+        false
+    }
+
     /// Whether this filesystem stores extended attributes in the volatile
     /// in-memory VFS xattr store (`RamFs` / `TmpFs`). Persistent filesystems
     /// without on-disk xattr persistence return `false` (`EOPNOTSUPP`).

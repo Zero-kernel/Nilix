@@ -89,11 +89,109 @@ impl ExitPidIdentity {
         identity
     }
 
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub fn pid_in(&self, namespace_id: u64) -> Option<ProcessId> {
         self.entries[..self.len]
             .iter()
             .find(|entry| entry.0 == namespace_id)
             .map(|entry| entry.1)
+    }
+}
+
+/// Heap-admitted overflow storage for deeply nested (`depth >= 2`) PID
+/// namespace PGID identities. Sharing one `Arc` across forked/inherited
+/// members charges `HeapClass::CoreProcess` once and releases it automatically
+/// on final drop.
+#[derive(Debug)]
+struct AdmittedExitPidIdentity {
+    identity: ExitPidIdentity,
+    _charge: HeapCharge,
+}
+
+/// Compact preserved PGID identity for `ThreadGroup`.
+///
+/// Stores a single non-root nested PID namespace `(ns_id, local_pgid)` inline
+/// (24 bytes total, zero heap allocation for both root and depth-1 nested
+/// namespaces) and spills to a shared, `HeapClass::CoreProcess`-admitted
+/// `Arc<AdmittedExitPidIdentity>` only for multi-level nesting (depth >= 2).
+/// This preserves `wait4(-pgid)` / `waitid(P_PGID, pgid)` / `setpgid`
+/// resolution after group-leader exit and reap without bypassing heap admission.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PgidNsIdentity {
+    inline_ns_id: u64,
+    inline_pgid: u32,
+    extra: Option<Arc<AdmittedExitPidIdentity>>,
+}
+
+impl PgidNsIdentity {
+    pub const fn empty() -> Self {
+        Self {
+            inline_ns_id: 0,
+            inline_pgid: 0,
+            extra: None,
+        }
+    }
+
+    pub fn try_from_exit_identity(identity: ExitPidIdentity) -> Result<Self, AllocError> {
+        let mut non_root_count = 0usize;
+        let mut last_ns_id = 0u64;
+        let mut last_pgid = 0u32;
+        for &(ns_id, pid) in &identity.entries[..identity.len] {
+            if ns_id != 0 {
+                non_root_count += 1;
+                last_ns_id = ns_id;
+                last_pgid = pid as u32;
+            }
+        }
+        if non_root_count == 0 {
+            return Ok(Self::empty());
+        }
+        if non_root_count == 1 {
+            return Ok(Self {
+                inline_ns_id: last_ns_id,
+                inline_pgid: last_pgid,
+                extra: None,
+            });
+        }
+        let arc_bytes = arc_charge_bytes::<AdmittedExitPidIdentity>().map_err(|_| AllocError)?;
+        let arc_reservation =
+            try_reserve_heap(HeapClass::CoreProcess, arc_bytes).map_err(|_| AllocError)?;
+        let charge = arc_reservation.commit().map_err(|_| AllocError)?;
+        let extra = Arc::try_new(AdmittedExitPidIdentity {
+            identity,
+            _charge: charge,
+        })?;
+        Ok(Self {
+            inline_ns_id: last_ns_id,
+            inline_pgid: last_pgid,
+            extra: Some(extra),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn from_exit_identity(identity: ExitPidIdentity) -> Self {
+        Self::try_from_exit_identity(identity).expect("test PgidNsIdentity allocation")
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inline_ns_id == 0 && self.extra.is_none()
+    }
+
+    #[inline]
+    pub fn pid_in(&self, namespace_id: u64) -> Option<ProcessId> {
+        if namespace_id == 0 {
+            return None;
+        }
+        if self.inline_ns_id == namespace_id {
+            return Some(self.inline_pgid as ProcessId);
+        }
+        self.extra
+            .as_ref()
+            .and_then(|full| full.identity.pid_in(namespace_id))
     }
 }
 

@@ -19,3 +19,7 @@ klog = { path = "../klog" }
 
 [features]
 default = []
+
+# Keep the kernel allocator and LAPIC access out of hosted test binaries.
+[dev-dependencies]
+mm = { path = "../mm", features = ["host_harness"] }

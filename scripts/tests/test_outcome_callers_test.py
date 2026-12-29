@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 from scripts.tests import gate_log_test as gate_fixture
+from scripts.tests.kernel_trace_policy_test import SERIAL as STRICT_SERIAL
 from scripts.gates.stress import stress_protocol
 
 
@@ -178,6 +179,14 @@ class StressEvidenceTests(unittest.TestCase):
 
 @unittest.skipUnless(BASH, "bash is required for shell outcome tests")
 class OtherCallerOutcomeTests(unittest.TestCase):
+    DISK_PROBES = (
+        "R180-6 production JBD2 write path passed\n"
+        "EXT2-MUT production truncate path passed\n"
+        "EXT2-MUT production indirect path passed\n"
+        "EXT2-MUT production namespace path passed\n"
+        "KSA-019-BLOCK PASS sector_bytes=512 sector=126 capacity_sectors=128 restored=exact\n"
+    )
+
     def setUp(self):
         # Composition avoids rerunning inherited gate fixture test methods.
         self.fixture = gate_fixture.ShellTests()
@@ -201,6 +210,92 @@ class OtherCallerOutcomeTests(unittest.TestCase):
                 result = self.fixture.run_gate("perf_regression_test.sh", "")
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
 
+    def test_strict_disk_gate_requires_iommu_and_journal_evidence(self):
+        shutil.copyfile(
+            ROOT / "scripts" / "ci" / "strict_scope.txt",
+            self.fixture.work / "scripts" / "ci" / "strict_scope.txt",
+        )
+        disk = self.fixture.work / "attached disk.img"
+        disk.write_bytes(b"synthetic disk fixture")
+        base_env = {"ZERO_OS_STRICT_TESTS": "1", "KERNEL_TEST_DISK": self.fixture.shell_path(disk)}
+        probe_lines = self.DISK_PROBES.splitlines(keepends=True)
+        cases = [
+            ("complete_valid", True, self.DISK_PROBES, {}, 0),
+            ("missing_iommu", False, self.DISK_PROBES, {}, 1),
+            ("missing_all_probes", True, "", {}, 1),
+            (
+                "malformed_jbd2_suffix",
+                True,
+                self.DISK_PROBES.replace("write path passed", "write path passed=false"),
+                {},
+                1,
+            ),
+            (
+                "sector_out_of_bounds",
+                True,
+                self.DISK_PROBES.replace("sector=126", "sector=128"),
+                {},
+                1,
+            ),
+            (
+                "indented_klog_probes",
+                True,
+                self.DISK_PROBES.replace("R180-6", "    R180-6").replace("EXT2-MUT", "    EXT2-MUT"),
+                {},
+                0,
+            ),
+            (
+                "malformed_prefix_rejected",
+                True,
+                self.DISK_PROBES.replace("R180-6", "previous message] R180-6"),
+                {},
+                1,
+            ),
+            (
+                "embedded_cr_rejected",
+                True,
+                self.DISK_PROBES.replace("JBD2", "JB\rD2"),
+                {},
+                1,
+            ),
+            (
+                "crlf_sector_evidence",
+                True,
+                self.DISK_PROBES.replace("\n", "\r\n"),
+                {},
+                0,
+            ),
+            (
+                "logical_4096_sector",
+                True,
+                self.DISK_PROBES.replace("sector_bytes=512", "sector_bytes=4096"),
+                {"KERNEL_TEST_BLOCK_SIZE": "4096"},
+                0,
+            ),
+        ]
+        for idx in range(len(probe_lines)):
+            omitted = "".join(line for j, line in enumerate(probe_lines) if j != idx)
+            cases.append((f"missing_probe_{idx}", True, omitted, {}, 1))
+        for name, iommu, probes, extra_env, expected in cases:
+            with self.subTest(case=name), mock.patch.dict(os.environ, {**base_env, **extra_env}):
+                serial = (gate_fixture.IOMMU if iommu else "") + STRICT_SERIAL + probes
+                result = self.fixture.run_gate("kernel_test.sh", serial)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                args = (self.fixture.work / "qemu.arguments").read_text().splitlines()
+                self.assertIn("q35", args)
+                self.assertIn("intel-iommu,intremap=on", args)
+        for name, extra_env in (
+            ("incomplete_boot_preserves_rc_2", {}),
+            (
+                "incomplete_boot_preserves_rc_2_with_v3_and_cpu_id",
+                {"KERNEL_TEST_CPU_MODEL": "x86-64-v3", "KERNEL_TEST_REQUIRE_CPU_ID": "gsbase"},
+            ),
+        ):
+            with self.subTest(case=name), mock.patch.dict(os.environ, {**base_env, **extra_env}):
+                incomplete_serial = gate_fixture.IOMMU + STRICT_SERIAL.split("Process 1", 1)[0]
+                result = self.fixture.run_gate("kernel_test.sh", incomplete_serial)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+
     def test_final_caller_status_disambiguates_parser_json(self):
         disk = self.fixture.work / "attached disk.img"
         disk.write_bytes(b"synthetic disk fixture; no real disk is used")
@@ -212,13 +307,7 @@ class OtherCallerOutcomeTests(unittest.TestCase):
         for has_probe, expected in ((False, 1), (True, 0)):
             with self.subTest(has_probe=has_probe), mock.patch.dict(os.environ, environment):
                 before = set((self.fixture.work / "tmp").glob("*.counts.json"))
-                serial = gate_fixture.CLEAN
-                if has_probe:
-                    serial += "R180-6 production JBD2 write path passed\n"
-                    serial += "EXT2-MUT production truncate path passed\n"
-                    serial += "EXT2-MUT production indirect path passed\n"
-                    serial += "EXT2-MUT production namespace path passed\n"
-                    serial += "KSA-019-BLOCK PASS sector_bytes=512 sector=126 capacity_sectors=128 restored=exact\n"
+                serial = gate_fixture.CLEAN + (self.DISK_PROBES if has_probe else "")
                 result = self.fixture.run_gate("kernel_test.sh", serial)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 produced = set((self.fixture.work / "tmp").glob("*.counts.json")) - before
