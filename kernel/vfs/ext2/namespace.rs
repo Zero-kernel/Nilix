@@ -404,10 +404,10 @@ fn reap_one(_: usize) {
                         }
                         OrphanScan::PassDone(done_epoch) => {
                             if fs.orphan_retry_epoch.load(Ordering::Acquire) == done_epoch {
-                                fs.orphan_retry.store(false, Ordering::Release);
+                                fs.orphan_retry.store(false, Ordering::SeqCst);
                                 // Re-check after clearing so a concurrent
                                 // release between the load and store is never lost.
-                                if fs.orphan_retry_epoch.load(Ordering::Acquire) != done_epoch {
+                                if fs.orphan_retry_epoch.load(Ordering::SeqCst) != done_epoch {
                                     fs.orphan_retry.store(true, Ordering::Release);
                                     RELEASED.lock().record_overflow_mount(&fs);
                                 }
@@ -4016,8 +4016,8 @@ impl Ext2Fs {
 
     fn mark_orphan_retry(&self) {
         // lint-fetch-add: allow (monotonic epoch counter for orphan overflow sweeps)
-        self.orphan_retry_epoch.fetch_add(1, Ordering::AcqRel);
-        self.orphan_retry.store(true, Ordering::Release);
+        self.orphan_retry_epoch.fetch_add(1, Ordering::SeqCst);
+        self.orphan_retry.store(true, Ordering::SeqCst);
     }
 
     /// Find one orphan inode with zero live strong handles using only in-memory
