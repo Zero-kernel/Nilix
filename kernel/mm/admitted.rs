@@ -1659,6 +1659,166 @@ impl<K: Ord + fmt::Debug, V: fmt::Debug> fmt::Debug for AdmittedMap<K, V> {
     }
 }
 
+/// A copy-only admitted map that can defer a run of adjacent removals across
+/// lock releases. Each removal is visible immediately. Only the physical
+/// compaction is delayed, so an aborted batch never needs to restore keys.
+///
+/// The private backing remains sorted, including the retired slots. Readers
+/// skip the gap by index. Structural writers compact it first, so a concurrent
+/// insert into a vacated slot can never be erased by a later batch flush.
+/// Neither keys nor values can own resources requiring a delayed destructor.
+pub struct BatchedRemovalMap<K: Ord + Copy, V: Copy> {
+    inner: AdmittedMap<K, V>,
+    gap: core::ops::Range<usize>,
+}
+
+impl<K: Ord + Copy + fmt::Debug, V: Copy + fmt::Debug> fmt::Debug for BatchedRemovalMap<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl<K: Ord + Copy, V: Copy> From<AdmittedMap<K, V>> for BatchedRemovalMap<K, V> {
+    fn from(inner: AdmittedMap<K, V>) -> Self {
+        Self { inner, gap: 0..0 }
+    }
+}
+
+impl<K: Ord + Copy, V: Copy> BatchedRemovalMap<K, V> {
+    pub const fn new(class: HeapClass) -> Self {
+        Self {
+            inner: AdmittedMap::new(class),
+            gap: 0..0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len() - self.gap.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    pub fn charge_owner_key(&self) -> usize {
+        self.inner.charge_owner_key()
+    }
+
+    fn retired(&self, key: &K) -> bool {
+        let entries = self.inner.map.as_slice();
+        !self.gap.is_empty()
+            && entries[self.gap.start].0 <= *key
+            && *key <= entries[self.gap.end - 1].0
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> {
+        if self.retired(key) {
+            return None;
+        }
+        self.inner.get(key)
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if self.retired(key) {
+            return None;
+        }
+        self.inner.get_mut(key)
+    }
+
+    pub fn range<R: RangeBounds<K>>(&self, range: R) -> impl DoubleEndedIterator<Item = (&K, &V)> {
+        let (lo, hi) = self.inner.map.bounds_to_indices(&range);
+        let entries = self.inner.map.as_slice();
+        entries[lo..self.gap.start.clamp(lo, hi)]
+            .iter()
+            .chain(&entries[self.gap.end.clamp(lo, hi)..hi])
+            .map(|(k, v)| (k, v))
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
+        self.range(..)
+    }
+
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> {
+        self.iter().map(|(_, v)| v)
+    }
+
+    pub fn range_mut<R: RangeBounds<K>>(
+        &mut self,
+        range: R,
+    ) -> impl DoubleEndedIterator<Item = (&K, &mut V)> {
+        self.finish_removals();
+        self.inner.range_mut(range)
+    }
+
+    pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = (&K, &mut V)> {
+        self.range_mut(..)
+    }
+
+    /// Commit one removal. Extending the same run takes O(1) and moves no
+    /// entries. A different run closes the previous gap before starting one.
+    pub fn remove_in_batch(&mut self, key: &K) -> Option<V> {
+        if self.inner.map.as_slice().get(self.gap.end).map(|e| &e.0) != Some(key) {
+            self.finish_removals();
+            let index = self.inner.map.find(key).ok()?;
+            self.gap = index..index;
+        }
+        let value = self.inner.map.as_slice()[self.gap.end].1;
+        self.gap.end += 1;
+        if self.is_empty() {
+            self.clear();
+        }
+        Some(value)
+    }
+
+    /// Move the live suffix once, returning the number of entries shifted.
+    /// Safe after partial success, intervening writers, or an earlier flush.
+    pub fn finish_removals(&mut self) -> usize {
+        if self.gap.is_empty() {
+            return 0;
+        }
+        self.inner.map.compact_gap(core::mem::take(&mut self.gap))
+    }
+
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AdmittedAllocError> {
+        self.finish_removals();
+        self.inner.try_reserve(additional)
+    }
+
+    pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, AdmittedAllocError> {
+        self.finish_removals();
+        self.inner.try_insert(key, value)
+    }
+
+    pub fn insert_unique_reserved(&mut self, key: K, value: V) -> Result<(), (K, V)> {
+        self.finish_removals();
+        self.inner.insert_unique_reserved(key, value)
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        self.finish_removals();
+        self.inner.remove(key)
+    }
+
+    pub fn remove_retaining_capacity(&mut self, key: &K) -> Option<V> {
+        self.finish_removals();
+        self.inner.remove_retaining_capacity(key)
+    }
+
+    pub fn clear(&mut self) {
+        self.gap = 0..0;
+        self.inner.clear();
+    }
+
+    pub fn clear_retaining_capacity(&mut self) {
+        self.gap = 0..0;
+        self.inner.clear_retaining_capacity();
+    }
+}
+
 pub struct PreparedAdmittedSetCapacity<K: Ord> {
     prepared: PreparedAdmittedMapCapacity<K, ()>,
 }
@@ -2063,6 +2223,92 @@ mod tests {
             before,
             "empty-container reclamation must return every committed byte"
         );
+    }
+
+    #[test]
+    fn batched_removals_move_only_the_live_suffix_once() {
+        let _guard = crate::heap_admission::TEST_LEDGER_LOCK.lock();
+        crate::heap_admission::publish();
+        let before = crate::heap_admission::class_snapshot(HeapClass::CoreProcess);
+        for (prefix, count, suffix) in [(0, 1, 0), (3, 7, 0), (0, 32, 19), (5, 128, 37)] {
+            let mut map = BatchedRemovalMap::new(HeapClass::CoreProcess);
+            let n = prefix + count + suffix;
+            map.try_reserve(n).unwrap();
+            for i in 0..n {
+                map.insert_unique_reserved(i * 2, i * 3).unwrap();
+            }
+            let capacity = map.capacity();
+            let backing = map.inner.map.as_slice().as_ptr();
+            let end = prefix + count;
+            for i in prefix..end {
+                assert_eq!(map.remove_in_batch(&(2 * i)), Some(3 * i));
+                assert_eq!(map.len(), n - (i + 1 - prefix));
+                assert!(map.get(&(2 * i)).is_none());
+                assert!(map.get_mut(&(2 * prefix)).is_none());
+                assert_eq!(map.range(2 * prefix..=2 * i).count(), 0);
+                if !map.is_empty() {
+                    // The whole physical suffix stays in its original slots
+                    // until the last logical removal has committed.
+                    assert_eq!(map.inner.len(), n);
+                    assert_eq!(map.inner.map.as_slice().as_ptr(), backing);
+                    assert_eq!(map.gap, prefix..i + 1);
+                }
+            }
+            for i in end..n {
+                assert_eq!(map.inner.map.as_slice()[i], (2 * i, 3 * i));
+            }
+            assert_eq!(map.finish_removals(), suffix);
+            assert_eq!(map.finish_removals(), 0);
+            assert_eq!(map.len(), prefix + suffix);
+            if map.is_empty() {
+                assert_eq!(map.capacity(), 0);
+            } else {
+                assert_eq!(map.capacity(), capacity);
+                assert_eq!(map.inner.map.as_slice().as_ptr(), backing);
+                for (slot, i) in (0..prefix).chain(end..n).enumerate() {
+                    assert_eq!(map.inner.map.as_slice()[slot], (2 * i, 3 * i));
+                }
+            }
+        }
+        assert_eq!(
+            crate::heap_admission::class_snapshot(HeapClass::CoreProcess),
+            before
+        );
+    }
+
+    #[test]
+    fn batched_removals_hide_only_committed_keys_across_intervening_writes() {
+        let _guard = crate::heap_admission::TEST_LEDGER_LOCK.lock();
+        crate::heap_admission::publish();
+        let mut map = BatchedRemovalMap::new(HeapClass::CoreProcess);
+        for i in 1..=7 {
+            map.try_insert(i, i * 10).unwrap();
+        }
+        assert_eq!(map.remove_in_batch(&2), Some(20));
+        assert_eq!(map.remove_in_batch(&3), Some(30));
+        assert_eq!(map.range(..=3).next_back(), Some((&1, &10)));
+        assert_eq!(map.range(2..).next(), Some((&4, &40)));
+        assert_eq!(map.range(1..=5).count(), 3);
+        assert_eq!(
+            map.values().rev().copied().collect::<Vec<_>>(),
+            [70, 60, 50, 40, 10]
+        );
+        *map.get_mut(&4).unwrap() = 41;
+        assert_eq!(map.try_insert(2, 21), Ok(None));
+        assert_eq!(map.remove_in_batch(&4), Some(41));
+        assert_eq!(map.remove_in_batch(&6), Some(60));
+        assert_eq!(map.remove_in_batch(&6), None);
+        assert_eq!(map.finish_removals(), 0);
+        assert_eq!(map.values().copied().collect::<Vec<_>>(), [10, 21, 50, 70]);
+
+        // A reserved removal can still be rolled back without allocation.
+        assert_eq!(map.remove_in_batch(&5), Some(50));
+        let capacity = map.capacity();
+        assert_eq!(map.remove_retaining_capacity(&7), Some(70));
+        map.insert_unique_reserved(7, 70).unwrap();
+        assert_eq!(map.capacity(), capacity);
+        assert_eq!(map.finish_removals(), 0);
+        assert_eq!(map.values().copied().collect::<Vec<_>>(), [10, 21, 70]);
     }
 
     #[test]

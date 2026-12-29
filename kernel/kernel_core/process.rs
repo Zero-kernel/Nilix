@@ -4393,7 +4393,9 @@ pub struct MmState {
     /// Migrated from bare FallibleOrderedMap to AdmittedMap<HeapClass::CoreProcess>.
     /// The map now charges its backing Vec capacity (not len) to the per-process heap budget at
     /// construction and growth, and uncharges on Drop. This closes the VMA metadata admission gap.
-    pub mmap_regions: mm::AdmittedMap<usize, crate::syscall::MmapEntry>,
+    /// A multi-VMA munmap can defer compaction while publishing each committed
+    /// removal under this same MmLock.
+    pub mmap_regions: mm::admitted::BatchedRemovalMap<usize, crate::syscall::MmapEntry>,
 
     /// demand-paged shared-anonymous regions keyed by their VMA
     /// base.  The Arc is cloned into regular fork children and shared directly
@@ -6503,7 +6505,7 @@ impl MmState {
     pub fn new(next_mmap_addr: usize) -> Self {
         Self {
             // Initialize with CoreProcess HeapClass for admission control
-            mmap_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            mmap_regions: mm::admitted::BatchedRemovalMap::new(mm::HeapClass::CoreProcess),
             shared_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
@@ -16846,7 +16848,7 @@ fn try_recycle_reaped_pcb(
                 let mut mm = proc.mm.lock();
                 let mut retained_mmap = core::mem::replace(
                     &mut mm.mmap_regions,
-                    AdmittedMap::new(HeapClass::CoreProcess),
+                    mm::admitted::BatchedRemovalMap::new(HeapClass::CoreProcess),
                 );
                 retained_mmap.clear_retaining_capacity();
                 let mut fresh_mm = MmState::new(DEFAULT_MMAP_BASE);

@@ -7512,6 +7512,93 @@ pub(super) fn sys_munmap(
     sys_munmap_impl(addr, length, entry_proc, true, None)
 }
 
+/// Commit each sub-VMA at its normal point under Process -> MmLock. A sibling
+/// must see the hole immediately, even while page-table work for the next
+/// mapping is running without either lock.
+fn remove_munmap_region(mm: &mut crate::process::MmState, addr: usize, in_batch: bool) -> bool {
+    if in_batch {
+        mm.mmap_regions.remove_in_batch(&addr).is_some()
+    } else {
+        mm.mmap_regions.remove(&addr).is_some()
+    }
+}
+
+/// Stop at the first error and compact only the already-committed prefix.
+/// Intervening writers may have compacted it earlier under the same MmLock.
+fn unmap_sub_vmas(
+    mm: &crate::process::MmLock,
+    sub_vmas: &[(usize, usize)],
+    mut unmap: impl FnMut(usize, usize) -> SyscallResult,
+) -> SyscallResult {
+    let result = sub_vmas
+        .iter()
+        .try_for_each(|&(base, len)| unmap(base, len).map(|_| ()));
+    mm.lock().mmap_regions.finish_removals();
+    result.map(|()| 0)
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+#[test]
+fn munmap_batch_preserves_split_edges_and_stops_at_first_error() {
+    use crate::process::{MmLock, MmState};
+
+    mm::publish_heap_budgets();
+    let sub_vmas = [
+        (0x2000, PAGE_SIZE),
+        (0x3000, PAGE_SIZE),
+        (0x5000, PAGE_SIZE),
+    ];
+    for stop in 0..=sub_vmas.len() {
+        let mut mm = MmState::new(0x1000_0000);
+        let page = MmapEntry::prot_none(PAGE_SIZE);
+        let pair = MmapEntry::prot_none(2 * PAGE_SIZE);
+        for (base, entry) in [
+            (0x1000, pair),
+            (0x3000, page),
+            (0x5000, pair),
+            (0x8000, pair),
+        ] {
+            mm.mmap_regions.try_insert(base, entry).unwrap();
+        }
+        split_mmap_boundaries_with_sfps(&mut mm, 0x2000, 0x6000, true, None, &mut [None, None])
+            .unwrap();
+        let mm = MmLock::new(mm);
+        let mut visited = 0;
+        let result = unmap_sub_vmas(&mm, &sub_vmas, |base, len| {
+            let mut state = mm.lock();
+            assert_eq!((base, len), sub_vmas[visited]);
+            assert_eq!(state.mmap_regions.range(0x2000..base).count(), 0);
+            let slot = state.mmap_regions.get_mut(&base).unwrap();
+            assert_eq!(*slot, page);
+            *slot = page.with_pending_unmap();
+            visited += 1;
+            if visited - 1 == stop {
+                // Model the failed huge-page split before any leaf teardown.
+                *slot = page;
+                return Err(SyscallError::ENOMEM);
+            }
+            assert!(remove_munmap_region(&mut state, base, true));
+            Ok(0)
+        });
+        if stop < sub_vmas.len() {
+            assert_eq!(result, Err(SyscallError::ENOMEM));
+            assert_eq!(visited, stop + 1);
+        } else {
+            assert_eq!(result, Ok(0));
+            assert_eq!(visited, stop);
+        }
+        let mut state = mm.lock();
+        assert_eq!(state.mmap_regions.finish_removals(), 0);
+        assert_eq!(state.mmap_regions.len(), 6 - stop);
+        assert_eq!(state.mmap_regions.get(&0x1000), Some(&page));
+        assert_eq!(state.mmap_regions.get(&0x6000), Some(&page));
+        assert_eq!(state.mmap_regions.get(&0x8000), Some(&pair));
+        for (i, &(base, _)) in sub_vmas.iter().enumerate() {
+            assert_eq!(state.mmap_regions.get(&base), (i >= stop).then_some(&page));
+        }
+    }
+}
+
 fn sys_munmap_impl(
     addr: usize,
     length: usize,
@@ -7750,17 +7837,17 @@ fn sys_munmap_impl(
             drop(proc);
             drop(retired_split_sfps);
             drop(prepared_split_sfps);
-            for &(sub_base, sub_len) in sub_vmas.as_slice() {
+            let result = unmap_sub_vmas(&mm_arc, sub_vmas.as_slice(), |sub_base, sub_len| {
                 sys_munmap_impl(
                     sub_base,
                     sub_len,
                     Some(&process),
                     false,
                     Some(&mut multi_uffd_tx),
-                )?;
-            }
+                )
+            });
             drop(multi_uffd_tx);
-            return Ok(0);
+            return result;
         }
 
         // 检查该区域是否在 mmap 记录中（单次 BTreeMap 查找并就地标记 PENDING_UNMAP）
@@ -7817,7 +7904,7 @@ fn sys_munmap_impl(
                     None,
                 )?)
             };
-            let was_present = mm.mmap_regions.remove(&addr).is_some();
+            let was_present = remove_munmap_region(&mut mm, addr, !allow_multi);
             if was_present {
                 mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
                 mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
@@ -8013,7 +8100,7 @@ fn sys_munmap_impl(
                 let mut mm = mm_arc.lock();
                 let cgroup_id = proc.cgroup_id;
 
-                let was_present = mm.mmap_regions.remove(&addr).is_some();
+                let was_present = remove_munmap_region(&mut mm, addr, !allow_multi);
                 let retired_empty_uffd = if was_present {
                     mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
                     mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
@@ -8531,7 +8618,7 @@ fn sys_munmap_impl(
 
         // Under shared MmState the first remover wins; a racing CLONE_VM sibling
         // sees the entry gone (the shared Mutex serializes; no double-remove).
-        let was_present = mm.mmap_regions.remove(&addr).is_some();
+        let was_present = remove_munmap_region(&mut mm, addr, !allow_multi);
         let retired_empty_uffd = if was_present {
             mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
             mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));

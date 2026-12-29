@@ -2992,7 +2992,7 @@ where
     }
 }
 
-/// Trait for mmap_regions operations (supports both FallibleOrderedMap and AdmittedMap)
+/// Shared lookup for the production VMA map and the self-test map.
 pub(super) trait MmapRegions {
     fn range(
         &self,
@@ -3009,7 +3009,7 @@ impl MmapRegions for crate::fallible_map::FallibleOrderedMap<usize, MmapEntry> {
     }
 }
 
-impl MmapRegions for mm::AdmittedMap<usize, MmapEntry> {
+impl MmapRegions for mm::admitted::BatchedRemovalMap<usize, MmapEntry> {
     fn range(
         &self,
         range: impl core::ops::RangeBounds<usize>,

@@ -3607,7 +3607,7 @@ fn fork_prepare_child_state(
         {
             let mut map = core::mem::replace(
                 &mut child_mm_guard.mmap_regions,
-                mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+                mm::admitted::BatchedRemovalMap::new(mm::HeapClass::CoreProcess),
             );
             for (&base, len_with_flags) in parent_mm.mmap_regions.iter() {
                 let Some(child_entry) = map_child_entry(base, len_with_flags) else {
@@ -3625,7 +3625,7 @@ fn fork_prepare_child_state(
             reused
         } else if region_count == 0 {
             // Avoid the published-ledger precondition for a zero-sized map.
-            mm::AdmittedMap::new(mm::HeapClass::CoreProcess)
+            mm::admitted::BatchedRemovalMap::new(mm::HeapClass::CoreProcess)
         } else {
             let snapshot_bytes =
                 vec_charge_bytes::<(usize, crate::syscall::MmapEntry)>(region_count)
@@ -3647,7 +3647,7 @@ fn fork_prepare_child_state(
                 },
             ));
             match mm::AdmittedMap::from_sorted_vec_with_reservation(snap, reservation) {
-                Ok(map) => map,
+                Ok(map) => map.into(),
                 Err(error) => {
                     let (snap, reservation, _error) = error.into_parts();
                     // Release the backing reservation only after the
