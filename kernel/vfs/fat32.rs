@@ -3265,7 +3265,74 @@ impl Fat32Fs {
         write_u16_le(&mut raw, 24, mdate);
         write_u16_le(&mut raw, 26, (meta.first_cluster & 0xFFFF) as u16);
         write_u32_le(&mut raw, 28, if meta.is_dir { 0 } else { meta.size });
-        (true, self.write_bytes(off, &raw))
+        let mut write_submitted = false;
+        let res = {
+            let mut scratch = self.rmw_lock.lock();
+            write_raw_bytes_with_scratch_tracked(
+                self.dev.as_ref(),
+                self.geom.dev_sector_size,
+                self.geom.volume_bytes,
+                off,
+                &raw,
+                scratch.dev_sec.as_mut_slice(),
+                &mut write_submitted,
+            )
+        };
+        (write_submitted, res)
+    }
+
+    /// Centralize truncate directory-entry rollback when a metadata writeback or
+    /// subsequent cluster-free fails, keeping cached metadata aligned with disk
+    /// and recording `pending_reclaim_err` vs `mark_io_faulted()` accurately.
+    fn restore_truncate_dir_entry(
+        &self,
+        meta: &mut Fat32InodeMeta,
+        restore_size: u32,
+        restore_first_cluster: u32,
+        on_disk_first_cluster: u32,
+        prev_write_submitted: bool,
+    ) {
+        meta.size = restore_size;
+        meta.first_cluster = restore_first_cluster;
+        if !prev_write_submitted {
+            return;
+        }
+        let (restore_submitted, restore_res) = self.write_back_dir_entry_report_disk(meta);
+        if restore_res.is_err() {
+            if !restore_submitted && on_disk_first_cluster == 0 && restore_first_cluster != 0 {
+                // On-disk directory entry still records 0 while the chain head
+                // remains intact on FAT0; keep cache aligned with disk and block
+                // clean shutdown.
+                meta.first_cluster = 0;
+                self.pending_reclaim_err.store(true, Ordering::Release);
+            } else {
+                // Disk may hold stale/modified metadata that could not be
+                // restored cleanly; escalate fail-closed.
+                self.mark_io_faulted();
+            }
+        }
+    }
+
+    /// Restore a predecessor FAT link `prev -> next` during truncate rollback,
+    /// reconciling secondary FAT copies if FAT0 holds `next`, recording
+    /// `pending_reclaim_err` if `prev` remains EOC (tail known-intact orphaned),
+    /// or faulting closed on ambiguous/divergent mirror state.
+    fn restore_fat_link_or_record_fault(&self, prev: u32, next: u32) {
+        if self.write_fat_entry(prev, next).is_err() {
+            match self.read_fat_entry_noalloc(prev) {
+                Ok(v) if v == next => {
+                    if self.write_fat_mirrors_only(prev, next, false).is_err() {
+                        self.mark_io_faulted();
+                    }
+                }
+                Ok(v) if v >= FAT32_EOC_MIN => {
+                    self.pending_reclaim_err.store(true, Ordering::Release);
+                }
+                _ => {
+                    self.mark_io_faulted();
+                }
+            }
+        }
     }
 
     fn write_back_dir_entry(&self, meta: &mut Fat32InodeMeta) -> Result<(), FsError> {
@@ -3704,18 +3771,8 @@ impl Fat32Fs {
                         && self
                             .read_fat_entry(chain[idx - 1])
                             .is_ok_and(|v| v == chain[idx]);
-                    if !prev_still_linked
-                        && self.write_fat_entry(chain[idx - 1], chain[idx]).is_err()
-                    {
-                        match self.read_fat_entry_noalloc(chain[idx - 1]) {
-                            Ok(v) if v == chain[idx] => {}
-                            Ok(v) if v >= FAT32_EOC_MIN => {
-                                self.pending_reclaim_err.store(true, Ordering::Release);
-                            }
-                            _ => {
-                                self.mark_io_faulted();
-                            }
-                        }
+                    if !prev_still_linked {
+                        self.restore_fat_link_or_record_fault(chain[idx - 1], chain[idx]);
                     }
                     return Err(e);
                 }
@@ -3728,16 +3785,8 @@ impl Fat32Fs {
             ) {
                 ClusterFreeOutcome::FreedClean | ClusterFreeOutcome::FreedRepaired(_) => {}
                 ClusterFreeOutcome::Intact(e) => {
-                    if idx > 0 && self.write_fat_entry(chain[idx - 1], chain[idx]).is_err() {
-                        match self.read_fat_entry_noalloc(chain[idx - 1]) {
-                            Ok(v) if v == chain[idx] => {}
-                            Ok(v) if v >= FAT32_EOC_MIN => {
-                                self.pending_reclaim_err.store(true, Ordering::Release);
-                            }
-                            _ => {
-                                self.mark_io_faulted();
-                            }
-                        }
+                    if idx > 0 {
+                        self.restore_fat_link_or_record_fault(chain[idx - 1], chain[idx]);
                     }
                     return Err(e);
                 }
@@ -3820,10 +3869,13 @@ impl Fat32Fs {
                                 let (disk_touched, wb_res) =
                                     self.write_back_dir_entry_report_disk(meta);
                                 if let Err(e) = wb_res {
-                                    meta.size = old_size;
-                                    if disk_touched {
-                                        let _ = self.write_back_dir_entry(meta);
-                                    }
+                                    self.restore_truncate_dir_entry(
+                                        meta,
+                                        old_size,
+                                        first_cluster,
+                                        first_cluster,
+                                        disk_touched,
+                                    );
                                     return Err(e);
                                 }
                             }
@@ -3839,10 +3891,13 @@ impl Fat32Fs {
                             let (disk_touched, wb_res) =
                                 self.write_back_dir_entry_report_disk(meta);
                             if let Err(e) = wb_res {
-                                meta.first_cluster = first_cluster;
-                                if disk_touched {
-                                    let _ = self.write_back_dir_entry(meta);
-                                }
+                                self.restore_truncate_dir_entry(
+                                    meta,
+                                    0,
+                                    first_cluster,
+                                    first_cluster,
+                                    disk_touched,
+                                );
                                 return Err(e);
                             }
                         }
@@ -3856,20 +3911,13 @@ impl Fat32Fs {
                             | ClusterFreeOutcome::FreedRepaired(_) => return Ok(()),
                             ClusterFreeOutcome::Intact(e) => {
                                 if let Some(meta) = st.metas.get_mut(&ino) {
-                                    meta.first_cluster = first_cluster;
-                                    let (disk_touched, restore_res) =
-                                        self.write_back_dir_entry_report_disk(meta);
-                                    if restore_res.is_err() {
-                                        if !disk_touched {
-                                            // On-disk directory entry still records 0 while
-                                            // `chain[0]` remains intact on FAT0; keep cache
-                                            // aligned with disk and block clean shutdown.
-                                            meta.first_cluster = 0;
-                                            self.pending_reclaim_err.store(true, Ordering::Release);
-                                        } else {
-                                            self.mark_io_faulted();
-                                        }
-                                    }
+                                    self.restore_truncate_dir_entry(
+                                        meta,
+                                        0,
+                                        first_cluster,
+                                        0,
+                                        true,
+                                    );
                                 }
                                 return Err(e);
                             }
@@ -3897,10 +3945,13 @@ impl Fat32Fs {
                                 let (disk_touched, wb_res) =
                                     self.write_back_dir_entry_report_disk(meta);
                                 if let Err(e) = wb_res {
-                                    meta.size = old_size;
-                                    if disk_touched {
-                                        let _ = self.write_back_dir_entry(meta);
-                                    }
+                                    self.restore_truncate_dir_entry(
+                                        meta,
+                                        old_size,
+                                        first_cluster,
+                                        first_cluster,
+                                        disk_touched,
+                                    );
                                     return Err(e);
                                 }
                             }
@@ -4602,7 +4653,9 @@ impl FileSystem for Fat32Fs {
                 .write_bytes(c_off, &dot_slot)
                 .and_then(|_| self.write_bytes(c_off + 32, &dotdot_slot))
             {
-                let _ = self.free_chain(&mut st, c);
+                if self.free_chain(&mut st, c).is_err() {
+                    self.pending_reclaim_err.store(true, Ordering::Release);
+                }
                 return Err(e);
             }
             c
@@ -4623,8 +4676,8 @@ impl FileSystem for Fat32Fs {
         ) {
             Ok(s) => s,
             Err(e) => {
-                if first_cluster != 0 {
-                    let _ = self.free_chain(&mut st, first_cluster);
+                if first_cluster != 0 && self.free_chain(&mut st, first_cluster).is_err() {
+                    self.pending_reclaim_err.store(true, Ordering::Release);
                 }
                 return Err(e);
             }
@@ -4635,8 +4688,11 @@ impl FileSystem for Fat32Fs {
             Err(e) => {
                 // Reclaim newly allocated directory cluster ONLY when rollback
                 // confirmed no live directory entry references it (`!io_faulted`).
-                if first_cluster != 0 && !self.is_io_faulted() {
-                    let _ = self.free_chain(&mut st, first_cluster);
+                if first_cluster != 0
+                    && !self.is_io_faulted()
+                    && self.free_chain(&mut st, first_cluster).is_err()
+                {
+                    self.pending_reclaim_err.store(true, Ordering::Release);
                 }
                 return Err(e);
             }
@@ -8076,6 +8132,73 @@ pub(crate) mod tests {
                 fs_m.shutdown_sync(),
                 Err(FsError::Io),
                 "shutdown_sync must NOT report clean durability when FAT mirrors diverged"
+            );
+
+            // (d) Predecessor restoration mirror divergence during truncate
+            //     rollback (`trim_chain_tail_to_head_locked`) must fault closed
+            //     when FAT0 restores the link but FAT1 fails to reconcile.
+            let img_r = format_fat32_buffer(4096, 1);
+            let mem_r = MemBlockDevice::test_new("fat32-restore-mirror-mem", img_r);
+            let disk_r = Arc::try_new(FatReadWriteFaultDisk {
+                inner: mem_r,
+                read_only: AtomicBool::new(false),
+                fail_write_sector: AtomicU64::new(u64::MAX),
+                fail_write_once: AtomicBool::new(false),
+                fail_read_sector: AtomicU64::new(u64::MAX),
+                fail_read_after_write_fail: AtomicBool::new(false),
+                write_attempted: AtomicBool::new(false),
+                write_failed: AtomicBool::new(false),
+                read_failed: AtomicBool::new(false),
+            })
+            .unwrap();
+            let dev_r: Arc<dyn BlockDevice> = Arc::clone(&disk_r) as Arc<dyn BlockDevice>;
+            let lease_r = Arc::as_ptr(&dev_r) as *const () as usize;
+            let fs_r = Fat32Fs::mount_with_options(dev_r, lease_r, Fat32MountOptions::default())
+                .expect("mount restore mirror");
+            let root_r = fs_r.root_inode();
+            let fr = fs_r
+                .create(
+                    &root_r,
+                    "FR.TXT",
+                    FileMode::regular(0o644),
+                    &topo.setup(0, 0),
+                )
+                .unwrap();
+            let cs_r = fs_r.geom.cluster_size;
+            fr.write_at(0, &[0xABu8; 512]).unwrap();
+            fr.write_at(cs_r as u64, &[0xABu8; 512]).unwrap();
+            let fr_head = fs_r
+                .state
+                .lock()
+                .metas
+                .get(&fr.ino())
+                .unwrap()
+                .first_cluster;
+            let fr_chain = fs_r.collect_chain(fr_head).unwrap();
+            assert_eq!(fr_chain.len(), 2);
+            let fat1_prev_sec =
+                fs_r.geom.fat_entry_offset(1, fr_chain[0]).unwrap() / fs_r.geom.dev_sector_size;
+            // Write EOC to predecessor cleanly, then fault FAT1 during restoration
+            // of `fr_chain[0] -> fr_chain[1]`: FAT0 restores, FAT1 diverges -> must fault closed!
+            fs_r.write_fat_entry(fr_chain[0], FAT32_EOC_WRITE).unwrap();
+            disk_r
+                .fail_write_sector
+                .store(fat1_prev_sec, Ordering::Release);
+            fs_r.restore_fat_link_or_record_fault(fr_chain[0], fr_chain[1]);
+            disk_r.fail_write_sector.store(u64::MAX, Ordering::Release);
+            assert!(disk_r.write_failed.load(Ordering::Acquire));
+            assert_eq!(
+                fs_r.read_fat_entry_noalloc(fr_chain[0]).unwrap(),
+                fr_chain[1]
+            );
+            assert!(
+                fs_r.indeterminate_disk_fault.load(Ordering::Acquire),
+                "predecessor restoration with unresolved FAT1 mirror failure must fault closed"
+            );
+            assert_eq!(
+                fs_r.shutdown_sync(),
+                Err(FsError::Io),
+                "shutdown_sync must fail closed after predecessor restoration mirror divergence"
             );
         }
     }

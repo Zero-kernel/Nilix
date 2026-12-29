@@ -9661,13 +9661,20 @@ pub fn mark_cpu_net_rx_online(cpu: usize) {
     if cpu >= cpu_local::MAX_CPUS {
         return;
     }
-    // Set `reactivate_pending = true` BEFORE opportunistic draining so a
-    // single-online-CPU self-reactivation drain knows `cpu` is reactivating
-    // (not permanently offline) if an item generates a reply during drain.
-    let had_pending = with_softnet_lock(cpu, |backlog| {
+    // Return immediately when `cpu` is already online so redundant online
+    // notifications never leave a stale `reactivate_pending = true`.
+    // Otherwise set `reactivate_pending = true` BEFORE opportunistic draining
+    // so a single-online-CPU self-reactivation drain knows `cpu` is
+    // reactivating (not permanently offline) if an item generates a reply.
+    let Some(had_pending) = with_softnet_lock(cpu, |backlog| {
+        if !backlog.offline {
+            return None;
+        }
         backlog.reactivate_pending = true;
-        !backlog.is_empty()
-    });
+        Some(!backlog.is_empty())
+    }) else {
+        return;
+    };
     if had_pending {
         let _ = drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, true, false, true);
     }
@@ -23329,6 +23336,13 @@ mod tests {
                     OFFLINE_TEARDOWN_MASK.load(Ordering::Acquire) & (1u64 << local),
                     0,
                     "successful opportunistic reactivation must clear OFFLINE_TEARDOWN_MASK"
+                );
+                // Redundant `mark_cpu_net_rx_online` on an already-online CPU
+                // must be a strict no-op and never leave `reactivate_pending` set.
+                mark_cpu_net_rx_online(local);
+                assert!(
+                    !with_softnet_lock(local, |b| b.reactivate_pending),
+                    "redundant mark_cpu_net_rx_online on already-online CPU must leave reactivate_pending false"
                 );
                 rps_set_cpu_mask(1u64 << local);
                 let (chosen_after, steered_after) = rps_select_cpu_with_provenance(0x1234, local);
