@@ -541,6 +541,13 @@ impl ParsedDirEntry {
         fat_name_eq(&self.name, name)
             || (self.first_slot != self.short_slot && short_name_eq(&self.short_name, name))
     }
+
+    /// Both spellings reserve the same case-insensitive namespace. A mixed-case
+    /// LFN can itself look like a generated 8.3 alias.
+    fn reserves_short_name(&self, short: &[u8; 11]) -> bool {
+        self.short_name.eq_ignore_ascii_case(short)
+            || (self.first_slot != self.short_slot && short_name_eq(short, &self.name))
+    }
 }
 
 #[inline]
@@ -1073,24 +1080,39 @@ fn try_encode_pure_short_name(name: &str) -> Option<([u8; 11], u8)> {
     Some((short, nt_res))
 }
 
-/// Both names of a live entry reserve the same case-insensitive namespace.
-/// An existing mixed-case LFN can itself look like a generated 8.3 alias.
 fn short_name_in_use(
     short: &[u8; 11],
     existing: &[ParsedDirEntry],
     ignore_short_slots: &[usize],
 ) -> bool {
-    existing.iter().any(|e| {
-        !ignore_short_slots.contains(&e.short_slot)
-            && (e.short_name.eq_ignore_ascii_case(short)
-                || (e.first_slot != e.short_slot && short_name_eq(short, &e.name)))
-    })
+    existing
+        .iter()
+        .any(|e| !ignore_short_slots.contains(&e.short_slot) && e.reserves_short_name(short))
+}
+
+/// Extract a possible numeric tail from either spelling. Generated bases start
+/// with a nonempty, tilde-free prefix, leaving room for at most six digits.
+/// The caller verifies the complete candidate, including padding and extension.
+fn short_name_tail(spelling: &[u8]) -> Option<usize> {
+    let base = &spelling[..spelling.len().min(8)];
+    let tilde = base.iter().position(|&b| b == b'~')?;
+    if tilde == 0 {
+        return None;
+    }
+    let mut number = 0;
+    for &b in &base[tilde + 1..] {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        number = number * 10 + usize::from(b - b'0');
+    }
+    (number != 0).then_some(number)
 }
 
 /// Generate a collision-free 8.3 short name (`BASENA~N.EXT`) for an LFN entry.
-fn generate_unique_short_name(
+fn generate_unique_short_name<'a>(
     name: &str,
-    existing: &[ParsedDirEntry],
+    existing: impl ExactSizeIterator<Item = &'a ParsedDirEntry>,
     ignore_short_slots: &[usize],
 ) -> Result<[u8; 11], FsError> {
     let mut base_chars = [b' '; 8];
@@ -1127,7 +1149,7 @@ fn generate_unique_short_name(
         }
     }
 
-    for num in 1u32..=999_999 {
+    let candidate_for = |num: usize| {
         let mut digits = [0u8; 8];
         let mut dlen = 0usize;
         let mut n = num;
@@ -1145,9 +1167,49 @@ fn generate_unique_short_name(
             candidate[prefix_len + 1 + j] = digits[dlen - 1 - j];
         }
         candidate[8..8 + ext_len].copy_from_slice(&ext_chars[..ext_len]);
+        candidate
+    };
 
-        if !short_name_in_use(&candidate, existing, ignore_short_slots) {
-            return Ok(candidate);
+    // Each entry can reserve at most two tails. The first free number must
+    // therefore be within 2N + 1 unless the six-digit namespace is exhausted.
+    // Index by tail directly (bit zero unused), at most 125,000 bytes.
+    let limit = existing
+        .len()
+        .saturating_mul(2)
+        .saturating_add(1)
+        .min(999_999);
+    let bytes = limit / 8 + 1;
+    let mut inline = [0u8; 16];
+    let mut heap;
+    let used = if bytes <= inline.len() {
+        &mut inline[..bytes]
+    } else {
+        heap = alloc_zero_vec(bytes)?;
+        heap.as_mut_slice()
+    };
+
+    for entry in existing {
+        if ignore_short_slots.contains(&entry.short_slot) {
+            continue;
+        }
+        let short = short_name_tail(&entry.short_name);
+        let long = if entry.first_slot != entry.short_slot {
+            short_name_tail(entry.name.as_bytes())
+        } else {
+            None
+        };
+        for num in [short, long].into_iter().flatten() {
+            // Rebuild using this number's digit width. A different prefix,
+            // extension or noncanonical tail (e.g. ~01) cannot claim a bit.
+            if num <= limit && entry.reserves_short_name(&candidate_for(num)) {
+                used[num / 8] |= 1 << (num % 8);
+            }
+        }
+    }
+
+    for num in 1..=limit {
+        if used[num / 8] & (1 << (num % 8)) == 0 {
+            return Ok(candidate_for(num));
         }
     }
     Err(FsError::NoSpace)
@@ -1345,7 +1407,7 @@ fn build_dir_entry_slots_with_short(
 
     let short = match preserved_short {
         Some(short) => short,
-        None => generate_unique_short_name(name, existing, ignore_short_slots)?,
+        None => generate_unique_short_name(name, existing.iter(), ignore_short_slots)?,
     };
     let cksum = short_name_checksum(&short);
 
@@ -6371,6 +6433,96 @@ pub(crate) mod tests {
         let root = fs.root_inode();
         assert!(matches!(fs.lookup(&root, "anything"), Err(FsError::Io)));
         assert!(matches!(root.stat(), Err(FsError::Io)));
+    }
+
+    #[test]
+    fn short_name_tails_match_both_spellings_and_exclude_rename_slots() {
+        let entry = |short_slot, short_name, name: &str| ParsedDirEntry {
+            name: String::from(name),
+            short_name,
+            attr: ATTR_ARCHIVE,
+            first_cluster: 0,
+            size: 0,
+            first_slot: short_slot - 1,
+            short_slot,
+            atime: TimeSpec::new(0, 0),
+            mtime: TimeSpec::new(0, 0),
+            ctime: TimeSpec::new(0, 0),
+        };
+        let entries = [
+            entry(1, *b"a~2     txt", "A~1.TxT"),
+            entry(3, *b"A~3     TXT", "a~4.tXt"),
+            entry(5, *b"A~05    TXT", "A~5.bin"),
+            entry(7, *b"B~5     TXT", "A~5x.txt"),
+        ];
+        let generate = |n, ignore: &[usize]| {
+            generate_unique_short_name("A +.txt", entries[..n].iter(), ignore).unwrap()
+        };
+        // Two entries can fill four tails. Near misses do not reserve ~5.
+        assert_eq!(generate(2, &[]), *b"A~5     TXT");
+        assert_eq!(generate(4, &[]), *b"A~5     TXT");
+        assert_eq!(generate(4, &[3]), *b"A~3     TXT");
+        assert_eq!(generate(4, &[3, 1]), *b"A~1     TXT");
+    }
+
+    #[test]
+    fn short_name_generation_visits_each_entry_once_and_reuses_gaps() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        let dev = MemBlockDevice::test_new("fat32-aliases", format_fat32_buffer(2048, 1));
+        let fs = Fat32Fs::mount(dev).unwrap();
+        let root = fs.root_inode();
+        let (guard, _) = test_mutation_ctx();
+        let ctx = guard.setup(0, 0);
+        let mode = FileMode::regular(0o644);
+        for n in 1..=100 {
+            let name = alloc::format!("Shared family report {n}.txt");
+            fs.create(&root, &name, mode, &ctx).unwrap();
+        }
+        let entries = fs.scan_directory(fs.geom.root_cluster).unwrap();
+        assert_eq!(entries.len(), 100);
+        // The old candidate loop visited 54 and 5,049 entries respectively.
+        for (k, expected) in [(9, *b"SHARE~10TXT"), (99, *b"SHAR~100TXT")] {
+            let mut visits = 0;
+            let prefix = entries[..k].iter().inspect(|_| visits += 1);
+            let next = generate_unique_short_name("Shared report.txt", prefix, &[]).unwrap();
+            assert_eq!(visits, k);
+            assert_eq!(next, expected);
+            assert_eq!(entries[k].short_name, expected);
+        }
+
+        #[cfg(feature = "host_harness")]
+        {
+            crate::allocation_probe::fail_allocations_from(0);
+            let result = generate_unique_short_name("Shared report.txt", entries.iter(), &[]);
+            assert!(crate::allocation_probe::finish_failure());
+            assert_eq!(result, Err(FsError::NoMem));
+        }
+
+        let gap = fs.lookup(&root, "share~42.txt").unwrap();
+        fs.unlink(&root, "share~42.txt", gap.ino(), Some(false), &ctx)
+            .unwrap();
+        let replacement = fs
+            .create(&root, "Shared replacement.txt", mode, &ctx)
+            .unwrap();
+        assert_eq!(
+            fs.lookup(&root, "SHARE~42.TXT").unwrap().ino(),
+            replacement.ino()
+        );
+        fs.rename(
+            &root,
+            "Shared replacement.txt",
+            &root,
+            "Shared renamed.txt",
+            false,
+            replacement.ino(),
+            None,
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            fs.lookup(&root, "SHARE~42.TXT").unwrap().ino(),
+            replacement.ino()
+        );
     }
 
     #[test]
