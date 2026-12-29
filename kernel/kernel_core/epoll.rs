@@ -28,6 +28,9 @@
 //!   to skip epoll watch detachment with a single `Acquire` load when no epoll
 //!   instances exist.
 
+mod watch_set;
+
+use self::watch_set::{WatchId, WatchKey, WatchSet};
 use crate::resource_owner::{current_effective_host_principal, resolve_process_host_euid};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -613,7 +616,7 @@ struct EpollWatch {
     /// Monotonic watch ID unique within this `EpollInstance` (prevents stale
     /// update confusion if a sibling thread removes and re-adds the same key
     /// while a lock-free probe pass is in flight).
-    watch_id: u64,
+    watch_id: WatchId,
     /// Monotonic generation bumped on every `EPOLL_CTL_MOD` so an `EFAULT`
     /// rollback never overwrites a concurrent re-arm by a sibling thread.
     mod_gen: u64,
@@ -649,7 +652,7 @@ struct EpollInner {
     closed: bool,
     next_watch_id: u64,
     rr_cursor: usize,
-    watches: AdmittedVec<EpollWatch>,
+    watches: WatchSet,
 }
 
 impl EpollInner {
@@ -658,7 +661,7 @@ impl EpollInner {
             closed: false,
             next_watch_id: 1,
             rr_cursor: 0,
-            watches: AdmittedVec::new(HeapClass::SocketObject),
+            watches: WatchSet::new(),
         }
     }
 }
@@ -1201,7 +1204,7 @@ impl EpollInstance {
                 scan.error = Some(SyscallError::ENOMEM);
                 return (false, None, (0, 0), 0);
             }
-            for w in inner.watches.as_slice() {
+            for w in inner.watches.iter() {
                 let _ = items.try_push(ProbeItem {
                     wait_key: w.wait_key,
                     target: w.target.clone(),
@@ -1396,7 +1399,7 @@ impl EpollInstance {
             if n == 0 {
                 FastOrGeneral::Empty
             } else if n == 1 {
-                let w = &inner.watches.as_slice()[0];
+                let w = inner.watches.iter().next().expect("one watch");
                 if !w.oneshot_disabled
                     && (w.events & (EPOLLET | EPOLLONESHOT)) == 0
                     && w.last_ready_bits == 0
@@ -1515,7 +1518,7 @@ impl EpollInstance {
         F: FnOnce(&[ReadyEpollEvent]) -> Result<(), SyscallError>,
     {
         struct SnapItem {
-            watch_id: u64,
+            watch_id: WatchId,
             mod_gen: u64,
             wait_key: WaitKey,
             target: EpollTarget,
@@ -1530,7 +1533,7 @@ impl EpollInstance {
         #[derive(Clone, Copy)]
         struct ProbeResult {
             idx: usize,
-            watch_id: u64,
+            watch_id: WatchId,
             mod_gen: u64,
             pre_epoch: u64,
             console_in_epoch: u64,
@@ -1541,32 +1544,13 @@ impl EpollInstance {
 
         #[derive(Clone, Copy)]
         struct RollbackEntry {
-            idx_hint: usize,
-            watch_id: u64,
+            watch_id: WatchId,
             mod_gen: u64,
             claim_seq: u64,
             prev_oneshot_disabled: bool,
             prev_et_armed: bool,
             prev_et_epoch: u64,
             prev_last_ready: u32,
-        }
-
-        // Watches are pushed with strictly increasing `watch_id` and every
-        // removal preserves order, so `watches` stays sorted by `watch_id`:
-        // O(1) via `idx_hint` fast path, O(log n) binary search on shift (#442).
-        #[inline]
-        fn find_watch_by_id_hint_mut(
-            watches: &mut [EpollWatch],
-            watch_id: u64,
-            idx_hint: usize,
-        ) -> Option<(usize, &mut EpollWatch)> {
-            if idx_hint < watches.len() && watches[idx_hint].watch_id == watch_id {
-                return Some((idx_hint, &mut watches[idx_hint]));
-            }
-            let pos = watches
-                .binary_search_by_key(&watch_id, |w| w.watch_id)
-                .ok()?;
-            Some((pos, &mut watches[pos]))
         }
 
         const EPOLL_STACK_WATCHES: usize = 4;
@@ -1610,7 +1594,7 @@ impl EpollInstance {
             let snaps = if n <= EPOLL_STACK_WATCHES {
                 let mut items: [Option<SnapItem>; EPOLL_STACK_WATCHES] =
                     [const { None }; EPOLL_STACK_WATCHES];
-                for (i, w) in inner.watches.as_slice().iter().enumerate() {
+                for (i, w) in inner.watches.iter().enumerate() {
                     items[i] = Some(SnapItem {
                         watch_id: w.watch_id,
                         mod_gen: w.mod_gen,
@@ -1630,7 +1614,7 @@ impl EpollInstance {
                 snaps
                     .try_reserve_exact(n)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                for w in inner.watches.as_slice() {
+                for w in inner.watches.iter() {
                     snaps
                         .try_push(SnapItem {
                             watch_id: w.watch_id,
@@ -1714,7 +1698,7 @@ impl EpollInstance {
         }
         let zero_probe = ProbeResult {
             idx: 0,
-            watch_id: 0,
+            watch_id: WatchId::default(),
             mod_gen: 0,
             pre_epoch: 0,
             console_in_epoch: 0,
@@ -1902,8 +1886,7 @@ impl EpollInstance {
         // concurrent `epoll_wait` threads can never double-deliver `EPOLLONESHOT`
         // or the same `EPOLLET` edge. Save prior state for rollback on `EFAULT`.
         let zero_rb = RollbackEntry {
-            idx_hint: 0,
-            watch_id: 0,
+            watch_id: WatchId::default(),
             mod_gen: 0,
             claim_seq: 0,
             prev_oneshot_disabled: false,
@@ -1949,9 +1932,7 @@ impl EpollInstance {
                     continue;
                 }
 
-                let Some((live_idx, w)) =
-                    find_watch_by_id_hint_mut(inner.watches.as_mut_slice(), p.watch_id, p.idx)
-                else {
+                let Some(w) = inner.watches.get_mut(p.watch_id) else {
                     continue;
                 };
 
@@ -2053,7 +2034,6 @@ impl EpollInstance {
                 w.et_claim_seq = w.et_claim_seq.wrapping_add(1);
                 let claim_seq = w.et_claim_seq;
                 let rb = RollbackEntry {
-                    idx_hint: live_idx,
                     watch_id: w.watch_id,
                     mod_gen: w.mod_gen,
                     claim_seq,
@@ -2137,11 +2117,7 @@ impl EpollInstance {
                 let mut inner = self.inner.lock();
                 if !inner.closed {
                     for rb in rb_slice {
-                        if let Some((_, w)) = find_watch_by_id_hint_mut(
-                            inner.watches.as_mut_slice(),
-                            rb.watch_id,
-                            rb.idx_hint,
-                        ) {
+                        if let Some(w) = inner.watches.get_mut(rb.watch_id) {
                             if w.mod_gen == rb.mod_gen && w.et_claim_seq == rb.claim_seq {
                                 w.oneshot_disabled = rb.prev_oneshot_disabled;
                                 w.et_armed = rb.prev_et_armed;
@@ -2553,7 +2529,7 @@ pub fn close_epoll_instance(id: u64) {
     // `epoll_ctl_add` / `epoll_ctl_del` / `detach`. Drop `drained_watches`
     // strictly AFTER releasing `EPOLL_GRAPH_LOCK` (to avoid dropping
     // `Arc<IoUringState>` under `EPOLL_GRAPH_LOCK`).
-    let drained_watches: Option<AdmittedVec<EpollWatch>>;
+    let drained_watches: Option<WatchSet>;
     let ep = {
         let _graph_guard = EPOLL_GRAPH_LOCK.lock();
         let Some(ep) = ({
@@ -2584,15 +2560,11 @@ pub fn close_epoll_instance(id: u64) {
         let drained = {
             let mut inner = ep.inner.lock();
             inner.closed = true;
-            core::mem::replace(
-                &mut inner.watches,
-                AdmittedVec::new(HeapClass::SocketObject),
-            )
+            core::mem::replace(&mut inner.watches, WatchSet::new())
         };
         if !drained.is_empty() {
             TOTAL_EPOLL_WATCHES.fetch_sub(drained.len(), Ordering::AcqRel);
             let uring_removed = drained
-                .as_slice()
                 .iter()
                 .filter(|w| matches!(w.wait_key, WaitKey::IoUring(_)))
                 .count();
@@ -2602,7 +2574,7 @@ pub fn close_epoll_instance(id: u64) {
         }
 
         // Unsubscribe all wait-key entries strictly outside ep.inner lock.
-        for w in drained.as_slice() {
+        for w in drained.iter() {
             let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
             wait_key::unsubscribe_epoll(w.wait_key, id, exclusive);
             if let Some(extra_key) = w.target.secondary_wait_key(w.events) {
@@ -2993,7 +2965,6 @@ fn check_nested_epoll_acyclic_and_depth(
             let inner = cur_ep.inner.lock();
             inner
                 .watches
-                .as_slice()
                 .iter()
                 .filter(|w| matches!(w.target, EpollTarget::Epoll { .. }))
                 .count()
@@ -3008,7 +2979,7 @@ fn check_nested_epoll_acyclic_and_depth(
             .try_reserve(nested_count)
             .map_err(|_| SyscallError::ENOMEM)?;
         let inner = cur_ep.inner.lock();
-        for w in inner.watches.as_slice() {
+        for w in inner.watches.iter() {
             if let EpollTarget::Epoll { epoll_id: sub_id } = w.target {
                 if let Ok(v) = id_slice.binary_search(&sub_id) {
                     if edges.push_reserved((u as u16, v as u16)).is_err() {
@@ -3131,7 +3102,7 @@ pub(crate) fn collect_epoll_graph_neighbors(
     };
     let inner = ep.inner.lock();
     let mut n = 0usize;
-    for w in inner.watches.as_slice() {
+    for w in inner.watches.iter() {
         let edge = match w.target {
             EpollTarget::Epoll { epoll_id: child } => Some(WaitKey::Epoll(child)),
             _ => match w.wait_key {
@@ -3191,7 +3162,6 @@ fn collect_epoll_ancestors_with_mult_locked(
                     } else {
                         inner
                             .watches
-                            .as_slice()
                             .iter()
                             .filter(|w| w.wait_key == cur_key)
                             .count()
@@ -3316,7 +3286,7 @@ fn dec_dedup_ancestors_zero_alloc_fallback(
                     0u32
                 } else {
                     let mut sum = 0u32;
-                    for w in inner.watches.as_slice() {
+                    for w in inner.watches.iter() {
                         if let EpollTarget::Epoll { epoll_id: child_id } = w.target {
                             #[cfg(test)]
                             // lint-fetch-add: allow (test-only edge-lookup counter)
@@ -3568,13 +3538,12 @@ fn dec_dedup_for_removed_watch_locked(ep: &Arc<EpollInstance>, wait_key: WaitKey
 /// `inner` at a time and never acquires `EPOLL_TABLE` while holding `inner`).
 ///
 /// Exact complexity:
-/// `O(S log S + V_sub + W_sub + W_perf * log S + E_sub * log V + (E_sub / 32) * log W_max)`
+/// `O(S log S + V_sub + W_sub + W_perf * log S + E_sub * log V)`
 /// where `S` is `child_sources.len()`, `V_sub` / `E_sub` are unique reachable
 /// epoll vertices and nested edges, `W_sub` is total watches across `V_sub`,
-/// `W_perf` is perf watches across `V_sub`, and `W_max` is max watches on one
-/// epoll instance. Every reachable epoll node is visited AT MOST ONCE and each
-/// watch entry is examined AT MOST ONCE via `partition_point` over the
-/// strictly ascending `watch_id` slice (zero quadratic prefix rescanning).
+/// `W_perf` is perf watches across `V_sub`. A full batch resumes after a
+/// nested watch, which cannot be removed while `EPOLL_GRAPH_LOCK` is held.
+/// No earlier watches are rescanned, even if unrelated slots are reused.
 fn resolve_subtree_perf_terminal_notifs(
     child_ep: &Arc<EpollInstance>,
     child_sources: &mut [((u8, u64), u32, u64)],
@@ -3611,7 +3580,7 @@ fn resolve_subtree_perf_terminal_notifs(
         // lint-fetch-add: allow (test-only visited-node counter)
         DEDUP_ADD_SUBTREE_VISITS.fetch_add(1, Ordering::Relaxed);
 
-        let mut last_watch_id: u64 = 0;
+        let mut last_watch_id = None;
         loop {
             let mut child_ids = [0u64; 32];
             let mut child_cnt = 0usize;
@@ -3621,17 +3590,11 @@ fn resolve_subtree_perf_terminal_notifs(
                 if inner.closed {
                     break;
                 }
-                let slice = inner.watches.as_slice();
-                let start = if last_watch_id == 0 {
-                    0
-                } else {
-                    slice.partition_point(|w| w.watch_id <= last_watch_id)
-                };
-                for (rel_idx, w) in slice[start..].iter().enumerate() {
+                for w in inner.watches.iter_after(last_watch_id) {
                     #[cfg(test)]
                     // lint-fetch-add: allow (test-only total watch scan counter)
                     DEDUP_ADD_SUBTREE_WATCH_SCANS.fetch_add(1, Ordering::Relaxed);
-                    last_watch_id = w.watch_id;
+                    last_watch_id = Some(w.watch_id);
                     if let WaitKey::PerfEvent(event_id) = w.wait_key {
                         if let Ok(pos) =
                             child_sources.binary_search_by_key(&(perf_tag, event_id), |e| e.0)
@@ -3658,7 +3621,7 @@ fn resolve_subtree_perf_terminal_notifs(
                         child_ids[child_cnt] = cid;
                         child_cnt += 1;
                         if child_cnt == child_ids.len() {
-                            more = start + rel_idx + 1 < slice.len();
+                            more = true;
                             break;
                         }
                     }
@@ -3913,20 +3876,9 @@ pub fn epoll_ctl_add(
         let mut inner = ep.inner.lock();
         if inner.closed {
             Err(SyscallError::EBADF)
-        } else if inner.watches.as_slice().iter().any(|w| {
-            w.fd == fd
-                && w.wait_key == wait_key
-                && w.target.is_write_end() == target.is_write_end()
-                && w.target.evdev_client_id() == target.evdev_client_id()
-        }) {
-            Err(SyscallError::EEXIST)
-        } else if inner.watches.len() >= runtime_epoll_max_watches() {
-            Err(SyscallError::ENOSPC)
         } else {
-            let watch_id = inner.next_watch_id;
-            inner.next_watch_id = inner.next_watch_id.wrapping_add(1).max(1);
             let watch = EpollWatch {
-                watch_id,
+                watch_id: WatchId::new(inner.next_watch_id),
                 mod_gen: 0,
                 fd,
                 wait_key,
@@ -3942,8 +3894,9 @@ pub fn epoll_ctl_add(
                 admitted_already_retired,
                 et_claim_seq: 0,
             };
-            match inner.watches.try_push(watch) {
+            match inner.watches.try_insert(watch, runtime_epoll_max_watches()) {
                 Ok(()) => {
+                    inner.next_watch_id = inner.next_watch_id.wrapping_add(1).max(1);
                     // lint-fetch-add: allow (bounded active epoll watch count)
                     TOTAL_EPOLL_WATCHES.fetch_add(1, Ordering::AcqRel);
                     if is_uring_target {
@@ -3973,9 +3926,9 @@ pub fn epoll_ctl_add(
                     }
                     Ok(())
                 }
-                Err((_, returned)) => {
+                Err((err, returned)) => {
                     dropped_watch = Some(returned);
-                    Err(SyscallError::ENOMEM)
+                    Err(err)
                 }
             }
         }
@@ -4060,11 +4013,11 @@ pub fn epoll_ctl_mod_for_target(
                 }
                 return Err(SyscallError::EBADF);
             }
-            let Some(watch) = inner.watches.as_mut_slice().iter_mut().find(|w| {
-                w.fd == fd
-                    && w.wait_key == wait_key
-                    && w.target.is_write_end() == write_end
-                    && w.target.evdev_client_id() == evdev_client_id
+            let Some(watch) = inner.watches.find_mut(WatchKey {
+                fd,
+                wait_key,
+                write_end,
+                evdev_client_id,
             }) else {
                 if let Some(sec_key) = pre_subscribed {
                     drop(inner);
@@ -4151,15 +4104,15 @@ pub fn epoll_ctl_del_for_target(
             if inner.closed {
                 return Err(SyscallError::EBADF);
             }
-            let Some(pos) = inner.watches.as_slice().iter().position(|w| {
-                w.fd == fd
-                    && w.wait_key == wait_key
-                    && w.target.is_write_end() == write_end
-                    && w.target.evdev_client_id() == evdev_client_id
-            }) else {
-                return Err(SyscallError::ENOENT);
-            };
-            inner.watches.remove(pos).expect("valid pos")
+            inner
+                .watches
+                .remove(WatchKey {
+                    fd,
+                    wait_key,
+                    write_end,
+                    evdev_client_id,
+                })
+                .ok_or(SyscallError::ENOENT)?
         };
         TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
         if matches!(removed.wait_key, WaitKey::IoUring(_)) {
@@ -4188,43 +4141,21 @@ fn detach_matching_watches_in_instance(
     mut predicate: impl FnMut(&EpollWatch) -> bool,
 ) {
     const DRAIN_BATCH: usize = 32;
+    let mut keep_cursor = None;
     loop {
         let mut drained: [Option<EpollWatch>; DRAIN_BATCH] = [const { None }; DRAIN_BATCH];
-        let mut matched = 0usize;
-        let mut more = false;
+        let matched;
         {
             let _graph_guard = if track_dedup {
                 Some(EPOLL_GRAPH_LOCK.lock())
             } else {
                 None
             };
-            {
-                let mut inner = ep.inner.lock();
-                let len = inner.watches.len();
-                if len == 0 {
-                    break;
-                }
-                let slice = inner.watches.as_mut_slice();
-                let mut write = 0usize;
-                for read in 0..len {
-                    if predicate(&slice[read]) {
-                        if matched < DRAIN_BATCH {
-                            matched += 1;
-                            continue;
-                        }
-                        more = true;
-                    }
-                    if write != read {
-                        slice.swap(write, read);
-                    }
-                    write += 1;
-                }
-                // All `matched` watches now sit at the tail `[write..len)` while
-                // `[0..write)` retains its exact original `watch_id`-sorted order.
-                for slot in &mut drained[..matched] {
-                    *slot = inner.watches.pop();
-                }
-            }
+            matched = ep.inner.lock().watches.drain_matching(
+                &mut keep_cursor,
+                &mut predicate,
+                &mut drained,
+            );
             if matched == 0 {
                 break;
             }
@@ -4249,7 +4180,7 @@ fn detach_matching_watches_in_instance(
         for slot in &mut drained[..matched] {
             drop(slot.take());
         }
-        if !more {
+        if matched < DRAIN_BATCH {
             break;
         }
     }
@@ -4458,7 +4389,7 @@ pub(crate) fn try_notify_retired_perf_watches_with_flag(
                 overflow_flag.store(true, Ordering::SeqCst);
                 return false;
             };
-            for w in inner.watches.as_slice() {
+            for w in inner.watches.iter() {
                 if !w.admitted_already_retired && matches!(w.wait_key, WaitKey::PerfEvent(_)) {
                     if let EpollTarget::Dyn { ref probe, .. } = w.target {
                         let _ = probe.arm_retire_poll_overflow_pass(pass_id);
@@ -4509,9 +4440,9 @@ pub(crate) fn try_notify_retired_perf_watches_with_flag(
             let Some(ep) = ep else {
                 continue;
             };
-            let mut last_watch_id: u64 = 0;
+            let mut last_watch_id = None;
             loop {
-                let mut entries: [Option<(u64, WaitKey, u64, u64)>; 16] = [const { None }; 16];
+                let mut entries: [Option<(WatchId, WaitKey, u64, u64)>; 16] = [const { None }; 16];
                 let mut kn = 0usize;
                 let mut more = false;
                 {
@@ -4519,12 +4450,8 @@ pub(crate) fn try_notify_retired_perf_watches_with_flag(
                         overflow_flag.store(true, Ordering::SeqCst);
                         return false;
                     };
-                    let slice = inner.watches.as_slice();
-                    for (idx, w) in slice.iter().enumerate() {
-                        if w.watch_id <= last_watch_id {
-                            continue;
-                        }
-                        last_watch_id = w.watch_id;
+                    for w in inner.watches.iter_after(last_watch_id) {
+                        last_watch_id = Some(w.watch_id);
                         if !w.admitted_already_retired
                             && matches!(w.wait_key, WaitKey::PerfEvent(_))
                         {
@@ -4538,7 +4465,7 @@ pub(crate) fn try_notify_retired_perf_watches_with_flag(
                                             Some((w.watch_id, w.wait_key, retire_gen, ev_notif));
                                         kn += 1;
                                         if kn == entries.len() {
-                                            more = idx + 1 < slice.len();
+                                            more = true;
                                             break;
                                         }
                                     }
@@ -4559,12 +4486,7 @@ pub(crate) fn try_notify_retired_perf_watches_with_flag(
                         overflow_flag.store(true, Ordering::SeqCst);
                         return false;
                     };
-                    if let Some(w) = inner
-                        .watches
-                        .as_mut_slice()
-                        .iter_mut()
-                        .find(|w| w.watch_id == watch_id)
-                    {
+                    if let Some(w) = inner.watches.get_mut(watch_id) {
                         w.last_retire_notified_gen = retire_gen;
                     }
                 }
@@ -4630,7 +4552,7 @@ pub(crate) fn try_notify_retired_perf_watches_with_flag(
                 overflow_flag.store(true, Ordering::SeqCst);
                 return false;
             };
-            for w in inner.watches.as_slice() {
+            for w in inner.watches.iter() {
                 if matches!(w.wait_key, WaitKey::PerfEvent(_)) {
                     if let EpollTarget::Dyn { ref probe, .. } = w.target {
                         probe.clear_retire_poll_overflow_pass(pass_id);
@@ -5192,6 +5114,213 @@ mod tests {
     }
 
     #[test]
+    fn epoll_ctl_index_work_is_separate_from_wait_snapshot() {
+        extern crate std;
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ep = create_epoll_instance().unwrap();
+        let efd = crate::event_fd::create_eventfd(1, false, false).unwrap();
+        let key = WaitKey::EventFd(efd.id);
+        let take_visits = || {
+            let mut inner = ep.inner.lock();
+            (
+                core::mem::take(&mut inner.watches.index_visits),
+                inner.watches.order_visits.take(),
+            )
+        };
+
+        // Use aliases of one live source to isolate registration work from
+        // wait-key fanout. The old vector performed n*(n-1)/2 comparisons on
+        // ADD, n*(n+1)/2 on MOD, and n*(n-1)/2 shifts on FIFO DEL.
+        const N: usize = EPOLL_MAX_WATCHES;
+        for fd in 0..N as i32 {
+            epoll_ctl_add(
+                &ep,
+                fd,
+                key,
+                42,
+                EpollTarget::EventFd { eventfd_id: efd.id },
+                EPOLLIN,
+                0,
+            )
+            .unwrap();
+        }
+        let (add, scans) = take_visits();
+        assert_eq!(scans, 0);
+        for fd in (0..N as i32).rev() {
+            epoll_ctl_mod(
+                &ep,
+                fd,
+                key,
+                false,
+                EPOLLIN | EPOLLET | EPOLLONESHOT,
+                fd as u64,
+            )
+            .unwrap();
+        }
+        let (modify, scans) = take_visits();
+        assert_eq!(scans, 0);
+
+        let mut events = [ReadyEpollEvent::default(); N];
+        assert_eq!(ep.collect_ready_events(N, &mut events), Ok(N));
+        assert!(events.iter().enumerate().all(|(i, ev)| ev.data == i as u64));
+        let (wait_index, wait_scan) = take_visits();
+        assert_eq!((wait_index, wait_scan), (0, N));
+
+        for fd in 0..N as i32 {
+            epoll_ctl_del(&ep, fd, key, false).unwrap();
+        }
+        let (delete, scans) = take_visits();
+        assert_eq!(scans, 0);
+        assert_eq!(ep.inner.lock().watches.capacity(), 0);
+        std::println!("epoll registrations n={N}: ADD={add}, MOD={modify}, DEL={delete} index visits, wait={wait_scan} snapshot visits");
+        for visits in [add, modify, delete] {
+            assert!(
+                (N..=N * 10).contains(&visits),
+                "unexpected index work {visits}"
+            );
+        }
+        close_epoll_instance(ep.id);
+        crate::event_fd::close_eventfd(efd.id);
+    }
+
+    #[test]
+    fn epoll_ctl_reused_slot_rejects_stale_oneshot_rollback() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ep = create_epoll_instance().unwrap();
+        let old = crate::event_fd::create_eventfd(1, false, false).unwrap();
+        let new = crate::event_fd::create_eventfd(1, false, false).unwrap();
+        let interest = EPOLLIN | EPOLLET | EPOLLONESHOT;
+        let add = |fd, id, data| {
+            epoll_ctl_add(
+                &ep,
+                fd,
+                WaitKey::EventFd(id),
+                42,
+                EpollTarget::EventFd { eventfd_id: id },
+                interest,
+                data,
+            )
+            .unwrap();
+        };
+        add(10, old.id, 10);
+        add(11, old.id, 11);
+        let mut out = [ReadyEpollEvent::default(); 2];
+        let err = ep.collect_ready_events_with_commit(1, &mut out, |claimed| {
+            assert_eq!(claimed[0].data, 10);
+            epoll_ctl_del(&ep, 10, WaitKey::EventFd(old.id), false).unwrap();
+            // Force vacant-slot reuse. Both the stale and replacement claims
+            // have mod_gen=0 and claim_seq=1, only their watch IDs differ.
+            ep.inner.lock().watches.fail_growth = true;
+            add(10, new.id, 20);
+            assert_eq!(
+                epoll_ctl_mod(&ep, 10, WaitKey::EventFd(old.id), false, interest, 0),
+                Err(SyscallError::ENOENT)
+            );
+            let mut newer = [ReadyEpollEvent::default(); 2];
+            assert_eq!(ep.collect_ready_events(2, &mut newer), Ok(2));
+            assert_eq!(newer.map(|e| e.data), [20, 11]);
+            Err(SyscallError::EFAULT)
+        });
+        assert_eq!(err, Err(SyscallError::EFAULT));
+        assert_eq!(ep.collect_ready_events(2, &mut out), Ok(0));
+        epoll_ctl_mod(&ep, 10, WaitKey::EventFd(new.id), false, interest, 30).unwrap();
+        assert_eq!(ep.collect_ready_events(2, &mut out), Ok(1));
+        assert_eq!(out[0].data, 30);
+        assert_eq!(ep.collect_ready_events(2, &mut out), Ok(0));
+        close_epoll_instance(ep.id);
+        crate::event_fd::close_eventfd(old.id);
+        crate::event_fd::close_eventfd(new.id);
+    }
+
+    #[test]
+    fn epoll_ctl_index_failure_identity_and_long_common_prefix() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ep = create_epoll_instance().unwrap();
+        let active = TOTAL_EPOLL_WATCHES.load(Ordering::Acquire);
+        let subs = wait_key::active_epoll_subs_for_test();
+        let evdev = WaitKey::Evdev(0);
+        let add_client = |client_id| {
+            epoll_ctl_add(
+                &ep,
+                9,
+                evdev,
+                42,
+                EpollTarget::Evdev { client_id },
+                EPOLLIN,
+                client_id,
+            )
+        };
+        ep.inner.lock().watches.fail_growth = true;
+        assert_eq!(add_client(1), Err(SyscallError::ENOMEM));
+        assert_eq!(ep.dedup_stats_for_test(), (0, 0));
+        assert_eq!(TOTAL_EPOLL_WATCHES.load(Ordering::Acquire), active);
+        assert_eq!(wait_key::active_epoll_subs_for_test(), subs);
+        ep.inner.lock().watches.fail_growth = false;
+
+        add_client(1).unwrap();
+        add_client(2).unwrap();
+        assert_eq!(add_client(2), Err(SyscallError::EEXIST));
+        epoll_ctl_mod_for_target(&ep, 9, evdev, false, Some(2), EPOLLIN, 22).unwrap();
+        epoll_ctl_del_for_target(&ep, 9, evdev, false, Some(1)).unwrap();
+        assert_eq!(
+            epoll_ctl_del_for_target(&ep, 9, evdev, false, Some(1)),
+            Err(SyscallError::ENOENT)
+        );
+        assert_eq!(ep.inner.lock().watches.iter().next().unwrap().data, 22);
+        detach_watches_for_evdev_client(2);
+        assert_eq!(ep.dedup_stats_for_test(), (0, 0));
+        assert_eq!(wait_key::active_epoll_subs_for_test(), subs);
+
+        // The fd cancels the rotated object ID in the first routing word.
+        // Cross the word boundary, promote internal nodes in a permutation,
+        // and reuse every vacated slot without conflating any identities.
+        let add = |i: u64| {
+            epoll_ctl_add(
+                &ep,
+                (i * 2) as i32,
+                WaitKey::EventFd(i),
+                42,
+                EpollTarget::EventFd { eventfd_id: i },
+                EPOLLIN,
+                i,
+            )
+        };
+        for i in 0..96 {
+            add(i).unwrap();
+        }
+        for j in 0..96 {
+            let i = j * 37 % 96;
+            epoll_ctl_del(&ep, (i * 2) as i32, WaitKey::EventFd(i), false).unwrap();
+            add(i).unwrap();
+        }
+        for i in 0..96 {
+            assert_eq!(add(i), Err(SyscallError::EEXIST));
+            epoll_ctl_mod(
+                &ep,
+                (i * 2) as i32,
+                WaitKey::EventFd(i),
+                false,
+                EPOLLOUT,
+                i + 1,
+            )
+            .unwrap();
+        }
+        assert!(ep
+            .inner
+            .lock()
+            .watches
+            .iter()
+            .enumerate()
+            .all(|(j, w)| w.data == (j * 37 % 96 + 1) as u64));
+        close_epoll_instance(ep.id);
+        assert_eq!(TOTAL_EPOLL_WATCHES.load(Ordering::Acquire), active);
+        assert_eq!(wait_key::active_epoll_subs_for_test(), subs);
+    }
+
+    #[test]
     fn epoll_indexed_claim_rollback_and_targeted_close_detach() {
         let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -5253,9 +5382,11 @@ mod tests {
         // Verify watch_ids are strictly increasing.
         {
             let inner = ep_watched.inner.lock();
-            for pair in inner.watches.as_slice().windows(2) {
-                assert!(pair[0].watch_id < pair[1].watch_id);
-            }
+            assert!(inner
+                .watches
+                .iter()
+                .map(|w| w.watch_id)
+                .is_sorted_by(|a, b| a < b));
         }
 
         // 2) Hold `ep_unrelated.inner.lock()` on the CURRENT thread while calling
@@ -5274,14 +5405,12 @@ mod tests {
         {
             let inner = ep_watched.inner.lock();
             assert_eq!(inner.watches.len(), 4);
-            for pair in inner.watches.as_slice().windows(2) {
-                assert!(pair[0].watch_id < pair[1].watch_id);
-            }
             assert!(inner
                 .watches
-                .as_slice()
                 .iter()
-                .all(|w| w.wait_key == keeper_key));
+                .map(|w| w.watch_id)
+                .is_sorted_by(|a, b| a < b));
+            assert!(inner.watches.iter().all(|w| w.wait_key == keeper_key));
         }
 
         // 3) Verify claim with maxevents = 1 and EFAULT rollback over many ready
