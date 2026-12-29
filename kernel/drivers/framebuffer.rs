@@ -1066,7 +1066,7 @@ const DRM_BLIT_MAX_ROWS: usize = 2160;
 const DRM_BLIT_MAX_ROW_BYTES: usize = 16384;
 
 struct DrmBlitRowCache {
-    valid: bool,
+    target: Option<FbAperture>,
     width_bytes: usize,
     height_rows: usize,
     h1: [u64; DRM_BLIT_MAX_ROWS],
@@ -1075,7 +1075,7 @@ struct DrmBlitRowCache {
 }
 
 static DRM_BLIT_ROW_CACHE: Mutex<DrmBlitRowCache> = Mutex::new(DrmBlitRowCache {
-    valid: false,
+    target: None,
     width_bytes: 0,
     height_rows: 0,
     h1: [0; DRM_BLIT_MAX_ROWS],
@@ -1090,7 +1090,7 @@ static FB_VRAM_LOCK: Mutex<()> = Mutex::new(());
 
 #[inline]
 fn invalidate_drm_blit_cache() {
-    DRM_BLIT_ROW_CACHE.lock().valid = false;
+    DRM_BLIT_ROW_CACHE.lock().target = None;
 }
 
 /// Write `src` bytes into MMIO VRAM at `dst` using 64-bit aligned volatile
@@ -1162,7 +1162,7 @@ pub fn set_graphics_mode(enabled: bool) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FbAperture {
     fb_base: u64,
     fb_size: usize,
@@ -1271,7 +1271,6 @@ pub fn write_fb_bytes(offset: usize, data: &[u8]) -> usize {
     n
 }
 
-/// Blit a 32-bit BGRA/XRGB dumb-buffer scanout onto the active GOP framebuffer.
 /// Clear the linear framebuffer to solid black (used when disabling DRM CRTC scanout).
 pub fn clear_black() {
     if !is_initialized() {
@@ -1287,6 +1286,7 @@ pub fn clear_black() {
     });
 }
 
+/// Blit a 32-bit BGRA/XRGB dumb-buffer scanout onto the active GOP framebuffer.
 pub fn blit_bgra32(width: u32, height: u32, src_pitch: u32, src: &[u8]) -> bool {
     if width == 0 || height == 0 || src_pitch == 0 {
         return false;
@@ -1299,6 +1299,16 @@ pub fn blit_bgra32(width: u32, height: u32, src_pitch: u32, src: &[u8]) -> bool 
     }
     let _vram_guard = FB_VRAM_LOCK.lock();
     invalidate_drm_blit_cache();
+    if ap.pixel_format == PixelFormat::Rgb {
+        // Share the reader's staging buffers for conversion. BGR can write directly.
+        // SAFETY: The snapshot names the validated GOP aperture and we hold FB_VRAM_LOCK.
+        return unsafe {
+            blit_bgra32_rows(ap, width, height, src_pitch, 0, src.len(), |off, dst| {
+                dst.copy_from_slice(&src[off..off + dst.len()]);
+                dst.len()
+            })
+        };
+    }
     let copy_w = (width.min(ap.width) as usize).saturating_mul(4);
     let copy_h = height.min(ap.height) as usize;
     let src_stride = src_pitch as usize;
@@ -1325,15 +1335,28 @@ pub fn blit_bgra32(width: u32, height: u32, src_pitch: u32, src: &[u8]) -> bool 
     true
 }
 
+/// Little-endian DRM XRGB8888 and ARGB8888 both store B, G, R, X/A.
+/// Only RGB GOP needs a swap. Preserve green and the fourth byte verbatim.
+#[inline]
+fn bgra32_to_gop(pixels: &mut [u8], format: PixelFormat) {
+    if format == PixelFormat::Rgb {
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    }
+}
+
 /// Blit a BGRA32 viewport directly into the UEFI GOP framebuffer from a non-contiguous
 /// pixel source (e.g. a paged DRM dumb buffer backed by 4 KiB physical frames).
+/// Each read must fill the requested slice. A short read fails the blit and
+/// leaves the cache invalid so the next frame repaints every visible row.
 pub fn blit_bgra32_reader<F>(
     width: u32,
     height: u32,
     src_pitch: u32,
     start_off: usize,
     total_len: usize,
-    mut read_at: F,
+    read_at: F,
 ) -> bool
 where
     F: FnMut(usize, &mut [u8]) -> usize,
@@ -1348,6 +1371,25 @@ where
         return false;
     }
     let _vram_guard = FB_VRAM_LOCK.lock();
+    // SAFETY: The snapshot names the validated GOP aperture and we hold FB_VRAM_LOCK.
+    unsafe { blit_bgra32_rows(ap, width, height, src_pitch, start_off, total_len, read_at) }
+}
+
+/// # Safety
+/// `ap` must describe a writable framebuffer for the duration of the blit.
+/// The caller must hold `FB_VRAM_LOCK` to serialize VRAM access and cache updates.
+unsafe fn blit_bgra32_rows<F>(
+    ap: FbAperture,
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    start_off: usize,
+    total_len: usize,
+    mut read_at: F,
+) -> bool
+where
+    F: FnMut(usize, &mut [u8]) -> usize,
+{
     let copy_w = (width.min(ap.width) as usize).saturating_mul(4);
     let copy_h = height.min(ap.height) as usize;
     let src_stride = src_pitch as usize;
@@ -1355,38 +1397,45 @@ where
     let base = ap.fb_base as *mut u8;
     if copy_w <= DRM_BLIT_MAX_ROW_BYTES && copy_h <= DRM_BLIT_MAX_ROWS {
         let mut cache = DRM_BLIT_ROW_CACHE.lock();
-        let reuse = cache.valid && cache.width_bytes == copy_w && cache.height_rows == copy_h;
+        // Hash source bytes, but reuse them only for the same GOP target and format.
+        // Leave the cache invalid if any row fails to arrive in full.
+        let reuse = cache.target.take() == Some(ap)
+            && cache.width_bytes == copy_w
+            && cache.height_rows == copy_h;
         for y in 0..copy_h {
             let Some(src_off) = y
                 .checked_mul(src_stride)
                 .and_then(|o| o.checked_add(start_off))
             else {
-                break;
+                return false;
             };
             let dst_off = y.saturating_mul(dst_stride);
             let Some(src_end) = src_off.checked_add(copy_w) else {
-                break;
+                return false;
             };
             let Some(dst_end) = dst_off.checked_add(copy_w) else {
-                break;
+                return false;
             };
             if src_end > total_len || dst_end > ap.fb_size {
-                break;
+                return false;
             }
-            let _ = read_at(src_off, &mut cache.row_buf[..copy_w]);
+            if read_at(src_off, &mut cache.row_buf[..copy_w]) != copy_w {
+                return false;
+            }
             let (h1, h2) = hash_row_128(&cache.row_buf[..copy_w]);
             if reuse && cache.h1[y] == h1 && cache.h2[y] == h2 {
                 continue;
             }
             cache.h1[y] = h1;
             cache.h2[y] = h2;
+            bgra32_to_gop(&mut cache.row_buf[..copy_w], ap.pixel_format);
             // SAFETY: `dst_off + copy_w <= ap.fb_size` and `FB_VRAM_LOCK` serializes
             // all `/dev/fb0` and DRM VRAM writes.
             unsafe {
                 ptr::copy_nonoverlapping(cache.row_buf.as_ptr(), base.add(dst_off), copy_w);
             }
         }
-        cache.valid = true;
+        cache.target = Some(ap);
         cache.width_bytes = copy_w;
         cache.height_rows = copy_h;
         return true;
@@ -1398,31 +1447,30 @@ where
             .checked_mul(src_stride)
             .and_then(|o| o.checked_add(start_off))
         else {
-            break;
+            return false;
         };
         let dst_off = y.saturating_mul(dst_stride);
         let Some(src_end) = src_off.checked_add(copy_w) else {
-            break;
+            return false;
         };
         let Some(dst_end) = dst_off.checked_add(copy_w) else {
-            break;
+            return false;
         };
         if src_end > total_len || dst_end > ap.fb_size {
-            break;
+            return false;
         }
         // Stage wide/tall rows through a bounded RAM buffer and commit via
         // volatile MMIO writes so we never construct `&mut [u8]` over VRAM.
         let mut x = 0usize;
         while x < copy_w {
             let chunk = (copy_w - x).min(chunk_buf.len());
-            let read_n = read_at(src_off + x, &mut chunk_buf[..chunk]);
-            if read_n > 0 {
-                // SAFETY: `dst_off + x + read_n <= ap.fb_size` and `FB_VRAM_LOCK` is held.
-                unsafe { write_vram_volatile(base.add(dst_off + x), &chunk_buf[..read_n]) };
+            let pixels = &mut chunk_buf[..chunk];
+            if read_at(src_off + x, pixels) != chunk {
+                return false;
             }
-            if read_n < chunk {
-                break;
-            }
+            bgra32_to_gop(pixels, ap.pixel_format);
+            // SAFETY: `dst_off + x + chunk <= ap.fb_size` and `FB_VRAM_LOCK` is held.
+            unsafe { write_vram_volatile(base.add(dst_off + x), pixels) };
             x += chunk;
         }
     }
@@ -2010,6 +2058,103 @@ mod tests {
     use super::*;
     use std::boxed::Box;
     use std::vec;
+
+    #[test]
+    fn drm_cached_rows_follow_gop_format_and_skip_unchanged_pixels() {
+        let _vram_guard = FB_VRAM_LOCK.lock();
+        invalidate_drm_blit_cache();
+        let mut vram = [0xCCu8; 24];
+        let mut ap = FbAperture {
+            fb_base: vram.as_mut_ptr() as u64,
+            fb_size: vram.len(),
+            width: 2,
+            height: 2,
+            stride: 12,
+            pixel_format: PixelFormat::Rgb,
+            phys_base: 0,
+        };
+        // A three-pixel viewport starts one pixel into each padded source row.
+        // GOP clips the third column and third row, leaving its own padding intact.
+        let mut src = [0xEEu8; 60];
+        src[4..12].copy_from_slice(&[0x0B, 0x22, 0xE1, 0x44, 0xD2, 0x55, 0x0C, 0xFF]);
+        src[24..32].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        // SAFETY: The mock aperture covers live, exclusively owned RAM under FB_VRAM_LOCK.
+        let draw = |ap, src: &[u8]| unsafe {
+            blit_bgra32_rows(ap, 3, 3, 20, 4, src.len(), |off, dst| {
+                dst.copy_from_slice(&src[off..off + dst.len()]);
+                dst.len()
+            })
+        };
+        assert!(draw(ap, &src));
+        assert_eq!(
+            &vram[..8],
+            &[0xE1, 0x22, 0x0B, 0x44, 0x0C, 0x55, 0xD2, 0xFF]
+        );
+        assert_eq!(&vram[12..20], &[3, 2, 1, 4, 7, 6, 5, 8]);
+        assert_eq!(&vram[8..12], &[0xCC; 4]);
+        assert_eq!(&vram[20..], &[0xCC; 4]);
+
+        // A sentinel distinguishes a cache hit from a second identical write.
+        vram[0] = 0x99;
+        src[24] = 0x81;
+        assert!(draw(ap, &src));
+        assert_eq!(vram[0], 0x99);
+        assert_eq!(&vram[12..16], &[3, 2, 0x81, 4]);
+
+        // Identical source bytes must be presented again when the format changes.
+        ap.pixel_format = PixelFormat::Bgr;
+        assert!(draw(ap, &src));
+        assert_eq!(&vram[..8], &src[4..12]);
+        assert_eq!(&vram[12..20], &src[24..32]);
+
+        // A short read must neither replay old staging bytes nor leave a cache hit.
+        vram[0] = 0x99;
+        // SAFETY: The same mock aperture and VRAM lock remain live.
+        assert!(!unsafe {
+            blit_bgra32_rows(ap, 3, 3, 20, 4, src.len(), |_, dst| {
+                dst[0] = 0xFF;
+                1
+            })
+        });
+        assert_eq!(vram[0], 0x99);
+        assert!(draw(ap, &src));
+        assert_eq!(&vram[..8], &src[4..12]);
+        invalidate_drm_blit_cache();
+    }
+
+    #[test]
+    fn drm_wide_rows_convert_each_chunk_including_the_last_pixel() {
+        let _vram_guard = FB_VRAM_LOCK.lock();
+        let width = DRM_BLIT_MAX_ROW_BYTES / 4 + 1;
+        let row_bytes = width * 4;
+        let mut vram = vec![0xCCu8; row_bytes + 4];
+        let src = [0x12, 0x34, 0xAB, 0x56];
+        for (pixel_format, expected) in [
+            (PixelFormat::Rgb, [0xAB, 0x34, 0x12, 0x56]),
+            (PixelFormat::Bgr, src),
+        ] {
+            let ap = FbAperture {
+                fb_base: vram.as_mut_ptr() as u64,
+                fb_size: vram.len(),
+                width: width as u32,
+                height: 1,
+                stride: vram.len() as u32,
+                pixel_format,
+                phys_base: 0,
+            };
+            // SAFETY: The mock aperture covers the live vector under FB_VRAM_LOCK.
+            assert!(unsafe {
+                blit_bgra32_rows(ap, ap.width, 1, row_bytes as u32, 0, row_bytes, |_, dst| {
+                    for pixel in dst.chunks_exact_mut(4) {
+                        pixel.copy_from_slice(&src);
+                    }
+                    dst.len()
+                })
+            });
+            assert!(vram[..row_bytes].chunks_exact(4).all(|p| p == expected));
+            assert_eq!(&vram[row_bytes..], &[0xCC; 4]);
+        }
+    }
 
     #[test]
     fn gop_console_glyph_and_clear_use_channel_byte_order() {
