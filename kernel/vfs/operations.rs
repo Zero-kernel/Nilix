@@ -644,7 +644,7 @@ struct MountCoverageMeta {
 /// synchronous completion and `CancelCleanup::LateCallback`.
 struct LateCommitHolder {
     plan: Mutex<Option<UnlockedCommitPlan>>,
-    rename_committed: core::sync::atomic::AtomicBool,
+    rename_committed: Arc<core::sync::atomic::AtomicBool>,
     _charge: mm::HeapCharge,
 }
 
@@ -20224,18 +20224,26 @@ impl Vfs {
         extract_inode: impl FnOnce(&T) -> Option<Arc<dyn Inode>>,
         rpc: impl FnOnce() -> Result<T, FsError>,
     ) -> Result<T, FsError> {
-        let holder_bytes =
-            mm::arc_charge_bytes::<LateCommitHolder>().map_err(|_| FsError::NoMem)?;
+        let holder_bytes = mm::arc_charge_bytes::<LateCommitHolder>()
+            .map_err(|_| FsError::NoMem)?
+            .checked_add(
+                mm::arc_charge_bytes::<core::sync::atomic::AtomicBool>()
+                    .map_err(|_| FsError::NoMem)?,
+            )
+            .ok_or(FsError::NoMem)?;
         let holder_charge = mm::try_reserve_heap(HeapClass::Vfs, holder_bytes)
             .map_err(|_| FsError::NoMem)?
             .commit()
             .map_err(|_| FsError::NoMem)?;
+        let rename_flag =
+            Arc::try_new(core::sync::atomic::AtomicBool::new(false)).map_err(|_| FsError::NoMem)?;
         let holder = Arc::try_new(LateCommitHolder {
             plan: Mutex::new(Some(plan)),
-            rename_committed: core::sync::atomic::AtomicBool::new(false),
+            rename_committed: Arc::clone(&rename_flag),
             _charge: holder_charge,
         })
         .map_err(|_| FsError::NoMem)?;
+        mutation.set_late_rename_committed_flag(Some(rename_flag));
         let cb_holder = Arc::clone(&holder);
         // Reserve exact heap admission for the boxed closure (payload + charge).
         let cb_bytes = mm::allocation_charge_bytes(
@@ -20278,6 +20286,7 @@ impl Vfs {
         mutation.set_late_completion(cb);
         match rpc() {
             Ok(val) => {
+                mutation.set_late_rename_committed_flag(None);
                 let unused_cb = mutation.take_late_completion();
                 drop(unused_cb);
                 let taken = { holder.plan.lock().take() };
@@ -20305,6 +20314,7 @@ impl Vfs {
                 if mutation.rename_committed() {
                     holder.rename_committed.store(true, Ordering::Release);
                 }
+                mutation.set_late_rename_committed_flag(None);
                 let unused_cb = mutation.take_late_completion();
                 drop(unused_cb);
                 if mutation.create_succeeded() || mutation.created_nodeid().is_some() {
@@ -68445,14 +68455,19 @@ mod tests {
             true,
         );
 
-        for (late_detail, mark_ctx_committed, expect_committed) in [
-            (Some(1u64), false, true),
-            (None, true, true),
-            (Some(0u64), false, false),
-            (None, false, false),
+        for (late_detail, mark_ctx_committed, fire_inside_rpc, expect_committed) in [
+            (Some(1u64), false, false, true),
+            (None, true, false, true),
+            // Callback executing concurrently BEFORE `rpc()` returns must still
+            // observe `mutation.mark_rename_committed()` immediately via the
+            // shared flag without waiting for `Err(err)` unwinding.
+            (None, true, true, true),
+            (Some(0u64), false, false, false),
+            (None, false, false, false),
         ] {
-            let topo = topology::write();
-            let mutation = topo.setup(0, 0);
+            let seq_before = topology::sequence();
+            let unlocked = topology::unlocked_for_userspace_fs();
+            let mutation = unlocked.setup(0, 0);
             let plan = UnlockedCommitPlan {
                 shared: Arc::clone(&shared),
                 caller_ns_id: ROOT_MNT_NAMESPACE.id(),
@@ -68464,7 +68479,7 @@ mod tests {
                     new_parent: root_mount.clone(),
                     new_name: crate::path::ExecEntryName::try_new("FOO.TXT").unwrap(),
                     source: Arc::clone(&root_inode),
-                    dest: Some(Arc::clone(&root_inode)),
+                    dest: None,
                     dest_last_link: false,
                     case_only_rename: true,
                     same_inode_noop: false,
@@ -68484,48 +68499,36 @@ mod tests {
                     if mark_ctx_committed {
                         mutation.mark_rename_committed();
                     }
-                    captured_cb = mutation.take_late_completion();
+                    let cb = mutation
+                        .take_late_completion()
+                        .expect("late completion callback must be attached");
+                    if fire_inside_rpc {
+                        // Fire directly before returning `Err(Interrupted)` to
+                        // prove there is no callback-vs-RPC-return race.
+                        cb(0, late_detail);
+                        return Err(FsError::Interrupted);
+                    }
+                    captured_cb = Some(cb);
                     Err(FsError::Interrupted)
                 },
             );
             assert_eq!(res, Err(FsError::Interrupted));
-            drop(topo);
-            if let Some(cb) = captured_cb {
+            if !fire_inside_rpc {
+                let cb = captured_cb.expect("late completion callback must be captured");
                 cb(0, late_detail);
             }
-
-            // Verify normalization preserves both committed and no-op delayed outcomes.
-            let mut probe_plan = UnlockedCommitPlan {
-                shared: Arc::clone(&shared),
-                caller_ns_id: ROOT_MNT_NAMESPACE.id(),
-                emitter: None,
-                kind: UnlockedMutationKind::Rename {
-                    fs: Arc::clone(&alias_fs),
-                    old_parent: root_mount.clone(),
-                    old_name: crate::path::ExecEntryName::try_new("Foo.txt").unwrap(),
-                    new_parent: root_mount.clone(),
-                    new_name: crate::path::ExecEntryName::try_new("FOO.TXT").unwrap(),
-                    source: Arc::clone(&root_inode),
-                    dest: Some(Arc::clone(&root_inode)),
-                    dest_last_link: false,
-                    case_only_rename: true,
-                    same_inode_noop: false,
-                    emit_fs_notify: false,
-                },
-                _writer_guard: crate::path::MountWriterGuard::try_acquire(&root_mount.mount)
-                    .expect("writer"),
-                _entry_guard: UnlockedEntryGuard::acquire_one(&shared, entry_key.clone())
-                    .expect("entry guard"),
-            };
-            let committed = mark_ctx_committed || late_detail.is_some_and(|v| v != 0);
-            Vfs::normalize_unlocked_rename_plan(&mut probe_plan, committed);
-            let UnlockedMutationKind::Rename {
-                same_inode_noop, ..
-            } = probe_plan.kind
-            else {
-                unreachable!();
-            };
-            assert_eq!(same_inode_noop, !expect_committed);
+            let seq_after = topology::sequence();
+            if expect_committed {
+                assert!(
+                    seq_after > seq_before,
+                    "committed delayed alias rename must publish via notify_unlocked_mutation (before={seq_before}, after={seq_after})"
+                );
+            } else {
+                assert_eq!(
+                    seq_after, seq_before,
+                    "no-op delayed alias rename must NOT publish mutation side effects"
+                );
+            }
         }
         drop(root_mount);
         vfs.drain_pending_fs_shutdowns();

@@ -2470,21 +2470,29 @@ impl Fat32Fs {
                     first_err = Some(e);
                 }
                 if !fat0_ok {
-                    if self
-                        .read_fat_entry_noalloc(cur)
-                        .is_ok_and(|v| v == FAT32_FREE)
-                    {
-                        if let Some(ref mut free) = st.free_clusters {
-                            *free = (*free).saturating_add(1).min(self.geom.data_clusters);
+                    match self.read_fat_entry_noalloc(cur) {
+                        Ok(v) if v == FAT32_FREE => {
+                            if let Some(ref mut free) = st.free_clusters {
+                                *free = (*free).saturating_add(1).min(self.geom.data_clusters);
+                            }
+                            if cur < st.next_free_hint {
+                                st.next_free_hint = cur;
+                            }
+                            st.fsinfo_dirty = true;
                         }
-                        if cur < st.next_free_hint {
-                            st.next_free_hint = cur;
+                        Ok(v) if v == next_raw => {
+                            // Harmless pre-write failure: FAT0 entry remained intact.
+                            break;
                         }
-                        st.fsinfo_dirty = true;
-                    } else {
-                        st.free_clusters = None;
-                        st.fsinfo_dirty = true;
-                        break;
+                        _ => {
+                            // Verification read failed or observed an unexpected FAT0 value:
+                            // cluster ownership is now genuinely indeterminate, so escalate
+                            // fail-closed before releasing `st`.
+                            st.free_clusters = None;
+                            st.fsinfo_dirty = true;
+                            self.mark_io_faulted();
+                            break;
+                        }
                     }
                 }
             }
@@ -2507,7 +2515,10 @@ impl Fat32Fs {
         if self.opts.readonly || !st.fsinfo_dirty {
             return Ok(());
         }
-        self.require_writable()?;
+        // Allow reconciling FSInfo after confirmed-detach reclamation following
+        // an LFN-only cleanup fault while still rejecting readonly volumes and
+        // genuinely indeterminate on-disk ownership faults.
+        self.require_reclaimable_for_confirmed_detach()?;
         let Some(fi_sec) = self.geom.fs_info_sector else {
             st.fsinfo_dirty = false;
             return Ok(());
@@ -2521,7 +2532,14 @@ impl Fat32Fs {
         {
             write_u32_le(&mut fi, 488, st.free_clusters.unwrap_or(FSINFO_UNKNOWN));
             write_u32_le(&mut fi, 492, st.next_free_hint);
-            self.write_bytes(fi_off, &fi)?;
+            write_raw_bytes(
+                self.dev.as_ref(),
+                self.geom.dev_sector_size,
+                self.geom.volume_bytes,
+                fi_off,
+                &fi,
+                Some(&self.rmw_lock),
+            )?;
         }
         st.fsinfo_dirty = false;
         Ok(())
@@ -2774,6 +2792,14 @@ impl Fat32Fs {
             let total_existing_slots = chain.len() * slots_per_cluster;
             let start = if run_len > 0 && run_start + run_len == total_existing_slots {
                 run_start
+            } else if prev_slot_was_lfn {
+                // Final physical slot of the existing directory chain is a live
+                // orphaned LFN record: reserve slot 0 of the newly appended
+                // cluster as a permanent `0xE5` separator so `scan_directory`
+                // cannot join the orphaned LFN across the cluster boundary onto
+                // the newly inserted entry.
+                tainted_eod_slot = Some(total_existing_slots);
+                total_existing_slots + 1
             } else {
                 total_existing_slots
             };
@@ -5197,17 +5223,21 @@ impl FileSystem for Fat32Fs {
     }
 
     fn sync(&self) -> Result<(), FsError> {
-        let mut st = self.state.lock();
-        self.flush_fsinfo_locked(&mut st)?;
-        drop(st);
+        let fsinfo_res = {
+            let mut st = self.state.lock();
+            self.flush_fsinfo_locked(&mut st)
+        };
         if self.opts.readonly || self.dev.is_read_only() {
-            return Ok(());
+            return fsinfo_res;
         }
-        match self.dev.durability() {
+        // Always issue the device durability barrier even if FSInfo
+        // reconciliation failed so committed metadata/data still flushes.
+        let dev_res = match self.dev.durability() {
             DurabilityGuarantee::WriteThrough => Ok(()),
             DurabilityGuarantee::FlushBarrier => self.dev.flush().map_err(map_block_error),
             DurabilityGuarantee::Unsupported => Err(FsError::NotSupported),
-        }
+        };
+        fsinfo_res.and(dev_res)
     }
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
@@ -6786,7 +6816,10 @@ pub(crate) mod tests {
                 self.inner.write_sync(sector, buf)
             }
             fn flush(&self) -> Result<(), BlockError> {
-                Ok(())
+                self.inner.flush()
+            }
+            fn durability(&self) -> DurabilityGuarantee {
+                DurabilityGuarantee::FlushBarrier
             }
         }
 
@@ -7313,7 +7346,10 @@ pub(crate) mod tests {
                 self.inner.write_sync(sector, buf)
             }
             fn flush(&self) -> Result<(), BlockError> {
-                Ok(())
+                self.inner.flush()
+            }
+            fn durability(&self) -> DurabilityGuarantee {
+                DurabilityGuarantee::FlushBarrier
             }
         }
 
@@ -7464,12 +7500,22 @@ pub(crate) mod tests {
                 "VFS-pinned replaced dst cluster must be freed on final drop even after LFN-only io_faulted"
             );
             drop(src);
+            // Ordinary unmount durability path (`shutdown_sync`) MUST succeed
+            // after confirmed-detach reclamation following an LFN-only fault,
+            // reconciling FSInfo cleanly across remount.
+            fs.shutdown_sync().expect(
+                "shutdown_sync must succeed after confirmed-detach reclamation on LFN-only fault",
+            );
+            drop(root);
+            drop(fs);
 
             // Remount and verify:
-            // 1. DST.TXT holds src-data and VeryLongSourceName.txt is gone.
-            // 2. Creating `VERYLO~1.TXT` does NOT reuse the slot right after the
+            // 1. Free-space count persisted cleanly across unmount/remount.
+            // 2. DST.TXT holds src-data and VeryLongSourceName.txt is gone.
+            // 3. Creating `VERYLO~1.TXT` does NOT reuse the slot right after the
             //    orphaned LFN sequence and does NOT resurrect `VeryLongSourceName.txt`.
             let remount = Fat32Fs::mount(mem).expect("remount");
+            assert_eq!(remount.statfs().unwrap().f_bfree, free_before_rename + 1);
             let r2 = remount.root_inode();
             let entry = remount.lookup(&r2, "DST.TXT").expect("DST.TXT survives");
             let mut buf = [0u8; 8];
@@ -7499,6 +7545,199 @@ pub(crate) mod tests {
             let mut sbuf = [0u8; 9];
             assert_eq!(short_lookup.read_at(0, &mut sbuf).unwrap(), 9);
             assert_eq!(&sbuf, b"new-short");
+        }
+    }
+
+    #[test]
+    fn orphaned_lfn_at_cluster_boundary_and_unverified_fat_reclaim_fault_escalation() {
+        use core::sync::atomic::AtomicU64;
+
+        // 1. Orphaned LFN sequence ending at the VERY LAST physical slot of
+        //    cluster 0 must NOT attach to a matching 8.3 entry created at the
+        //    start of newly appended cluster 1 across remount!
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        {
+            let img = format_fat32_buffer(4096, 1);
+            let mem: Arc<dyn BlockDevice> =
+                MemBlockDevice::test_new("fat32-lfn-cluster-boundary", img);
+            let fs = Fat32Fs::mount(Arc::clone(&mem)).expect("mount");
+            let root = fs.root_inode();
+            let topo = crate::topology::write();
+            let slots_per_cluster = fs.geom.cluster_size / DIR_ENTRY_SIZE;
+            // Fill cluster 0 up to `slots_per_cluster - 3`, leaving 3 slots for
+            // a 2-LFN + 1-short entry whose 2nd LFN lands at `slots_per_cluster - 1`
+            // after we manually craft the boundary condition (or fill up to
+            // `slots_per_cluster - 2` and place a 2-slot LFN+short spanning the
+            // boundary so the LFN sits at `slots_per_cluster - 1` and short at
+            // `slots_per_cluster` — then delete only the short slot at `slots_per_cluster`
+            // or place an orphaned 1-LFN at `slots_per_cluster - 1` directly!).
+            for i in 0..(slots_per_cluster - 2) {
+                let name = alloc::format!("F{:04}.TXT", i);
+                let _ = fs
+                    .create(&root, &name, FileMode::regular(0o644), &topo.setup(0, 0))
+                    .unwrap();
+            }
+            // Place a 2-slot LFN entry ("LongEnd.txt" -> 1 LFN + 1 short) where
+            // we craft a complete 1-slot orphaned LFN for "OrphanEnd.txt" (checksum
+            // matching `ORPHAN~1.TXT`) in the final slot `slots_per_cluster - 1`
+            // of cluster 0 (the exact state left when a cluster-spanning delete
+            // fails before wiping the LFN at the end of cluster 0, or on a 1-cluster
+            // dir whose final slot holds an orphaned LFN).
+            let raw_slots = build_dir_entry_slots_with_short(
+                "OrphanEnd.txt",
+                ATTR_ARCHIVE,
+                0,
+                0,
+                TimeSpec::default(),
+                TimeSpec::default(),
+                TimeSpec::default(),
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+            assert_eq!(raw_slots.len(), 2);
+            let short_arr: [u8; 11] = raw_slots[1][..11].try_into().unwrap();
+            let short_name_str = decode_short_name(&short_arr, 0).unwrap();
+            // Fill slot `slots_per_cluster - 2` with a filler, then write the
+            // orphaned LFN record into the final physical slot `slots_per_cluster - 1`.
+            let _ = fs
+                .create(
+                    &root,
+                    "FILLLAST.TXT",
+                    FileMode::regular(0o644),
+                    &topo.setup(0, 0),
+                )
+                .unwrap();
+            let root_off = fs.geom.cluster_byte_offset(fs.geom.root_cluster).unwrap();
+            let last_slot_off = root_off + ((slots_per_cluster - 1) * DIR_ENTRY_SIZE) as u64;
+            fs.write_bytes(last_slot_off, &raw_slots[0]).unwrap();
+            fs.shutdown_sync().unwrap();
+            drop(root);
+            drop(fs);
+
+            // Remount, create the exact matching 8.3 short name (forcing directory
+            // extension to cluster 1), and verify `OrphanEnd.txt` is NOT resurrected!
+            let fs2 = Fat32Fs::mount(mem).expect("remount");
+            let r2 = fs2.root_inode();
+            let created = fs2
+                .create(
+                    &r2,
+                    &short_name_str,
+                    FileMode::regular(0o644),
+                    &topo.setup(0, 0),
+                )
+                .expect("create short name extending cluster 0 -> 1");
+            created.write_at(0, b"fresh").unwrap();
+            assert_eq!(
+                fs2.lookup(&r2, "OrphanEnd.txt").err(),
+                Some(FsError::NotFound),
+                "orphaned LFN at final slot of cluster 0 must NOT attach to newly appended cluster 1"
+            );
+            let found = fs2
+                .lookup(&r2, &short_name_str)
+                .expect("short name entry must remain reachable");
+            let mut buf = [0u8; 5];
+            assert_eq!(found.read_at(0, &mut buf).unwrap(), 5);
+            assert_eq!(&buf, b"fresh");
+        }
+
+        // 2. Failed FAT0 write followed by failed verification read during
+        //    deferred reclamation must escalate `indeterminate_disk_fault = true`
+        //    so subsequent confirmed-detach reclamations fail closed.
+        {
+            struct FatReadWriteFaultDisk {
+                inner: Arc<MemBlockDevice>,
+                fail_sector: AtomicU64,
+            }
+            impl BlockDevice for FatReadWriteFaultDisk {
+                fn name(&self) -> &str {
+                    "fat32-fat0-indeterminate"
+                }
+                fn capacity_sectors(&self) -> u64 {
+                    self.inner.capacity_sectors()
+                }
+                fn is_read_only(&self) -> bool {
+                    false
+                }
+                fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
+                    bio.complete(Err(BlockError::NotSupported));
+                    Err(BlockError::NotSupported)
+                }
+                fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+                    let target = self.fail_sector.load(Ordering::Acquire);
+                    let n_sec = (buf.len() / 512) as u64;
+                    if target != u64::MAX && sector <= target && target < sector + n_sec {
+                        return Err(BlockError::Io);
+                    }
+                    self.inner.read_sync(sector, buf)
+                }
+                fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+                    let target = self.fail_sector.load(Ordering::Acquire);
+                    let n_sec = (buf.len() / 512) as u64;
+                    if target != u64::MAX && sector <= target && target < sector + n_sec {
+                        return Err(BlockError::Io);
+                    }
+                    self.inner.write_sync(sector, buf)
+                }
+                fn flush(&self) -> Result<(), BlockError> {
+                    Ok(())
+                }
+            }
+
+            let img = format_fat32_buffer(4096, 1);
+            let mem = MemBlockDevice::test_new("fat32-indet-mem", img);
+            let disk = Arc::try_new(FatReadWriteFaultDisk {
+                inner: mem,
+                fail_sector: AtomicU64::new(u64::MAX),
+            })
+            .unwrap();
+            let dev: Arc<dyn BlockDevice> = Arc::clone(&disk) as Arc<dyn BlockDevice>;
+            let lease_key = Arc::as_ptr(&dev) as *const () as usize;
+            let fs = Fat32Fs::mount_with_options(dev, lease_key, Fat32MountOptions::default())
+                .expect("mount");
+            let root = fs.root_inode();
+            let topo = crate::topology::write();
+
+            let f1 = fs
+                .create(&root, "F1.TXT", FileMode::regular(0o644), &topo.setup(0, 0))
+                .unwrap();
+            f1.write_at(0, b"one").unwrap();
+            let f2 = fs
+                .create(&root, "F2.TXT", FileMode::regular(0o644), &topo.setup(0, 0))
+                .unwrap();
+            f2.write_at(0, b"two").unwrap();
+            fs.unlink(&root, "F1.TXT", f1.ino(), Some(false), &topo.setup(0, 0))
+                .unwrap();
+            fs.unlink(&root, "F2.TXT", f2.ino(), Some(false), &topo.setup(0, 0))
+                .unwrap();
+            // Simulate LFN-only fault (indeterminate_disk_fault still false).
+            fs.mark_lfn_cleanup_faulted();
+            assert!(!fs.indeterminate_disk_fault.load(Ordering::Acquire));
+
+            // Fail BOTH FAT0 write AND verification read while dropping `f1`:
+            // must escalate `indeterminate_disk_fault = true`!
+            let f1_cluster = fs.state.lock().metas.get(&f1.ino()).unwrap().first_cluster;
+            let fat0_sec = u64::from(fs.geom.reserved_sectors)
+                + (u64::from(f1_cluster) * 4) / u64::from(fs.geom.bytes_per_sector);
+            // Warm `fat_cache` for Pass 1, then fault FAT0 sector on Pass 2 write & verify read.
+            let _ = fs.read_fat_entry_noalloc(f1_cluster).unwrap();
+            disk.fail_sector.store(fat0_sec, Ordering::Release);
+            drop(f1);
+            disk.fail_sector.store(u64::MAX, Ordering::Release);
+
+            assert!(
+                fs.indeterminate_disk_fault.load(Ordering::Acquire),
+                "unverified FAT0 write failure during deferred reclamation must escalate to indeterminate_disk_fault"
+            );
+            // Subsequent confirmed-detach reclamation (`f2`) must now fail closed!
+            let f2_cluster = fs.state.lock().metas.get(&f2.ino()).unwrap().first_cluster;
+            drop(f2);
+            assert_ne!(
+                fs.read_fat_entry_noalloc(f2_cluster).unwrap(),
+                FAT32_FREE,
+                "once indeterminate_disk_fault is set, subsequent deferred reclamations must fail closed"
+            );
         }
     }
 }

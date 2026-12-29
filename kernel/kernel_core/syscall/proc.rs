@@ -9008,30 +9008,56 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
         .get(target_global)
         .and_then(Option::as_ref)
         .ok_or(SyscallError::ESRCH)?;
-    let (target_tgid, target_ppid, target_sid, target_execed, target_group, target_local_tgid) = {
+    let (
+        target_pid,
+        target_tgid,
+        target_ppid,
+        target_sid,
+        target_execed,
+        target_group,
+        target_self_local,
+    ) = {
         let t = target_arc.lock();
         if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
             return Err(SyscallError::ESRCH);
         }
-        let local_tgid = owning_ns
+        let self_local = owning_ns
             .as_ref()
             .filter(|ns| !ns.is_root())
-            .and_then(|ns| {
-                crate::pid_namespace::pid_in_namespace(ns, t.tgid)
-                    .or_else(|| t.wait_pid_in_namespace(ns))
-            });
+            .and_then(|ns| t.wait_pid_in_namespace(ns));
         (
+            t.pid,
             t.tgid,
             t.ppid,
             t.thread_group.sid(),
             t.thread_group.has_execed(),
             Arc::clone(&t.thread_group),
-            local_tgid,
+            self_local,
         )
     };
+    let target_local_tgid = owning_ns
+        .as_ref()
+        .filter(|ns| !ns.is_root())
+        .and_then(|ns| {
+            crate::pid_namespace::pid_in_namespace(ns, target_tgid).or_else(|| {
+                // Only use `target_self_local` when target IS the thread-group
+                // leader; for a non-leader worker thread whose leader is already
+                // detached/zombie, read the leader PCB's preserved local TGID
+                // instead of the worker's local TID.
+                if target_pid == target_tgid {
+                    target_self_local
+                } else {
+                    table
+                        .get(target_tgid)
+                        .and_then(Option::as_ref)
+                        .and_then(|leader| leader.lock().wait_pid_in_namespace(ns))
+                }
+            })
+        });
 
     let (current, current_identity) = target_group.job_and_pgid_ns_identity();
     let mut existing = None;
+    let mut cross_session_collision = false;
     let new_pgid = match &owning_ns {
         Some(ns) if !ns.is_root() => {
             let local_pgid = if pgid == 0 {
@@ -9045,11 +9071,14 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
                 // for BOTH explicit `pgid > 0` and implicit `pgid == 0` so a
                 // reused local PID held by an unrelated non-leader after leader
                 // reap can neither shadow nor collide with a surviving group.
+                // Defer cross-session EPERM until after `validate_setpgid_rules`
+                // so POSIX ESRCH / EACCES precedence is strictly preserved.
                 if current_identity.pid_in(ns.id().raw()) == Some(local_pgid) {
                     if !current.same_session(caller_job) {
-                        return Err(SyscallError::EPERM);
+                        cross_session_collision = true;
+                    } else {
+                        existing = Some((current, current_identity.clone()));
                     }
-                    existing = Some((current, current_identity.clone()));
                     current.pgid
                 } else {
                     let mut found_pgid = None;
@@ -9061,10 +9090,11 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
                         let (job, id) = p.thread_group.job_and_pgid_ns_identity();
                         if id.pid_in(ns.id().raw()) == Some(local_pgid) {
                             if !job.same_session(caller_job) {
-                                return Err(SyscallError::EPERM);
+                                cross_session_collision = true;
+                            } else {
+                                existing = Some((job, id));
                             }
                             found_pgid = Some(job.pgid);
-                            existing = Some((job, id));
                             break;
                         }
                     }
@@ -9092,7 +9122,7 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
         }
     };
 
-    if existing.is_none() {
+    if existing.is_none() && !cross_session_collision {
         if current.pgid == new_pgid {
             existing = Some((current, current_identity));
         } else {
@@ -9127,8 +9157,9 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
     )?;
 
     // Preserve ESRCH / EACCES precedence above. Equal numbers alone
-    // cannot authorize a join after the session leader's PID is reused.
-    if !current.same_session(caller_job) {
+    // cannot authorize a join after the session leader's PID is reused, nor
+    // may a target collide with a surviving group in another session.
+    if !current.same_session(caller_job) || cross_session_collision {
         return Err(SyscallError::EPERM);
     }
     let (next_job, next_identity) = match existing {
@@ -11598,6 +11629,59 @@ mod waitid_oracle_tests {
         );
         assert_eq!(reuser.lock().thread_group.pgid(), reaped60_global);
         assert_eq!(reuser.lock().thread_group.pgid_in_namespace(&ns), Some(60));
+        // Non-leader worker thread whose leader is a detached zombie (local TGID 70)
+        // while the worker's own local TID (60) collides with surviving group 60:
+        // implicit `setpgid(0, 0)` MUST use the leader's local TGID 70, NOT worker TID 60!
+        let detached_leader_pid = filler_start + 32;
+        let worker_pid = filler_start + 33;
+        let detached_leader = crate::process::Process::try_new_pcb(
+            detached_leader_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-dleader", ""),
+            120,
+        )
+        .expect("detached_leader");
+        let worker = crate::process::Process::try_new_pcb(
+            worker_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-worker", ""),
+            120,
+        )
+        .expect("worker");
+        attach_ns(&detached_leader, detached_leader_pid, 70, true);
+        attach_ns(&worker, worker_pid, 60, false);
+        let worker_tg = Arc::clone(&detached_leader.lock().thread_group);
+        worker_tg.inherit_job_control(&parent_tg);
+        {
+            let mut dl = detached_leader.lock();
+            dl.state = ProcessState::Zombie;
+            dl.exit_code = Some(0);
+            dl.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+        {
+            let mut w = worker.lock();
+            w.state = ProcessState::Ready;
+            w.tgid = detached_leader_pid;
+            w.thread_group = Arc::clone(&worker_tg);
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[detached_leader_pid] = Some(detached_leader.clone());
+            table[worker_pid] = Some(worker.clone());
+        }
+        assert_eq!(
+            setpgid_for_caller(worker_pid, 0, 0),
+            Ok(0),
+            "non-leader worker setpgid(0, 0) must use detached leader's local TGID 70, not worker TID 60"
+        );
+        assert_eq!(worker.lock().thread_group.pgid(), detached_leader_pid);
+        assert_eq!(worker.lock().thread_group.pgid_in_namespace(&ns), Some(70));
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[detached_leader_pid] = None;
+            table[worker_pid] = None;
+        }
         let reuser_chain_detach = core::mem::replace(
             &mut reuser.lock().pid_ns_chain,
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
