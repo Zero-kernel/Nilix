@@ -27282,31 +27282,110 @@ mod ext2_fastpath_tests {
 
         // 4. Synchronous pass clears pre-existing PENDING (with or without
         //    PASS_FAILED) only if no concurrent publication or pass failure
-        //    intervened since entry.
+        //    intervened since `begin_orphan_sync_pass()` claimed entry state.
         fs.mark_orphan_retry();
         fs.mark_orphan_retry_pass_failed();
-        let start_failed = fs.orphan_retry_state.load(Ordering::Acquire);
+        let start_failed = fs.begin_orphan_sync_pass();
         assert!(fs.complete_orphan_sync_pass(start_failed));
         assert!(!fs.orphan_retry_pending());
 
+        // Repeated pass failure after entering sync with PASS_FAILED already
+        // set must remain distinguishable and prevent sync from clearing PENDING.
         fs.mark_orphan_retry();
-        let start_clean = fs.orphan_retry_state.load(Ordering::Acquire);
+        fs.mark_orphan_retry_pass_failed();
+        let start_repeated = fs.begin_orphan_sync_pass();
+        fs.mark_orphan_retry_pass_failed();
+        assert!(!fs.complete_orphan_sync_pass(start_repeated));
+        assert!(fs.orphan_retry_pending());
+        let clear_after_repeated = fs.begin_orphan_sync_pass();
+        assert!(fs.complete_orphan_sync_pass(clear_after_repeated));
+        assert!(!fs.orphan_retry_pending());
+
+        fs.mark_orphan_retry();
+        let start_clean = fs.begin_orphan_sync_pass();
         fs.mark_orphan_retry_pass_failed();
         assert!(!fs.complete_orphan_sync_pass(start_clean));
         assert!(fs.orphan_retry_pending());
-        let start_after_fail = fs.orphan_retry_state.load(Ordering::Acquire);
+        let start_after_fail = fs.begin_orphan_sync_pass();
         fs.mark_orphan_retry();
         assert!(!fs.complete_orphan_sync_pass(start_after_fail));
         assert!(fs.orphan_retry_pending());
-        let final_state = fs.orphan_retry_state.load(Ordering::Acquire);
+        let final_state = fs.begin_orphan_sync_pass();
         assert!(fs.complete_orphan_sync_pass(final_state));
         assert!(!fs.orphan_retry_pending());
 
-        // 5. Full-queue enqueue publishes retry BEFORE exposing OverflowMount.
+        // 5. Full-queue enqueue publishes retry BEFORE exposing OverflowMount
+        //    and private queue checks never disturb global RELEASED_NONEMPTY.
         namespace::assert_full_queue_enqueue_publishes_retry_before_overflow_mount(&fs);
-        let final_state = fs.orphan_retry_state.load(Ordering::Acquire);
+        let final_state = fs.begin_orphan_sync_pass();
         assert!(fs.complete_orphan_sync_pass(final_state));
         assert!(!fs.orphan_retry_pending());
+
+        // 6. Final reclaimable chain entry returns `end_of_pass = true`:
+        //    - Under persistent orphan_lock contention: `find_reclaimable_orphan`
+        //      returns `Contended` and `reap_released_orphan` marks retry
+        //      without re-enqueueing into `RELEASED`.
+        //    - When final entry hits a retryable failure (`PASS_FAILED`),
+        //      completing `epoch` defers cleanly (`DeferredAfterPassFailure`).
+        //    - When final entry is reaped cleanly, completing `epoch` clears
+        //      `PENDING` immediately (`Cleared`).
+        let root = fs.root_inode();
+        let orphan = fs
+            .create(
+                &root,
+                "tail-orphan.bin",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap();
+        let orphan_ino = orphan.ino() as u32;
+        fs.unlink(
+            &root,
+            "tail-orphan.bin",
+            orphan.ino(),
+            Some(false),
+            &crate::topology::write().setup(0, 0),
+        )
+        .unwrap();
+        drop(orphan);
+        let queued_before = namespace::released_queue_total_len();
+        fs.mark_orphan_retry();
+        {
+            let _held = fs.orphan_lock.lock();
+            assert_eq!(
+                fs.find_reclaimable_orphan(),
+                namespace::OrphanScan::Contended
+            );
+            assert!(namespace::reap_released_orphan_overflow_step(
+                &fs, orphan_ino
+            ));
+            assert_eq!(namespace::released_queue_total_len(), queued_before);
+        }
+        let contended_epoch = fs.orphan_retry_epoch();
+        assert_eq!(
+            fs.complete_orphan_retry_pass(contended_epoch),
+            namespace::OrphanRetryPassOutcome::DeferredAfterPassFailure
+        );
+        assert!(fs.orphan_retry_pending());
+
+        match fs.find_reclaimable_orphan() {
+            namespace::OrphanScan::Found {
+                ino,
+                epoch,
+                end_of_pass,
+            } => {
+                assert_eq!(ino, orphan_ino);
+                assert!(end_of_pass);
+                assert!(namespace::reap_released_orphan_overflow_step(&fs, ino));
+                assert_eq!(
+                    fs.complete_orphan_retry_pass(epoch),
+                    namespace::OrphanRetryPassOutcome::Cleared
+                );
+            }
+            other => panic!("expected final-entry Found, got {:?}", other),
+        }
+        assert!(!fs.orphan_retry_pending());
+        assert_eq!(fs.superblock.read().last_orphan, 0);
     }
 
     #[test]
