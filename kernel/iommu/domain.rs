@@ -102,11 +102,15 @@ enum MappingState {
 struct TrackedMapping {
     entry: MappingEntry,
     state: MappingState,
+    /// Monotonic mapping generation preventing a delayed `commit_unmap` from
+    /// retiring a subsequent mapping installed at the same IOVA range.
+    generation: u64,
 }
 
 struct MappingRegistry {
     entries: AdmittedMap<u64, TrackedMapping>,
     owned_bytes: u64,
+    next_generation: u64,
 }
 
 impl MappingRegistry {
@@ -114,7 +118,14 @@ impl MappingRegistry {
         Self {
             entries: AdmittedMap::new(HeapClass::Device),
             owned_bytes: 0,
+            next_generation: 1,
         }
+    }
+
+    fn alloc_generation(&mut self) -> Option<u64> {
+        let gen = self.next_generation;
+        self.next_generation = gen.checked_add(1)?;
+        Some(gen)
     }
 
     /// Only a failed allocation in the detached staging phase proves that
@@ -407,6 +418,9 @@ impl Domain {
             .owned_bytes
             .checked_add(size_u64)
             .ok_or(IommuError::InvalidRange)?;
+        let generation = registry
+            .alloc_generation()
+            .ok_or(IommuError::InvalidRange)?;
 
         // Publish ownership before any SLPT leaf can become hardware-visible.
         // Capacity is already admitted, so this cannot allocate. If the
@@ -419,6 +433,7 @@ impl Domain {
                 TrackedMapping {
                     entry,
                     state: MappingState::Installing,
+                    generation,
                 },
             )
             .map_err(|_| IommuError::PageTableAllocFailed)?;
@@ -455,7 +470,7 @@ impl Domain {
     ///
     /// * `Ok(())` - Unmapping successful
     /// * `Err(IommuError)` - Unmapping failed
-    pub(crate) fn prepare_unmap(&self, iova: u64, size: usize) -> Result<(), IommuError> {
+    pub(crate) fn prepare_unmap(&self, iova: u64, size: usize) -> Result<u64, IommuError> {
         // Validate inputs
         if size == 0 || (size & (IOMMU_PAGE_SIZE - 1)) != 0 {
             return Err(IommuError::InvalidRange);
@@ -496,6 +511,7 @@ impl Domain {
                 return Err(IommuError::HardwareInitFailed);
             }
         }
+        let generation = tracked.generation;
 
         // Retain the tombstone and mapped-byte ownership until every unit has
         // acknowledged invalidation. Re-entry is allocation-free and retries
@@ -504,16 +520,24 @@ impl Domain {
             self.clear_mapping(iova, size)?;
         }
 
-        Ok(())
+        Ok(generation)
     }
 
-    pub(crate) fn commit_unmap(&self, iova: u64, size: usize) -> Result<(), IommuError> {
+    pub(crate) fn commit_unmap(
+        &self,
+        iova: u64,
+        size: usize,
+        generation: u64,
+    ) -> Result<(), IommuError> {
         let mut registry = self.mappings.lock();
         let tracked = registry
             .entries
             .get(&iova)
             .ok_or(IommuError::InvalidRange)?;
-        if tracked.entry.size != size || tracked.state != MappingState::Unmapping {
+        if tracked.entry.size != size
+            || tracked.state != MappingState::Unmapping
+            || tracked.generation != generation
+        {
             return Err(IommuError::InvalidRange);
         }
         let next_owned_bytes = match registry.owned_bytes.checked_sub(tracked.entry.size as u64) {
@@ -529,7 +553,10 @@ impl Domain {
             .entries
             .remove_retaining_capacity(&iova)
             .ok_or(IommuError::HardwareInitFailed)?;
-        if removed.entry.size != size || removed.state != MappingState::Unmapping {
+        if removed.entry.size != size
+            || removed.state != MappingState::Unmapping
+            || removed.generation != generation
+        {
             return Err(IommuError::HardwareInitFailed);
         }
         registry.owned_bytes = next_owned_bytes;
@@ -904,13 +931,8 @@ impl Domain {
         // return the physical frames to the allocator.
         newly_allocated_tables.clear();
 
-        // Memory fence to ensure all PTE writes are visible before
-        // returning. The caller (map_range in lib.rs) will issue IOTLB invalidation
-        // via MMIO writes. While x86 provides strong store ordering (stores are
-        // not reordered with other stores), an explicit fence provides:
-        // 1. Defense-in-depth for future non-x86 ports
-        // 2. Clear documentation of the ordering requirement
-        // 3. Ensures PTE writes complete before IOTLB invalidation MMIO
+        // Publish all PTE writes before the caller exposes the mapping to
+        // the device or performs any CAP.CM invalidation or CAP.RWBF flush.
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         Ok(())
@@ -1033,6 +1055,7 @@ pub fn run_mapping_tracker_self_test() {
         entry.iova = 0x4000;
         entry.phys = entry.iova;
         for error in [IommuError::PageTableAllocFailed, IommuError::InvalidRange] {
+            let generation = registry.alloc_generation().expect("test generation");
             registry
                 .entries
                 .try_insert(
@@ -1040,6 +1063,7 @@ pub fn run_mapping_tracker_self_test() {
                     TrackedMapping {
                         entry,
                         state: MappingState::Installing,
+                        generation,
                     },
                 )
                 .expect("staged tracker entry");
@@ -1060,18 +1084,18 @@ pub fn run_mapping_tracker_self_test() {
             }
         }
     }
-    domain
+    let gen4000 = domain
         .prepare_unmap(0x4000, IOMMU_PAGE_SIZE)
         .expect("prepare quarantined range");
     domain
-        .commit_unmap(0x4000, IOMMU_PAGE_SIZE)
+        .commit_unmap(0x4000, IOMMU_PAGE_SIZE, gen4000)
         .expect("retire quarantined range");
-    domain
+    let gen2000 = domain
         .prepare_unmap(0x2000, IOMMU_PAGE_SIZE)
         .expect("mapping retirement preparation");
     assert_eq!(domain.mapping_count(), 1);
     domain
-        .commit_unmap(0x2000, IOMMU_PAGE_SIZE)
+        .commit_unmap(0x2000, IOMMU_PAGE_SIZE, gen2000)
         .expect("mapping retirement commit");
     assert_eq!(domain.mapping_count(), 0);
 }
@@ -1260,5 +1284,270 @@ impl SlPageTable {
         if crate::requires_cache_flush() {
             crate::flush_vtd_cache_range(slot as *const u8, core::mem::size_of::<SlPte>());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::sync::Arc;
+
+    struct CurrentOwnerGuard;
+    impl Drop for CurrentOwnerGuard {
+        fn drop(&mut self) {
+            mm::heap_admission::set_current_owner(None);
+        }
+    }
+
+    #[test]
+    fn map_range_staging_quota_exhaustion_rolls_back_without_poison() {
+        mm::publish_heap_budgets();
+        let owner =
+            mm::heap_admission::HeapOwner::try_new_for_uid(43802).expect("iommu test heap owner");
+        let domain = Domain::new_paged(1).expect("paged domain");
+        // Populate a non-zero root physical address so `install_mapping` enters
+        // the detached `HeapClass::Device` staging reservation without invoking
+        // the bare-metal frame allocator; clear it via RAII before `Domain::drop`
+        // so drop does not walk the synthetic address.
+        struct FakeRootGuard<'a>(&'a Domain);
+        impl Drop for FakeRootGuard<'_> {
+            fn drop(&mut self) {
+                self.0.page_table_root.store(0, Ordering::Release);
+            }
+        }
+        domain.page_table_root.store(0x1000, Ordering::Release);
+        let _root_guard = FakeRootGuard(&domain);
+
+        // Seed one live mapping and pre-reserve capacity for one additional
+        // registry entry so `map_range` publishes `Installing` before reaching
+        // `install_mapping`'s staging `AdmittedVec::try_reserve_exact`.
+        {
+            let mut registry = domain.mappings.lock();
+            let generation = registry.alloc_generation().expect("seed generation");
+            registry
+                .entries
+                .try_insert(
+                    0x2000,
+                    TrackedMapping {
+                        entry: MappingEntry {
+                            iova: 0x2000,
+                            phys: 0x2000,
+                            size: IOMMU_PAGE_SIZE,
+                            write: true,
+                        },
+                        state: MappingState::Live,
+                        generation,
+                    },
+                )
+                .expect("seed live entry");
+            registry.owned_bytes = IOMMU_PAGE_SIZE as u64;
+            registry
+                .entries
+                .ensure_capacity_for(1)
+                .expect("pre-reserve registry slot");
+        }
+
+        mm::heap_admission::set_current_owner(Some(Arc::clone(&owner)));
+        let _owner_guard = CurrentOwnerGuard;
+
+        // Exhaust only this owner's non-exec budget using disjoint classes so
+        // global `HeapClass::Device` headroom remains unaffected for parallel tests.
+        let non_exec = mm::heap_admission::runtime_owner_non_exec_bytes();
+        let p_part = (non_exec / 2).min(256 * 1024);
+        let r_part = (non_exec - p_part) / 2;
+        let c_part = non_exec - p_part - r_part;
+        let f_pipe = mm::heap_admission::try_reserve_owned(
+            HeapClass::Pipe,
+            p_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("pipe filler");
+        let f_ram = mm::heap_admission::try_reserve_owned(
+            HeapClass::RamFs,
+            r_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("ramfs filler");
+        let f_cov = mm::heap_admission::try_reserve_owned(
+            HeapClass::Coverage,
+            c_part,
+            Some(Arc::clone(&owner)),
+        )
+        .expect("coverage filler");
+
+        let res = domain.map_range(0x4000, 0x4000, 16 * IOMMU_PAGE_SIZE, true);
+        assert_eq!(
+            res,
+            Err(IommuError::PageTableAllocFailed),
+            "staging quota failure must report PageTableAllocFailed, not HardwareInitFailed"
+        );
+
+        {
+            let registry = domain.mappings.lock();
+            assert_eq!(
+                registry.entries.len(),
+                1,
+                "failed staging reservation must not leave a MapPoisoned tombstone"
+            );
+            assert!(registry.entries.get(&0x4000).is_none());
+            assert_eq!(
+                registry.owned_bytes, IOMMU_PAGE_SIZE as u64,
+                "owned_bytes must roll back exactly on PageTableAllocFailed"
+            );
+            assert_eq!(
+                registry.entries.get(&0x2000).map(|t| t.state),
+                Some(MappingState::Live),
+                "unrelated live mapping must remain intact"
+            );
+        }
+
+        drop((f_pipe, f_ram, f_cov));
+        assert!(owner.is_empty());
+    }
+
+    #[test]
+    fn abort_install_distinguishes_alloc_rollback_from_poison_and_corruption() {
+        mm::publish_heap_budgets();
+        let mut registry = MappingRegistry::new();
+        let make_entry = |iova| MappingEntry {
+            iova,
+            phys: iova,
+            size: IOMMU_PAGE_SIZE,
+            write: true,
+        };
+
+        // 1. Missing entry fails closed.
+        assert_eq!(
+            registry.abort_install(0x1000, IommuError::PageTableAllocFailed),
+            IommuError::HardwareInitFailed
+        );
+
+        // 2. Installing + PageTableAllocFailed rolls back entry and owned_bytes cleanly.
+        let gen2000 = registry.alloc_generation().expect("gen 0x2000");
+        registry
+            .entries
+            .try_insert(
+                0x2000,
+                TrackedMapping {
+                    entry: make_entry(0x2000),
+                    state: MappingState::Installing,
+                    generation: gen2000,
+                },
+            )
+            .expect("insert 0x2000");
+        registry.owned_bytes = IOMMU_PAGE_SIZE as u64;
+        assert_eq!(
+            registry.abort_install(0x2000, IommuError::PageTableAllocFailed),
+            IommuError::PageTableAllocFailed
+        );
+        assert!(registry.entries.is_empty());
+        assert_eq!(registry.owned_bytes, 0);
+
+        // 3. Installing + non-alloc error quarantines as MapPoisoned and keeps owned_bytes.
+        let gen3000 = registry.alloc_generation().expect("gen 0x3000");
+        registry
+            .entries
+            .try_insert(
+                0x3000,
+                TrackedMapping {
+                    entry: make_entry(0x3000),
+                    state: MappingState::Installing,
+                    generation: gen3000,
+                },
+            )
+            .expect("insert 0x3000");
+        registry.owned_bytes = IOMMU_PAGE_SIZE as u64;
+        assert_eq!(
+            registry.abort_install(0x3000, IommuError::InvalidRange),
+            IommuError::HardwareInitFailed
+        );
+        assert_eq!(
+            registry.entries.get(&0x3000).map(|t| t.state),
+            Some(MappingState::MapPoisoned)
+        );
+        assert_eq!(registry.owned_bytes, IOMMU_PAGE_SIZE as u64);
+
+        // 4. Non-Installing state marks AccountingCorrupt.
+        let gen4000 = registry.alloc_generation().expect("gen 0x4000");
+        registry
+            .entries
+            .try_insert(
+                0x4000,
+                TrackedMapping {
+                    entry: make_entry(0x4000),
+                    state: MappingState::Live,
+                    generation: gen4000,
+                },
+            )
+            .expect("insert 0x4000");
+        assert_eq!(
+            registry.abort_install(0x4000, IommuError::PageTableAllocFailed),
+            IommuError::HardwareInitFailed
+        );
+        assert_eq!(
+            registry.entries.get(&0x4000).map(|t| t.state),
+            Some(MappingState::AccountingCorrupt)
+        );
+
+        // 5. owned_bytes underflow marks AccountingCorrupt.
+        let gen5000 = registry.alloc_generation().expect("gen 0x5000");
+        registry
+            .entries
+            .try_insert(
+                0x5000,
+                TrackedMapping {
+                    entry: make_entry(0x5000),
+                    state: MappingState::Installing,
+                    generation: gen5000,
+                },
+            )
+            .expect("insert 0x5000");
+        registry.owned_bytes = 0;
+        assert_eq!(
+            registry.abort_install(0x5000, IommuError::PageTableAllocFailed),
+            IommuError::HardwareInitFailed
+        );
+        assert_eq!(
+            registry.entries.get(&0x5000).map(|t| t.state),
+            Some(MappingState::AccountingCorrupt)
+        );
+    }
+
+    #[test]
+    fn delayed_unmap_commit_cannot_retire_newer_mapping_generation() {
+        mm::publish_heap_budgets();
+        let domain = Domain::new_identity(7).expect("identity domain");
+        domain
+            .map_range(0x8000, 0x8000, IOMMU_PAGE_SIZE, true)
+            .unwrap();
+
+        // Two concurrent unmaps prepare generation 1 (one commits, one is delayed).
+        let gen1_a = domain.prepare_unmap(0x8000, IOMMU_PAGE_SIZE).unwrap();
+        let gen1_b = domain.prepare_unmap(0x8000, IOMMU_PAGE_SIZE).unwrap();
+        assert_eq!(gen1_a, gen1_b);
+        domain
+            .commit_unmap(0x8000, IOMMU_PAGE_SIZE, gen1_a)
+            .unwrap();
+        assert_eq!(domain.mapping_count(), 0);
+
+        // A replacement mapping is installed at the same IOVA and begins unmapping.
+        domain
+            .map_range(0x8000, 0x8000, IOMMU_PAGE_SIZE, true)
+            .unwrap();
+        let gen2 = domain.prepare_unmap(0x8000, IOMMU_PAGE_SIZE).unwrap();
+        assert_ne!(gen2, gen1_a);
+
+        // The delayed generation-1 commit must fail without retiring generation 2.
+        assert_eq!(
+            domain.commit_unmap(0x8000, IOMMU_PAGE_SIZE, gen1_b),
+            Err(IommuError::InvalidRange)
+        );
+        assert_eq!(domain.mapping_count(), 1);
+        assert_eq!(domain.mapped_bytes(), IOMMU_PAGE_SIZE as u64);
+
+        // Generation 2 still commits cleanly.
+        domain.commit_unmap(0x8000, IOMMU_PAGE_SIZE, gen2).unwrap();
+        assert_eq!(domain.mapping_count(), 0);
+        assert_eq!(domain.mapped_bytes(), 0);
     }
 }

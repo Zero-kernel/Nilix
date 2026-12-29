@@ -529,6 +529,15 @@ pub fn boottime_ns() -> u64 {
     monotonic_ns()
 }
 
+/// Boot clock visible to the current task, including its time namespace offset.
+pub fn current_boottime_ns() -> u64 {
+    let host = boottime_ns();
+    if !crate::time_namespace::any_nonzero_timens_offsets() {
+        return host;
+    }
+    crate::process::current_time_ns().map_or(host, |ns| ns.apply_boottime_ns(host))
+}
+
 /// Coarse tick-granularity monotonic uptime in nanoseconds (`CLOCK_MONOTONIC_COARSE` /
 /// `bpf_ktime_get_coarse_ns`), updated on timer ticks at 1 ms resolution without TSC/HPET reads.
 #[inline]
@@ -626,11 +635,19 @@ pub fn on_timer_tick_delta(delta: u64) {
     let need_rto = current.saturating_sub(last_rto) >= TCP_TIMER_SWEEP_INTERVAL_MS;
     let need_tw = current.saturating_sub(last_tw) >= TIME_WAIT_SWEEP_INTERVAL_MS;
 
-    // Check if deferred work is pending from previous tick
+    // Check if deferred TCP timer work is pending from previous tick.
     let had_deferred = TCP_TIMER_DEFERRED.load(Ordering::Acquire);
+    // Evaluate matured `sch_fq` TX deadlines independently of the coarser TCP
+    // RTO/TIME_WAIT sweep cadence so FQ wakeups neither wait for a TCP sweep nor
+    // trigger unnecessary full TCP socket-table scans on every tick.
+    let fq_due = net::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= monotonic_ns());
+    if fq_due {
+        crate::softirq::raise_softirq_irqoff(crate::softirq::SoftirqVec::NetTx);
+        crate::request_resched_from_irq();
+    }
 
-    // Early exit if neither timer has fired and no deferred work
-    if !need_rto && !need_tw && !had_deferred {
+    // Early exit if no actual TCP timer sweep or deferred TCP timer work is due.
+    if !tcp_timer_irq_should_defer(need_rto, need_tw, had_deferred) {
         return;
     }
 
@@ -671,8 +688,7 @@ pub fn on_timer_tick_delta(delta: u64) {
     // All TCP timer work (retransmit, FIN, keepalive, SYN sweep, cleanup) is
     // deferred to process context via drain_deferred_tcp_timers() which is called
     // from reschedule_if_needed() at every syscall return.
-    let fq_due = net::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= monotonic_ns());
-    if run_rto || run_tw || had_deferred || fq_due {
+    if tcp_timer_irq_should_defer(run_rto, run_tw, had_deferred) {
         // Store timestamp and TW flag before setting the DEFERRED flag (Release)
         // so drain_deferred_tcp_timers() sees consistent values when it loads
         // DEFERRED with Acquire.
@@ -687,11 +703,21 @@ pub fn on_timer_tick_delta(delta: u64) {
             .ok();
         TCP_TIMER_DEFERRED.store(true, Ordering::Release);
         crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_TCP_TIMERS);
-        if fq_due {
-            crate::softirq::raise_softirq_irqoff(crate::softirq::SoftirqVec::NetTx);
-        }
         crate::request_resched_from_irq();
     }
+}
+
+/// Pure decision predicate for whether a timer IRQ tick must schedule deferred
+/// TCP RTO/TIME_WAIT timer work (`TCP_TIMER_DEFERRED`). Paced `sch_fq` TX
+/// deadlines are published independently via `SoftirqVec::NetTx` so FQ ticks
+/// never trigger full TCP socket-table scans.
+#[inline]
+pub(crate) fn tcp_timer_irq_should_defer(
+    need_rto: bool,
+    need_tw: bool,
+    had_deferred: bool,
+) -> bool {
+    need_rto || need_tw || had_deferred
 }
 
 /// Compute the maximum safe tickless `NO_HZ_IDLE` sleep duration (in nanoseconds)
@@ -713,6 +739,7 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
         // 1 ms ticks whenever any AP is active or deferred timer work is queued.
         if PROCESS_TIMER_DEFERRED.load(Ordering::Acquire)
             || TCP_TIMER_DEFERRED.load(Ordering::Acquire)
+            || net::fq_tx_resched_pending()
             || !crate::rcu::all_other_online_cpus_idle(0)
         {
             return MIN_IDLE_NS;
@@ -2003,5 +2030,139 @@ mod tsc_timekeeper_tests {
             assert_eq!(entry.notify, PosixTimerNotify::None);
         }
         delete_posix_timer(tgid, timer_id).expect("owner can still delete timer");
+    }
+
+    #[test]
+    fn fq_due_triggers_tcp_timer_irq_defer_without_rto_or_tw_sweep() {
+        // 1. Predicate: FQ-only deadlines must NOT arm TCP_TIMER_DEFERRED when no
+        //    RTO or TIME_WAIT sweep is due.
+        assert!(!tcp_timer_irq_should_defer(false, false, false));
+        assert!(tcp_timer_irq_should_defer(true, false, false));
+        assert!(tcp_timer_irq_should_defer(false, true, false));
+        assert!(tcp_timer_irq_should_defer(false, false, true));
+
+        // 2. End-to-end production `on_timer_tick_delta` check: exercise both a
+        //    future FQ deadline (negative case) and a matured FQ deadline
+        //    (positive case) with TCP RTO/TIME_WAIT sweeps suppressed.
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let prev_rto = LAST_TCP_TIMER_SWEEP.load(Ordering::Acquire);
+        let prev_tw = LAST_TIME_WAIT_SWEEP.load(Ordering::Acquire);
+        let prev_tcp_def = TCP_TIMER_DEFERRED.load(Ordering::Acquire);
+        let prev_tcp_def_tw = TCP_TIMER_DEFERRED_TW.load(Ordering::Acquire);
+        let prev_resched = crate::scheduler_hook::irq_resched_pending_for_test();
+        let prev_net_tx = crate::softirq::has_pending_net_tx_softirq();
+        let prev_sched_softirq = (cpu_local::current_cpu()
+            .sched_pending_flags
+            .load(Ordering::Acquire)
+            & cpu_local::SCHED_FLAG_SOFTIRQ_PENDING)
+            != 0;
+        struct RestoreTimeFqTest {
+            prev_rto: u64,
+            prev_tw: u64,
+            prev_tcp_def: bool,
+            prev_tcp_def_tw: bool,
+            prev_resched: bool,
+            prev_net_tx: bool,
+            prev_sched_softirq: bool,
+        }
+        impl Drop for RestoreTimeFqTest {
+            fn drop(&mut self) {
+                let _ = net::fq_drain_ready_tcp_v4(u64::MAX - 1, net::FQ_DEFAULT_PLIMIT, |_| {});
+                let _ = net::fq_gc_idle_flows(u64::MAX - 1, net::FQ_MAX_FLOWS);
+                LAST_TCP_TIMER_SWEEP.store(self.prev_rto, Ordering::Release);
+                LAST_TIME_WAIT_SWEEP.store(self.prev_tw, Ordering::Release);
+                TCP_TIMER_DEFERRED.store(self.prev_tcp_def, Ordering::Release);
+                TCP_TIMER_DEFERRED_TW.store(self.prev_tcp_def_tw, Ordering::Release);
+                crate::scheduler_hook::set_irq_resched_pending_for_test(self.prev_resched);
+                if self.prev_net_tx {
+                    crate::softirq::set_pending_softirq_for_test(crate::softirq::SoftirqVec::NetTx);
+                } else {
+                    crate::softirq::clear_pending_softirq_for_test(
+                        crate::softirq::SoftirqVec::NetTx,
+                    );
+                }
+                if self.prev_sched_softirq {
+                    cpu_local::current_cpu()
+                        .set_sched_pending_flag(cpu_local::SCHED_FLAG_SOFTIRQ_PENDING);
+                } else {
+                    cpu_local::current_cpu()
+                        .clear_sched_pending_flag(cpu_local::SCHED_FLAG_SOFTIRQ_PENDING);
+                }
+            }
+        }
+        let _restore = RestoreTimeFqTest {
+            prev_rto,
+            prev_tw,
+            prev_tcp_def,
+            prev_tcp_def_tw,
+            prev_resched,
+            prev_net_tx,
+            prev_sched_softirq,
+        };
+
+        // Start clean with no queued FQ work and no pending TCP sweeps.
+        let _ = net::fq_drain_ready_tcp_v4(u64::MAX - 1, net::FQ_DEFAULT_PLIMIT, |_| {});
+        let _ = net::fq_gc_idle_flows(u64::MAX - 1, net::FQ_MAX_FLOWS);
+        let now_ticks = TICK_COUNT.load(Ordering::Acquire);
+        LAST_TCP_TIMER_SWEEP.store(now_ticks.saturating_add(1000), Ordering::Release);
+        LAST_TIME_WAIT_SWEEP.store(now_ticks.saturating_add(1000), Ordering::Release);
+        TCP_TIMER_DEFERRED.store(false, Ordering::Release);
+        TCP_TIMER_DEFERRED_TW.store(false, Ordering::Release);
+        crate::softirq::clear_pending_softirq_for_test(crate::softirq::SoftirqVec::NetTx);
+        crate::scheduler_hook::set_irq_resched_pending_for_test(false);
+
+        let flow = net::fq_flow_hash_v4(
+            0,
+            net::Ipv4Addr([10, 0, 7, 1]),
+            net::Ipv4Addr([10, 0, 7, 2]),
+            4444,
+            443,
+        );
+        let mk_seg = || net::FqTxTcpSegment {
+            sock_id: None,
+            conn_gen: 0,
+            src_ip: Some(net::Ipv4Addr([10, 0, 7, 1])),
+            dst_ip: net::Ipv4Addr([10, 0, 7, 2]),
+            net_ns_id: 0,
+            ttl: 64,
+            mss: 0,
+            tx_device_pin: None,
+            segment: net::WirePacket::default(),
+        };
+
+        // Negative case: future FQ deadline (10s ahead) must NOT raise NetTx or TCP_TIMER_DEFERRED.
+        let future_ns = monotonic_ns().saturating_add(10_000_000_000);
+        net::fq_enqueue_tcp_v4(flow, mk_seg(), 0, future_ns)
+            .map_err(|(e, _)| e)
+            .expect("enqueue future FQ segment");
+        on_timer_tick_delta(1);
+        assert!(
+            !crate::softirq::has_pending_net_tx_softirq(),
+            "future FQ deadline must not raise NetTx"
+        );
+        assert!(!TCP_TIMER_DEFERRED.load(Ordering::Acquire));
+
+        // Positive case: matured FQ deadline (edt = 1ns <= monotonic_ns()) MUST
+        // raise NetTx and request resched while leaving TCP_TIMER_DEFERRED false.
+        let _ = net::fq_drain_ready_tcp_v4(u64::MAX - 1, net::FQ_DEFAULT_PLIMIT, |_| {});
+        let _ = net::fq_gc_idle_flows(u64::MAX - 1, net::FQ_MAX_FLOWS);
+        crate::scheduler_hook::set_irq_resched_pending_for_test(false);
+        net::fq_enqueue_tcp_v4(flow, mk_seg(), 0, 1)
+            .map_err(|(e, _)| e)
+            .expect("enqueue matured FQ segment");
+        on_timer_tick_delta(1);
+        assert!(
+            crate::softirq::has_pending_net_tx_softirq(),
+            "matured FQ deadline must raise NetTx softirq"
+        );
+        assert!(
+            crate::scheduler_hook::irq_resched_pending_for_test(),
+            "matured FQ deadline must request reschedule from IRQ"
+        );
+        assert!(
+            !TCP_TIMER_DEFERRED.load(Ordering::Acquire),
+            "FQ-only timer wakeup must not arm TCP_TIMER_DEFERRED"
+        );
     }
 }

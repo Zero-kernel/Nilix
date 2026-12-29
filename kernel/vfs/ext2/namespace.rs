@@ -245,24 +245,61 @@ enum ReleasedWork {
     OverflowMount(Weak<Ext2Fs>),
 }
 
-enum OrphanScan {
-    Found(u32),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OrphanScan {
+    Found {
+        ino: u32,
+        epoch: u64,
+        end_of_pass: bool,
+    },
     Incomplete,
+    Contended,
     PassDone(u64),
+}
+
+/// Packed atomic state layout for `Ext2Fs::orphan_retry_state`:
+/// - bit 0: a follow-up orphan sweep is pending.
+/// - bit 1: a retryable failure occurred during the active overflow sweep
+///   (preserving `PENDING` across `PassDone` without resetting the resumable
+///   cursor mid-sweep or spinning the worker under persistent OOM).
+/// - bits 2..63: monotonic 62-bit epoch bumped on every new retry publication.
+const ORPHAN_RETRY_PENDING: u64 = 1 << 0;
+const ORPHAN_RETRY_PASS_FAILED: u64 = 1 << 1;
+const ORPHAN_RETRY_EPOCH_MASK: u64 = !(ORPHAN_RETRY_PENDING | ORPHAN_RETRY_PASS_FAILED);
+const ORPHAN_RETRY_EPOCH_STEP: u64 = 1 << 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OrphanRetryPassOutcome {
+    /// Clean pass matched `done_epoch` with no pass failures; `PENDING` cleared.
+    Cleared,
+    /// A retryable failure occurred during `done_epoch`; `PENDING` kept and
+    /// epoch advanced for a future trigger without immediate worker re-queue.
+    DeferredAfterPassFailure,
+    /// A newer epoch was published concurrently; `PENDING` stays set and
+    /// callers that popped an overflow registration must re-record the mount.
+    NewEpochPending,
+    /// `PENDING` was already cleared by another sweep.
+    AlreadyCleared,
 }
 
 impl ReleasedOrphans {
     fn sync_nonempty(&self) {
-        RELEASED_NONEMPTY.store(self.len != 0 || self.overflow_len != 0, Ordering::Release);
+        RELEASED_NONEMPTY.store(self.len != 0 || self.overflow_len != 0, Ordering::SeqCst);
     }
 
     fn record_overflow_mount(&mut self, fs: &Arc<Ext2Fs>) {
+        self.record_overflow_mount_inner(fs, true);
+    }
+
+    fn record_overflow_mount_inner(&mut self, fs: &Arc<Ext2Fs>, sync_global: bool) {
         let probe = Arc::downgrade(fs);
         for offset in 0..self.overflow_len {
             let idx = (self.overflow_first + offset) % OVERFLOW_MOUNT_CAPACITY;
             if let Some(existing) = &self.overflow_mounts[idx] {
                 if Weak::ptr_eq(existing, &probe) {
-                    self.sync_nonempty();
+                    if sync_global {
+                        self.sync_nonempty();
+                    }
                     return;
                 }
             }
@@ -281,24 +318,34 @@ impl ReleasedOrphans {
             }
             self.overflow_len = kept;
             if self.overflow_len == OVERFLOW_MOUNT_CAPACITY {
-                self.sync_nonempty();
+                if sync_global {
+                    self.sync_nonempty();
+                }
                 return;
             }
         }
         let tail = (self.overflow_first + self.overflow_len) % OVERFLOW_MOUNT_CAPACITY;
         self.overflow_mounts[tail] = Some(probe);
         self.overflow_len += 1;
-        self.sync_nonempty();
+        if sync_global {
+            self.sync_nonempty();
+        }
     }
 
     fn enqueue(&mut self, fs: &Arc<Ext2Fs>, ino: u32) -> bool {
+        self.enqueue_inner(fs, ino, true)
+    }
+
+    fn enqueue_inner(&mut self, fs: &Arc<Ext2Fs>, ino: u32, sync_global: bool) -> bool {
         let probe = Arc::downgrade(fs);
         // Deduplicate by weak pointer identity (never upgrade/drop Arc under lock).
         for offset in 0..self.len {
             let idx = (self.first + offset) % RELEASE_CAPACITY;
             if let Some((owner, queued_ino)) = &self.entries[idx] {
                 if *queued_ino == ino && Weak::ptr_eq(owner, &probe) {
-                    self.sync_nonempty();
+                    if sync_global {
+                        self.sync_nonempty();
+                    }
                     return true;
                 }
             }
@@ -320,33 +367,49 @@ impl ReleasedOrphans {
             }
             self.len = kept;
             if self.len == RELEASE_CAPACITY {
-                self.record_overflow_mount(fs);
+                // Publish retry state before exposing the overflow registration
+                // so a worker popping it cannot observe `PENDING == 0` and
+                // discard the mount.
+                fs.mark_orphan_retry();
+                self.record_overflow_mount_inner(fs, sync_global);
                 return false;
             }
         }
         let tail = (self.first + self.len) % RELEASE_CAPACITY;
         self.entries[tail] = Some((probe, ino));
         self.len += 1;
-        self.sync_nonempty();
+        if sync_global {
+            self.sync_nonempty();
+        }
         true
     }
 
     fn pop_work(&mut self) -> Option<ReleasedWork> {
+        self.pop_work_inner(true)
+    }
+
+    fn pop_work_inner(&mut self, sync_global: bool) -> Option<ReleasedWork> {
         if self.len != 0 {
             let entry = self.entries[self.first].take();
             self.first = (self.first + 1) % RELEASE_CAPACITY;
             self.len -= 1;
-            self.sync_nonempty();
+            if sync_global {
+                self.sync_nonempty();
+            }
             return entry.map(|(owner, ino)| ReleasedWork::Inode(owner, ino));
         }
         if self.overflow_len != 0 {
             let mount = self.overflow_mounts[self.overflow_first].take();
             self.overflow_first = (self.overflow_first + 1) % OVERFLOW_MOUNT_CAPACITY;
             self.overflow_len -= 1;
-            self.sync_nonempty();
+            if sync_global {
+                self.sync_nonempty();
+            }
             return mount.map(ReleasedWork::OverflowMount);
         }
-        self.sync_nonempty();
+        if sync_global {
+            self.sync_nonempty();
+        }
         None
     }
 }
@@ -354,7 +417,7 @@ impl ReleasedOrphans {
 /// Process-context callback. Never start a kthread inside an inode destructor
 /// and never issue disk I/O from the deferred progress callback itself.
 pub fn dispatch_released_orphans() {
-    if !RELEASED_NONEMPTY.load(Ordering::Acquire) {
+    if !RELEASED_NONEMPTY.load(Ordering::SeqCst) {
         return;
     }
     {
@@ -364,13 +427,13 @@ pub fn dispatch_released_orphans() {
             return;
         }
     }
-    if WORKER_QUEUED.swap(true, Ordering::AcqRel) {
+    if WORKER_QUEUED.swap(true, Ordering::SeqCst) {
         return;
     }
     if kernel_core::workqueue::schedule_work(reap_one, 0).is_err() {
         // Leave RELEASED_NONEMPTY true and clear WORKER_QUEUED so the next
         // periodic tick or drop retries dispatch without holding any Arc here.
-        WORKER_QUEUED.store(false, Ordering::Release);
+        WORKER_QUEUED.store(false, Ordering::SeqCst);
     }
 }
 
@@ -384,34 +447,46 @@ fn reap_one(_: usize) {
         }
         Some(ReleasedWork::OverflowMount(owner)) => {
             if let Some(fs) = owner.upgrade() {
-                if !fs.io_faulted.load(Ordering::Acquire) && fs.orphan_retry.load(Ordering::Acquire)
-                {
+                if !fs.io_faulted.load(Ordering::Acquire) && fs.orphan_retry_pending() {
                     match fs.find_reclaimable_orphan() {
-                        OrphanScan::Found(ino) => {
+                        OrphanScan::Found {
+                            ino,
+                            epoch,
+                            end_of_pass,
+                        } => {
                             let _ = fs.reap_released_orphan_status(ino, false);
                             // Keep draining remaining links in this sweep even
                             // if one inode hit an error, as long as the mount
-                            // itself is not poisoned; the resumable cursor
-                            // already moved past `ino` so it terminates.
-                            if !fs.io_faulted.load(Ordering::Acquire)
-                                && fs.orphan_scan_cursor.load(Ordering::Acquire) != 0
-                            {
-                                RELEASED.lock().record_overflow_mount(&fs);
+                            // itself is not poisoned; when this was the final
+                            // chain entry, run pass completion directly so
+                            // clean sweeps clear PENDING and failed sweeps
+                            // defer cleanly without spinning.
+                            if !fs.io_faulted.load(Ordering::Acquire) {
+                                if end_of_pass {
+                                    if fs.complete_orphan_retry_pass(epoch)
+                                        == OrphanRetryPassOutcome::NewEpochPending
+                                    {
+                                        RELEASED.lock().record_overflow_mount(&fs);
+                                    }
+                                } else {
+                                    RELEASED.lock().record_overflow_mount(&fs);
+                                }
                             }
                         }
                         OrphanScan::Incomplete => {
                             RELEASED.lock().record_overflow_mount(&fs);
                         }
+                        OrphanScan::Contended => {
+                            // Preserve PENDING without immediately re-queueing
+                            // so persistent orphan_lock contention cannot spin
+                            // the worker indefinitely.
+                            fs.mark_orphan_retry_pass_failed();
+                        }
                         OrphanScan::PassDone(done_epoch) => {
-                            if fs.orphan_retry_epoch.load(Ordering::Acquire) == done_epoch {
-                                fs.orphan_retry.store(false, Ordering::Release);
-                                // Re-check after clearing so a concurrent
-                                // release between the load and store is never lost.
-                                if fs.orphan_retry_epoch.load(Ordering::Acquire) != done_epoch {
-                                    fs.orphan_retry.store(true, Ordering::Release);
-                                    RELEASED.lock().record_overflow_mount(&fs);
-                                }
-                            } else {
+                            if fs.complete_orphan_retry_pass(done_epoch)
+                                == OrphanRetryPassOutcome::NewEpochPending
+                                && !fs.io_faulted.load(Ordering::Acquire)
+                            {
                                 RELEASED.lock().record_overflow_mount(&fs);
                             }
                         }
@@ -421,8 +496,8 @@ fn reap_one(_: usize) {
         }
         None => {}
     }
-    WORKER_QUEUED.store(false, Ordering::Release);
-    if RELEASED_NONEMPTY.load(Ordering::Acquire) {
+    WORKER_QUEUED.store(false, Ordering::SeqCst);
+    if RELEASED_NONEMPTY.load(Ordering::SeqCst) {
         kernel_core::scheduler_hook::request_orphan_dispatch();
     }
 }
@@ -2709,6 +2784,8 @@ impl Ext2Fs {
         name: &str,
         expected_ino: u64,
         must_be_dir: Option<bool>,
+        context: Option<&crate::topology::MutationContext<'_>>,
+        committed_out: Option<&AtomicBool>,
     ) -> Result<(), FsError> {
         valid_name(name)?;
         self.ensure_io_healthy()?;
@@ -2862,10 +2939,17 @@ impl Ext2Fs {
                 return Err(failure.error);
             }
         }
+        if let Some(ctx) = context {
+            ctx.mark_target_removed();
+        }
+        if let Some(committed) = committed_out {
+            committed.store(true, Ordering::Release);
+        }
         *parent_raw = next_parent;
         *child_raw = next_child;
         if use_unlink_free {
             child.unlinked.store(true, Ordering::Release);
+            self.invalidate_exported_inode_handle(child.ino);
             child.size.store(0, Ordering::Release);
             plan.publish_counts(self)?;
             self.unregister_dirty_inode(child.cache_id);
@@ -2874,6 +2958,9 @@ impl Ext2Fs {
         } else {
             let became_orphan = next_child.links_count == 0;
             child.unlinked.store(became_orphan, Ordering::Release);
+            if became_orphan {
+                self.invalidate_exported_inode_handle(child.ino);
+            }
             self.superblock.write().last_orphan = plan.new_head();
             if let Some(orphan_reservation) = orphan_reservation {
                 orphans.push_head(orphan_reservation);
@@ -2910,6 +2997,7 @@ impl Ext2Fs {
         new_name: &str,
         source_ino: u32,
         dest_ino: u32,
+        context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
         valid_name(old_name)?;
         valid_name(new_name)?;
@@ -3121,10 +3209,15 @@ impl Ext2Fs {
                 return Err(failure.error);
             }
         }
+        context.mark_target_removed();
+        context.mark_rename_committed();
         *parent_raw = next_parent;
         *dest_raw = next_dest;
         let became_orphan = next_dest.links_count == 0;
         dest_inode.unlinked.store(became_orphan, Ordering::Release);
+        if became_orphan {
+            self.invalidate_exported_inode_handle(dest_inode.ino);
+        }
         self.superblock.write().last_orphan = plan.new_head();
         if let Some(orphan_reservation) = orphan_reservation {
             orphans.push_head(orphan_reservation);
@@ -3188,6 +3281,7 @@ impl Ext2Fs {
         new_parent: &Arc<dyn Inode>,
         new_name: &str,
         source_ino: u32,
+        context: Option<&crate::topology::MutationContext<'_>>,
     ) -> Result<(), FsError> {
         valid_name(old_name)?;
         valid_name(new_name)?;
@@ -3360,6 +3454,9 @@ impl Ext2Fs {
                 if !failure.committed {
                     return Err(failure.error);
                 }
+            }
+            if let Some(ctx) = context {
+                ctx.mark_rename_committed();
             }
             *parent_raw = next_parent;
             drop(src_raw);
@@ -3569,6 +3666,9 @@ impl Ext2Fs {
                 return Err(failure.error);
             }
         }
+        if let Some(ctx) = context {
+            ctx.mark_rename_committed();
+        }
         *old_parent_raw = next_old_parent;
         *new_parent_raw = next_new_parent;
         drop(src_raw);
@@ -3594,6 +3694,7 @@ impl Ext2Fs {
         new_name: &str,
         source_ino: u32,
         dest_ino: u32,
+        context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
         valid_name(old_name)?;
         valid_name(new_name)?;
@@ -3803,11 +3904,14 @@ impl Ext2Fs {
                 return Err(failure.error);
             }
         }
+        context.mark_target_removed();
+        context.mark_rename_committed();
         *old_p_raw = next_old_parent;
         new_p_raw.mtime = now;
         new_p_raw.ctime = now;
         *dest_raw = next_dest;
         dest_inode.unlinked.store(true, Ordering::Release);
+        self.invalidate_exported_inode_handle(dest_inode.ino);
         self.superblock.write().last_orphan = plan.new_head();
         orphans.push_head(orphan_reservation);
         self.unregister_dirty_inode(dest_inode.cache_id);
@@ -3831,6 +3935,7 @@ impl Ext2Fs {
         parent: &Arc<dyn Inode>,
         name: &str,
         target: &Arc<dyn Inode>,
+        committed_out: Option<&AtomicBool>,
     ) -> Result<(), FsError> {
         valid_name(name)?;
         self.ensure_io_healthy()?;
@@ -3967,6 +4072,9 @@ impl Ext2Fs {
         *parent_raw = next_parent;
         *child_raw = next_child;
         target.sync_dirty_ts_after_metadata_change(next_child.ctime);
+        if let Some(flag) = committed_out {
+            flag.store(true, Ordering::Release);
+        }
         match result {
             Ok(()) => Ok(()),
             Err(failure) => Err(failure.error),
@@ -3981,21 +4089,123 @@ impl Ext2Fs {
         self.reap_chain(Reap::Recovery, &mut ReclaimSlice::new())
     }
 
-    fn mark_orphan_retry(&self) {
-        // lint-fetch-add: allow (monotonic epoch counter for orphan overflow sweeps)
-        self.orphan_retry_epoch.fetch_add(1, Ordering::AcqRel);
-        self.orphan_retry.store(true, Ordering::Release);
+    pub(super) fn orphan_retry_pending(&self) -> bool {
+        (self.orphan_retry_state.load(Ordering::Acquire) & ORPHAN_RETRY_PENDING) != 0
+    }
+
+    pub(super) fn orphan_retry_epoch(&self) -> u64 {
+        self.orphan_retry_state.load(Ordering::Acquire) & ORPHAN_RETRY_EPOCH_MASK
+    }
+
+    pub(super) fn mark_orphan_retry(&self) {
+        let _ =
+            self.orphan_retry_state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    let next_epoch =
+                        (state & ORPHAN_RETRY_EPOCH_MASK).wrapping_add(ORPHAN_RETRY_EPOCH_STEP);
+                    Some(next_epoch | ORPHAN_RETRY_PENDING)
+                });
+    }
+
+    pub(super) fn mark_orphan_retry_pass_failed(&self) {
+        let _ =
+            self.orphan_retry_state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    Some(state | ORPHAN_RETRY_PENDING | ORPHAN_RETRY_PASS_FAILED)
+                });
+    }
+
+    /// Atomically complete a scan pass for `done_epoch`.
+    ///
+    /// Encoding epoch, pending flag, and pass-failure flag in one atomic word
+    /// guarantees `PENDING` is cleared only when `epoch == done_epoch` with no
+    /// pass failure — eliminating both two-atomic StoreLoad reordering and any
+    /// transient `false` clear/re-arm window.
+    pub(super) fn complete_orphan_retry_pass(&self, done_epoch: u64) -> OrphanRetryPassOutcome {
+        let expected_clean = done_epoch | ORPHAN_RETRY_PENDING;
+        match self.orphan_retry_state.compare_exchange(
+            expected_clean,
+            done_epoch,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => OrphanRetryPassOutcome::Cleared,
+            Err(mut cur) => {
+                let expected_failed = done_epoch | ORPHAN_RETRY_PENDING | ORPHAN_RETRY_PASS_FAILED;
+                if cur == expected_failed {
+                    let next_state =
+                        done_epoch.wrapping_add(ORPHAN_RETRY_EPOCH_STEP) | ORPHAN_RETRY_PENDING;
+                    match self.orphan_retry_state.compare_exchange(
+                        expected_failed,
+                        next_state,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return OrphanRetryPassOutcome::DeferredAfterPassFailure,
+                        Err(newer) => cur = newer,
+                    }
+                }
+                if (cur & ORPHAN_RETRY_PENDING) == 0 {
+                    OrphanRetryPassOutcome::AlreadyCleared
+                } else if (cur & ORPHAN_RETRY_EPOCH_MASK) != done_epoch {
+                    OrphanRetryPassOutcome::NewEpochPending
+                } else {
+                    OrphanRetryPassOutcome::DeferredAfterPassFailure
+                }
+            }
+        }
+    }
+
+    /// Snapshot retry state at synchronous `reap_orphans` entry.
+    ///
+    /// If `PASS_FAILED` is already set, atomically claim a fresh clean-pending
+    /// epoch (`PASS_FAILED == 0`) so any NEW retryable pass failure occurring
+    /// during the sync flips `PASS_FAILED` `0 -> 1` and prevents the completion
+    /// CAS from clearing `PENDING`.
+    pub(super) fn begin_orphan_sync_pass(&self) -> u64 {
+        let mut cur = self.orphan_retry_state.load(Ordering::Acquire);
+        loop {
+            if (cur & ORPHAN_RETRY_PASS_FAILED) == 0 {
+                return cur;
+            }
+            let next = (cur & ORPHAN_RETRY_EPOCH_MASK).wrapping_add(ORPHAN_RETRY_EPOCH_STEP)
+                | ORPHAN_RETRY_PENDING;
+            match self.orphan_retry_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    pub(super) fn complete_orphan_sync_pass(&self, start_state: u64) -> bool {
+        if (start_state & ORPHAN_RETRY_PENDING) == 0 {
+            return true;
+        }
+        let start_epoch = start_state & ORPHAN_RETRY_EPOCH_MASK;
+        self.orphan_retry_state
+            .compare_exchange(
+                start_state,
+                start_epoch,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     /// Find one orphan inode with zero live strong handles using only in-memory
     /// metadata (zero disk I/O). Uses an epoch-scoped resumable cursor so an
     /// arbitrary number of open head orphans terminates after one full sweep
     /// while never missing a concurrent release.
-    fn find_reclaimable_orphan(&self) -> OrphanScan {
+    pub(super) fn find_reclaimable_orphan(&self) -> OrphanScan {
         let Some(orphans) = self.orphan_lock.try_lock() else {
-            return OrphanScan::Incomplete;
+            return OrphanScan::Contended;
         };
-        let target_epoch = self.orphan_retry_epoch.load(Ordering::Acquire);
+        let target_epoch = self.orphan_retry_epoch();
         if orphans.links.is_empty() {
             self.orphan_scan_cursor.store(0, Ordering::Release);
             self.orphan_scan_epoch
@@ -4023,7 +4233,11 @@ impl Ext2Fs {
                 .is_some_and(|weak| weak.strong_count() != 0);
             if !is_live {
                 self.orphan_scan_cursor.store(next, Ordering::Release);
-                return OrphanScan::Found(cursor);
+                return OrphanScan::Found {
+                    ino: cursor,
+                    epoch: target_epoch,
+                    end_of_pass: next == 0,
+                };
             }
             cursor = next;
         }
@@ -4041,9 +4255,7 @@ impl Ext2Fs {
             self.mark_orphan_retry();
             return;
         }
-        if !RELEASED.lock().enqueue(self, ino) {
-            self.mark_orphan_retry();
-        }
+        let _ = RELEASED.lock().enqueue(self, ino);
         // Always poke dispatch even when RELEASED is full so a prior failed
         // schedule_work attempt is retried instead of wedging the full queue.
         kernel_core::scheduler_hook::request_orphan_dispatch();
@@ -4071,7 +4283,7 @@ impl Ext2Fs {
                     if bump_epoch {
                         self.mark_orphan_retry();
                     } else {
-                        self.orphan_retry.store(true, Ordering::Release);
+                        self.mark_orphan_retry_pass_failed();
                     }
                 }
                 retryable
@@ -4087,7 +4299,7 @@ impl Ext2Fs {
         // Walk only the chain present on entry. A busy worker may splice a
         // link while no guard is held. Revalidate before every slice and let
         // later releases or syncs collect any concurrent additions.
-        let start_epoch = self.orphan_retry_epoch.load(Ordering::Acquire);
+        let start_state = self.begin_orphan_sync_pass();
         let mut completed_cleanly = true;
         let (mut cursor, mut remaining) = {
             let sb = self.superblock.read();
@@ -4139,11 +4351,8 @@ impl Ext2Fs {
                 kernel_core::reschedule_if_needed();
             }
         }
-        if completed_cleanly && self.orphan_retry_epoch.load(Ordering::Acquire) == start_epoch {
-            self.orphan_retry.store(false, Ordering::Release);
-            if self.orphan_retry_epoch.load(Ordering::Acquire) != start_epoch {
-                self.orphan_retry.store(true, Ordering::Release);
-            }
+        if completed_cleanly {
+            let _ = self.complete_orphan_sync_pass(start_state);
         }
         Ok(())
     }
@@ -4155,9 +4364,10 @@ impl Ext2Fs {
         self.ensure_io_healthy()?;
         let mut orphans = if matches!(mode, Reap::Released(_)) {
             let Some(guard) = self.orphan_lock.try_lock() else {
-                self.orphan_retry.store(true, Ordering::Release);
-                slice.restart = true;
-                return Ok(());
+                // Report Busy so `reap_released_orphan_status` marks retry
+                // without immediately re-enqueueing into a tight spin loop
+                // while `orphan_lock` remains contended.
+                return Err(FsError::Busy);
             };
             guard
         } else {
@@ -4323,6 +4533,7 @@ impl Ext2Fs {
                 orphans.remove(child.ino);
             }
             *raw = Ext2InodeRaw::default();
+            self.invalidate_exported_inode_handle(child.ino);
             child.size.store(0, Ordering::Release);
             self.inode_cache.entries.write().remove(&child.ino);
             if let Err(failure) = result {
@@ -4466,22 +4677,20 @@ impl Ext2Fs {
         // After a full queue, find one actually-closed durable orphan (using a
         // resumable scan cursor) and schedule it in the worker. Never drain a
         // mount-wide chain under topology.
-        if fs.orphan_retry.load(Ordering::Acquire) && !fs.io_faulted.load(Ordering::Acquire) {
+        if fs.orphan_retry_pending() && !fs.io_faulted.load(Ordering::Acquire) {
             match fs.find_reclaimable_orphan() {
-                OrphanScan::Found(ino) => fs.defer_released_orphan(ino),
+                OrphanScan::Found { ino, .. } => fs.defer_released_orphan(ino),
                 OrphanScan::Incomplete => {
                     if kernel_core::workqueue::system_wq().is_some() {
                         RELEASED.lock().record_overflow_mount(&fs);
                         kernel_core::scheduler_hook::request_orphan_dispatch();
                     }
                 }
+                OrphanScan::Contended => {
+                    fs.mark_orphan_retry_pass_failed();
+                }
                 OrphanScan::PassDone(done_epoch) => {
-                    if fs.orphan_retry_epoch.load(Ordering::Acquire) == done_epoch {
-                        fs.orphan_retry.store(false, Ordering::Release);
-                        if fs.orphan_retry_epoch.load(Ordering::Acquire) != done_epoch {
-                            fs.orphan_retry.store(true, Ordering::Release);
-                        }
-                    }
+                    let _ = fs.complete_orphan_retry_pass(done_epoch);
                 }
             }
         }
@@ -4538,7 +4747,7 @@ impl Ext2Fs {
                 && (sb.free_inodes_count == 0 || (needs_block && sb.free_blocks_count == 0))
         };
         if under_pressure {
-            if let OrphanScan::Found(ino) = self.find_reclaimable_orphan() {
+            if let OrphanScan::Found { ino, .. } = self.find_reclaimable_orphan() {
                 self.reap_released_orphan(ino);
                 self.ensure_io_healthy()?;
             }
@@ -4769,6 +4978,7 @@ impl Ext2Fs {
         *parent_raw = next_parent;
         *child_raw = next_child;
         child.unlinked.store(false, Ordering::Release);
+        self.invalidate_exported_inode_handle(child.ino);
         orphans.remove(child.ino);
         if let Some(retired) = retired_orphan_capacity.take() {
             orphans.restore_retired(retired);
@@ -5402,4 +5612,56 @@ impl Ext2Fs {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) fn assert_full_queue_enqueue_publishes_retry_before_overflow_mount(fs: &Arc<Ext2Fs>) {
+    let saved_global_nonempty = RELEASED_NONEMPTY.load(Ordering::SeqCst);
+    let mut queue = ReleasedOrphans {
+        entries: [const { None }; RELEASE_CAPACITY],
+        first: 0,
+        len: 0,
+        overflow_mounts: [const { None }; OVERFLOW_MOUNT_CAPACITY],
+        overflow_first: 0,
+        overflow_len: 0,
+    };
+    for ino in 1..=(RELEASE_CAPACITY as u32) {
+        assert!(queue.enqueue_inner(fs, ino, false));
+    }
+    assert!(!fs.orphan_retry_pending());
+    assert!(!queue.enqueue_inner(fs, (RELEASE_CAPACITY as u32) + 1, false));
+    // Retry must already be published inside `enqueue` before any worker can
+    // pop the recorded overflow mount entry.
+    assert!(fs.orphan_retry_pending());
+    for expected_ino in 1..=(RELEASE_CAPACITY as u32) {
+        match queue.pop_work_inner(false) {
+            Some(ReleasedWork::Inode(_, ino)) => assert_eq!(ino, expected_ino),
+            _ => panic!("expected queued inode entry"),
+        }
+    }
+    match queue.pop_work_inner(false) {
+        Some(ReleasedWork::OverflowMount(owner)) => {
+            let popped = owner.upgrade().expect("mount still live");
+            assert!(Arc::ptr_eq(&popped, fs));
+            assert!(popped.orphan_retry_pending());
+        }
+        _ => panic!("expected overflow mount entry after draining inode ring"),
+    }
+    assert!(queue.pop_work_inner(false).is_none());
+    // Private queue operations must never disturb the live global wakeup flag.
+    assert_eq!(
+        RELEASED_NONEMPTY.load(Ordering::SeqCst),
+        saved_global_nonempty
+    );
+}
+
+#[cfg(test)]
+pub(super) fn released_queue_total_len() -> usize {
+    let q = RELEASED.lock();
+    q.len + q.overflow_len
+}
+
+#[cfg(test)]
+pub(super) fn reap_released_orphan_overflow_step(fs: &Arc<Ext2Fs>, ino: u32) -> bool {
+    fs.reap_released_orphan_status(ino, false)
 }

@@ -127,6 +127,12 @@ static DCACHE_NONEMPTY_MASK: AtomicU16 = AtomicU16::new(0);
 /// Exact bitmask of non-empty `icache` shards (bit `s` set iff shard `s` has >= 1
 /// entry; updated strictly while holding `ICACHE_SHARDS_ARR[s]`).
 static ICACHE_NONEMPTY_MASK: AtomicU16 = AtomicU16::new(0);
+/// Monotonic global `icache` invalidation epoch (zero-initialized in `.bss`).
+/// Bumped lock-free on `topology::write()` entry and exit so pre-existing
+/// `icache` entries become immediately unreachable under `topology::write()`
+/// while their strong `Arc<dyn Inode>` retirement runs strictly outside
+/// `topology` via [`invalidate_icache_before`].
+static ICACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Round-robin starting shard cursors so repeated memory-pressure shrinks evict
 /// cold entries evenly across all active shards instead of thrashing shard 0.
 static DCACHE_SHRINK_CURSOR: AtomicU64 = AtomicU64::new(0);
@@ -804,6 +810,7 @@ impl InodeSlotRef {
 struct InodeSlot {
     fs_id: u64,
     ino: u64,
+    epoch: u64,
     inode: InodeSlotRef,
     meta: RcuInodeMeta,
     has_meta: bool,
@@ -819,6 +826,7 @@ impl InodeSlot {
         Self {
             fs_id: 0,
             ino: 0,
+            epoch: 0,
             inode: InodeSlotRef::Empty,
             meta: RcuInodeMeta::EMPTY,
             has_meta: false,
@@ -1004,6 +1012,10 @@ impl IcacheShard {
             return None;
         }
         let idx = self.find_slot(fs_id, ino, bucket)?;
+        let min_epoch = ICACHE_EPOCH.load(Ordering::Acquire);
+        if self.slots[idx].epoch < min_epoch {
+            return None;
+        }
         let upgraded = self.slots[idx].inode.upgrade();
         if let Some(arc) = upgraded {
             self.unlink_lru(idx);
@@ -1039,8 +1051,10 @@ impl IcacheShard {
         delta: &mut RcuShardDelta,
     ) -> (Option<CachedInode>, bool) {
         self.ensure_init();
+        let epoch = ICACHE_EPOCH.load(Ordering::Acquire);
         if let Some(idx) = self.find_slot(fs_id, ino, bucket) {
             let old = self.slots[idx].inode.replace(inode);
+            self.slots[idx].epoch = epoch;
             match meta {
                 Some(m) => {
                     self.slots[idx].meta = m;
@@ -1071,6 +1085,7 @@ impl IcacheShard {
         let slot = &mut self.slots[idx];
         slot.fs_id = fs_id;
         slot.ino = ino;
+        slot.epoch = epoch;
         slot.inode = InodeSlotRef::from_cached(inode);
         match meta {
             Some(m) => {
@@ -1138,6 +1153,30 @@ impl IcacheShard {
             let i = *cursor;
             *cursor += 1;
             if self.slots[i].inode.is_some() && self.slots[i].fs_id == fs_id {
+                if let Some(entry) = self.release_slot(i) {
+                    out[written] = Some(entry);
+                    written += 1;
+                }
+            }
+        }
+        written
+    }
+
+    fn remove_before_epoch(
+        &mut self,
+        min_epoch: u64,
+        cursor: &mut usize,
+        out: &mut [Option<CachedInode>],
+    ) -> usize {
+        if !self.initialized || self.count == 0 {
+            *cursor = ICACHE_ENTRIES_PER_SHARD;
+            return 0;
+        }
+        let mut written = 0usize;
+        while *cursor < ICACHE_ENTRIES_PER_SHARD && written < out.len() {
+            let i = *cursor;
+            *cursor += 1;
+            if self.slots[i].inode.is_some() && self.slots[i].epoch < min_epoch {
                 if let Some(entry) = self.release_slot(i) {
                     out[written] = Some(entry);
                     written += 1;
@@ -1462,6 +1501,7 @@ impl RcuDcacheShard {
 struct AtomicIcacheMetaSlot {
     fs_id: AtomicU64,
     ino: AtomicU64,
+    epoch: AtomicU64,
     dir_meta_gen: AtomicU64,
     uid: AtomicU32,
     gid: AtomicU32,
@@ -1475,6 +1515,7 @@ impl AtomicIcacheMetaSlot {
         Self {
             fs_id: AtomicU64::new(0),
             ino: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             dir_meta_gen: AtomicU64::new(0),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
@@ -1491,6 +1532,7 @@ impl AtomicIcacheMetaSlot {
             let meta = src.meta;
             self.fs_id.store(src.fs_id, Ordering::Relaxed);
             self.ino.store(src.ino, Ordering::Relaxed);
+            self.epoch.store(src.epoch, Ordering::Relaxed);
             self.dir_meta_gen
                 .store(meta.dir_meta_gen, Ordering::Relaxed);
             self.uid.store(meta.uid, Ordering::Relaxed);
@@ -1583,8 +1625,11 @@ impl RcuIcacheMetaShard {
                     && slot.fs_id.load(Ordering::Relaxed) == fs_id
                     && slot.ino.load(Ordering::Relaxed) == ino
                 {
+                    let min_epoch = ICACHE_EPOCH.load(Ordering::Acquire);
+                    let entry_epoch = slot.epoch.load(Ordering::Relaxed);
                     let gen = slot.dir_meta_gen.load(Ordering::Relaxed);
-                    if ft == RCU_FT_DIR && gen != expected_dir_meta_gen {
+                    if entry_epoch < min_epoch || (ft == RCU_FT_DIR && gen != expected_dir_meta_gen)
+                    {
                         result = RcuIcacheMetaResult::Miss;
                     } else {
                         result = RcuIcacheMetaResult::Found(RcuInodeMeta {
@@ -1959,7 +2004,7 @@ fn invalidate_parent_raw(fs_id: u64, parent_ino: u64) {
 /// full cache invalidation so underlying mounts never observe stale entries.
 pub(crate) fn invalidate_for_create(fs: &Arc<dyn FileSystem>, parent_ino: u64, name: &str) {
     if fs.overlay_stack_depth() > 0 {
-        invalidate_all();
+        invalidate_all_deferred_under_topology();
         return;
     }
     if !fs.supports_vfs_cache() {
@@ -1991,7 +2036,7 @@ pub(crate) fn invalidate_for_unlink(
     victim_is_dir: bool,
 ) {
     if fs.overlay_stack_depth() > 0 {
-        invalidate_all();
+        invalidate_all_deferred_under_topology();
         return;
     }
     if !fs.supports_vfs_cache() {
@@ -2016,7 +2061,7 @@ pub(crate) fn invalidate_for_rename(
     overwritten_dest: Option<(u64, bool)>,
 ) {
     if fs.overlay_stack_depth() > 0 {
-        invalidate_all();
+        invalidate_all_deferred_under_topology();
         return;
     }
     if !fs.supports_vfs_cache() {
@@ -2043,7 +2088,7 @@ pub(crate) fn invalidate_for_rename_exchange(
     dest_dir_ino: Option<u64>,
 ) {
     if fs.overlay_stack_depth() > 0 {
-        invalidate_all();
+        invalidate_all_deferred_under_topology();
         return;
     }
     if !fs.supports_vfs_cache() {
@@ -2104,10 +2149,9 @@ pub(crate) fn invalidate_fs(fs_id: u64) {
     }
 }
 
-/// Flush all entries from both `dcache` and `icache`.
-///
-/// Drops every cached `Arc<dyn Inode>` strictly outside all shard locks.
-pub(crate) fn invalidate_all() {
+/// Flush all entries from `dcache` (drops zero `Arc<dyn Inode>` references,
+/// safe while holding `topology::write()`).
+pub(crate) fn invalidate_dcache_all() {
     let mut dmask = DCACHE_NONEMPTY_MASK.load(Ordering::Acquire);
     while dmask != 0 {
         let shard_idx = dmask.trailing_zeros() as usize;
@@ -2121,7 +2165,53 @@ pub(crate) fn invalidate_all() {
             sync_dcache_bit(shard_idx, 0);
         }
     }
+}
 
+/// Lock-free `icache` epoch bump (zero inode drops under `topology::write()`).
+/// All entries cached before this bump immediately miss in both locked and
+/// lockless RCU probes until drained outside `topology` by
+/// [`invalidate_icache_before`].
+#[inline]
+pub(crate) fn bump_icache_epoch() -> u64 {
+    // Monotonic cache invalidation epoch, never an identity. lint-fetch-add: allow
+    ICACHE_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+/// Drain and drop all `icache` entries with `epoch < min_epoch` strictly
+/// outside shard locks (and outside `topology`), leaving freshly populated
+/// entries at `epoch >= min_epoch` untouched.
+pub(crate) fn invalidate_icache_before(min_epoch: u64) {
+    let mut imask = ICACHE_NONEMPTY_MASK.load(Ordering::Acquire);
+    while imask != 0 {
+        let shard_idx = imask.trailing_zeros() as usize;
+        imask &= imask - 1;
+        if shard_idx >= ICACHE_SHARDS {
+            break;
+        }
+        let mut cursor = 0usize;
+        while cursor < ICACHE_ENTRIES_PER_SHARD {
+            let mut drained: [Option<CachedInode>; ICACHE_DRAIN_BATCH] =
+                [const { None }; ICACHE_DRAIN_BATCH];
+            let count = {
+                let mut shard = ICACHE[shard_idx].lock();
+                let n = shard.remove_before_epoch(min_epoch, &mut cursor, &mut drained);
+                if n > 0 {
+                    ICACHE_META_RCU[shard_idx].sync_from(&shard);
+                    sync_icache_bit(shard_idx, usize::from(shard.count));
+                }
+                n
+            };
+            for slot in drained.iter_mut().take(count) {
+                drop(slot.take());
+            }
+        }
+    }
+}
+
+/// Flush all entries from `icache`, dropping cached `Arc<dyn Inode>` values
+/// strictly outside shard locks (call outside `topology` whenever cached
+/// inodes may hold the final filesystem/mount reference).
+pub(crate) fn invalidate_icache_all() {
     let mut imask = ICACHE_NONEMPTY_MASK.load(Ordering::Acquire);
     while imask != 0 {
         let shard_idx = imask.trailing_zeros() as usize;
@@ -2151,6 +2241,23 @@ pub(crate) fn invalidate_all() {
             }
         }
     }
+}
+
+/// Flush `dcache` immediately and bump `ICACHE_EPOCH` so stale cached inodes
+/// become unreachable immediately while their strong `Arc<dyn Inode>` drops
+/// are deferred to `topology::WriteGuard::drop` strictly outside `TOPOLOGY`.
+pub(crate) fn invalidate_all_deferred_under_topology() {
+    invalidate_dcache_all();
+    let epoch = bump_icache_epoch();
+    crate::topology::record_deferred_icache_epoch(epoch);
+}
+
+/// Flush all entries from both `dcache` and `icache`.
+///
+/// Drops every cached `Arc<dyn Inode>` strictly outside all shard locks.
+pub(crate) fn invalidate_all() {
+    invalidate_dcache_all();
+    invalidate_icache_all();
 }
 
 // ============================================================================
@@ -2285,9 +2392,11 @@ pub fn shrink_icache(target: usize) -> usize {
     evicted
 }
 
-/// Drop all cached dentries and inodes (Linux `/proc/sys/vm/drop_caches` analog).
+/// Drop all cached dentries, inodes, and SquashFS block caches (Linux
+/// `/proc/sys/vm/drop_caches` analog).
 pub fn drop_caches() {
     invalidate_all();
+    let _ = crate::squashfs::shrink_squashfs_caches(usize::MAX);
 }
 
 /// Capture a point-in-time snapshot of VFS `dcache` and `icache` statistics.

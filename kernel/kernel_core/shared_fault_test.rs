@@ -209,6 +209,20 @@ pub fn note_busy(fault_addr: usize) {
     }
 }
 
+/// Return whether a usercopy covering `[dst, dst + len)` targets the armed
+/// remote-holder cold page while the page-table holder is paused, requiring an
+/// IF=0 usercopy scope so shootdown acknowledgements come from the `#PF` Busy
+/// mailbox drain rather than a normal IPI.
+#[inline]
+pub fn is_remote_holder_target(dst: usize, len: usize) -> bool {
+    if STATE.load(Ordering::Acquire) != PAUSED || ROOT.load(Ordering::Relaxed) != active_root() {
+        return false;
+    }
+    let cold = COLD_PAGE.load(Ordering::Relaxed);
+    let end = dst.saturating_add(len);
+    dst < cold.saturating_add(0x1000) && end > cold
+}
+
 /// `EagerPopulator::new`: whether this population of `pages` pages is the armed
 /// one, in the arming address space. Consumes the arming.
 pub fn take_population_failure(pages: usize) -> bool {

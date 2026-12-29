@@ -254,14 +254,8 @@ fn verify_ifindex_in_ns(ns: &crate::net_namespace::NetNamespace, ifindex: u32) -
     if ifindex == net::IFINDEX_ETH0 {
         return ns.has_physical_eth0();
     }
-    if net::veth::is_veth_ifindex(ifindex) {
-        return net::veth::lookup_veth_by_index(ns_id, ifindex).is_ok();
-    }
-    if net::bridge::is_bridge_ifindex(ifindex) {
-        return net::bridge::lookup_bridge_by_index(ns_id, ifindex).is_ok();
-    }
-    if net::tuntap::is_tuntap_ifindex(ifindex) {
-        return net::tuntap::lookup_tuntap_by_index(ns_id, ifindex).is_ok();
+    if net::is_virtual_ifindex(ifindex) {
+        return net::virtual_ifindex_exists_in_ns(ns_id, ifindex);
     }
     false
 }
@@ -279,6 +273,20 @@ fn interface_mac_in_ns(ns: &crate::net_namespace::NetNamespace, ifindex: u32) ->
         return net::tuntap::lookup_tuntap_by_index(ns_id, ifindex)
             .map(|s| s.mac)
             .unwrap_or(net::EthAddr::ZERO);
+    }
+    if net::vlan::is_vlan_ifindex(ifindex) {
+        if let Some((mac, parent_ifindex)) = net::vlan::vlan_mac_and_parent(ns_id, ifindex) {
+            if mac != net::EthAddr::ZERO {
+                return mac;
+            }
+            if parent_ifindex != 0
+                && parent_ifindex != ifindex
+                && !net::vlan::is_vlan_ifindex(parent_ifindex)
+            {
+                return interface_mac_in_ns(ns, parent_ifindex);
+            }
+        }
+        return net::EthAddr::ZERO;
     }
     if ifindex == net::IFINDEX_ETH0 {
         return net::EthAddr(ns.physical_eth0_mac());
@@ -564,6 +572,48 @@ pub(super) fn sys_packet_bind_for_process(
     }
 }
 
+/// Build the Linux `sockaddr_ll` returned by `getsockname(2)` for an
+/// `AF_PACKET` socket bound to `(ns_id, eth_proto, bound_ifindex)`.
+fn build_packet_getsockname_ll(
+    net_ns: &crate::net_namespace::NetNamespace,
+    ns_id: u64,
+    eth_proto: u16,
+    bound_ifindex: u32,
+) -> net::packet_sock::SockAddrLl {
+    let live_bound = bound_ifindex != 0 && bound_ifindex != net::packet_sock::DEAD_IFINDEX;
+    let is_l3_tun = live_bound
+        && net::tuntap::is_tuntap_ifindex(bound_ifindex)
+        && !net::tuntap::is_tuntap_tap_in_ns(ns_id, bound_ifindex);
+    let mac = if live_bound && !is_l3_tun {
+        interface_mac_in_ns(net_ns, bound_ifindex)
+    } else {
+        net::EthAddr::ZERO
+    };
+    let mut sll_addr = [0u8; 8];
+    sll_addr[0..6].copy_from_slice(&mac.0);
+    net::packet_sock::SockAddrLl {
+        sll_family: net::packet_sock::AF_PACKET,
+        sll_protocol: eth_proto.to_be(),
+        sll_ifindex: bound_ifindex as i32,
+        sll_hatype: if bound_ifindex == net::IFINDEX_LO {
+            net::packet_sock::ARPHRD_LOOPBACK
+        } else if bound_ifindex == net::packet_sock::DEAD_IFINDEX {
+            0
+        } else if is_l3_tun {
+            net::packet_sock::ARPHRD_NONE
+        } else {
+            net::packet_sock::ARPHRD_ETHER
+        },
+        sll_pkttype: 0,
+        sll_halen: if is_l3_tun || bound_ifindex == net::packet_sock::DEAD_IFINDEX {
+            0
+        } else {
+            6
+        },
+        sll_addr,
+    }
+}
+
 /// `getsockname(fd, addr, addrlen)` for `AF_PACKET` and `AF_INET` `SOCK_RAW`.
 pub(super) fn sys_packet_getsockname(
     sock: Arc<PacketSocketState>,
@@ -575,31 +625,7 @@ pub(super) fn sys_packet_getsockname(
     match kind {
         net::packet_sock::PacketSockKind::PacketRaw
         | net::packet_sock::PacketSockKind::PacketDgram => {
-            let is_l3_tun = bound_ifindex != 0
-                && net::tuntap::is_tuntap_ifindex(bound_ifindex)
-                && !net::tuntap::is_tuntap_tap_in_ns(ns_id, bound_ifindex);
-            let mac = if bound_ifindex != 0 && !is_l3_tun {
-                interface_mac_in_ns(&sock.net_ns, bound_ifindex)
-            } else {
-                net::EthAddr::ZERO
-            };
-            let mut sll_addr = [0u8; 8];
-            sll_addr[0..6].copy_from_slice(&mac.0);
-            let sa = net::packet_sock::SockAddrLl {
-                sll_family: net::packet_sock::AF_PACKET,
-                sll_protocol: eth_proto.to_be(),
-                sll_ifindex: bound_ifindex as i32,
-                sll_hatype: if bound_ifindex == net::IFINDEX_LO {
-                    net::packet_sock::ARPHRD_LOOPBACK
-                } else if is_l3_tun {
-                    net::packet_sock::ARPHRD_NONE
-                } else {
-                    net::packet_sock::ARPHRD_ETHER
-                },
-                sll_pkttype: 0,
-                sll_halen: if is_l3_tun { 0 } else { 6 },
-                sll_addr,
-            };
+            let sa = build_packet_getsockname_ll(&sock.net_ns, ns_id, eth_proto, bound_ifindex);
             write_sockaddr_ll(&sa, addr, addrlen)?;
             Ok(0)
         }
@@ -661,8 +687,10 @@ pub(super) fn send_packet_buffer(
             net::stack::transmit_packet_frame(ns_id, target_ifindex, data).map_err(
                 |e| match e {
                     net::TxError::InvalidBuffer => SyscallError::EINVAL,
+                    net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
                     net::TxError::LinkDown => SyscallError::ENETDOWN,
                     net::TxError::FirewallDenied => SyscallError::EPERM,
+                    net::TxError::QueueFull => SyscallError::ENOBUFS,
                     net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
                     _ => SyscallError::EIO,
                 },
@@ -698,8 +726,10 @@ pub(super) fn send_packet_buffer(
                 net::stack::transmit_packet_frame(ns_id, target_ifindex, data).map_err(
                     |e| match e {
                         net::TxError::InvalidBuffer => SyscallError::EINVAL,
+                        net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
                         net::TxError::LinkDown => SyscallError::ENETDOWN,
                         net::TxError::FirewallDenied => SyscallError::EPERM,
+                        net::TxError::QueueFull => SyscallError::ENOBUFS,
                         net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
                         _ => SyscallError::EIO,
                     },
@@ -727,8 +757,10 @@ pub(super) fn send_packet_buffer(
             net::stack::transmit_packet_frame(ns_id, target_ifindex, frame.as_slice()).map_err(
                 |e| match e {
                     net::TxError::InvalidBuffer => SyscallError::EINVAL,
+                    net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
                     net::TxError::LinkDown => SyscallError::ENETDOWN,
                     net::TxError::FirewallDenied => SyscallError::EPERM,
+                    net::TxError::QueueFull => SyscallError::ENOBUFS,
                     net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
                     _ => SyscallError::EIO,
                 },
@@ -771,8 +803,10 @@ pub(super) fn send_packet_buffer(
 
                 net::stack::transmit_raw_ipv4(ns_id, pkt.as_slice()).map_err(|e| match e {
                     net::TxError::InvalidBuffer => SyscallError::EINVAL,
+                    net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
                     net::TxError::LinkDown => SyscallError::ENETUNREACH,
                     net::TxError::FirewallDenied => SyscallError::EPERM,
+                    net::TxError::QueueFull => SyscallError::ENOBUFS,
                     net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
                     _ => SyscallError::EIO,
                 })?;
@@ -816,8 +850,10 @@ pub(super) fn send_packet_buffer(
 
                 net::stack::transmit_raw_ipv4(ns_id, pkt.as_slice()).map_err(|e| match e {
                     net::TxError::InvalidBuffer => SyscallError::EINVAL,
+                    net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
                     net::TxError::LinkDown => SyscallError::ENETUNREACH,
                     net::TxError::FirewallDenied => SyscallError::EPERM,
+                    net::TxError::QueueFull => SyscallError::ENOBUFS,
                     net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
                     _ => SyscallError::EIO,
                 })?;
@@ -1164,81 +1200,168 @@ pub(super) fn sys_packet_setsockopt(
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
     lsm::hook_net_setsockopt(&task_ctx, &lsm_ctx, level, optname).map_err(lsm_error_to_syscall)?;
 
-    if (level, optname) == (PKT_SOL_SOCKET, SO_DETACH_BPF) {
-        net::packet_sock::set_packet_socket_bpf_filter(sock.id, None).map_err(|err| match err {
-            net::packet_sock::PacketSockError::NotFound => SyscallError::ENOENT,
-            other => map_packet_sock_err(other),
-        })?;
-        return Ok(0);
+    if (optlen as i32) < 0 {
+        return Err(SyscallError::EINVAL);
     }
 
-    if optval.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-
-    if (level, optname) == (PKT_SOL_SOCKET, SO_ATTACH_FILTER) {
-        let filter = uring_security::build_socket_cbpf_filter_from_user(optval, optlen)?;
-        net::packet_sock::set_packet_socket_bpf_filter(sock.id, Some(filter))
-            .map_err(map_packet_sock_err)?;
-        return Ok(0);
-    }
-    if (level, optname) == (PKT_SOL_SOCKET, SO_ATTACH_BPF) {
+    let read_i32_opt = || -> Result<i32, SyscallError> {
+        if optval.is_null() {
+            return Err(SyscallError::EFAULT);
+        }
         if optlen < 4 {
             return Err(SyscallError::EINVAL);
         }
         validate_user_ptr(optval, 4)?;
         let mut raw = [0u8; 4];
         copy_from_user(&mut raw, optval)?;
-        let prog_fd = i32::from_ne_bytes(raw);
-        let filter = uring_security::build_socket_bpf_filter_from_fd(prog_fd)?;
-        net::packet_sock::set_packet_socket_bpf_filter(sock.id, Some(filter))
-            .map_err(map_packet_sock_err)?;
-        return Ok(0);
-    }
-
-    if (level, optname) == (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) {
-        if (optlen as usize) < 16 {
-            return Err(SyscallError::EINVAL);
-        }
-        validate_user_ptr(optval, 16)?;
-        let mut tv = [0u8; 16];
-        copy_from_user(&mut tv, optval)?;
-        let tv_sec = i64::from_ne_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
-        let tv_usec =
-            i64::from_ne_bytes([tv[8], tv[9], tv[10], tv[11], tv[12], tv[13], tv[14], tv[15]]);
-        if tv_sec < 0 || !(0..1_000_000).contains(&tv_usec) {
-            return Err(SyscallError::EINVAL);
-        }
-        let total_us = (tv_sec as u64)
-            .saturating_mul(1_000_000)
-            .saturating_add(tv_usec as u64);
-        sock.set_rcvtimeo_us(total_us);
-        return Ok(0);
-    }
-
-    if optlen < 4 {
-        return Err(SyscallError::EINVAL);
-    }
-    validate_user_ptr(optval, 4)?;
-    let mut raw = [0u8; 4];
-    copy_from_user(&mut raw, optval)?;
-    let val = i32::from_ne_bytes(raw);
+        Ok(i32::from_ne_bytes(raw))
+    };
 
     match (level, optname) {
+        (PKT_SOL_SOCKET, SO_DETACH_BPF) => {
+            net::packet_sock::set_packet_socket_bpf_filter(sock.id, None).map_err(
+                |err| match err {
+                    net::packet_sock::PacketSockError::NotFound => SyscallError::ENOENT,
+                    other => map_packet_sock_err(other),
+                },
+            )?;
+            Ok(0)
+        }
+        (PKT_SOL_SOCKET, SO_ATTACH_FILTER) => {
+            let filter = uring_security::build_socket_cbpf_filter_from_user(optval, optlen)?;
+            net::packet_sock::set_packet_socket_bpf_filter(sock.id, Some(filter))
+                .map_err(map_packet_sock_err)?;
+            Ok(0)
+        }
+        (PKT_SOL_SOCKET, SO_ATTACH_BPF) => {
+            let prog_fd = read_i32_opt()?;
+            let filter = uring_security::build_socket_bpf_filter_from_fd(prog_fd)?;
+            net::packet_sock::set_packet_socket_bpf_filter(sock.id, Some(filter))
+                .map_err(map_packet_sock_err)?;
+            Ok(0)
+        }
+        (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) => {
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            if (optlen as usize) < 16 {
+                return Err(SyscallError::EINVAL);
+            }
+            validate_user_ptr(optval, 16)?;
+            let mut tv = [0u8; 16];
+            copy_from_user(&mut tv, optval)?;
+            let tv_sec =
+                i64::from_ne_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
+            let tv_usec =
+                i64::from_ne_bytes([tv[8], tv[9], tv[10], tv[11], tv[12], tv[13], tv[14], tv[15]]);
+            if tv_sec < 0 || !(0..1_000_000).contains(&tv_usec) {
+                return Err(SyscallError::EINVAL);
+            }
+            let total_us = (tv_sec as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add(tv_usec as u64);
+            sock.set_rcvtimeo_us(total_us);
+            Ok(0)
+        }
         (PKT_IPPROTO_IP, net::packet_sock::IP_HDRINCL) => {
             if sock.domain != AF_INET {
                 return Err(SyscallError::ENOPROTOOPT);
             }
+            let val = read_i32_opt()?;
             net::packet_sock::set_raw_hdrincl(sock.id, val != 0).map_err(map_packet_sock_err)?;
             Ok(0)
         }
+        // No legacy iptables backend. Reject before checking CAP_NET_ADMIN or reading optval.
+        (PKT_IPPROTO_IP, IPT_SO_SET_REPLACE | IPT_SO_SET_ADD_COUNTERS) => {
+            Err(SyscallError::ENOPROTOOPT)
+        }
         (PKT_SOL_SOCKET, PKT_SO_RCVBUF) => {
+            let val = read_i32_opt()?;
             sock.set_rcvbuf((val.max(0) as u32).saturating_mul(2));
             Ok(0)
         }
         (PKT_SOL_SOCKET, PKT_SO_SNDBUF) => {
+            let val = read_i32_opt()?;
             sock.set_sndbuf((val.max(0) as u32).saturating_mul(2));
             Ok(0)
+        }
+        _ => Err(SyscallError::ENOPROTOOPT),
+    }
+}
+
+/// Dispatch a packet/raw `getsockopt(2)` option after `optlen` validation,
+/// writing exact-sized response payloads through `write_exact`.
+pub(super) fn dispatch_packet_getsockopt<F>(
+    sock: &PacketSocketState,
+    level: i32,
+    optname: i32,
+    user_len: usize,
+    optval_is_null: bool,
+    mut write_exact: F,
+) -> SyscallResult
+where
+    F: FnMut(&[u8]) -> SyscallResult,
+{
+    match (level, optname) {
+        (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) => {
+            if optval_is_null {
+                return Err(SyscallError::EFAULT);
+            }
+            if user_len < 16 {
+                return Err(SyscallError::EINVAL);
+            }
+            let total_us = sock.rcvtimeo_us();
+            let tv_sec = (total_us / 1_000_000) as i64;
+            let tv_usec = (total_us % 1_000_000) as i64;
+            let mut tv = [0u8; 16];
+            tv[0..8].copy_from_slice(&tv_sec.to_ne_bytes());
+            tv[8..16].copy_from_slice(&tv_usec.to_ne_bytes());
+            write_exact(&tv)
+        }
+        (PKT_IPPROTO_IP, net::packet_sock::IP_HDRINCL) => {
+            let (_, kind, _, _, _) =
+                net::packet_sock::get_packet_socket_info(sock.id).ok_or(SyscallError::EBADF)?;
+            let val = match kind {
+                net::packet_sock::PacketSockKind::InetRaw { hdrincl, .. } => i32::from(hdrincl),
+                _ => return Err(SyscallError::ENOPROTOOPT),
+            };
+            if optval_is_null {
+                return Err(SyscallError::EFAULT);
+            }
+            if user_len < 4 {
+                return Err(SyscallError::EINVAL);
+            }
+            write_exact(&val.to_ne_bytes())
+        }
+        // Linux without ip_tables has no table or revision handlers.
+        (
+            PKT_IPPROTO_IP,
+            IPT_SO_GET_INFO
+            | IPT_SO_GET_ENTRIES
+            | IPT_SO_GET_REVISION_MATCH
+            | IPT_SO_GET_REVISION_TARGET,
+        ) => Err(SyscallError::ENOPROTOOPT),
+        (
+            PKT_SOL_SOCKET,
+            PKT_SO_TYPE | PKT_SO_DOMAIN | PKT_SO_PROTOCOL | PKT_SO_ERROR | PKT_SO_RCVBUF
+            | PKT_SO_SNDBUF,
+        ) => {
+            if optval_is_null {
+                return Err(SyscallError::EFAULT);
+            }
+            if user_len < 4 {
+                return Err(SyscallError::EINVAL);
+            }
+            let val: i32 = match optname {
+                PKT_SO_TYPE => sock.sock_type as i32,
+                PKT_SO_DOMAIN => sock.domain as i32,
+                PKT_SO_PROTOCOL => sock.protocol as i32,
+                PKT_SO_ERROR => 0,
+                PKT_SO_RCVBUF => sock.rcvbuf() as i32,
+                PKT_SO_SNDBUF => sock.sndbuf() as i32,
+                _ => return Err(SyscallError::ENOPROTOOPT),
+            };
+            write_exact(&val.to_ne_bytes())
         }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
@@ -1252,60 +1375,27 @@ pub(super) fn sys_packet_getsockopt(
     optval: *mut u8,
     optlen: *mut u32,
 ) -> SyscallResult {
-    if optval.is_null() || optlen.is_null() {
+    if optlen.is_null() {
         return Err(SyscallError::EFAULT);
     }
     validate_user_ptr_mut(optlen as *mut u8, 4)?;
     let mut len_raw = [0u8; 4];
     copy_from_user(&mut len_raw, optlen as *const u8)?;
-    let user_len_i32 = i32::from_ne_bytes(len_raw);
-    if user_len_i32 < 0 {
-        return Err(SyscallError::EINVAL);
-    }
-    let user_len = user_len_i32 as usize;
+    let provided_len = socket::validate_getsockopt_optlen(u32::from_ne_bytes(len_raw))?;
 
-    if (level, optname) == (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) {
-        if user_len < 16 {
-            return Err(SyscallError::EINVAL);
-        }
-        let total_us = sock.rcvtimeo_us();
-        let tv_sec = (total_us / 1_000_000) as i64;
-        let tv_usec = (total_us % 1_000_000) as i64;
-        let mut tv = [0u8; 16];
-        tv[0..8].copy_from_slice(&tv_sec.to_ne_bytes());
-        tv[8..16].copy_from_slice(&tv_usec.to_ne_bytes());
-        validate_user_ptr_mut(optval, 16)?;
-        copy_to_user(optval, &tv)?;
-        copy_to_user(optlen as *mut u8, &16u32.to_ne_bytes())?;
-        return Ok(0);
-    }
-
-    if user_len < 4 {
-        return Err(SyscallError::EINVAL);
-    }
-
-    let val: i32 = match (level, optname) {
-        (PKT_IPPROTO_IP, net::packet_sock::IP_HDRINCL) => {
-            let (_, kind, _, _, _) =
-                net::packet_sock::get_packet_socket_info(sock.id).ok_or(SyscallError::EBADF)?;
-            match kind {
-                net::packet_sock::PacketSockKind::InetRaw { hdrincl, .. } => i32::from(hdrincl),
-                _ => return Err(SyscallError::ENOPROTOOPT),
-            }
-        }
-        (PKT_SOL_SOCKET, PKT_SO_TYPE) => sock.sock_type as i32,
-        (PKT_SOL_SOCKET, PKT_SO_DOMAIN) => sock.domain as i32,
-        (PKT_SOL_SOCKET, PKT_SO_PROTOCOL) => sock.protocol as i32,
-        (PKT_SOL_SOCKET, PKT_SO_ERROR) => 0,
-        (PKT_SOL_SOCKET, PKT_SO_RCVBUF) => sock.rcvbuf() as i32,
-        (PKT_SOL_SOCKET, PKT_SO_SNDBUF) => sock.sndbuf() as i32,
-        _ => return Err(SyscallError::ENOPROTOOPT),
-    };
-
-    validate_user_ptr_mut(optval, 4)?;
-    copy_to_user(optval, &val.to_ne_bytes())?;
-    copy_to_user(optlen as *mut u8, &4u32.to_ne_bytes())?;
-    Ok(0)
+    dispatch_packet_getsockopt(
+        &sock,
+        level,
+        optname,
+        provided_len as usize,
+        optval.is_null(),
+        |data| {
+            validate_user_ptr_mut(optval, data.len())?;
+            copy_to_user(optval, data)?;
+            copy_to_user(optlen as *mut u8, &(data.len() as u32).to_ne_bytes())?;
+            Ok(0)
+        },
+    )
 }
 
 // ============================================================================
@@ -1402,4 +1492,49 @@ pub(super) fn try_tuntap_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<SyscallRes
         }
         _ => Err(SyscallError::ENOTTY),
     })
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+mod dead_ifindex_abi_tests {
+    use super::*;
+
+    #[test]
+    fn packet_sock_dead_ifindex_getsockname_matches_linux_abi() {
+        mm::publish_heap_budgets();
+        let ns = crate::net_namespace::NetNamespace::new_child(Arc::clone(
+            &crate::net_namespace::ROOT_NET_NAMESPACE,
+        ))
+        .expect("create child netns");
+        let ns_id = ns.id().0;
+
+        let (v_idx, _) =
+            net::veth::create_veth_pair(ns_id, "pktabi0", ns_id, "pktabi1").expect("create veth");
+        let sock_id = net::packet_sock::create_packet_socket(
+            ns_id,
+            net::packet_sock::PacketSockKind::PacketRaw,
+            net::packet_sock::ETH_P_ALL,
+        )
+        .expect("create packet sock");
+        net::packet_sock::bind_packet_ll(sock_id, v_idx, net::packet_sock::ETH_P_ALL)
+            .expect("bind packet sock");
+
+        let live_sa = build_packet_getsockname_ll(&ns, ns_id, net::packet_sock::ETH_P_ALL, v_idx);
+        assert_eq!(live_sa.sll_ifindex, v_idx as i32);
+        assert_eq!(live_sa.sll_hatype, net::packet_sock::ARPHRD_ETHER);
+        assert_eq!(live_sa.sll_halen, 6);
+
+        let _deleted = net::veth::delete_veth_link(ns_id, v_idx).expect("delete veth");
+        let (_, _, eth_proto, bound_after, _) =
+            net::packet_sock::get_packet_socket_info(sock_id).expect("sock info");
+        assert_eq!(bound_after, net::packet_sock::DEAD_IFINDEX);
+
+        let dead_sa = build_packet_getsockname_ll(&ns, ns_id, eth_proto, bound_after);
+        assert_eq!(dead_sa.sll_family, net::packet_sock::AF_PACKET);
+        assert_eq!(dead_sa.sll_ifindex, -1);
+        assert_eq!(dead_sa.sll_hatype, 0);
+        assert_eq!(dead_sa.sll_halen, 0);
+        assert_eq!(dead_sa.sll_addr, [0u8; 8]);
+
+        net::packet_sock::close_packet_socket(sock_id);
+    }
 }
