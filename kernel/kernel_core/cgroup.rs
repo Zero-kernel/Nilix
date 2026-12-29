@@ -1200,35 +1200,58 @@ impl PsiTriggerEntry {
 
     #[inline]
     fn record_residual_record(&mut self, rec: PsiResidualRecord, win_start: u64) {
-        if rec.amount_ns == 0 || rec.end_ns <= rec.start_ns || rec.end_ns <= win_start {
+        if rec.amount_ns == 0 {
             return;
         }
+        if self.rate_bounded {
+            if rec.end_ns <= rec.start_ns || rec.end_ns <= win_start {
+                return;
+            }
+        } else if rec.end_ns < rec.start_ns || rec.start_ns < win_start {
+            return;
+        }
+        // Prune expired records FIRST (`C23-M1`: bursty records expire once
+        // `start_ns < win_start`; rate-bounded records expire once `end_ns <= win_start`).
         let mut out = 0usize;
         for i in 0..self.residual_len {
-            if self.residual_intervals[i].end_ns > win_start {
-                self.residual_intervals[out] = self.residual_intervals[i];
+            let r = self.residual_intervals[i];
+            let alive = if self.rate_bounded {
+                r.end_ns > win_start
+            } else {
+                r.start_ns >= win_start
+            };
+            if alive {
+                self.residual_intervals[out] = r;
                 out += 1;
             }
         }
         self.residual_len = out;
         if self.residual_len == self.residual_intervals.len() {
-            // Merge the two oldest disjoint residual records into a single
-            // superset gap `(min_start, max_end)` with summed amount: for
-            // rate-bounded resources the superset gap can only increase
-            // `expired_gap_ns`, and for bursty resources `min_start` can only
-            // expire earlier, so the result remains a strict lower bound (`C20-M1`).
-            let r0 = self.residual_intervals[0];
-            let r1 = self.residual_intervals[1];
+            // Tail-coalescing compaction (`A23-M5 / B23-m1 / C23-M1`): NEVER merge
+            // `residual_intervals[0]` (the oldest record nearest `win_start` whose
+            // exact gaps / `start_ns` govern imminent expiration). Instead coalesce
+            // the two newest records `[last - 1]` and `[last]` (furthest in the
+            // future from `win_start`), preserving concatenated exact gaps when they fit.
+            let last = self.residual_len - 1;
+            let r0 = self.residual_intervals[last - 1];
+            let r1 = self.residual_intervals[last];
             let ms = r0.start_ns.min(r1.start_ns);
             let me = r0.end_ns.max(r1.end_ns);
             let mut merged = PsiResidualRecord::empty();
             merged.start_ns = ms;
             merged.end_ns = me;
             merged.amount_ns = r0.amount_ns.saturating_add(r1.amount_ns);
-            merged.gaps[0] = (ms, me);
-            merged.gaps_len = 1;
-            self.residual_intervals[0] = merged;
-            self.residual_intervals.copy_within(2..self.residual_len, 1);
+            let g0 = r0.gaps_len as usize;
+            let g1 = r1.gaps_len as usize;
+            if g0.saturating_add(g1) <= merged.gaps.len() {
+                merged.gaps[..g0].copy_from_slice(&r0.gaps[..g0]);
+                merged.gaps[g0..(g0 + g1)].copy_from_slice(&r1.gaps[..g1]);
+                merged.gaps_len = (g0 + g1) as u8;
+            } else {
+                merged.gaps[0] = (ms, me);
+                merged.gaps_len = 1;
+            }
+            self.residual_intervals[last - 1] = merged;
             self.residual_len -= 1;
         }
         self.residual_intervals[self.residual_len] = rec;
@@ -1430,7 +1453,22 @@ impl PsiTriggerEntry {
                             }
                         }
                     };
-                if now_ns <= prev_ns {
+                if !rate_bounded {
+                    // Bursty resources (`cpu`, `memory`) can credit arbitrary
+                    // instant increments (`> 1 ns/ns`, even at `now_ns == prev_ns`).
+                    // Route ALL bursty credits exclusively through `residual_intervals`
+                    // so rate-bounded bucket partial expiration never fabricates
+                    // false positives (`A22-M4 / A23-M4 / B23-M4`).
+                    let mut rec = PsiResidualRecord::empty();
+                    let s = prev_ns.min(now_ns);
+                    let e = prev_ns.max(now_ns);
+                    rec.start_ns = s;
+                    rec.end_ns = e;
+                    rec.amount_ns = delta_stall;
+                    rec.gaps[0] = (s, e);
+                    rec.gaps_len = 1;
+                    pending_residual = Some(rec);
+                } else if now_ns <= prev_ns {
                     distribute_interval(now_ns, now_ns, delta_stall, false);
                 } else {
                     // Collect all timestamped stall intervals (`completed_spans` +
@@ -1600,11 +1638,16 @@ impl PsiTriggerEntry {
             rolling_ns = rolling_ns.saturating_add(contrib);
         }
         // Add mathematically proven lower bound for any retained un-timestamped
-        // residual records, pruning expired ones (`C20-M1 / B22-M4 / A22-M4`).
+        // residual records, pruning expired ones (`C20-M1 / B22-M4 / A22-M4 / C23-M1`).
         let mut res_out = 0usize;
         for i in 0..self.residual_len {
             let rec = self.residual_intervals[i];
-            if rec.end_ns > win_start {
+            let alive = if self.rate_bounded {
+                rec.end_ns > win_start
+            } else {
+                rec.start_ns >= win_start
+            };
+            if alive {
                 self.residual_intervals[res_out] = rec;
                 res_out += 1;
                 let contrib = if self.rate_bounded {
@@ -1620,10 +1663,8 @@ impl PsiTriggerEntry {
                         }
                     }
                     rec.amount_ns.saturating_sub(expired_gap).min(in_win_gap)
-                } else if win_start <= rec.start_ns {
-                    rec.amount_ns
                 } else {
-                    0
+                    rec.amount_ns
                 };
                 rolling_ns = rolling_ns.saturating_add(contrib);
             }
@@ -5217,6 +5258,42 @@ struct PsiOverflowSummary {
 }
 
 impl PsiOverflowSummary {
+    /// All-zero inactive placeholder used strictly for static `.bss` storage
+    /// (`PSI_OVERFLOW_EXT_POOL`, `A23-m1`) so unused slots add 0 bytes to `.data`.
+    /// Never read while inactive; always overwritten via `PsiOverflowSummary::new()`
+    /// before being made active.
+    const fn zeroed_inactive() -> Self {
+        Self {
+            active: false,
+            out_of_order: false,
+            delta_exact: false,
+            cur_delta: 0,
+            min_exact_r: 0,
+            max_valid_r: 0,
+            min_delta: 0,
+            time_at_min_delta_ns: 0,
+            cur_min_run_active: false,
+            cur_min_run_start_ns: 0,
+            first_ts_ns: 0,
+            last_ts_ns: 0,
+            first_seq: 0,
+            last_seq: 0,
+            time_at_le_neg: [0; PSI_OVERFLOW_HIST_LEVELS],
+            uncertain_pids: [(0, 0); PSI_OVERFLOW_UNCERTAIN_PIDS_CAP],
+            uncertain_len: 0,
+            uncertain_overflow: false,
+            detail: PsiSummaryDetail::Exact {
+                len: 0,
+                ts: [0; PSI_SUMMARY_EXACT_CAP],
+                seq: [0; PSI_SUMMARY_EXACT_CAP],
+                pid: [0; PSI_SUMMARY_EXACT_CAP],
+                runnable_bits: 0,
+                stalled_bits: 0,
+                known_bits: 0,
+            },
+        }
+    }
+
     const fn new() -> Self {
         Self {
             active: false,
@@ -6415,15 +6492,18 @@ impl PsiOverflowExtEntry {
     }
 }
 
-const PSI_OVERFLOW_EXT_HEADS_CAP: usize = 5;
+/// 6 static `.bss` compressed-head slots + 4 inline `mid_chunks` = 10 protected
+/// regions ahead of `entries`, preserving ALL 8 simultaneous `InflightPsiSeqSnapshot`
+/// gaps plus 1 independent `pending_lc_min_ts` lifecycle boundary (`A23-M2 / B23-M2 / C23-M2`).
+const PSI_OVERFLOW_EXT_HEADS_CAP: usize = 6;
 
 struct PsiOverflowExtBuf {
     /// Chronologically ordered compressed summaries absorbing entries evicted
     /// from `entries[0]` when `mid_chunks` has active protected boundaries
-    /// (`C20-M4 / A22-M1 / A22-M2 / B22-M2 / B22-M3 / C22-M1`), maintaining
-    /// strict ordering `mid_chunks <= compressed_heads[..len] <= entries[..len] <= suffix_spill`
-    /// across up to 9 simultaneous protected regions (all 8 `InflightPsiSeqSnapshot`
-    /// gaps + `pending_lc_min_ts`) with zero bytes added to `CgroupNode`.
+    /// (`C20-M4 / A22-M1 / A22-M2 / B22-M2 / B22-M3 / C22-M1 / A23-M2 / B23-M2 / C23-M2`),
+    /// maintaining strict ordering `mid_chunks <= compressed_heads[..len] <= entries[..len] <= suffix_spill`
+    /// across up to 10 simultaneous protected regions (all 8 `InflightPsiSeqSnapshot`
+    /// gaps + `pending_lc_min_ts`) with zero bytes added to `CgroupNode` or `.data`.
     compressed_heads: [PsiOverflowSummary; PSI_OVERFLOW_EXT_HEADS_CAP],
     compressed_heads_len: u8,
     entries: [PsiOverflowExtEntry; PSI_OVERFLOW_EXT_CAP],
@@ -6433,7 +6513,7 @@ struct PsiOverflowExtBuf {
 impl PsiOverflowExtBuf {
     const fn new() -> Self {
         Self {
-            compressed_heads: [PsiOverflowSummary::new(); PSI_OVERFLOW_EXT_HEADS_CAP],
+            compressed_heads: [PsiOverflowSummary::zeroed_inactive(); PSI_OVERFLOW_EXT_HEADS_CAP],
             compressed_heads_len: 0,
             entries: [PsiOverflowExtEntry::empty(); PSI_OVERFLOW_EXT_CAP],
             len: 0,
@@ -6504,32 +6584,23 @@ impl PsiOverflowExtBuf {
         m
     }
 
-    /// Insert a single entry into `compressed_heads[..compressed_heads_len]` in
-    /// strict chronological order while honoring every active in-flight gap and
-    /// `pending_lc_min_ts` boundary. Returns `Some(oldest)` only if all 5
-    /// static slots are occupied by distinct protected regions and `oldest`
-    /// must be flushed into `mid_chunks` after dropping the ext-slot lock.
+    /// Insert a `PsiOverflowSummary` into `compressed_heads[..compressed_heads_len]`
+    /// in strict chronological order while honoring every active in-flight gap and
+    /// `pending_lc_min_ts` boundary (`B23-M3 / A23-M1 / A23-M2`). Returns `Some(oldest)`
+    /// only if all 6 static slots are occupied by distinct protected regions and
+    /// `oldest` must be flushed into `mid_chunks` after dropping the ext-slot lock.
     #[allow(clippy::too_many_arguments)]
-    fn insert_compressed_entry(
+    fn insert_compressed_summary(
         &mut self,
-        ev: PsiOverflowExtEntry,
+        mut unit: PsiOverflowSummary,
         pending_lc_min_ts: u64,
         inflight: &InflightPsiSeqSnapshot,
         base_full_total: u64,
         trigger_mirrors: Option<&[PsiTriggerMirrorSlot; MAX_PSI_TRIGGERS_PER_RESOURCE]>,
     ) -> Option<PsiOverflowSummary> {
-        let mut unit = PsiOverflowSummary::new();
-        let pid = (ev.pid_raw != 0).then_some(ev.pid_raw);
-        unit.record_with_stalled_pid_with_mirrors(
-            pid,
-            ev.runnable(),
-            ev.stalled(),
-            ev.known(),
-            ev.seq,
-            ev.ts_ns,
-            base_full_total,
-            trigger_mirrors,
-        );
+        if !unit.active {
+            return None;
+        }
         let can_merge = |a: &PsiOverflowSummary, b: &PsiOverflowSummary| -> bool {
             !inflight.has_gap_between(a.last_seq, b.first_seq)
                 && !(pending_lc_min_ts != u64::MAX
@@ -6551,30 +6622,8 @@ impl PsiOverflowExtBuf {
             let prev = &mut self.compressed_heads[pos - 1];
             let inside_prev =
                 unit.first_seq != 0 && prev.last_seq != 0 && unit.first_seq <= prev.last_seq;
-            if inside_prev {
-                prev.record_with_stalled_pid_with_mirrors(
-                    pid,
-                    ev.runnable(),
-                    ev.stalled(),
-                    ev.known(),
-                    ev.seq,
-                    ev.ts_ns,
-                    base_full_total,
-                    trigger_mirrors,
-                );
-                return None;
-            }
-            if can_merge(prev, &unit) {
-                prev.record_with_stalled_pid_with_mirrors(
-                    pid,
-                    ev.runnable(),
-                    ev.stalled(),
-                    ev.known(),
-                    ev.seq,
-                    ev.ts_ns,
-                    base_full_total,
-                    trigger_mirrors,
-                );
+            if inside_prev || can_merge(prev, &unit) {
+                prev.append_chronological_with_mirrors(&unit, base_full_total, trigger_mirrors);
                 if pos < n
                     && can_merge(&self.compressed_heads[pos - 1], &self.compressed_heads[pos])
                 {
@@ -6615,6 +6664,39 @@ impl PsiOverflowExtBuf {
         }
         self.compressed_heads[ins] = unit;
         Some(oldest)
+    }
+
+    /// Insert a single entry into `compressed_heads[..compressed_heads_len]` in
+    /// strict chronological order while honoring every active in-flight gap and
+    /// `pending_lc_min_ts` boundary.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_compressed_entry(
+        &mut self,
+        ev: PsiOverflowExtEntry,
+        pending_lc_min_ts: u64,
+        inflight: &InflightPsiSeqSnapshot,
+        base_full_total: u64,
+        trigger_mirrors: Option<&[PsiTriggerMirrorSlot; MAX_PSI_TRIGGERS_PER_RESOURCE]>,
+    ) -> Option<PsiOverflowSummary> {
+        let mut unit = PsiOverflowSummary::new();
+        let pid = (ev.pid_raw != 0).then_some(ev.pid_raw);
+        unit.record_with_stalled_pid_with_mirrors(
+            pid,
+            ev.runnable(),
+            ev.stalled(),
+            ev.known(),
+            ev.seq,
+            ev.ts_ns,
+            base_full_total,
+            trigger_mirrors,
+        );
+        self.insert_compressed_summary(
+            unit,
+            pending_lc_min_ts,
+            inflight,
+            base_full_total,
+            trigger_mirrors,
+        )
     }
 
     #[inline]
@@ -7092,6 +7174,76 @@ impl PsiOverflowState {
                     {
                         return;
                     }
+                    // Absorb compressed summary directly into `ext_slot.compressed_heads`
+                    // (promoting any older `entries` into `compressed_heads` first) so
+                    // `prepend_unplayed_with_mirrors` NEVER collapses protected
+                    // `mid_chunks` across active gaps (`B23-M3`)!
+                    let mut evicted_heads =
+                        [PsiOverflowSummary::zeroed_inactive(); PSI_OVERFLOW_EXT_HEADS_CAP + 4];
+                    let mut evicted_len = 0usize;
+                    let mut overflowed_evicted = false;
+                    let absorbed = if let Some(mut g) =
+                        PSI_OVERFLOW_EXT_POOL[ext_idx as usize].buf.try_lock()
+                    {
+                        while g.len > 0 {
+                            let head = g.entries[0];
+                            let unit_before_head = if unit.last_seq != 0 && head.seq != 0 {
+                                unit.last_seq < head.seq
+                            } else {
+                                unit.last_ts_ns < head.ts_ns
+                            };
+                            if unit_before_head {
+                                break;
+                            }
+                            if evicted_len + 1 >= evicted_heads.len() {
+                                overflowed_evicted = true;
+                                break;
+                            }
+                            let Some(popped) = g.pop_head() else {
+                                break;
+                            };
+                            if let Some(ev) = g.insert_compressed_entry(
+                                popped,
+                                pending_lc_min_ts,
+                                inflight,
+                                base_full_total,
+                                trigger_mirrors,
+                            ) {
+                                evicted_heads[evicted_len] = ev;
+                                evicted_len += 1;
+                            }
+                        }
+                        if !overflowed_evicted {
+                            if let Some(ev) = g.insert_compressed_summary(
+                                unit,
+                                pending_lc_min_ts,
+                                inflight,
+                                base_full_total,
+                                trigger_mirrors,
+                            ) {
+                                evicted_heads[evicted_len] = ev;
+                                evicted_len += 1;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    for ev in &evicted_heads[..evicted_len] {
+                        self.insert_summary_into_mid(
+                            *ev,
+                            pending_lc_min_ts,
+                            inflight,
+                            base_full_total,
+                            trigger_mirrors,
+                            false,
+                        );
+                    }
+                    if absorbed {
+                        return;
+                    }
                     self.flush_ext_slot_into_mid_chunks(
                         pending_lc_min_ts,
                         inflight,
@@ -7365,17 +7517,53 @@ impl PsiOverflowState {
             }
         }
         // Before compressing or crossing a protected boundary (`best_key.0 > 0`),
-        // spill rightmost exact chunk `all[4]` into `PSI_OVERFLOW_EXT_POOL`
-        // (`C19-M3 / C19-M4`), preserving `max(mid_chunks) <= min(ext_buf)`!
-        if best_key.0 > 0
-            && allow_ext_spill
-            && all[PSI_OVERFLOW_MID_CHUNKS].is_exact()
-            && self.try_spill_exact_summary_to_ext(&all[PSI_OVERFLOW_MID_CHUNKS])
-        {
-            self.mid_chunks
-                .copy_from_slice(&all[..PSI_OVERFLOW_MID_CHUNKS]);
-            self.mid_len = PSI_OVERFLOW_MID_CHUNKS as u8;
-            return;
+        // spill rightmost chunk `all[4]` into `PSI_OVERFLOW_EXT_POOL`
+        // (`C19-M3 / C19-M4 / B23-M3`), preserving `max(mid_chunks) <= min(ext_buf)`!
+        if best_key.0 > 0 && allow_ext_spill {
+            let right_chunk = all[PSI_OVERFLOW_MID_CHUNKS];
+            let spilled =
+                if right_chunk.is_exact() && self.try_spill_exact_summary_to_ext(&right_chunk) {
+                    true
+                } else if !right_chunk.is_exact() {
+                    let ext_idx = match self.ext_slot {
+                        Some(idx) => Some(idx),
+                        None => {
+                            let claimed = claim_psi_overflow_ext_slot();
+                            if let Some(idx) = claimed {
+                                self.ext_slot = Some(idx);
+                            }
+                            claimed
+                        }
+                    };
+                    if let Some(idx) = ext_idx {
+                        if let Some(mut g) = PSI_OVERFLOW_EXT_POOL[idx as usize].buf.try_lock() {
+                            if g.len == 0 && !g.has_compressed_heads() {
+                                let _ = g.insert_compressed_summary(
+                                    right_chunk,
+                                    pending_lc_min_ts,
+                                    inflight,
+                                    base_full_total,
+                                    trigger_mirrors,
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+            if spilled {
+                self.mid_chunks
+                    .copy_from_slice(&all[..PSI_OVERFLOW_MID_CHUNKS]);
+                self.mid_len = PSI_OVERFLOW_MID_CHUNKS as u8;
+                return;
+            }
         }
         let right = all[best_j + 1];
         all[best_j].append_chronological_with_mirrors(&right, base_full_total, trigger_mirrors);
@@ -7439,9 +7627,34 @@ impl PsiOverflowState {
                         };
                         if before_ch {
                             // Late entry sits strictly between `mid_chunks` and
-                            // `ext_buf.compressed_heads[0]`: route to `mid_chunks`
-                            // so `mid_chunks <= compressed_heads <= entries` holds (`C20-M4`)!
-                            route_to_mid_chunks = true;
+                            // `ext_buf.compressed_heads[0]`. If `mid_chunks` is
+                            // full AND has a protected boundary before `entry`,
+                            // insert directly into `compressed_heads` instead of
+                            // collapsing `mid_chunks` across the active gap
+                            // (`A23-M1 / B23-M1`)!
+                            let mid_has_boundary_before_entry = self.mid_len
+                                == PSI_OVERFLOW_MID_CHUNKS as u8
+                                && (inflight
+                                    .has_gap_between(self.mid_chunks_last_seq(), entry.seq)
+                                    || (pending_lc_min_ts != u64::MAX
+                                        && self.mid_chunks[(self.mid_len - 1) as usize]
+                                            .last_ts_ns
+                                            < pending_lc_min_ts
+                                        && entry.ts_ns >= pending_lc_min_ts));
+                            if mid_has_boundary_before_entry {
+                                flush_old_head = g.insert_compressed_entry(
+                                    entry,
+                                    pending_lc_min_ts,
+                                    inflight,
+                                    base_full_total,
+                                    trigger_mirrors,
+                                );
+                                if flush_old_head.is_none() {
+                                    return;
+                                }
+                            } else {
+                                route_to_mid_chunks = true;
+                            }
                         } else if at_or_before_last_ch {
                             // Late entry resolves a gap inside `compressed_heads[..len]`:
                             // insert in strict chronological order without touching `entries`
@@ -15813,6 +16026,29 @@ fn snapshot_inflight_psi_seqs() -> InflightPsiSeqSnapshot {
             out.len += 1;
         } else {
             out.any_overflow_or_reserving = true;
+        }
+    }
+    // Also protect published-but-undrained ring / contention-backup / emergency
+    // entries whose producer already dropped its guard (`A23-M3`) so overflow
+    // compression cannot bridge across a queued event before drain replays it.
+    if PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+        || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
+    {
+        for idx in 0..PSI_ALL_RING_SLOTS {
+            let slot = psi_ring_slot_ref(idx);
+            let st = slot.state.load(Ordering::Acquire);
+            if st == PSI_SLOT_READY || st == PSI_SLOT_READING {
+                let v = slot.seq.load(Ordering::Relaxed);
+                if v > PSI_INFLIGHT_RESERVING && !out.seqs[..out.len].contains(&v) {
+                    if out.len < out.seqs.len() {
+                        out.seqs[out.len] = v;
+                        out.len += 1;
+                    } else {
+                        out.any_overflow_or_reserving = true;
+                        break;
+                    }
+                }
+            }
         }
     }
     out
@@ -36548,6 +36784,150 @@ mod cgroup_limit_tests {
                         ),
                         "A22-M4: bursty memory/CPU PSI residual must not assume <=1ns/ns rate after start_ns expires"
                     );
+
+                    // A23-M4 / B23-M4: equal-timestamp bursty CPU/Memory credits MUST NOT
+                    // bypass residual handling into rate-bounded bucket expiration!
+                    let t_eq = t_r16 + 31_850_000_000;
+                    let mut trig_eq = PsiTriggerEntry::new_with_slot(
+                        904,
+                        false,
+                        5_000_000,
+                        500_000_000,
+                        0,
+                        t_eq,
+                        0,
+                        false,
+                    );
+                    assert!(!trig_eq.update_with_evidence(0, t_eq + 1_000_000, None, &empty_spans));
+                    assert!(!trig_eq.update_with_evidence(
+                        3_000_000,
+                        t_eq + 1_000_000,
+                        None,
+                        &empty_spans
+                    ));
+                    assert!(!trig_eq.update_with_evidence(
+                        3_000_000,
+                        t_eq + 6_000_000,
+                        None,
+                        &empty_spans
+                    ));
+                    assert!(!trig_eq.update_with_evidence(
+                        4_000_000,
+                        t_eq + 6_000_000,
+                        None,
+                        &empty_spans
+                    ));
+                    assert!(
+                        !trig_eq.update_with_evidence(
+                            6_000_000,
+                            t_eq + 502_000_000,
+                            None,
+                            &empty_spans
+                        ),
+                        "A23-M4/B23-M4: equal-timestamp bursty credit at 1ms must expire cleanly at win_start=2ms"
+                    );
+
+                    // C23-M1 / A23-M5: residual compaction prunes expired bursty records first
+                    // and tail-coalesces newest records (never merging `residual_intervals[0]`).
+                    let t_c23 = t_r16 + 31_900_000_000;
+                    let mut trig_c23_b = PsiTriggerEntry::new_with_slot(
+                        905,
+                        false,
+                        13_000_000,
+                        500_000_000,
+                        0,
+                        t_c23,
+                        0,
+                        false,
+                    );
+                    let mut trig_c23_r = PsiTriggerEntry::new_with_slot(
+                        906,
+                        true,
+                        20_000_000,
+                        500_000_000,
+                        0,
+                        t_c23,
+                        0,
+                        true,
+                    );
+                    for k in 1..=12u64 {
+                        assert!(!trig_c23_b.update_with_evidence(
+                            k * 1_000_000,
+                            t_c23 + k * 10_000_000,
+                            None,
+                            &empty_spans
+                        ));
+                        assert!(!trig_c23_r.update_with_evidence(
+                            k * 1_000_000,
+                            t_c23 + k * 10_000_000,
+                            None,
+                            &empty_spans
+                        ));
+                    }
+                    assert!(
+                        trig_c23_b.update_with_evidence(
+                            14_000_000,
+                            t_c23 + 501_000_000,
+                            None,
+                            &empty_spans
+                        ),
+                        "C23-M1: pruning expired bursty r0 before compaction must preserve all 13ms in-window"
+                    );
+                    assert!(
+                        trig_c23_r.update_with_evidence(
+                            21_000_000,
+                            t_c23 + 505_000_000,
+                            None,
+                            &empty_spans
+                        ),
+                        "A23-M5: tail-coalescing rate-bounded compaction must preserve all 20ms in-window"
+                    );
+
+                    // B23-m1: 12 extra residual-only updates after `44ms@60ms` must NOT destroy
+                    // `r0`'s exact uncovered gaps around `[1,6]` (3+35+12+60 = 110ms must fire!).
+                    let t_b23 = t_r16 + 31_950_000_000;
+                    let mut trig_b23 = PsiTriggerEntry::new_with_slot(
+                        907,
+                        true,
+                        110_000_000,
+                        500_000_000,
+                        0,
+                        t_b23,
+                        0,
+                        true,
+                    );
+                    let mut spans_b23 = PsiCompletedSpansSnapshot::empty();
+                    for k in 0..8u64 {
+                        let s = t_b23 + 1_000_000 + k * 6_000_000;
+                        spans_b23.spans[spans_b23.len] = (s, s + 5_000_000, (k + 1) * 5_000_000);
+                        spans_b23.len += 1;
+                    }
+                    assert!(!trig_b23.update_with_evidence(
+                        44_000_000,
+                        t_b23 + 60_000_000,
+                        None,
+                        &spans_b23
+                    ));
+                    for k in 1..=12u64 {
+                        assert!(!trig_b23.update_with_evidence(
+                            44_000_000 + k * 1_000_000,
+                            t_b23 + 60_000_000 + k * 10_000_000,
+                            None,
+                            &empty_spans
+                        ));
+                    }
+                    let mut span_60_b23 = PsiCompletedSpansSnapshot::empty();
+                    span_60_b23.spans[0] = (t_b23 + 446_000_000, t_b23 + 506_000_000, 116_000_000);
+                    span_60_b23.len = 1;
+                    assert!(
+                        trig_b23.update_with_evidence(
+                            116_000_000,
+                            t_b23 + 506_000_000,
+                            None,
+                            &span_60_b23
+                        ),
+                        "B23-m1: tail-coalescing residual compaction must preserve r0's exact gaps (110ms must fire)"
+                    );
                 }
 
                 // (ak.8) [C19-M2] Compressed `PsiOverflowSummary` with cooldown-ineligible 120ms
@@ -37398,6 +37778,147 @@ mod cgroup_limit_tests {
                         assert_eq!(snap_a.some_total_us - snap_b.some_total_us, 186_000);
                         assert_eq!(snap_a.full_total_us - snap_b.full_total_us, 93_000);
                     }
+
+                    // (b6) A23-M1 / B23-M1: `1..=186` withholding `21,26,31,36,37`, publishing `37`
+                    //      while `21,26,31,36` remain in-flight MUST insert `37` into `compressed_heads`
+                    //      without collapsing `mid_chunks[3]` across `36`!
+                    let t_r23a = t_r16 + 57_000_000_000;
+                    let inf_5a = InflightPsiSeqSnapshot::from_seqs(&[21, 26, 31, 36, 37]);
+                    let inf_4a = InflightPsiSeqSnapshot::from_seqs(&[21, 26, 31, 36]);
+                    let mut ov_r23a = PsiOverflowState::new();
+                    for s in 1..=186u64 {
+                        if matches!(s, 21 | 26 | 31 | 36 | 37) {
+                            continue;
+                        }
+                        ov_r23a.record_event(
+                            Some(pid_b as u64),
+                            (s & 1) == 0,
+                            s,
+                            t_r23a + s * 1_000_000,
+                            false,
+                            true,
+                            u64::MAX,
+                            &inf_5a,
+                        );
+                    }
+                    ov_r23a.record_event(
+                        Some(pid_b as u64),
+                        false,
+                        37,
+                        t_r23a + 37_000_000,
+                        false,
+                        true,
+                        u64::MAX,
+                        &inf_4a,
+                    );
+                    for &late_s in &[36u64, 31, 26, 21] {
+                        ov_r23a.record_event(
+                            Some(pid_b as u64),
+                            (late_s & 1) == 0,
+                            late_s,
+                            t_r23a + late_s * 1_000_000,
+                            false,
+                            true,
+                            u64::MAX,
+                            &inf0,
+                        );
+                    }
+                    assert!(
+                        !ov_r23a.mid_out_of_order(),
+                        "A23-M1/B23-M1: late seq=37 before compressed_heads[0] while 36 is in-flight must NOT collapse mid_chunks"
+                    );
+
+                    // (b7) A23-M2 / B23-M2 / C23-M2: ALL 8 simultaneous in-flight gaps
+                    //      `21,26,31,36,41,46,51,56` PLUS independent `pending_lc_min_ts` at seq 61
+                    //      across `1..=205` MUST preserve all 10 protected regions (`!mid_out_of_order`)!
+                    let t_r23b = t_r16 + 58_000_000_000;
+                    let inf_8 =
+                        InflightPsiSeqSnapshot::from_seqs(&[21, 26, 31, 36, 41, 46, 51, 56]);
+                    let lc_61 = t_r23b + 60_500_000;
+                    let mut ov_r23b = PsiOverflowState::new();
+                    for s in 1..=205u64 {
+                        if matches!(s, 21 | 26 | 31 | 36 | 41 | 46 | 51 | 56) {
+                            continue;
+                        }
+                        ov_r23b.record_event(
+                            Some(pid_b as u64),
+                            (s & 1) == 0,
+                            s,
+                            t_r23b + s * 1_000_000,
+                            false,
+                            true,
+                            lc_61,
+                            &inf_8,
+                        );
+                    }
+                    for &late_s in &[56u64, 51, 46, 41, 36, 31, 26, 21] {
+                        ov_r23b.record_event(
+                            Some(pid_b as u64),
+                            (late_s & 1) == 0,
+                            late_s,
+                            t_r23b + late_s * 1_000_000,
+                            false,
+                            true,
+                            lc_61,
+                            &inf0,
+                        );
+                    }
+                    assert!(
+                        !ov_r23b.mid_out_of_order(),
+                        "A23-M2/B23-M2/C23-M2: 6 compressed_heads + 4 mid_chunks must preserve all 8 in-flight gaps + 1 lifecycle boundary"
+                    );
+
+                    // (b8) B23-M3: `prepend_unplayed` of older prefix-only remainder onto live
+                    //      `1..=187` withholding `21,26,31,36,38` MUST preserve protected heads
+                    //      without collapsing `mid_chunks[3]` across `36`!
+                    let t_r23c = t_r16 + 59_000_000_000;
+                    let inf_5c = InflightPsiSeqSnapshot::from_seqs(&[21, 26, 31, 36, 38]);
+                    let mut ov_rem = PsiOverflowState::new();
+                    for s in 1..=3u64 {
+                        ov_rem.record_event(
+                            Some(pid_b as u64),
+                            (s & 1) == 0,
+                            s,
+                            t_r23c + s * 1_000_000,
+                            false,
+                            true,
+                            u64::MAX,
+                            &inf_5c,
+                        );
+                    }
+                    let mut ov_live_c = PsiOverflowState::new();
+                    for s in 4..=187u64 {
+                        if matches!(s, 21 | 26 | 31 | 36 | 38) {
+                            continue;
+                        }
+                        ov_live_c.record_event(
+                            Some(pid_b as u64),
+                            (s & 1) == 0,
+                            s,
+                            t_r23c + s * 1_000_000,
+                            false,
+                            true,
+                            u64::MAX,
+                            &inf_5c,
+                        );
+                    }
+                    ov_live_c.prepend_unplayed(ov_rem, u64::MAX, &inf_5c);
+                    for &late_s in &[38u64, 36, 31, 26, 21] {
+                        ov_live_c.record_event(
+                            Some(pid_b as u64),
+                            (late_s & 1) == 0,
+                            late_s,
+                            t_r23c + late_s * 1_000_000,
+                            false,
+                            true,
+                            u64::MAX,
+                            &inf0,
+                        );
+                    }
+                    assert!(
+                        !ov_live_c.mid_out_of_order(),
+                        "B23-M3: prepend_unplayed must absorb compressed heads without collapsing protected mid_chunks"
+                    );
 
                     // (c) B-m1: saturated migration invalidation array preserves earliest 3 + max:
                     let mut tr_bm1 = IoPsiStallTracker::new();
