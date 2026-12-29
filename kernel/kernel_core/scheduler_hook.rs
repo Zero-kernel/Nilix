@@ -268,9 +268,10 @@ const DEFERRED_BIT_LOOP_AUTOCLEAR: u32 = 1 << 14;
 /// wakes (`try_queue_work_nosleep`) and cold-start perf/io_uring workqueue
 /// handoffs.
 pub(crate) const DEFERRED_BIT_PERF_PROCESS_WORK: u32 = 1 << 15;
+pub(crate) const DEFERRED_BIT_FS_SHUTDOWN: u32 = 1 << 16;
 /// Process-context sleepable deferred drain for cgroup IO PSI reconciliation
 /// when all non-blocking softirq workqueue handoffs were rejected (`B15-M2`).
-pub(crate) const DEFERRED_BIT_PSI_PROCESS_WORK: u32 = 1 << 16;
+pub(crate) const DEFERRED_BIT_PSI_PROCESS_WORK: u32 = 1 << 17;
 pub(crate) const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
@@ -773,6 +774,11 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         if let Some(dispatch) = LOOP_AUTOCLEAR_DISPATCH.get() {
             dispatch();
         }
+    }
+    if post_drain.is_none()
+        && (claimed_bits & (DEFERRED_BIT_FS_SHUTDOWN | DEFERRED_BIT_PERIODIC_TICK)) != 0
+    {
+        crate::bdi_flush::service_pending_fs_shutdowns_process_context();
     }
     let run_all = post_drain.is_some();
 

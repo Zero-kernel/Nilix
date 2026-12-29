@@ -350,6 +350,36 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
         self.entries.retain(|(key, value)| keep(key, value));
     }
 
+    /// Single-pass O(n) allocation-free in-place extraction: removes every
+    /// entry for which `remove(&k, &v)` returns `true`, passes each removed
+    /// `(K, V)` to `on_removed` (in unspecified order), and compacts all
+    /// retained entries in place preserving strict ascending key order.
+    pub fn extract_where<F, G>(&mut self, mut remove: F, mut on_removed: G)
+    where
+        F: FnMut(&K, &V) -> bool,
+        G: FnMut(K, V),
+    {
+        let len = self.entries.len();
+        let mut write = 0usize;
+        for read in 0..len {
+            let should_remove = {
+                let (k, v) = &self.entries[read];
+                remove(k, v)
+            };
+            if !should_remove {
+                if write != read {
+                    self.entries.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        while self.entries.len() > write {
+            if let Some((k, v)) = self.entries.pop() {
+                on_removed(k, v);
+            }
+        }
+    }
+
     /// Remove all entries whose keys lie within `range`, returning the count
     /// removed. Uses O(log n) binary search on the ordered backing and never
     /// scans keys outside the matching range.
@@ -705,8 +735,65 @@ pub fn run_fallible_ordered_map_self_test() {
 
 #[cfg(test)]
 mod tests {
+    use super::FallibleOrderedMap;
+    use alloc::vec::Vec;
+
     #[test]
     fn ordered_map_transaction_primitives() {
         super::run_fallible_ordered_map_self_test();
+    }
+
+    #[test]
+    fn extract_where_compacts_in_place_without_reallocating() {
+        let mut map: FallibleOrderedMap<usize, usize> = FallibleOrderedMap::new();
+        map.try_reserve_exact(12).expect("reserve exact");
+        for i in 0..12 {
+            assert_eq!(map.try_insert(i, i * 10).expect("insert"), None);
+        }
+        let cap_before = map.capacity();
+        let ptr_before = map.entries.as_ptr();
+
+        // Remove none: order, length, capacity, and backing pointer unchanged.
+        let mut extracted: Vec<(usize, usize)> = Vec::new();
+        map.extract_where(|_, _| false, |k, v| extracted.push((k, v)));
+        assert!(extracted.is_empty());
+        assert_eq!(map.len(), 12);
+        assert_eq!(map.capacity(), cap_before);
+        assert_eq!(map.entries.as_ptr(), ptr_before);
+
+        // Alternating removals (even keys): every even key extracted once (order
+        // unspecified by contract), odd keys retained in strict ascending order.
+        map.extract_where(|k, _| k % 2 == 0, |k, v| extracted.push((k, v)));
+        extracted.sort_unstable();
+        assert_eq!(
+            extracted,
+            alloc::vec![(0, 0), (2, 20), (4, 40), (6, 60), (8, 80), (10, 100)]
+        );
+        let remaining: Vec<(usize, usize)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+        assert_eq!(
+            remaining,
+            alloc::vec![(1, 10), (3, 30), (5, 50), (7, 70), (9, 90), (11, 110)]
+        );
+        for i in 0..12 {
+            if i % 2 == 0 {
+                assert_eq!(map.get(&i), None);
+            } else {
+                assert_eq!(map.get(&i), Some(&(i * 10)));
+            }
+        }
+        assert_eq!(map.capacity(), cap_before);
+        assert_eq!(map.entries.as_ptr(), ptr_before);
+
+        // Remove all remaining: map empty, every key extracted once, capacity & backing unchanged.
+        extracted.clear();
+        map.extract_where(|_, _| true, |k, v| extracted.push((k, v)));
+        extracted.sort_unstable();
+        assert_eq!(
+            extracted,
+            alloc::vec![(1, 10), (3, 30), (5, 50), (7, 70), (9, 90), (11, 110)]
+        );
+        assert!(map.is_empty());
+        assert_eq!(map.capacity(), cap_before);
+        assert_eq!(map.entries.as_ptr(), ptr_before);
     }
 }

@@ -29,6 +29,20 @@ static DIR_META_GEN: AtomicU64 = AtomicU64::new(1);
 /// pivot_root, direct `setup()`, or unlocked-fs notification) is active so
 /// in-transaction `resolve_at` calls do not repopulate `dcache`/`icache`.
 static UNTARGETED_WRITE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Count of in-flight userspace-blocking filesystem mutations (FUSE unlink /
+/// rename / create / etc.) executing outside `TOPOLOGY`. Maintained by
+/// [`unlocked_for_userspace_fs`] and [`WriteGuard::drop`] strictly across the
+/// blocking RPC and subsequent [`notify_unlocked_mutation`] so commit-time
+/// checks (such as single-file `move_mount`) can detect both completed
+/// mutations (`STRUCTURAL_SEQ`) and still-in-flight RPCs.
+static INFLIGHT_UNLOCKED_MUTATIONS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn has_inflight_unlocked_mutations() -> bool {
+    INFLIGHT_UNLOCKED_MUTATIONS.load(Ordering::Acquire) != 0
+        || kernel_core::fuse_channel::has_inflight_structural_mutations()
+}
+
 /// Pending icache epoch bumped by a targeted write transaction (e.g. OverlayFS
 /// full-cache invalidation under `topology::write_targeted()`), drained strictly
 /// outside `TOPOLOGY` in `WriteGuard::drop` so strong inode refs never drop
@@ -89,8 +103,40 @@ pub(crate) fn validate_rcu_walk(seq: u64) -> bool {
     TOPOLOGY_SEQ.load(Ordering::Relaxed) == seq
 }
 
-pub(crate) fn read() -> RwLockReadGuard<'static, ()> {
-    TOPOLOGY.read()
+/// RAII read guard over `TOPOLOGY`. Releasing the guard runs an uncapped,
+/// non-blocking post-unlock handoff loop until global deferred namespace
+/// retirements are clear or another active `TOPOLOGY` holder takes
+/// responsibility upon its own guard drop.
+pub(crate) struct ReadGuard {
+    lock: Option<RwLockReadGuard<'static, ()>>,
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        drain_pending_global_ns_retirement_after_unlock();
+    }
+}
+
+pub(crate) fn read() -> ReadGuard {
+    ReadGuard {
+        lock: Some(TOPOLOGY.read()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn try_read() -> Option<ReadGuard> {
+    Some(ReadGuard {
+        lock: Some(TOPOLOGY.try_read()?),
+    })
+}
+
+#[cfg(test)]
+static TEST_RETIREMENT_WAIT_ENTERED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn test_retirement_wait_entered_count() -> usize {
+    TEST_RETIREMENT_WAIT_ENTERED.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
@@ -125,6 +171,7 @@ pub(crate) struct WriteGuard {
     lock: Option<RwLockWriteGuard<'static, ()>>,
     structural: bool,
     untargeted_cache_flush: bool,
+    tracks_unlocked_mutation: bool,
     prev_structural_seq: u64,
     deferred: Mutex<[Option<(usize, Arc<dyn DeferredDrain>)>; 8]>,
 }
@@ -137,6 +184,67 @@ impl WriteGuard {
     #[inline]
     pub(crate) fn prev_structural_sequence(&self) -> u64 {
         self.prev_structural_seq
+    }
+}
+
+// Deferred global-VFS namespace peer-group retirement latch: set only when
+// `VFS.remove_namespace_id()` runs while `TOPOLOGY` is already locked so
+// `ReadGuard::drop()`, `WriteGuard::drop()`, and the post-enqueue handoff
+// drain pending retired namespace tables immediately once `TOPOLOGY` unlocks.
+static PENDING_GLOBAL_NS_RETIREMENT: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn mark_pending_global_ns_retirement() {
+    PENDING_GLOBAL_NS_RETIREMENT.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) static TEST_GLOBAL_RETIRE_DRAIN_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+
+/// Guaranteed post-unlock handoff using raw `TOPOLOGY.try_write()` (never
+/// recurses through `WriteGuard::drop()`). Loops until either
+/// `PENDING_GLOBAL_NS_RETIREMENT` is clear or another active `TOPOLOGY` holder
+/// takes responsibility for re-checking upon its own guard drop.
+pub(crate) fn drain_pending_global_ns_retirement_after_unlock() {
+    loop {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if !PENDING_GLOBAL_NS_RETIREMENT.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(raw_lock) = TOPOLOGY.try_write() else {
+            // Another reader or writer holds `TOPOLOGY`; its own `ReadGuard`/
+            // `WriteGuard` drop will re-check after unlocking.
+            break;
+        };
+        // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
+        TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+        // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
+        STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+        // Monotonic directory DAC generation counter, never an identity. lint-fetch-add: allow
+        DIR_META_GEN.fetch_add(1, Ordering::Release);
+        UNTARGETED_WRITE_ACTIVE.store(true, Ordering::Release);
+        crate::manager::operations::clear_open_path_cache();
+        crate::cache::invalidate_dcache_all();
+        let _ = crate::cache::bump_icache_epoch();
+        while PENDING_GLOBAL_NS_RETIREMENT.swap(false, Ordering::AcqRel) {
+            crate::manager::VFS.drain_pending_retired_ns_tables_under_write();
+        }
+        crate::cache::invalidate_dcache_all();
+        let flush_icache_before_epoch = crate::cache::bump_icache_epoch();
+        UNTARGETED_WRITE_ACTIVE.store(false, Ordering::Release);
+        // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
+        TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+        // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
+        STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+        #[cfg(test)]
+        {
+            let hook = *TEST_GLOBAL_RETIRE_DRAIN_HOOK.lock();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        drop(raw_lock);
+        crate::cache::invalidate_icache_before(flush_icache_before_epoch);
     }
 }
 
@@ -161,9 +269,31 @@ pub(crate) fn write() -> WriteGuard {
         lock: Some(lock),
         structural: true,
         untargeted_cache_flush: true,
+        tracks_unlocked_mutation: false,
         prev_structural_seq,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
+}
+
+pub(crate) fn try_write() -> Option<WriteGuard> {
+    let lock = TOPOLOGY.try_write()?;
+    // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
+    TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+    // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
+    let prev_structural_seq = STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+    // Monotonic directory DAC generation counter, never an identity. lint-fetch-add: allow
+    DIR_META_GEN.fetch_add(1, Ordering::Release);
+    UNTARGETED_WRITE_ACTIVE.store(true, Ordering::Release);
+    crate::manager::operations::clear_open_path_cache();
+    crate::cache::invalidate_all();
+    Some(WriteGuard {
+        lock: Some(lock),
+        structural: true,
+        untargeted_cache_flush: true,
+        tracks_unlocked_mutation: false,
+        prev_structural_seq,
+        deferred: Mutex::new(core::array::from_fn(|_| None)),
+    })
 }
 
 /// Exclusive VFS structural write transaction for callers that perform explicit
@@ -181,6 +311,7 @@ pub(crate) fn write_targeted() -> WriteGuard {
         lock: Some(lock),
         structural: true,
         untargeted_cache_flush: false,
+        tracks_unlocked_mutation: false,
         prev_structural_seq,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
@@ -199,6 +330,7 @@ pub(crate) fn write_inode_metadata() -> WriteGuard {
         lock: Some(lock),
         structural: false,
         untargeted_cache_flush: false,
+        tracks_unlocked_mutation: false,
         prev_structural_seq,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
@@ -209,10 +341,13 @@ pub(crate) fn write_inode_metadata() -> WriteGuard {
 /// Callers MUST invoke [`notify_unlocked_mutation`] after the FUSE RPC finishes
 /// to advance `TOPOLOGY_SEQ` / `STRUCTURAL_SEQ` and flush `OPEN_PATH_CACHE`.
 pub(crate) fn unlocked_for_userspace_fs() -> WriteGuard {
+    // Only live callers count, at most one per task. lint-fetch-add: allow
+    INFLIGHT_UNLOCKED_MUTATIONS.fetch_add(1, Ordering::AcqRel);
     WriteGuard {
         lock: None,
         structural: false,
         untargeted_cache_flush: false,
+        tracks_unlocked_mutation: true,
         prev_structural_seq: STRUCTURAL_SEQ.load(Ordering::Acquire),
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
@@ -390,6 +525,11 @@ pub struct MutationContext<'a> {
     /// before a post-commit journal error so error-path reconciliation updates
     /// both destination detaches and moved-source covered entries/exec handles.
     rename_committed: AtomicBool,
+    /// Non-zero `fs_id` of a backend (e.g. RamFs) that synchronously notified
+    /// leaf trackers under its own directory lock, so VFS post-commit
+    /// publication skips duplicate notifications for THAT `fs_id` while still
+    /// notifying distinct outer filesystem identities (e.g. OverlayFS over RamFs).
+    leaf_tracker_notified_fs_id: AtomicU64,
     /// Set by userspace-blocking backends (FUSE) as soon as the daemon replies
     /// `Ok` to a create/mkdir/mknod/symlink/link RPC, independently of whether
     /// the reply carried a valid child nodeid or local inode insertion succeeded.
@@ -442,6 +582,19 @@ impl MutationContext<'_> {
     #[inline]
     pub(crate) fn rename_committed(&self) -> bool {
         self.rename_committed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_leaf_tracker_notified(&self, fs_id: u64) {
+        if fs_id != 0 {
+            self.leaf_tracker_notified_fs_id
+                .store(fs_id, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn leaf_tracker_notified_for(&self, fs_id: u64) -> bool {
+        fs_id != 0 && self.leaf_tracker_notified_fs_id.load(Ordering::Acquire) == fs_id
     }
 
     #[inline]
@@ -499,6 +652,7 @@ impl WriteGuard {
             target_removed: AtomicBool::new(false),
             source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
+            leaf_tracker_notified_fs_id: AtomicU64::new(0),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
@@ -524,6 +678,7 @@ impl WriteGuard {
             target_removed: AtomicBool::new(false),
             source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
+            leaf_tracker_notified_fs_id: AtomicU64::new(0),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
@@ -555,6 +710,7 @@ impl WriteGuard {
             target_removed: AtomicBool::new(false),
             source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
+            leaf_tracker_notified_fs_id: AtomicU64::new(0),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
@@ -572,6 +728,7 @@ impl WriteGuard {
             target_removed: AtomicBool::new(false),
             source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
+            leaf_tracker_notified_fs_id: AtomicU64::new(0),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
@@ -597,6 +754,11 @@ impl Drop for WriteGuard {
     fn drop(&mut self) {
         let mut flush_icache_before_epoch: Option<u64> = None;
         if let Some(lock) = self.lock.take() {
+            if self.structural {
+                while PENDING_GLOBAL_NS_RETIREMENT.swap(false, Ordering::AcqRel) {
+                    crate::manager::VFS.drain_pending_retired_ns_tables_under_write();
+                }
+            }
             if self.untargeted_cache_flush {
                 crate::cache::invalidate_dcache_all();
                 flush_icache_before_epoch = Some(crate::cache::bump_icache_epoch());
@@ -616,6 +778,11 @@ impl Drop for WriteGuard {
                 STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
             }
             drop(lock);
+            drain_pending_global_ns_retirement_after_unlock();
+        }
+        if self.tracks_unlocked_mutation {
+            let prev = INFLIGHT_UNLOCKED_MUTATIONS.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "INFLIGHT_UNLOCKED_MUTATIONS underflow");
         }
         if let Some(min_epoch) = flush_icache_before_epoch {
             crate::cache::invalidate_icache_before(min_epoch);
@@ -687,6 +854,71 @@ impl<T: ?Sized> Retirement<T> {
         .map_err(|_| FsError::NoMem)
     }
 
+    #[inline]
+    fn wait_key(&self) -> kernel_core::wait_key::WaitKey {
+        kernel_core::wait_key::WaitKey::FsShutdown((self as *const Self as *const ()) as u64)
+    }
+
+    #[inline]
+    fn notify_idle(&self) {
+        kernel_core::wait_key::notify_wait_key_direct(self.wait_key());
+    }
+
+    /// Return `true` iff zero deferred holds are active, no drain is running,
+    /// and no retired edges remain queued.
+    #[inline]
+    pub(crate) fn is_idle(&self) -> bool {
+        let state = self.state.lock();
+        state.holds == 0 && !state.draining && state.head.is_none()
+    }
+
+    /// Acquire a scoped retirement hold preventing [`Self::is_idle`] from
+    /// reporting idle until the returned [`RetirementHold`] is dropped (used by
+    /// `MNT_DETACH` while dropping temporary unlinked `Arc<Mount>` references
+    /// outside `TOPOLOGY` before any blocking `shutdown_sync()`).
+    pub(crate) fn acquire_hold(self: &Arc<Self>) -> RetirementHold<T>
+    where
+        T: Send + Sync + 'static,
+    {
+        DeferredDrain::hold(&**self);
+        RetirementHold {
+            retirement: Arc::clone(self),
+        }
+    }
+
+    /// Sleepably wait (outside all topology and mount-view spinlocks) until
+    /// every active deferred hold and pending retired edge has finished
+    /// draining, mirroring [`crate::path::FsLifecycle::wait_while`].
+    /// Caller MUST NOT hold `TOPOLOGY` or any `MountView` lock.
+    pub(crate) fn wait_until_drained(&self) {
+        if self.is_idle() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            // lint-fetch-add: allow
+            TEST_RETIREMENT_WAIT_ENTERED.fetch_add(1, Ordering::AcqRel);
+        }
+        let key = self.wait_key();
+        let guard = kernel_core::wait_key::PollWaitGuard::try_acquire(&[key]);
+        loop {
+            if let Some(ref g) = guard {
+                g.prepare_scan();
+            }
+            if self.is_idle() {
+                return;
+            }
+            if let Some(ref g) = guard {
+                g.wait_or_yield();
+            } else {
+                #[cfg(target_os = "none")]
+                kernel_core::scheduler_hook::drain_and_force_reschedule();
+                #[cfg(not(target_os = "none"))]
+                core::hint::spin_loop();
+            }
+        }
+    }
+
     fn retire(&self, mut link: Box<Link<T>>) {
         {
             let mut state = self.state.lock();
@@ -703,6 +935,7 @@ impl<T: ?Sized> Retirement<T> {
     fn drain(&self) {
         // This strong borrow keeps the coordinator alive through every nested
         // node Drop. A nested retirement only enqueues into this drainer.
+        let mut became_idle = false;
         loop {
             let mut link = {
                 let mut state = self.state.lock();
@@ -717,6 +950,7 @@ impl<T: ?Sized> Retirement<T> {
                     }
                     None => {
                         state.draining = false;
+                        became_idle = true;
                         break;
                     }
                 }
@@ -734,6 +968,9 @@ impl<T: ?Sized> Retirement<T> {
             drop(target);
             drop(charge);
         }
+        if became_idle {
+            self.notify_idle();
+        }
     }
 }
 
@@ -747,18 +984,39 @@ impl<T: ?Sized + Send + Sync + 'static> DeferredDrain for Retirement<T> {
     }
 
     fn release(&self) {
-        {
+        let (should_drain, became_idle) = {
             let mut state = self.state.lock();
             state.holds = state
                 .holds
                 .checked_sub(1)
                 .expect("VFS retirement hold underflow");
-            if state.holds != 0 || state.draining || state.head.is_none() {
-                return;
+            if state.holds != 0 || state.draining {
+                (false, false)
+            } else if state.head.is_none() {
+                (false, true)
+            } else {
+                state.draining = true;
+                (true, false)
             }
-            state.draining = true;
+        };
+        if should_drain {
+            self.drain();
+        } else if became_idle {
+            self.notify_idle();
         }
-        self.drain();
+    }
+}
+
+/// Scoped RAII hold keeping a [`Retirement`] non-idle while a caller drops
+/// unlinked topology objects outside `TOPOLOGY`, releasing and notifying
+/// waiters automatically on drop.
+pub(crate) struct RetirementHold<T: ?Sized + Send + Sync + 'static> {
+    retirement: Arc<Retirement<T>>,
+}
+
+impl<T: ?Sized + Send + Sync + 'static> Drop for RetirementHold<T> {
+    fn drop(&mut self) {
+        DeferredDrain::release(&*self.retirement);
     }
 }
 

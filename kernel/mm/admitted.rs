@@ -1598,6 +1598,17 @@ impl<K: Ord, V> AdmittedMap<K, V> {
         self.reclaim_empty_capacity();
     }
 
+    /// Single-pass O(n) allocation-free in-place extraction that retains
+    /// backing capacity (no allocator or admission-ledger interaction under
+    /// caller locks) and hands each removed `(K, V)` to `on_removed`.
+    pub fn extract_where_retaining_capacity<F, G>(&mut self, remove: F, on_removed: G)
+    where
+        F: FnMut(&K, &V) -> bool,
+        G: FnMut(K, V),
+    {
+        self.map.extract_where(remove, on_removed);
+    }
+
     pub fn clear(&mut self) {
         self.map.clear();
         self.reclaim_empty_capacity();

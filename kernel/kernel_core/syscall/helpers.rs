@@ -2292,7 +2292,7 @@ pub type VfsStatNofollowCallback = fn(&str) -> Result<VfsStat, SyscallError>;
 ///
 /// Parameter: Arc<MountNamespace> to materialize
 pub type MountNsMaterializeCallback =
-    fn(&alloc::sync::Arc<crate::mount_namespace::MountNamespace>) -> Result<(), ()>;
+    fn(&alloc::sync::Arc<crate::mount_namespace::MountNamespace>) -> Result<(), SyscallError>;
 /// Remove an eagerly materialized table for a namespace that never
 /// reached PCB publication. Namespace IDs are globally unique and are the VFS
 /// table identity, so rollback cannot target a successor.
@@ -3350,7 +3350,7 @@ pub fn test_is_mount_ns_callback_registered() -> bool {
 /// was not called before this function is invoked.
 pub(super) fn materialize_namespace(
     ns: &Arc<crate::mount_namespace::MountNamespace>,
-) -> Result<(), ()> {
+) -> Result<(), SyscallError> {
     // Enhancement: Mandatory callback - panic if not registered.
     // Copy the fn pointer out immediately to avoid holding lock during callback.
     // MountNsMaterializeCallback is `fn(...)` which is Copy, so we dereference

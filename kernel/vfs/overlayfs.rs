@@ -159,6 +159,16 @@ impl OverlayLayer {
     }
 }
 
+/// Backing mount pins and writer guards held while an [`OverlayFs`] mount is
+/// live, released deterministically in [`FileSystem::on_finalized`] so
+/// transient `Arc<dyn FileSystem>` snapshots never keep backing mounts busy or
+/// suppress final `shutdown_sync()` errors on backing bind aliases (B-R25-1).
+struct OverlayBackingPins {
+    _mounts: AdmittedVec<Arc<crate::path::Mount>>,
+    _upper_writer_guard: Option<crate::path::MountWriterGuard>,
+    _work_writer_guard: Option<crate::path::MountWriterGuard>,
+}
+
 /// OverlayFS mount instance implementing `FileSystem`.
 pub struct OverlayFs {
     fs_id: u64,
@@ -192,12 +202,14 @@ pub struct OverlayFs {
     metacopy_promos: Mutex<AdmittedMap<(u64, u64), MetacopyPromoState>>,
     root: Arc<OverlayInode>,
     self_weak: spin::Once<Weak<OverlayFs>>,
-    /// Active writer guards on `upper` (and `work` when on a distinct bind mount)
-    /// so backing mounts cannot be remounted `MS_RDONLY` while mounted writable.
-    writer_guards: Mutex<(
-        Option<crate::path::MountWriterGuard>,
-        Option<crate::path::MountWriterGuard>,
-    )>,
+    /// Pinned backing mounts and writer guards, cleared on terminal
+    /// [`FileSystem::on_finalized`] outside all VFS locks.
+    backing_pins: spin::Mutex<Option<OverlayBackingPins>>,
+    /// Set to `true` in [`FileSystem::on_finalized`] strictly before releasing
+    /// `backing_pins` and before `FINALIZED(0)` is published, preventing any
+    /// retained `Arc<OverlayFs>` snapshot from being remounted without its
+    /// backing pins and writer guards (A-R26-2 / B-R26-3).
+    finalized: AtomicBool,
     /// Whether this OverlayFS instance was mounted inside a non-root user
     /// namespace. When true, copy-up strips setuid/setgid bits and assigns the
     /// mounter's mapped UID/GID rather than preserving arbitrary lower ownership.
@@ -1227,6 +1239,44 @@ impl OverlayFs {
             || work.as_ref().is_some_and(layer_is_userspace_blocking)
             || lowers.as_slice().iter().any(layer_is_userspace_blocking);
 
+        let mut lowers = lowers;
+        let mut upper = upper;
+        let mut work = work;
+        let mut pinned_mounts: AdmittedVec<Arc<crate::path::Mount>> =
+            AdmittedVec::new(HeapClass::Vfs);
+        let pin_count = lowers
+            .as_slice()
+            .iter()
+            .filter(|l| l.mount.is_some())
+            .count()
+            + usize::from(upper.as_ref().is_some_and(|l| l.mount.is_some()))
+            + usize::from(work.as_ref().is_some_and(|l| l.mount.is_some()));
+        if pin_count > 0 {
+            pinned_mounts
+                .try_reserve_exact(pin_count)
+                .map_err(|_| FsError::NoMem)?;
+            if let Some(ref mut u) = upper {
+                if let Some(m) = u.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+            if let Some(ref mut w) = work {
+                if let Some(m) = w.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+            for l in lowers.as_mut_slice() {
+                if let Some(m) = l.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+        }
+        let backing_pins = spin::Mutex::new(Some(OverlayBackingPins {
+            _mounts: pinned_mounts,
+            _upper_writer_guard: upper_writer_guard,
+            _work_writer_guard: work_writer_guard,
+        }));
+
         let fs = Arc::try_new(Self {
             fs_id,
             stack_depth,
@@ -1245,7 +1295,8 @@ impl OverlayFs {
             metacopy_promos: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
             root,
             self_weak: spin::Once::new(),
-            writer_guards: Mutex::new((upper_writer_guard, work_writer_guard)),
+            backing_pins,
+            finalized: AtomicBool::new(false),
             unpriv_userns: AtomicBool::new(false),
             mounter_uid: AtomicU32::new(0),
             mounter_gid: AtomicU32::new(0),
@@ -1266,15 +1317,23 @@ impl OverlayFs {
         upper_writer_guard: Option<crate::path::MountWriterGuard>,
         work_writer_guard: Option<crate::path::MountWriterGuard>,
     ) {
-        let mut slot = self.writer_guards.lock();
-        if upper_writer_guard.is_some() {
-            debug_assert!(slot.0.is_none());
-            slot.0 = upper_writer_guard;
+        let mut rejected = (None, None);
+        {
+            let mut slot = self.backing_pins.lock();
+            if let Some(pins) = slot.as_mut() {
+                if let Some(guard) = upper_writer_guard {
+                    debug_assert!(pins._upper_writer_guard.is_none());
+                    rejected.0 = pins._upper_writer_guard.replace(guard);
+                }
+                if let Some(guard) = work_writer_guard {
+                    debug_assert!(pins._work_writer_guard.is_none());
+                    rejected.1 = pins._work_writer_guard.replace(guard);
+                }
+            } else {
+                rejected = (upper_writer_guard, work_writer_guard);
+            }
         }
-        if work_writer_guard.is_some() {
-            debug_assert!(slot.1.is_none());
-            slot.1 = work_writer_guard;
-        }
+        drop(rejected);
     }
 
     #[inline]
@@ -5313,10 +5372,23 @@ impl FileSystem for OverlayFs {
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
         if let Some(ref upper) = self.upper {
-            upper.fs.shutdown_sync()
+            // Flush upper layer data without calling `shutdown_sync()` on the
+            // shared host filesystem (which may still be mounted elsewhere and,
+            // for FUSE, would send FUSE_DESTROY and abort the shared channel).
+            upper.fs.sync()
         } else {
             Ok(())
         }
+    }
+
+    fn on_finalized(&self) {
+        self.finalized.store(true, Ordering::Release);
+        let pins = self.backing_pins.lock().take();
+        drop(pins);
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.finalized.load(Ordering::Acquire)
     }
 
     fn check_io_health(&self) -> Result<(), FsError> {
