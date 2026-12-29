@@ -1022,22 +1022,28 @@ impl TimerFdInner {
         if now < exp {
             return false;
         }
+        self.expire_overdue(now - exp, now);
+        true
+    }
+
+    /// Measure lateness in the original clock, then reload in the clock
+    /// that will own the next deadline. A namespace deadline can overflow
+    /// even when the corresponding host deadline is representable.
+    fn expire_overdue(&mut self, overdue: u64, reload_base: u64) {
         if self.interval_ns == 0 {
             self.expirations = self.expirations.saturating_add(1);
             self.expiry_ns = None;
         } else {
-            let overdue = now.saturating_sub(exp);
             let ticks = (overdue / self.interval_ns).saturating_add(1);
             self.expirations = self.expirations.saturating_add(ticks);
             let remaining = self.interval_ns - (overdue % self.interval_ns);
             self.expiry_ns = if self.realtime.is_some() {
                 // There is no further wall-clock tick beyond u64::MAX.
-                now.checked_add(remaining)
+                reload_base.checked_add(remaining)
             } else {
-                Some(now.saturating_add(remaining))
+                Some(reload_base.saturating_add(remaining))
             };
         }
-        true
     }
 
     fn advance(&mut self, now_mono: u64) -> bool {
@@ -1184,22 +1190,33 @@ impl TimerFdInstance {
         let abstime = (flags & TFD_TIMER_ABSTIME) != 0;
         // Snapshot the caller's time namespace BEFORE acquiring `self.inner.lock()`
         // so neither PCB nor namespace locks nest under the timerfd spinlock.
-        let namespace_sample = if abstime
+        let namespace = if abstime
             && self.clockid != CLOCK_REALTIME
             && crate::time_namespace::any_nonzero_timens_offsets()
         {
-            crate::process::current_time_ns().map(|ns| {
-                let mono = crate::time::monotonic_ns();
-                let clock = if self.clockid == CLOCK_BOOTTIME {
-                    ns.apply_boottime_ns(mono)
-                } else {
-                    ns.apply_monotonic_ns(mono)
-                };
-                (mono, clock)
-            })
+            crate::process::current_time_ns().map(|ns| (ns, crate::time::monotonic_ns()))
         } else {
             None
         };
+        self.settime_in_namespace(flags, new_interval_ns, new_value_ns, namespace)
+    }
+
+    fn settime_in_namespace(
+        &self,
+        flags: u32,
+        new_interval_ns: u64,
+        new_value_ns: u64,
+        namespace: Option<(Arc<crate::time_namespace::TimeNamespace>, u64)>,
+    ) -> Result<(u64, u64), SyscallError> {
+        let abstime = (flags & TFD_TIMER_ABSTIME) != 0;
+        let namespace_sample = namespace.map(|(ns, mono)| {
+            let clock = if self.clockid == CLOCK_BOOTTIME {
+                ns.apply_boottime_ns(mono)
+            } else {
+                ns.apply_monotonic_ns(mono)
+            };
+            (mono, clock)
+        });
         let (old_interval, old_remaining, expired_now, report_cancel) = {
             let mut g = self.inner.lock();
             if g.closed {
@@ -1243,20 +1260,17 @@ impl TimerFdInstance {
                 if new_interval_ns != 0 {
                     g.interval_ns = new_interval_ns.max(MIN_TIMERFD_INTERVAL_NS);
                 }
-                if abstime {
-                    let now_clock = realtime.map_or(now_namespace, |wall| {
-                        now_mono.saturating_add(wall.offset_ns)
-                    });
+                if let Some(wall) = realtime {
                     g.expiry_ns = Some(new_value_ns);
-                    let fired = g.expire_at(now_clock);
-                    // Time namespaces affect the initial absolute conversion
-                    // only. Realtime instead keeps its absolute target.
-                    if realtime.is_none() {
-                        g.expiry_ns = g
-                            .expiry_ns
-                            .map(|exp| now_mono.saturating_add(exp.saturating_sub(now_clock)));
+                    g.expire_at(now_mono.saturating_add(wall.offset_ns))
+                } else if abstime {
+                    if new_value_ns <= now_namespace {
+                        g.expire_overdue(now_namespace - new_value_ns, now_mono);
+                        true
+                    } else {
+                        g.expiry_ns = Some(now_mono.saturating_add(new_value_ns - now_namespace));
+                        false
                     }
-                    fired
                 } else {
                     g.expiry_ns = Some(now_mono.saturating_add(new_value_ns));
                     g.expire_at(now_mono)

@@ -169,6 +169,69 @@ fn timerfd_cancel_on_set_is_readable_once_and_rearm_installs_before_error() {
 }
 
 #[test]
+fn timerfd_namespace_periodic_reload_preserves_host_deadline_and_order() {
+    use crate::time_namespace::{TimeNamespace, ROOT_TIME_NAMESPACE};
+
+    let _guard = super::tests::TIMERFD_DRAIN_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    let host = 3 * NS_PER_SEC;
+    let root = &*ROOT_TIME_NAMESPACE;
+    let shifted = TimeNamespace::new_child(Arc::clone(root)).unwrap();
+    shifted
+        .parse_and_set_offsets(b"monotonic 2 0\nboottime 3 0\n", host, host)
+        .unwrap();
+    shifted.freeze();
+    let period = TimerFdInstance::timespec_to_ns(18_446_744_073, 709_551_615).unwrap();
+    assert_eq!(period, u64::MAX);
+    let expected = period - NS_PER_SEC;
+    let arm = |tfd: &TimerFdInstance, ns: &Arc<TimeNamespace>, interval, first| {
+        tfd.settime_in_namespace(
+            TFD_TIMER_ABSTIME,
+            interval,
+            first,
+            Some((Arc::clone(ns), host)),
+        )
+        .unwrap()
+    };
+
+    for (clock, first) in [
+        (CLOCK_MONOTONIC, NS_PER_SEC),
+        (CLOCK_BOOTTIME, 2 * NS_PER_SEC),
+    ] {
+        let tfd = create_timerfd(clock, true).unwrap();
+        let adjacent = create_timerfd(clock, true).unwrap();
+        arm(&adjacent, root, 0, expected - 1);
+        // Both first ticks are one second before host boot. The next tick
+        // fits in host time even though it exceeds u64::MAX in the namespace.
+        arm(&tfd, &shifted, period, first);
+        assert_eq!(indexed_deadline(&tfd), Some(expected));
+        assert_eq!(next_timerfd_expiry_ns(), expected - 1);
+        close_timerfd(adjacent.id);
+        assert_eq!(next_timerfd_expiry_ns(), expected);
+        assert_eq!(read_ticks(&tfd), Ok(1));
+        assert_eq!(read_ticks(&tfd), Err(SyscallError::EAGAIN));
+
+        // Rearm at the same host sample to check the exact old remaining
+        // time without advancing or replacing the shared hosted clock.
+        assert_eq!(
+            arm(&tfd, root, period, NS_PER_SEC),
+            (period, expected - host)
+        );
+        assert_eq!(indexed_deadline(&tfd), Some(u64::MAX));
+        assert_eq!(read_ticks(&tfd), Ok(1));
+        assert_eq!(
+            arm(&tfd, &shifted, NS_PER_SEC, first),
+            (period, u64::MAX - host)
+        );
+        assert_eq!(indexed_deadline(&tfd), Some(host + NS_PER_SEC));
+        assert_eq!(tfd.inner.lock().expirations, 5);
+        assert_eq!(arm(&tfd, &shifted, 0, 0), (NS_PER_SEC, NS_PER_SEC));
+        assert_eq!(indexed_deadline(&tfd), None);
+        close_timerfd(tfd.id);
+    }
+}
+
+#[test]
 fn timerfd_clock_steps_ignore_relative_monotonic_boottime_and_replaced_arms() {
     let _guard = super::tests::TIMERFD_DRAIN_TEST_LOCK.lock();
     let _clock = RestoreWallClock::start();
