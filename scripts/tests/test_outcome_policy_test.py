@@ -45,6 +45,48 @@ def scoped_serial(status, scope):
 
 
 class OutcomePolicyTests(unittest.TestCase):
+    def test_qualification_reasons_identify_only_observed_categories(self):
+        for text, reason in (
+            (scoped_serial("covered", "covered_by:ring3-mm"), "RUNTIME covered=1"),
+            (scoped_serial("not_applicable", "needs_cpus:2"), "RUNTIME not_applicable=1"),
+            (scoped_serial("out_of_scope", "out_of_scope:N6"), "RUNTIME out_of_scope=1"),
+            (serial("warning"), "RUNTIME warning=1"),
+            (serial(security_warning=2), "SECURITY warning=2"),
+            (serial("deferred"), "RUNTIME deferred=1"),
+            (serial("skipped"), "RUNTIME skipped=1"),
+            (CLEAN.replace("0 deferred", "3 deferred"), "RUNTIME deferred=3"),
+            ("[WARN] missing fixture\n" + CLEAN, "warning_markers=1"),
+            ("[SKIP] missing fixture\n" + CLEAN, "skipped_markers=1"),
+        ):
+            with self.subTest(reason=reason):
+                result = check(text)
+                self.assertEqual(result.status, 3, result.reasons)
+                self.assertEqual(result.reasons, (reason,))
+                self.assertIn(reason, result.render())
+
+    def test_mixed_qualification_reasons_respect_strict_scope(self):
+        text = (
+            'SECURITY-BOOT-CASE name=boot status=not_applicable scope=needs_cpus:2 '
+            'owner=security::Test reason="needs 2 CPUs"\n'
+            "SECURITY-BOOT-COUNTS passed=0 warning=0 deferred=0 skipped=0 failed=0 "
+            "not_applicable=1 out_of_scope=0 covered=0\n"
+        ) + scoped_serial("covered", "covered_by:ring3-mm")
+        listed = frozenset({
+            ("SECURITY-BOOT", "boot", "not_applicable", "needs_cpus:2"),
+            ("RUNTIME", "test_5", "covered", "covered_by:ring3-mm"),
+        })
+        self.assertEqual(check(text, strict=True, strict_scope=listed).status, 0)
+        mixed = "[WARN] missing fixture\n" + text
+        result = check(mixed)
+        self.assertEqual(result.status, 3, result.reasons)
+        self.assertCountEqual(result.reasons, ("SECURITY-BOOT not_applicable=1", "RUNTIME covered=1",
+                                               "warning_markers=1"))
+        strict = check(mixed, strict=True, strict_scope=listed)
+        self.assertEqual(strict.status, 1, strict.reasons)
+        self.assertIn("warning_markers=1", strict.reasons)
+        self.assertNotIn("RUNTIME covered=1", strict.reasons)
+        self.assertNotIn("SECURITY-BOOT not_applicable=1", strict.reasons)
+
     def test_strict_requires_current_structured_evidence(self):
         self.assertEqual(check(CLEAN, strict=True).status, 2)
         result = check(serial(), strict=True)
