@@ -49,7 +49,7 @@ use arch::{default_kernel_stack_top, set_kernel_stack};
 // Observability: Per-CPU counter integration
 use trace::counters::{increment_counter, TraceCounter};
 // Observability: Watchdog heartbeat for hung-task detection
-use trace::watchdog::{heartbeat, WatchdogHandle};
+use trace::watchdog::{cpu_heartbeat, try_heartbeat, WatchdogHandle};
 
 /// Security owns the mitigation implementation; the scheduler
 /// owns the switch point. Root wiring bridges them without a crate cycle.
@@ -608,6 +608,14 @@ enum EffectiveMaskLookup {
 #[inline]
 fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveMaskLookup {
     let online = cpuset::online_cpu_mask();
+    let Some(cg_cpus) = kernel_core::cgroup::try_effective_cpuset_cpus(proc.cgroup_id, online)
+    else {
+        return EffectiveMaskLookup::Contended;
+    };
+    if cg_cpus == 0 {
+        return EffectiveMaskLookup::Empty;
+    }
+
     let cpuset_id = CpusetId(proc.cpuset_id);
     let Some(cpuset_mask) = cpuset::try_cpuset_effective_mask(cpuset_id) else {
         return EffectiveMaskLookup::Contended;
@@ -618,7 +626,7 @@ fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveM
     } else {
         proc.allowed_cpus
     };
-    let effective = online & cpuset_mask & affinity;
+    let effective = online & cpuset_mask & cg_cpus & affinity;
     if effective != 0 {
         return EffectiveMaskLookup::Allowed(effective);
     }
@@ -630,7 +638,7 @@ fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveM
         return EffectiveMaskLookup::Empty;
     }
 
-    let cpuset_only = online & cpuset_mask;
+    let cpuset_only = online & cpuset_mask & cg_cpus;
     if cpuset_only != 0 {
         EffectiveMaskLookup::Allowed(cpuset_only)
     } else {
@@ -828,6 +836,28 @@ impl SwitchSentinel {
             "SWITCH-SENTINEL: resumed pid {} gen {} (departed cpu {}) on cpu {} but cpu publishes pid {} gen {}",
             pid, generation, from, on, cur, cur_gen
         );
+    }
+}
+
+/// Republish the task's live per-CPU syscall-frame binding upon returning from
+/// `execute_switch` on the resumed CPU (which may differ from the departing CPU
+/// after migration). Runs with `IF=0` immediately after `SwitchSentinel::verify_resumed`
+/// confirms this CPU's identity matches `resumed_pid`.
+///
+/// Only non-null bindings owned by `resumed_pid` are republished: kernel threads,
+/// idle/bootstrap contexts (`resumed_pid == 0`), and tasks preempted in Ring 3 or
+/// non-syscall Ring-0 handlers (`#PF`/IRQ) depart with `departing_fp == 0` and
+/// remain unbound (`D1-ARC-ENTRY-STATE`).
+#[inline]
+fn restore_resumed_syscall_frame_binding(
+    resumed_pid: Pid,
+    departing_fp: u64,
+    departing_owner: u64,
+) {
+    if resumed_pid != 0
+        && kernel_core::syscall::is_valid_frame_binding(departing_fp, departing_owner, resumed_pid)
+    {
+        kernel_core::syscall::publish_syscall_frame_binding(departing_fp, departing_owner);
     }
 }
 
@@ -1996,9 +2026,7 @@ impl Scheduler {
                     && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
                         || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
                 {
-                    proc.sleep_until_tick.store(0, Ordering::Release);
-                    proc.sleep_until_ns.store(0, Ordering::Release);
-                    proc.sleep_uninterruptible.store(false, Ordering::Release);
+                    proc.clear_sleep_deadlines_locked(now_tick);
                     if proc.sched_policy == sched_policy::SCHED_DEADLINE {
                         proc.dl.needs_cbs_wakeup = true;
                     }
@@ -2160,9 +2188,7 @@ impl Scheduler {
                 && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
                     || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
             {
-                proc.sleep_until_tick.store(0, Ordering::Release);
-                proc.sleep_until_ns.store(0, Ordering::Release);
-                proc.sleep_uninterruptible.store(false, Ordering::Release);
+                proc.clear_sleep_deadlines_locked(now_tick);
                 if proc.sched_policy == sched_policy::SCHED_DEADLINE {
                     proc.dl.needs_cbs_wakeup = true;
                 }
@@ -2742,17 +2768,22 @@ impl Scheduler {
     /// CPU 0 rather than escaping to all CPUs.
     #[inline]
     fn effective_allowed_cpus(proc: &process::Process) -> Option<u64> {
+        let online = cpu_local::online_cpu_mask();
+        let cg_cpus = kernel_core::cgroup::effective_cpuset_cpus(proc.cgroup_id, online);
+        if cg_cpus == 0 {
+            return None;
+        }
         let cpuset_id = CpusetId(proc.cpuset_id);
-        let effective = cpuset::effective_cpus(cpuset_id, proc.allowed_cpus);
+        let effective = cpuset::effective_cpus(cpuset_id, proc.allowed_cpus) & cg_cpus;
 
-        // If affinity is disjoint from cpuset, ignore affinity and use the
-        // cpuset itself. An empty cpuset has no safe CPU fallback: manufacturing
-        // CPU 0 would cross the isolation boundary it is supposed to enforce.
+        // If affinity is disjoint from cpuset/cgroup cpuset, ignore affinity and
+        // use the cpuset intersection itself. An empty cpuset has no safe CPU
+        // fallback: manufacturing CPU 0 would cross the isolation boundary.
         if effective == 0 {
             if proc.is_kthread && proc.allowed_cpus != 0 {
                 return None;
             }
-            let cpuset_only = cpuset::effective_cpus(cpuset_id, 0);
+            let cpuset_only = cpuset::effective_cpus(cpuset_id, 0) & cg_cpus;
             if cpuset_only == 0 {
                 return None;
             }
@@ -4517,6 +4548,12 @@ impl Scheduler {
                             return Some(AttemptOutcome::Reject);
                         }
                         let pin_bit = 1u64 << want_cpu;
+                        let online = cpu_local::online_cpu_mask();
+                        let Some(cg_cpus) =
+                            kernel_core::cgroup::try_effective_cpuset_cpus(proc.cgroup_id, online)
+                        else {
+                            return None;
+                        };
                         let Some(strict_eff) =
                             cpuset::try_effective_cpus(CpusetId(proc.cpuset_id), pin_bit)
                         else {
@@ -4525,7 +4562,7 @@ impl Scheduler {
                         // Test the requested CPU bit directly: `cpu_allowed(_, 0)`
                         // treats 0 as unrestricted, whereas an empty intersection
                         // must reject and preserve the explicit pin.
-                        if token.cpu_id != want_cpu || (strict_eff & pin_bit) == 0 {
+                        if token.cpu_id != want_cpu || ((strict_eff & cg_cpus) & pin_bit) == 0 {
                             return Some(AttemptOutcome::Reject);
                         }
                     } else {
@@ -5915,6 +5952,9 @@ impl Scheduler {
             next.time_slice = (next.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
         }
 
+        let next_has_syscall_iretq = next.ptrace_irq_rip_rflags.is_syscall();
+        let next_tg_slow_event_slot = next.thread_group.slow_event_slot();
+
         drop(old);
         drop(next);
         drop(queue);
@@ -5923,7 +5963,12 @@ impl Scheduler {
         CURRENT_GENERATION[local_cpu].store(next_generation, Ordering::Release);
         drop(current_guard);
         mm::heap_admission::set_current_owner(Some(next_heap_owner));
-        process::set_current_pid(Some(next_pid));
+        process::set_current_task_context(
+            next_pid,
+            next_generation,
+            next_tg_slow_event_slot,
+            next_has_syscall_iretq,
+        );
         process::set_current_cgroup_id_fast(next_cgroup_id);
         kernel_core::syscall::publish_syscall_frame_binding(0, next_pid as u64);
         process::note_context_switch(local_cpu);
@@ -5969,8 +6014,10 @@ impl Scheduler {
         }
 
         increment_counter(TraceCounter::ContextSwitches, 1);
+        let now_mono_ms = kernel_core::time::monotonic_ns() / 1_000_000;
+        cpu_heartbeat(local_cpu, now_mono_ms);
         if let Some(ref handle) = prepared.next_wd_handle {
-            let _ = heartbeat(handle, kernel_core::time::current_timestamp_ms());
+            let _ = try_heartbeat(handle, now_mono_ms);
         }
 
         process::activate_memory_space_exclusive(
@@ -6140,6 +6187,13 @@ impl Scheduler {
                 Self::balance_queues();
             }
             let local_cpu = current_cpu_id();
+            // Refresh CPU watchdog only when the CPU is genuinely preemptible
+            // (a non-preemptible kernel loop repeatedly calling reschedule must
+            // NOT conceal a soft lockup, while a sole runnable preemptible task
+            // calling `yield_cpu()` makes legitimate progress).
+            if current_cpu().preemptible() {
+                cpu_heartbeat(local_cpu, kernel_core::time::monotonic_ns() / 1_000_000);
+            }
             let need_resched = current_cpu().need_resched.load(Ordering::Acquire);
             let cpu_is_idle = Self::cpu_is_idle(local_cpu);
             if is_voluntary_yield {
@@ -6205,6 +6259,14 @@ impl Scheduler {
                 return;
             }
             current_cpu().need_resched.store(false, Ordering::SeqCst);
+            // Capture the outgoing task's live syscall-frame binding BEFORE
+            // `prepare_switch` / `switch_context` zeroes this CPU's `frame_ptr`.
+            // Kept on this task's private kernel stack so a syscall that yields
+            // or is preempted (e.g. `clone`/`clone3`/`fork` waiting on
+            // `ForkMmReservation`) restores its own valid binding on resume,
+            // even after migrating to another CPU.
+            let (departing_fp, departing_owner) =
+                kernel_core::syscall::current_syscall_frame_binding();
             if let Some(prepared) = Self::prepare_switch(origin) {
                 // F6: these locals live on the outgoing task's own stack,
                 // so after execute_switch returns they name the task that was
@@ -6212,6 +6274,7 @@ impl Scheduler {
                 let sentinel = SwitchSentinel::departing(prepared.old_pid, prepared.old_generation);
                 Self::execute_switch(prepared);
                 sentinel.verify_resumed();
+                restore_resumed_syscall_frame_binding(sentinel.pid, departing_fp, departing_owner);
                 // This line runs on the restored task/bootstrap stack, after
                 // the outgoing save has completed. It is now safe to release
                 // the previous task's on_cpu gate and finish its reaper wake.
@@ -7542,6 +7605,52 @@ pub fn run_identity_resume_self_test() {
         ));
         assert_eq!(proc.state, terminal);
     }
+
+    // Resumed syscall-frame binding restoration: valid task-owned binding is
+    // republished on the resumed CPU, while null frames (kernel/IRQ/#PF context),
+    // foreign owners, and idle (`pid == 0`) remain fail-closed (`frame_ptr == 0`).
+    let (res_valid, res_null, res_mismatch, res_idle) = interrupts::without_interrupts(|| {
+        let (orig_fp, orig_owner) = kernel_core::syscall::current_syscall_frame_binding();
+
+        kernel_core::syscall::publish_syscall_frame_binding(0, 77);
+        restore_resumed_syscall_frame_binding(77, 0xDEAD_BEE0, 77);
+        let valid = kernel_core::syscall::current_syscall_frame_binding();
+
+        kernel_core::syscall::publish_syscall_frame_binding(0, 77);
+        restore_resumed_syscall_frame_binding(77, 0, 77);
+        let null_fp = kernel_core::syscall::current_syscall_frame_binding();
+
+        kernel_core::syscall::publish_syscall_frame_binding(0, 77);
+        restore_resumed_syscall_frame_binding(77, 0xDEAD_BEE0, 88);
+        let mismatch = kernel_core::syscall::current_syscall_frame_binding();
+
+        kernel_core::syscall::publish_syscall_frame_binding(0, 0);
+        restore_resumed_syscall_frame_binding(0, 0xDEAD_BEE0, 0);
+        let idle = kernel_core::syscall::current_syscall_frame_binding();
+
+        kernel_core::syscall::publish_syscall_frame_binding(orig_fp, orig_owner);
+        (valid, null_fp, mismatch, idle)
+    });
+    assert_eq!(
+        res_valid,
+        (0xDEAD_BEE0, 77),
+        "resumed syscall task must republish its own live frame binding"
+    );
+    assert_eq!(
+        res_null,
+        (0, 77),
+        "non-syscall resumed task must keep frame_ptr == 0"
+    );
+    assert_eq!(
+        res_mismatch,
+        (0, 77),
+        "owner mismatch must not republish foreign frame_ptr"
+    );
+    assert_eq!(
+        res_idle,
+        (0, 0),
+        "bootstrap/idle pid 0 must never republish a syscall frame"
+    );
 }
 
 /// force-init the scheduler's per-CPU CpuLocal statics (READY_QUEUE,

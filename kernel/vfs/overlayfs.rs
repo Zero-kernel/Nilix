@@ -24,7 +24,7 @@ use mm::{
     arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedString, AdmittedVec, HeapCharge,
     HeapClass,
 };
-use spin::RwLock;
+use spin::{Mutex, RwLock};
 
 use crate::topology::MutationContext;
 use crate::traits::{DirectoryParent, FileSystem, Inode, PreparedFileHandle};
@@ -159,10 +159,21 @@ impl OverlayLayer {
     }
 }
 
+/// Backing mount pins and writer guards held while an [`OverlayFs`] mount is
+/// live, released deterministically in [`FileSystem::on_finalized`] so
+/// transient `Arc<dyn FileSystem>` snapshots never keep backing mounts busy or
+/// suppress final `shutdown_sync()` errors on backing bind aliases (B-R25-1).
+struct OverlayBackingPins {
+    _mounts: AdmittedVec<Arc<crate::path::Mount>>,
+    _upper_writer_guard: Option<crate::path::MountWriterGuard>,
+    _work_writer_guard: Option<crate::path::MountWriterGuard>,
+}
+
 /// OverlayFS mount instance implementing `FileSystem`.
 pub struct OverlayFs {
     fs_id: u64,
     stack_depth: u8,
+    userspace_blocking: bool,
     config: OverlayConfig,
     upper: Option<OverlayLayer>,
     work: Option<OverlayLayer>,
@@ -170,19 +181,35 @@ pub struct OverlayFs {
     next_ino: AtomicU64,
     next_work_seq: AtomicU64,
     /// Monotonic generation bumped before and after any directory-entry mutation
-    /// (`create`/`unlink`/`rename`/`symlink`/`link`) so per-directory `readdir`
-    /// snapshots remain strictly coherent without O(N^2) lower-layer rescans.
+    /// (`create`/`unlink`/`rename`/`symlink`/`link`) across the mount.
     dir_mutation_gen: AtomicU64,
+    #[cfg(test)]
+    merged_readdir_scans: core::sync::atomic::AtomicUsize,
     /// Persistent mapping from `(backing_fs_id, backing_ino)` to canonical overlay `ino`.
     /// Preserves stable `st_ino` across transient `OverlayInode` eviction, copy-up,
     /// hardlinks, and `readdir`/`stat` agreement.
     ino_map: RwLock<AdmittedMap<(u64, u64), u64>>,
+    /// Weak index of live non-directory `OverlayInode`s keyed by upper backing
+    /// `ino()`, ensuring hardlink aliases to the same upper inode (including
+    /// pre-existing or cold-remounted metacopy hardlinks) always share a single
+    /// `OverlayInode` instance, `metacopy` flag, and copy-up lifecycle.
+    live_upper_inodes: RwLock<AdmittedMap<u64, Weak<OverlayInode>>>,
+    /// Shared per-upper-inode active unlocked metacopy-promotion state keyed by
+    /// `(upper_fs_id, upper_ino)` (strictly a leaf lock). Ensures multiple
+    /// hardlink `OverlayInode` aliases referencing the same pre-existing
+    /// metacopy upper share exclusive promotion ownership and concurrent
+    /// `setattr` tracking (`clear_setid` + latest explicit `atime`/`mtime`).
+    metacopy_promos: Mutex<AdmittedMap<(u64, u64), MetacopyPromoState>>,
     root: Arc<OverlayInode>,
     self_weak: spin::Once<Weak<OverlayFs>>,
-    /// Active writer guards on `upper` (and `work` when on a distinct bind mount)
-    /// so backing mounts cannot be remounted `MS_RDONLY` while mounted writable.
-    _upper_writer_guard: Option<crate::path::MountWriterGuard>,
-    _work_writer_guard: Option<crate::path::MountWriterGuard>,
+    /// Pinned backing mounts and writer guards, cleared on terminal
+    /// [`FileSystem::on_finalized`] outside all VFS locks.
+    backing_pins: spin::Mutex<Option<OverlayBackingPins>>,
+    /// Set to `true` in [`FileSystem::on_finalized`] strictly before releasing
+    /// `backing_pins` and before `FINALIZED(0)` is published, preventing any
+    /// retained `Arc<OverlayFs>` snapshot from being remounted without its
+    /// backing pins and writer guards (A-R26-2 / B-R26-3).
+    finalized: AtomicBool,
     /// Whether this OverlayFS instance was mounted inside a non-root user
     /// namespace. When true, copy-up strips setuid/setgid bits and assigns the
     /// mounter's mapped UID/GID rather than preserving arbitrary lower ownership.
@@ -243,6 +270,16 @@ impl core::borrow::Borrow<str> for EntryName {
 /// A `(lower_layer_index, filesystem, inode)` tuple referencing a single lower-layer backing inode.
 type LowerBacking = (usize, Arc<dyn FileSystem>, Arc<dyn Inode>);
 
+/// Shared transaction state for an active unlocked metacopy promotion on a
+/// specific upper backing inode `(upper_fs_id, upper_ino)`.
+#[derive(Clone, Copy)]
+struct MetacopyPromoState {
+    tx_id: u64,
+    dirty_mask: u8,
+    override_atime: Option<crate::TimeSpec>,
+    override_mtime: Option<crate::TimeSpec>,
+}
+
 /// Mutable state of a single overlay inode.
 struct OverlayInodeState {
     /// Strong parent link and entry name inside the overlay (`None` for root or detached).
@@ -282,25 +319,76 @@ struct OverlayInodeState {
 }
 
 /// RAII seqlock-style invalidation guard for OverlayFS directory mutations.
-/// Bumps `dir_mutation_gen` on entry (invalidating any pre-existing snapshots
-/// immediately) and again on drop (invalidating any snapshot taken concurrently
-/// with the mutation).
-struct DirMutationGuard<'a>(&'a OverlayFs);
+/// Bumps both the affected directory inode(s)' `dir_gen` (so unrelated
+/// directories never lose their `readdir` snapshots) and `fs.dir_mutation_gen`.
+struct DirMutationGuard<'a> {
+    fs: &'a OverlayFs,
+    dir_a: &'a OverlayInode,
+    dir_b: Option<&'a OverlayInode>,
+}
 
 impl<'a> DirMutationGuard<'a> {
     #[inline]
-    fn enter(fs: &'a OverlayFs) -> Self {
+    fn begin_dir(dir: &OverlayInode) {
+        // Under `topology::write()`, mutations are serialized; only flip
+        // `dir_gen` from even -> odd on the outermost guard (0 -> 1) so nested
+        // guards on the same directory (e.g. `rename` + `ensure_upper_dir`)
+        // never transiently make `dir_gen` even mid-mutation.
+        // lint-fetch-add: allow (nested guard depth counter bounded by stack depth)
+        if dir.dir_mut_depth.fetch_add(1, Ordering::AcqRel) == 0 {
+            // lint-fetch-add: allow (64-bit monotonic per-directory generation counter)
+            dir.dir_gen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    fn end_dir(dir: &OverlayInode) {
+        if dir.dir_mut_depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // lint-fetch-add: allow (64-bit monotonic per-directory generation counter)
+            dir.dir_gen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    fn enter_dir(fs: &'a OverlayFs, dir: &'a OverlayInode) -> Self {
         // lint-fetch-add: allow (64-bit monotonic seqlock generation counter)
         fs.dir_mutation_gen.fetch_add(1, Ordering::AcqRel);
-        Self(fs)
+        Self::begin_dir(dir);
+        Self {
+            fs,
+            dir_a: dir,
+            dir_b: None,
+        }
+    }
+
+    #[inline]
+    fn enter_two_dirs(fs: &'a OverlayFs, dir_a: &'a OverlayInode, dir_b: &'a OverlayInode) -> Self {
+        // lint-fetch-add: allow (64-bit monotonic seqlock generation counter)
+        fs.dir_mutation_gen.fetch_add(1, Ordering::AcqRel);
+        Self::begin_dir(dir_a);
+        let second = if core::ptr::eq(dir_a, dir_b) {
+            None
+        } else {
+            Self::begin_dir(dir_b);
+            Some(dir_b)
+        };
+        Self {
+            fs,
+            dir_a,
+            dir_b: second,
+        }
     }
 }
 
 impl Drop for DirMutationGuard<'_> {
     #[inline]
     fn drop(&mut self) {
+        Self::end_dir(self.dir_a);
+        if let Some(dir_b) = self.dir_b {
+            Self::end_dir(dir_b);
+        }
         // lint-fetch-add: allow (64-bit monotonic seqlock generation counter)
-        self.0.dir_mutation_gen.fetch_add(1, Ordering::AcqRel);
+        self.fs.dir_mutation_gen.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -311,14 +399,45 @@ pub struct OverlayInode {
     fs_id: u64,
     ino: u64,
     file_type: FileType,
+    /// Per-directory seqlock-style mutation generation (even = quiescent,
+    /// odd = mutation in progress) so mutations in unrelated directories
+    /// do not invalidate this directory's cached merged `readdir` snapshot.
+    dir_gen: AtomicU64,
+    /// Nesting depth of active `DirMutationGuard`s on this directory so nested
+    /// guards never transiently clear the odd in-progress bit of `dir_gen`.
+    dir_mut_depth: AtomicU32,
+    /// Lock-free singleflight flag for standalone regular-file data copy-up.
+    /// Coordinated without holding any spinlock across `cond_resched()` so
+    /// concurrent copiers yield cleanly and never deadlock on the same CPU.
+    copyup_active: AtomicBool,
     inner: RwLock<OverlayInodeState>,
     _heap_charge: Option<HeapCharge>,
 }
 
+impl OverlayInode {
+    /// True if any backing layer of this overlay mount is a userspace-blocking
+    /// filesystem (FUSE, virtiofs, etc.). Fails closed (`true`) if the parent
+    /// `OverlayFs` has already been torn down.
+    pub(crate) fn is_userspace_backed(&self) -> bool {
+        let Some(fs) = self.fs.get().and_then(|w| w.upgrade()) else {
+            return true;
+        };
+        fs.is_userspace_blocking()
+    }
+}
+
 impl Drop for OverlayInode {
     fn drop(&mut self) {
+        let dying_weak = self.self_weak.get().cloned();
+        if self.file_type != FileType::Directory {
+            if let Some(ref up) = self.inner.get_mut().upper {
+                if let Some(fs) = self.fs.get().and_then(Weak::upgrade) {
+                    fs.unbind_live_upper(up.ino(), dying_weak.as_ref());
+                }
+            }
+        }
         let mut next_parent = self.inner.get_mut().parent.take();
-        let mut dying_weak = self.self_weak.get().cloned();
+        let mut dying_weak = dying_weak;
         while let Some((parent_arc, entry_name)) = next_parent {
             {
                 let mut pguard = parent_arc.inner.write();
@@ -431,6 +550,64 @@ fn mark_file_metacopy_cfg(
 /// Remove the `metacopy` xattr from an upper regular file after data copy-up or unlink.
 fn clear_file_metacopy_cfg(cfg: &OverlayConfig, fs: &Arc<dyn FileSystem>, inode: &Arc<dyn Inode>) {
     let _ = crate::xattr::store_removexattr(fs.fs_id(), inode.ino(), cfg.metacopy_xattr());
+}
+
+/// Copy all non-overlay extended attributes from `src_inode` to `dst_inode`
+/// on `fs` (skipping internal `metacopy` and `redirect` xattrs) so replacing a
+/// single-link metacopy upper inode with a newly staged file never drops xattrs.
+fn copy_non_overlay_xattrs_cfg(
+    cfg: &OverlayConfig,
+    fs: &Arc<dyn FileSystem>,
+    src_inode: &Arc<dyn Inode>,
+    dst_inode: &Arc<dyn Inode>,
+) -> Result<(), FsError> {
+    if !fs.supports_in_memory_xattr() {
+        return Ok(());
+    }
+    let fs_id = fs.fs_id();
+    let list_len = match crate::xattr::store_listxattr(fs_id, src_inode.ino(), true, None) {
+        Ok(0) => return Ok(()),
+        Ok(n) => n,
+        Err(_) => return Err(FsError::Io),
+    };
+    let mut names_buf =
+        AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, list_len).map_err(|_| FsError::NoMem)?;
+    let got =
+        crate::xattr::store_listxattr(fs_id, src_inode.ino(), true, Some(names_buf.as_mut_slice()))
+            .map_err(|_| FsError::Io)?;
+    let metacopy_name = cfg.metacopy_xattr();
+    let redirect_name = cfg.redirect_xattr();
+    for raw in names_buf.as_slice()[..got].split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(name) = core::str::from_utf8(raw) else {
+            continue;
+        };
+        if name == metacopy_name || name == redirect_name {
+            continue;
+        }
+        let val_len = match crate::xattr::store_getxattr(fs_id, src_inode.ino(), name, None) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let mut val_buf =
+            AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, val_len).map_err(|_| FsError::NoMem)?;
+        let vgot = crate::xattr::store_getxattr(
+            fs_id,
+            src_inode.ino(),
+            name,
+            Some(val_buf.as_mut_slice()),
+        )
+        .map_err(|_| FsError::Io)?;
+        crate::xattr::store_setxattr(fs_id, dst_inode.ino(), name, &val_buf.as_slice()[..vgot], 0)
+            .map_err(|e| match e {
+                kernel_core::syscall::SyscallError::ENOSPC => FsError::NoSpace,
+                kernel_core::syscall::SyscallError::ENOMEM => FsError::NoMem,
+                _ => FsError::Io,
+            })?;
+    }
+    Ok(())
 }
 
 /// Strictly validate a Linux `trusted.overlay.redirect` value.
@@ -598,6 +775,291 @@ fn backing_dirs_overlap(a: &OverlayLayer, b: &OverlayLayer) -> Result<bool, FsEr
     is_same_fs_ancestor(&b.fs, &b.root, &a.root)
 }
 
+/// Copy regular file contents from `lower_inode` into `dst_inode` using a
+/// 64 KiB staging buffer (falling back to 4 KiB under VFS heap pressure),
+/// skipping sparse holes (`seek_data` when supported and all-zero blocks), and
+/// optionally yielding + checking fatal pending signals between chunks when
+/// called outside `topology::write()`.
+pub(crate) fn copy_file_data_sparse(
+    lower_inode: &dyn Inode,
+    dst_inode: &dyn Inode,
+    lower_size: u64,
+    allow_yield_and_signals: bool,
+) -> Result<(), FsError> {
+    copy_file_data_sparse_inner(
+        lower_inode,
+        dst_inode,
+        lower_size,
+        allow_yield_and_signals,
+        false,
+    )
+}
+
+fn copy_file_data_sparse_exact(
+    staged_inode: &dyn Inode,
+    dst_inode: &dyn Inode,
+    expected_size: u64,
+    allow_yield_and_signals: bool,
+) -> Result<(), FsError> {
+    copy_file_data_sparse_inner(
+        staged_inode,
+        dst_inode,
+        expected_size,
+        allow_yield_and_signals,
+        true,
+    )
+}
+
+fn copy_file_data_sparse_inner(
+    lower_inode: &dyn Inode,
+    dst_inode: &dyn Inode,
+    lower_size: u64,
+    allow_yield_and_signals: bool,
+    strict_exact_size: bool,
+) -> Result<(), FsError> {
+    const COPY_BUF_LARGE: usize = 64 * 1024;
+    const COPY_BUF_SMALL: usize = 4096;
+
+    let mut buf = AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, COPY_BUF_LARGE)
+        .or_else(|_| AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, COPY_BUF_SMALL))
+        .map_err(|_| FsError::NoMem)?;
+    let buf_slice = buf.as_mut_slice();
+    let mut offset = 0u64;
+    let mut max_written_end = 0u64;
+    let mut seek_data_supported = true;
+
+    loop {
+        if allow_yield_and_signals {
+            if let Some(pid) = kernel_core::current_pid() {
+                if kernel_core::signal::pending_fatal_signal(pid).is_some() {
+                    return Err(FsError::Interrupted);
+                }
+            }
+            kernel_core::scheduler_hook::cond_resched();
+        }
+
+        if seek_data_supported && lower_size > 0 && offset < lower_size {
+            match lower_inode.seek_data(offset) {
+                Ok(data_off) if data_off > offset => {
+                    offset = data_off.min(lower_size);
+                    if offset >= lower_size {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(FsError::NoDevice) => {
+                    if strict_exact_size {
+                        if lower_inode.stat()?.size < lower_size {
+                            return Err(FsError::Io);
+                        }
+                        offset = lower_size;
+                        break;
+                    }
+                    // ENXIO from SEEK_DATA means only a trailing hole remains until EOF.
+                    // Clamp to `lower_size` so a concurrent lower grow never zero-pads
+                    // unread appended data, while a concurrent shrink never pads past EOF.
+                    let cur_size = lower_inode
+                        .stat()
+                        .map(|s| s.size)
+                        .unwrap_or(lower_size)
+                        .min(lower_size)
+                        .max(max_written_end);
+                    offset = offset.max(cur_size);
+                    break;
+                }
+                Err(_) => {
+                    seek_data_supported = false;
+                }
+            }
+        }
+
+        let read_req = if strict_exact_size {
+            lower_size
+                .saturating_sub(offset)
+                .min(buf_slice.len() as u64) as usize
+        } else if let Ok(st) = lower_inode.stat() {
+            st.size.saturating_sub(offset).min(buf_slice.len() as u64) as usize
+        } else {
+            buf_slice.len()
+        };
+        if read_req == 0 {
+            break;
+        }
+        let read_lease = if allow_yield_and_signals {
+            crate::traits::cgroup_io_begin_dyn(
+                lower_inode,
+                read_req,
+                kernel_core::cgroup::IoDirection::Read,
+                true,
+                true,
+            )?
+        } else {
+            crate::traits::cgroup_io_begin_nonblocking_dyn(
+                lower_inode,
+                read_req,
+                kernel_core::cgroup::IoDirection::Read,
+                true,
+            )
+            .map_err(|(err, _)| err)?
+        };
+        match lower_inode.read_at(offset, &mut buf_slice[..read_req]) {
+            Ok(0) => {
+                crate::traits::cgroup_io_finish(read_lease, 0);
+                if strict_exact_size && offset < lower_size {
+                    return Err(FsError::Io);
+                }
+                break;
+            }
+            Ok(n) => {
+                let n = n.min(read_req);
+                crate::traits::cgroup_io_finish(read_lease, n);
+                // Skip all-zero 4 KiB sub-blocks while coalescing adjacent
+                // non-zero sub-blocks into a single `write_at` call so dense
+                // files keep 64 KiB throughput and sparse files stay sparse.
+                const HOLE_STEP: usize = 4096;
+                let chunk = &buf_slice[..n];
+                let mut pos = 0usize;
+                while pos < n {
+                    // Advance past any all-zero 4 KiB-aligned sub-blocks.
+                    while pos < n {
+                        let step = (n - pos).min(HOLE_STEP);
+                        if chunk[pos..pos + step].iter().any(|&b| b != 0) {
+                            break;
+                        }
+                        pos += step;
+                    }
+                    if pos >= n {
+                        break;
+                    }
+                    let run_start = pos;
+                    while pos < n {
+                        let step = (n - pos).min(HOLE_STEP);
+                        if chunk[pos..pos + step].iter().all(|&b| b == 0) {
+                            break;
+                        }
+                        pos += step;
+                    }
+                    let run = &chunk[run_start..pos];
+                    let mut written = 0usize;
+                    while written < run.len() {
+                        let rem = &run[written..];
+                        let write_lease = if allow_yield_and_signals {
+                            crate::traits::cgroup_io_begin_dyn(
+                                dst_inode,
+                                rem.len(),
+                                kernel_core::cgroup::IoDirection::Write,
+                                true,
+                                true,
+                            )?
+                        } else {
+                            crate::traits::cgroup_io_begin_nonblocking_dyn(
+                                dst_inode,
+                                rem.len(),
+                                kernel_core::cgroup::IoDirection::Write,
+                                true,
+                            )
+                            .map_err(|(err, _)| err)?
+                        };
+                        match dst_inode.write_at(offset + (run_start + written) as u64, rem) {
+                            Ok(0) => {
+                                crate::traits::cgroup_io_finish(write_lease, 0);
+                                return Err(FsError::Io);
+                            }
+                            Ok(w) => {
+                                crate::traits::cgroup_io_finish(write_lease, w);
+                                written += w;
+                            }
+                            Err(e) => {
+                                drop(write_lease);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    let end = offset.saturating_add(pos as u64);
+                    if end > max_written_end {
+                        max_written_end = end;
+                    }
+                }
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(e) => {
+                drop(read_lease);
+                return Err(e);
+            }
+        }
+    }
+
+    let final_size = offset.max(max_written_end);
+    if final_size > max_written_end {
+        dst_inode.truncate(final_size)?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn setattr_dirty_mask(attr: &SetAttr) -> u8 {
+    let mut mask = 0u8;
+    if attr.mode.is_some() || attr.clear_setid {
+        mask |= 1 << 0;
+    }
+    if attr.uid.is_some() {
+        mask |= 1 << 1;
+    }
+    if attr.gid.is_some() {
+        mask |= 1 << 2;
+    }
+    if attr.atime.is_some() {
+        mask |= 1 << 3;
+    }
+    if attr.mtime.is_some() {
+        mask |= 1 << 4;
+    }
+    mask
+}
+
+#[inline]
+fn build_promo_restore_attr(attr: &SetAttr, promo: &MetacopyPromoState) -> Option<SetAttr> {
+    let dirty = promo.dirty_mask;
+    let out = SetAttr {
+        mode: if (dirty & (1 << 0)) == 0 {
+            attr.mode
+        } else {
+            None
+        },
+        uid: if (dirty & (1 << 1)) == 0 {
+            attr.uid
+        } else {
+            None
+        },
+        gid: if (dirty & (1 << 2)) == 0 {
+            attr.gid
+        } else {
+            None
+        },
+        atime: if (dirty & (1 << 3)) == 0 {
+            attr.atime
+        } else {
+            promo.override_atime
+        },
+        mtime: if (dirty & (1 << 4)) == 0 {
+            attr.mtime
+        } else {
+            promo.override_mtime
+        },
+        clear_setid: false,
+    };
+    if out.mode.is_some()
+        || out.uid.is_some()
+        || out.gid.is_some()
+        || out.atime.is_some()
+        || out.mtime.is_some()
+    {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 impl OverlayFs {
     /// Construct a new OverlayFS mount with default options (`redirect_dir=off,metacopy=off`).
     pub fn try_new(
@@ -749,6 +1211,9 @@ impl OverlayFs {
             fs_id,
             ino: 1,
             file_type: FileType::Directory,
+            dir_gen: AtomicU64::new(0),
+            dir_mut_depth: AtomicU32::new(0),
+            copyup_active: AtomicBool::new(false),
             inner: RwLock::new(OverlayInodeState {
                 parent: None,
                 upper: root_upper,
@@ -767,9 +1232,55 @@ impl OverlayFs {
         .map_err(|_| FsError::NoMem)?;
         root.self_weak.call_once(|| Arc::downgrade(&root));
 
+        let layer_is_userspace_blocking = |layer: &OverlayLayer| {
+            layer.fs.is_userspace_blocking() || matches!(layer.fs.fs_type(), "fuse" | "virtiofs")
+        };
+        let userspace_blocking = upper.as_ref().is_some_and(layer_is_userspace_blocking)
+            || work.as_ref().is_some_and(layer_is_userspace_blocking)
+            || lowers.as_slice().iter().any(layer_is_userspace_blocking);
+
+        let mut lowers = lowers;
+        let mut upper = upper;
+        let mut work = work;
+        let mut pinned_mounts: AdmittedVec<Arc<crate::path::Mount>> =
+            AdmittedVec::new(HeapClass::Vfs);
+        let pin_count = lowers
+            .as_slice()
+            .iter()
+            .filter(|l| l.mount.is_some())
+            .count()
+            + usize::from(upper.as_ref().is_some_and(|l| l.mount.is_some()))
+            + usize::from(work.as_ref().is_some_and(|l| l.mount.is_some()));
+        if pin_count > 0 {
+            pinned_mounts
+                .try_reserve_exact(pin_count)
+                .map_err(|_| FsError::NoMem)?;
+            if let Some(ref mut u) = upper {
+                if let Some(m) = u.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+            if let Some(ref mut w) = work {
+                if let Some(m) = w.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+            for l in lowers.as_mut_slice() {
+                if let Some(m) = l.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+        }
+        let backing_pins = spin::Mutex::new(Some(OverlayBackingPins {
+            _mounts: pinned_mounts,
+            _upper_writer_guard: upper_writer_guard,
+            _work_writer_guard: work_writer_guard,
+        }));
+
         let fs = Arc::try_new(Self {
             fs_id,
             stack_depth,
+            userspace_blocking,
             config,
             upper,
             work,
@@ -777,11 +1288,15 @@ impl OverlayFs {
             next_ino: AtomicU64::new(2),
             next_work_seq: AtomicU64::new(1),
             dir_mutation_gen: AtomicU64::new(1),
+            #[cfg(test)]
+            merged_readdir_scans: core::sync::atomic::AtomicUsize::new(0),
             ino_map: RwLock::new(ino_map),
+            live_upper_inodes: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
+            metacopy_promos: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
             root,
             self_weak: spin::Once::new(),
-            _upper_writer_guard: upper_writer_guard,
-            _work_writer_guard: work_writer_guard,
+            backing_pins,
+            finalized: AtomicBool::new(false),
             unpriv_userns: AtomicBool::new(false),
             mounter_uid: AtomicU32::new(0),
             mounter_gid: AtomicU32::new(0),
@@ -792,6 +1307,33 @@ impl OverlayFs {
         fs.self_weak.call_once(|| weak_fs.clone());
         fs.root.fs.call_once(|| weak_fs);
         Ok(fs)
+    }
+
+    /// Infallibly attach previously acquired backing mount writer guards after
+    /// `OverlayFs` construction succeeds so constructor OOM never drops guards
+    /// inside a caller's locked topology scope.
+    pub(crate) fn attach_writer_guards(
+        &self,
+        upper_writer_guard: Option<crate::path::MountWriterGuard>,
+        work_writer_guard: Option<crate::path::MountWriterGuard>,
+    ) {
+        let mut rejected = (None, None);
+        {
+            let mut slot = self.backing_pins.lock();
+            if let Some(pins) = slot.as_mut() {
+                if let Some(guard) = upper_writer_guard {
+                    debug_assert!(pins._upper_writer_guard.is_none());
+                    rejected.0 = pins._upper_writer_guard.replace(guard);
+                }
+                if let Some(guard) = work_writer_guard {
+                    debug_assert!(pins._work_writer_guard.is_none());
+                    rejected.1 = pins._work_writer_guard.replace(guard);
+                }
+            } else {
+                rejected = (upper_writer_guard, work_writer_guard);
+            }
+        }
+        drop(rejected);
     }
 
     #[inline]
@@ -876,6 +1418,35 @@ impl OverlayFs {
         Ok(ino)
     }
 
+    /// Look up or allocate the canonical overlay inode number during a directory
+    /// scan, aborting with `Err(FsError::Again)` before inserting a new mapping
+    /// if `dir_node.dir_gen` moved away from `expected_dir_gen` (preventing a
+    /// discarded scan from resurrecting a retired backing inode in `ino_map`).
+    fn resolve_or_alloc_ino_for_scan(
+        &self,
+        backing_fs_id: u64,
+        backing_ino: u64,
+        dir_node: &OverlayInode,
+        expected_dir_gen: Option<u64>,
+    ) -> Result<u64, FsError> {
+        let key = (backing_fs_id, backing_ino);
+        if let Some(&ino) = self.ino_map.read().get(&key) {
+            return Ok(ino);
+        }
+        let mut map = self.ino_map.write();
+        if let Some(&ino) = map.get(&key) {
+            return Ok(ino);
+        }
+        if let Some(exp) = expected_dir_gen {
+            if dir_node.dir_gen.load(Ordering::Acquire) != exp {
+                return Err(FsError::Again);
+            }
+        }
+        let ino = self.alloc_ino()?;
+        map.try_insert(key, ino).map_err(|_| FsError::NoMem)?;
+        Ok(ino)
+    }
+
     /// Record an alias `(backing_fs_id, backing_ino) -> overlay_ino` (used after copy-up
     /// so subsequent lookups/readdirs of the upper copy keep the exact same `st_ino`).
     fn alias_ino(
@@ -894,16 +1465,76 @@ impl OverlayFs {
     /// Reclaim an `ino_map` entry for an upper backing inode that has been completely unlinked.
     fn forget_ino(&self, backing_fs_id: u64, backing_ino: u64) {
         self.ino_map.write().remove(&(backing_fs_id, backing_ino));
+        if self
+            .upper
+            .as_ref()
+            .is_some_and(|u| u.fs.fs_id() == backing_fs_id)
+        {
+            self.unbind_live_upper(backing_ino, None);
+        }
+    }
+
+    /// Look up an already-live non-directory `OverlayInode` for `upper_ino`.
+    fn get_live_upper(&self, upper_ino: u64) -> Option<Arc<OverlayInode>> {
+        self.live_upper_inodes
+            .read()
+            .get(&upper_ino)
+            .and_then(Weak::upgrade)
+    }
+
+    /// Atomically adopt an existing live `OverlayInode` for `upper_ino` or
+    /// register `candidate` so hardlink aliases never split into two objects.
+    fn register_or_get_live_upper(
+        &self,
+        upper_ino: u64,
+        candidate: Arc<OverlayInode>,
+    ) -> Result<Arc<OverlayInode>, FsError> {
+        let mut map = self.live_upper_inodes.write();
+        if let Some(existing) = map.get(&upper_ino).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        map.try_insert(upper_ino, Arc::downgrade(&candidate))
+            .map_err(|_| FsError::NoMem)?;
+        Ok(candidate)
+    }
+
+    /// Bind `node` as the canonical live `OverlayInode` for `upper_ino` when a
+    /// non-directory upper inode is created or replaced during copy-up.
+    fn bind_live_upper(&self, upper_ino: u64, node: &OverlayInode) -> Result<(), FsError> {
+        if node.file_type == FileType::Directory {
+            return Ok(());
+        }
+        if let Some(weak) = node.self_weak.get() {
+            self.live_upper_inodes
+                .write()
+                .try_insert(upper_ino, weak.clone())
+                .map_err(|_| FsError::NoMem)?;
+        }
+        Ok(())
+    }
+
+    /// Remove `upper_ino` from `live_upper_inodes` when retired or dropped.
+    fn unbind_live_upper(&self, upper_ino: u64, expected: Option<&Weak<OverlayInode>>) {
+        let mut map = self.live_upper_inodes.write();
+        let should_remove = map
+            .get(&upper_ino)
+            .is_some_and(|w| w.strong_count() == 0 || expected.is_none_or(|e| Weak::ptr_eq(w, e)));
+        if should_remove {
+            map.remove(&upper_ino);
+        }
     }
 
     fn downcast_inode<'a>(&self, inode: &'a Arc<dyn Inode>) -> Result<&'a OverlayInode, FsError> {
         if inode.fs_id() != self.fs_id {
             return Err(FsError::CrossDev);
         }
-        inode
-            .as_any()
-            .downcast_ref::<OverlayInode>()
-            .ok_or(FsError::Invalid)
+        if let Some(ovl) = inode.as_any().downcast_ref::<OverlayInode>() {
+            return Ok(ovl);
+        }
+        if let Some(open_dir) = inode.as_any().downcast_ref::<OverlayOpenDirInode>() {
+            return Ok(&open_dir.inode);
+        }
+        Err(FsError::Invalid)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -932,6 +1563,9 @@ impl OverlayFs {
             fs_id: self.fs_id,
             ino,
             file_type,
+            dir_gen: AtomicU64::new(0),
+            dir_mut_depth: AtomicU32::new(0),
+            copyup_active: AtomicBool::new(false),
             inner: RwLock::new(OverlayInodeState {
                 parent,
                 upper,
@@ -1712,19 +2346,55 @@ impl OverlayFs {
             };
         let ino = self.resolve_or_alloc_ino(primary_fs_id, primary_ino)?;
 
+        let upper_ino_opt = (file_type != FileType::Directory)
+            .then(|| upper_child.as_ref().map(|u| u.ino()))
+            .flatten();
         let owned_name = try_vfs_string(name)?;
         let cache_key = try_vfs_string(name)?;
 
-        let child_node = self.alloc_inode(
-            ino,
-            Some((Arc::clone(parent_arc), owned_name)),
-            file_type,
-            upper_child,
-            lower_meta,
-            lower_children,
-            upper_opaque,
-            upper_metacopy,
-        )?;
+        let child_node = if let Some(existing) = upper_ino_opt.and_then(|u| self.get_live_upper(u))
+        {
+            existing
+        } else {
+            let candidate = self.alloc_inode(
+                ino,
+                Some((Arc::clone(parent_arc), owned_name)),
+                file_type,
+                upper_child,
+                lower_meta,
+                lower_children,
+                upper_opaque,
+                upper_metacopy,
+            )?;
+            if let Some(upper_ino) = upper_ino_opt {
+                self.register_or_get_live_upper(upper_ino, candidate)?
+            } else {
+                candidate
+            }
+        };
+
+        // If this shared hardlink `OverlayInode` had its cached parent edge
+        // cleared when another alias was unlinked, refresh it to this entry
+        // ONLY if the upper directory entry still resolves to `upper_ino`
+        // (preventing a lookup/unlink race from restoring a stale parent edge).
+        if let Some(upper_ino) = upper_ino_opt {
+            let entry_still_matches =
+                parent_upper
+                    .as_ref()
+                    .zip(self.upper.as_ref())
+                    .is_some_and(|(udir, ulayer)| {
+                        ulayer
+                            .fs
+                            .lookup(udir, name)
+                            .is_ok_and(|cur| cur.ino() == upper_ino)
+                    });
+            if entry_still_matches {
+                let mut cguard = child_node.inner.write();
+                if cguard.parent.is_none() {
+                    cguard.parent = Some((Arc::clone(parent_arc), try_vfs_string(name)?));
+                }
+            }
+        }
 
         // Re-check under write lock in case of a concurrent lookup race.
         let mut guard = parent_node.inner.write();
@@ -1756,7 +2426,7 @@ impl OverlayFs {
 
         // Walk up the strong parent chain iteratively until we hit a directory that
         // already has an upper backing inode (root always does on a writable mount).
-        let mut missing: AdmittedVec<(Arc<OverlayInode>, EntryName)> =
+        let mut missing: AdmittedVec<(Arc<OverlayInode>, Arc<OverlayInode>, EntryName)> =
             AdmittedVec::new(HeapClass::Vfs);
         let mut cur = dir_node.upgrade_self()?;
         let mut base_upper: Option<Arc<dyn Inode>> = None;
@@ -1781,19 +2451,23 @@ impl OverlayFs {
             }
             let (parent_arc, entry_name) = maybe_parent.ok_or(FsError::NotFound)?;
             missing
-                .try_push((cur, entry_name))
+                .try_push((Arc::clone(&parent_arc), cur, entry_name))
                 .map_err(|_| FsError::NoMem)?;
             cur = parent_arc;
         }
         let mut parent_upper = base_upper.ok_or(FsError::SymlinkLoop)?;
 
         // Create missing upper directories top-down.
-        for (node_arc, entry_name) in missing.into_iter().rev() {
+        for (parent_node_arc, node_arc, entry_name) in missing.into_iter().rev() {
             let name = entry_name.as_str();
             if let Some(existing) = node_arc.inner.read().upper.clone() {
                 parent_upper = existing;
                 continue;
             }
+            // Guard `parent_node_arc.dir_gen` across creating the upper child
+            // directory and installing `alias_ino` so concurrent scanners of
+            // ancestor directories never pin an unaliased backing `d_ino`.
+            let _ancestor_dir_guard = DirMutationGuard::enter_dir(self, &parent_node_arc);
 
             // Snapshot lower inode without holding `node_arc.inner` across `stat()`.
             let lower_inode = {
@@ -2047,6 +2721,8 @@ impl OverlayFs {
         let mut guard = node.inner.write();
         guard.upper = Some(Arc::clone(&staged));
         guard.metacopy = mark_metacopy;
+        drop(guard);
+        let _ = self.bind_live_upper(staged.ino(), node);
         Ok(staged)
     }
 
@@ -2098,52 +2774,59 @@ impl OverlayFs {
         }
 
         let upper_layer = self.upper_layer()?;
+        // Re-check backing `metacopy` xattr under `topology::write()`: a
+        // pre-existing hardlinked metacopy upper can have multiple `OverlayInode`
+        // aliases; if another live alias (`nlink > 0`) already finalized data
+        // copy-up, never truncate or overwrite its subsequent writes.
+        if !is_metacopy_file_cfg(&self.config, &upper_layer.fs, &upper_inode)
+            && upper_inode.stat().is_ok_and(|s| s.nlink > 0)
+        {
+            let mut guard = node.inner.write();
+            guard.metacopy = false;
+            return Ok(upper_inode);
+        }
         let upper_stat = upper_inode.stat()?;
 
+        let upper_key = (upper_layer.fs.fs_id(), upper_inode.ino());
         if truncate_to_zero {
             upper_inode.truncate(0)?;
             clear_file_metacopy_cfg(&self.config, &upper_layer.fs, &upper_inode);
             clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, &upper_inode);
+            let _ = self.metacopy_promos.lock().remove(&upper_key);
             let mut guard = node.inner.write();
             guard.metacopy = false;
             return Ok(upper_inode);
         }
 
+        // Never truncate or overwrite an upper inode owned by an active
+        // unlocked metacopy promotion (shared across all hardlink aliases):
+        // yield with `Again` so the caller drops `topology::write()` and
+        // synchronizes via `prepare_io_copy_up_unlocked`.
+        if self.metacopy_promos.lock().contains_key(&upper_key) {
+            return Err(FsError::Again);
+        }
+
         let lower_inode = lower_opt.ok_or(FsError::Io)?;
+        // Route block-IO-throttled data copy-up to unlocked copy-up so `io.max`
+        // admission, refunds, and `io.stat` settlement never execute under
+        // `topology::write()`, regardless of the initial `stat()` size (which
+        // may be zero for stacked metadata or race with concurrent growth).
+        if crate::traits::inode_is_block_io_throttled_dyn(
+            &*lower_inode,
+            kernel_core::cgroup::IoDirection::Read,
+        ) || crate::traits::inode_is_block_io_throttled_dyn(
+            &*upper_inode,
+            kernel_core::cgroup::IoDirection::Write,
+        ) {
+            return Err(FsError::Again);
+        }
+        let lower_size = lower_inode
+            .stat()
+            .map(|s| s.size)
+            .unwrap_or(upper_stat.size);
         upper_inode.truncate(0)?;
 
-        let mut buf =
-            AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, 4096).map_err(|_| FsError::NoMem)?;
-        let buf_slice = buf.as_mut_slice();
-        let mut offset = 0u64;
-        let copy_res = loop {
-            match lower_inode.read_at(offset, buf_slice) {
-                Ok(0) => break Ok(()),
-                Ok(n) => {
-                    let mut written = 0usize;
-                    let mut write_err: Option<FsError> = None;
-                    while written < n {
-                        match upper_inode.write_at(offset + written as u64, &buf_slice[written..n])
-                        {
-                            Ok(0) => {
-                                write_err = Some(FsError::Io);
-                                break;
-                            }
-                            Ok(w) => written += w,
-                            Err(e) => {
-                                write_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(e) = write_err {
-                        break Err(e);
-                    }
-                    offset = offset.saturating_add(n as u64);
-                }
-                Err(e) => break Err(e),
-            }
-        };
+        let copy_res = copy_file_data_sparse(&*lower_inode, &*upper_inode, lower_size, false);
 
         let restore_attr = SetAttr {
             mode: Some(upper_stat.mode.perm),
@@ -2237,6 +2920,20 @@ impl OverlayFs {
 
         let upper_inode: Arc<dyn Inode> = match lower_stat.mode.file_type {
             FileType::Regular => {
+                // Route block-IO-throttled regular-file copy-up to unlocked
+                // copy-up so `io.max` admission and settlement never execute
+                // under `topology::write()`, even when `lower_meta_inode` is a
+                // 0-byte stacked metacopy pointing to a non-empty lower data
+                // inode or when the lower file grows concurrently.
+                if crate::traits::inode_is_block_io_throttled_dyn(
+                    &*lower_inode,
+                    kernel_core::cgroup::IoDirection::Read,
+                ) || crate::traits::inode_is_block_io_throttled_dyn(
+                    &*work_layer.root,
+                    kernel_core::cgroup::IoDirection::Write,
+                ) {
+                    return Err(FsError::Again);
+                }
                 // Stage in `workdir` under a unique temporary name.
                 let seq = self.alloc_work_seq()?;
                 let tmp_name = try_work_tmp_name(".copyup-", seq)?;
@@ -2248,60 +2945,8 @@ impl OverlayFs {
                     context,
                 )?;
 
-                // Heap-allocate a 4 KiB staging buffer fallibly to stay stack-safe.
-                let mut buf = match AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, 4096) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let _ = work_layer.fs.unlink(
-                            &work_layer.root,
-                            tmp_name.as_str(),
-                            staged.ino(),
-                            Some(false),
-                            context,
-                        );
-                        return Err(FsError::NoMem);
-                    }
-                };
-                let buf_slice = buf.as_mut_slice();
-                let mut offset = 0u64;
-                let copy_res = loop {
-                    match lower_inode.read_at(offset, buf_slice) {
-                        Ok(0) => break Ok(()),
-                        Ok(n) => {
-                            let mut written = 0usize;
-                            while written < n {
-                                match staged
-                                    .write_at(offset + written as u64, &buf_slice[written..n])
-                                {
-                                    Ok(0) => break,
-                                    Ok(w) => written += w,
-                                    Err(e) => {
-                                        let _ = work_layer.fs.unlink(
-                                            &work_layer.root,
-                                            tmp_name.as_str(),
-                                            staged.ino(),
-                                            Some(false),
-                                            context,
-                                        );
-                                        return Err(e);
-                                    }
-                                }
-                            }
-                            if written < n {
-                                let _ = work_layer.fs.unlink(
-                                    &work_layer.root,
-                                    tmp_name.as_str(),
-                                    staged.ino(),
-                                    Some(false),
-                                    context,
-                                );
-                                return Err(FsError::Io);
-                            }
-                            offset = offset.saturating_add(n as u64);
-                        }
-                        Err(e) => break Err(e),
-                    }
-                };
+                let copy_res =
+                    copy_file_data_sparse(&*lower_inode, &*staged, lower_stat.size, false);
                 if let Err(e) = copy_res {
                     let _ = work_layer.fs.unlink(
                         &work_layer.root,
@@ -2497,11 +3142,499 @@ impl OverlayFs {
         let mut guard = node.inner.write();
         guard.upper = Some(Arc::clone(&upper_inode));
         guard.metacopy = false;
+        drop(guard);
+        let _ = self.bind_live_upper(upper_inode.ino(), node);
         Ok(upper_inode)
+    }
+
+    /// Finalize a live multi-link or parentless metacopy upper inode in place
+    /// under `topology::write()` using the already-staged `workdir` copy so a
+    /// potentially blocking lower layer is never re-read under `topology::write()`.
+    ///
+    /// On `FsError::Again` (non-blocking `io.max` throttle under `topology::write()`),
+    /// keeps `staged` intact in `workdir` so `copy_up_data_standalone` can drop
+    /// `topology::write()` and finish chunk-by-chunk with blocking `io.max` admission
+    /// outside all spinlocks.
+    fn finalize_metacopy_from_staged(
+        &self,
+        node: &OverlayInode,
+        cur_upper: &Arc<dyn Inode>,
+        staged: &Arc<dyn Inode>,
+        tmp_name: &str,
+        context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        let upper_layer = self.upper_layer()?;
+        let work_layer = self.work_layer()?;
+        let staged_ino = staged.ino();
+        let unlink_staged = |ctx: &MutationContext<'_>| {
+            crate::xattr::purge_inode_xattrs(upper_layer.fs.fs_id(), staged_ino);
+            let _ = work_layer
+                .fs
+                .unlink(&work_layer.root, tmp_name, staged_ino, Some(false), ctx);
+        };
+        if !is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper) {
+            unlink_staged(context);
+            let mut guard = node.inner.write();
+            guard.metacopy = false;
+            return Ok(Arc::clone(cur_upper));
+        }
+        let upper_stat = match cur_upper.stat() {
+            Ok(s) => s,
+            Err(e) => {
+                unlink_staged(context);
+                return Err(e);
+            }
+        };
+        let upper_key = (upper_layer.fs.fs_id(), cur_upper.ino());
+        if self.metacopy_promos.lock().contains_key(&upper_key) {
+            return Err(FsError::Again);
+        }
+        // Route block-IO-throttled layers directly to `finalize_metacopy_from_staged_unlocked`
+        // so `io.max` admission, refunds, and `io.stat` settlement never execute under
+        // `topology::write()`.
+        if crate::traits::inode_is_block_io_throttled_dyn(
+            &**staged,
+            kernel_core::cgroup::IoDirection::Read,
+        ) || crate::traits::inode_is_block_io_throttled_dyn(
+            &**cur_upper,
+            kernel_core::cgroup::IoDirection::Write,
+        ) {
+            return Err(FsError::Again);
+        }
+        let staged_size = match staged.stat() {
+            Ok(st) => st.size,
+            Err(e) => {
+                unlink_staged(context);
+                return Err(e);
+            }
+        };
+        let restore_attr = SetAttr {
+            mode: Some(upper_stat.mode.perm),
+            uid: Some(upper_stat.uid),
+            gid: Some(upper_stat.gid),
+            atime: Some(upper_stat.atime),
+            mtime: Some(upper_stat.mtime),
+            clear_setid: false,
+        };
+        if let Err(e) = cur_upper.truncate(0) {
+            unlink_staged(context);
+            return Err(e);
+        }
+        let copy_res = copy_file_data_sparse_exact(&**staged, &**cur_upper, staged_size, false);
+        if matches!(copy_res, Err(FsError::Again)) {
+            let _ = cur_upper.truncate(0);
+            let _ = cur_upper.setattr(&restore_attr, context);
+            return Err(FsError::Again);
+        }
+        unlink_staged(context);
+        if let Err(e) = copy_res {
+            let _ = cur_upper.truncate(0);
+            let _ = cur_upper.setattr(&restore_attr, context);
+            return Err(e);
+        }
+        if let Err(e) = cur_upper.setattr(&restore_attr, context) {
+            let _ = cur_upper.truncate(0);
+            return Err(e);
+        }
+        clear_file_metacopy_cfg(&self.config, &upper_layer.fs, cur_upper);
+        clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, cur_upper);
+        let mut guard = node.inner.write();
+        guard.metacopy = false;
+        Ok(Arc::clone(cur_upper))
+    }
+
+    /// Fallback for `finalize_metacopy_from_staged` when `io.max` throttles under
+    /// `topology::write()`: performs blocking killable `io.max` admission OUTSIDE
+    /// `topology::write()` per sparse data run, holding `topology::write()` only
+    /// briefly to claim transaction ownership, write already-admitted runs, and
+    /// atomically clear metacopy while preserving concurrent `setattr` updates
+    /// and never rolling back data committed by a competing `truncate(0)`.
+    fn finalize_metacopy_from_staged_unlocked(
+        &self,
+        node: &OverlayInode,
+        cur_upper: &Arc<dyn Inode>,
+        staged: &Arc<dyn Inode>,
+        tmp_name: &str,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        const COPY_BUF_LARGE: usize = 64 * 1024;
+        const COPY_BUF_SMALL: usize = 4096;
+        const HOLE_STEP: usize = 4096;
+        static NEXT_METACOPY_PROMO_ID: AtomicU64 = AtomicU64::new(1);
+
+        let upper_layer = self.upper_layer()?;
+        let work_layer = self.work_layer()?;
+        let upper_key = (upper_layer.fs.fs_id(), cur_upper.ino());
+        let staged_ino = staged.ino();
+        let unlink_staged_locked = |mutation: &MutationContext<'_>| {
+            crate::xattr::purge_inode_xattrs(upper_layer.fs.fs_id(), staged_ino);
+            let _ = work_layer.fs.unlink(
+                &work_layer.root,
+                tmp_name,
+                staged_ino,
+                Some(false),
+                mutation,
+            );
+        };
+        let cleanup_under_topology = |tx_id: Option<u64>, restore: Option<&SetAttr>| {
+            let topology = crate::topology::write();
+            let mutation = topology.setup(uid, gid);
+            unlink_staged_locked(&mutation);
+            let Some(my_id) = tx_id else {
+                return;
+            };
+            let (removed_promo, still_metacopy) = {
+                let mut promos = self.metacopy_promos.lock();
+                let removed = if promos.get(&upper_key).is_some_and(|p| p.tx_id == my_id) {
+                    promos.remove(&upper_key)
+                } else {
+                    None
+                };
+                (
+                    removed,
+                    is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper),
+                )
+            };
+            if let Some(promo) = removed_promo {
+                if still_metacopy {
+                    let _ = cur_upper.truncate(0);
+                    if let Some(attr) = restore.and_then(|a| build_promo_restore_attr(a, &promo)) {
+                        let _ = cur_upper.setattr(&attr, &mutation);
+                    }
+                }
+            }
+        };
+
+        let staged_size = match staged.stat() {
+            Ok(st) => st.size,
+            Err(e) => {
+                cleanup_under_topology(None, None);
+                return Err(e);
+            }
+        };
+
+        let mut buf = match AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, COPY_BUF_LARGE)
+            .or_else(|_| AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, COPY_BUF_SMALL))
+        {
+            Ok(b) => b,
+            Err(_) => {
+                cleanup_under_topology(None, None);
+                return Err(FsError::NoMem);
+            }
+        };
+
+        let tx_id =
+            match NEXT_METACOPY_PROMO_ID
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
+            {
+                Ok(id) => id,
+                Err(_) => {
+                    cleanup_under_topology(None, None);
+                    return Err(FsError::Again);
+                }
+            };
+
+        // Claim exclusive promotion ownership and snapshot pre-promotion upper
+        // metadata under `topology::write()` before mutating `cur_upper`.
+        let restore_attr = {
+            let topology = crate::topology::write();
+            let mutation = topology.setup(uid, gid);
+            if !is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper) {
+                unlink_staged_locked(&mutation);
+                // Only clear `guard.metacopy` if `cur_upper` still has a live link
+                // (`nlink > 0`, confirming a competing promotion/write succeeded).
+                // If concurrent final unlink or rename-over purged the metacopy
+                // xattr on an unlinked 0-byte upper (`nlink == 0`), preserve
+                // `guard.metacopy` so open descriptors keep reading intact lower data.
+                if cur_upper.stat().map(|s| s.nlink > 0).unwrap_or(false) {
+                    let mut guard = node.inner.write();
+                    guard.metacopy = false;
+                    return Ok(Arc::clone(cur_upper));
+                }
+                return Err(FsError::NotFound);
+            }
+            if self.metacopy_promos.lock().contains_key(&upper_key) {
+                unlink_staged_locked(&mutation);
+                return Err(FsError::Again);
+            }
+            let st = match cur_upper.stat() {
+                Ok(s) => s,
+                Err(e) => {
+                    unlink_staged_locked(&mutation);
+                    return Err(e);
+                }
+            };
+            {
+                let mut promos = self.metacopy_promos.lock();
+                if promos
+                    .try_insert(
+                        upper_key,
+                        MetacopyPromoState {
+                            tx_id,
+                            dirty_mask: 0,
+                            override_atime: None,
+                            override_mtime: None,
+                        },
+                    )
+                    .is_err()
+                {
+                    drop(promos);
+                    unlink_staged_locked(&mutation);
+                    return Err(FsError::NoMem);
+                }
+            }
+            if let Err(e) = cur_upper.truncate(0) {
+                let _ = self.metacopy_promos.lock().remove(&upper_key);
+                unlink_staged_locked(&mutation);
+                return Err(e);
+            }
+            SetAttr {
+                mode: Some(st.mode.perm),
+                uid: Some(st.uid),
+                gid: Some(st.gid),
+                atime: Some(st.atime),
+                mtime: Some(st.mtime),
+                clear_setid: false,
+            }
+        };
+
+        let buf_slice = buf.as_mut_slice();
+        let mut offset = 0u64;
+        let mut max_written_end = 0u64;
+        let mut seek_data_supported = true;
+
+        while offset < staged_size {
+            if let Some(pid) = kernel_core::current_pid() {
+                if kernel_core::signal::pending_fatal_signal(pid).is_some() {
+                    cleanup_under_topology(Some(tx_id), Some(&restore_attr));
+                    return Err(FsError::Interrupted);
+                }
+            }
+            if seek_data_supported {
+                match staged.seek_data(offset) {
+                    Ok(data_off) if data_off > offset => {
+                        offset = data_off.min(staged_size);
+                        if offset >= staged_size {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(FsError::NoDevice) => {
+                        // ENXIO from SEEK_DATA: verify the staged file has not shrunk
+                        // below `staged_size` before treating the suffix as a trailing hole.
+                        if staged
+                            .stat()
+                            .map(|st| st.size < staged_size)
+                            .unwrap_or(true)
+                        {
+                            cleanup_under_topology(Some(tx_id), Some(&restore_attr));
+                            return Err(FsError::Io);
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        seek_data_supported = false;
+                    }
+                }
+            }
+            let chunk_len = staged_size
+                .saturating_sub(offset)
+                .min(buf_slice.len() as u64) as usize;
+            if chunk_len == 0 {
+                break;
+            }
+            // Acquire blocking `io.max` read lease strictly OUTSIDE `topology::write()`,
+            // read from the private `staged` inode, and settle the read lease immediately
+            // so a subsequent write failure never refunds completed backing reads.
+            let read_lease = match crate::traits::cgroup_io_begin(
+                staged,
+                chunk_len,
+                kernel_core::cgroup::IoDirection::Read,
+                true,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    cleanup_under_topology(Some(tx_id), Some(&restore_attr));
+                    return Err(e);
+                }
+            };
+            let n = match staged.read_at(offset, &mut buf_slice[..chunk_len]) {
+                Ok(0) => {
+                    // Unexpected premature EOF before `staged_size` on our private staged
+                    // copy: reject rather than publishing zero-padded truncated data.
+                    crate::traits::cgroup_io_finish(read_lease, 0);
+                    cleanup_under_topology(Some(tx_id), Some(&restore_attr));
+                    return Err(FsError::Io);
+                }
+                Ok(r) => {
+                    let r = r.min(chunk_len);
+                    crate::traits::cgroup_io_finish(read_lease, r);
+                    r
+                }
+                Err(e) => {
+                    drop(read_lease);
+                    cleanup_under_topology(Some(tx_id), Some(&restore_attr));
+                    return Err(e);
+                }
+            };
+
+            // Skip all-zero 4 KiB sub-blocks while coalescing adjacent non-zero
+            // sub-blocks so throttled promotion preserves sparse-file extents.
+            let chunk = &buf_slice[..n];
+            let mut pos = 0usize;
+            while pos < n {
+                while pos < n {
+                    let step = (n - pos).min(HOLE_STEP);
+                    if chunk[pos..pos + step].iter().any(|&b| b != 0) {
+                        break;
+                    }
+                    pos += step;
+                }
+                if pos >= n {
+                    break;
+                }
+                let run_start = pos;
+                while pos < n {
+                    let step = (n - pos).min(HOLE_STEP);
+                    if chunk[pos..pos + step].iter().all(|&b| b == 0) {
+                        break;
+                    }
+                    pos += step;
+                }
+                let run = &chunk[run_start..pos];
+                if let Some(pid) = kernel_core::current_pid() {
+                    if kernel_core::signal::pending_fatal_signal(pid).is_some() {
+                        cleanup_under_topology(Some(tx_id), Some(&restore_attr));
+                        return Err(FsError::Interrupted);
+                    }
+                }
+                let write_lease = match crate::traits::cgroup_io_begin(
+                    cur_upper,
+                    run.len(),
+                    kernel_core::cgroup::IoDirection::Write,
+                    true,
+                ) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        cleanup_under_topology(Some(tx_id), Some(&restore_attr));
+                        return Err(e);
+                    }
+                };
+                let mut written = 0usize;
+                let mut superseded = false;
+                let write_res: Result<(), FsError> = (|| {
+                    let topology = crate::topology::write();
+                    let mutation = topology.setup(uid, gid);
+                    let still_metacopy =
+                        is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper);
+                    let still_owner = {
+                        let mut promos = self.metacopy_promos.lock();
+                        if promos.get(&upper_key).is_some_and(|p| p.tx_id == tx_id) {
+                            if still_metacopy {
+                                true
+                            } else {
+                                // Concurrent final unlink/rename-over cleared metacopy:
+                                // release our promotion ownership entry so it never leaks.
+                                let _ = promos.remove(&upper_key);
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if !still_owner {
+                        unlink_staged_locked(&mutation);
+                        superseded = true;
+                        return Ok(());
+                    }
+                    while written < run.len() {
+                        let w = cur_upper
+                            .write_at(offset + (run_start + written) as u64, &run[written..])?;
+                        if w == 0 {
+                            return Err(FsError::Io);
+                        }
+                        written += w;
+                    }
+                    Ok(())
+                })();
+                // Always settle actual bytes written outside `topology::write()`,
+                // even when a partial write is followed by an error.
+                if written > 0 {
+                    crate::traits::cgroup_io_finish(write_lease, written);
+                } else {
+                    drop(write_lease);
+                }
+                if superseded {
+                    if cur_upper.stat().map(|s| s.nlink > 0).unwrap_or(false) {
+                        return Ok(Arc::clone(cur_upper));
+                    }
+                    return Err(FsError::NotFound);
+                }
+                if let Err(e) = write_res {
+                    cleanup_under_topology(Some(tx_id), Some(&restore_attr));
+                    return Err(e);
+                }
+                let run_end = offset.saturating_add((run_start + written) as u64);
+                if run_end > max_written_end {
+                    max_written_end = run_end;
+                }
+            }
+            offset = offset.saturating_add(n as u64);
+        }
+
+        let topology = crate::topology::write();
+        let mutation = topology.setup(uid, gid);
+        unlink_staged_locked(&mutation);
+        let (removed_promo, still_metacopy) = {
+            let mut promos = self.metacopy_promos.lock();
+            let removed = if promos.get(&upper_key).is_some_and(|p| p.tx_id == tx_id) {
+                promos.remove(&upper_key)
+            } else {
+                None
+            };
+            (
+                removed,
+                is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper),
+            )
+        };
+        let Some(promo) = removed_promo.filter(|_| still_metacopy) else {
+            if cur_upper.stat().map(|s| s.nlink > 0).unwrap_or(false) {
+                return Ok(Arc::clone(cur_upper));
+            }
+            return Err(FsError::NotFound);
+        };
+        let final_size = staged_size.max(max_written_end);
+        if final_size > max_written_end {
+            if let Err(e) = cur_upper.truncate(final_size) {
+                let _ = cur_upper.truncate(0);
+                if let Some(attr) = build_promo_restore_attr(&restore_attr, &promo) {
+                    let _ = cur_upper.setattr(&attr, &mutation);
+                }
+                return Err(e);
+            }
+        }
+        if let Some(attr) = build_promo_restore_attr(&restore_attr, &promo) {
+            if let Err(e) = cur_upper.setattr(&attr, &mutation) {
+                let _ = cur_upper.truncate(0);
+                return Err(e);
+            }
+        }
+        clear_file_metacopy_cfg(&self.config, &upper_layer.fs, cur_upper);
+        clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, cur_upper);
+        let mut guard = node.inner.write();
+        guard.metacopy = false;
+        Ok(Arc::clone(cur_upper))
     }
 
     /// Data copy-up helper for paths that do not already hold `topology::write()`
     /// (`open(O_WRONLY|O_RDWR)`, `write_at`, `append_write`, `truncate`, `fallocate`).
+    ///
+    /// Performs the potentially slow lower-to-upper data copy into a private
+    /// `workdir` file with NO spinlocks held (using `node.copyup_active` for
+    /// lock-free singleflight coordination), acquiring `topology::write()` only
+    /// briefly to create the staged file and to revalidate live metadata/state
+    /// and atomically publish into `upperdir`.
     fn copy_up_data_standalone(
         &self,
         node: &OverlayInode,
@@ -2515,18 +3648,399 @@ impl OverlayFs {
                 }
             }
         }
-        let _ = self.upper_layer()?;
-        let (uid, gid) = if self.unpriv_userns.load(Ordering::Acquire) {
-            (
-                self.mounter_uid.load(Ordering::Acquire),
-                self.mounter_gid.load(Ordering::Acquire),
-            )
-        } else {
-            node.stat().map(|st| (st.uid, st.gid)).unwrap_or((0, 0))
+        let upper_layer = self.upper_layer()?;
+
+        let caller_creds = |n: &OverlayInode| -> (u32, u32) {
+            if self.unpriv_userns.load(Ordering::Acquire) {
+                (
+                    self.mounter_uid.load(Ordering::Acquire),
+                    self.mounter_gid.load(Ordering::Acquire),
+                )
+            } else {
+                n.stat().map(|st| (st.uid, st.gid)).unwrap_or((0, 0))
+            }
         };
+
+        // Zero-length truncate or non-regular files perform no bulk data copy.
+        if truncate_to_zero || node.file_type != FileType::Regular {
+            let (uid, gid) = caller_creds(node);
+            let topology = crate::topology::write();
+            let mutation = topology.setup(uid, gid);
+            let res = self.copy_up_data_with_context(node, truncate_to_zero, &mutation);
+            if upper_layer.fs.overlay_stack_depth() > 0 {
+                crate::cache::invalidate_all();
+            } else {
+                crate::cache::invalidate_fs(upper_layer.fs.fs_id());
+            }
+            return res;
+        }
+
+        // Lock-free singleflight: at most one standalone task stages a copy in
+        // `workdir` at a time, while contenders yield without holding any spinlock.
+        struct CopyUpActiveGuard<'a>(&'a AtomicBool);
+        impl Drop for CopyUpActiveGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        let _copyup_guard = loop {
+            if node
+                .copyup_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break CopyUpActiveGuard(&node.copyup_active);
+            }
+            if let Some(pid) = kernel_core::current_pid() {
+                if kernel_core::signal::pending_fatal_signal(pid).is_some() {
+                    return Err(FsError::Interrupted);
+                }
+            }
+            {
+                let guard = node.inner.read();
+                if guard.removed {
+                    return Err(FsError::NotFound);
+                }
+                if let Some(ref existing) = guard.upper {
+                    if !guard.metacopy {
+                        return Ok(Arc::clone(existing));
+                    }
+                }
+            }
+            kernel_core::scheduler_hook::cond_resched();
+            core::hint::spin_loop();
+        };
+
+        let (lower_opt, meta_lower_opt) = {
+            let guard = node.inner.read();
+            if guard.removed {
+                return Err(FsError::NotFound);
+            }
+            if let Some(ref existing) = guard.upper {
+                if !guard.metacopy {
+                    return Ok(Arc::clone(existing));
+                }
+            }
+            let lower = guard
+                .lowers
+                .as_slice()
+                .first()
+                .map(|(_, _, ino)| Arc::clone(ino));
+            let meta_lower = guard
+                .lower_meta
+                .as_ref()
+                .map(|(_, _, ino)| Arc::clone(ino))
+                .or_else(|| lower.clone());
+            (lower, meta_lower)
+        };
+
+        let work_layer = self.work_layer()?;
+        let lower_inode = lower_opt.ok_or(FsError::NotFound)?;
+        let lower_meta_inode = meta_lower_opt.ok_or(FsError::NotFound)?;
+        let lower_stat = lower_meta_inode.stat()?;
+        if lower_stat.mode.file_type != FileType::Regular {
+            let (uid, gid) = caller_creds(node);
+            let topology = crate::topology::write();
+            let mutation = topology.setup(uid, gid);
+            return self.copy_up_data_with_context(node, false, &mutation);
+        }
+        let lower_size = lower_inode
+            .stat()
+            .map(|s| s.size)
+            .unwrap_or(lower_stat.size);
+        let (uid, gid) = caller_creds(node);
+
+        // Phase 1 (brief `topology::write()`): create private staged file in
+        // `workdir`. Staging into `workdir` for BOTH pure-lower and metacopy
+        // uppers avoids mutating any visible upper inode outside `topology::write()`.
+        let seq = self.alloc_work_seq()?;
+        let tmp_name = try_work_tmp_name(".copyup-", seq)?;
+        let staged = {
+            let topology = crate::topology::write();
+            let mutation = topology.setup(uid, gid);
+            work_layer.fs.create(
+                &work_layer.root,
+                tmp_name.as_str(),
+                FileMode::regular(lower_stat.mode.perm),
+                &mutation,
+            )?
+        };
+
+        // Phase 2 (ZERO spinlocks held): copy sparse data into staged file.
+        let copy_res = copy_file_data_sparse(&*lower_inode, &*staged, lower_size, true);
+
+        // Phase 3 (brief `topology::write()`): revalidate live state/metadata
+        // and atomically publish `staged` into `upperdir` (replacing any
+        // single-link metacopy upper while preserving concurrent chmod/chown).
         let topology = crate::topology::write();
         let mutation = topology.setup(uid, gid);
-        self.copy_up_data_with_context(node, truncate_to_zero, &mutation)
+        let staged_ino = staged.ino();
+        let cleanup_staged = |mutation: &MutationContext<'_>| {
+            crate::xattr::purge_inode_xattrs(upper_layer.fs.fs_id(), staged_ino);
+            let _ = work_layer.fs.unlink(
+                &work_layer.root,
+                tmp_name.as_str(),
+                staged_ino,
+                Some(false),
+                mutation,
+            );
+        };
+        if let Err(e) = copy_res {
+            cleanup_staged(&mutation);
+            return Err(e);
+        }
+
+        let (parent_opt, cur_metacopy_upper) = {
+            let guard = node.inner.read();
+            if guard.removed {
+                cleanup_staged(&mutation);
+                return Err(FsError::NotFound);
+            }
+            if let Some(ref existing) = guard.upper {
+                if !guard.metacopy {
+                    cleanup_staged(&mutation);
+                    return Ok(Arc::clone(existing));
+                }
+            }
+            let parent_pair = match guard.parent.as_ref() {
+                Some((parent_strong, name)) => match try_vfs_string(name.as_str()) {
+                    Ok(owned) => Some((Arc::clone(parent_strong), owned)),
+                    Err(e) => {
+                        cleanup_staged(&mutation);
+                        return Err(e);
+                    }
+                },
+                None => None,
+            };
+            let cur_meta = if guard.metacopy {
+                guard.upper.clone()
+            } else {
+                None
+            };
+            (parent_pair, cur_meta)
+        };
+
+        // If `parent` was cleared because one hardlink alias of a metacopy upper
+        // was unlinked while another live alias (`nlink > 0`) survives, finalize
+        // the shared metacopy upper in place from the already-staged `workdir` copy.
+        let (parent_arc, entry_name) = match parent_opt {
+            Some(pair) => pair,
+            None => {
+                if let Some(ref cur_upper) = cur_metacopy_upper {
+                    if cur_upper.stat().is_ok_and(|s| s.nlink > 0) {
+                        match self.finalize_metacopy_from_staged(
+                            node,
+                            cur_upper,
+                            &staged,
+                            tmp_name.as_str(),
+                            &mutation,
+                        ) {
+                            Err(FsError::Again) => {
+                                let cur_upper_arc = Arc::clone(cur_upper);
+                                drop(mutation);
+                                drop(topology);
+                                return self.finalize_metacopy_from_staged_unlocked(
+                                    node,
+                                    &cur_upper_arc,
+                                    &staged,
+                                    tmp_name.as_str(),
+                                    uid,
+                                    gid,
+                                );
+                            }
+                            other => return other,
+                        }
+                    }
+                }
+                cleanup_staged(&mutation);
+                return Err(FsError::NotFound);
+            }
+        };
+
+        // Read live metadata inside `topology::write()` so any concurrent
+        // `chmod`/`chown`/`utimensat` that ran during Phase 2 is preserved.
+        let staged_attr = if let Some(ref cur_upper) = cur_metacopy_upper {
+            let cur_stat = match cur_upper.stat() {
+                Ok(s) => s,
+                Err(e) => {
+                    cleanup_staged(&mutation);
+                    return Err(e);
+                }
+            };
+            if !is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper) && cur_stat.nlink > 0
+            {
+                // Another live hardlink alias already finalized data copy-up on
+                // this shared backing inode; discard our staged copy and adopt it.
+                cleanup_staged(&mutation);
+                let mut guard = node.inner.write();
+                guard.metacopy = false;
+                return Ok(Arc::clone(cur_upper));
+            }
+            if cur_stat.nlink > 1 {
+                // Pre-existing multi-link metacopy upper: finalize in place from
+                // the already-staged `workdir` copy so a blocking lower layer is
+                // never re-read under `topology::write()`.
+                match self.finalize_metacopy_from_staged(
+                    node,
+                    cur_upper,
+                    &staged,
+                    tmp_name.as_str(),
+                    &mutation,
+                ) {
+                    Err(FsError::Again) => {
+                        let cur_upper_arc = Arc::clone(cur_upper);
+                        drop(mutation);
+                        drop(topology);
+                        return self.finalize_metacopy_from_staged_unlocked(
+                            node,
+                            &cur_upper_arc,
+                            &staged,
+                            tmp_name.as_str(),
+                            uid,
+                            gid,
+                        );
+                    }
+                    other => return other,
+                }
+            }
+            if let Err(e) =
+                copy_non_overlay_xattrs_cfg(&self.config, &upper_layer.fs, cur_upper, &staged)
+            {
+                cleanup_staged(&mutation);
+                return Err(e);
+            }
+            SetAttr {
+                mode: Some(cur_stat.mode.perm),
+                uid: Some(cur_stat.uid),
+                gid: Some(cur_stat.gid),
+                atime: Some(cur_stat.atime),
+                mtime: Some(cur_stat.mtime),
+                clear_setid: false,
+            }
+        } else {
+            let live_lower_stat = match lower_meta_inode.stat() {
+                Ok(s) => s,
+                Err(e) => {
+                    cleanup_staged(&mutation);
+                    return Err(e);
+                }
+            };
+            self.copy_up_setattr(&live_lower_stat, true, &mutation)
+        };
+
+        if let Err(e) = staged.setattr(&staged_attr, &mutation) {
+            cleanup_staged(&mutation);
+            return Err(e);
+        }
+
+        struct UpperCacheInvalidate<'a>(&'a OverlayLayer);
+        impl Drop for UpperCacheInvalidate<'_> {
+            fn drop(&mut self) {
+                if self.0.fs.overlay_stack_depth() > 0 {
+                    crate::cache::invalidate_all();
+                } else {
+                    crate::cache::invalidate_fs(self.0.fs.fs_id());
+                }
+            }
+        }
+        let _invalidate_upper = UpperCacheInvalidate(upper_layer);
+        // Guard the parent directory's `dir_gen` across upper entry replacement
+        // and `forget_ino(old_metacopy)` so concurrent directory scanners cannot
+        // pin a freshly allocated bogus `d_ino` for the retired backing inode.
+        let _parent_dir_guard = DirMutationGuard::enter_dir(self, &parent_arc);
+
+        let parent_upper = match self.ensure_upper_dir(&parent_arc, &mutation) {
+            Ok(p) => p,
+            Err(e) => {
+                cleanup_staged(&mutation);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.alias_ino(upper_layer.fs.fs_id(), staged.ino(), node.ino) {
+            cleanup_staged(&mutation);
+            return Err(e);
+        }
+        let existing_dest_ino = upper_layer
+            .fs
+            .lookup(&parent_upper, entry_name.as_str())
+            .ok()
+            .map(|i| i.ino());
+        // Verify destination identity before publishing:
+        // - Metacopy replacement MUST target the exact `cur_upper` inode.
+        // - Pure-lower copy-up MUST NOT overwrite an existing upper entry
+        //   (e.g. concurrently created directly in `upperdir`).
+        if let Some(ref cur_upper) = cur_metacopy_upper {
+            if existing_dest_ino != Some(cur_upper.ino()) {
+                self.forget_ino(upper_layer.fs.fs_id(), staged_ino);
+                drop(_parent_dir_guard);
+                if cur_upper.stat().is_ok_and(|s| s.nlink > 0) {
+                    match self.finalize_metacopy_from_staged(
+                        node,
+                        cur_upper,
+                        &staged,
+                        tmp_name.as_str(),
+                        &mutation,
+                    ) {
+                        Err(FsError::Again) => {
+                            let cur_upper_arc = Arc::clone(cur_upper);
+                            drop(_invalidate_upper);
+                            drop(mutation);
+                            drop(topology);
+                            return self.finalize_metacopy_from_staged_unlocked(
+                                node,
+                                &cur_upper_arc,
+                                &staged,
+                                tmp_name.as_str(),
+                                uid,
+                                gid,
+                            );
+                        }
+                        other => return other,
+                    }
+                }
+                cleanup_staged(&mutation);
+                return Err(FsError::NotFound);
+            }
+        } else if existing_dest_ino.is_some() {
+            self.forget_ino(upper_layer.fs.fs_id(), staged_ino);
+            cleanup_staged(&mutation);
+            return Err(FsError::Exists);
+        }
+        if let Err(e) = upper_layer.fs.rename(
+            &work_layer.root,
+            tmp_name.as_str(),
+            &parent_upper,
+            entry_name.as_str(),
+            cur_metacopy_upper.is_none(),
+            staged_ino,
+            existing_dest_ino,
+            &mutation,
+        ) {
+            self.forget_ino(upper_layer.fs.fs_id(), staged.ino());
+            cleanup_staged(&mutation);
+            return Err(e);
+        }
+
+        // Publish the completed `staged` inode BEFORE clearing the retired
+        // `old_metacopy` xattrs so no concurrent reader/writer can ever observe
+        // `old_metacopy` with its metacopy xattr cleared as data-bearing.
+        {
+            let mut guard = node.inner.write();
+            guard.upper = Some(Arc::clone(&staged));
+            guard.metacopy = false;
+        }
+        let _ = self.bind_live_upper(staged.ino(), node);
+
+        if let Some(ref old_metacopy) = cur_metacopy_upper {
+            clear_file_metacopy_cfg(&self.config, &upper_layer.fs, old_metacopy);
+            clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, old_metacopy);
+            crate::xattr::purge_inode_xattrs(upper_layer.fs.fs_id(), old_metacopy.ino());
+            self.forget_ino(upper_layer.fs.fs_id(), old_metacopy.ino());
+        }
+
+        Ok(staged)
     }
 
     /// Check whether a merged overlay directory has zero visible entries.
@@ -2541,6 +4055,19 @@ impl OverlayFs {
         &self,
         dir_node: &OverlayInode,
     ) -> Result<AdmittedMap<EntryName, (u64, FileType)>, FsError> {
+        self.collect_merged_entries_with_gen(dir_node, None)
+    }
+
+    fn collect_merged_entries_with_gen(
+        &self,
+        dir_node: &OverlayInode,
+        expected_dir_gen: Option<u64>,
+    ) -> Result<AdmittedMap<EntryName, (u64, FileType)>, FsError> {
+        #[cfg(test)]
+        {
+            // lint-fetch-add: allow (test merged readdir scan counter)
+            self.merged_readdir_scans.fetch_add(1, Ordering::Relaxed);
+        }
         let (upper_dir, lowers, opaque) = {
             let guard = dir_node.inner.read();
             if guard.removed {
@@ -2581,7 +4108,12 @@ impl OverlayFs {
                             }
                         }
                     }
-                    let overlay_ino = self.resolve_or_alloc_ino(layer_fs.fs_id(), entry.ino)?;
+                    let overlay_ino = self.resolve_or_alloc_ino_for_scan(
+                        layer_fs.fs_id(),
+                        entry.ino,
+                        dir_node,
+                        expected_dir_gen,
+                    )?;
                     merged
                         .try_insert(key, Some((overlay_ino, entry.file_type)))
                         .map_err(|_| FsError::NoMem)?;
@@ -2734,9 +4266,30 @@ impl FileSystem for OverlayFs {
         self.upper.is_none()
     }
 
+    fn is_userspace_blocking(&self) -> bool {
+        self.userspace_blocking
+    }
+
+    fn supports_acct_target(&self) -> bool {
+        !self.userspace_blocking
+            && self
+                .upper
+                .as_ref()
+                .is_some_and(|u| u.fs.supports_acct_target())
+    }
+
     fn is_loop_backed(&self) -> bool {
         self.upper.as_ref().is_some_and(|u| u.fs.is_loop_backed())
             || self.lowers.as_slice().iter().any(|l| l.fs.is_loop_backed())
+    }
+
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        if let Some(ref u) = self.upper {
+            u.fs.visit_backing_block_devices(visit);
+        }
+        for l in self.lowers.as_slice() {
+            l.fs.visit_backing_block_devices(visit);
+        }
     }
 
     fn overlay_stack_depth(&self) -> u8 {
@@ -2797,7 +4350,7 @@ impl FileSystem for OverlayFs {
             return Err(FsError::NotDir);
         }
         let parent_arc = parent_node.upgrade_self()?;
-        let _dir_mut_guard = DirMutationGuard::enter(self);
+        let _dir_mut_guard = DirMutationGuard::enter_dir(self, parent_node);
 
         // Reject if entry already exists in merged view.
         if self
@@ -2957,6 +4510,8 @@ impl FileSystem for OverlayFs {
             }
             return Err(FsError::NoMem);
         }
+        drop(pguard);
+        let _ = self.bind_live_upper(created_upper.ino(), &child);
         Ok(child as Arc<dyn Inode>)
     }
 
@@ -2978,7 +4533,7 @@ impl FileSystem for OverlayFs {
             return Err(FsError::NotDir);
         }
         let parent_arc = parent_node.upgrade_self()?;
-        let _dir_mut_guard = DirMutationGuard::enter(self);
+        let _dir_mut_guard = DirMutationGuard::enter_dir(self, parent_node);
 
         let target = self.lookup_overlay_child(parent_node, &parent_arc, name)?;
         if target.ino != expected_ino {
@@ -2998,6 +4553,11 @@ impl FileSystem for OverlayFs {
         let parent_upper = self.ensure_upper_dir(parent_node, context)?;
         let need_whiteout = self.exists_in_lower(parent_node, name)?;
         let unlinked_upper = target.inner.read().upper.clone();
+
+        // Guard the target directory's own `dir_gen` across whiteout purging
+        // and `removed = true` so concurrent scanners of the dying directory
+        // never observe a transient window where whiteouted lower entries reappear.
+        let _target_dir_guard = is_dir.then(|| DirMutationGuard::enter_dir(self, &target));
 
         match (&unlinked_upper, need_whiteout, is_dir) {
             (Some(upper_target), true, false) => {
@@ -3027,6 +4587,10 @@ impl FileSystem for OverlayFs {
                 if upper_target.stat().map(|s| s.nlink == 0).unwrap_or(false) {
                     clear_file_metacopy_cfg(&self.config, &upper_layer.fs, upper_target);
                     clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, upper_target);
+                    let _ = self
+                        .metacopy_promos
+                        .lock()
+                        .remove(&(upper_layer.fs.fs_id(), upper_target.ino()));
                     self.forget_ino(upper_layer.fs.fs_id(), upper_target.ino());
                 }
             }
@@ -3151,6 +4715,10 @@ impl FileSystem for OverlayFs {
                 if is_dir || upper_target.stat().map(|s| s.nlink == 0).unwrap_or(false) {
                     clear_file_metacopy_cfg(&self.config, &upper_layer.fs, upper_target);
                     clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, upper_target);
+                    let _ = self
+                        .metacopy_promos
+                        .lock()
+                        .remove(&(upper_layer.fs.fs_id(), upper_target.ino()));
                     self.forget_ino(upper_layer.fs.fs_id(), upper_target.ino());
                 }
             }
@@ -3175,7 +4743,13 @@ impl FileSystem for OverlayFs {
         }
         {
             let mut tguard = target.inner.write();
-            tguard.parent = None;
+            let parent_matches = tguard
+                .parent
+                .as_ref()
+                .is_some_and(|(p, n)| p.ino == parent_node.ino && n.as_str() == name);
+            if is_dir || parent_matches {
+                tguard.parent = None;
+            }
             if is_dir {
                 // Keep `lowers` intact so `fstat(dirfd)` continues to work on open
                 // handles, while `removed = true` and `opaque = true` block all
@@ -3207,7 +4781,6 @@ impl FileSystem for OverlayFs {
         {
             return Err(FsError::Invalid);
         }
-        let _dir_mut_guard = DirMutationGuard::enter(self);
         if old_name.len() > MAX_NAME_LEN || new_name.len() > MAX_NAME_LEN {
             return Err(FsError::NameTooLong);
         }
@@ -3215,6 +4788,7 @@ impl FileSystem for OverlayFs {
         let work_layer = self.work_layer()?;
         let old_pnode = self.downcast_inode(old_parent)?;
         let new_pnode = self.downcast_inode(new_parent)?;
+        let _dir_mut_guard = DirMutationGuard::enter_two_dirs(self, old_pnode, new_pnode);
         if old_pnode.file_type != FileType::Directory || new_pnode.file_type != FileType::Directory
         {
             return Err(FsError::NotDir);
@@ -3358,6 +4932,14 @@ impl FileSystem for OverlayFs {
         let overwritten_upper = existing_dest
             .as_ref()
             .and_then(|d| d.inner.read().upper.clone());
+
+        // Guard an overwritten destination directory's own `dir_gen` across
+        // whiteout purging and `removed = true` so concurrent scanners never
+        // observe transiently un-whiteouted lower entries.
+        let _dest_dir_guard = existing_dest
+            .as_ref()
+            .filter(|d| d.file_type == FileType::Directory)
+            .map(|d| DirMutationGuard::enter_dir(self, d));
 
         // If destination is an upper directory containing hidden whiteouts, purge them
         // while keeping the purged list + opaque/redirect state for rollback if rename fails.
@@ -3519,6 +5101,10 @@ impl FileSystem for OverlayFs {
             if src_is_dir || dest_upper.stat().map(|s| s.nlink == 0).unwrap_or(false) {
                 clear_file_metacopy_cfg(&self.config, &upper_layer.fs, dest_upper);
                 clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, dest_upper);
+                let _ = self
+                    .metacopy_promos
+                    .lock()
+                    .remove(&(upper_layer.fs.fs_id(), dest_upper.ino()));
                 self.forget_ino(upper_layer.fs.fs_id(), dest_upper.ino());
             }
         }
@@ -3541,7 +5127,7 @@ impl FileSystem for OverlayFs {
                 .try_insert(cache_key, Arc::downgrade(&src));
         }
         src.inner.write().parent = Some((Arc::clone(&new_parc), owned_new_name));
-        if let Some(dest) = existing_dest {
+        if let Some(ref dest) = existing_dest {
             let dest_is_dir = dest.file_type == FileType::Directory;
             let purge_dest_xattrs = dest_is_dir
                 || overwritten_upper
@@ -3609,7 +5195,7 @@ impl FileSystem for OverlayFs {
             return Err(FsError::NotDir);
         }
         let parent_arc = parent_node.upgrade_self()?;
-        let _dir_mut_guard = DirMutationGuard::enter(self);
+        let _dir_mut_guard = DirMutationGuard::enter_dir(self, parent_node);
 
         if self
             .lookup_overlay_child(parent_node, &parent_arc, name)
@@ -3725,6 +5311,8 @@ impl FileSystem for OverlayFs {
             }
             return Err(FsError::NoMem);
         }
+        drop(pguard);
+        let _ = self.bind_live_upper(link_upper.ino(), &child);
         Ok(child as Arc<dyn Inode>)
     }
 
@@ -3750,7 +5338,7 @@ impl FileSystem for OverlayFs {
         if target_node.file_type == FileType::Directory {
             return Err(FsError::NotPermitted);
         }
-        let _dir_mut_guard = DirMutationGuard::enter(self);
+        let _dir_mut_guard = DirMutationGuard::enter_dir(self, parent_node);
         let parent_arc = parent_node.upgrade_self()?;
         let target_arc = target_node.upgrade_self()?;
 
@@ -3823,10 +5411,23 @@ impl FileSystem for OverlayFs {
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
         if let Some(ref upper) = self.upper {
-            upper.fs.shutdown_sync()
+            // Flush upper layer data without calling `shutdown_sync()` on the
+            // shared host filesystem (which may still be mounted elsewhere and,
+            // for FUSE, would send FUSE_DESTROY and abort the shared channel).
+            upper.fs.sync()
         } else {
             Ok(())
         }
+    }
+
+    fn on_finalized(&self) {
+        self.finalized.store(true, Ordering::Release);
+        let pins = self.backing_pins.lock().take();
+        drop(pins);
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.finalized.load(Ordering::Acquire)
     }
 
     fn check_io_health(&self) -> Result<(), FsError> {
@@ -3904,6 +5505,530 @@ impl OverlayInode {
     fn upgrade_fs(&self) -> Result<Arc<OverlayFs>, FsError> {
         self.fs.get().and_then(Weak::upgrade).ok_or(FsError::Io)
     }
+
+    fn parent_ino_for_dotdot(&self) -> u64 {
+        self.inner
+            .read()
+            .parent
+            .as_ref()
+            .map(|(p, _)| p.ino)
+            .unwrap_or(self.ino)
+    }
+
+    /// Scan merged directory entries coherently against concurrent overlay
+    /// directory mutations. Optimistically retries while `self.dir_gen` changes
+    /// or is odd (mutation in progress), then falls back to `topology::read()`
+    /// so a torn positional scan (e.g. shifted RamFS BTreeMap offsets) is never
+    /// returned or pinned.
+    fn scan_consistent_entries(
+        &self,
+        fs: &OverlayFs,
+    ) -> Result<Option<(u64, AdmittedMap<EntryName, (u64, FileType)>)>, FsError> {
+        const MAX_OPTIMISTIC_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_OPTIMISTIC_ATTEMPTS {
+            let gen_before = self.dir_gen.load(Ordering::Acquire);
+            if (gen_before & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            if self.inner.read().removed {
+                return Ok(None);
+            }
+            let entries = match fs.collect_merged_entries_with_gen(self, Some(gen_before)) {
+                Ok(e) => e,
+                Err(FsError::Again) => continue,
+                Err(e) => return Err(e),
+            };
+            let gen_after = self.dir_gen.load(Ordering::Acquire);
+            if gen_before == gen_after {
+                if self.inner.read().removed {
+                    return Ok(None);
+                }
+                return Ok(Some((gen_before, entries)));
+            }
+        }
+        let _topo = crate::topology::read();
+        if self.inner.read().removed {
+            return Ok(None);
+        }
+        let gen_stable = self.dir_gen.load(Ordering::Acquire);
+        let entries = fs.collect_merged_entries_with_gen(self, None)?;
+        Ok(Some((gen_stable, entries)))
+    }
+
+    /// Build a fresh, mutation-consistent merged snapshot directly from backing
+    /// layers without consulting or mutating the shared `OverlayInode::readdir_cache`.
+    /// Used by `OverlayOpenDirInode` so rewind (`offset == 0`) and fresh opens
+    /// always observe live dynamic lower layers (such as `procfs`) and closing
+    /// the directory FD releases snapshot memory immediately.
+    fn build_merged_snapshot(
+        &self,
+    ) -> Result<Option<Arc<AdmittedVec<(EntryName, u64, FileType)>>>, FsError> {
+        let fs = self.upgrade_fs()?;
+        let Some((_gen, entries)) = self.scan_consistent_entries(&fs)? else {
+            return Ok(None);
+        };
+        let mut vec: AdmittedVec<(EntryName, u64, FileType)> = AdmittedVec::new(HeapClass::Vfs);
+        vec.try_reserve_exact(entries.len())
+            .map_err(|_| FsError::NoMem)?;
+        for (name, &(ino, file_type)) in entries.iter() {
+            let cloned_name = EntryName::try_new(name.as_str())?;
+            vec.try_push((cloned_name, ino, file_type))
+                .map_err(|_| FsError::NoMem)?;
+        }
+        let snapshot = Arc::try_new(vec).map_err(|_| FsError::NoMem)?;
+        Ok(Some(snapshot))
+    }
+
+    /// Return a generation-matched merged directory snapshot for direct
+    /// `OverlayInode::readdir*` callers, populating `self.inner.readdir_cache`
+    /// once per quiescent `self.dir_gen`.
+    fn get_or_build_merged_snapshot(
+        &self,
+        clear_on_eof: bool,
+        idx_hint: usize,
+    ) -> Result<Option<Arc<AdmittedVec<(EntryName, u64, FileType)>>>, FsError> {
+        let cur_gen = self.dir_gen.load(Ordering::Acquire);
+        if (cur_gen & 1) == 0 {
+            let guard = self.inner.read();
+            if guard.removed {
+                return Ok(None);
+            }
+            if let Some((cached_gen, ref entries)) = guard.readdir_cache {
+                if cached_gen == cur_gen {
+                    let snap = Arc::clone(entries);
+                    drop(guard);
+                    if clear_on_eof && idx_hint >= snap.len() {
+                        let mut wguard = self.inner.write();
+                        if matches!(wguard.readdir_cache, Some((g, _)) if g == cur_gen) {
+                            wguard.readdir_cache = None;
+                        }
+                        return Ok(None);
+                    }
+                    return Ok(Some(snap));
+                }
+            }
+        }
+
+        let fs = self.upgrade_fs()?;
+        let Some((gen_scanned, entries)) = self.scan_consistent_entries(&fs)? else {
+            return Ok(None);
+        };
+        let total = entries.len();
+        if clear_on_eof && idx_hint >= total {
+            return Ok(None);
+        }
+
+        let mut vec: AdmittedVec<(EntryName, u64, FileType)> = AdmittedVec::new(HeapClass::Vfs);
+        vec.try_reserve_exact(total).map_err(|_| FsError::NoMem)?;
+        for (name, &(ino, file_type)) in entries.iter() {
+            let cloned_name = EntryName::try_new(name.as_str())?;
+            vec.try_push((cloned_name, ino, file_type))
+                .map_err(|_| FsError::NoMem)?;
+        }
+        let snapshot = Arc::try_new(vec).map_err(|_| FsError::NoMem)?;
+        if !clear_on_eof || idx_hint + 1 < total {
+            if (gen_scanned & 1) == 0 && self.dir_gen.load(Ordering::Acquire) == gen_scanned {
+                let mut wguard = self.inner.write();
+                if !wguard.removed {
+                    wguard.readdir_cache = Some((gen_scanned, Arc::clone(&snapshot)));
+                }
+            }
+        }
+        Ok(Some(snapshot))
+    }
+}
+
+#[inline]
+fn overlay_file_type_to_dt(ft: FileType) -> u8 {
+    match ft {
+        FileType::Regular => 8,     // DT_REG
+        FileType::Directory => 4,   // DT_DIR
+        FileType::Symlink => 10,    // DT_LNK
+        FileType::Fifo => 1,        // DT_FIFO
+        FileType::Socket => 12,     // DT_SOCK
+        FileType::CharDevice => 2,  // DT_CHR
+        FileType::BlockDevice => 6, // DT_BLK
+    }
+}
+
+fn serialize_overlay_dirent64_batch(
+    self_ino: u64,
+    parent_ino: u64,
+    start_offset: usize,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+    snapshot: Option<&[(EntryName, u64, FileType)]>,
+) -> Option<Result<(usize, usize), FsError>> {
+    const HEADER: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
+    const DT_DIR: u8 = 4;
+
+    if i64::try_from(start_offset.saturating_add(2)).is_err() {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut offset = start_offset;
+    let write_rec = |dst: &mut [core::mem::MaybeUninit<u8>],
+                     pos: &mut usize,
+                     ino: u64,
+                     next: usize,
+                     d_type: u8,
+                     name: &[u8]|
+     -> Result<bool, FsError> {
+        let next_cookie = i64::try_from(next).map_err(|_| FsError::Invalid)?;
+        let reclen = (HEADER + name.len() + 1 + 7) & !7;
+        if reclen > u16::MAX as usize {
+            return Err(FsError::Invalid);
+        }
+        if *pos == 0 && reclen > dst.len() {
+            return Err(FsError::Invalid);
+        }
+        if *pos + reclen > dst.len() {
+            return Ok(false);
+        }
+        unsafe {
+            let p = dst.as_mut_ptr().add(*pos).cast::<u8>();
+            core::ptr::write_unaligned(p.add(reclen - 8).cast::<u64>(), 0u64);
+            core::ptr::write_unaligned(p.cast::<u64>(), ino);
+            core::ptr::write_unaligned(p.add(8).cast::<i64>(), next_cookie);
+            core::ptr::write_unaligned(p.add(16).cast::<u16>(), reclen as u16);
+            p.add(18).write(d_type);
+            let nlen = name.len();
+            // lint-repr-c-copy: allow (raw filename bytes)
+            core::ptr::copy_nonoverlapping(name.as_ptr(), p.add(HEADER), nlen);
+        }
+        *pos += reclen;
+        Ok(true)
+    };
+
+    if offset == 0 {
+        match write_rec(dst, &mut pos, self_ino, 1, DT_DIR, b".") {
+            Ok(true) => offset = 1,
+            Ok(false) => return Some(Ok((pos, offset))),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    if offset == 1 {
+        match write_rec(dst, &mut pos, parent_ino, 2, DT_DIR, b"..") {
+            Ok(true) => offset = 2,
+            Ok(false) => return Some(Ok((pos, offset))),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    if let Some(entries) = snapshot {
+        let start_idx = offset - 2;
+        if start_idx < entries.len() {
+            for (name, ino, ft) in &entries[start_idx..] {
+                match write_rec(
+                    dst,
+                    &mut pos,
+                    *ino,
+                    offset + 1,
+                    overlay_file_type_to_dt(*ft),
+                    name.as_str().as_bytes(),
+                ) {
+                    Ok(true) => offset += 1,
+                    Ok(false) => break,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+    }
+    Some(Ok((pos, offset)))
+}
+
+fn serialize_overlay_dirent_legacy_batch(
+    self_ino: u64,
+    parent_ino: u64,
+    start_offset: usize,
+    dst: &mut [core::mem::MaybeUninit<u8>],
+    snapshot: Option<&[(EntryName, u64, FileType)]>,
+) -> Option<Result<(usize, usize), FsError>> {
+    const HEADER: usize = 18;
+    const DT_DIR: u8 = 4;
+
+    if i64::try_from(start_offset.saturating_add(2)).is_err() {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut offset = start_offset;
+    let write_rec = |dst: &mut [core::mem::MaybeUninit<u8>],
+                     pos: &mut usize,
+                     ino: u64,
+                     next: usize,
+                     d_type: u8,
+                     name: &[u8]|
+     -> Result<bool, FsError> {
+        let next_cookie = i64::try_from(next).map_err(|_| FsError::Invalid)?;
+        let raw_len = HEADER
+            .checked_add(name.len())
+            .and_then(|v| v.checked_add(2))
+            .ok_or(FsError::Invalid)?;
+        let reclen = (raw_len + 7) & !7;
+        if reclen > u16::MAX as usize {
+            return Err(FsError::Invalid);
+        }
+        if *pos == 0 && reclen > dst.len() {
+            return Err(FsError::Invalid);
+        }
+        if *pos + reclen > dst.len() {
+            return Ok(false);
+        }
+        unsafe {
+            let p = dst.as_mut_ptr().add(*pos).cast::<u8>();
+            core::ptr::write_unaligned(p.add(reclen - 8).cast::<u64>(), 0u64);
+            core::ptr::write_unaligned(p.cast::<u64>(), ino);
+            core::ptr::write_unaligned(p.add(8).cast::<i64>(), next_cookie);
+            core::ptr::write_unaligned(p.add(16).cast::<u16>(), reclen as u16);
+            let nlen = name.len();
+            let dp = p.add(HEADER);
+            // lint-repr-c-copy: allow (raw filename bytes)
+            core::ptr::copy_nonoverlapping(name.as_ptr(), dp, nlen);
+            dp.add(nlen).write(0);
+            p.add(reclen - 1).write(d_type);
+        }
+        *pos += reclen;
+        Ok(true)
+    };
+
+    if offset == 0 {
+        match write_rec(dst, &mut pos, self_ino, 1, DT_DIR, b".") {
+            Ok(true) => offset = 1,
+            Ok(false) => return Some(Ok((pos, offset))),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    if offset == 1 {
+        match write_rec(dst, &mut pos, parent_ino, 2, DT_DIR, b"..") {
+            Ok(true) => offset = 2,
+            Ok(false) => return Some(Ok((pos, offset))),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    if let Some(entries) = snapshot {
+        let start_idx = offset - 2;
+        if start_idx < entries.len() {
+            for (name, ino, ft) in &entries[start_idx..] {
+                match write_rec(
+                    dst,
+                    &mut pos,
+                    *ino,
+                    offset + 1,
+                    overlay_file_type_to_dt(*ft),
+                    name.as_str().as_bytes(),
+                ) {
+                    Ok(true) => offset += 1,
+                    Ok(false) => break,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+    }
+    Some(Ok((pos, offset)))
+}
+
+/// Per-open-directory OverlayFS wrapper pinning its merged directory snapshot
+/// from the first real entry until rewind (`offset == 0`) or close.
+///
+/// Pinning the snapshot per open file description ensures:
+/// 1. POSIX-consistent cookies: unlinking entries while iterating with
+///    `getdents`/`getdents64` never shifts offsets or skips remaining entries.
+/// 2. Zero redundant layer rescans across mutations in the same or unrelated
+///    directories while the listing runs.
+struct OverlayOpenDirInode {
+    inode: Arc<OverlayInode>,
+    /// `(rewind_gen, pinned_snapshot)` so a concurrent rewind (`offset == 0`)
+    /// invalidates any in-flight scan started before the rewind and prevents
+    /// an older scan from overwriting the post-rewind snapshot.
+    snapshot: Mutex<(u64, Option<Arc<AdmittedVec<(EntryName, u64, FileType)>>>)>,
+}
+
+impl OverlayOpenDirInode {
+    fn invalidate_snapshot(&self) {
+        let mut state = self.snapshot.lock();
+        state.0 = state.0.wrapping_add(1);
+        state.1 = None;
+    }
+
+    fn ensure_snapshot(
+        &self,
+    ) -> Result<Option<Arc<AdmittedVec<(EntryName, u64, FileType)>>>, FsError> {
+        let snap_gen = {
+            let state = self.snapshot.lock();
+            if let Some(existing) = state.1.as_ref() {
+                return Ok(Some(Arc::clone(existing)));
+            }
+            state.0
+        };
+        let snap = self.inode.build_merged_snapshot()?;
+        let mut state = self.snapshot.lock();
+        if state.0 == snap_gen {
+            if let Some(existing) = state.1.as_ref() {
+                // Another concurrent scan in the same rewind generation
+                // already pinned a snapshot; adopt it even if this scan saw
+                // `None` (concurrent removal) so cookies stay coherent.
+                return Ok(Some(Arc::clone(existing)));
+            }
+            if let Some(ref s) = snap {
+                state.1 = Some(Arc::clone(s));
+            }
+        }
+        Ok(snap)
+    }
+}
+
+impl Inode for OverlayOpenDirInode {
+    fn ino(&self) -> u64 {
+        self.inode.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.inode.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        self.inode.stat()
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        self.inode.clone().open(flags, prepared)
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn is_file(&self) -> bool {
+        false
+    }
+
+    fn is_symlink(&self) -> bool {
+        false
+    }
+
+    fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
+        Some(Arc::clone(&self.inode) as Arc<dyn Inode>)
+    }
+
+    fn supports_dirent64_batch(&self) -> bool {
+        true
+    }
+
+    fn supports_dirent64_leaf_fast(&self) -> bool {
+        // Backing layers may be dynamic (e.g. `procfs` reacquiring the caller's
+        // `FilesTable` spinlock) or disk-backed; never enumerate under `FilesTable`.
+        false
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        if offset == 0 {
+            self.invalidate_snapshot();
+            return Ok(Some((
+                1,
+                DirEntry {
+                    name: crate::types::try_dirent_name(".")?,
+                    ino: self.inode.ino,
+                    file_type: FileType::Directory,
+                },
+            )));
+        }
+        if offset == 1 {
+            return Ok(Some((
+                2,
+                DirEntry {
+                    name: crate::types::try_dirent_name("..")?,
+                    ino: self.inode.parent_ino_for_dotdot(),
+                    file_type: FileType::Directory,
+                },
+            )));
+        }
+        let idx = offset - 2;
+        let Some(entries) = self.ensure_snapshot()? else {
+            return Ok(None);
+        };
+        if let Some((name, ino, file_type)) = entries.get(idx) {
+            return Ok(Some((
+                offset + 1,
+                DirEntry {
+                    name: crate::types::try_dirent_name(name.as_str())?,
+                    ino: *ino,
+                    file_type: *file_type,
+                },
+            )));
+        }
+        Ok(None)
+    }
+
+    fn readdir_dirent64_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        if start_offset == 0 {
+            self.invalidate_snapshot();
+        }
+        let snap = match self.ensure_snapshot() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let slice = snap.as_ref().map(|v| v.as_slice());
+        serialize_overlay_dirent64_batch(
+            self.inode.ino,
+            self.inode.parent_ino_for_dotdot(),
+            start_offset,
+            dst,
+            slice,
+        )
+    }
+
+    fn readdir_dirent_legacy_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        if start_offset == 0 {
+            self.invalidate_snapshot();
+        }
+        let snap = match self.ensure_snapshot() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let slice = snap.as_ref().map(|v| v.as_slice());
+        serialize_overlay_dirent_legacy_batch(
+            self.inode.ino,
+            self.inode.parent_ino_for_dotdot(),
+            start_offset,
+            dst,
+            slice,
+        )
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::IsDir)
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::IsDir)
+    }
+
+    fn setattr(&self, attr: &SetAttr, context: &MutationContext<'_>) -> Result<(), FsError> {
+        self.inode.setattr(attr, context)
+    }
+
+    fn flush_buffered(&self) -> Result<(), FsError> {
+        self.inode.flush_buffered()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 impl Inode for OverlayInode {
@@ -3979,7 +6104,16 @@ impl Inode for OverlayInode {
             if flags.is_writable() {
                 return Err(FsError::IsDir);
             }
-            let inode: Arc<dyn Inode> = self;
+            if flags.is_path() {
+                let inode: Arc<dyn Inode> = self;
+                return Ok(prepared.finalize(inode, flags, false));
+            }
+            let open_dir = Arc::try_new(OverlayOpenDirInode {
+                inode: self,
+                snapshot: Mutex::new((0, None)),
+            })
+            .map_err(|_| FsError::NoMem)?;
+            let inode: Arc<dyn Inode> = open_dir;
             return Ok(prepared.finalize(inode, flags, false));
         }
 
@@ -4033,6 +6167,16 @@ impl Inode for OverlayInode {
         self.file_type == FileType::Symlink
     }
 
+    fn supports_dirent64_batch(&self) -> bool {
+        self.file_type == FileType::Directory
+    }
+
+    fn supports_dirent64_leaf_fast(&self) -> bool {
+        // Backing layers may be dynamic (e.g. `procfs` reacquiring the caller's
+        // `FilesTable` spinlock) or disk-backed; never enumerate under `FilesTable`.
+        false
+    }
+
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         if self.file_type != FileType::Directory {
             return Err(FsError::NotDir);
@@ -4051,133 +6195,199 @@ impl Inode for OverlayInode {
             )));
         }
         if offset == 1 {
-            let parent_ino = self
-                .inner
-                .read()
-                .parent
-                .as_ref()
-                .map(|(p, _)| p.ino)
-                .unwrap_or(self.ino);
             return Ok(Some((
                 2,
                 DirEntry {
                     name: crate::types::try_dirent_name("..")?,
-                    ino: parent_ino,
+                    ino: self.parent_ino_for_dotdot(),
                     file_type: FileType::Directory,
                 },
             )));
         }
 
-        let fs = self.upgrade_fs()?;
         let idx = offset - 2;
-        let cur_gen = fs.dir_mutation_gen.load(Ordering::Acquire);
-
-        // Fast path: serve sequential entries in O(1) from a generation-matched
-        // snapshot without re-scanning lower/upper directories on every entry.
-        let cached_hit = {
-            let guard = self.inner.read();
-            if guard.removed {
-                return Ok(None);
-            }
-            match guard.readdir_cache {
-                Some((cached_gen, ref entries)) if cached_gen == cur_gen => {
-                    Some(Arc::clone(entries))
-                }
-                _ => None,
-            }
+        let Some(entries) = self.get_or_build_merged_snapshot(true, idx)? else {
+            return Ok(None);
         };
-        if let Some(entries) = cached_hit {
-            if let Some((name, ino, file_type)) = entries.get(idx) {
-                return Ok(Some((
-                    offset + 1,
-                    DirEntry {
-                        name: crate::types::try_dirent_name(name.as_str())?,
-                        ino: *ino,
-                        file_type: *file_type,
-                    },
-                )));
-            }
-            // Reached EOF: release snapshot so steady-state VFS heap usage stays zero.
-            let mut wguard = self.inner.write();
-            if matches!(wguard.readdir_cache, Some((g, _)) if g == cur_gen) {
-                wguard.readdir_cache = None;
-            }
-            return Ok(None);
-        }
-
-        // Slow path: collect merged entries once and cache the sorted vector
-        // if no directory mutation overlapped with the scan.
-        let gen_before = fs.dir_mutation_gen.load(Ordering::Acquire);
-        let entries = fs.collect_merged_entries(self)?;
-        let total = entries.len();
-        if idx >= total {
-            return Ok(None);
-        }
-
-        if idx + 1 < total {
-            let mut vec: AdmittedVec<(EntryName, u64, FileType)> = AdmittedVec::new(HeapClass::Vfs);
-            if vec.try_reserve_exact(total).is_ok() {
-                let mut ok = true;
-                for (name, &(ino, file_type)) in entries.iter() {
-                    match EntryName::try_new(name.as_str()) {
-                        Ok(cloned_name) => {
-                            if vec.try_push((cloned_name, ino, file_type)).is_err() {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    let item = vec.get(idx).map(|(name, ino, file_type)| {
-                        crate::types::try_dirent_name(name.as_str()).map(|dname| {
-                            (
-                                offset + 1,
-                                DirEntry {
-                                    name: dname,
-                                    ino: *ino,
-                                    file_type: *file_type,
-                                },
-                            )
-                        })
-                    });
-                    if let Ok(snapshot) = Arc::try_new(vec) {
-                        if fs.dir_mutation_gen.load(Ordering::Acquire) == gen_before {
-                            let mut wguard = self.inner.write();
-                            if !wguard.removed {
-                                wguard.readdir_cache = Some((gen_before, snapshot));
-                            }
-                        }
-                    }
-                    return match item {
-                        Some(Ok(entry)) => Ok(Some(entry)),
-                        Some(Err(e)) => Err(e),
-                        None => Ok(None),
-                    };
-                }
-            }
-        }
-
-        let Some((name, &(ino, file_type))) = entries.iter().nth(idx) else {
+        let Some((name, ino, file_type)) = entries.get(idx) else {
             return Ok(None);
         };
         Ok(Some((
             offset + 1,
             DirEntry {
                 name: crate::types::try_dirent_name(name.as_str())?,
-                ino,
-                file_type,
+                ino: *ino,
+                file_type: *file_type,
             },
         )))
+    }
+
+    fn readdir_dirent64_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        if self.file_type != FileType::Directory {
+            return Some(Err(FsError::NotDir));
+        }
+        if start_offset == 0 {
+            self.inner.write().readdir_cache = None;
+        }
+        let idx_hint = start_offset.saturating_sub(2);
+        let snap = match self.get_or_build_merged_snapshot(true, idx_hint) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let slice = snap.as_ref().map(|v| v.as_slice());
+        let res = serialize_overlay_dirent64_batch(
+            self.ino,
+            self.parent_ino_for_dotdot(),
+            start_offset,
+            dst,
+            slice,
+        );
+        if let Some(Ok((_, next_off))) = &res {
+            if let Some(ref entries) = snap {
+                if next_off.saturating_sub(2) >= entries.len() {
+                    let cur_gen = self.dir_gen.load(Ordering::Acquire);
+                    let mut wguard = self.inner.write();
+                    if matches!(wguard.readdir_cache, Some((g, _)) if g == cur_gen) {
+                        wguard.readdir_cache = None;
+                    }
+                }
+            }
+        }
+        res
+    }
+
+    fn readdir_dirent_legacy_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        if self.file_type != FileType::Directory {
+            return Some(Err(FsError::NotDir));
+        }
+        if start_offset == 0 {
+            self.inner.write().readdir_cache = None;
+        }
+        let idx_hint = start_offset.saturating_sub(2);
+        let snap = match self.get_or_build_merged_snapshot(true, idx_hint) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let slice = snap.as_ref().map(|v| v.as_slice());
+        let res = serialize_overlay_dirent_legacy_batch(
+            self.ino,
+            self.parent_ino_for_dotdot(),
+            start_offset,
+            dst,
+            slice,
+        );
+        if let Some(Ok((_, next_off))) = &res {
+            if let Some(ref entries) = snap {
+                if next_off.saturating_sub(2) >= entries.len() {
+                    let cur_gen = self.dir_gen.load(Ordering::Acquire);
+                    let mut wguard = self.inner.write();
+                    if matches!(wguard.readdir_cache, Some((g, _)) if g == cur_gen) {
+                        wguard.readdir_cache = None;
+                    }
+                }
+            }
+        }
+        res
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let backing = self.data_backing()?;
         backing.read_at(offset, buf)
+    }
+
+    fn pin_data_backing(&self) -> Option<Arc<dyn Inode>> {
+        let b = self.data_backing().ok()?;
+        Some(b.pin_data_backing().unwrap_or(b))
+    }
+
+    fn prepare_io_copy_up_unlocked(&self, data_required: bool) -> Result<bool, FsError> {
+        if self.file_type != FileType::Regular {
+            return Ok(false);
+        }
+        let fs = self.upgrade_fs()?;
+        let (needs_data_copy, already_promoted) = {
+            let guard = self.inner.read();
+            if guard.removed {
+                return Err(FsError::NotFound);
+            }
+            match guard.upper {
+                Some(_) => {
+                    let needs = data_required && guard.metacopy;
+                    (needs, !needs)
+                }
+                None => (data_required || !fs.config.metacopy, false),
+            }
+        };
+        if !needs_data_copy {
+            // If another task already finished promoting this regular inode to
+            // upper before we entered unlocked preparation, return `Ok(true)`
+            // so the caller retries cleanly instead of propagating spurious
+            // `EAGAIN` (bounded by the caller's retry cap).
+            return Ok(already_promoted);
+        }
+        fs.copy_up_data_standalone(self, false)?;
+        Ok(true)
+    }
+
+    fn is_io_throttled(&self, op: kernel_core::cgroup::IoDirection) -> bool {
+        match op {
+            kernel_core::cgroup::IoDirection::Read => self
+                .data_backing()
+                .ok()
+                .is_some_and(|b| b.is_io_throttled(op)),
+            kernel_core::cgroup::IoDirection::Write => {
+                {
+                    let guard = self.inner.read();
+                    if let Some(ref upper) = guard.upper {
+                        return upper.is_io_throttled(op);
+                    }
+                }
+                if let Ok(fs) = self.upgrade_fs() {
+                    fs.upper_layer()
+                        .ok()
+                        .is_some_and(|upper| upper.root.is_io_throttled(op))
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn io_device_key(
+        &self,
+        op: kernel_core::cgroup::IoDirection,
+    ) -> kernel_core::cgroup::IoDeviceKey {
+        match op {
+            kernel_core::cgroup::IoDirection::Read => self
+                .data_backing()
+                .ok()
+                .map(|b| crate::traits::inode_io_device_key(&b, op))
+                .unwrap_or(kernel_core::cgroup::IoDeviceKey::WILDCARD),
+            kernel_core::cgroup::IoDirection::Write => {
+                {
+                    let guard = self.inner.read();
+                    if let Some(ref upper) = guard.upper {
+                        return crate::traits::inode_io_device_key(upper, op);
+                    }
+                }
+                if let Ok(fs) = self.upgrade_fs() {
+                    fs.upper_layer()
+                        .ok()
+                        .map(|upper| crate::traits::inode_io_device_key(&upper.root, op))
+                        .unwrap_or(kernel_core::cgroup::IoDeviceKey::WILDCARD)
+                } else {
+                    kernel_core::cgroup::IoDeviceKey::WILDCARD
+                }
+            }
+        }
     }
 
     fn direct_io_align(&self) -> Option<usize> {
@@ -4244,6 +6454,64 @@ impl Inode for OverlayInode {
         let fs = self.upgrade_fs()?;
         let upper = fs.copy_up_data_standalone(self, false)?;
         upper.append_write_buffered(data)
+    }
+
+    fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.append_write_aligned(data, align)
+    }
+
+    fn append_write_buffered_aligned(
+        &self,
+        data: &[u8],
+        align: u64,
+    ) -> Result<(usize, u64), FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.append_write_buffered_aligned(data, align)
+    }
+
+    fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
+        let fs = self.upgrade_fs()?;
+        if fs.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        if !fs.supports_acct_target() {
+            return Err(FsError::PermDenied);
+        }
+        // Inspect the active upper inode (if already copied up) without
+        // mutating or triggering copy-up for a lower-only or metacopy file;
+        // verify that the logical `size + record_len` fits within the upper
+        // filesystem's representable file-size ceiling BEFORE writable open
+        // can trigger persistent data copy-up.
+        let (upper, is_metacopy) = {
+            let guard = self.inner.read();
+            (guard.upper.clone(), guard.metacopy)
+        };
+        let needs_logical_size_check = upper.is_none() || is_metacopy;
+        if let Some(up) = upper {
+            if crate::traits::inode_is_write_blocked(up.as_ref()) {
+                return Err(FsError::Busy);
+            }
+            up.check_acct_appendable(record_len)?;
+        }
+        if needs_logical_size_check {
+            if let Some(ref upper_layer) = fs.upper {
+                let cur_size = self.stat()?.size;
+                let end = cur_size.checked_add(record_len).ok_or(FsError::Invalid)?;
+                if end > upper_layer.fs.max_acct_file_size() {
+                    return Err(FsError::Invalid);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {
@@ -4320,7 +6588,29 @@ impl Inode for OverlayInode {
         } else {
             fs.copy_up_full_with_context(self, context)?
         };
-        upper.setattr(attr, context)
+        upper.setattr(attr, context)?;
+        let dirty = setattr_dirty_mask(attr);
+        if dirty != 0 {
+            if let Ok(upper_layer) = fs.upper_layer() {
+                let upper_key = (upper_layer.fs.fs_id(), upper.ino());
+                let post_stat = if attr.atime.is_some() || attr.mtime.is_some() {
+                    upper.stat().ok()
+                } else {
+                    None
+                };
+                let mut promos = fs.metacopy_promos.lock();
+                if let Some(promo) = promos.get_mut(&upper_key) {
+                    promo.dirty_mask |= dirty;
+                    if attr.atime.is_some() {
+                        promo.override_atime = post_stat.as_ref().map(|s| s.atime).or(attr.atime);
+                    }
+                    if attr.mtime.is_some() {
+                        promo.override_mtime = post_stat.as_ref().map(|s| s.mtime).or(attr.mtime);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn mmap_pin_backing(&self, _require_write: bool) -> Result<Option<Arc<dyn Inode>>, FsError> {
@@ -4448,6 +6738,21 @@ impl Inode for OverlayInode {
             .is_some_and(|u| u.has_writable_shared_mappings())
     }
 
+    fn resolve_loop_backing_inode(
+        &self,
+        writable: bool,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        if self.file_type != FileType::Regular {
+            return Err(FsError::Invalid);
+        }
+        if writable {
+            let fs = self.upgrade_fs()?;
+            Ok(Some(fs.copy_up_data_standalone(self, false)?))
+        } else {
+            Ok(Some(self.data_backing()?))
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -4456,6 +6761,10 @@ impl Inode for OverlayInode {
         self
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/overlayfs_copyup_readdir.rs"]
+mod regression_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5321,18 +7630,26 @@ mod tests {
         assert_eq!(read_all(&moved2), b"0123XXXX89abcdef");
         assert_eq!(moved2.stat().expect("post-write perm").mode.perm, 0o600);
         assert_eq!(moved2.stat().expect("post-write uid").uid, 1000);
-        // Upper backing now holds full 16 bytes and no longer carries `metacopy` or `redirect`.
-        assert_eq!(up_big.stat().expect("up size after write").size, 16);
+        // Upper backing at `sub/moved.bin` now holds full 16 bytes and no longer
+        // carries `metacopy` or `redirect` (standalone copy-up stages in `workdir`
+        // and atomically replaces the single-link metacopy upper inode).
+        let upper_sub = upper_fs.lookup(&upper_root, "sub").expect("upper sub");
+        let up_moved = upper_fs
+            .lookup(&upper_sub, "moved.bin")
+            .expect("upper moved.bin after lazy copy-up");
+        assert_eq!(up_moved.stat().expect("up size after write").size, 16);
         assert!(!is_metacopy_file_cfg(
             &cfg,
             &(upper_fs.clone() as Arc<dyn FileSystem>),
-            &up_big
+            &up_moved
         ));
-        assert!(
-            get_redirect_xattr_cfg(&cfg, &(upper_fs.clone() as Arc<dyn FileSystem>), &up_big)
-                .expect("redir cleared")
-                .is_none()
-        );
+        assert!(get_redirect_xattr_cfg(
+            &cfg,
+            &(upper_fs.clone() as Arc<dyn FileSystem>),
+            &up_moved
+        )
+        .expect("redir cleared")
+        .is_none());
         // Lower file remains completely unmodified.
         let lower_big = lower
             .lookup(&lower.root_inode(), "big.bin")
@@ -5823,5 +8140,1419 @@ mod tests {
         assert!(root_node.inner.read().readdir_cache.is_some());
         let _ = root.readdir(0).expect("rewind").expect(".");
         assert!(root_node.inner.read().readdir_cache.is_none());
+    }
+
+    struct GatedLowerFile {
+        fs_id: u64,
+        ino: u64,
+        payload: alloc::vec::Vec<u8>,
+        entered_read: Arc<AtomicBool>,
+        release_gate: Arc<AtomicBool>,
+    }
+
+    impl Inode for GatedLowerFile {
+        fn ino(&self) -> u64 {
+            self.ino
+        }
+
+        fn fs_id(&self) -> u64 {
+            self.fs_id
+        }
+
+        fn is_file(&self) -> bool {
+            true
+        }
+
+        fn stat(&self) -> Result<Stat, FsError> {
+            Ok(Stat {
+                dev: self.fs_id,
+                ino: self.ino,
+                mode: FileMode::regular(0o644),
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                size: self.payload.len() as u64,
+                blksize: 4096,
+                blocks: ((self.payload.len() as u64) + 511) / 512,
+                atime: crate::types::TimeSpec::new(0, 0),
+                mtime: crate::types::TimeSpec::new(0, 0),
+                ctime: crate::types::TimeSpec::new(0, 0),
+            })
+        }
+
+        fn open(
+            self: Arc<Self>,
+            flags: OpenFlags,
+            prepared: PreparedFileHandle,
+        ) -> Result<FileDescriptor, FsError> {
+            let inode: Arc<dyn Inode> = self;
+            Ok(prepared.finalize(inode, flags, true))
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+            extern crate std;
+            self.entered_read.store(true, Ordering::Release);
+            while !self.release_gate.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let off = usize::try_from(offset).unwrap_or(self.payload.len());
+            if off >= self.payload.len() {
+                return Ok(0);
+            }
+            let take = buf.len().min(self.payload.len() - off);
+            buf[..take].copy_from_slice(&self.payload[off..off + take]);
+            Ok(take)
+        }
+
+        fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+            Err(FsError::ReadOnly)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    struct GatedLowerRoot {
+        fs_id: u64,
+        file: Arc<GatedLowerFile>,
+    }
+
+    impl Inode for GatedLowerRoot {
+        fn ino(&self) -> u64 {
+            1
+        }
+
+        fn fs_id(&self) -> u64 {
+            self.fs_id
+        }
+
+        fn is_dir(&self) -> bool {
+            true
+        }
+
+        fn stat(&self) -> Result<Stat, FsError> {
+            Ok(Stat {
+                dev: self.fs_id,
+                ino: 1,
+                mode: FileMode::directory(0o755),
+                nlink: 2,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                size: 0,
+                blksize: 4096,
+                blocks: 0,
+                atime: crate::types::TimeSpec::new(0, 0),
+                mtime: crate::types::TimeSpec::new(0, 0),
+                ctime: crate::types::TimeSpec::new(0, 0),
+            })
+        }
+
+        fn open(
+            self: Arc<Self>,
+            flags: OpenFlags,
+            prepared: PreparedFileHandle,
+        ) -> Result<FileDescriptor, FsError> {
+            let inode: Arc<dyn Inode> = self;
+            Ok(prepared.finalize(inode, flags, false))
+        }
+
+        fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+            match offset {
+                0 => Ok(Some((
+                    1,
+                    DirEntry {
+                        name: crate::types::try_dirent_name(".")?,
+                        ino: 1,
+                        file_type: FileType::Directory,
+                    },
+                ))),
+                1 => Ok(Some((
+                    2,
+                    DirEntry {
+                        name: crate::types::try_dirent_name("..")?,
+                        ino: 1,
+                        file_type: FileType::Directory,
+                    },
+                ))),
+                2 => Ok(Some((
+                    3,
+                    DirEntry {
+                        name: crate::types::try_dirent_name("slow.bin")?,
+                        ino: self.file.ino,
+                        file_type: FileType::Regular,
+                    },
+                ))),
+                _ => Ok(None),
+            }
+        }
+
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+            Err(FsError::IsDir)
+        }
+
+        fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+            Err(FsError::IsDir)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    struct GatedLowerFs {
+        fs_id: u64,
+        root: Arc<GatedLowerRoot>,
+    }
+
+    impl FileSystem for GatedLowerFs {
+        fn fs_id(&self) -> u64 {
+            self.fs_id
+        }
+
+        fn fs_type(&self) -> &'static str {
+            "gated_lower"
+        }
+
+        fn root_inode(&self) -> Arc<dyn Inode> {
+            self.root.clone()
+        }
+
+        fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+            if parent.ino() == 1 && name == "slow.bin" {
+                return Ok(self.root.file.clone());
+            }
+            Err(FsError::NotFound)
+        }
+
+        fn create(
+            &self,
+            _parent: &Arc<dyn Inode>,
+            _name: &str,
+            _mode: FileMode,
+            _ctx: &MutationContext<'_>,
+        ) -> Result<Arc<dyn Inode>, FsError> {
+            Err(FsError::ReadOnly)
+        }
+
+        fn unlink(
+            &self,
+            _parent: &Arc<dyn Inode>,
+            _name: &str,
+            _expected_ino: u64,
+            _must_be_dir: Option<bool>,
+            _ctx: &MutationContext<'_>,
+        ) -> Result<(), FsError> {
+            Err(FsError::ReadOnly)
+        }
+
+        fn rename(
+            &self,
+            _old_parent: &Arc<dyn Inode>,
+            _old_name: &str,
+            _new_parent: &Arc<dyn Inode>,
+            _new_name: &str,
+            _noreplace: bool,
+            _expected_src_ino: u64,
+            _expected_dest_ino: Option<u64>,
+            _ctx: &MutationContext<'_>,
+        ) -> Result<(), FsError> {
+            Err(FsError::ReadOnly)
+        }
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying lockless copy-up and sparse holes)
+    fn overlay_copy_up_releases_topology_lock_and_preserves_sparse_holes() {
+        extern crate std;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1. Concurrency test: while `open(O_RDWR)` blocks inside lower `read_at`,
+        //    both a lookup and a `create` (holding `topology::write()`) on an
+        //    unrelated mount complete immediately.
+        let entered_read = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new(AtomicBool::new(false));
+        let fs_id = crate::identity::allocate_fs_id().expect("fs_id");
+        let lower_file = Arc::new(GatedLowerFile {
+            fs_id,
+            ino: 2,
+            payload: b"gated-copy-up-payload".to_vec(),
+            entered_read: entered_read.clone(),
+            release_gate: release_gate.clone(),
+        });
+        let lower_root = Arc::new(GatedLowerRoot {
+            fs_id,
+            file: lower_file,
+        });
+        let lower_fs: Arc<dyn FileSystem> = Arc::new(GatedLowerFs {
+            fs_id,
+            root: lower_root.clone(),
+        });
+
+        let upper_fs = RamFs::try_new().expect("upper");
+        let upper_root = upper_fs.root_inode();
+        let work_dir = make_ramfs_dir(&upper_fs, &upper_root, "work");
+        let upper_dir = make_ramfs_dir(&upper_fs, &upper_root, "upper");
+
+        let ovl = OverlayFs::try_new(
+            layers(&[OverlayLayer::standalone(lower_fs, lower_root)]),
+            Some(OverlayLayer::standalone(upper_fs.clone(), upper_dir)),
+            Some(OverlayLayer::standalone(upper_fs.clone(), work_dir)),
+        )
+        .expect("mount gated overlay");
+        let ovl_root = ovl.root_inode();
+        let target = ovl.lookup(&ovl_root, "slow.bin").expect("lookup slow.bin");
+
+        let other_fs = RamFs::try_new().expect("unrelated mount");
+        let other_root = other_fs.root_inode();
+
+        let ovl_worker = ovl.clone();
+        let target_worker = target.clone();
+        let handle = std::thread::spawn(move || {
+            let prepared = PreparedFileHandle::try_new()
+                .expect("prepared")
+                .bind_filesystem(ovl_worker);
+            target_worker
+                .open(OpenFlags(OpenFlags::O_RDWR), prepared)
+                .expect("open O_RDWR triggers copy-up")
+        });
+
+        let enter_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !entered_read.load(Ordering::Acquire) {
+            if std::time::Instant::now() >= enter_deadline {
+                release_gate.store(true, Ordering::Release);
+                let _ = handle.join();
+                panic!("timed out waiting for copy-up worker to reach lower read_at");
+            }
+            std::thread::yield_now();
+        }
+
+        // While copy-up is blocked in lower `read_at`, unrelated mount create
+        // (which requires `topology::write()`) and lookup MUST succeed without stalling!
+        // Run on a helper thread with a bounded wait so a regression fails fast
+        // instead of deadlocking the test runner.
+        let other_done = Arc::new(AtomicBool::new(false));
+        let other_done_worker = other_done.clone();
+        let other_fs_worker = other_fs.clone();
+        let other_root_worker = other_root.clone();
+        let probe = std::thread::spawn(move || {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            let created = other_fs_worker
+                .create(
+                    &other_root_worker,
+                    "concurrent.txt",
+                    FileMode::regular(0o644),
+                    &ctx,
+                )
+                .expect("unrelated create while copy-up blocked");
+            assert_eq!(
+                other_fs_worker
+                    .lookup(&other_root_worker, "concurrent.txt")
+                    .expect("unrelated lookup")
+                    .ino(),
+                created.ino()
+            );
+            other_done_worker.store(true, Ordering::Release);
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !other_done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let completed_while_blocked = other_done.load(Ordering::Acquire);
+
+        release_gate.store(true, Ordering::Release);
+        let fd = handle.join().expect("copy-up thread");
+        probe.join().expect("unrelated mount probe thread");
+        drop(fd);
+        assert!(
+            completed_while_blocked,
+            "unrelated mount create stalled waiting for topology::write() during copy-up"
+        );
+
+        let mut verify = [0u8; 32];
+        let n = target.read_at(0, &mut verify).expect("read copied up");
+        assert_eq!(&verify[..n], b"gated-copy-up-payload");
+
+        // 2. Sparse lower file copy-up skips holes instead of materializing zero pages.
+        let sparse_lower = RamFs::try_new().expect("sparse lower");
+        let sl_root = sparse_lower.root_inode();
+        let sl_file = {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            sparse_lower
+                .create(&sl_root, "sparse.bin", FileMode::regular(0o644), &ctx)
+                .expect("create sparse")
+        };
+        const SPARSE_LEN: u64 = 128 * 1024;
+        assert_eq!(sl_file.write_at(0, b"HEAD").unwrap(), 4);
+        assert_eq!(sl_file.write_at(SPARSE_LEN - 4, b"TAIL").unwrap(), 4);
+        assert!(sl_file.stat().unwrap().blocks <= 16);
+
+        let su_fs = RamFs::try_new().expect("sparse upper");
+        let su_root = su_fs.root_inode();
+        let su_work = make_ramfs_dir(&su_fs, &su_root, "work");
+        let su_upper = make_ramfs_dir(&su_fs, &su_root, "upper");
+        let sparse_ovl = OverlayFs::try_new(
+            layers(&[OverlayLayer::standalone(sparse_lower, sl_root)]),
+            Some(OverlayLayer::standalone(su_fs.clone(), su_upper)),
+            Some(OverlayLayer::standalone(su_fs.clone(), su_work)),
+        )
+        .expect("mount sparse overlay");
+        let s_root = sparse_ovl.root_inode();
+        let s_node = sparse_ovl
+            .lookup(&s_root, "sparse.bin")
+            .expect("lookup sparse");
+        let s_prep = PreparedFileHandle::try_new()
+            .expect("prepared")
+            .bind_filesystem(sparse_ovl.clone());
+        let s_fd = s_node
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDWR), s_prep)
+            .expect("copy-up sparse");
+        drop(s_fd);
+
+        let st = s_node.stat().expect("stat copied sparse");
+        assert_eq!(st.size, SPARSE_LEN);
+        // Only the 2 populated 4 KiB pages (16 512B blocks) should be allocated,
+        // NOT all 32 pages (256 512B blocks).
+        assert!(
+            st.blocks <= 24,
+            "sparse copy-up materialized holes: got {} 512B blocks",
+            st.blocks
+        );
+        let mut head = [0u8; 4];
+        let mut mid = [0xAAu8; 4];
+        let mut tail = [0u8; 4];
+        assert_eq!(s_node.read_at(0, &mut head).unwrap(), 4);
+        assert_eq!(s_node.read_at(64 * 1024, &mut mid).unwrap(), 4);
+        assert_eq!(s_node.read_at(SPARSE_LEN - 4, &mut tail).unwrap(), 4);
+        assert_eq!(&head, b"HEAD");
+        assert_eq!(&mid, &[0, 0, 0, 0]);
+        assert_eq!(&tail, b"TAIL");
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying per-directory readdir generation)
+    fn overlay_unrelated_dir_mutation_does_not_rebuild_readdir_snapshot() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const COUNT: usize = 1000;
+        let lower_fs = RamFs::try_new().expect("lower");
+        let lower_root = lower_fs.root_inode();
+        let target_lower = make_ramfs_dir(&lower_fs, &lower_root, "target");
+        let _other_lower = make_ramfs_dir(&lower_fs, &lower_root, "other");
+        make_ramfs_file(&lower_fs, &lower_root, "seed", b"x");
+        let seed = lower_fs.lookup(&lower_root, "seed").expect("lookup seed");
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            for i in 0..COUNT {
+                let name = alloc::format!("f-{:04}", i);
+                lower_fs.link(&target_lower, &name, &seed, &ctx).unwrap();
+            }
+        }
+
+        let upper_fs = RamFs::try_new().expect("upper");
+        let upper_root = upper_fs.root_inode();
+        let work_dir = make_ramfs_dir(&upper_fs, &upper_root, "work");
+        let upper_dir = make_ramfs_dir(&upper_fs, &upper_root, "upper");
+        let ovl = OverlayFs::try_new(
+            layers(&[OverlayLayer::standalone(lower_fs, lower_root)]),
+            Some(OverlayLayer::standalone(upper_fs.clone(), upper_dir)),
+            Some(OverlayLayer::standalone(upper_fs.clone(), work_dir)),
+        )
+        .expect("mount overlay");
+
+        let root = ovl.root_inode();
+        let target = ovl.lookup(&root, "target").expect("lookup target");
+        let other = ovl.lookup(&root, "other").expect("lookup other");
+        ovl.merged_readdir_scans.store(0, Ordering::Relaxed);
+
+        let mut seen = 0usize;
+        let mut off = 0usize;
+        let mut step = 0usize;
+        while let Some((next, ent)) = target.readdir(off).expect("readdir target") {
+            if ent.name != "." && ent.name != ".." {
+                seen += 1;
+                // Mutate an unrelated directory periodically during the scan.
+                if step % 25 == 0 {
+                    let topo = crate::topology::write();
+                    let ctx = topo.setup(0, 0);
+                    let tmp = alloc::format!("churn-{step}");
+                    let f = ovl
+                        .create(&other, &tmp, FileMode::regular(0o644), &ctx)
+                        .expect("create in other");
+                    let ino = f.ino();
+                    drop(f);
+                    ovl.unlink(&other, &tmp, ino, Some(false), &ctx)
+                        .expect("unlink in other");
+                }
+                step += 1;
+            }
+            off = next;
+        }
+        assert_eq!(seen, COUNT);
+        assert_eq!(
+            ovl.merged_readdir_scans.load(Ordering::Relaxed),
+            1,
+            "unrelated directory mutations must not invalidate target's readdir snapshot"
+        );
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying overlay delete-while-iterating)
+    fn overlay_open_dir_getdents_delete_while_iterating_1000_files_allows_rmdir() {
+        extern crate std;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const COUNT: usize = 1000;
+        let lower_fs = RamFs::try_new().expect("lower");
+        let lower_root = lower_fs.root_inode();
+        let _empty = make_ramfs_dir(&lower_fs, &lower_root, "empty_lower");
+
+        let upper_fs = RamFs::try_new().expect("upper");
+        let upper_root = upper_fs.root_inode();
+        let work_dir = make_ramfs_dir(&upper_fs, &upper_root, "work");
+        let upper_dir = make_ramfs_dir(&upper_fs, &upper_root, "upper");
+        let ovl = OverlayFs::try_new(
+            layers(&[OverlayLayer::standalone(lower_fs, lower_root)]),
+            Some(OverlayLayer::standalone(upper_fs.clone(), upper_dir)),
+            Some(OverlayLayer::standalone(upper_fs.clone(), work_dir)),
+        )
+        .expect("mount overlay");
+
+        let root = ovl.root_inode();
+        let (dir, seed) = {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            let dir = ovl
+                .create(&root, "work", FileMode::directory(0o755), &ctx)
+                .expect("mkdir work");
+            let seed = ovl
+                .create(&root, "seed", FileMode::regular(0o644), &ctx)
+                .expect("create seed");
+            for i in 0..COUNT {
+                let name = alloc::format!("item-{:04}", i);
+                ovl.link(&dir, &name, &seed, &ctx).expect("link item");
+            }
+            (dir, seed)
+        };
+        let dir_ino = dir.ino();
+
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepared")
+            .bind_filesystem(ovl.clone());
+        let fd = dir
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepared)
+            .expect("open overlay dir");
+        let fh = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("FileHandle");
+        let open_dir = fh.inode();
+        assert!(open_dir.supports_dirent64_batch());
+
+        ovl.merged_readdir_scans.store(0, Ordering::Relaxed);
+        let mut removed = std::collections::BTreeSet::new();
+        let mut offset = 0usize;
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+        let mut batches = 0usize;
+        loop {
+            let (written, next_off) = open_dir
+                .readdir_dirent64_batch(offset, &mut buf)
+                .unwrap()
+                .unwrap();
+            if written == 0 {
+                break;
+            }
+            batches += 1;
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), written) };
+            let mut cursor = 0usize;
+            let mut to_unlink = Vec::new();
+            while cursor < written {
+                let ino = u64::from_ne_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                let reclen = u16::from_ne_bytes(bytes[cursor + 16..cursor + 18].try_into().unwrap())
+                    as usize;
+                let name_area = &bytes[cursor + 19..cursor + reclen];
+                let nul_pos = name_area.iter().position(|&b| b == 0).unwrap();
+                let name = core::str::from_utf8(&name_area[..nul_pos]).unwrap();
+                if name != "." && name != ".." {
+                    assert!(
+                        removed.insert(alloc::string::String::from(name)),
+                        "duplicate overlay entry returned: {}",
+                        name
+                    );
+                    to_unlink.push((alloc::string::String::from(name), ino));
+                }
+                cursor += reclen;
+            }
+            {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                for (name, ino) in to_unlink {
+                    ovl.unlink(&dir, &name, ino, Some(false), &ctx)
+                        .expect("unlink item");
+                }
+            }
+            offset = next_off;
+        }
+        assert!(batches > 1);
+        assert_eq!(removed.len(), COUNT);
+        assert_eq!(
+            ovl.merged_readdir_scans.load(Ordering::Relaxed),
+            1,
+            "open directory description must build merged snapshot once"
+        );
+
+        drop(fd);
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            ovl.unlink(&root, "work", dir_ino, Some(true), &ctx)
+                .expect("rmdir after overlay delete-while-iterating must succeed");
+        }
+        drop((seed, dir, root, ovl));
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn test_overlayfs_round3_metacopy_rollback_ownership_and_setattr_preservation() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let lower = crate::ramfs::RamFs::try_new().expect("lower ramfs");
+        let upper = crate::ramfs::RamFs::try_new().expect("upper ramfs");
+        let (upper_root, work_root) = {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            let lroot = lower.root_inode();
+            let lf = lower
+                .create(&lroot, "f", FileMode::regular(0o644), &ctx)
+                .expect("lower f");
+            let payload = alloc::vec![0x5Au8; 8192];
+            assert_eq!(lf.write_at(0, &payload), Ok(8192));
+            let uroot = upper.root_inode();
+            let udir = upper
+                .create(&uroot, "upper", FileMode::directory(0o755), &ctx)
+                .expect("upperdir");
+            let wdir = upper
+                .create(&uroot, "work", FileMode::directory(0o755), &ctx)
+                .expect("workdir");
+            (udir, wdir)
+        };
+        let cfg = OverlayConfig {
+            redirect_dir: RedirectDirMode::On,
+            metacopy: true,
+            userxattr: false,
+        };
+        let ovl = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(lower.clone(), lower.root_inode())]),
+            Some(OverlayLayer::standalone(upper.clone(), upper_root)),
+            Some(OverlayLayer::standalone(upper.clone(), work_root)),
+            cfg,
+        )
+        .expect("mount overlay with metacopy");
+        let root = ovl.root_inode();
+        let file = ovl.lookup(&root, "f").expect("lookup f");
+        let ovl_node = file
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("OverlayInode");
+
+        // Trigger metadata-only copy-up (metacopy=true) with setuid bit via chmod:
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            let attr = SetAttr {
+                mode: Some(0o4755),
+                uid: None,
+                gid: None,
+                atime: None,
+                mtime: None,
+                clear_setid: false,
+            };
+            file.setattr(&attr, &ctx).expect("metacopy setattr");
+        }
+        assert!(ovl_node.inner.read().metacopy);
+        let cur_upper = ovl_node.inner.read().upper.clone().expect("upper inode");
+
+        // 1. [B4-M2 / A4-m1] Locked `finalize_metacopy_from_staged` MUST reject
+        //    premature EOF on a private staged file and keep metacopy intact.
+        struct PrematureEofStaged {
+            inner: Arc<dyn Inode>,
+        }
+        impl Inode for PrematureEofStaged {
+            fn ino(&self) -> u64 {
+                self.inner.ino()
+            }
+            fn fs_id(&self) -> u64 {
+                self.inner.fs_id()
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                self.inner.stat()
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Arc::clone(&self.inner).open(flags, prepared)
+            }
+            fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+                Ok(0) // Inject premature EOF before staged_size!
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            let work_layer = ovl.work_layer().expect("work layer");
+            let staged_real = work_layer
+                .fs
+                .create(&work_layer.root, "eof_tmp", FileMode::regular(0o600), &ctx)
+                .expect("staged");
+            assert_eq!(staged_real.write_at(0, &[0xAB; 4096]), Ok(4096));
+            // lint-fallible: BOUNDED(test-only fixture)
+            let bad_staged: Arc<dyn Inode> = Arc::new(PrematureEofStaged { inner: staged_real });
+            assert_eq!(
+                ovl.finalize_metacopy_from_staged(
+                    ovl_node,
+                    &cur_upper,
+                    &bad_staged,
+                    "eof_tmp",
+                    &ctx
+                )
+                .err(),
+                Some(FsError::Io),
+                "locked metacopy finalization must reject premature EOF"
+            );
+            assert!(
+                ovl_node.inner.read().metacopy,
+                "failed locked finalization must preserve metacopy"
+            );
+        }
+
+        // 2. [A4-M2 / B4-M1 / C4-M8 / C4-m3] Real unlocked promotion rollback +
+        //    concurrent `chown(clear_setid=true)` + `utimensat(mtime=T_user)`:
+        //    Inject failure mid-`finalize_metacopy_from_staged_unlocked` after a
+        //    concurrent `chown(clear_setid=true)` and `utimensat(mtime=T_user)`
+        //    run on the live `OverlayInode`; verify BOTH survive rollback `truncate(0)`!
+        let user_mtime = crate::TimeSpec {
+            sec: 1_700_000_123,
+            nsec: 456_789_000,
+        };
+        struct HookedStaged {
+            inner: Arc<dyn Inode>,
+            on_read: Mutex<Option<alloc::boxed::Box<dyn FnMut() -> Result<usize, FsError> + Send>>>,
+        }
+        impl Inode for HookedStaged {
+            fn ino(&self) -> u64 {
+                self.inner.ino()
+            }
+            fn fs_id(&self) -> u64 {
+                self.inner.fs_id()
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                self.inner.stat()
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Arc::clone(&self.inner).open(flags, prepared)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+                if let Some(ref mut cb) = *self.on_read.lock() {
+                    return cb();
+                }
+                self.inner.read_at(offset, buf)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+        {
+            let staged_real = {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                let work_layer = ovl.work_layer().expect("work layer");
+                let s = work_layer
+                    .fs
+                    .create(&work_layer.root, "rb_meta", FileMode::regular(0o600), &ctx)
+                    .expect("staged rb_meta");
+                assert_eq!(s.write_at(0, &[0xCC; 4096]), Ok(4096));
+                s
+            };
+            let file_cb = Arc::clone(&file);
+            let ovl_cb = Arc::clone(&ovl);
+            // lint-fallible: BOUNDED(test-only fixture)
+            let hooked: Arc<dyn Inode> = Arc::new(HookedStaged {
+                inner: staged_real,
+                on_read: Mutex::new(Some(alloc::boxed::Box::new(move || {
+                    let node_cb = file_cb.as_any().downcast_ref::<OverlayInode>().unwrap();
+                    let topo = crate::topology::write();
+                    let ctx = topo.setup(0, 0);
+                    // Competing non-truncate copy-up MUST see active shared promotion -> Again:
+                    assert_eq!(
+                        ovl_cb.copy_up_data_with_context(node_cb, false, &ctx).err(),
+                        Some(FsError::Again)
+                    );
+                    // Concurrent `chown(clear_setid=true)` (no explicit mode) + `utimensat(mtime)`:
+                    let attr = SetAttr {
+                        mode: None,
+                        uid: Some(1000),
+                        gid: None,
+                        atime: None,
+                        mtime: Some(user_mtime),
+                        clear_setid: true,
+                    };
+                    file_cb.setattr(&attr, &ctx).expect("concurrent setattr");
+                    Err(FsError::Io) // Force production rollback path!
+                }))),
+            });
+            assert_eq!(
+                ovl.finalize_metacopy_from_staged_unlocked(
+                    ovl_node, &cur_upper, &hooked, "rb_meta", 0, 0
+                )
+                .err(),
+                Some(FsError::Io)
+            );
+            let st_after = cur_upper.stat().expect("stat after rollback");
+            assert_eq!(
+                st_after.mode.perm & 0o6000,
+                0,
+                "rollback must NOT reinstate setuid/setgid cleared by concurrent chown(clear_setid=true)"
+            );
+            assert_eq!(st_after.uid, 1000, "rollback must preserve concurrent uid");
+            assert_eq!(
+                (st_after.mtime.sec, st_after.mtime.nsec),
+                (user_mtime.sec, user_mtime.nsec),
+                "rollback truncate(0) must preserve concurrent explicit mtime"
+            );
+            assert!(ovl_node.inner.read().metacopy);
+        }
+
+        // 3. [A4-M1 / C4-m3] Real unlocked promotion rollback ownership under
+        //    competing `truncate(0)` + new write: inject failure AFTER competing
+        //    `truncate(0)` + write commits, execute real production rollback, and
+        //    verify competing writer's `FRESH_DATA` is NOT truncated!
+        {
+            let staged_real = {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                let work_layer = ovl.work_layer().expect("work layer");
+                let s = work_layer
+                    .fs
+                    .create(&work_layer.root, "rb_trunc", FileMode::regular(0o600), &ctx)
+                    .expect("staged rb_trunc");
+                assert_eq!(s.write_at(0, &[0xDD; 4096]), Ok(4096));
+                s
+            };
+            let file_cb = Arc::clone(&file);
+            // lint-fallible: BOUNDED(test-only fixture)
+            let hooked: Arc<dyn Inode> = Arc::new(HookedStaged {
+                inner: staged_real,
+                on_read: Mutex::new(Some(alloc::boxed::Box::new(move || {
+                    // Competing truncate(0) + write commits while unlocked promotion is active:
+                    file_cb.truncate(0).expect("competing truncate(0)");
+                    assert_eq!(file_cb.write_at(0, b"FRESH_DATA"), Ok(10));
+                    Err(FsError::Io) // Trigger production rollback in superseded promoter!
+                }))),
+            });
+            assert_eq!(
+                ovl.finalize_metacopy_from_staged_unlocked(
+                    ovl_node, &cur_upper, &hooked, "rb_trunc", 0, 0
+                )
+                .err(),
+                Some(FsError::Io)
+            );
+            assert!(!ovl_node.inner.read().metacopy);
+            let mut readback = [0u8; 10];
+            assert_eq!(file.read_at(0, &mut readback), Ok(10));
+            assert_eq!(
+                &readback, b"FRESH_DATA",
+                "superseded promotion rollback must NEVER truncate competing writer's committed data"
+            );
+        }
+
+        // 4. [A5-M8 / B5-M5 / B5-M6] Concurrent final unlink during active unlocked
+        //    metacopy promotion MUST release `metacopy_promos` (no leaked map entry),
+        //    AND unlocked sparse promotion MUST reject a shrunk staged inode on
+        //    `SEEK_DATA -> Err(NoDevice)` instead of publishing zero-filled holes!
+        {
+            // Create a fresh lower+metacopy file `unlink_me` to test concurrent unlink + shrink:
+            let lower_u = {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                let l = lower
+                    .create(
+                        &lower.root_inode(),
+                        "unlink_me",
+                        FileMode::regular(0o644),
+                        &ctx,
+                    )
+                    .expect("lower unlink_me");
+                assert_eq!(l.write_at(0, &[0x55; 4096]), Ok(4096));
+                l
+            };
+            drop(lower_u);
+            let ovl_u = ovl
+                .lookup(&ovl.root_inode(), "unlink_me")
+                .expect("lookup unlink_me");
+            {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                ovl_u
+                    .setattr(
+                        &SetAttr {
+                            mode: Some(0o600),
+                            uid: None,
+                            gid: None,
+                            atime: None,
+                            mtime: None,
+                            clear_setid: false,
+                        },
+                        &ctx,
+                    )
+                    .expect("metacopy copy-up unlink_me");
+            }
+            let ovl_u_node = ovl_u
+                .as_any()
+                .downcast_ref::<OverlayInode>()
+                .expect("overlay inode");
+            let cur_upper_u = ovl_u_node
+                .inner
+                .read()
+                .upper
+                .clone()
+                .expect("upper unlink_me");
+            assert!(ovl_u_node.inner.read().metacopy);
+
+            // 4a. [B5-M6] Unlocked sparse promotion rejects shrunk staged inode on SEEK_DATA -> NoDevice:
+            struct ShrinkingSeekStaged {
+                inner: Arc<dyn Inode>,
+            }
+            impl Inode for ShrinkingSeekStaged {
+                fn ino(&self) -> u64 {
+                    self.inner.ino()
+                }
+                fn fs_id(&self) -> u64 {
+                    self.inner.fs_id()
+                }
+                fn stat(&self) -> Result<Stat, FsError> {
+                    self.inner.stat()
+                }
+                fn open(
+                    self: Arc<Self>,
+                    flags: OpenFlags,
+                    prepared: PreparedFileHandle,
+                ) -> Result<FileDescriptor, FsError> {
+                    Arc::clone(&self.inner).open(flags, prepared)
+                }
+                fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize, FsError> {
+                    self.inner.read_at(o, b)
+                }
+                fn write_at(&self, o: u64, b: &[u8]) -> Result<usize, FsError> {
+                    self.inner.write_at(o, b)
+                }
+                fn seek_data(&self, _off: u64) -> Result<u64, FsError> {
+                    // Simulate staged file shrinking right before SEEK_DATA returns ENXIO:
+                    let _ = self.inner.truncate(0);
+                    Err(FsError::NoDevice)
+                }
+                fn as_any(&self) -> &dyn core::any::Any {
+                    self
+                }
+                fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                    self
+                }
+            }
+            let staged_shrink = {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                let work_layer = ovl.work_layer().expect("work layer");
+                let s = work_layer
+                    .fs
+                    .create(
+                        &work_layer.root,
+                        "rb_shrink",
+                        FileMode::regular(0o600),
+                        &ctx,
+                    )
+                    .expect("staged rb_shrink");
+                assert_eq!(s.write_at(0, &[0xCC; 4096]), Ok(4096));
+                s
+            };
+            // lint-fallible: BOUNDED(test-only fixture)
+            let hooked_shrink: Arc<dyn Inode> = Arc::new(ShrinkingSeekStaged {
+                inner: staged_shrink,
+            });
+            assert_eq!(
+                ovl.finalize_metacopy_from_staged_unlocked(
+                    ovl_u_node,
+                    &cur_upper_u,
+                    &hooked_shrink,
+                    "rb_shrink",
+                    0,
+                    0,
+                )
+                .err(),
+                Some(FsError::Io),
+                "unlocked sparse promotion must reject shrunk staged inode instead of publishing holes"
+            );
+            assert!(ovl_u_node.inner.read().metacopy);
+            assert!(
+                ovl.metacopy_promos.lock().is_empty(),
+                "failed promotion must release metacopy_promos entry"
+            );
+
+            // 4b. [A5-M8 / B5-M5] Concurrent final unlink clearing metacopy xattr mid-promotion
+            //     must NOT leak `metacopy_promos`!
+            let staged_unlink = {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                let work_layer = ovl.work_layer().expect("work layer");
+                let s = work_layer
+                    .fs
+                    .create(
+                        &work_layer.root,
+                        "rb_unlink",
+                        FileMode::regular(0o600),
+                        &ctx,
+                    )
+                    .expect("staged rb_unlink");
+                assert_eq!(s.write_at(0, &[0xEE; 4096]), Ok(4096));
+                s
+            };
+            let ovl_cb = Arc::clone(&ovl);
+            let target_ino = ovl_u.ino();
+            // lint-fallible: BOUNDED(test-only fixture)
+            let hooked_unlink: Arc<dyn Inode> = Arc::new(HookedStaged {
+                inner: staged_unlink,
+                on_read: Mutex::new(Some(alloc::boxed::Box::new(move || {
+                    // Concurrent final unlink removes upper link and clears metacopy xattr:
+                    let topo = crate::topology::write();
+                    let ctx = topo.setup(0, 0);
+                    ovl_cb
+                        .unlink(
+                            &ovl_cb.root_inode(),
+                            "unlink_me",
+                            target_ino,
+                            Some(false),
+                            &ctx,
+                        )
+                        .expect("concurrent unlink");
+                    Err(FsError::Io)
+                }))),
+            });
+            assert_eq!(
+                ovl.finalize_metacopy_from_staged_unlocked(
+                    ovl_u_node,
+                    &cur_upper_u,
+                    &hooked_unlink,
+                    "rb_unlink",
+                    0,
+                    0,
+                )
+                .err(),
+                Some(FsError::Io)
+            );
+            assert!(
+                ovl.metacopy_promos.lock().is_empty(),
+                "concurrent final unlink during promotion must leave metacopy_promos empty"
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_throttled_copyup_defers_zero_meta_and_fast_link_abs_fallback() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct DiskBackedInode {
+            inner: Arc<dyn Inode>,
+            fs_id: u64,
+        }
+
+        impl Inode for DiskBackedInode {
+            fn ino(&self) -> u64 {
+                self.inner.ino()
+            }
+            fn fs_id(&self) -> u64 {
+                self.fs_id
+            }
+            fn is_file(&self) -> bool {
+                self.inner.is_file()
+            }
+            fn is_dir(&self) -> bool {
+                self.inner.is_dir()
+            }
+            fn is_disk_backed(&self) -> bool {
+                true
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                let mut st = self.inner.stat()?;
+                st.dev = self.fs_id;
+                Ok(st)
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                let inode: Arc<dyn Inode> = self;
+                Ok(prepared.finalize(inode, flags, true))
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+                self.inner.write_at(offset, data)
+            }
+            fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+                self.inner.readdir(offset)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        struct DiskBackedFs {
+            inner: Arc<RamFs>,
+            fs_id: u64,
+        }
+
+        impl FileSystem for DiskBackedFs {
+            fn fs_id(&self) -> u64 {
+                self.fs_id
+            }
+            fn fs_type(&self) -> &'static str {
+                "disk_lower"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                // lint-fallible: BOUNDED(test-only fixture)
+                Arc::new(DiskBackedInode {
+                    inner: self.inner.root_inode(),
+                    fs_id: self.fs_id,
+                })
+            }
+            fn lookup(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                let inner_parent = parent
+                    .as_any()
+                    .downcast_ref::<DiskBackedInode>()
+                    .map(|p| Arc::clone(&p.inner))
+                    .ok_or(FsError::Invalid)?;
+                let child = self.inner.lookup(&inner_parent, name)?;
+                // lint-fallible: BOUNDED(test-only fixture)
+                Ok(Arc::new(DiskBackedInode {
+                    inner: child,
+                    fs_id: self.fs_id,
+                }))
+            }
+            fn create(
+                &self,
+                _parent: &Arc<dyn Inode>,
+                _name: &str,
+                _mode: FileMode,
+                _ctx: &MutationContext<'_>,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::ReadOnly)
+            }
+            fn unlink(
+                &self,
+                _parent: &Arc<dyn Inode>,
+                _name: &str,
+                _expected_ino: u64,
+                _must_be_dir: Option<bool>,
+                _ctx: &MutationContext<'_>,
+            ) -> Result<(), FsError> {
+                Err(FsError::ReadOnly)
+            }
+            fn statfs(&self) -> Result<FsStat, FsError> {
+                self.inner.statfs()
+            }
+        }
+
+        // 1. Stacked-lower metacopy: 0-byte `lower0:/hardened.bin` (metacopy, redirect="/orig.bin")
+        //    pointing to non-empty disk-backed `lower1:/orig.bin`.
+        let lower0 = RamFs::try_new().expect("lower0");
+        let lower1_raw = RamFs::try_new().expect("lower1_raw");
+        let payload = b"disk-backed-lower1-payload";
+        make_ramfs_file(&lower1_raw, &lower1_raw.root_inode(), "orig.bin", payload);
+        make_ramfs_file(&lower0, &lower0.root_inode(), "hardened.bin", b"");
+        let l0_meta = lower0
+            .lookup(&lower0.root_inode(), "hardened.bin")
+            .expect("l0 meta");
+        let cfg = OverlayConfig {
+            redirect_dir: RedirectDirMode::On,
+            metacopy: true,
+            userxattr: false,
+        };
+        mark_file_metacopy_cfg(&cfg, &(lower0.clone() as Arc<dyn FileSystem>), &l0_meta)
+            .expect("mark l0 metacopy");
+        set_redirect_xattr_cfg(
+            &cfg,
+            &(lower0.clone() as Arc<dyn FileSystem>),
+            &l0_meta,
+            "/orig.bin",
+        )
+        .expect("set l0 redirect");
+
+        let lower1_fs_id = lower1_raw.fs_id();
+        // lint-fallible: BOUNDED(test-only fixture)
+        let lower1: Arc<dyn FileSystem> = Arc::new(DiskBackedFs {
+            inner: lower1_raw,
+            fs_id: lower1_fs_id,
+        });
+        let upper = RamFs::try_new().expect("upper");
+        let upper_dir = make_ramfs_dir(&upper, &upper.root_inode(), "upper");
+        let work_dir = make_ramfs_dir(&upper, &upper.root_inode(), "work");
+        let ovl = OverlayFs::try_new_with_config(
+            layers(&[
+                OverlayLayer::standalone(lower0.clone(), lower0.root_inode()),
+                OverlayLayer::standalone(Arc::clone(&lower1), lower1.root_inode()),
+            ]),
+            Some(OverlayLayer::standalone(upper.clone(), upper_dir)),
+            Some(OverlayLayer::standalone(upper.clone(), work_dir)),
+            cfg,
+        )
+        .expect("overlayfs stacked disk lower");
+
+        // Even though `lower0:/hardened.bin` has `stat().size == 0`, locked
+        // `copy_up_full_with_context` must defer with `FsError::Again` so no
+        // disk-backed I/O lease runs under `topology::write()`.
+        let hardened = ovl
+            .lookup(&ovl.root_inode(), "hardened.bin")
+            .expect("lookup hardened.bin");
+        let hardened_node = hardened
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("OverlayInode");
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            assert_eq!(
+                ovl.copy_up_full_with_context(hardened_node, &ctx).err(),
+                Some(FsError::Again),
+                "0-byte stacked metacopy over disk-backed lower must defer copy-up out of topology::write()"
+            );
+        }
+        assert!(
+            hardened
+                .prepare_io_copy_up_unlocked(true)
+                .expect("unlocked copy-up for stacked metacopy"),
+            "unlocked copy-up must promote stacked metacopy file"
+        );
+        let mut buf = [0u8; 64];
+        let n = hardened.read_at(0, &mut buf).expect("read promoted");
+        assert_eq!(&buf[..n], payload);
+        assert!(
+            hardened
+                .prepare_io_copy_up_unlocked(true)
+                .expect("concurrently already-promoted inode must return retryable Ok(true)"),
+            "already-promoted upper inode must return Ok(true) so racing link/rename/setattr retries instead of leaking EAGAIN"
+        );
+
+        // 2. Metacopy upper over disk-backed lower must also defer `copy_up_data_with_context`
+        //    AND `finalize_metacopy_from_staged` (when staged/upper is disk-backed) out of
+        //    `topology::write()` regardless of initial size.
+        let orig_ovl = ovl
+            .lookup(&ovl.root_inode(), "orig.bin")
+            .expect("lookup orig.bin");
+        let orig_node = orig_ovl
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("orig OverlayInode");
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            // `setattr` creates a 0-byte upper metacopy first.
+            orig_ovl
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o600),
+                        ..Default::default()
+                    },
+                    &ctx,
+                )
+                .expect("metacopy setattr");
+            assert!(orig_node.inner.read().metacopy);
+            assert_eq!(
+                ovl.copy_up_data_with_context(orig_node, false, &ctx).err(),
+                Some(FsError::Again),
+                "metacopy data promotion over disk-backed lower must defer out of topology::write()"
+            );
+            let cur_upper = orig_node
+                .inner
+                .read()
+                .upper
+                .clone()
+                .expect("metacopy upper");
+            let work_layer = ovl.work_layer().expect("work layer");
+            let raw_staged = work_layer
+                .fs
+                .create(
+                    &work_layer.root,
+                    "disk_staged",
+                    FileMode::regular(0o600),
+                    &ctx,
+                )
+                .expect("create raw staged");
+            assert_eq!(raw_staged.write_at(0, payload), Ok(payload.len()));
+            // lint-fallible: BOUNDED(test-only fixture)
+            let disk_staged: Arc<dyn Inode> = Arc::new(DiskBackedInode {
+                inner: raw_staged,
+                fs_id: work_layer.fs.fs_id(),
+            });
+            assert_eq!(
+                ovl.finalize_metacopy_from_staged(
+                    orig_node,
+                    &cur_upper,
+                    &disk_staged,
+                    "disk_staged",
+                    &ctx,
+                )
+                .err(),
+                Some(FsError::Again),
+                "disk-backed staged metacopy finalization must defer to unlocked helper"
+            );
+            let _ = work_layer.fs.unlink(
+                &work_layer.root,
+                "disk_staged",
+                disk_staged.ino(),
+                Some(false),
+                &ctx,
+            );
+        }
+
+        // 3. `Vfs::fast_link_abs` must translate overlayfs copy-up `FsError::Again`
+        //    into `Ok(None)` fallback instead of returning `EAGAIN` to userspace.
+        let upper2 = RamFs::try_new().expect("upper2");
+        let upper2_dir = make_ramfs_dir(&upper2, &upper2.root_inode(), "upper");
+        let work2_dir = make_ramfs_dir(&upper2, &upper2.root_inode(), "work");
+        let ovl2 = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(
+                Arc::clone(&lower1),
+                lower1.root_inode(),
+            )]),
+            Some(OverlayLayer::standalone(upper2.clone(), upper2_dir)),
+            Some(OverlayLayer::standalone(upper2.clone(), work2_dir)),
+            OverlayConfig::default(),
+        )
+        .expect("overlayfs for fast_link_abs");
+        let root_ramfs = RamFs::try_new().expect("root ramfs");
+        let _ = make_ramfs_dir(&root_ramfs, &root_ramfs.root_inode(), "ovl");
+        let vfs = crate::manager::Vfs::new();
+        vfs.mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/", root_ramfs)
+            .expect("mount root");
+        vfs.mount_in_namespace(
+            &kernel_core::ROOT_MNT_NAMESPACE,
+            "/ovl",
+            Arc::clone(&ovl2) as Arc<dyn FileSystem>,
+        )
+        .expect("mount /ovl");
+        lsm::init();
+        let seq = kernel_core::process::syscall_slow_event_seq();
+        assert_eq!(
+            vfs.fast_link_abs("/ovl/orig.bin", "/ovl/orig_link.bin", false, 0, 0, seq),
+            Ok(None),
+            "fast_link_abs must return Ok(None) fallback when overlayfs defers copy-up with Again"
+        );
+        let root_dir = vfs.test_root_dir_handle().expect("root dir handle");
+        let proc_name = kernel_core::process::ProcessNameSnapshot::from_parts("ovl-link-test", "");
+        let proc_arc =
+            kernel_core::process::Process::try_new_pcb(0, 1, proc_name, 120).expect("test pcb");
+        let pid = {
+            let mut table = kernel_core::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).expect("pid 0 slot");
+            }
+            let slot = table.len();
+            table
+                .try_push(Some(Arc::clone(&proc_arc)))
+                .expect("test pid slot");
+            {
+                let mut pcb = proc_arc.lock();
+                pcb.pid = slot;
+                pcb.tgid = slot;
+                pcb.state = kernel_core::process::ProcessState::Running;
+                let _ = pcb.fs.replace(kernel_core::fs_context::FsContextState {
+                    root: Some(Arc::clone(&root_dir)),
+                    cwd: Some(root_dir),
+                    chrooted: false,
+                    generation: 1,
+                });
+                pcb.shared_credentials().hosted_mutate_credentials(|c| {
+                    c.uid = 0;
+                    c.euid = 0;
+                    c.suid = 0;
+                    c.fsuid = 0;
+                    c.gid = 0;
+                    c.egid = 0;
+                    c.sgid = 0;
+                    c.fsgid = 0;
+                });
+            }
+            slot
+        };
+        let prev_pid = kernel_core::process::current_pid();
+        kernel_core::process::set_current_pid(Some(pid));
+        struct ProcCleanup(usize, Option<usize>);
+        impl Drop for ProcCleanup {
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(self.1);
+                let mut table = kernel_core::process::PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+            }
+        }
+        let _proc_cleanup = ProcCleanup(pid, prev_pid);
+
+        vfs.link_at(
+            -100,
+            "/ovl/orig.bin",
+            -100,
+            "/ovl/orig_link.bin",
+            false,
+            false,
+        )
+        .expect("link_at slow path must complete unlocked copy-up and hardlink");
+        let linked = ovl2
+            .lookup(&ovl2.root_inode(), "orig_link.bin")
+            .expect("lookup linked");
+        let n2 = linked.read_at(0, &mut buf).expect("read linked");
+        assert_eq!(&buf[..n2], payload);
     }
 }

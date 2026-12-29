@@ -51,10 +51,11 @@ use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
-use spin::{Lazy, RwLock};
+use spin::{Lazy, Mutex, RwLock};
 
 use crate::mount_namespace::namespace_accounting::{
-    NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError, NamespaceCreateStage,
+    NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
+    NamespaceCreateStage, NamespaceKind,
 };
 use crate::{FileDescriptor, FileOps, SyscallError, VfsStat};
 
@@ -373,6 +374,47 @@ impl MountIdmap {
 // User Namespace
 // ============================================================================
 
+/// Separately admitted, strong-reference-only liveness token shared between a
+/// non-initial `UserNamespace` and its keys.
+///
+/// Neither `UserNamespace` nor `UserNsKeyringLiveness` ever creates `Weak`
+/// handles, so `UserNamespace`'s `ArcInner` and `_arc_heap_charge` drop
+/// together immediately when its last strong reference disappears, while
+/// `UserNsKeyringLiveness`'s own `_arc_heap_charge` remains committed for the
+/// entire lifetime of its allocation until the last key reference drops.
+pub(crate) struct UserNsKeyringLiveness {
+    destroyed: AtomicBool,
+    _arc_heap_charge: Option<HeapCharge>,
+}
+
+impl UserNsKeyringLiveness {
+    fn try_new() -> Result<Arc<Self>, UserNsError> {
+        let arc_bytes = arc_charge_bytes::<Self>().map_err(|_| UserNsError::OutOfMemory)?;
+        let reservation = try_reserve_heap(HeapClass::CoreProcess, arc_bytes)
+            .map_err(|_| UserNsError::OutOfMemory)?;
+        let mut token = Arc::try_new(Self {
+            destroyed: AtomicBool::new(false),
+            _arc_heap_charge: None,
+        })
+        .map_err(|_| UserNsError::OutOfMemory)?;
+        let charge = reservation.commit().map_err(|_| UserNsError::OutOfMemory)?;
+        Arc::get_mut(&mut token)
+            .expect("fresh UserNsKeyringLiveness Arc must be unique")
+            ._arc_heap_charge = Some(charge);
+        Ok(token)
+    }
+
+    #[inline]
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_destroyed(&self) {
+        self.destroyed.store(true, Ordering::Release);
+    }
+}
+
 /// A user namespace providing UID/GID isolation with mapping tables.
 ///
 /// User namespaces allow processes to have different privilege levels
@@ -417,6 +459,27 @@ pub struct UserNamespace {
     owner_parent_uid: Option<u32>,
     owner_parent_gid: Option<u32>,
 
+    /// Creator's canonical host **real UID** (`ruid`) at `CLONE_NEWUSER` /
+    /// `unshare(CLONE_NEWUSER)` time for hierarchical `RLIMIT_NPROC`
+    /// creator-chain accounting (`#450`). Separated deliberately from
+    /// `owner_parent_uid` / S7 namespace quotas (which use effective UID) so a
+    /// process with `ruid != euid` cannot bypass `(parent_ns, ruid)` ceilings
+    /// via `clone(CLONE_NEWUSER)` and `unshare(CLONE_NEWUSER)` never shifts
+    /// real-UID NPROC charges onto a different parent UID without `setuid`.
+    /// `None` for the root user namespace and synthetic ownerless test fixtures.
+    creator_host_ruid: Option<u32>,
+
+    /// Creator's enforced `RLIMIT_NPROC` ceiling at namespace creation time
+    /// (Linux `enforced_nproc_rlimit()`): `u64::MAX` (`RLIM_INFINITY`) ONLY for
+    /// canonical host real UID 0 in the root user namespace (and synthetic
+    /// ownerless fixtures); otherwise the creator's soft `RLIMIT_NPROC`.
+    parent_nproc_limit: u64,
+
+    /// Lazily initialized, separately admitted liveness token shared with keys
+    /// created in this non-initial namespace so deferred namespace retirement
+    /// never keeps `UserNamespace` or any uncharged `ArcInner` alive.
+    keyring_liveness: Mutex<Option<Arc<UserNsKeyringLiveness>>>,
+
     _count_permit: Option<NamespaceCountPermit>,
 
     /// Exact heap charge for the namespace Arc allocation.
@@ -454,6 +517,9 @@ impl UserNamespace {
             setgroups_denied: AtomicBool::new(false),
             owner_parent_uid: None,
             owner_parent_gid: None,
+            creator_host_ruid: None,
+            parent_nproc_limit: u64::MAX,
+            keyring_liveness: Mutex::new(None),
             _count_permit: None,
             _arc_heap_charge: None,
         }
@@ -474,10 +540,19 @@ impl UserNamespace {
     /// * `MaxDepthExceeded` - Maximum nesting depth reached
     /// * `MaxNamespaces` - System-wide namespace limit reached
     pub fn new_child(parent: Arc<UserNamespace>) -> Result<Arc<Self>, UserNsError> {
-        Self::new_child_with_owner_and_context(
+        let charge_set = NamespaceChargeSet::for_owner_user_ns(&parent);
+        Self::new_child_with_owner_and_nproc_context(
             parent,
             None,
-            &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
+            None,
+            u64::MAX,
+            &NamespaceCreateContext::with_quota(
+                &USER_NS_COUNT,
+                &NEXT_USER_NS_ID,
+                MAX_USER_NS_COUNT,
+                NamespaceKind::User,
+                charge_set,
+            ),
         )
     }
 
@@ -488,10 +563,61 @@ impl UserNamespace {
         parent: Arc<UserNamespace>,
         owner_parent_ids: Option<(u32, u32)>,
     ) -> Result<Arc<Self>, UserNsError> {
-        Self::new_child_with_owner_and_context(
+        let creator_host_uid_opt =
+            owner_parent_ids.and_then(|(uid, _)| parent.map_uid_from_ns(uid));
+        let quota_host_uid = match owner_parent_ids {
+            Some((uid, _)) => parent.map_uid_from_ns(uid).unwrap_or(u32::MAX),
+            None => crate::mount_namespace::namespace_accounting::current_effective_host_uid(),
+        };
+        let charge_set = NamespaceChargeSet::from_user_ns(&parent, quota_host_uid);
+        Self::new_child_with_owner_and_nproc_context(
             parent,
             owner_parent_ids,
-            &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
+            creator_host_uid_opt,
+            u64::MAX,
+            &NamespaceCreateContext::with_quota(
+                &USER_NS_COUNT,
+                &NEXT_USER_NS_ID,
+                MAX_USER_NS_COUNT,
+                NamespaceKind::User,
+                charge_set,
+            ),
+        )
+    }
+
+    /// Create a new child user namespace recording both owner IDs (effective
+    /// UID/GID for single-extent self-mapping and S7 namespace quota charging)
+    /// and the creator's canonical host real UID + enforced `RLIMIT_NPROC`
+    /// ceiling for hierarchical `RLIMIT_NPROC` ancestor accounting.
+    pub fn new_child_with_owner_and_nproc(
+        parent: Arc<UserNamespace>,
+        owner_parent_ids: Option<(u32, u32)>,
+        quota_host_euid: Option<u32>,
+        nproc_creator_host_ruid: Option<u32>,
+        parent_nproc_limit: u64,
+    ) -> Result<Arc<Self>, UserNsError> {
+        let quota_host_uid = quota_host_euid
+            .or_else(|| owner_parent_ids.and_then(|(uid, _)| parent.map_uid_from_ns(uid)))
+            .unwrap_or_else(|| {
+                if owner_parent_ids.is_some() {
+                    u32::MAX
+                } else {
+                    crate::mount_namespace::namespace_accounting::current_effective_host_uid()
+                }
+            });
+        let charge_set = NamespaceChargeSet::from_user_ns(&parent, quota_host_uid);
+        Self::new_child_with_owner_and_nproc_context(
+            parent,
+            owner_parent_ids,
+            nproc_creator_host_ruid,
+            parent_nproc_limit,
+            &NamespaceCreateContext::with_quota(
+                &USER_NS_COUNT,
+                &NEXT_USER_NS_ID,
+                MAX_USER_NS_COUNT,
+                NamespaceKind::User,
+                charge_set,
+            ),
         )
     }
 
@@ -499,12 +625,14 @@ impl UserNamespace {
         parent: Arc<UserNamespace>,
         context: &NamespaceCreateContext,
     ) -> Result<Arc<Self>, UserNsError> {
-        Self::new_child_with_owner_and_context(parent, None, context)
+        Self::new_child_with_owner_and_nproc_context(parent, None, None, u64::MAX, context)
     }
 
-    fn new_child_with_owner_and_context(
+    fn new_child_with_owner_and_nproc_context(
         parent: Arc<UserNamespace>,
         owner_parent_ids: Option<(u32, u32)>,
+        creator_host_ruid: Option<u32>,
+        parent_nproc_limit: u64,
         context: &NamespaceCreateContext,
     ) -> Result<Arc<Self>, UserNsError> {
         // Check depth limit
@@ -515,6 +643,7 @@ impl UserNamespace {
         let (count_permit, id) = context.reserve_id().map_err(|error| match error {
             NamespaceCreateError::MaxCount => UserNsError::MaxNamespaces,
             NamespaceCreateError::IdOverflow => UserNsError::NamespaceIdOverflow,
+            NamespaceCreateError::OutOfMemory => UserNsError::OutOfMemory,
         })?;
 
         context
@@ -541,6 +670,9 @@ impl UserNamespace {
                 setgroups_denied: AtomicBool::new(parent.is_setgroups_denied()),
                 owner_parent_uid: owner_parent_ids.map(|(uid, _)| uid),
                 owner_parent_gid: owner_parent_ids.map(|(_, gid)| gid),
+                creator_host_ruid,
+                parent_nproc_limit,
+                keyring_liveness: Mutex::new(None),
                 _count_permit: Some(count_permit),
                 _arc_heap_charge: None,
             })
@@ -567,6 +699,42 @@ impl UserNamespace {
         )
     }
 
+    /// Fast non-allocating fetch of the keyring liveness token for a
+    /// non-initial user namespace (returns `None` for root or if not yet
+    /// initialized).
+    #[inline]
+    pub(crate) fn try_keyring_liveness(&self) -> Option<Arc<UserNsKeyringLiveness>> {
+        if self.is_root() {
+            return None;
+        }
+        self.keyring_liveness.lock().as_ref().map(Arc::clone)
+    }
+
+    /// Fetch or lazily allocate the separately admitted keyring liveness token
+    /// for a non-initial user namespace. Allocates outside any internal lock.
+    pub(crate) fn get_or_init_keyring_liveness(
+        &self,
+    ) -> Result<Option<Arc<UserNsKeyringLiveness>>, UserNsError> {
+        if self.is_root() {
+            return Ok(None);
+        }
+        if let Some(existing) = self.keyring_liveness.lock().as_ref().map(Arc::clone) {
+            return Ok(Some(existing));
+        }
+        let fresh = UserNsKeyringLiveness::try_new()?;
+        let mut guard = self.keyring_liveness.lock();
+        let chosen = if let Some(existing) = guard.as_ref() {
+            Arc::clone(existing)
+        } else {
+            *guard = Some(Arc::clone(&fresh));
+            Arc::clone(&fresh)
+        };
+        drop(guard);
+        // Drop any redundant candidate AFTER releasing the spinlock.
+        drop(fresh);
+        Ok(Some(chosen))
+    }
+
     /// Get namespace identifier.
     #[inline]
     pub fn id(&self) -> NamespaceId {
@@ -577,6 +745,25 @@ impl UserNamespace {
     #[inline]
     pub fn parent(&self) -> Option<Arc<UserNamespace>> {
         self.parent.clone()
+    }
+
+    /// Borrow parent namespace without cloning its `Arc`.
+    #[inline]
+    pub(crate) fn parent_ref(&self) -> Option<&UserNamespace> {
+        self.parent.as_deref()
+    }
+
+    /// Creator's canonical host real UID recorded for hierarchical `RLIMIT_NPROC`
+    /// ancestor accounting (`None` for root or synthetic ownerless fixtures).
+    #[inline]
+    pub(crate) fn creator_host_ruid(&self) -> Option<u32> {
+        self.creator_host_ruid
+    }
+
+    /// Creator's captured `RLIMIT_NPROC` ceiling for ancestor admission checks.
+    #[inline]
+    pub(crate) fn parent_nproc_limit(&self) -> u64 {
+        self.parent_nproc_limit
     }
 
     /// Get nesting level.
@@ -1325,6 +1512,22 @@ pub fn clone_user_namespace_with_owner(
     UserNamespace::new_child_with_owner(parent, owner_parent_ids)
 }
 
+pub fn clone_user_namespace_with_owner_and_nproc(
+    parent: Arc<UserNamespace>,
+    owner_parent_ids: Option<(u32, u32)>,
+    quota_host_euid: Option<u32>,
+    nproc_creator_host_ruid: Option<u32>,
+    parent_nproc_limit: u64,
+) -> Result<Arc<UserNamespace>, UserNsError> {
+    UserNamespace::new_child_with_owner_and_nproc(
+        parent,
+        owner_parent_ids,
+        quota_host_euid,
+        nproc_creator_host_ruid,
+        parent_nproc_limit,
+    )
+}
+
 /// Get the root user namespace.
 #[inline]
 pub fn root_user_namespace() -> Arc<UserNamespace> {
@@ -1371,6 +1574,17 @@ impl UserNamespaceFd {
     /// Access the underlying namespace.
     pub fn namespace(&self) -> Arc<UserNamespace> {
         self.ns.clone()
+    }
+}
+
+impl Drop for UserNamespace {
+    fn drop(&mut self) {
+        if !self.is_root() {
+            if let Some(liveness) = self.keyring_liveness.get_mut().as_ref() {
+                liveness.mark_destroyed();
+            }
+            crate::syscall::retire_user_ns_keyrings(self.id.raw());
+        }
     }
 }
 

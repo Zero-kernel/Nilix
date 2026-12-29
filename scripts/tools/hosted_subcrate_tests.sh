@@ -110,6 +110,11 @@ run_suite drivers \
     --features cpu_local/host_harness \
     --lib --locked
 
+run_suite klog \
+    --manifest-path kernel/klog/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --lib --locked
+
 # The syscall_test-only guest-oracle policy and missing-subject probe.
 run_suite lsm-syscall-test \
     --manifest-path kernel/lsm/Cargo.toml \
@@ -147,6 +152,11 @@ run_suite block \
 
 run_suite compliance \
     --manifest-path kernel/compliance/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --lib --locked
+
+run_suite trace \
+    --manifest-path kernel/trace/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --lib --locked
 
@@ -213,6 +223,13 @@ run_suite kernel-core \
     --features host_harness \
     --lib --locked
 
+# Owns the global audit ring and UID admission buckets so it must run in a separate integration binary.
+run_suite kernel-core-audit-dispatch \
+    --manifest-path kernel/kernel_core/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --features host_harness \
+    --test audit_dispatch_boundary --locked
+
 # Includes SMP AP trampoline GDT/CR4/CR3/page-separation invariants, x2APIC helpers, syscall frame layout, hardirq stack layout, and CMOS RTC tests.
 run_suite arch \
     --manifest-path kernel/arch/Cargo.toml \
@@ -233,6 +250,7 @@ run_standalone_rust_suite lsm-hook-census kernel tests/lsm_hook_census.rs
 run_standalone_rust_suite iommu-register-window kernel/iommu register_window.rs
 run_standalone_rust_suite iommu-init-state kernel/iommu init_state.rs
 run_standalone_rust_suite virtio-inflight kernel/src virtio_inflight.rs
+run_standalone_rust_suite bootloader-config bootloader/src boot_config_host_test.rs
 
 # Legacy VT-d encodings, QI completion/error handling and fault ownership are
 # pure hosted tests. The MM host harness supplies the hosted allocator contract.
@@ -258,7 +276,7 @@ run_suite security-hardening \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
-    --lib --locked -- kptr::tests rng::tests
+    --lib --locked -- kptr::tests rng::tests memory_hardening::tests
 
 run_suite mitigation-mappings \
     --manifest-path kernel/kernel_core/Cargo.toml \

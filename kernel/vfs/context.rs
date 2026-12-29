@@ -119,6 +119,15 @@ pub(crate) struct ActiveOpCredsGuard {
 }
 
 impl ActiveOpCredsGuard {
+    #[cfg(test)]
+    pub(crate) fn register_for_test(
+        pid: kernel_core::ProcessId,
+        fsuid: Option<u32>,
+        fsgid: Option<u32>,
+    ) -> Result<Self, FsError> {
+        Self::register(pid, fsuid, fsgid)
+    }
+
     fn register(
         pid: kernel_core::ProcessId,
         fsuid: Option<u32>,
@@ -463,7 +472,8 @@ impl OperationContext {
                     }
                 }
                 let subject =
-                    lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, creds.euid, creds.egid);
+                    lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, creds.euid, creds.egid)
+                        .with_audit_ids(creds.euid, creds.egid, 0);
                 (
                     uid,
                     gid,
@@ -504,6 +514,11 @@ impl OperationContext {
                     real_gid.unwrap_or(OVERFLOW_ID),
                     uid.unwrap_or(OVERFLOW_ID),
                     gid.unwrap_or(OVERFLOW_ID),
+                )
+                .with_audit_ids(
+                    uid.unwrap_or(OVERFLOW_ID),
+                    gid.unwrap_or(OVERFLOW_ID),
+                    uns.id().raw(),
                 );
                 (
                     uid,
@@ -945,6 +960,53 @@ impl OperationContext {
             return Err(FsError::PermDenied);
         }
         Ok(())
+    }
+
+    /// Resolve the owning process's shared `Arc<FsContextHandle>` while the
+    /// caller already holds `PROCESS_TABLE.read()` (canonical `PROCESS_TABLE ->
+    /// PCB` lock order). Tracking the `FsContextHandle` pointer rather than a
+    /// single PCB slot ensures `CLONE_FS` siblings sharing the same handle are
+    /// detected even when an earlier slot in `PROCESS_TABLE` rebounds the
+    /// handle first.
+    pub(crate) fn resolve_fs_handle_under_table(
+        &self,
+        table: &[Option<ProcessArc>],
+    ) -> Option<Arc<kernel_core::fs_context::FsContextHandle>> {
+        if let Some(p) = self.process.as_ref() {
+            Some(Arc::clone(&p.lock().fs))
+        } else if let Some(pid) = self.snapshot_pid {
+            table
+                .get(pid)
+                .and_then(|slot| slot.as_ref())
+                .map(|p| Arc::clone(&p.lock().fs))
+        } else {
+            None
+        }
+    }
+
+    /// Synchronize this `OperationContext`'s cached `FsContextState` after
+    /// `rebind_redirected_fs_handles_locked` replaces `pivot_root`-redirected
+    /// handles. Advances `self.fs.generation` by 1 ONLY when the owning
+    /// process's own `FsContextHandle` was rebound in that same sweep (clearing
+    /// `snapshot_seq` so the next `revalidate()` performs full PCB verification
+    /// and still rejects any concurrent `chdir`/`chroot`).
+    pub(crate) fn sync_after_redirected_fs_rebind(
+        &mut self,
+        proc_rebound: bool,
+        new_root_handle: &Arc<dyn kernel_core::fs_context::FsDirectoryHandle>,
+        rebind_root: bool,
+        rebind_cwd: bool,
+    ) {
+        if rebind_root {
+            self.fs.root = Some(Arc::clone(new_root_handle));
+        }
+        if rebind_cwd {
+            self.fs.cwd = Some(Arc::clone(new_root_handle));
+        }
+        if proc_rebound {
+            self.fs.generation = self.fs.generation.wrapping_add(1);
+            self.snapshot_seq = 0;
+        }
     }
 }
 

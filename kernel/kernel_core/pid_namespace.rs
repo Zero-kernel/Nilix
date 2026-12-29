@@ -89,11 +89,109 @@ impl ExitPidIdentity {
         identity
     }
 
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub fn pid_in(&self, namespace_id: u64) -> Option<ProcessId> {
         self.entries[..self.len]
             .iter()
             .find(|entry| entry.0 == namespace_id)
             .map(|entry| entry.1)
+    }
+}
+
+/// Heap-admitted overflow storage for deeply nested (`depth >= 2`) PID
+/// namespace PGID identities. Sharing one `Arc` across forked/inherited
+/// members charges `HeapClass::CoreProcess` once and releases it automatically
+/// on final drop.
+#[derive(Debug)]
+struct AdmittedExitPidIdentity {
+    identity: ExitPidIdentity,
+    _charge: HeapCharge,
+}
+
+/// Compact preserved PGID identity for `ThreadGroup`.
+///
+/// Stores a single non-root nested PID namespace `(ns_id, local_pgid)` inline
+/// (24 bytes total, zero heap allocation for both root and depth-1 nested
+/// namespaces) and spills to a shared, `HeapClass::CoreProcess`-admitted
+/// `Arc<AdmittedExitPidIdentity>` only for multi-level nesting (depth >= 2).
+/// This preserves `wait4(-pgid)` / `waitid(P_PGID, pgid)` / `setpgid`
+/// resolution after group-leader exit and reap without bypassing heap admission.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PgidNsIdentity {
+    inline_ns_id: u64,
+    inline_pgid: u32,
+    extra: Option<Arc<AdmittedExitPidIdentity>>,
+}
+
+impl PgidNsIdentity {
+    pub const fn empty() -> Self {
+        Self {
+            inline_ns_id: 0,
+            inline_pgid: 0,
+            extra: None,
+        }
+    }
+
+    pub fn try_from_exit_identity(identity: ExitPidIdentity) -> Result<Self, AllocError> {
+        let mut non_root_count = 0usize;
+        let mut last_ns_id = 0u64;
+        let mut last_pgid = 0u32;
+        for &(ns_id, pid) in &identity.entries[..identity.len] {
+            if ns_id != 0 {
+                non_root_count += 1;
+                last_ns_id = ns_id;
+                last_pgid = pid as u32;
+            }
+        }
+        if non_root_count == 0 {
+            return Ok(Self::empty());
+        }
+        if non_root_count == 1 {
+            return Ok(Self {
+                inline_ns_id: last_ns_id,
+                inline_pgid: last_pgid,
+                extra: None,
+            });
+        }
+        let arc_bytes = arc_charge_bytes::<AdmittedExitPidIdentity>().map_err(|_| AllocError)?;
+        let arc_reservation =
+            try_reserve_heap(HeapClass::CoreProcess, arc_bytes).map_err(|_| AllocError)?;
+        let charge = arc_reservation.commit().map_err(|_| AllocError)?;
+        let extra = Arc::try_new(AdmittedExitPidIdentity {
+            identity,
+            _charge: charge,
+        })?;
+        Ok(Self {
+            inline_ns_id: last_ns_id,
+            inline_pgid: last_pgid,
+            extra: Some(extra),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn from_exit_identity(identity: ExitPidIdentity) -> Self {
+        Self::try_from_exit_identity(identity).expect("test PgidNsIdentity allocation")
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inline_ns_id == 0 && self.extra.is_none()
+    }
+
+    #[inline]
+    pub fn pid_in(&self, namespace_id: u64) -> Option<ProcessId> {
+        if namespace_id == 0 {
+            return None;
+        }
+        if self.inline_ns_id == namespace_id {
+            return Some(self.inline_pgid as ProcessId);
+        }
+        self.extra
+            .as_ref()
+            .and_then(|full| full.identity.pid_in(namespace_id))
     }
 }
 
@@ -138,36 +236,29 @@ pub const MAX_PID_NS_COUNT: u32 = 4096;
 /// Atomic counter to enforce MAX_PID_NS_COUNT limit.
 static PID_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 
-/// A child namespace owns exactly one live-count permit. The permit
-/// is moved into the payload before Arc allocation, so every failure path and
-/// normal payload destruction decrements the quota exactly once.
+/// A child namespace owns exactly one live-count permit (global + per-host-UID
+/// quota with `ROOT_NS_RESERVE` protection). Moved into the payload before Arc
+/// allocation so every failure path and normal destruction releases both counts.
 #[derive(Debug)]
-struct PidNamespaceCountPermit;
+struct PidNamespaceCountPermit(crate::mount_namespace::namespace_accounting::NamespaceCountPermit);
 
 impl PidNamespaceCountPermit {
-    fn try_acquire() -> Result<Self, PidNamespaceError> {
-        let mut current = PID_NS_COUNT.load(Ordering::SeqCst);
-        loop {
-            if current >= MAX_PID_NS_COUNT {
-                return Err(PidNamespaceError::MaxNamespaces);
+    fn try_acquire(
+        charge_set: crate::mount_namespace::namespace_accounting::NamespaceChargeSet,
+    ) -> Result<Self, PidNamespaceError> {
+        crate::mount_namespace::namespace_accounting::NamespaceCountPermit::try_acquire_with_quota(
+            &PID_NS_COUNT,
+            MAX_PID_NS_COUNT,
+            crate::mount_namespace::namespace_accounting::NamespaceKind::Pid,
+            charge_set,
+        )
+        .map(Self)
+        .map_err(|e| match e {
+            crate::mount_namespace::namespace_accounting::NamespaceCreateError::OutOfMemory => {
+                PidNamespaceError::OutOfMemory
             }
-            match PID_NS_COUNT.compare_exchange(
-                current,
-                current + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return Ok(Self),
-                Err(observed) => current = observed,
-            }
-        }
-    }
-}
-
-impl Drop for PidNamespaceCountPermit {
-    fn drop(&mut self) {
-        let previous = PID_NS_COUNT.fetch_sub(1, Ordering::SeqCst);
-        assert!(previous > 1, "PID namespace live-count permit underflow");
+            _ => PidNamespaceError::MaxNamespaces,
+        })
     }
 }
 
@@ -872,12 +963,49 @@ impl PidNamespace {
     ///
     /// New namespace or error if max depth exceeded
     pub fn new_child(parent: PidNamespaceArc) -> Result<PidNamespaceArc, PidNamespaceError> {
-        Self::new_child_with_fault(parent, PidNamespaceCreateFault::default())
+        let charge_set =
+            crate::mount_namespace::namespace_accounting::NamespaceChargeSet::for_current_task();
+        Self::new_child_with_fault_and_charge(
+            parent,
+            PidNamespaceCreateFault::default(),
+            charge_set,
+        )
+    }
+
+    /// Create a new child PID namespace charged against `owner_user_ns` and its
+    /// ancestor user-namespace creators.
+    pub fn new_child_in_user_ns(
+        parent: PidNamespaceArc,
+        owner_user_ns: &crate::user_namespace::UserNamespace,
+        creator_host_uid: u32,
+    ) -> Result<PidNamespaceArc, PidNamespaceError> {
+        let charge_set =
+            crate::mount_namespace::namespace_accounting::NamespaceChargeSet::from_user_ns(
+                owner_user_ns,
+                creator_host_uid,
+            );
+        Self::new_child_with_fault_and_charge(
+            parent,
+            PidNamespaceCreateFault::default(),
+            charge_set,
+        )
     }
 
     fn new_child_with_fault(
         parent: PidNamespaceArc,
         fault: PidNamespaceCreateFault,
+    ) -> Result<PidNamespaceArc, PidNamespaceError> {
+        Self::new_child_with_fault_and_charge(
+            parent,
+            fault,
+            crate::mount_namespace::namespace_accounting::NamespaceChargeSet::for_current_task(),
+        )
+    }
+
+    fn new_child_with_fault_and_charge(
+        parent: PidNamespaceArc,
+        fault: PidNamespaceCreateFault,
+        charge_set: crate::mount_namespace::namespace_accounting::NamespaceChargeSet,
     ) -> Result<PidNamespaceArc, PidNamespaceError> {
         if parent.is_shutting_down() {
             return Err(PidNamespaceError::NamespaceShuttingDown);
@@ -887,7 +1015,7 @@ impl PidNamespace {
             return Err(PidNamespaceError::MaxDepthExceeded);
         }
 
-        let count_permit = PidNamespaceCountPermit::try_acquire()?;
+        let count_permit = PidNamespaceCountPermit::try_acquire(charge_set)?;
 
         // Generate unique namespace ID (R112-2: overflow-safe allocation)
         let id = NEXT_NS_ID
@@ -1827,36 +1955,57 @@ pub fn detach_pid_chain(chain: &[PidNamespaceMembership], global_pid: ProcessId)
     if chain.is_empty() {
         return;
     }
+    let mut cascade_namespaces: [Option<PidNamespaceArc>; PID_PATH_SLOTS] =
+        core::array::from_fn(|_| None);
+    let mut cascade_count = 0usize;
+    // Both paths hold PID_MAPPING_TRANSACTION across removal and cursor
+    // repair, so a concurrent fork cannot allocate against a missing init.
+    let mut detach = |membership: &PidNamespaceMembership| {
+        let ns = &membership.ns;
+        // Real init death latches shutdown in handle_namespace_init_death
+        // before detach. A failed first fork skips that step.
+        let is_child_init = membership.pid == 1 && !ns.is_root() && ns.is_init(global_pid);
+        if is_child_init && !ns.is_shutting_down() {
+            if ns.member_count() == 1 {
+                // Removing the sole member will leave the namespace empty.
+                *ns.next_pid.lock() = 1;
+            } else if ns.mark_shutting_down() {
+                // Block publication of other mapped children before clearing init,
+                // and run the init-death victim cascade once PID_MAPPING_TRANSACTION
+                // is released so already-published siblings and descendants cannot
+                // survive without a namespace init.
+                if cascade_count < cascade_namespaces.len() {
+                    cascade_namespaces[cascade_count] = Some(Arc::clone(ns));
+                    cascade_count += 1;
+                }
+            }
+        }
+        // Clear before removal so a recycled global PID cannot become a stale reaper.
+        ns.clear_init(global_pid);
+        ns.remove_pid_and_take_empty_reserved(global_pid)
+    };
     if chain.len() == 1 {
-        let membership = &chain[0];
         let retired = {
             let _transaction = PID_MAPPING_TRANSACTION.lock();
-            membership.ns.clear_init(global_pid);
-            membership.ns.remove_pid_and_take_empty_reserved(global_pid)
+            detach(&chain[0])
         };
         drop(retired);
-        return;
-    }
-    let transaction = PID_MAPPING_TRANSACTION.lock();
-    let mut retired: [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS] =
-        core::array::from_fn(|_| None);
-    for (index, membership) in chain.iter().enumerate() {
-        // Clear this namespace's init mapping if it
-        // named the departing PID, BEFORE removing the PID. ORDERING DEPENDENCY:
-        // `terminate_process` runs `handle_namespace_init_death` (whose init-filter
-        // reads `init_global_pid`) STRICTLY BEFORE calling `detach_pid_chain`, so
-        // clearing here never blinds the cascade. Clearing closes the stale-init
-        // ABA window so a recycled PID can never be mis-resolved as this (now-dead)
-        // namespace's reaper by `reparent_orphans`. (No-op for the root namespace,
-        // whose init mapping is never set.)
-        membership.ns.clear_init(global_pid);
-        let removed_backing = membership.ns.remove_pid_and_take_empty_reserved(global_pid);
-        if index < retired.len() {
-            retired[index] = Some(removed_backing);
+    } else {
+        let transaction = PID_MAPPING_TRANSACTION.lock();
+        let mut retired: [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS] =
+            core::array::from_fn(|_| None);
+        for (index, membership) in chain.iter().enumerate() {
+            let removed_backing = detach(membership);
+            if index < retired.len() {
+                retired[index] = Some(removed_backing);
+            }
         }
+        drop(transaction);
+        drop(retired);
     }
-    drop(transaction);
-    drop(retired);
+    for ns in cascade_namespaces[..cascade_count].iter().flatten() {
+        crate::process::cascade_namespace_shutdown(global_pid, ns);
+    }
 }
 
 /// Translate a namespace-local PID to global PID.
@@ -2300,6 +2449,10 @@ impl crate::FileOps for PidNamespaceFd {
     }
 }
 
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/pidns_init_rollback.rs"]
+mod init_detach_tests;
+
 #[cfg(test)]
 mod root_fast_path_tests {
     use super::*;
@@ -2362,6 +2515,9 @@ mod root_fast_path_tests {
         .unwrap();
         let code = crate::signal::signal_exit_code(crate::signal::Signal::SIGKILL);
         // Exhaust just the thread-local owner, leaving unrelated tests alone.
+        // Serialize with hosted CPU-context / owner-exhaustion tests so CPU 0
+        // stays in ordinary task context and global filler demand stays bounded.
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let owner = HeapOwner::try_new().unwrap();
         heap_admission::set_current_owner(Some(owner));
         let remaining = heap_admission::current_owner_non_exec_remaining().unwrap();

@@ -17,10 +17,16 @@ pub(super) fn sys_exit(exit_code: i32) -> SyscallResult {
         // Removed duplicate hook_task_exit() call.
         // terminate_process() is the sole call site for the LSM exit hook,
         // preventing double-fire in audit logs.
-        // Keep PID 1 completion oracles and abnormal exits always
-        // logged; downgrade routine non-init clean exits to Debug to eliminate
-        // IRQ-masked global serial spinlock contention on thread-churn bursts.
-        if crate::process::should_klog_process_exit_always(pid, exit_code) {
+        // Keep abnormal exits always logged; downgrade routine non-init clean
+        // exits to Debug to eliminate IRQ-masked global serial spinlock
+        // contention on thread-churn bursts.
+        // For PID 1, always use a non-canonical diagnostic here so
+        // `terminate_process()`'s last-live `is_pid1_group_exit` branch is the
+        // sole emitter of `Process 1 terminated with exit code <N>` matching
+        // `CI-EXIT pid=1 code=<N>` regardless of multithreaded SMP exit order.
+        if pid == 1 {
+            klog!(Debug, "Thread group 1 leader called exit({})", exit_code);
+        } else if crate::process::should_klog_process_exit_always(pid, exit_code) {
             klog_always!("Process {} exited with code {}", pid, exit_code);
         } else {
             klog!(Debug, "Process {} exited with code {}", pid, exit_code);
@@ -163,7 +169,7 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
             // low-level transaction has already published the runnable child;
             // deliver any parent-side `PTRACE_EVENT_FORK` stop outside all locks.
             if let Some(parent_pid) = current_pid() {
-                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
             }
             Ok(parent_view_pid)
         }
@@ -171,8 +177,11 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
             // Map ForkError to appropriate syscall error
             use crate::fork::ForkError;
             match e {
+                ForkError::ParentKilled => Err(SyscallError::EINTR),
                 ForkError::CgroupPidsLimitExceeded
+                | ForkError::NprocLimitExceeded
                 | ForkError::CgroupFilesLimitExceeded
+                | ForkError::CgroupKilled
                 | ForkError::MmapTransientState
                 | ForkError::CredentialBusy
                 | ForkError::SchedulerAdmissionFailed => Err(SyscallError::EAGAIN),
@@ -1395,7 +1404,15 @@ fn sys_clone_with_extra(
         }
         validate_user_ptr_mut(child_tid as *mut u8, mem::size_of::<i32>())?;
         if flags & CLONE_CHILD_SETTID == 0 || flags & CLONE_VM == 0 {
-            verify_user_memory(child_tid as *const u8, mem::size_of::<i32>(), true)?;
+            let (p_mm, p_root) = {
+                let p = parent_arc.lock();
+                (Arc::clone(&p.mm), p.memory_space)
+            };
+            crate::fork::PreparedUserWordWrites::preflight_writable(
+                &p_mm,
+                p_root,
+                child_tid as usize,
+            )?;
         }
     }
 
@@ -1466,14 +1483,17 @@ fn sys_clone_with_extra(
             };
             match crate::fork::sys_fork_with_parent_and_tid_ex(parent_arc, tid_config, flags) {
                 Ok((_child_pid, parent_view_pid, ptrace_plan)) => {
-                    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+                    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
                     return Ok(parent_view_pid);
                 }
                 Err(e) => {
                     use crate::fork::ForkError;
                     return Err(match e {
+                        ForkError::ParentKilled => SyscallError::EINTR,
                         ForkError::CgroupPidsLimitExceeded
+                        | ForkError::NprocLimitExceeded
                         | ForkError::CgroupFilesLimitExceeded
+                        | ForkError::CgroupKilled
                         | ForkError::MmapTransientState
                         | ForkError::CredentialBusy
                         | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
@@ -1497,6 +1517,7 @@ fn sys_clone_with_extra(
             p_user_ns_for_children,
             p_uts_ns,
             p_cgroup_ns,
+            p_thread_group,
         ) = {
             let mut parent = parent_arc.lock();
             if creating_user_ns && parent.fs.is_chrooted() {
@@ -1518,33 +1539,80 @@ fn sys_clone_with_extra(
                 parent.user_ns_for_children.clone(),
                 parent.uts_ns.clone(),
                 parent.cgroup_ns.clone(),
+                Arc::clone(&parent.thread_group),
             )
         };
 
-        let new_user_ns = if flags & CLONE_NEWUSER != 0 {
+        let (creator_host_uid, user_ns_prep) = {
             let creds_arc = parent_arc.lock().shared_credentials();
-            let (owner_euid, owner_egid) = {
-                let auth = creds_arc.begin_authorization();
-                let c = auth.read();
-                c.namespace_owner(&p_user_ns_for_children)
-                    .ok_or(SyscallError::EPERM)?
-            };
-            Some(
-                crate::user_namespace::clone_user_namespace_with_owner(
-                    p_user_ns_for_children.clone(),
-                    Some((owner_euid, owner_egid)),
+            let auth = creds_arc.begin_authorization();
+            let c = auth.read();
+            if flags & CLONE_NEWUSER != 0 {
+                let (p_rlim_nproc, p_limit_epoch) = p_thread_group.rlimit_nproc_with_epoch();
+                let owner = c
+                    .namespace_owner(&p_user_ns_for_children)
+                    .ok_or(SyscallError::EPERM)?;
+                let host_euid = p_user_ns_for_children
+                    .map_uid_from_ns(owner.0)
+                    .ok_or(SyscallError::EPERM)?;
+                let host_ruid = c
+                    .host_real_ids(&p_user_ns_for_children)
+                    .0
+                    .ok_or(SyscallError::EPERM)?;
+                let nproc_limit = crate::process::enforced_nproc_rlimit(
+                    &c,
+                    &p_user_ns_for_children,
+                    p_rlim_nproc.rlim_cur,
+                );
+                (
+                    host_euid,
+                    Some((
+                        owner,
+                        host_ruid,
+                        nproc_limit,
+                        creds_arc.generation(),
+                        p_limit_epoch,
+                    )),
                 )
-                .map_err(|e| match e {
-                    crate::user_namespace::UserNsError::MaxDepthExceeded => SyscallError::EUSERS,
-                    crate::user_namespace::UserNsError::MaxNamespaces
-                    | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
-                        SyscallError::ENOSPC
-                    }
-                    _ => SyscallError::ENOMEM,
-                })?,
+            } else {
+                let host_uid = c
+                    .host_effective_ids(&p_user_ns_for_children)
+                    .0
+                    .unwrap_or(u32::MAX);
+                (host_uid, None)
+            }
+        };
+        let (new_user_ns, new_user_ns_cred_gen, new_user_ns_limit_epoch) = if let Some((
+            (owner_euid, owner_egid),
+            host_ruid,
+            parent_nproc_limit,
+            cred_gen,
+            limit_epoch,
+        )) = user_ns_prep
+        {
+            (
+                Some(
+                    crate::user_namespace::clone_user_namespace_with_owner_and_nproc(
+                        p_user_ns_for_children.clone(),
+                        Some((owner_euid, owner_egid)),
+                        Some(creator_host_uid),
+                        Some(host_ruid),
+                        parent_nproc_limit,
+                    )
+                    .map_err(|e| match e {
+                        crate::user_namespace::UserNsError::MaxDepthExceeded
+                        | crate::user_namespace::UserNsError::MaxNamespaces
+                        | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
+                            SyscallError::ENOSPC
+                        }
+                        _ => SyscallError::ENOMEM,
+                    })?,
+                ),
+                Some(cred_gen),
+                Some(limit_epoch),
             )
         } else {
-            None
+            (None, None, None)
         };
 
         let (new_mount_ns, mut new_mount_table_guard, new_mount_fs_state, new_mount_fs_permit) =
@@ -1553,9 +1621,10 @@ fn sys_clone_with_extra(
                     .as_ref()
                     .unwrap_or(&p_user_ns_for_children)
                     .clone();
-                let ns = crate::mount_namespace::clone_namespace_with_owner(
+                let ns = crate::mount_namespace::clone_namespace_with_owner_and_creator(
                     p_mount_ns.clone(),
                     owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::mount_namespace::MountNsError::MaxDepthExceeded
@@ -1567,8 +1636,8 @@ fn sys_clone_with_extra(
                     }
                     _ => SyscallError::ENOMEM,
                 })?;
-                materialize_namespace(&p_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
-                materialize_namespace(&ns).map_err(|_| SyscallError::ENOMEM)?;
+                materialize_namespace(&p_mount_ns)?;
+                materialize_namespace(&ns)?;
                 let guard = PreparedMountTableGuard {
                     ns: Arc::clone(&ns),
                     armed: true,
@@ -1589,18 +1658,21 @@ fn sys_clone_with_extra(
                 (None, None, None, None)
             };
 
+        let effective_owner_user_ns = new_user_ns.as_ref().unwrap_or(&p_user_ns_for_children);
+
         let new_ipc_ns = if flags & CLONE_NEWIPC != 0 {
             Some(
-                crate::ipc_namespace::clone_ipc_namespace(p_ipc_ns_for_children.clone()).map_err(
-                    |e| match e {
-                        crate::ipc_namespace::IpcNsError::MaxDepthExceeded
-                        | crate::ipc_namespace::IpcNsError::MaxNamespaces
-                        | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        _ => SyscallError::ENOMEM,
-                    },
-                )?,
+                crate::ipc_namespace::clone_ipc_namespace_in_user_ns(
+                    p_ipc_ns_for_children.clone(),
+                    effective_owner_user_ns,
+                    creator_host_uid,
+                )
+                .map_err(|e| match e {
+                    crate::ipc_namespace::IpcNsError::MaxDepthExceeded
+                    | crate::ipc_namespace::IpcNsError::MaxNamespaces
+                    | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                    _ => SyscallError::ENOMEM,
+                })?,
             )
         } else {
             None
@@ -1608,16 +1680,17 @@ fn sys_clone_with_extra(
 
         let new_uts_ns = if flags & CLONE_NEWUTS != 0 {
             Some(
-                crate::uts_namespace::clone_uts_namespace(p_uts_ns.clone()).map_err(
-                    |e| match e {
-                        crate::uts_namespace::UtsNsError::MaxDepthExceeded
-                        | crate::uts_namespace::UtsNsError::MaxNamespaces
-                        | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        _ => SyscallError::ENOMEM,
-                    },
-                )?,
+                crate::uts_namespace::clone_uts_namespace_in_user_ns(
+                    p_uts_ns.clone(),
+                    effective_owner_user_ns,
+                    creator_host_uid,
+                )
+                .map_err(|e| match e {
+                    crate::uts_namespace::UtsNsError::MaxDepthExceeded
+                    | crate::uts_namespace::UtsNsError::MaxNamespaces
+                    | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                    _ => SyscallError::ENOMEM,
+                })?,
             )
         } else {
             None
@@ -1626,9 +1699,11 @@ fn sys_clone_with_extra(
         let new_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
             let cgroup_ns_root = resolved_into_cgroup_id.unwrap_or(p_cgroup_id);
             Some(
-                crate::cgroup_namespace::clone_cgroup_namespace(
+                crate::cgroup_namespace::clone_cgroup_namespace_in_user_ns(
                     p_cgroup_ns.clone(),
                     cgroup_ns_root,
+                    effective_owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
@@ -1644,14 +1719,12 @@ fn sys_clone_with_extra(
         };
 
         let new_net_ns = if flags & CLONE_NEWNET != 0 {
-            let owner_user_ns = new_user_ns
-                .as_ref()
-                .unwrap_or(&p_user_ns_for_children)
-                .clone();
+            let owner_user_ns = effective_owner_user_ns.clone();
             Some(
-                crate::net_namespace::clone_net_namespace_in_user_ns(
+                crate::net_namespace::clone_net_namespace_in_user_ns_with_creator(
                     p_net_ns_for_children.clone(),
                     owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::net_namespace::NetNsError::MaxDepthExceeded
@@ -1666,8 +1739,12 @@ fn sys_clone_with_extra(
 
         let new_pid_ns = if flags & CLONE_NEWPID != 0 {
             Some(
-                crate::pid_namespace::PidNamespace::new_child(Arc::clone(&p_pid_ns_for_children))
-                    .map_err(|e| match e {
+                crate::pid_namespace::PidNamespace::new_child_in_user_ns(
+                    Arc::clone(&p_pid_ns_for_children),
+                    effective_owner_user_ns,
+                    creator_host_uid,
+                )
+                .map_err(|e| match e {
                     crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
                     | crate::pid_namespace::PidNamespaceError::MaxNamespaces
                     | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
@@ -1719,6 +1796,8 @@ fn sys_clone_with_extra(
             new_cgroup_ns: new_cgroup_ns.clone(),
             new_net_ns: new_net_ns.clone(),
             new_user_ns: new_user_ns.clone(),
+            new_user_ns_cred_gen,
+            new_user_ns_limit_epoch,
         };
 
         match crate::fork::sys_fork_with_parent_and_clone_config_ex(parent_arc, clone_config) {
@@ -1727,14 +1806,17 @@ fn sys_clone_with_extra(
                     guard.commit();
                 }
                 drop(new_mount_fs_permit);
-                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
                 return Ok(parent_view_pid);
             }
             Err(e) => {
                 use crate::fork::ForkError;
                 return Err(match e {
+                    ForkError::ParentKilled => SyscallError::EINTR,
                     ForkError::CgroupPidsLimitExceeded
+                    | ForkError::NprocLimitExceeded
                     | ForkError::CgroupFilesLimitExceeded
+                    | ForkError::CgroupKilled
                     | ForkError::MmapTransientState
                     | ForkError::CredentialBusy
                     | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
@@ -2141,8 +2223,11 @@ fn sys_clone_with_extra(
                 // to keep behavior consistent with the sys_fork() path.
                 use crate::fork::ForkError;
                 return Err(match e {
+                    ForkError::ParentKilled => SyscallError::EINTR,
                     ForkError::CgroupPidsLimitExceeded
+                    | ForkError::NprocLimitExceeded
                     | ForkError::CgroupFilesLimitExceeded
+                    | ForkError::CgroupKilled
                     | ForkError::MmapTransientState
                     | ForkError::CredentialBusy
                     | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
@@ -2164,18 +2249,64 @@ fn sys_clone_with_extra(
     // allocation happens only inside the admitted PCB constructor.
     let child_name = parent_name;
 
-    // Handle CLONE_NEWUSER first so any accompanying CLONE_NEWNS records the
-    // newly created user namespace as its owner (matching Linux clone semantics).
-    let new_user_ns = if flags & CLONE_NEWUSER != 0 {
-        let (owner_euid, owner_egid) = {
-            let auth = parent_credentials_arc.begin_authorization();
-            let c = auth.read();
-            c.namespace_owner(&parent_user_ns_for_children)
-                .ok_or(SyscallError::EPERM)?
-        };
-        match crate::user_namespace::clone_user_namespace_with_owner(
+    // Snapshot the caller's effective host UID ONCE before creating any
+    // namespaces so a multi-flag `clone` charges every namespace kind against
+    // the exact same creator UID. Handle CLONE_NEWUSER first so any accompanying
+    // CLONE_NEWNS records the newly created user namespace as its owner.
+    let mut parent_rlimits = parent_rlimits;
+    let (clone_creator_host_uid, clone_user_ns_prep) = {
+        let auth = parent_credentials_arc.begin_authorization();
+        let c = auth.read();
+        if flags & CLONE_NEWUSER != 0 {
+            let (parent_rlim_nproc_pair, parent_limit_epoch) =
+                parent_thread_group.rlimit_nproc_with_epoch();
+            let owner = c
+                .namespace_owner(&parent_user_ns_for_children)
+                .ok_or(SyscallError::EPERM)?;
+            let host_euid = parent_user_ns_for_children
+                .map_uid_from_ns(owner.0)
+                .ok_or(SyscallError::EPERM)?;
+            let host_ruid = c
+                .host_real_ids(&parent_user_ns_for_children)
+                .0
+                .ok_or(SyscallError::EPERM)?;
+            let nproc_limit = crate::process::enforced_nproc_rlimit(
+                &c,
+                &parent_user_ns_for_children,
+                parent_rlim_nproc_pair.rlim_cur,
+            );
+            (
+                host_euid,
+                Some((
+                    owner,
+                    host_ruid,
+                    nproc_limit,
+                    parent_credentials_arc.generation(),
+                    parent_limit_epoch,
+                )),
+            )
+        } else {
+            let host_uid = c
+                .host_effective_ids(&parent_user_ns_for_children)
+                .0
+                .unwrap_or(u32::MAX);
+            (host_uid, None)
+        }
+    };
+    let (new_user_ns, new_user_ns_cred_gen, new_user_ns_limit_epoch) = if let Some((
+        (owner_euid, owner_egid),
+        host_ruid,
+        parent_nproc_limit,
+        cred_gen,
+        limit_epoch,
+    )) = clone_user_ns_prep
+    {
+        match crate::user_namespace::clone_user_namespace_with_owner_and_nproc(
             parent_user_ns_for_children.clone(),
             Some((owner_euid, owner_egid)),
+            Some(clone_creator_host_uid),
+            Some(host_ruid),
+            parent_nproc_limit,
         ) {
             Ok(ns) => {
                 // Audit emission moved to post-commit (after scheduler_permit.commit()).
@@ -2189,22 +2320,16 @@ fn sys_clone_with_extra(
                     ns.level()
                 );
 
-                Some(ns)
-            }
-            Err(crate::user_namespace::UserNsError::MaxDepthExceeded) => {
-                klog!(
-                    Error,
-                    "[sys_clone] Failed to create user namespace: max depth exceeded"
-                );
-                return Err(SyscallError::EUSERS);
+                (Some(ns), Some(cred_gen), Some(limit_epoch))
             }
             Err(
-                crate::user_namespace::UserNsError::MaxNamespaces
+                crate::user_namespace::UserNsError::MaxDepthExceeded
+                | crate::user_namespace::UserNsError::MaxNamespaces
                 | crate::user_namespace::UserNsError::NamespaceIdOverflow,
             ) => {
-                klog!(
+                klog_ratelimited!(
                     Error,
-                    "[sys_clone] Failed to create user namespace: max namespaces exceeded"
+                    "[sys_clone] Failed to create user namespace: max depth/namespaces exceeded"
                 );
                 return Err(SyscallError::ENOSPC);
             }
@@ -2218,7 +2343,7 @@ fn sys_clone_with_extra(
             }
         }
     } else {
-        None
+        (None, None, None)
     };
 
     // Handle CLONE_NEWNS - create new mount namespace
@@ -2228,9 +2353,10 @@ fn sys_clone_with_extra(
                 .as_ref()
                 .unwrap_or(&parent_user_ns_for_children)
                 .clone();
-            match crate::mount_namespace::clone_namespace_with_owner(
+            match crate::mount_namespace::clone_namespace_with_owner_and_creator(
                 parent_mount_ns.clone(),
                 owner_user_ns,
+                clone_creator_host_uid,
             ) {
                 Ok(ns) => {
                     // Eagerly materialize mount namespace tables.
@@ -2243,8 +2369,8 @@ fn sys_clone_with_extra(
                     //
                     // Fix: Materialize both parent and child mount tables NOW to
                     // snapshot the parent's mount state at clone time.
-                    materialize_namespace(&parent_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
-                    materialize_namespace(&ns).map_err(|_| SyscallError::ENOMEM)?;
+                    materialize_namespace(&parent_mount_ns)?;
+                    materialize_namespace(&ns)?;
                     // The VFS mount-table registry is a second
                     // publication surface.  Own the exact new namespace table
                     // until the child is scheduler-visible; every intervening
@@ -2296,9 +2422,15 @@ fn sys_clone_with_extra(
             (None, None, None, None)
         };
 
+    let effective_owner_user_ns = new_user_ns.as_ref().unwrap_or(&parent_user_ns_for_children);
+
     // Handle CLONE_NEWIPC - create new IPC namespace
     let new_ipc_ns = if flags & CLONE_NEWIPC != 0 {
-        match crate::ipc_namespace::clone_ipc_namespace(parent_ipc_ns_for_children.clone()) {
+        match crate::ipc_namespace::clone_ipc_namespace_in_user_ns(
+            parent_ipc_ns_for_children.clone(),
+            effective_owner_user_ns,
+            clone_creator_host_uid,
+        ) {
             Ok(ns) => {
                 // Audit emission moved to post-commit (after scheduler_permit.commit()).
                 // Namespace creation succeeds here, but the audit SUCCESS record must reflect
@@ -2341,7 +2473,11 @@ fn sys_clone_with_extra(
 
     // Handle CLONE_NEWUTS - create new UTS namespace
     let new_uts_ns = if flags & CLONE_NEWUTS != 0 {
-        match crate::uts_namespace::clone_uts_namespace(parent_uts_ns.clone()) {
+        match crate::uts_namespace::clone_uts_namespace_in_user_ns(
+            parent_uts_ns.clone(),
+            effective_owner_user_ns,
+            clone_creator_host_uid,
+        ) {
             Ok(ns) => Some(ns),
             Err(
                 crate::uts_namespace::UtsNsError::MaxDepthExceeded
@@ -2357,9 +2493,11 @@ fn sys_clone_with_extra(
     // Handle CLONE_NEWCGROUP - create new cgroup namespace rooted at target/caller's cgroup
     let new_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
         let cgroup_ns_root = resolved_into_cgroup_id.unwrap_or(parent_cgroup_id);
-        match crate::cgroup_namespace::clone_cgroup_namespace(
+        match crate::cgroup_namespace::clone_cgroup_namespace_in_user_ns(
             parent_cgroup_ns.clone(),
             cgroup_ns_root,
+            effective_owner_user_ns,
+            clone_creator_host_uid,
         ) {
             Ok(ns) => Some(ns),
             Err(
@@ -2375,13 +2513,11 @@ fn sys_clone_with_extra(
 
     // Handle CLONE_NEWNET - create new network namespace
     let new_net_ns = if flags & CLONE_NEWNET != 0 {
-        let owner_user_ns = new_user_ns
-            .as_ref()
-            .unwrap_or(&parent_user_ns_for_children)
-            .clone();
-        match crate::net_namespace::clone_net_namespace_in_user_ns(
+        let owner_user_ns = effective_owner_user_ns.clone();
+        match crate::net_namespace::clone_net_namespace_in_user_ns_with_creator(
             parent_net_ns_for_children.clone(),
             owner_user_ns,
+            clone_creator_host_uid,
         ) {
             Ok(ns) => {
                 // Audit emission moved to post-commit (after scheduler_permit.commit()).
@@ -2428,31 +2564,156 @@ fn sys_clone_with_extra(
         None
     };
 
-    // Handle CLONE_NEWPID - create child in new PID namespace
+    // Enforce hierarchical per-(user_ns, host_real_uid) RLIMIT_NPROC strictly
+    // BEFORE PID / PID-namespace allocation, derived from one short-lived
+    // nonblocking credential snapshot so private child credentials, heap
+    // principal, and NPROC identity never diverge.
     let thread_shared_preinstalled = (flags
         & (CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND))
         == (CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND)
         && (flags & (CLONE_NEWPID | CLONE_NEWNS)) == 0;
+    let (
+        nproc_admission,
+        mut deferred_thread_nproc,
+        thread_admission_limit_epoch,
+        prepared_private_credentials,
+        private_child_host_uid,
+    ) = if flags & CLONE_THREAD != 0 {
+        // Hold the short-lived credential read across `try_acquire_for_group`
+        // so concurrent `set*uid` cannot interleave between reading parent's
+        // UID/capabilities and acquiring the group's provisional reservation.
+        // `try_acquire_for_group` reads the authoritative shared `rlimit_nproc`
+        // directly under `parent_thread_group.nproc` and returns its
+        // `limit_epoch` so final revalidation catches concurrent limit lowers.
+        let (res, admission_epoch, admission_limit_epoch) = {
+            let parent_creds = parent_credentials_arc
+                .try_read()
+                .ok_or(SyscallError::EAGAIN)?;
+            let uid = parent_creds
+                .host_real_ids(&parent_user_ns)
+                .0
+                .ok_or(SyscallError::EAGAIN)?;
+            let bypass = crate::process::nproc_bypass_allowed(&parent_creds, &parent_user_ns);
+            let fallback_id = crate::process::NprocIdentity::new(Arc::clone(&parent_user_ns), uid);
+            crate::process::NprocReservation::try_acquire_for_group(
+                &parent_thread_group,
+                fallback_id,
+                bypass,
+            )?
+        };
+        parent_arc
+            .lock()
+            .clear_nproc_exceeded_if_epoch_matches_locked(admission_epoch);
+        if thread_shared_preinstalled {
+            (
+                crate::process::NprocAdmission::Reserved(res, admission_epoch),
+                None,
+                admission_limit_epoch,
+                None,
+                None,
+            )
+        } else {
+            (
+                crate::process::NprocAdmission::DeferredPendingThread,
+                Some((res, admission_epoch)),
+                admission_limit_epoch,
+                None,
+                None,
+            )
+        }
+    } else {
+        // Hold the short-lived credential read across `new_user_ns_cred_gen`,
+        // synchronized shared-limit/epoch capture, standalone NPROC reservation,
+        // and credential clone. Acquire NPROC FIRST so an `EAGAIN` rejection
+        // performs zero heap allocation/deallocation under the read guard;
+        // declare `nproc_slot` before `parent_creds` so OOM on `try_clone_from`
+        // releases the read guard BEFORE dropping the reservation.
+        let (credentials, host_uid, nproc_res, inherited_rlimit_nproc, parent_admission_epoch) = {
+            let nproc_slot: crate::process::NprocReservation;
+            let parent_creds = parent_credentials_arc
+                .try_read()
+                .ok_or(SyscallError::EAGAIN)?;
+            if new_user_ns_cred_gen
+                .is_some_and(|expected| expected != parent_credentials_arc.generation())
+            {
+                return Err(SyscallError::EAGAIN);
+            }
+            let uid = parent_creds
+                .host_real_ids(&parent_user_ns)
+                .0
+                .ok_or(SyscallError::EAGAIN)?;
+            let bypass = crate::process::nproc_bypass_allowed(&parent_creds, &parent_user_ns);
+            let child_nproc_ns = new_user_ns
+                .as_ref()
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::clone(&parent_user_ns));
+            let (slot, inherited_rlimit, admission_epoch) =
+                crate::process::NprocReservation::try_acquire_standalone_from_group(
+                    &parent_thread_group,
+                    crate::process::NprocIdentity::new(child_nproc_ns, uid),
+                    new_user_ns_limit_epoch,
+                    bypass,
+                )?;
+            nproc_slot = slot;
+            let mut credentials = crate::process::Credentials::try_clone_from(&parent_creds)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            if new_user_ns.is_some() {
+                credentials.inherit_dac_ids(&parent_user_ns);
+            }
+            drop(parent_creds);
+            (
+                credentials,
+                uid,
+                nproc_slot,
+                inherited_rlimit,
+                admission_epoch,
+            )
+        };
+        parent_rlimits[crate::process::RLIMIT_NPROC] = inherited_rlimit_nproc;
+        parent_arc
+            .lock()
+            .clear_nproc_exceeded_if_epoch_matches_locked(parent_admission_epoch);
+        let reservation = mm::try_reserve_heap(
+            mm::HeapClass::CoreProcess,
+            mm::arc_charge_bytes::<crate::process::SharedCredentials>()
+                .map_err(|_| SyscallError::ENOMEM)?,
+        )
+        .map_err(|_| SyscallError::ENOMEM)?;
+        let shared_creds = Arc::try_new(crate::process::SharedCredentials::new(credentials))
+            .map_err(|_| SyscallError::ENOMEM)?;
+        (
+            crate::process::NprocAdmission::Reserved(nproc_res, 0),
+            None,
+            0,
+            Some((shared_creds, reservation)),
+            Some(host_uid),
+        )
+    };
+
+    // Handle CLONE_NEWPID - create child in new PID namespace
     let mut parent_cap_table_clone = Some(parent_cap_table_clone);
     let (child_pid, child_arc, new_pid_ns) = if flags & CLONE_NEWPID != 0 {
         // Create a new child PID namespace
-        let new_ns =
-            crate::pid_namespace::PidNamespace::new_child(Arc::clone(&parent_pid_ns_for_children))
-                .map_err(|e| {
-                    // Gate diagnostic println behind debug_assertions.
-                    kprintln!("[sys_clone] Failed to create PID namespace: {:?}", e);
-                    match e {
-                        crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
-                        | crate::pid_namespace::PidNamespaceError::MaxNamespaces
-                        | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
-                            SyscallError::EAGAIN
-                        }
-                        _ => SyscallError::ENOMEM,
-                    }
-                })?;
+        let new_ns = crate::pid_namespace::PidNamespace::new_child_in_user_ns(
+            Arc::clone(&parent_pid_ns_for_children),
+            effective_owner_user_ns,
+            clone_creator_host_uid,
+        )
+        .map_err(|e| {
+            // Gate diagnostic println behind debug_assertions.
+            kprintln!("[sys_clone] Failed to create PID namespace: {:?}", e);
+            match e {
+                crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
+                | crate::pid_namespace::PidNamespaceError::MaxNamespaces
+                | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
+                    SyscallError::ENOSPC
+                }
+                crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
+                    SyscallError::EAGAIN
+                }
+                _ => SyscallError::ENOMEM,
+            }
+        })?;
         // Gate diagnostic println behind debug_assertions.
         kprintln!(
             "[sys_clone] Created new PID namespace: id={}, level={}",
@@ -2470,6 +2731,7 @@ fn sys_clone_with_extra(
                 Arc::clone(&parent_mount_ns_for_children),
             ),
             &extra.set_tid[..extra.set_tid_len],
+            nproc_admission,
         )
         .map_err(|e| match e {
             crate::process::ProcessCreateError::PidAlreadyExists => SyscallError::EEXIST,
@@ -2501,6 +2763,7 @@ fn sys_clone_with_extra(
                 fs: Arc::clone(&parent_fs),
             },
             &extra.set_tid[..extra.set_tid_len],
+            nproc_admission,
         )
         .map_err(|e| match e {
             crate::process::ProcessCreateError::PidAlreadyExists => SyscallError::EEXIST,
@@ -2521,6 +2784,7 @@ fn sys_clone_with_extra(
                 Arc::clone(&parent_mount_ns_for_children),
             ),
             &extra.set_tid[..extra.set_tid_len],
+            nproc_admission,
         )
         .map_err(|e| match e {
             crate::process::ProcessCreateError::PidAlreadyExists => SyscallError::EEXIST,
@@ -2555,11 +2819,8 @@ fn sys_clone_with_extra(
     if (is_shared_space && (parent_seccomp_installing || live_seccomp_installing))
         || ((flags & CLONE_THREAD) != 0 && (parent_seccomp_installing || live_seccomp_installing))
     {
-        // Never scheduled — drop Arc then cleanup (no child lock held).
+        // Never scheduled — drop Arc then cleanup (unlinks + wakes parent).
         drop(child_arc);
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
         cleanup_unscheduled_process(child_pid);
         kprintln!(
             "sys_clone: rejecting CLONE_VM/CLONE_THREAD during seccomp installation (pid={})",
@@ -2569,9 +2830,6 @@ fn sys_clone_with_extra(
     }
     if (flags & CLONE_THREAD) != 0 && live_group_exiting {
         drop(child_arc);
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
         cleanup_unscheduled_process(child_pid);
         return Err(SyscallError::EINTR);
     }
@@ -2581,6 +2839,8 @@ fn sys_clone_with_extra(
     // sources before tgid becomes visible: clone-first makes unshare observe a
     // second member; unshare-first makes this stale clone abort.
     if flags & CLONE_THREAD != 0 {
+        let mut disarmed_pending_group = None;
+        let mut displaced_private_group = None;
         let stale_source = {
             let table = crate::process::PROCESS_TABLE.lock();
             let parent_in_table = table
@@ -2620,8 +2880,11 @@ fn sys_clone_with_extra(
                             &mut child.thread_group,
                             Arc::clone(&parent_thread_group),
                         );
-                        let freed = crate::process::drop_displaced(displaced);
-                        child.release_displaced_charge(freed);
+                        if let Some((pending_res, admission_epoch)) = deferred_thread_nproc.take() {
+                            disarmed_pending_group =
+                                pending_res.attach_to_pcb_locked(&mut child, admission_epoch);
+                        }
+                        displaced_private_group = Some(displaced);
                         // PROCESS_TABLE is held here.
                         parent_thread_group.join_locked();
                     }
@@ -2629,52 +2892,29 @@ fn sys_clone_with_extra(
                 stale
             }
         };
+        drop(disarmed_pending_group);
+        if let Some(displaced) = displaced_private_group {
+            // Destroy the displaced temporary `ThreadGroup` strictly outside
+            // `PROCESS_TABLE`, `parent`, and `child` locks so its destructor
+            // (including `release_lingering_nproc_on_drop` and heap dealloc)
+            // never runs inside an outer critical section.
+            let freed = crate::process::drop_displaced(displaced);
+            child_arc.lock().release_displaced_charge(freed);
+        }
         if stale_source {
-            parent_arc.lock().remove_child(child_pid);
+            drop(deferred_thread_nproc);
             cleanup_unscheduled_process(child_pid);
             return Err(SyscallError::EAGAIN);
         }
     }
 
-    let prepared_private_credentials = if flags & CLONE_THREAD == 0 {
-        let prepared = (|| {
-            let child_owner = Arc::clone(&child_arc.lock().thread_group.heap_owner);
-            let parent = parent_credentials_arc
-                .try_read()
-                .ok_or(SyscallError::EAGAIN)?;
-            // A sibling may have changed the real UID since PCB allocation.
-            // Take the principal and private credentials from the same read.
-            if let Some(uid) = parent_thread_group.heap_owner.host_uid() {
-                child_owner
-                    .try_rebind_host_uid(uid)
-                    .map_err(|_| SyscallError::EAGAIN)?;
-            }
-            let mut credentials = crate::process::Credentials::try_clone_from(&parent)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            if new_user_ns.is_some() {
-                credentials.inherit_dac_ids(&parent_user_ns);
-            }
-            let reservation = mm::try_reserve_heap(
-                mm::HeapClass::CoreProcess,
-                mm::arc_charge_bytes::<crate::process::SharedCredentials>()
-                    .map_err(|_| SyscallError::ENOMEM)?,
-            )
-            .map_err(|_| SyscallError::ENOMEM)?;
-            let credentials = Arc::try_new(crate::process::SharedCredentials::new(credentials))
-                .map_err(|_| SyscallError::ENOMEM)?;
-            Ok::<_, SyscallError>(Some((credentials, reservation)))
-        })();
-        match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                parent_arc.lock().remove_child(child_pid);
-                cleanup_unscheduled_process(child_pid);
-                return Err(error);
-            }
+    if let Some(uid) = private_child_host_uid {
+        let child_owner = Arc::clone(&child_arc.lock().thread_group.heap_owner);
+        if child_owner.try_rebind_host_uid(uid).is_err() {
+            cleanup_unscheduled_process(child_pid);
+            return Err(SyscallError::EAGAIN);
         }
-    } else {
-        None
-    };
+    }
 
     {
         // for CLONE_VM, acquire `parent -> child` in canonical order
@@ -2692,7 +2932,6 @@ fn sys_clone_with_extra(
                     drop(child);
                     drop(parent);
                     drop(child_arc);
-                    parent_arc.lock().remove_child(child_pid);
                     cleanup_unscheduled_process(child_pid);
                     return Err(SyscallError::EINTR);
                 }
@@ -2715,7 +2954,6 @@ fn sys_clone_with_extra(
                 drop(child);
                 drop(parent);
                 drop(child_arc);
-                parent_arc.lock().remove_child(child_pid);
                 cleanup_unscheduled_process(child_pid);
                 kprintln!(
                     "sys_clone: rejecting CLONE_VM — parent mid-exec or address space changed (parent={})",
@@ -2726,12 +2964,11 @@ fn sys_clone_with_extra(
             mm::tlb_shootdown::clear_current_cpu_single_mm();
             child.memory_space = parent_space;
             child.user_memory_space = parent_user_memory_space;
-            if !Arc::ptr_eq(&child.mm, &parent.mm) {
-                let live_mm = Arc::clone(&parent.mm);
-                let displaced_mm = core::mem::replace(&mut child.mm, live_mm);
-                let freed = crate::process::drop_displaced(displaced_mm);
-                child.release_displaced_charge(freed);
-            }
+            crate::process::share_parent_mm_locked(
+                &parent,
+                &mut child,
+                (flags & CLONE_THREAD) == 0,
+            );
             drop(parent);
             (overlay, forced_tf, child)
         } else {
@@ -2746,7 +2983,6 @@ fn sys_clone_with_extra(
                     child.state = ProcessState::Terminated;
                     drop(child);
                     drop(child_arc);
-                    parent_arc.lock().remove_child(child_pid);
                     cleanup_unscheduled_process(child_pid);
                     return Err(SyscallError::EINTR);
                 }
@@ -2771,13 +3007,6 @@ fn sys_clone_with_extra(
             let sp = clone_user_return(parent_rip, frame.rsp, stack as u64)?;
             child.fpu_used =
                 crate::fpu::copy_fpu_state_into_default(&mut child.context.fx.data, fx);
-            // Gate SyscallFrame debug print behind debug_assertions
-            kprintln!(
-                "[sys_clone] SyscallFrame: rcx(rip)=0x{:x}, rsp=0x{:x}, r9=0x{:x}",
-                parent_rip,
-                frame.rsp,
-                frame.r9
-            );
 
             // 从 syscall 帧复制寄存器状态
             child.context.rax = 0; // 子进程 clone 返回值 = 0
@@ -2825,33 +3054,18 @@ fn sys_clone_with_extra(
         //
         // Instead, terminate the child and return EBUSY so the caller can retry.
         if let Err(error) = frame_applied.unwrap_or(Err(SyscallError::EBUSY)) {
+            child.state = ProcessState::Terminated;
+            child.memory_space = 0; // Do not free shared address space
+            drop(child);
             kprintln!(
                 "sys_clone: ABORT - unavailable or invalid user frame (pid={})",
                 child_pid
             );
-            child.state = ProcessState::Terminated;
-            child.memory_space = 0; // Do not free shared address space
-            drop(child);
             // Child was never scheduled — use cleanup_unscheduled_process
-            // to avoid cgroup/cpuset/IPC detach on never-joined subsystems.
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
+            // (which atomically unlinks from parent under PROCESS_TABLE).
             cleanup_unscheduled_process(child_pid);
             return Err(error);
         }
-
-        // Gate register/address dump behind debug_assertions.
-        // Leaks child RIP/RSP which defeats userspace ASLR.
-        kprintln!(
-            "[sys_clone] Child {} ctx: rax=0x{:x}, rip=0x{:x}, rsp=0x{:x}, r9=0x{:x}, rcx=0x{:x}",
-            child_pid,
-            child.context.rax,
-            child.context.rip,
-            child.context.rsp,
-            child.context.r9,
-            child.context.rcx
-        );
 
         // 设置 TLS
         // 验证 TLS 基址是 canonical 且在用户空间范围内
@@ -2864,10 +3078,7 @@ fn sys_clone_with_extra(
                 child.memory_space = 0; // 不释放共享地址空间
                 drop(child);
                 // Child was never scheduled — use cleanup_unscheduled_process
-                // to avoid cgroup/cpuset/IPC detach on never-joined subsystems.
-                if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().remove_child(child_pid);
-                }
+                // (which atomically unlinks from parent under PROCESS_TABLE).
                 cleanup_unscheduled_process(child_pid);
                 return Err(SyscallError::EINVAL);
             }
@@ -2876,14 +3087,6 @@ fn sys_clone_with_extra(
             child.fs_base = parent_fs_base;
         }
         child.gs_base = parent_gs_base;
-
-        // Gate TLS debug print behind debug_assertions
-        kprintln!(
-            "[sys_clone] TLS: msr_fs=0x{:x}, parent_fs=0x{:x}, child_fs=0x{:x}",
-            current_fs_base,
-            parent_fs_base,
-            child.fs_base
-        );
 
         // 设置 tid 指针
         if flags & CLONE_CHILD_SETTID != 0 {
@@ -2915,8 +3118,15 @@ fn sys_clone_with_extra(
         };
         // Inherit rlimits on the CLONE_VM/THREAD manual-construction path
         // (the non-CLONE_VM path goes through fork_inner, which copies them too).
-        // Per-task copy = the documented M0 divergence from thread-group sharing.
+        // `RLIMIT_NPROC` is thread-group-shared in `ThreadGroup::nproc`;
+        // non-`CLONE_THREAD` children inherit the parent's snapshot into their
+        // own `ThreadGroup`.
         child.rlimits = parent_rlimits;
+        if flags & CLONE_THREAD == 0 {
+            child
+                .thread_group
+                .set_rlimit_nproc(parent_rlimits[crate::process::RLIMIT_NPROC]);
+        }
 
         // CLONE_SIGHAND shares the parent's disposition table;
         // otherwise the child's own (already admitted) table receives a copy.
@@ -2986,9 +3196,6 @@ fn sys_clone_with_extra(
             child.user_memory_space = 0;
             drop(child);
             drop(child_arc);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
             cleanup_unscheduled_process(child_pid);
             return Err(err);
         }
@@ -3015,7 +3222,13 @@ fn sys_clone_with_extra(
                 .load(core::sync::atomic::Ordering::Relaxed),
             core::sync::atomic::Ordering::Relaxed,
         );
-        child.session_keyring = parent.session_keyring;
+        child.session_keyring = if new_user_ns.is_some()
+            || !Arc::ptr_eq(&parent.user_ns, &parent_user_ns_for_children)
+        {
+            0
+        } else {
+            parent.session_keyring
+        };
         child.spec_ctrl_flags.store(
             parent
                 .spec_ctrl_flags
@@ -3094,9 +3307,6 @@ fn sys_clone_with_extra(
                 drop(child);
                 drop(parent_fd_table_snapshot);
                 drop(parent_cloexec_snapshot);
-                if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().remove_child(child_pid);
-                }
                 cleanup_unscheduled_process(child_pid);
                 return Err(SyscallError::ENOMEM);
             }
@@ -3248,7 +3458,6 @@ fn sys_clone_with_extra(
             let parent_view_pid = match parent_view_pid {
                 Some(pid) => pid,
                 None => {
-                    parent_arc.lock().remove_child(child_pid);
                     cleanup_unscheduled_process(child_pid);
                     return Err(SyscallError::EFAULT);
                 }
@@ -3260,7 +3469,6 @@ fn sys_clone_with_extra(
             let child_view_pid = match child_view_pid {
                 Some(pid) => pid,
                 None => {
-                    parent_arc.lock().remove_child(child_pid);
                     cleanup_unscheduled_process(child_pid);
                     return Err(SyscallError::EFAULT);
                 }
@@ -3313,9 +3521,6 @@ fn sys_clone_with_extra(
         let live_cg = parent_arc.lock().cgroup_id;
         if let Some(target_cg) = resolved_into_cgroup_id {
             if target_cg != live_cg {
-                if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().remove_child(child_pid);
-                }
                 cleanup_unscheduled_process(child_pid);
                 return Err(SyscallError::EINVAL);
             }
@@ -3325,9 +3530,6 @@ fn sys_clone_with_extra(
         resolved_into_cgroup_id.unwrap_or(parent_cgroup_id)
     };
     if !crate::cgroup::check_fork_allowed(live_parent_cgroup_id) {
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
         cleanup_unscheduled_process(child_pid);
         return Err(SyscallError::EAGAIN);
     }
@@ -3337,19 +3539,53 @@ fn sys_clone_with_extra(
     }
     let parent_cgroup_id = live_parent_cgroup_id;
 
-    let cg_attach_res = if resolved_into_cgroup_id.is_some() {
-        crate::cgroup::attach_task_strict(parent_cgroup_id, child_pid as u64)
-    } else {
-        crate::cgroup::attach_task_by_id(parent_cgroup_id, child_pid as u64)
-    };
-    if let Err(cg_err) = cg_attach_res {
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
-        cleanup_unscheduled_process(child_pid);
-        return Err(match cg_err {
-            crate::cgroup::CgroupError::NotFound => SyscallError::ENOENT,
-            _ => SyscallError::EAGAIN,
+    // Centralized post-publication rollback helper: never frees parent child-list
+    // backing under the parent PCB lock and ALWAYS wakes parent + tracer-group
+    // waiters so no concurrent `wait*` caller can sleep indefinitely.
+    let cleanup_clone_child_and_wake =
+        |detach_cgroup: bool,
+         leave_cpuset: bool,
+         rolled_back_tracer_group: Option<Arc<crate::process::ThreadGroup>>| {
+            if detach_cgroup {
+                if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
+                    let _ = cg.detach_task(child_pid as u64);
+                }
+            }
+            if leave_cpuset {
+                crate::process::notify_cpuset_task_left(parent_cpuset_id);
+            }
+            let retired_parent_children = get_process(parent_pid)
+                .and_then(|p| p.lock().remove_child_defer_reclaim(child_pid));
+            drop(retired_parent_children);
+            cleanup_unscheduled_process(child_pid);
+            crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+            if let Some(ref tracer_group) = rolled_back_tracer_group {
+                crate::process::wake_thread_group_for_restored_wait_event(tracer_group, child_pid);
+            }
+        };
+
+    // Attach child to target cgroup serialized against any concurrent
+    // `cgroup.kill` covering the target subtree (#440 kc-cgroup-ns-3).
+    // Once this succeeds, `child_pid` is in `target_node.processes` ahead of
+    // every overlapping/future kill snapshot so any subsequent `kill_subtree()`
+    // delivers `SIGKILL` to `child_pid` exactly once.
+    if let Err(attach_err) = crate::cgroup::attach_task_serialized_against_kill(
+        parent_cgroup_id,
+        child_pid as u64,
+        resolved_into_cgroup_id.is_some(),
+        || {
+            parent_arc
+                .lock()
+                .pending_kill
+                .load(core::sync::atomic::Ordering::Acquire)
+        },
+    ) {
+        cleanup_clone_child_and_wake(false, false, None);
+        return Err(match attach_err {
+            crate::cgroup::KillSafeAttachError::ParentKilled => SyscallError::EINTR,
+            crate::cgroup::KillSafeAttachError::CgroupNotFound => SyscallError::ENOENT,
+            crate::cgroup::KillSafeAttachError::PidsLimitExceeded
+            | crate::cgroup::KillSafeAttachError::KillActive => SyscallError::EAGAIN,
         });
     }
 
@@ -3362,13 +3598,7 @@ fn sys_clone_with_extra(
     ) {
         Ok(permit) => permit,
         Err(_) => {
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
+            cleanup_clone_child_and_wake(true, false, None);
             return Err(SyscallError::EAGAIN);
         }
     };
@@ -3379,83 +3609,12 @@ fn sys_clone_with_extra(
     // Cpuset: update task count after successful cgroup attach.
     crate::process::notify_cpuset_task_joined(parent_cpuset_id);
 
-    // FD charge moved AFTER all error paths (see line 4644+ below).
-    // This prevents double-uncharge when copy_to_user fails.
-
-    // 写入 parent_tid (F.1: use parent's view of child's PID)
-    if flags & CLONE_PARENT_SETTID != 0 {
-        if let Err(e) = store_user_tid(parent_tid, parent_view_pid) {
-            drop(scheduler_permit);
-            // Clean up child process on copy_to_user failure to prevent
-            // PID / kernel-stack / address-space leak.
-            // Child is now attached to cgroup + cpuset; roll back
-            // those subsystems before cleanup_unscheduled_process().
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
-            return Err(e);
-        }
-    }
-
-    // 写入 child_tid（在共享地址空间中，子进程会看到此值）
-    // use child's own namespace-local PID (not parent's view)
-    //
-    // With CLONE_NEWPID, parent sees child as e.g. PID 5, but child sees itself as PID 1.
-    // The child uses this value for futex operations, robust_list, etc., so it must match
-    // what gettid() returns to the child.
-    if flags & CLONE_CHILD_SETTID != 0 {
-        if let Err(e) = store_user_tid(child_tid, child_view_pid) {
-            drop(scheduler_permit);
-            // Clean up child process on copy_to_user failure.
-            // Child is now attached to cgroup + cpuset; roll back
-            // those subsystems before cleanup_unscheduled_process().
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
-            return Err(e);
-        }
-    }
-
-    // Charge FDs AFTER all error paths (moved from line 4577-4600).
-    //
-    // RATIONALE: The FD charge is the LAST resource acquisition that can fail.
-    // All prior error paths (LSM denial, cgroup attach failure, copy_to_user
-    // failure) must NOT see a charged fds_charged_count, otherwise
-    // cleanup_unscheduled_process double-uncharges:
-    //   1. cleanup calls free_process_resources (process.rs:5119-5121)
-    //   2. free_process_resources uncharges fds_charged_count
-    //   3. BUT the parent still holds the FD references (child fd_table was
-    //      deep-copied at line 4390-4400, parent never lost those FDs)
-    //   4. When parent exits, it uncharges the SAME FDs again → double-uncharge
-    //      → fds_current underflow → delete-gate bypass
-    //
-    // By charging HERE (after copy_to_user), we guarantee:
-    // 1. All error paths before this point uncharge 0 FDs (idempotent)
-    // 2. After this point, only ONE error path remains (FD charge failure itself)
-    // 3. The charge/uncharge lifecycle is symmetric
-    //
-    // INVARIANT (FD-CHARGE-LAST):
-    //   fds_charged_count is set ONLY after all error paths that call
-    //   cleanup_unscheduled_process(). This ensures error-path uncharge is
-    //   idempotent (uncharges 0 when nothing was charged).
-    //
-    // per-cgroup FD budget — batch-charge the child's copied fds. Only
-    // CLONE_FILES populates the child fd_table (deep copy); otherwise it is empty
-    // (count 0, a no-op). Charge to the child's now-attached cgroup.
-    // A shared table is already charged to its owner cgroup.
-    // CLONE_PIDFD: stage parent O_CLOEXEC FD slot + capability + PidFdInstance
-    // and copy the FD number to userspace BEFORE charging child FDs and committing
-    // scheduler runnability, so any failure rolls back cleanly without leaks.
+    // Stage ALL non-usercopy fallible resources (pidfd reservations, ptrace
+    // auto-attach, and cgroup FD budget charge via RAII guard) BEFORE acquiring
+    // `thread_nproc_auth` and BEFORE any user-visible TID/pidfd copyout so
+    // ptrace/pidfd credential reads never contend with `thread_nproc_auth` and
+    // no resource/kill/NPROC abort ever leaves stale TIDs or uninstalled FD
+    // numbers in user memory.
     let pidfd_cap_authority = if extra.pidfd_ptr != 0 {
         Some(parent_arc.lock().capability_table_authority())
     } else {
@@ -3475,25 +3634,13 @@ fn sys_clone_with_extra(
                 prepare_cap_allocation_authorized(&p, pidfd_cap_authority.as_ref().unwrap(), auth)?
             };
             let pfd = crate::event_fd::create_pidfd(child_pid, child_gen, false)?;
-            let fd_num = fd_res.fd();
-            if copy_to_user(extra.pidfd_ptr as *mut u8, &fd_num.to_ne_bytes()).is_err() {
-                crate::event_fd::close_pidfd(pfd.id);
-                return Err(SyscallError::EFAULT);
-            }
             Ok((descriptor, fd_res, cap_res, pfd))
         })();
         match stage_res {
             Ok(staged) => Some(staged),
             Err(e) => {
                 drop(scheduler_permit);
-                if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                    let _ = cg.detach_task(child_pid as u64);
-                }
-                crate::process::notify_cpuset_task_left(parent_cpuset_id);
-                if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().remove_child(child_pid);
-                }
-                cleanup_unscheduled_process(child_pid);
+                cleanup_clone_child_and_wake(true, true, None);
                 return Err(e);
             }
         }
@@ -3513,18 +3660,31 @@ fn sys_clone_with_extra(
                 crate::event_fd::close_pidfd(pfd.id);
             }
             drop(scheduler_permit);
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
+            cleanup_clone_child_and_wake(true, true, None);
             return Err(e);
         }
     };
 
+    // RAII guard for per-cgroup FD budget: charges before user-visible copyouts
+    // while keeping `fds_charged_count == 0` until the final infallible commit
+    // (preserving FD-CHARGE-LAST so `cleanup_unscheduled_process` never double-uncharges).
+    struct CloneFdChargeGuard {
+        cgroup_id: u64,
+        fd_count: u64,
+        committed: bool,
+    }
+    impl CloneFdChargeGuard {
+        fn commit(&mut self) {
+            self.committed = true;
+        }
+    }
+    impl Drop for CloneFdChargeGuard {
+        fn drop(&mut self) {
+            if !self.committed && self.fd_count > 0 {
+                crate::cgroup::uncharge_fds(self.cgroup_id, self.fd_count);
+            }
+        }
+    }
     let child_fd_count = if share_files {
         0
     } else {
@@ -3532,29 +3692,153 @@ fn sys_clone_with_extra(
         let count = child.files.lock().fd_table.len() as u64;
         count
     };
+    let mut fd_charge_guard = CloneFdChargeGuard {
+        cgroup_id: parent_cgroup_id,
+        fd_count: 0,
+        committed: false,
+    };
     if child_fd_count > 0 {
-        // NOTE: This is the ONLY remaining error path after copy_to_user.
-        // On failure, we must manually rollback cgroup/cpuset/pidfd/ptrace/cleanup.
         if crate::cgroup::try_charge_fds(parent_cgroup_id, child_fd_count).is_err() {
-            super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+            let rolled_back_tracer_group =
+                super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
             if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
                 crate::event_fd::close_pidfd(pfd.id);
             }
             drop(scheduler_permit);
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
+            cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
             return Err(SyscallError::EAGAIN);
         }
-        child_arc.lock().files.lock().fds_charged_count = child_fd_count;
+        fd_charge_guard.fd_count = child_fd_count;
     }
 
-    // All fallible operations have succeeded; publish staged CLONE_PIDFD into parent.
+    // Mid-clone fatal-signal check BEFORE any user-visible TID/pidfd copyout:
+    // if the parent received a fatal kill while constructing the child, roll
+    // back cleanly and return `EINTR`. Any `cgroup.kill` starting after our
+    // serialized cgroup attachment above already snapshots `child_pid` directly
+    // and delivers `SIGKILL` exactly once.
+    if parent_arc
+        .lock()
+        .pending_kill
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
+        let rolled_back_tracer_group =
+            super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+        if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+            crate::event_fd::close_pidfd(pfd.id);
+        }
+        drop(fd_charge_guard);
+        drop(scheduler_permit);
+        cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+        return Err(SyscallError::EINTR);
+    }
+
+    // Stage and pin ALL user-visible outputs (`CLONE_PARENT_SETTID`,
+    // `CLONE_CHILD_SETTID`, `CLONE_PIDFD`) under `ForkMmReservation` BEFORE
+    // acquiring `thread_nproc_auth` and BEFORE writing a single byte to user
+    // memory:
+    // 1. All faultable demand/swap/COW page-in and reclaim finishes strictly
+    //    outside `CredentialAuthorization` so credential writers are never
+    //    stalled behind memory reclaim.
+    // 2. Any faulting destination fails cleanly with ZERO stale TID/pidfd
+    //    stores left visible in user memory.
+    let (clone_mm_arc, clone_root_phys) = {
+        let c = child_arc.lock();
+        let root = if c.memory_space != 0 {
+            c.memory_space
+        } else {
+            parent_space
+        };
+        (Arc::clone(&c.mm), root)
+    };
+    let clone_outputs_spec = [
+        (
+            if flags & CLONE_PARENT_SETTID != 0 {
+                parent_tid as usize
+            } else {
+                0
+            },
+            parent_view_pid as u32,
+        ),
+        (
+            if flags & CLONE_CHILD_SETTID != 0 {
+                child_tid as usize
+            } else {
+                0
+            },
+            child_view_pid as u32,
+        ),
+        (
+            pidfd_staged
+                .as_ref()
+                .map_or(0, |_| extra.pidfd_ptr as usize),
+            pidfd_staged
+                .as_ref()
+                .map_or(0, |(_, fd_res, _, _)| fd_res.fd() as u32),
+        ),
+    ];
+    let prepared_clone_outputs = match crate::fork::PreparedUserWordWrites::prepare(
+        &clone_mm_arc,
+        clone_root_phys,
+        &clone_outputs_spec,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => {
+            let rolled_back_tracer_group =
+                super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
+            drop(fd_charge_guard);
+            drop(scheduler_permit);
+            cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+            return Err(e);
+        }
+    };
+
+    // For `CLONE_THREAD`, establish final post-migration NPROC admission
+    // AFTER all faultable output preparation and BEFORE committing any
+    // user-visible store. Holding `CredentialAuthorization` only across
+    // guaranteed-infallible direct-map stores + `commit_pending_nproc_locked()`
+    // freezes `uid_epoch` without ever spanning faultable usercopy or reclaim.
+    let thread_nproc_auth = if flags & CLONE_THREAD != 0 {
+        debug_assert_eq!(
+            extra.pidfd_ptr, 0,
+            "CLONE_PIDFD is forbidden with CLONE_THREAD"
+        );
+        match begin_clone_thread_nproc_commit_gate(
+            &parent_credentials_arc,
+            &child_arc,
+            thread_admission_limit_epoch,
+        ) {
+            Ok(auth) => Some(auth),
+            Err(e) => {
+                drop(prepared_clone_outputs);
+                let rolled_back_tracer_group =
+                    super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+                drop(fd_charge_guard);
+                drop(scheduler_permit);
+                cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
+    // All fallible operations have succeeded. Infallibly publish all pinned
+    // user-visible outputs (`parent_tid`, `child_tid`, `pidfd`), promote the
+    // child's provisional NPROC reservation (`reserved` -> `committed`) while
+    // `thread_nproc_auth` still freezes `uid_epoch`, then release
+    // `thread_nproc_auth` and `prepared_clone_outputs` before committing FD
+    // charge, publishing staged `CLONE_PIDFD`, and scheduler runnability.
+    prepared_clone_outputs.commit_infallible();
+    child_arc.lock().commit_pending_nproc_locked();
+    drop(thread_nproc_auth);
+    drop(prepared_clone_outputs);
+    fd_charge_guard.commit();
+    if child_fd_count > 0 {
+        child_arc.lock().files.lock().fds_charged_count = child_fd_count;
+    }
     if let Some((descriptor, fd_res, cap_res, pfd)) = pidfd_staged {
         let cap_id = cap_res.cap_id();
         let cap_entry = cap::CapEntry::with_flags(
@@ -3576,7 +3860,8 @@ fn sys_clone_with_extra(
     // runnable. `ppid == 0` keeps it out of SIGCHLD, parent wakes and wait*;
     // getppid reads the group leader instead.
     if flags & CLONE_THREAD != 0 {
-        parent_arc.lock().remove_child(child_pid);
+        let retired = parent_arc.lock().remove_child_defer_reclaim(child_pid);
+        drop(retired);
         child_arc.lock().ppid = 0;
         crate::process::bump_syscall_slow_event_seq();
     }
@@ -3758,7 +4043,7 @@ fn sys_clone_with_extra(
 
     // Deliver parent-side `PTRACE_EVENT_{VFORK,CLONE,FORK}` stop after the child
     // is runnable and BEFORE the `CLONE_VFORK` wait loop (matching Linux).
-    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
 
     // N4: For CLONE_VFORK, suspend the calling parent thread until the child
     // detaches via execve() or completes exit teardown (Linux TASK_KILLABLE).
@@ -3843,24 +4128,13 @@ pub(super) fn sys_wait4(
             .or_else(|| get_process(caller_pid))
             .ok_or(SyscallError::ESRCH)?;
         let pgid = caller.lock().thread_group.pgid();
-        WaitTarget::Pgid(pgid)
+        WaitTarget::GlobalPgid(pgid)
     } else {
         // pid_sel < -1: wait for any child whose PGID equals `-pid_sel`
-        // (resolved in caller's PID namespace).
-        let local_pgid = (-pid_sel) as ProcessId;
-        let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        let caller = entry_proc
-            .as_ref()
-            .cloned()
-            .or_else(|| get_process(caller_pid))
-            .ok_or(SyscallError::ESRCH)?;
-        let owning_ns = crate::pid_namespace::owning_namespace(&caller.lock().pid_ns_chain);
-        let global_pgid = match owning_ns {
-            Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(&ns, local_pgid)
-                .ok_or(SyscallError::ECHILD)?,
-            None => local_pgid,
-        };
-        WaitTarget::Pgid(global_pgid)
+        // in the caller's PID namespace (resolved directly during candidate
+        // scanning so reaped leaders, >32 children, and sibling-thread waits
+        // all work without misidentifying non-leader PIDs).
+        WaitTarget::LocalPgid((-pid_sel) as ProcessId)
     };
 
     // The wstatus + rusage store is the core's `publish` step: it runs after a
@@ -3949,8 +4223,11 @@ pub(super) enum WaitTarget {
     /// Exactly this child, named in the caller's PID namespace.
     Pid(ProcessId),
     /// Any child whose process group ID equals this global PGID
-    /// (`wait4(0, ..)`, `wait4(-pgid, ..)`, `waitid(P_PGID, ..)`).
-    Pgid(ProcessId),
+    /// (`wait4(0, ..)`, `waitid(P_PGID, 0, ..)`).
+    GlobalPgid(ProcessId),
+    /// Any child whose process group ID in the caller's PID namespace equals
+    /// this local PGID (`wait4(-pgid, ..)`, `waitid(P_PGID, pgid, ..)`).
+    LocalPgid(ProcessId),
     /// Exactly this child pinned by `(global_tgid, generation)` (`waitid(P_PIDFD, ..)`).
     PidFd {
         global_tgid: ProcessId,
@@ -4014,17 +4291,20 @@ impl WaitEventKind {
 /// `claim_group_exit_report_locked`).
 #[inline]
 fn zombie_wait_event_locked(child: &crate::process::Process) -> WaitEventKind {
-    if child.term_sig != 0 {
-        return WaitEventKind::Signaled {
-            sig: child.term_sig,
-            dumped: child.core_dumped,
-        };
-    }
+    // Prefer an established group-fatal outcome (from any member's fatal signal
+    // or core dump) over an earlier non-group-fatal thread-only leader signal
+    // (e.g. `SECCOMP_RET_KILL_THREAD` followed by a sibling's group-fatal SIGSEGV).
     let (grp_sig, grp_dumped) = child.thread_group.coredump_outcome();
     if grp_sig != 0 {
         return WaitEventKind::Signaled {
             sig: grp_sig as u8,
             dumped: grp_dumped,
+        };
+    }
+    if child.term_sig != 0 {
+        return WaitEventKind::Signaled {
+            sig: child.term_sig,
+            dumped: child.core_dumped,
         };
     }
     WaitEventKind::Exited(child.exit_code.unwrap_or(0))
@@ -4171,7 +4451,7 @@ pub(super) fn prepare_child_wait_checked(
         None
     };
     let wake_pid = match target {
-        WaitTarget::Any | WaitTarget::Pgid(_) => Some(0),
+        WaitTarget::Any | WaitTarget::GlobalPgid(_) | WaitTarget::LocalPgid(_) => Some(0),
         WaitTarget::Pid(want) => children.iter().find_map(|&global| {
             let child = lookup(global)?;
             let child = child.lock();
@@ -4754,7 +5034,8 @@ fn has_matching_ptrace_exit_report(
             && match target {
                 WaitTarget::Any => true,
                 WaitTarget::Pid(want) => rep.view_pid == want,
-                WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+                WaitTarget::GlobalPgid(want_pgid) => rep.pgid == want_pgid,
+                WaitTarget::LocalPgid(want_pgid) => rep.view_pgid == want_pgid,
                 WaitTarget::PidFd {
                     global_tgid,
                     generation,
@@ -5175,7 +5456,8 @@ where
                     let matched = match target {
                         WaitTarget::Any => true,
                         WaitTarget::Pid(want) => rep.view_pid == want,
-                        WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+                        WaitTarget::GlobalPgid(want_pgid) => rep.pgid == want_pgid,
+                        WaitTarget::LocalPgid(want_pgid) => rep.view_pgid == want_pgid,
                         WaitTarget::PidFd {
                             global_tgid,
                             generation,
@@ -5400,8 +5682,13 @@ where
                                 continue;
                             }
                         }
-                        WaitTarget::Pgid(want_pgid) => {
+                        WaitTarget::GlobalPgid(want_pgid) => {
                             if child.thread_group.pgid() != want_pgid {
+                                continue;
+                            }
+                        }
+                        WaitTarget::LocalPgid(want_pgid) => {
+                            if !child.matches_wait_local_pgid(&parent_namespace, want_pgid) {
                                 continue;
                             }
                         }
@@ -5936,7 +6223,8 @@ where
                             let matched = match target {
                                 WaitTarget::Any => true,
                                 WaitTarget::Pid(want) => rep.view_pid == want,
-                                WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+                                WaitTarget::GlobalPgid(want_pgid) => rep.pgid == want_pgid,
+                                WaitTarget::LocalPgid(want_pgid) => rep.view_pgid == want_pgid,
                                 WaitTarget::PidFd {
                                     global_tgid,
                                     generation,
@@ -6019,8 +6307,13 @@ where
                         }
                         wake_pid = child_pid;
                     }
-                    WaitTarget::Pgid(want_pgid) => {
+                    WaitTarget::GlobalPgid(want_pgid) => {
                         if child.thread_group.pgid() != want_pgid {
+                            continue;
+                        }
+                    }
+                    WaitTarget::LocalPgid(want_pgid) => {
+                        if !child.matches_wait_local_pgid(&parent_namespace, want_pgid) {
                             continue;
                         }
                     }
@@ -7414,7 +7707,7 @@ fn current_creds_and_mm() -> Result<
         Arc<crate::process::SharedCredentials>,
         Arc<crate::process::MmLock>,
         Arc<crate::user_namespace::UserNamespace>,
-        Arc<mm::heap_admission::HeapOwner>,
+        Arc<crate::process::ThreadGroup>,
     ),
     SyscallError,
 > {
@@ -7425,33 +7718,95 @@ fn current_creds_and_mm() -> Result<
         proc.shared_credentials(),
         Arc::clone(&proc.mm),
         Arc::clone(&proc.user_ns),
-        Arc::clone(&proc.thread_group.heap_owner),
+        Arc::clone(&proc.thread_group),
     ))
+}
+
+/// Final pre-TID-store NPROC revalidation gate for `CLONE_THREAD`.
+///
+/// Acquires `CredentialAuthorization` and validates the migrated thread's
+/// pending NPROC reservation against `live_rlim_nproc`, ensuring the child PCB
+/// guard is explicitly dropped BEFORE returning `Err(EAGAIN)` so rollback
+/// (`rollback_child_ptrace_auto_attach`, `cleanup_unscheduled_process`) can
+/// safely re-lock the child PCB without self-deadlock.
+pub(crate) fn begin_clone_thread_nproc_commit_gate(
+    parent_credentials_arc: &Arc<crate::process::SharedCredentials>,
+    child_arc: &ProcessArc,
+    admission_limit_epoch: u64,
+) -> Result<crate::process::CredentialAuthorization, SyscallError> {
+    let auth = parent_credentials_arc.begin_authorization();
+    let has_bypass_cap = {
+        let creds = auth.read();
+        creds.has_cap(crate::process::CAP_SYS_RESOURCE)
+            || creds.has_cap(crate::process::CAP_SYS_ADMIN)
+    };
+    let revalidation_result = {
+        let mut child = child_arc.lock();
+        child.revalidate_pending_nproc_thread_locked(admission_limit_epoch, has_bypass_cap)
+    };
+    if let Err(e) = revalidation_result {
+        drop(auth);
+        return Err(e);
+    }
+    Ok(auth)
 }
 
 /// Run under SharedCredentials::mutate. The UID helpers touch only these
 /// scalar IDs and capability masks. Stage them without copying group storage.
-/// A failed aggregate transfer must leave credentials, their generation and
-/// dumpability untouched, including the capability side of a root drop.
+/// A failed aggregate transfer (either `NPROC` slot reservation/exec freeze or
+/// `HeapOwner` rebind) must leave credentials, their generation, accounting,
+/// and dumpability untouched, including the capability side of a root drop.
+///
+/// Returns `(changed, displaced_nproc)` on success and stashes any armed
+/// `NprocRebindPlan` into `aborted_plan` if `try_rebind_host_uid` fails, so
+/// BOTH displaced and aborted `Arc` references drop strictly OUTSIDE
+/// `SharedCredentials::mutate` (zero `Arc` drops under credential mutation lock).
 fn apply_accounted_uid(
     creds: &mut crate::process::Credentials,
-    user_ns: &crate::user_namespace::UserNamespace,
+    user_ns: &Arc<crate::user_namespace::UserNamespace>,
     owner: &mm::heap_admission::HeapOwner,
+    nproc_group: Option<&Arc<crate::process::ThreadGroup>>,
+    aborted_plan: &mut Option<crate::process::NprocRebindPlan>,
     apply: impl FnOnce(&mut crate::process::Credentials) -> Result<bool, SyscallError>,
-) -> Result<bool, SyscallError> {
+) -> Result<(bool, Option<crate::process::NprocDisplaced>), SyscallError> {
     let old = crate::process::FullCredentialsSnapshot::from_creds(creds);
     let old_origins = creds.dac_origins.uid();
     let old_host = creds.host_real_ids(user_ns).0;
     let result = apply(creds).and_then(|changed| {
-        if creds.uid != old.uid || old_host != creds.host_real_ids(user_ns).0 {
+        let new_host = creds.host_real_ids(user_ns).0;
+        let mut displaced = None;
+        if creds.uid != old.uid || old_host != new_host {
             let host = user_ns
                 .map_uid_from_ns(creds.uid)
                 .ok_or(SyscallError::EINVAL)?;
-            owner
-                .try_rebind_host_uid(host)
-                .map_err(|_| SyscallError::EAGAIN)?;
+            // Phase 1: Prepare & pin NPROC destination buckets (and verify
+            // no exec accounting freeze is active) strictly BEFORE mutating
+            // HeapOwner so a failure never requires rolling back HeapOwner.
+            let nproc_plan = if old_host != Some(host) {
+                match nproc_group {
+                    Some(group) => Some(crate::process::NprocRebindPlan::prepare_uid_change(
+                        group, user_ns, host,
+                    )?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            // Phase 2: Rebind HeapOwner outside accounting locks. On failure,
+            // transfer `nproc_plan` into `aborted_plan` so unpinning and `Arc`
+            // drops execute strictly after `SharedCredentials::mutate` returns.
+            if owner.try_rebind_host_uid(host).is_err() {
+                *aborted_plan = nproc_plan;
+                return Err(SyscallError::EAGAIN);
+            }
+            // Phase 3: Infallibly commit the aggregate NPROC transfer atomically
+            // and advance the group's real-UID epoch for lazy per-task flags,
+            // deferring `NprocDisplaced` drop until outside `mutate`.
+            if let Some(plan) = nproc_plan {
+                displaced = Some(plan.commit_uid_change());
+            }
         }
-        Ok(changed)
+        Ok((changed, displaced))
     });
     if result.is_err() {
         creds.dac_origins.set_uid(old_origins);
@@ -7497,32 +7852,49 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, uid, u32::MAX).map_err(lsm_error_to_syscall)?;
     }
-    let (shared, mm_arc, user_ns, owner) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, group) = current_creds_and_mm()?;
     validate_mapped_uid(&user_ns, uid)?;
     let mut inner_err = None;
+    let mut aborted_plan = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
-        match apply_accounted_uid(creds, &user_ns, &owner, |c| {
-            apply_setuid_locked(c, &user_ns, uid)
-        }) {
-            Ok(true) => {
+        let had_cap = creds.has_cap(crate::process::CAP_SETUID);
+        match apply_accounted_uid(
+            creds,
+            &user_ns,
+            &group.heap_owner,
+            Some(&group),
+            &mut aborted_plan,
+            |c| apply_setuid_locked(c, &user_ns, uid),
+        ) {
+            Ok((true, displaced)) => {
                 changed = true;
+                used_priv = had_cap;
                 let new = creds.local_uids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
-                Ok(crate::process::CredentialMutation::Changed(()))
+                Ok(crate::process::CredentialMutation::Changed(displaced))
             }
-            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Ok((false, displaced)) => {
+                used_priv = had_cap;
+                Ok(crate::process::CredentialMutation::Unchanged(displaced))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
             }
         }
     });
+    drop(aborted_plan);
     match res {
-        Ok(()) => {
+        Ok(displaced) => {
+            drop(displaced);
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7545,18 +7917,24 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
     validate_mapped_gid(&user_ns, gid)?;
     let mut inner_err = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_gids(&user_ns);
+        let had_cap = creds.has_cap(crate::process::CAP_SETGID);
         match apply_setgid_locked(creds, &user_ns, gid) {
             Ok(true) => {
                 changed = true;
+                used_priv = had_cap;
                 let new = creds.local_gids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
             }
-            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Ok(false) => {
+                used_priv = had_cap;
+                Ok(crate::process::CredentialMutation::Unchanged(()))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
@@ -7565,6 +7943,9 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7580,33 +7961,52 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setresuid(&ctx, ruid, euid, u32::MAX).map_err(lsm_error_to_syscall)?;
     }
-    let (shared, mm_arc, user_ns, owner) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, group) = current_creds_and_mm()?;
     validate_mapped_uid(&user_ns, ruid)?;
     validate_mapped_uid(&user_ns, euid)?;
     let mut inner_err = None;
+    let mut aborted_plan = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
-        match apply_accounted_uid(creds, &user_ns, &owner, |c| {
-            apply_setreuid_locked(c, &user_ns, ruid, euid)
-        }) {
-            Ok(true) => {
+        let unpriv_ok = (ruid == u32::MAX || ruid == old[0] || ruid == old[1])
+            && (euid == u32::MAX || euid == old[0] || euid == old[1] || euid == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETUID);
+        match apply_accounted_uid(
+            creds,
+            &user_ns,
+            &group.heap_owner,
+            Some(&group),
+            &mut aborted_plan,
+            |c| apply_setreuid_locked(c, &user_ns, ruid, euid),
+        ) {
+            Ok((true, displaced)) => {
                 changed = true;
+                used_priv = needs_priv;
                 let new = creds.local_uids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
-                Ok(crate::process::CredentialMutation::Changed(()))
+                Ok(crate::process::CredentialMutation::Changed(displaced))
             }
-            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Ok((false, displaced)) => {
+                used_priv = needs_priv;
+                Ok(crate::process::CredentialMutation::Unchanged(displaced))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
             }
         }
     });
+    drop(aborted_plan);
     match res {
-        Ok(()) => {
+        Ok(displaced) => {
+            drop(displaced);
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7627,18 +8027,26 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
     validate_mapped_gid(&user_ns, egid)?;
     let mut inner_err = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_gids(&user_ns);
+        let unpriv_ok = (rgid == u32::MAX || rgid == old[0] || rgid == old[1])
+            && (egid == u32::MAX || egid == old[0] || egid == old[1] || egid == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETGID);
         match apply_setregid_locked(creds, &user_ns, rgid, egid) {
             Ok(true) => {
                 changed = true;
+                used_priv = needs_priv;
                 let new = creds.local_gids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
             }
-            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Ok(false) => {
+                used_priv = needs_priv;
+                Ok(crate::process::CredentialMutation::Unchanged(()))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
@@ -7647,6 +8055,9 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7665,34 +8076,54 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     if ruid == u32::MAX && euid == u32::MAX && suid == u32::MAX {
         return Ok(0);
     }
-    let (shared, mm_arc, user_ns, owner) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, group) = current_creds_and_mm()?;
     validate_mapped_uid(&user_ns, ruid)?;
     validate_mapped_uid(&user_ns, euid)?;
     validate_mapped_uid(&user_ns, suid)?;
     let mut inner_err = None;
+    let mut aborted_plan = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
-        match apply_accounted_uid(creds, &user_ns, &owner, |c| {
-            apply_setresuid_locked(c, &user_ns, ruid, euid, suid)
-        }) {
-            Ok(true) => {
+        let unpriv_ok = [ruid, euid, suid]
+            .iter()
+            .all(|&v| v == u32::MAX || v == old[0] || v == old[1] || v == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETUID);
+        match apply_accounted_uid(
+            creds,
+            &user_ns,
+            &group.heap_owner,
+            Some(&group),
+            &mut aborted_plan,
+            |c| apply_setresuid_locked(c, &user_ns, ruid, euid, suid),
+        ) {
+            Ok((true, displaced)) => {
                 changed = true;
+                used_priv = needs_priv;
                 let new = creds.local_uids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
-                Ok(crate::process::CredentialMutation::Changed(()))
+                Ok(crate::process::CredentialMutation::Changed(displaced))
             }
-            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Ok((false, displaced)) => {
+                used_priv = needs_priv;
+                Ok(crate::process::CredentialMutation::Unchanged(displaced))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
             }
         }
     });
+    drop(aborted_plan);
     match res {
-        Ok(()) => {
+        Ok(displaced) => {
+            drop(displaced);
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7740,18 +8171,27 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     validate_mapped_gid(&user_ns, sgid)?;
     let mut inner_err = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_gids(&user_ns);
+        let unpriv_ok = [rgid, egid, sgid]
+            .iter()
+            .all(|&v| v == u32::MAX || v == old[0] || v == old[1] || v == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETGID);
         match apply_setresgid_locked(creds, &user_ns, rgid, egid, sgid) {
             Ok(true) => {
                 changed = true;
+                used_priv = needs_priv;
                 let new = creds.local_gids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
             }
-            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Ok(false) => {
+                used_priv = needs_priv;
+                Ok(crate::process::CredentialMutation::Unchanged(()))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
@@ -7760,6 +8200,9 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7814,11 +8257,14 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
     let (shared, mm_arc, user_ns, _) = current_creds_and_mm()?;
     let effective_allowed = lsm_allowed && user_ns.map_uid_from_ns(fsuid).is_some();
     let mut did_change = false;
+    let mut used_priv = false;
     let prev = shared
         .mutate(|creds| {
+            let had_cap = effective_allowed && creds.has_cap(crate::process::CAP_SETUID);
             let (old, changed) = apply_setfsuid_locked(creds, &user_ns, fsuid, effective_allowed);
             if changed {
                 did_change = true;
+                used_priv = had_cap;
                 mm_arc.lock().dumpable = false;
             }
             Ok(if changed {
@@ -7828,6 +8274,9 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
             })
         })
         .map_err(creds_err_to_syscall)?;
+    if used_priv {
+        crate::process::mark_current_acct_su();
+    }
     if did_change {
         crate::process::bump_syscall_slow_event_seq();
     }
@@ -7856,11 +8305,14 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
     let (shared, mm_arc, user_ns, _) = current_creds_and_mm()?;
     let effective_allowed = lsm_allowed && user_ns.map_gid_from_ns(fsgid).is_some();
     let mut did_change = false;
+    let mut used_priv = false;
     let prev = shared
         .mutate(|creds| {
+            let had_cap = effective_allowed && creds.has_cap(crate::process::CAP_SETGID);
             let (old, changed) = apply_setfsgid_locked(creds, &user_ns, fsgid, effective_allowed);
             if changed {
                 did_change = true;
+                used_priv = had_cap;
                 mm_arc.lock().dumpable = false;
             }
             Ok(if changed {
@@ -7870,6 +8322,9 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
             })
         })
         .map_err(creds_err_to_syscall)?;
+    if used_priv {
+        crate::process::mark_current_acct_su();
+    }
     if did_change {
         crate::process::bump_syscall_slow_event_seq();
     }
@@ -8045,6 +8500,7 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
                         && has_cap_setgid
                         && c.supplementary_groups.is_empty()
                     {
+                        proc.thread_group.mark_acct_su();
                         return Some(Ok(0));
                     }
                 }
@@ -8057,6 +8513,7 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
         }
     }
     crate::process::set_current_supplementary_groups(gids_slice).map_err(creds_err_to_syscall)?;
+    crate::process::mark_current_acct_su();
     crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
@@ -8456,8 +8913,22 @@ pub(super) fn sys_setsid() -> SyscallResult {
         let Some(caller_arc) = table.get(caller).and_then(Option::as_ref) else {
             return Err(SyscallError::ESRCH);
         };
-        let tg = &caller_arc.lock().thread_group;
-        tg.set_job(crate::process::JobGroup::new_session(caller_tgid));
+        // Capture the thread-group leader's PID-namespace identity (even if a
+        // non-leader worker thread invoked `setsid`), falling back to `caller`.
+        let leader_identity = if caller != caller_tgid {
+            match table.get(caller_tgid).and_then(Option::as_ref) {
+                Some(leader_arc) => leader_arc.lock().try_capture_pid_ns_identity()?,
+                None => crate::pid_namespace::PgidNsIdentity::empty(),
+            }
+        } else {
+            caller_arc.lock().try_capture_pid_ns_identity()?
+        };
+        let caller_proc = caller_arc.lock();
+        let tg = &caller_proc.thread_group;
+        tg.set_job_with_pgid_identity(
+            crate::process::JobGroup::new_session(caller_tgid),
+            leader_identity,
+        );
         tg.set_has_ctty(false);
         crate::process::bump_syscall_slow_event_seq();
     }
@@ -8537,45 +9008,139 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
         .get(target_global)
         .and_then(Option::as_ref)
         .ok_or(SyscallError::ESRCH)?;
-    let (target_tgid, target_ppid, target_sid, target_execed, target_group) = {
+    let (
+        target_pid,
+        target_tgid,
+        target_ppid,
+        target_sid,
+        target_execed,
+        target_group,
+        target_self_local,
+    ) = {
         let t = target_arc.lock();
         if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
             return Err(SyscallError::ESRCH);
         }
+        let self_local = owning_ns
+            .as_ref()
+            .filter(|ns| !ns.is_root())
+            .and_then(|ns| t.wait_pid_in_namespace(ns));
         (
+            t.pid,
             t.tgid,
             t.ppid,
             t.thread_group.sid(),
             t.thread_group.has_execed(),
             Arc::clone(&t.thread_group),
+            self_local,
         )
     };
+    let target_local_tgid = owning_ns
+        .as_ref()
+        .filter(|ns| !ns.is_root())
+        .and_then(|ns| {
+            crate::pid_namespace::pid_in_namespace(ns, target_tgid).or_else(|| {
+                // Only use `target_self_local` when target IS the thread-group
+                // leader; for a non-leader worker thread whose leader is already
+                // detached/zombie, read the leader PCB's preserved local TGID
+                // instead of the worker's local TID.
+                if target_pid == target_tgid {
+                    target_self_local
+                } else {
+                    table
+                        .get(target_tgid)
+                        .and_then(Option::as_ref)
+                        .and_then(|leader| leader.lock().wait_pid_in_namespace(ns))
+                }
+            })
+        });
 
-    let new_pgid = if pgid == 0 {
-        target_tgid
-    } else {
-        match &owning_ns {
-            Some(ns) if ns.is_root() => pgid as ProcessId,
-            Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(ns, pgid as ProcessId)
-                .ok_or(SyscallError::EPERM)?,
-            None => pgid as ProcessId,
+    let (current, current_identity) = target_group.job_and_pgid_ns_identity();
+    let mut existing = None;
+    let mut cross_session_collision = false;
+    let new_pgid = match &owning_ns {
+        Some(ns) if !ns.is_root() => {
+            let local_pgid = if pgid == 0 {
+                target_local_tgid
+            } else {
+                Some(pgid as ProcessId)
+            };
+            if let Some(local_pgid) = local_pgid {
+                // Check surviving process groups via their preserved
+                // `PgidNsIdentity` BEFORE live PID lookup / self-group creation
+                // for BOTH explicit `pgid > 0` and implicit `pgid == 0` so a
+                // reused local PID held by an unrelated non-leader after leader
+                // reap can neither shadow nor collide with a surviving group.
+                // Defer cross-session EPERM until after `validate_setpgid_rules`
+                // so POSIX ESRCH / EACCES precedence is strictly preserved.
+                if current_identity.pid_in(ns.id().raw()) == Some(local_pgid) {
+                    if !current.same_session(caller_job) {
+                        cross_session_collision = true;
+                    } else {
+                        existing = Some((current, current_identity.clone()));
+                    }
+                    current.pgid
+                } else {
+                    let mut found_pgid = None;
+                    for arc in table.iter().flatten() {
+                        let p = arc.lock();
+                        if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
+                            continue;
+                        }
+                        let (job, id) = p.thread_group.job_and_pgid_ns_identity();
+                        if id.pid_in(ns.id().raw()) == Some(local_pgid) {
+                            if !job.same_session(caller_job) {
+                                cross_session_collision = true;
+                            } else {
+                                existing = Some((job, id));
+                            }
+                            found_pgid = Some(job.pgid);
+                            break;
+                        }
+                    }
+                    if let Some(pg) = found_pgid {
+                        pg
+                    } else if pgid == 0 {
+                        target_tgid
+                    } else {
+                        crate::pid_namespace::resolve_pid_in_namespace(ns, local_pgid)
+                            .ok_or(SyscallError::EPERM)?
+                    }
+                }
+            } else if pgid == 0 {
+                target_tgid
+            } else {
+                return Err(SyscallError::EPERM);
+            }
+        }
+        _ => {
+            if pgid == 0 {
+                target_tgid
+            } else {
+                pgid as ProcessId
+            }
         }
     };
 
-    let current = target_group.job();
-    let mut existing = None;
-    if current.pgid == new_pgid {
-        existing = Some(current);
-    } else {
-        for arc in table.iter().flatten() {
-            let p = arc.lock();
-            if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
-                continue;
-            }
-            let job = p.thread_group.job();
-            if job.pgid == new_pgid && job.same_session(caller_job) {
-                existing = Some(job);
-                break;
+    if existing.is_none() && !cross_session_collision {
+        if current.pgid == new_pgid {
+            existing = Some((current, current_identity));
+        } else {
+            for arc in table.iter().flatten() {
+                let p = arc.lock();
+                if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
+                    continue;
+                }
+                let (job, id) = p.thread_group.job_and_pgid_ns_identity();
+                if job.pgid == new_pgid && job.same_session(caller_job) {
+                    let id = if p.tgid == new_pgid && p.pid == p.tgid && id.is_empty() {
+                        p.try_capture_pid_ns_identity()?
+                    } else {
+                        id
+                    };
+                    existing = Some((job, id));
+                    break;
+                }
             }
         }
     }
@@ -8592,11 +9157,30 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
     )?;
 
     // Preserve ESRCH / EACCES precedence above. Equal numbers alone
-    // cannot authorize a join after the session leader's PID is reused.
-    if !current.same_session(caller_job) {
+    // cannot authorize a join after the session leader's PID is reused, nor
+    // may a target collide with a surviving group in another session.
+    if !current.same_session(caller_job) || cross_session_collision {
         return Err(SyscallError::EPERM);
     }
-    target_group.set_job(existing.unwrap_or_else(|| current.new_group(new_pgid)));
+    let (next_job, next_identity) = match existing {
+        Some(found) => found,
+        None => {
+            // When a non-leader thread invokes `setpgid(0, 0)`, the new process
+            // group's ID is `target_tgid` (the thread-group leader), so capture
+            // the leader's namespace identity only now that all validation
+            // succeeded and a new group actually requires it.
+            let target_identity = if target_global != target_tgid {
+                match table.get(target_tgid).and_then(Option::as_ref) {
+                    Some(leader_arc) => leader_arc.lock().try_capture_pid_ns_identity()?,
+                    None => crate::pid_namespace::PgidNsIdentity::empty(),
+                }
+            } else {
+                target_arc.lock().try_capture_pid_ns_identity()?
+            };
+            (current.new_group(new_pgid), target_identity)
+        }
+    };
+    target_group.set_job_with_pgid_identity(next_job, next_identity);
     Ok(0)
 }
 
@@ -8662,7 +9246,7 @@ pub(super) fn waitid_validate_args(
                 return Err(SyscallError::EINVAL);
             }
             // id == 0 means caller's own PGID (resolved by sys_waitid before scan).
-            WaitTarget::Pgid(id as ProcessId)
+            WaitTarget::LocalPgid(id as ProcessId)
         }
         P_PIDFD => {
             if id < 0 {
@@ -8749,26 +9333,11 @@ pub(super) fn sys_waitid(
             }
         }
     }
-    if let WaitTarget::Pgid(local_pgid) = target {
+    if let WaitTarget::LocalPgid(0) = target {
         let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
         let caller = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
-        let (caller_pgid, owning_ns) = {
-            let p = caller.lock();
-            (
-                p.thread_group.pgid(),
-                crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
-            )
-        };
-        let global_pgid = if local_pgid == 0 {
-            caller_pgid
-        } else {
-            match owning_ns {
-                Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(&ns, local_pgid)
-                    .ok_or(SyscallError::ECHILD)?,
-                None => local_pgid,
-            }
-        };
-        target = WaitTarget::Pgid(global_pgid);
+        let caller_pgid = caller.lock().thread_group.pgid();
+        target = WaitTarget::GlobalPgid(caller_pgid);
     }
 
     let caller_user_ns = current_pid()
@@ -8865,11 +9434,11 @@ mod waitid_oracle_tests {
         // P_PGID is now supported (0 = caller's PGID, >0 = explicit PGID, <0 = EINVAL).
         assert!(matches!(
             waitid_validate_args(P_PGID, 0, WEXITED),
-            Ok((WaitTarget::Pgid(0), _))
+            Ok((WaitTarget::LocalPgid(0), _))
         ));
         assert!(matches!(
             waitid_validate_args(P_PGID, 7, WEXITED),
-            Ok((WaitTarget::Pgid(7), _))
+            Ok((WaitTarget::LocalPgid(7), _))
         ));
         assert_eq!(
             waitid_validate_args(P_PGID, -1, WEXITED),
@@ -9327,31 +9896,28 @@ mod waitid_oracle_tests {
         // change updates the same owner shared by CLONE_THREAD siblings.
         let owner = mm::heap_admission::HeapOwner::try_new_for_uid(0).unwrap();
         let sibling = Arc::clone(&owner);
+        let mut aborted = None;
         assert_eq!(
-            apply_accounted_uid(&mut root, &ns, &owner, |c| apply_setresuid_locked(
-                c,
-                &ns,
-                u32::MAX,
-                1000,
-                u32::MAX
-            )),
+            apply_accounted_uid(&mut root, &ns, &owner, None, &mut aborted, |c| {
+                apply_setresuid_locked(c, &ns, u32::MAX, 1000, u32::MAX)
+            })
+            .map(|(changed, _)| changed),
             Ok(true)
         );
         assert_eq!(sibling.host_uid(), Some(0));
         assert_eq!(
-            apply_accounted_uid(&mut root, &ns, &owner, |c| apply_setreuid_locked(
-                c,
-                &ns,
-                u32::MAX,
-                0
-            )),
+            apply_accounted_uid(&mut root, &ns, &owner, None, &mut aborted, |c| {
+                apply_setreuid_locked(c, &ns, u32::MAX, 0)
+            })
+            .map(|(changed, _)| changed),
             Ok(true)
         );
         assert_eq!(sibling.host_uid(), Some(0));
         assert_eq!(
-            apply_accounted_uid(&mut root, &ns, &owner, |c| apply_setuid_locked(
-                c, &ns, 1000
-            )),
+            apply_accounted_uid(&mut root, &ns, &owner, None, &mut aborted, |c| {
+                apply_setuid_locked(c, &ns, 1000)
+            })
+            .map(|(changed, _)| changed),
             Ok(true)
         );
         assert_eq!(sibling.host_uid(), Some(1000));
@@ -9488,14 +10054,21 @@ mod waitid_oracle_tests {
         assert_eq!(child.host_fs_ids(&nested), (Some(5000), Some(4000)));
         assert_eq!(child.host_group(&nested, 3000), Some(3000));
         let owner = mm::heap_admission::HeapOwner::try_new_for_uid(1000).unwrap();
+        let mut aborted = None;
         assert_eq!(
-            apply_accounted_uid(&mut c, &ns, &owner, |c| apply_setuid_locked(c, &ns, 1111)),
+            apply_accounted_uid(&mut c, &ns, &owner, None, &mut aborted, |c| {
+                apply_setuid_locked(c, &ns, 1111)
+            })
+            .map(|(changed, _)| changed),
             Err(SyscallError::EINVAL)
         );
         assert_eq!(c.host_real_ids(&ns).0, Some(1000));
         assert_eq!(c.host_fs_ids(&ns).0, Some(5000));
         assert_eq!(
-            apply_accounted_uid(&mut c, &ns, &owner, |c| apply_setuid_locked(c, &ns, 1000)),
+            apply_accounted_uid(&mut c, &ns, &owner, None, &mut aborted, |c| {
+                apply_setuid_locked(c, &ns, 1000)
+            })
+            .map(|(changed, _)| changed),
             Ok(true)
         );
         assert_eq!(owner.host_uid(), Some(5000));
@@ -9783,6 +10356,491 @@ mod waitid_oracle_tests {
     }
 
     #[test]
+    fn apply_accounted_uid_nproc_atomicity_and_exec_freeze_rollback() {
+        mm::publish_heap_budgets();
+        let root = crate::user_namespace::root_user_namespace();
+        let iso_ns = crate::UserNamespace::new_child(Arc::clone(&root)).expect("iso ns");
+        let ns_id = iso_ns.id().raw();
+        iso_ns
+            .set_uid_map_from_parent(
+                // lint-fallible: INFALLIBLE-OK(hosted unit test)
+                alloc::vec![
+                    crate::UidGidMapping {
+                        ns_id: 0,
+                        host_id: 460_000,
+                        count: 1,
+                    },
+                    crate::UidGidMapping {
+                        ns_id: 1000,
+                        host_id: 460_001,
+                        count: 1,
+                    },
+                    crate::UidGidMapping {
+                        ns_id: 2000,
+                        host_id: 460_002,
+                        count: 1,
+                    },
+                ],
+                &root,
+                0,
+                true,
+                true,
+            )
+            .expect("uid_map");
+
+        let pcb = crate::process::Process::try_new_pcb(
+            9998,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("nproc-uid-tx", ""),
+            120,
+        )
+        .expect("pcb");
+        let res = crate::process::NprocReservation::try_acquire_standalone(
+            crate::process::NprocIdentity::new(Arc::clone(&iso_ns), 460_000),
+            crate::process::RLIM_INFINITY,
+            false,
+        )
+        .expect("initial nproc");
+        let group = {
+            let mut p = pcb.lock();
+            p.user_ns = Arc::clone(&iso_ns);
+            p.update_rlimit_nproc_locked(crate::process::RLimit {
+                rlim_cur: 1,
+                rlim_max: 10,
+            });
+            p.thread_group
+                .heap_owner
+                .try_rebind_host_uid(460_000)
+                .expect("rebind initial heap uid");
+            // Attach reservation directly through NprocAdmission path and commit.
+            let disarmed = crate::process::NprocAdmission::Reserved(res, 0)
+                .install_unpublished_locked(&mut p)
+                .expect("install");
+            drop(disarmed);
+            p.commit_pending_nproc_locked();
+            Arc::clone(&p.thread_group)
+        };
+        assert_eq!(crate::process::nproc_count_for((ns_id, 460_000)), 1);
+
+        let mut creds = crate::process::Credentials::with_ids(0, 0, 0, 0);
+        creds.cap_effective = 1 << crate::process::CAP_SETUID;
+        creds.cap_permitted = 1 << crate::process::CAP_SETUID;
+        creds.keepcaps = true;
+
+        let mut aborted = None;
+        // Effective-only change must NOT move NPROC charge or advance uid_epoch.
+        assert_eq!(
+            apply_accounted_uid(
+                &mut creds,
+                &iso_ns,
+                &group.heap_owner,
+                Some(&group),
+                &mut aborted,
+                |c| apply_setresuid_locked(c, &iso_ns, u32::MAX, 1000, u32::MAX),
+            )
+            .map(|(changed, _)| changed),
+            Ok(true)
+        );
+        // Restore effective CAP_SETUID (keepcaps kept it in cap_permitted) for subsequent transitions.
+        creds.cap_effective = 1 << crate::process::CAP_SETUID;
+        assert_eq!(crate::process::nproc_count_for((ns_id, 460_000)), 1);
+        assert_eq!(crate::process::nproc_count_for((ns_id, 460_001)), 0);
+        assert_eq!(group.heap_owner.host_uid(), Some(460_000));
+
+        // While exec accounting freeze is active, real-UID change must fail with EAGAIN
+        // and leave credentials, HeapOwner, and NPROC_COUNTS completely untouched!
+        assert_eq!(
+            crate::process::check_and_freeze_exec_nproc(&pcb, &group),
+            Ok(())
+        );
+        let freeze_guard = crate::process::ExecNprocFreezeGuard::new(Arc::clone(&group));
+        assert_eq!(
+            apply_accounted_uid(
+                &mut creds,
+                &iso_ns,
+                &group.heap_owner,
+                Some(&group),
+                &mut aborted,
+                |c| apply_setresuid_locked(c, &iso_ns, 1000, 1000, 1000),
+            )
+            .map(|(changed, _)| changed),
+            Err(SyscallError::EAGAIN)
+        );
+        drop(aborted.take());
+        assert_eq!(creds.uid, 0);
+        assert_eq!(creds.euid, 1000);
+        assert_eq!(group.heap_owner.host_uid(), Some(460_000));
+        assert_eq!(crate::process::nproc_count_for((ns_id, 460_000)), 1);
+        assert_eq!(crate::process::nproc_count_for((ns_id, 460_001)), 0);
+        drop(freeze_guard);
+
+        // Once freeze drops, real-UID transition into an already-occupied bucket succeeds
+        // atomically for creds + HeapOwner + NPROC_COUNTS, and sets execve EAGAIN.
+        let bystander = crate::process::NprocCharge::acquire_unconditional((ns_id, 460_002));
+        let (changed, displaced) = apply_accounted_uid(
+            &mut creds,
+            &iso_ns,
+            &group.heap_owner,
+            Some(&group),
+            &mut aborted,
+            |c| apply_setresuid_locked(c, &iso_ns, 2000, 2000, 2000),
+        )
+        .expect("uid transition");
+        assert!(changed);
+        drop(displaced);
+        assert_eq!(creds.uid, 2000);
+        assert_eq!(group.heap_owner.host_uid(), Some(460_002));
+        assert_eq!(crate::process::nproc_count_for((ns_id, 460_000)), 0);
+        assert_eq!(crate::process::nproc_count_for((ns_id, 460_002)), 2);
+        assert_eq!(
+            crate::process::check_execve_nproc_exceeded(&pcb),
+            Err(SyscallError::EAGAIN)
+        );
+        drop(bystander);
+        assert_eq!(crate::process::check_execve_nproc_exceeded(&pcb), Ok(()));
+        drop(pcb);
+        assert_eq!(crate::process::nproc_count_for((ns_id, 460_002)), 0);
+    }
+
+    #[test]
+    fn clone_thread_nproc_revalidation_failure_releases_child_lock_and_cleans_up() {
+        mm::publish_heap_budgets();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let fixture = crate::process::child_creation_test_support::Fixture::new();
+        let (_, child_pid) = fixture.pids();
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        let iso_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
+            .expect("iso user_ns");
+        let ns_id = iso_ns.id().raw();
+
+        // Install committed leader charge on parent under UID 470_001.
+        let r_parent = crate::process::NprocReservation::try_acquire_standalone(
+            crate::process::NprocIdentity::new(Arc::clone(&iso_ns), 470_001),
+            crate::process::RLIM_INFINITY,
+            false,
+        )
+        .expect("parent nproc");
+        let (parent_creds_arc, group) = {
+            let mut p = fixture.parent.lock();
+            p.user_ns = Arc::clone(&iso_ns);
+            p.update_rlimit_nproc_locked(crate::process::RLimit {
+                rlim_cur: 10,
+                rlim_max: 10,
+            });
+            let disarmed = r_parent.attach_to_pcb_locked(&mut p, 0);
+            drop(disarmed);
+            p.commit_pending_nproc_locked();
+            (p.shared_credentials(), Arc::clone(&p.thread_group))
+        };
+
+        // Attach pending CLONE_THREAD child to the same thread group under UID 470_001.
+        let (r_child, ep_child, lim_ep_child) =
+            crate::process::NprocReservation::try_acquire_for_group(
+                &group,
+                crate::process::NprocIdentity::new(Arc::clone(&iso_ns), 470_001),
+                false,
+            )
+            .expect("child pending nproc");
+        {
+            let mut c = fixture.child.lock();
+            c.user_ns = Arc::clone(&iso_ns);
+            c.thread_group = Arc::clone(&group);
+            group.join_locked();
+            let disarmed = r_child.attach_to_pcb_locked(&mut c, ep_child);
+            drop(disarmed);
+        }
+        assert_eq!(crate::process::nproc_committed_for((ns_id, 470_001)), 1);
+        assert_eq!(crate::process::nproc_count_for((ns_id, 470_001)), 2);
+
+        // Lower shared limit to 1 and migrate group to UID 470_002 (committed = 1, reserved = 1).
+        group.set_rlimit_nproc(crate::process::RLimit {
+            rlim_cur: 1,
+            rlim_max: 10,
+        });
+        let plan = crate::process::NprocRebindPlan::prepare_uid_change(&group, &iso_ns, 470_002)
+            .expect("prepare rebind");
+        let displaced = plan.commit_uid_change();
+        drop(displaced);
+        assert_eq!(crate::process::nproc_count_for((ns_id, 470_001)), 0);
+        assert_eq!(crate::process::nproc_committed_for((ns_id, 470_002)), 1);
+        assert_eq!(crate::process::nproc_count_for((ns_id, 470_002)), 2);
+
+        // Exercise the real production commit gate against the authoritative
+        // lowered limit 1 (committed = 1 >= 1 -> EAGAIN).
+        // Crucially, both child PCB lock and CredentialAuthorization MUST be released
+        // before returning Err so rollback (ptrace + cleanup_unscheduled_process) never deadlocks.
+        let gate_res =
+            begin_clone_thread_nproc_commit_gate(&parent_creds_arc, &fixture.child, lim_ep_child);
+        assert_eq!(gate_res.err(), Some(SyscallError::EAGAIN));
+        crate::retry_hosted_contention(|| fixture.child.try_lock().is_some().then_some(()));
+        // Rollback sequence identical to sys_clone_with_extra.
+        let _ = super::ptrace::rollback_child_ptrace_auto_attach(&fixture.child, None);
+        let retired = fixture.parent.lock().remove_child_defer_reclaim(child_pid);
+        drop(retired);
+        crate::process::cleanup_unscheduled_process(child_pid);
+        fixture.assert_child_removed();
+        assert_eq!(crate::process::nproc_committed_for((ns_id, 470_002)), 1);
+        assert_eq!(crate::process::nproc_count_for((ns_id, 470_002)), 1);
+        drop(fixture);
+        assert_eq!(crate::process::nproc_count_for((ns_id, 470_002)), 0);
+        assert_eq!(crate::process::nproc_committed_for((ns_id, 470_002)), 0);
+    }
+
+    #[test]
+    fn cgroup_kill_overlap_rollback_releases_nproc_reservations_immediately() {
+        mm::publish_heap_budgets();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        // Serialize global cgroup registry mutations with `cgroup_limit_tests`
+        // (including nonblocking cpuset lookups) so parallel hosted runs never race.
+        let _cg_registry_guard = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
+        crate::cgroup::init();
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        let iso_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
+            .expect("iso user_ns");
+        let ns_id = iso_ns.id().raw();
+
+        /// Panic-safe RAII cgroup fixture modeled on `cgroup::TestCgroupScope`:
+        /// detaches every tracked task and deletes every created cgroup on
+        /// unwinding, and verifies clean deletion on normal completion.
+        struct CgroupRollbackScope {
+            cgroups: alloc::vec::Vec<crate::cgroup::CgroupId>,
+            attached: alloc::vec::Vec<(crate::cgroup::CgroupId, u64)>,
+        }
+        impl CgroupRollbackScope {
+            fn new() -> Self {
+                Self {
+                    cgroups: alloc::vec::Vec::new(),
+                    attached: alloc::vec::Vec::new(),
+                }
+            }
+            fn create(&mut self, parent_id: crate::cgroup::CgroupId) -> crate::cgroup::CgroupArc {
+                let cg = crate::cgroup::create_cgroup(
+                    parent_id,
+                    crate::cgroup::CgroupControllers::all(),
+                )
+                .expect("create cgroup");
+                self.cgroups.push(cg.id());
+                cg
+            }
+            fn attach(&mut self, cg: &crate::cgroup::CgroupArc, tid: u64) {
+                cg.attach_task(tid).expect("attach task");
+                self.attached.push((cg.id(), tid));
+            }
+            fn track_tentative_attach(&mut self, cg_id: crate::cgroup::CgroupId, tid: u64) {
+                self.attached.push((cg_id, tid));
+            }
+            fn finish_checked(mut self) {
+                for &(cg_id, tid) in self.attached.iter().rev() {
+                    crate::cgroup::detach_task_by_id(cg_id, tid);
+                }
+                self.attached.clear();
+                for &cg_id in self.cgroups.iter().rev() {
+                    crate::cgroup::delete_cgroup(cg_id).expect("clean cgroup deletion");
+                }
+                self.cgroups.clear();
+            }
+        }
+        impl Drop for CgroupRollbackScope {
+            fn drop(&mut self) {
+                for &(cg_id, tid) in self.attached.iter().rev() {
+                    crate::cgroup::detach_task_by_id(cg_id, tid);
+                }
+                for &cg_id in self.cgroups.iter().rev() {
+                    let _ = crate::cgroup::delete_cgroup(cg_id);
+                }
+            }
+        }
+
+        // Test BOTH standalone reservation (fork/non-thread clone) and
+        // pending-group reservation (CLONE_THREAD) across a real mid-attach
+        // ancestor `kill_subtree()` overlap (`try_attach_once_against_kill_with_hook`
+        // detaching the child and returning `NeedWaitAndRetry`, followed by
+        // `ParentKilled` and centralized rollback).
+        for is_thread in [false, true] {
+            let mut cg_scope = CgroupRollbackScope::new();
+            let parent_cg = cg_scope.create(0);
+            let child_cg = cg_scope.create(parent_cg.id());
+            let child_cg_id = child_cg.id();
+
+            let fixture = crate::process::child_creation_test_support::Fixture::new();
+            let (parent_pid, child_pid) = fixture.pids();
+            cg_scope.attach(&child_cg, parent_pid as u64);
+
+            let r_parent = crate::process::NprocReservation::try_acquire_standalone(
+                crate::process::NprocIdentity::new(Arc::clone(&iso_ns), 471_001),
+                crate::process::RLIM_INFINITY,
+                false,
+            )
+            .expect("parent nproc");
+            let group = {
+                let mut p = fixture.parent.lock();
+                p.user_ns = Arc::clone(&iso_ns);
+                p.set_cgroup_id(child_cg_id);
+                p.update_rlimit_nproc_locked(crate::process::RLimit {
+                    rlim_cur: 10,
+                    rlim_max: 10,
+                });
+                let disarmed = r_parent.attach_to_pcb_locked(&mut p, 0);
+                drop(disarmed);
+                p.commit_pending_nproc_locked();
+                Arc::clone(&p.thread_group)
+            };
+
+            if is_thread {
+                let (r_child, ep, _) = crate::process::NprocReservation::try_acquire_for_group(
+                    &group,
+                    crate::process::NprocIdentity::new(Arc::clone(&iso_ns), 471_001),
+                    false,
+                )
+                .expect("thread nproc");
+                let mut c = fixture.child.lock();
+                c.user_ns = Arc::clone(&iso_ns);
+                c.thread_group = Arc::clone(&group);
+                group.join_locked();
+                let disarmed = r_child.attach_to_pcb_locked(&mut c, ep);
+                drop(disarmed);
+            } else {
+                let r_child = crate::process::NprocReservation::try_acquire_standalone(
+                    crate::process::NprocIdentity::new(Arc::clone(&iso_ns), 471_001),
+                    10,
+                    false,
+                )
+                .expect("standalone nproc");
+                let mut c = fixture.child.lock();
+                c.user_ns = Arc::clone(&iso_ns);
+                let disarmed = r_child.attach_to_pcb_locked(&mut c, 0);
+                drop(disarmed);
+            }
+            assert_eq!(crate::process::nproc_committed_for((ns_id, 471_001)), 1);
+            assert_eq!(crate::process::nproc_count_for((ns_id, 471_001)), 2);
+
+            // Real mid-attach overlap: track tentative child attachment BEFORE
+            // entering the production helper so even a panic inside the hook
+            // cleanly detaches both child and parent on unwind (R2-C5).
+            // `child_pid` enters `child_cg`, then an overlapping ancestor
+            // `kill_subtree()` fires before verification — delivering real
+            // SIGKILL (`parent.pending_kill`) without any synthetic store,
+            // bumping `kill_seq`, forcing detachment of `child_pid`, and
+            // returning `NeedWaitAndRetry`.
+            cg_scope.track_tentative_attach(child_cg_id, child_pid as u64);
+            let seq_before = parent_cg.kill_seq();
+            let mut saw_child_attached = false;
+            let step = crate::cgroup::try_attach_once_against_kill_with_hook(
+                child_cg_id,
+                child_pid as u64,
+                true,
+                || {
+                    saw_child_attached = child_cg.has_task(child_pid as u64);
+                    parent_cg.kill_subtree().expect("ancestor kill_subtree");
+                },
+            )
+            .expect("overlap step");
+            assert!(
+                saw_child_attached,
+                "child must actually enter cgroup before overlapping kill_subtree fires"
+            );
+            assert!(
+                fixture
+                    .parent
+                    .lock()
+                    .pending_kill
+                    .load(core::sync::atomic::Ordering::Acquire),
+                "production kill_subtree() itself must set parent.pending_kill"
+            );
+            assert_eq!(step, crate::cgroup::KillSafeAttachStep::NeedWaitAndRetry);
+            assert_eq!(parent_cg.kill_seq(), seq_before + 1);
+            assert!(
+                !child_cg.has_task(child_pid as u64),
+                "overlapping kill_subtree must detach child immediately"
+            );
+            assert_eq!(child_cg.task_count(), 1);
+
+            // Subsequent retry observes `parent.pending_kill` armed by the kill
+            // and aborts with `ParentKilled`.
+            let retry_res = crate::cgroup::attach_task_serialized_against_kill(
+                child_cg_id,
+                child_pid as u64,
+                true,
+                || {
+                    fixture
+                        .parent
+                        .lock()
+                        .pending_kill
+                        .load(core::sync::atomic::Ordering::Acquire)
+                },
+            );
+            assert_eq!(
+                retry_res,
+                Err(crate::cgroup::KillSafeAttachError::ParentKilled)
+            );
+            assert!(!child_cg.has_task(child_pid as u64));
+
+            // Retain an external Arc to the child across rollback to prove the
+            // NPROC reservation is released immediately during cleanup, not
+            // delayed until the last external Arc drops.
+            let retained_child = Arc::clone(&fixture.child);
+            crate::process::cleanup_unscheduled_process(child_pid);
+            fixture.assert_child_removed();
+            assert!(!child_cg.has_task(child_pid as u64));
+            assert_eq!(child_cg.task_count(), 1);
+            assert_eq!(crate::process::nproc_committed_for((ns_id, 471_001)), 1);
+            assert_eq!(
+                crate::process::nproc_count_for((ns_id, 471_001)),
+                1,
+                "cgroup.kill overlap rollback (is_thread={}) must release child NPROC immediately even with retained Arc",
+                is_thread
+            );
+            drop(retained_child);
+
+            drop(fixture);
+            cg_scope.finish_checked();
+            assert_eq!(crate::process::nproc_count_for((ns_id, 471_001)), 0);
+            assert_eq!(crate::process::nproc_committed_for((ns_id, 471_001)), 0);
+        }
+
+        // R2-C5: Injected-panic regression proving `CgroupRollbackScope` detaches
+        // a tentatively attached child and cleanly deletes BOTH cgroups if the
+        // hook panics mid-attachment.
+        extern crate std;
+        let mut leaked_ids = (0u64, 0u64);
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cg_scope = CgroupRollbackScope::new();
+            let parent_cg = cg_scope.create(0);
+            let child_cg = cg_scope.create(parent_cg.id());
+            leaked_ids = (parent_cg.id(), child_cg.id());
+            let fixture = crate::process::child_creation_test_support::Fixture::new();
+            let (parent_pid, child_pid) = fixture.pids();
+            cg_scope.attach(&child_cg, parent_pid as u64);
+            cg_scope.track_tentative_attach(child_cg.id(), child_pid as u64);
+            let _ = crate::cgroup::try_attach_once_against_kill_with_hook(
+                child_cg.id(),
+                child_pid as u64,
+                true,
+                || {
+                    assert!(child_cg.has_task(child_pid as u64));
+                    panic!("injected mid-attach panic");
+                },
+            );
+        }));
+        let err = unwind_res.expect_err("injected panic must unwind");
+        let msg = err.downcast_ref::<&str>().copied().or_else(|| {
+            err.downcast_ref::<alloc::string::String>()
+                .map(|s| s.as_str())
+        });
+        if msg != Some("injected mid-attach panic") {
+            std::panic::resume_unwind(err);
+        }
+        assert!(
+            crate::cgroup::lookup_cgroup(leaked_ids.1).is_none(),
+            "child cgroup must be cleanly removed on mid-attach panic unwind"
+        );
+        assert!(
+            crate::cgroup::lookup_cgroup(leaked_ids.0).is_none(),
+            "parent cgroup must be cleanly removed on mid-attach panic unwind"
+        );
+    }
+
+    #[test]
     fn wait_reap_core_restores_ready_before_publish_for_all_events() {
         mm::publish_heap_budgets();
         let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
@@ -10050,6 +11108,7 @@ mod waitid_oracle_tests {
                     tracee_generation: child.lock().generation,
                     view_pid: child_pid,
                     pgid: parent_pid,
+                    view_pgid: parent_pid,
                     exit_code: 7,
                     term_sig: 0,
                     core_dumped: false,
@@ -10084,5 +11143,560 @@ mod waitid_oracle_tests {
         .expect("cached ptrace exit wait")
         .expect("cached ptrace exit outcome");
         assert!(saw_cached);
+    }
+
+    #[test]
+    fn failed_clone_thread_cleanup_preserves_console_and_hangup_clears_session_ctty() {
+        mm::publish_heap_budgets();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        let (leader_pid, thread_pid, child_pid, leader, child) = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let base = (256..512)
+                .step_by(4)
+                .find(|&b| (b..b + 3).all(|p| table.get(p).is_none_or(Option::is_none)))
+                .expect("unused console ctty fixture slots");
+            let leader = crate::process::Process::try_new_pcb(
+                base,
+                1,
+                crate::process::ProcessNameSnapshot::from_parts("ctty-leader", ""),
+                120,
+            )
+            .expect("leader pcb");
+            let thread = crate::process::Process::try_new_pcb(
+                base + 1,
+                1,
+                crate::process::ProcessNameSnapshot::from_parts("ctty-thread", ""),
+                120,
+            )
+            .expect("thread pcb");
+            let child = crate::process::Process::try_new_pcb(
+                base + 2,
+                base,
+                crate::process::ProcessNameSnapshot::from_parts("ctty-child", ""),
+                120,
+            )
+            .expect("child pcb");
+
+            let leader_tg = Arc::clone(&leader.lock().thread_group);
+            let session_job = crate::process::JobGroup::new_session(base);
+            leader_tg.set_job(session_job);
+            leader_tg.set_has_ctty(true);
+            leader_tg.join_locked();
+            {
+                let mut t = thread.lock();
+                t.tgid = base;
+                t.thread_group = Arc::clone(&leader_tg);
+                t.group_live = false;
+            }
+            {
+                let c = child.lock();
+                c.thread_group.inherit_job_control(&leader_tg);
+                assert!(c.thread_group.has_console_ctty());
+            }
+
+            if table.len() < base + 3 {
+                let missing = base + 3 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < base + 3 {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            table[base] = Some(leader.clone());
+            table[base + 1] = Some(thread);
+            table[base + 2] = Some(child.clone());
+            (base, base + 1, base + 2, leader, child)
+        };
+
+        let session_job = leader.lock().thread_group.job();
+        struct Cleanup {
+            leader_pid: ProcessId,
+            thread_pid: ProcessId,
+            child_pid: ProcessId,
+            session_job: crate::process::JobGroup,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = crate::process::console_tty_release_session(self.session_job);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                for pid in [self.leader_pid, self.thread_pid, self.child_pid] {
+                    if let Some(slot) = table.get_mut(pid) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            leader_pid,
+            thread_pid,
+            child_pid,
+            session_job,
+        };
+
+        assert!(crate::process::console_tty_attach(session_job, true, true).is_ok());
+
+        // B1 regression: rolling back an unscheduled CLONE_THREAD child must
+        // NOT detach CONSOLE_TTY from the surviving session leader.
+        crate::process::cleanup_unscheduled_process(thread_pid);
+        assert_eq!(
+            crate::process::console_tty_get_sid(session_job, true),
+            Ok(leader_pid)
+        );
+        assert!(leader.lock().thread_group.has_console_ctty());
+
+        // B5 regression: session-leader console hangup clears CTTY_CONSOLE on
+        // surviving session members, while aborting if the session concurrently
+        // re-attached to CONSOLE_TTY.
+        assert!(crate::process::console_tty_release_session_for_hangup(session_job).is_some());
+        // Simulate concurrent TIOCSCTTY reattach before clear_session_console_ctty runs.
+        assert!(crate::process::console_tty_attach(session_job, true, true).is_ok());
+        crate::process::clear_session_console_ctty(session_job);
+        assert!(leader.lock().thread_group.has_console_ctty());
+        assert!(child.lock().thread_group.has_console_ctty());
+
+        // When console remains detached, clear_session_console_ctty clears all members.
+        assert!(crate::process::console_tty_release_session_for_hangup(session_job).is_some());
+        crate::process::clear_session_console_ctty(session_job);
+        assert!(!leader.lock().thread_group.has_console_ctty());
+        assert!(!child.lock().thread_group.has_console_ctty());
+    }
+
+    #[test]
+    fn nested_pid_ns_wait_pgid_rejects_nonleader_and_handles_reaped_gt32_and_sibling() {
+        mm::publish_heap_budgets();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        let ns = crate::pid_namespace::PidNamespace::new_child(
+            crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+        )
+        .expect("nested pid namespace");
+        let ns_id = ns.id().raw();
+
+        let total_slots = 40usize;
+        let base = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let b = (512..900)
+                .step_by(total_slots)
+                .find(|&start| {
+                    (start..start + total_slots).all(|p| table.get(p).is_none_or(Option::is_none))
+                })
+                .expect("unused nested-pgid wait slots");
+            if table.len() < b + total_slots {
+                let missing = b + total_slots - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < b + total_slots {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            b
+        };
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            base: ProcessId,
+            count: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev_pid);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                for pid in self.base..self.base + self.count {
+                    if let Some(slot) = table.get_mut(pid) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            base,
+            count: total_slots,
+        };
+
+        let parent_pid = base;
+        let sibling_pid = base + 1;
+        let nonleader_pid = base + 2;
+        let reaped_member_pid = base + 3;
+        let filler_start = base + 4; // 32 fillers (indices 0..31)
+        let child33_pid = filler_start + 32; // index 34 (> 32 children!)
+
+        let parent = crate::process::Process::try_new_pcb(
+            parent_pid,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("pg-parent", ""),
+            120,
+        )
+        .expect("parent");
+        let sibling = crate::process::Process::try_new_pcb(
+            sibling_pid,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("pg-sibling", ""),
+            120,
+        )
+        .expect("sibling");
+        let parent_tg = Arc::clone(&parent.lock().thread_group);
+        let parent_session = crate::process::JobGroup::new_session(parent_pid);
+        let parent_ns_id = crate::pid_namespace::PgidNsIdentity::from_exit_identity(
+            crate::pid_namespace::ExitPidIdentity::capture([(0, parent_pid), (ns_id, 1)]),
+        );
+        parent_tg.set_job_with_pgid_identity(parent_session, parent_ns_id);
+        parent_tg.join_locked();
+
+        let attach_ns = |proc: &ProcessArc, global: ProcessId, local: ProcessId, detached: bool| {
+            let mut p = proc.lock();
+            if detached {
+                p.set_exit_pid_identity_for_test(crate::pid_namespace::ExitPidIdentity::capture([
+                    (0, global),
+                    (ns_id, local),
+                ]));
+            } else {
+                p.pid_ns_chain.try_reserve(2).unwrap();
+                p.pid_ns_chain
+                    .push_reserved(crate::pid_namespace::PidNamespaceMembership {
+                        ns: crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+                        pid: global,
+                    })
+                    .unwrap();
+                p.pid_ns_chain
+                    .push_reserved(crate::pid_namespace::PidNamespaceMembership {
+                        ns: ns.clone(),
+                        pid: local,
+                    })
+                    .unwrap();
+            }
+        };
+
+        attach_ns(&parent, parent_pid, 1, false);
+        attach_ns(&sibling, sibling_pid, 2, false);
+        {
+            let mut s = sibling.lock();
+            s.tgid = parent_pid;
+            s.thread_group = Arc::clone(&parent_tg);
+            s.enter_running_at(0);
+        }
+        parent.lock().enter_running_at(0);
+
+        // B2 fixture: child with local PID 7 belonging to group 5 (NOT group 7), detached zombie.
+        let nonleader = crate::process::Process::try_new_pcb(
+            nonleader_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-nonleader", ""),
+            120,
+        )
+        .expect("nonleader");
+        attach_ns(&nonleader, nonleader_pid, 7, true);
+        {
+            let mut c = nonleader.lock();
+            let grp5_id = crate::pid_namespace::PgidNsIdentity::from_exit_identity(
+                crate::pid_namespace::ExitPidIdentity::capture([(0, base + 99), (ns_id, 5)]),
+            );
+            c.thread_group
+                .set_job_with_pgid_identity(parent_session.new_group(base + 99), grp5_id);
+            c.state = ProcessState::Zombie;
+            c.exit_code = Some(11);
+            c.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+
+        // B4a/B4b fixture: surviving zombie member of local PGID 50 whose leader was already reaped.
+        let reaped_member = crate::process::Process::try_new_pcb(
+            reaped_member_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-member", ""),
+            120,
+        )
+        .expect("reaped_member");
+        attach_ns(&reaped_member, reaped_member_pid, 51, true);
+        {
+            let mut c = reaped_member.lock();
+            let grp50_id = crate::pid_namespace::PgidNsIdentity::from_exit_identity(
+                crate::pid_namespace::ExitPidIdentity::capture([(0, base + 150), (ns_id, 50)]),
+            );
+            c.thread_group
+                .set_job_with_pgid_identity(parent_session.new_group(base + 150), grp50_id);
+            c.state = ProcessState::Zombie;
+            c.exit_code = Some(22);
+            c.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+
+        // B3 fixture: 32 filler child entries in parent's group (sharing one PCB
+        // to stay well within hosted CoreProcess heap budgets) + 33rd child as
+        // detached zombie leader of PGID 40 past index 31.
+        let filler = crate::process::Process::try_new_pcb(
+            filler_start,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-filler", ""),
+            120,
+        )
+        .expect("filler");
+        attach_ns(&filler, filler_start, 100, false);
+        filler.lock().thread_group.inherit_job_control(&parent_tg);
+        let child33 = crate::process::Process::try_new_pcb(
+            child33_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-child33", ""),
+            120,
+        )
+        .expect("child33");
+        attach_ns(&child33, child33_pid, 40, true);
+        {
+            let mut c = child33.lock();
+            let grp40_id = crate::pid_namespace::PgidNsIdentity::from_exit_identity(
+                crate::pid_namespace::ExitPidIdentity::capture([(0, child33_pid), (ns_id, 40)]),
+            );
+            c.thread_group
+                .set_job_with_pgid_identity(parent_session.new_group(child33_pid), grp40_id);
+            c.state = ProcessState::Zombie;
+            c.exit_code = Some(33);
+            c.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+
+        {
+            let mut p = parent.lock();
+            p.children.try_reserve_exact(35).unwrap();
+            p.children.push_reserved(nonleader_pid).unwrap();
+            p.children.push_reserved(reaped_member_pid).unwrap();
+            for i in 0..32usize {
+                p.children.push_reserved(filler_start + i).unwrap();
+            }
+            p.children.push_reserved(child33_pid).unwrap();
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[parent_pid] = Some(parent.clone());
+            table[sibling_pid] = Some(sibling.clone());
+            table[nonleader_pid] = Some(nonleader.clone());
+            table[reaped_member_pid] = Some(reaped_member.clone());
+            for i in 0..32usize {
+                table[filler_start + i] = Some(filler.clone());
+            }
+            table[child33_pid] = Some(child33.clone());
+        }
+
+        let opts = WaitOptions {
+            exited: true,
+            stopped: false,
+            continued: false,
+            nohang: true,
+            nowait: true,
+            clone_filter: WaitCloneFilter::All,
+            no_thread: false,
+        };
+
+        // B2: non-leader child with local PID 7 (in PGID 5) must NOT match LocalPgid(7).
+        crate::process::set_current_pid(Some(parent_pid));
+        assert_eq!(
+            wait_reap_core_opts(
+                WaitTarget::LocalPgid(7),
+                opts,
+                |_| Ok(()),
+                Some(parent.clone())
+            )
+            .err(),
+            Some(SyscallError::ECHILD)
+        );
+
+        // B3: 33rd child (>32 children) as detached zombie leader of PGID 40 MUST match.
+        let out33 = wait_reap_core_opts(
+            WaitTarget::LocalPgid(40),
+            opts,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .expect("wait 33rd child pgid")
+        .expect("33rd child outcome");
+        assert_eq!(out33.global_pid, child33_pid);
+        assert_eq!(out33.view_pid, 40);
+        assert_eq!(out33.event, WaitEventKind::Exited(33));
+
+        // B4a: surviving zombie member of PGID 50 after leader reap MUST match.
+        let out50 = wait_reap_core_opts(
+            WaitTarget::LocalPgid(50),
+            opts,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .expect("wait reaped-leader pgid")
+        .expect("reaped-leader member outcome");
+        assert_eq!(out50.global_pid, reaped_member_pid);
+        assert_eq!(out50.view_pid, 51);
+        assert_eq!(out50.event, WaitEventKind::Exited(22));
+
+        // B4b: sibling thread (with empty own `children`) MUST match parent's child by LocalPgid(50).
+        crate::process::set_current_pid(Some(sibling_pid));
+        let out_sib = wait_reap_core_opts(
+            WaitTarget::LocalPgid(50),
+            opts,
+            |_| Ok(()),
+            Some(sibling.clone()),
+        )
+        .expect("sibling wait pgid")
+        .expect("sibling wait outcome");
+        assert_eq!(out_sib.global_pid, reaped_member_pid);
+        assert_eq!(out_sib.view_pid, 51);
+
+        // B5: joining a surviving process group by namespace-local PGID after
+        // its leader exited and was reaped MUST succeed via preserved identity,
+        // even when local PID 60 has since been reused by an unrelated nonleader.
+        let survivor_pid = filler_start + 29;
+        let joiner_pid = filler_start + 30;
+        let reuser_pid = filler_start + 31;
+        let survivor = crate::process::Process::try_new_pcb(
+            survivor_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-survivor", ""),
+            120,
+        )
+        .expect("survivor");
+        let joiner = crate::process::Process::try_new_pcb(
+            joiner_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-joiner", ""),
+            120,
+        )
+        .expect("joiner");
+        let reuser = crate::process::Process::try_new_pcb(
+            reuser_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-reuser", ""),
+            120,
+        )
+        .expect("reuser");
+        attach_ns(&joiner, joiner_pid, 62, false);
+        // Register live PID 1 (survivor) and live reused PID 60 (reuser, an unrelated
+        // non-leader) in `ns` so `resolve_pid_in_namespace(&ns, 60) == Some(reuser_pid)`.
+        let survivor_chain = crate::pid_namespace::assign_pid_chain(ns.clone(), survivor_pid)
+            .expect("survivor live PID 1 mapping");
+        let reuser_chain =
+            crate::pid_namespace::assign_pid_chain_with_requested(ns.clone(), reuser_pid, &[60])
+                .expect("reuser live PID 60 mapping");
+        {
+            let mut r = reuser.lock();
+            r.state = ProcessState::Ready;
+            r.pid_ns_chain = reuser_chain;
+            r.thread_group.inherit_job_control(&parent_tg);
+        }
+        let reaped60_global = base + 99;
+        let reaped60_id = crate::pid_namespace::PgidNsIdentity::from_exit_identity(
+            crate::pid_namespace::ExitPidIdentity::capture([(0, reaped60_global), (ns_id, 60)]),
+        );
+        {
+            let mut s = survivor.lock();
+            s.state = ProcessState::Ready;
+            s.pid_ns_chain = survivor_chain;
+            s.thread_group
+                .set_job_with_pgid_identity(parent_session.new_group(reaped60_global), reaped60_id);
+        }
+        {
+            let mut j = joiner.lock();
+            j.state = ProcessState::Ready;
+            j.thread_group.inherit_job_control(&parent_tg);
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[survivor_pid] = Some(survivor.clone());
+            table[joiner_pid] = Some(joiner.clone());
+            table[reuser_pid] = Some(reuser.clone());
+        }
+        assert_eq!(
+            crate::pid_namespace::resolve_pid_in_namespace(&ns, 60),
+            Some(reuser_pid),
+            "reused local PID 60 is live in ns and points to unrelated non-leader"
+        );
+        assert_eq!(
+            setpgid_for_caller(joiner_pid, 0, 60),
+            Ok(0),
+            "setpgid must join surviving group in nested PID ns even if local PID 60 was reused"
+        );
+        assert_eq!(joiner.lock().thread_group.pgid(), reaped60_global);
+        assert_eq!(joiner.lock().thread_group.pgid_in_namespace(&ns), Some(60));
+        // Both implicit `setpgid(reuser, 0)` and explicit `setpgid(reuser, 60)`
+        // must resolve to the SAME surviving group (`reaped60_global`) rather
+        // than creating a duplicate distinct group with local PGID 60.
+        assert_eq!(
+            setpgid_for_caller(reuser_pid, 0, 0),
+            Ok(0),
+            "implicit pgid=0 for reused local PID 60 must join surviving group"
+        );
+        assert_eq!(reuser.lock().thread_group.pgid(), reaped60_global);
+        assert_eq!(reuser.lock().thread_group.pgid_in_namespace(&ns), Some(60));
+        assert_eq!(
+            setpgid_for_caller(reuser_pid, 0, 60),
+            Ok(0),
+            "explicit pgid=60 for reused local PID 60 must preserve same surviving group"
+        );
+        assert_eq!(reuser.lock().thread_group.pgid(), reaped60_global);
+        assert_eq!(reuser.lock().thread_group.pgid_in_namespace(&ns), Some(60));
+        // Non-leader worker thread whose leader is a detached zombie (local TGID 70)
+        // while the worker's own local TID (60) collides with surviving group 60:
+        // implicit `setpgid(0, 0)` MUST use the leader's local TGID 70, NOT worker TID 60!
+        let detached_leader_pid = filler_start + 32;
+        let worker_pid = filler_start + 33;
+        let detached_leader = crate::process::Process::try_new_pcb(
+            detached_leader_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-dleader", ""),
+            120,
+        )
+        .expect("detached_leader");
+        let worker = crate::process::Process::try_new_pcb(
+            worker_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-worker", ""),
+            120,
+        )
+        .expect("worker");
+        attach_ns(&detached_leader, detached_leader_pid, 70, true);
+        attach_ns(&worker, worker_pid, 60, false);
+        let worker_tg = Arc::clone(&detached_leader.lock().thread_group);
+        worker_tg.inherit_job_control(&parent_tg);
+        {
+            let mut dl = detached_leader.lock();
+            dl.state = ProcessState::Zombie;
+            dl.exit_code = Some(0);
+            dl.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+        {
+            let mut w = worker.lock();
+            w.state = ProcessState::Ready;
+            w.tgid = detached_leader_pid;
+            w.thread_group = Arc::clone(&worker_tg);
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[detached_leader_pid] = Some(detached_leader.clone());
+            table[worker_pid] = Some(worker.clone());
+        }
+        assert_eq!(
+            setpgid_for_caller(worker_pid, 0, 0),
+            Ok(0),
+            "non-leader worker setpgid(0, 0) must use detached leader's local TGID 70, not worker TID 60"
+        );
+        assert_eq!(worker.lock().thread_group.pgid(), detached_leader_pid);
+        assert_eq!(worker.lock().thread_group.pgid_in_namespace(&ns), Some(70));
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[detached_leader_pid] = None;
+            table[worker_pid] = None;
+        }
+        let reuser_chain_detach = core::mem::replace(
+            &mut reuser.lock().pid_ns_chain,
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        );
+        let survivor_chain_detach = core::mem::replace(
+            &mut survivor.lock().pid_ns_chain,
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        );
+        crate::pid_namespace::detach_pid_chain(&reuser_chain_detach, reuser_pid);
+        crate::pid_namespace::detach_pid_chain(&survivor_chain_detach, survivor_pid);
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[survivor_pid] = None;
+            table[joiner_pid] = None;
+            table[reuser_pid] = None;
+        }
     }
 }

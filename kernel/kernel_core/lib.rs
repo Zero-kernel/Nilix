@@ -110,6 +110,8 @@ pub mod exception_table;
 // `crate::fallible_map::…` and `kernel_core::fallible_map::…` references keep
 // resolving unchanged.
 pub use mm::fallible_map;
+/// S7: Shared resource accounting ledger (re-exported from `mm`).
+pub use mm::resource_ledger;
 pub mod bdi_flush;
 pub mod epoll;
 pub mod evdev;
@@ -132,6 +134,8 @@ pub mod livepatch_ops;
 #[cfg(feature = "mitigation_probe")]
 mod mitigation_probe;
 pub mod mount_namespace;
+pub mod resource_owner;
+pub use mount_namespace::namespace_accounting;
 #[cfg(feature = "namespace_probe")]
 pub mod namespace_probe;
 pub mod net_namespace;
@@ -226,6 +230,7 @@ pub use process::{
     kernel_stack_slot,
     non_thread_group_vm_share_count,
     // Cpuset callback registration
+    register_cpuset_kick_cpus,
     register_cpuset_task_joined,
     register_cpuset_task_left,
     register_ipc_cleanup,
@@ -241,6 +246,7 @@ pub use process::{
     sync_kpti_cr3,
     // Thread group support
     thread_group_size,
+    CpusetKickCpusCallback,
     CpusetTaskJoinedCallback,
     CpusetTaskLeftCallback,
     // DAC support
@@ -273,7 +279,7 @@ pub use cap::{
     CapEntry, CapError, CapFlags, CapId, CapObject, CapRights, CapTable, EndpointId, NamespaceId,
     Shm, Socket, Timer, DEFAULT_CAP_SLOTS,
 };
-pub use cpu_local::{current_cpu_id, num_online_cpus, online_cpu_mask, MAX_CPUS};
+pub use cpu_local::{current_cpu_id, num_online_cpus, online_cpu_mask, present_cpu_mask, MAX_CPUS};
 
 /// Lock-free check of the current CPU's `need_resched` flag for bounded SMP
 /// pre-park adaptive polling in sibling crates (e.g., `ipc::pipe`).
@@ -482,7 +488,8 @@ pub use net_namespace::{
 };
 // User namespace support
 pub use user_namespace::{
-    clone_user_namespace, clone_user_namespace_with_owner, init as init_user_namespace,
+    clone_user_namespace, clone_user_namespace_with_owner,
+    clone_user_namespace_with_owner_and_nproc, init as init_user_namespace,
     print_user_namespace_info, root_user_namespace, user_ns_count, UidGidMapping, UserNamespace,
     UserNamespaceFd, UserNsError, CLONE_NEWUSER, MAX_MAPPINGS, MAX_USER_NS_LEVEL,
     ROOT_USER_NAMESPACE,
@@ -491,11 +498,15 @@ pub use user_namespace::{
 // Cgroup v2 support
 pub use cgroup::{
     account_cpu_time,
+    // IO throttling (io.max) enforcement
+    acquire_io_lease,
+    acquire_io_lease_current,
+    acquire_io_lease_current_for_device,
     cgroup_count,
     // CPU quota (cpu.max) enforcement
     charge_cpu_quota,
-    // IO throttling (io.max) enforcement
     charge_io,
+    charge_io_for_device,
     check_fork_allowed,
     check_memory_allowed,
     cpu_quota_is_throttled,
@@ -506,15 +517,25 @@ pub use cgroup::{
     get_effective_cpu_weight,
     // Replaced update_memory_usage with read-only get_memory_usage
     get_memory_usage,
+    has_deferred_nonblocking_io_throttle,
+    in_nonblocking_io_throttle_scope,
     init as init_cgroup,
     lookup_cgroup,
     migrate_task,
+    note_nonblocking_io_throttle_user_range,
     poll_throttle_replenishment,
     record_io_completion,
+    record_io_discard,
     root_cgroup,
+    sleep_deferred_io_throttle_outside_locks,
+    try_acquire_io_lease_nonblocking,
+    try_acquire_io_lease_nonblocking_current_for_device,
+    try_acquire_io_lease_nonblocking_for_device,
     try_charge_memory,
     uncharge_memory,
     wait_for_io_window,
+    AsyncIoReservation,
+    AsyncIoStep,
     CgroupArc,
     CgroupArcAllocator,
     CgroupControllers,
@@ -526,8 +547,16 @@ pub use cgroup::{
     CgroupStatsSnapshot,
     CgroupWeak,
     CpuQuotaStatus,
+    DeferredNestedIoThrottle,
+    IoChargeLease,
+    IoDeviceKey,
+    IoDeviceLimitSnapshot,
+    IoDeviceStatEntry,
     IoDirection,
     IoThrottleStatus,
+    NonBlockingIoThrottleGuard,
+    PreAdmittedIoScopeGuard,
+    SuspendPreAdmittedIoGuard,
     CGROUP_REGISTRY,
     MAX_CGROUPS,
     MAX_CGROUP_DEPTH,
@@ -558,7 +587,7 @@ fn lsm_get_credentials() -> Option<lsm::Credentials> {
     })
 }
 
-/// Adapter: Get current subject (pid, tgid, credentials) in one PCB lock for LSM
+/// Adapter: Get current subject (pid, tgid, credentials, host audit IDs) in one PCB lock for LSM
 fn lsm_get_subject() -> Option<lsm::SubjectSnapshot> {
     process::current_subject_snapshot().map(|s| lsm::SubjectSnapshot {
         pid: s.pid,
@@ -567,6 +596,9 @@ fn lsm_get_subject() -> Option<lsm::SubjectSnapshot> {
         gid: s.creds.gid,
         euid: s.creds.euid,
         egid: s.creds.egid,
+        audit_uid: s.audit_uid,
+        audit_gid: s.audit_gid,
+        user_ns_id: s.user_ns_id,
     })
 }
 
@@ -583,6 +615,7 @@ pub fn init() {
     lsm::register_context_provider(lsm_get_pid, lsm_get_credentials, lsm_get_ticks);
     lsm::register_tgid_provider(lsm_get_tgid);
     lsm::register_subject_provider(lsm_get_subject);
+    lsm::register_audit_subject_provider(process::audit_ids_for_pid);
 
     // Register seccomp current-process evaluation callbacks
     // This bridges the seccomp module to the process module for filter evaluation

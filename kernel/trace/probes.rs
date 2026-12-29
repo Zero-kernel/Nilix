@@ -12,7 +12,8 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
-use crate::ring::{is_tracing_on, record_tracepoint};
+use crate::counters::{increment_counter, TraceCounter};
+use crate::ring::{is_tracing_on, record_tracepoint_with_pid};
 use crate::{TraceCategory, TraceId, TraceRecord};
 
 /// Maximum concurrently registered kprobes/kretprobes.
@@ -404,6 +405,7 @@ fn dispatch_kprobe_slow(
 ) -> usize {
     let mut matched = 0usize;
     let Some(mut table) = KPROBE_TABLE.try_lock() else {
+        increment_counter(TraceCounter::TracepointsDropped, 1);
         return 0;
     };
     for entry in table.iter_mut() {
@@ -426,7 +428,7 @@ fn dispatch_kprobe_slow(
                     arg_count: 5,
                     fields: &["pid", "offset", "arg0", "arg1", "hits"],
                 };
-                record_tracepoint(&entry.name, &rec);
+                record_tracepoint_with_pid(&entry.name, pid, &rec);
             }
         }
     }
@@ -628,6 +630,7 @@ fn dispatch_uprobe_slow(
 ) -> usize {
     let mut matched = 0usize;
     let Some(mut table) = UPROBE_TABLE.try_lock() else {
+        increment_counter(TraceCounter::TracepointsDropped, 1);
         return 0;
     };
     for entry in table.iter_mut() {
@@ -650,7 +653,7 @@ fn dispatch_uprobe_slow(
                     arg_count: 4,
                     fields: &["pid", "offset", "ip", "hits"],
                 };
-                record_tracepoint(&entry.name, &rec);
+                record_tracepoint_with_pid(&entry.name, pid, &rec);
             }
         }
     }
@@ -683,4 +686,107 @@ pub fn probe_hit_totals() -> (u64, u64) {
         TOTAL_KPROBE_HITS.load(Ordering::Relaxed),
         TOTAL_UPROBE_HITS.load(Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::counters::snapshot_counters;
+    use crate::ring::{
+        clear_trace_ring, set_tracing_on, snapshot_trace_ring, TraceRingEntry, TRACE_RING_TEST_LOCK,
+    };
+
+    fn dropped_total() -> u64 {
+        let _ = crate::install_read_guard(|| true);
+        let want = crate::counters::counter_name(TraceCounter::TracepointsDropped);
+        snapshot_counters()
+            .expect("read guard enabled")
+            .iter()
+            .find(|(name, _)| *name == want)
+            .map(|(_, total)| total)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn probe_table_contention_increments_tracepoints_dropped() {
+        let _serial = TRACE_RING_TEST_LOCK.lock();
+        let _ = crate::install_read_guard(|| true);
+        clear_kprobes();
+        clear_uprobes();
+
+        register_kprobe("kp_drop", "do_sys_open", 0, ProbeKind::Entry).expect("register kprobe");
+        register_uprobe("up_drop", "/bin/test", 0x100, ProbeKind::Entry).expect("register uprobe");
+
+        let before_kp = dropped_total();
+        {
+            let _held = KPROBE_TABLE.lock();
+            assert_eq!(
+                dispatch_kprobe("do_sys_open", ProbeKind::Entry, 42, 1, 2),
+                0
+            );
+        }
+        assert_eq!(
+            dropped_total(),
+            before_kp + 1,
+            "contended KPROBE_TABLE try_lock must increment TracepointsDropped"
+        );
+
+        let before_up = dropped_total();
+        {
+            let _held = UPROBE_TABLE.lock();
+            assert_eq!(
+                dispatch_uprobe("/bin/test", 0x100, ProbeKind::Entry, 42, 0x400100),
+                0
+            );
+        }
+        assert_eq!(
+            dropped_total(),
+            before_up + 1,
+            "contended UPROBE_TABLE try_lock must increment TracepointsDropped"
+        );
+
+        clear_kprobes();
+        clear_uprobes();
+    }
+
+    #[test]
+    fn probe_records_carry_nonzero_monotonic_timestamps_and_pid() {
+        let _serial = TRACE_RING_TEST_LOCK.lock();
+        let _ = crate::install_read_guard(|| true);
+        clear_kprobes();
+        clear_uprobes();
+        clear_trace_ring();
+        set_tracing_on(true);
+
+        register_kprobe("kp_ts", "vfs_read", 0, ProbeKind::Entry).expect("register kprobe");
+        register_uprobe("up_ts", "/bin/app", 0x200, ProbeKind::Entry).expect("register uprobe");
+
+        assert_eq!(
+            dispatch_kprobe("vfs_read", ProbeKind::Entry, 1234, 10, 20),
+            1
+        );
+        assert_eq!(
+            dispatch_uprobe("/bin/app", 0x200, ProbeKind::Entry, 5678, 0x400200),
+            1
+        );
+
+        let mut entries = [TraceRingEntry::empty(); 16];
+        let count = snapshot_trace_ring(&mut entries);
+        let kp = entries[..count]
+            .iter()
+            .find(|e| e.name_str() == "kp_ts")
+            .expect("kprobe entry recorded");
+        let up = entries[..count]
+            .iter()
+            .find(|e| e.name_str() == "up_ts")
+            .expect("uprobe entry recorded");
+        assert_eq!(kp.pid, 1234);
+        assert_eq!(up.pid, 5678);
+        assert!(kp.timestamp_ns > 0);
+        assert!(up.timestamp_ns >= kp.timestamp_ns);
+
+        set_tracing_on(false);
+        clear_kprobes();
+        clear_uprobes();
+    }
 }

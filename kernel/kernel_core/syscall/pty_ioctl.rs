@@ -160,8 +160,12 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
             let fd_reservation = FdPublicationReservation::try_new(proc_arc, cloexec)?;
-            let descriptor =
-                pty::open_slave_peer_descriptor(pair.index(), ep.generation, open_flags)?;
+            let descriptor = pty::open_slave_peer_descriptor(
+                pair.devpts_instance(),
+                pair.index(),
+                ep.generation,
+                open_flags,
+            )?;
             let slave_ep = descriptor.pty_endpoint();
             let new_fd = match fd_reservation.install(descriptor) {
                 Ok(fd) => fd,

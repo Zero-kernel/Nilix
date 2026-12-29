@@ -588,6 +588,20 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
         raw_sid,
     ) = {
         let proc = proc_arc.lock();
+        // Require established signal death matching `sig` before writing a core
+        // dump so an ordinary numeric `exit_group(129..=192)` arriving through
+        // ptrace or pending-exit paths can never trigger a false signal dump.
+        if proc.term_sig == 0 || proc.term_sig != sig {
+            return false;
+        }
+        // Reject BEFORE claiming `core_dump_claimed` whenever another member or
+        // concurrent kernel kill (e.g. SIGKILL / SIGTERM) has already
+        // established a distinct group-fatal signal, regardless of whether
+        // `proc.group_fatal` was subsequently flipped.
+        let existing_grp_sig = proc.thread_group.coredump_outcome().0;
+        if existing_grp_sig != 0 && existing_grp_sig != sig as u32 {
+            return false;
+        }
         if proc.memory_space == 0 {
             return false;
         }
@@ -972,16 +986,23 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
         Ok(())
     })();
 
-    drop(fd);
     if write_ok.is_err() {
-        // Remove truncated/corrupt core file created by this dump on write error.
-        let _ = (vfs_cb.unlink)(path_str);
+        // Remove truncated/corrupt core file ONLY if `path_str` still refers to
+        // our open descriptor's `(fs_id, ino)` (never unlinking a replacement).
+        let _ = (vfs_cb.unlink)(path_str, &fd);
+        drop(fd);
         return false;
     }
 
-    // Record core dump outcome on the thread group AND crashing/leader PCBs so
-    // `wait4(WCOREDUMP)` and `waitid(CLD_DUMPED)` observe it even if a non-leader crashed.
-    thread_group.record_coredump_outcome(sig_u32, true);
+    // Atomically commit `(sig_u32, dumped = true)` on the thread group ONLY if
+    // no distinct group-fatal signal (e.g. concurrent SIGKILL / SIGTERM) has
+    // already won, eliminating any check-to-store overwrite race.
+    if !thread_group.try_record_coredump_outcome(sig_u32) {
+        let _ = (vfs_cb.unlink)(path_str, &fd);
+        drop(fd);
+        return false;
+    }
+    drop(fd);
     {
         let mut proc = proc_arc.lock();
         proc.term_sig = sig_u32 as u8;
@@ -990,7 +1011,7 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
     if tgid != pid {
         if let Some(leader_arc) = get_process(tgid) {
             let mut leader = leader_arc.lock();
-            if leader.term_sig == 0 {
+            if leader.term_sig == 0 || !leader.group_fatal {
                 leader.term_sig = sig_u32 as u8;
                 leader.core_dumped = true;
             }

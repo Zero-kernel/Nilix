@@ -1896,11 +1896,11 @@ unsafe fn serial_init_interrupt() {
     //    OUT2 是 8250/16550 的中断使能位，控制 IRQ 线是否连接到 PIC
     core::arch::asm!("out dx, al", in("dx") mcr, in("al") 0x0Bu8, options(nostack, nomem));
 
-    // 5. 清空可能残留的接收数据，确保 FIFO 为空
-    loop {
+    // 5. 清空可能残留的接收数据，确保 FIFO 为空（有界循环防止无 COM1 返回 0xFF 时启动挂死）
+    for _ in 0..64 {
         let lsr: u8;
         core::arch::asm!("in al, dx", out("al") lsr, in("dx") (SERIAL_PORT + 5), options(nostack, nomem));
-        if lsr & 0x01 == 0 {
+        if lsr == 0xFF || (lsr & 0x01) == 0 {
             break;
         }
         // 读取并丢弃数据
@@ -1944,9 +1944,11 @@ pub fn get_stats() -> InterruptStatsSnapshot {
 ///
 /// Checks whether the CPU exception originated from Ring 3 (user-mode) by
 /// inspecting the CS RPL (Request Privilege Level) in the saved stack frame.
-/// If user-mode, terminates the offending process with the specified signal
-/// exit code and requests a reschedule. Returns `true` if handled (caller
-/// should return), `false` if kernel-mode (caller should panic).
+/// If user-mode with a valid current PID, honors any pending process exit
+/// (e.g. a sibling's `exit_group` or deferred kernel kill that cancelled signal
+/// delivery) or terminates the whole thread group with `sig` and diverges
+/// (`-> !`). Returns `false` if kernel-mode or orphaned Ring 3 (caller should
+/// panic).
 ///
 /// This prevents user-triggerable kernel panics across all exception handlers.
 /// The CS RPL check is the same technique used by `timer_interrupt_handler`.
@@ -1954,18 +1956,19 @@ pub fn get_stats() -> InterruptStatsSnapshot {
 /// # Arguments
 ///
 /// * `stack_frame` - Saved interrupt stack frame containing CS selector
-/// * `exit_code` - Process exit code (128 + signal number per POSIX convention)
+/// * `sig` - Explicit POSIX signal number (mapped to `128 + sig` exit code)
 ///
-/// # Exit Codes
+/// # Signals
 ///
 /// | Signal | Number | Exit Code | Exceptions |
 /// |--------|--------|-----------|------------|
 /// | SIGILL | 4 | 132 | #UD |
+/// | SIGTRAP | 5 | 133 | #BP |
 /// | SIGBUS | 7 | 135 | #AC |
 /// | SIGFPE | 8 | 136 | #DE, #OF, #MF, #XM |
-/// | SIGSEGV | 11 | 139 | #BR, #GP |
+/// | SIGSEGV | 11 | 139 | #BR, #TS, #NP, #SS, #GP |
 #[inline]
-fn handle_user_exception(stack_frame: &InterruptStackFrameValue, exit_code: i32) -> bool {
+fn handle_user_exception(stack_frame: &InterruptStackFrameValue, sig: u8) -> bool {
     // CS selector low 2 bits = RPL (Ring Privilege Level).
     // RPL == 3 indicates the exception occurred in user-mode (Ring 3).
     let is_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
@@ -1982,10 +1985,9 @@ fn handle_user_exception(stack_frame: &InterruptStackFrameValue, exit_code: i32)
         // but the process is now Zombie. On SMP, the parent can concurrently reap
         // via waitpid → cleanup_zombie → free_address_space, freeing the CR3 page
         // tables and kernel stack while this CPU is still executing the IRET path.
-        // Use centralized terminate_self_and_halt() which disables
-        // interrupts and switches to boot CR3 before halting.
-        // A fatal user exception ends the whole thread group.
-        kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+        // Honor any pending process exit (e.g. a sibling's `exit_group` that
+        // cancelled signal delivery) before terminating with explicit `sig`.
+        kernel_core::process::terminate_user_exception_and_halt(pid, sig);
     }
 
     // No current PID despite CS.RPL==3: this is a kernel bug (orphaned user-mode
@@ -2014,7 +2016,7 @@ fn check_pending_kill_on_exception_return(stack_frame: &InterruptStackFrameValue
         if let Some(exit_code) = kernel_core::process::take_pending_process_exit(pid) {
             // Issue #109 §2.1: entry stub already established kernel GS + KPTI root.
             crate::syscall::assert_kernel_gs_base();
-            kernel_core::process::terminate_self_and_halt(pid, exit_code);
+            kernel_core::process::terminate_pending_exit_and_halt(pid, exit_code);
         }
     }
 }
@@ -2079,11 +2081,11 @@ extern "C" fn divide_error_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 8);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 136) {
+        if handle_user_exception(stack_frame, 8) {
             return;
         }
     }
@@ -2115,8 +2117,10 @@ extern "C" fn debug_handler(
 
     let returning_to_user = (stack_frame.code_segment.0 & 0x3) == 3;
     if !returning_to_user {
+        let mut rip = stack_frame.instruction_pointer.as_u64();
         let mut rflags = stack_frame.cpu_flags.bits();
-        if kernel_core::probes::handle_kprobe_singlestep(&mut rflags) {
+        if kernel_core::probes::handle_kprobe_singlestep(&mut rip, &mut rflags) {
+            stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
             stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(rflags);
         } else {
             // Non-kprobe Ring-0 `#DB`: covers both Ring-0 `usercopy` hitting a
@@ -2139,16 +2143,21 @@ extern "C" fn debug_handler(
         return;
     }
 
-    // Complete any pending Ring-3 uprobe single-step (`DR6.BS` bit 14) before
-    // ptrace `#DB` handling. Gated on `DR6.BS != 0` so a fault-class HW exec
-    // breakpoint (`BS == 0`) never prematurely consumes an unfinished uprobe step,
-    // and only returns early when no HW watchpoint bit (`DR6.B0..B3`) also fired.
-    if (raw_dr6 & (1u64 << 14)) != 0 && kernel_core::probes::has_active_int3_uprobes() {
+    // Complete any pending Ring-3 uprobe XOL step (`DR6.BS` bit 14 or trap-class
+    // data watchpoint `DR6.B0..B3`) before ptrace `#DB` handling so `PTRACE_SINGLESTEP`
+    // and data watchpoints observe the architectural continuation RIP (`user_va + insn_len`)
+    // instead of the internal XOL slot address. Fault-class HW exec breakpoints at `xol_va`
+    // do not match `xol_va + insn_len` and leave the step intact.
+    if (raw_dr6 & ((1u64 << 14) | 0x0f)) != 0 && kernel_core::probes::has_active_int3_uprobes() {
         if let Some(pid) = kernel_core::process::current_pid() {
+            let mut rip = stack_frame.instruction_pointer.as_u64();
             let mut rflags = stack_frame.cpu_flags.bits();
-            match kernel_core::probes::handle_uprobe_singlestep(pid as u64, &mut rflags) {
+            match kernel_core::probes::handle_uprobe_singlestep(pid as u64, &mut rip, &mut rflags) {
                 kernel_core::probes::UprobeStepOutcome::NotHandled => {}
                 kernel_core::probes::UprobeStepOutcome::Handled => {
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );
@@ -2158,6 +2167,9 @@ extern "C" fn debug_handler(
                     }
                 }
                 kernel_core::probes::UprobeStepOutcome::HandledForwardToPtrace => {
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );
@@ -2240,7 +2252,7 @@ extern "C" fn debug_handler(
                 }
             }
             kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
-                kernel_core::process::terminate_self_and_halt(pid, code);
+                kernel_core::process::terminate_pending_exit_and_halt(pid, code);
             }
         }
     }
@@ -2250,8 +2262,13 @@ extern "C" fn debug_handler(
     check_pending_kill_on_exception_return(stack_frame);
 }
 
+#[inline]
+fn is_valid_ptrace_return(rip: u64, rsp: u64) -> bool {
+    (rip | rsp) < kernel_core::USER_SPACE_TOP as u64
+}
+
 fn set_ptrace_return(frame: &mut InterruptStackFrameValue, rip: u64, rsp: u64) {
-    if (rip | rsp) >= kernel_core::USER_SPACE_TOP as u64 {
+    if !is_valid_ptrace_return(rip, rsp) {
         crate::syscall::syscall_bad_return(rip, rsp);
     }
     frame.instruction_pointer = x86_64::VirtAddr::new(rip);
@@ -2510,7 +2527,7 @@ extern "C" fn breakpoint_handler(
                     }
                 }
                 kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
-                    kernel_core::process::terminate_self_and_halt(pid, code);
+                    kernel_core::process::terminate_pending_exit_and_halt(pid, code);
                 }
             }
         }
@@ -2554,8 +2571,11 @@ extern "C" fn breakpoint_handler(
                 kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
                 }
-                kernel_core::syscall::ExceptionSignalOutcome::Fatal(code) => {
-                    if handle_user_exception(stack_frame, code) {
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(exit_code) => {
+                    if let Some(pid) = kernel_core::process::current_pid() {
+                        kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                    }
+                    if handle_user_exception(stack_frame, 5) {
                         return;
                     }
                 }
@@ -2615,7 +2635,7 @@ extern "C" fn overflow_handler(stack_frame: &mut InterruptStackFrameValue) {
     clac_if_smap();
     INTERRUPT_STATS.overflow.fetch_add(1, Ordering::Relaxed);
     // User-mode #OF → terminate process with SIGFPE (128 + 8 = 136)
-    if handle_user_exception(stack_frame, 136) {
+    if handle_user_exception(stack_frame, 8) {
         return;
     }
     panic!("Arithmetic overflow");
@@ -2630,7 +2650,7 @@ extern "C" fn bound_range_exceeded_handler(stack_frame: &mut InterruptStackFrame
         .bound_range_exceeded
         .fetch_add(1, Ordering::Relaxed);
     // User-mode #BR → terminate process with SIGSEGV (128 + 11 = 139)
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Bound range exceeded");
@@ -2700,11 +2720,11 @@ extern "C" fn invalid_opcode_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 132);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 4);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 132) {
+        if handle_user_exception(stack_frame, 4) {
             return;
         }
     }
@@ -2910,7 +2930,7 @@ extern "C" fn double_fault_handler(
 extern "C" fn invalid_tss_handler(stack_frame: &mut InterruptStackFrameValue, _error_code: u64) {
     clac_if_smap();
     INTERRUPT_STATS.invalid_tss.fetch_add(1, Ordering::Relaxed);
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Invalid Task State Segment");
@@ -2928,7 +2948,7 @@ extern "C" fn segment_not_present_handler(
     INTERRUPT_STATS
         .segment_not_present
         .fetch_add(1, Ordering::Relaxed);
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Segment not present");
@@ -2946,7 +2966,7 @@ extern "C" fn stack_segment_fault_handler(
     INTERRUPT_STATS
         .stack_segment_fault
         .fetch_add(1, Ordering::Relaxed);
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Stack segment fault");
@@ -3020,11 +3040,11 @@ extern "C" fn general_protection_fault_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 139);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 11);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 139) {
+        if handle_user_exception(stack_frame, 11) {
             return;
         }
     }
@@ -3057,26 +3077,79 @@ extern "C" fn general_protection_fault_handler(
     panic!("General protection fault");
 }
 
-/// F12: the release-build `[PF ENTRY]` trace, for a fault that will not
-/// resolve (it ends in a kill or a panic). Error code only (X-8: CR2 could
-/// leak a kernel pointer).
-///
-/// Resolved faults are not traced in release builds. Under a fork-heavy load
-/// copy-on-write faults are routine, and a trace from one CPU used to split
-/// console lines that another CPU was writing (the stress protocol rejected
-/// runs on split markers). Debug builds still trace every fault at entry.
-/// Both traces take the serial console lock; they are not fatal
-/// paths (an unresolved user fault ends in a kill).
-#[inline(always)]
+/// arch-4: the fault handler runs with IF clear. Only reopen IRQs for a
+/// direct user trap, never for a kernel access (including guarded usercopy,
+/// which may have interrupted a lock holder).
+fn can_log_user_fault(cs: u16, flags: x86_64::registers::rflags::RFlags) -> bool {
+    cs & 3 == 3 && flags.contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+}
+
+/// Check the current CPU's private bucket before enabling IRQs. No other
+/// CPU uses this slot, and the check finishes before formatting or I/O.
+fn log_user_fault_at(
+    limit: &klog::RateLimitState,
+    now_ms: u64,
+    args: core::fmt::Arguments,
+    emit: impl FnOnce(core::fmt::Arguments),
+) {
+    if let klog::RateLimitDecision::Allow { suppressed_prev } = limit.check_at(now_ms) {
+        if suppressed_prev == 0 {
+            emit(args);
+        } else {
+            emit(format_args!(
+                "[#PF] {} messages suppressed\n{}",
+                suppressed_prev, args
+            ));
+        }
+    }
+}
+
+fn emit_user_fault(args: core::fmt::Arguments) {
+    // Normal klog drops on TX backpressure, but can still contend for
+    // console locks. Keep IRQs enabled throughout the call, then restore
+    // the handler's IF=0 contract before resuming fault processing.
+    x86_interrupts::enable();
+    klog::nonblocking_print(args);
+    x86_interrupts::disable();
+}
+
+macro_rules! log_user_fault {
+    ($frame:expr, $($arg:tt)+) => {{
+        if can_log_user_fault($frame.code_segment.0, $frame.cpu_flags) {
+            static LIMITS: [klog::RateLimitState; cpu_local::MAX_CPUS] =
+                [const { klog::RateLimitState::default_new() }; cpu_local::MAX_CPUS];
+            // A blocking fault resolution or ptrace stop can migrate the task.
+            let cpu = cpu_local::current_cpu_id();
+            log_user_fault_at(
+                &LIMITS[cpu],
+                kernel_core::time::current_timestamp_ms(),
+                format_args!("{}\n", format_args!($($arg)+)),
+                emit_user_fault,
+            );
+        }
+    }};
+}
+
+/// Release builds trace only unresolved faults. Omit CR2 and RIP here
+/// outside the dedicated CI image. Kernel panic diagnostics bypass the
+/// user budget even if a fault storm has exhausted it.
 fn trace_unresolved_page_fault(
     error_code: PageFaultErrorCode,
     stack_frame: &InterruptStackFrameValue,
     fault_addr: usize,
     cpu: usize,
 ) {
+    #[cfg(any(not(debug_assertions), feature = "ci_fault_diagnostics"))]
+    let trace = |args: core::fmt::Arguments| {
+        if stack_frame.code_segment.0 & 3 == 3 {
+            log_user_fault!(stack_frame, "{}", args);
+        } else {
+            drivers::vga_buffer::serial_print(format_args!("\n{}\n", args));
+        }
+    };
     #[cfg(feature = "ci_fault_diagnostics")]
-    drivers::vga_buffer::serial_print(format_args!(
-        "\n[PF-DETAIL] cpu={} cr2={:#018x} error={:#018x} rip={:#018x} cs={:#06x} rsp={:#018x} rflags={:#018x}\n",
+    trace(format_args!(
+        "[PF-DETAIL] cpu={} cr2={:#018x} error={:#018x} rip={:#018x} cs={:#06x} rsp={:#018x} rflags={:#018x}",
         cpu,
         fault_addr,
         error_code.bits(),
@@ -3086,12 +3159,7 @@ fn trace_unresolved_page_fault(
         stack_frame.cpu_flags.bits(),
     ));
     #[cfg(all(not(debug_assertions), not(feature = "ci_fault_diagnostics")))]
-    drivers::vga_buffer::serial_print(format_args!(
-        "\n[PF ENTRY] err={:#018x}\n",
-        error_code.bits()
-    ));
-    #[cfg(debug_assertions)]
-    let _ = (error_code, stack_frame, fault_addr, cpu);
+    trace(format_args!("[PF ENTRY] err={:#018x}", error_code.bits()));
 }
 
 /// #PF - Page Fault (页错误)
@@ -3124,22 +3192,22 @@ extern "C" fn page_fault_handler(
     /// 用户空间地址上界
     const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
 
-    // Immediate serial output - before anything else
+    // Capture CR2 before any nested exception could overwrite it.
     let fault_addr_raw = unsafe {
         let mut addr: u64;
         core::arch::asm!("mov {}, cr2", out(reg) addr, options(nomem, nostack));
         addr
     };
 
-    // X-8 FIX: In release builds, avoid leaking kernel pointers over serial
+    // Debug builds also sample resolved user faults. Kernel faults print
+    // their address below only on the panic path.
     #[cfg(debug_assertions)]
-    drivers::vga_buffer::serial_print(format_args!(
-        "\n[PF ENTRY] CR2={:#018x} err={:#018x}\n",
+    log_user_fault!(
+        stack_frame,
+        "[PF ENTRY] CR2={:#018x} err={:#018x}",
         fault_addr_raw,
         error_code.bits()
-    ));
-    // Release builds trace only faults that do not resolve; see
-    // `trace_unresolved_page_fault`.
+    );
 
     let cpu = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(cpu_local::current_cpu_id);
     INTERRUPT_STATS.page_fault.fetch_add(1, Ordering::Relaxed);
@@ -3189,6 +3257,17 @@ extern "C" fn page_fault_handler(
                         );
                         x86_64::instructions::interrupts::disable();
                         if res.is_ok() {
+                            if let Some(stub_va) = kernel_core::process::try_exec_handoff_stub(pid)
+                            {
+                                stack_frame.instruction_pointer = x86_64::VirtAddr::new(stub_va);
+                                let mut flags = stack_frame.cpu_flags;
+                                flags.remove(
+                                    x86_64::registers::rflags::RFlags::TRAP_FLAG
+                                        | x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK
+                                        | x86_64::registers::rflags::RFlags::DIRECTION_FLAG,
+                                );
+                                stack_frame.cpu_flags = flags;
+                            }
                             return;
                         }
                     }
@@ -3283,7 +3362,8 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force!(
+                        log_user_fault!(
+                            stack_frame,
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3291,7 +3371,8 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force!(
+                        log_user_fault!(
+                            stack_frame,
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3303,7 +3384,8 @@ extern "C" fn page_fault_handler(
                     // correct, but the reason must be recorded: the previous
                     // code reported allocator exhaustion and refcount
                     // corruption as "not a COW page", making both invisible.
-                    klog_force!(
+                    log_user_fault!(
+                        stack_frame,
                         "R186-10: COW resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -3355,7 +3437,8 @@ extern "C" fn page_fault_handler(
                         match res {
                             Ok(()) | Err(kernel_core::swap::SwapInError::Retry) => return,
                             Err(kernel_core::swap::SwapInError::Fatal) => {
-                                klog_force!(
+                                log_user_fault!(
+                                    stack_frame,
                                     "MM: swap-in fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3381,6 +3464,17 @@ extern "C" fn page_fault_handler(
                         );
                         x86_64::instructions::interrupts::disable();
                         if res.is_ok() {
+                            if let Some(stub_va) = kernel_core::process::try_exec_handoff_stub(pid)
+                            {
+                                stack_frame.instruction_pointer = x86_64::VirtAddr::new(stub_va);
+                                let mut flags = stack_frame.cpu_flags;
+                                flags.remove(
+                                    x86_64::registers::rflags::RFlags::TRAP_FLAG
+                                        | x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK
+                                        | x86_64::registers::rflags::RFlags::DIRECTION_FLAG,
+                                );
+                                stack_frame.cpu_flags = flags;
+                            }
                             return;
                         }
                     }
@@ -3404,14 +3498,232 @@ extern "C" fn page_fault_handler(
                             is_write,
                             is_exec,
                         );
+                        if matches!(
+                            res,
+                            Err(kernel_core::fork::ElfDemandFaultError::Interrupted)
+                        ) {
+                            // Backing I/O throttle wait aborted due to pending fatal signal,
+                            // exec handoff, or ptrace stop. Classify atomically under one PCB
+                            // guard while IF=1 rather than racing separate exit/SIGKILL checks.
+                            use kernel_core::process::DemandFaultInterruptAction;
+                            match kernel_core::process::classify_demand_fault_interrupt(pid) {
+                                DemandFaultInterruptAction::PendingExit(exit_code) => {
+                                    crate::syscall::assert_kernel_gs_base();
+                                    kernel_core::process::terminate_self_and_halt(pid, exit_code);
+                                }
+                                DemandFaultInterruptAction::Sigkill => {
+                                    crate::syscall::assert_kernel_gs_base();
+                                    kernel_core::process::terminate_group_self_and_halt(
+                                        pid,
+                                        128 + 9,
+                                    );
+                                }
+                                DemandFaultInterruptAction::ExecHandoff(stub_va) => {
+                                    x86_64::instructions::interrupts::disable();
+                                    stack_frame.instruction_pointer =
+                                        x86_64::VirtAddr::new(stub_va);
+                                    let mut flags = stack_frame.cpu_flags;
+                                    flags.remove(
+                                        x86_64::registers::rflags::RFlags::TRAP_FLAG
+                                            | x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK
+                                            | x86_64::registers::rflags::RFlags::DIRECTION_FLAG,
+                                    );
+                                    stack_frame.cpu_flags = flags;
+                                }
+                                DemandFaultInterruptAction::PtraceStop => {
+                                    // Deliver pending ptrace stop directly at this IF=1 user
+                                    // exception safe point using the saved user frame so the
+                                    // tracee never spin-faults on the unmapped instruction.
+                                    let mut frame = kernel_core::SyscallFrame {
+                                        rax: gprs.rax,
+                                        rcx: gprs.rcx,
+                                        rdx: gprs.rdx,
+                                        rbx: gprs.rbx,
+                                        rsp: stack_frame.stack_pointer.as_u64(),
+                                        rbp: gprs.rbp,
+                                        rsi: gprs.rsi,
+                                        rdi: gprs.rdi,
+                                        r8: gprs.r8,
+                                        r9: gprs.r9,
+                                        r10: gprs.r10,
+                                        r11: gprs.r11,
+                                        r12: gprs.r12,
+                                        r13: gprs.r13,
+                                        r14: gprs.r14,
+                                        r15: gprs.r15,
+                                    };
+                                    let mut rip = stack_frame.instruction_pointer.as_u64();
+                                    let mut rflags = stack_frame.cpu_flags.bits();
+                                    let mut ptrace_deliver_handler = false;
+                                    match kernel_core::syscall::handle_ptrace_irq_stop(
+                                        &mut frame,
+                                        &mut rip,
+                                        &mut rflags,
+                                    ) {
+                                        kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
+                                        outcome
+                                        @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
+                                        | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) =>
+                                        {
+                                            gprs.rax = frame.rax;
+                                            gprs.rcx = frame.rcx;
+                                            gprs.rdx = frame.rdx;
+                                            gprs.rbx = frame.rbx;
+                                            gprs.rbp = frame.rbp;
+                                            gprs.rsi = frame.rsi;
+                                            gprs.rdi = frame.rdi;
+                                            gprs.r8 = frame.r8;
+                                            gprs.r9 = frame.r9;
+                                            gprs.r10 = frame.r10;
+                                            gprs.r11 = frame.r11;
+                                            gprs.r12 = frame.r12;
+                                            gprs.r13 = frame.r13;
+                                            gprs.r14 = frame.r14;
+                                            gprs.r15 = frame.r15;
+                                            set_ptrace_return(stack_frame, rip, frame.rsp);
+                                            stack_frame.cpu_flags =
+                                                x86_64::registers::rflags::RFlags::from_bits_retain(
+                                                    (rflags & crate::syscall::RFLAGS_USER_MASK)
+                                                        | 0x202,
+                                                );
+                                            if matches!(
+                                                outcome,
+                                                kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
+                                            ) {
+                                                ptrace_deliver_handler = true;
+                                            }
+                                        }
+                                        kernel_core::syscall::PtraceTrapOutcome::Fatal(
+                                            fpid,
+                                            code,
+                                        ) => {
+                                            crate::syscall::assert_kernel_gs_base();
+                                            kernel_core::process::terminate_self_and_halt(
+                                                fpid, code,
+                                            );
+                                        }
+                                    }
+                                    // Re-check for fatal exit / SIGKILL / exec handoff posted
+                                    // while stopped in the tracer.
+                                    match kernel_core::process::classify_demand_fault_interrupt(pid)
+                                    {
+                                        DemandFaultInterruptAction::PendingExit(exit_code) => {
+                                            crate::syscall::assert_kernel_gs_base();
+                                            kernel_core::process::terminate_self_and_halt(
+                                                pid, exit_code,
+                                            );
+                                        }
+                                        DemandFaultInterruptAction::Sigkill => {
+                                            crate::syscall::assert_kernel_gs_base();
+                                            kernel_core::process::terminate_group_self_and_halt(
+                                                pid,
+                                                128 + 9,
+                                            );
+                                        }
+                                        DemandFaultInterruptAction::ExecHandoff(stub_va) => {
+                                            x86_64::instructions::interrupts::disable();
+                                            stack_frame.instruction_pointer =
+                                                x86_64::VirtAddr::new(stub_va);
+                                            let mut flags = stack_frame.cpu_flags;
+                                            flags.remove(
+                                                x86_64::registers::rflags::RFlags::TRAP_FLAG
+                                                    | x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK
+                                                    | x86_64::registers::rflags::RFlags::DIRECTION_FLAG,
+                                            );
+                                            stack_frame.cpu_flags = flags;
+                                            return;
+                                        }
+                                        DemandFaultInterruptAction::PtraceStop
+                                        | DemandFaultInterruptAction::ReturnToUser => {}
+                                    }
+                                    if ptrace_deliver_handler {
+                                        let mut fpu_state = AlignedFpuBuf::zeroed();
+                                        x86_64::instructions::interrupts::disable();
+                                        unsafe {
+                                            capture_exception_sigframe_fpu_and_enable_irqs(
+                                                pid,
+                                                &mut fpu_state,
+                                            );
+                                        }
+                                        let outcome =
+                                            kernel_core::syscall::deliver_ptrace_handler_on_exception_return(
+                                                pid as u64,
+                                                stack_frame.instruction_pointer.as_u64(),
+                                                stack_frame.stack_pointer.as_u64(),
+                                                stack_frame.cpu_flags.bits(),
+                                                gprs.rax,
+                                                gprs.rbx,
+                                                gprs.rcx,
+                                                gprs.rdx,
+                                                gprs.rsi,
+                                                gprs.rdi,
+                                                gprs.rbp,
+                                                gprs.r8,
+                                                gprs.r9,
+                                                gprs.r10,
+                                                gprs.r11,
+                                                gprs.r12,
+                                                gprs.r13,
+                                                gprs.r14,
+                                                gprs.r15,
+                                                &fpu_state.0,
+                                                None,
+                                            );
+                                        x86_64::instructions::interrupts::disable();
+                                        match outcome {
+                                            kernel_core::syscall::ExceptionSignalOutcome::Redirected(
+                                                redir,
+                                            ) => {
+                                                gprs.rax = 0;
+                                                gprs.rdi = redir.rdi;
+                                                gprs.rsi = redir.rsi;
+                                                gprs.rdx = redir.rdx;
+                                                stack_frame.instruction_pointer =
+                                                    x86_64::VirtAddr::new(redir.handler_rip);
+                                                stack_frame.stack_pointer =
+                                                    x86_64::VirtAddr::new(redir.handler_rsp);
+                                                stack_frame.cpu_flags =
+                                                    x86_64::registers::rflags::RFlags::from_bits_truncate(
+                                                        redir.new_rflags,
+                                                    );
+                                            }
+                                            kernel_core::syscall::ExceptionSignalOutcome::Fatal(
+                                                code,
+                                            ) => {
+                                                crate::syscall::assert_kernel_gs_base();
+                                                kernel_core::process::terminate_group_self_and_halt(
+                                                    pid, code,
+                                                );
+                                            }
+                                            kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {}
+                                        }
+                                    } else {
+                                        x86_64::instructions::interrupts::disable();
+                                    }
+                                }
+                                DemandFaultInterruptAction::ReturnToUser => {
+                                    x86_64::instructions::interrupts::disable();
+                                }
+                            }
+                            return;
+                        }
                         x86_64::instructions::interrupts::disable();
                         match res {
-                            Ok(_) | Err(kernel_core::fork::ElfDemandFaultError::Retry) => return,
+                            Ok(_)
+                            | Err(
+                                kernel_core::fork::ElfDemandFaultError::Retry
+                                | kernel_core::fork::ElfDemandFaultError::DeferredIoThrottle,
+                            ) => return,
+                            Err(kernel_core::fork::ElfDemandFaultError::Interrupted) => return,
                             Err(kernel_core::fork::ElfDemandFaultError::Bus) => {
                                 demand_file_sigbus = true;
                             }
-                            Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
-                                klog_force!(
+                            Err(
+                                kernel_core::fork::ElfDemandFaultError::OutOfMemory
+                                | kernel_core::fork::ElfDemandFaultError::Fatal,
+                            ) => {
+                                log_user_fault!(
+                                    stack_frame,
                                     "MM: demand ELF fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3470,7 +3782,8 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force!(
+                        log_user_fault!(
+                            stack_frame,
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3478,7 +3791,8 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force!(
+                        log_user_fault!(
+                            stack_frame,
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3486,7 +3800,8 @@ extern "C" fn page_fault_handler(
                     }
                 }
                 kernel_core::fork::SharedFaultResult::Fatal(reason) => {
-                    klog_force!(
+                    log_user_fault!(
+                        stack_frame,
                         "MM: demand fault resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -3505,7 +3820,6 @@ extern "C" fn page_fault_handler(
             return;
         }
 
-        trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cpu);
         // Fallback: no exception-table entry for this RIP.
         // Keep old kill behavior to avoid a user-triggerable kernel panic
         // if a non-annotated access slips in.
@@ -3516,10 +3830,12 @@ extern "C" fn page_fault_handler(
             // SIGSEGV 的退出码为 128 + 11 = 139
             // Do NOT return after terminate — IRET would resume the
             // zombie on freed page tables. Halt loop prevents UAF.
-            // Use centralized terminate_self_and_halt().
-            kernel_core::process::terminate_self_and_halt(pid, 139);
+            // SIGSEGV (11 / 139) — explicit group-fatal signal termination.
+            kernel_core::process::terminate_group_with_signal_and_halt(pid, 11);
         }
 
+        // Only the no-PID kernel panic may use the blocking diagnostic.
+        trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cpu);
         // 无法识别当前进程时仍保持 panic 以避免静默失败
         // X-8 FIX: Redact kernel pointers in release builds
         #[cfg(debug_assertions)]
@@ -3743,8 +4059,8 @@ extern "C" fn page_fault_handler(
                     let cur_cpu = cpu_local::try_current_cpu_id_gs_fast()
                         .unwrap_or_else(cpu_local::current_cpu_id);
                     trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cur_cpu);
-                    let exit_code = if user_file_sigbus { 135 } else { 139 };
-                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                    let sig = if user_file_sigbus { 7 } else { 11 };
+                    kernel_core::process::terminate_user_exception_and_halt(pid, sig);
                 }
             }
         }
@@ -3946,11 +4262,11 @@ extern "C" fn x87_floating_point_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 8);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 136) {
+        if handle_user_exception(stack_frame, 8) {
             return;
         }
     }
@@ -4020,11 +4336,11 @@ extern "C" fn alignment_check_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 135);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 7);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 135) {
+        if handle_user_exception(stack_frame, 7) {
             return;
         }
     }
@@ -4108,11 +4424,11 @@ extern "C" fn simd_floating_point_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 8);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 136) {
+        if handle_user_exception(stack_frame, 8) {
             return;
         }
     }
@@ -4593,18 +4909,32 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         let timestamp_ms = if is_bsp {
             kernel_core::time::on_timer_tick_delta(delta_ticks);
             drivers::vga_buffer::serial_tx_kick_if_pending();
-
-            // Observability: Poll watchdogs for hung-task detection.
-            // Only BSP polls to avoid duplicate detections. The poll function
-            // internally fires the hung_task tracepoint for any timed-out tasks
-            // and increments the WatchdogTrips counter.
-            let now_ms = kernel_core::time::current_timestamp_ms();
-            let _tripped = poll_watchdogs(now_ms);
-            now_ms
+            kernel_core::time::current_timestamp_ms()
         } else {
             // APs also need a timestamp for profiling
             kernel_core::time::current_timestamp_ms()
         };
+
+        // Observability: Refresh per-CPU heartbeat ONLY when interrupting user
+        // mode (non-preemptible kernel loops with IF=1 must NOT self-refresh so
+        // soft lockups are detected by the online neighbour CPU; `execute_switch`,
+        // `cond_resched`, and `wait_kick` idle/halt record Ring-0 progress).
+        // Run the 1 Hz online-neighbour lockup check and globally rate-limited
+        // 1 Hz hung-task scan using hardware-backed monotonic ms on all CPUs.
+        let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
+        let mono_ms = kernel_core::time::monotonic_ns() / 1_000_000;
+        if in_user_mode {
+            trace::watchdog::cpu_heartbeat(cpu_id, mono_ms);
+        } else {
+            trace::watchdog::cpu_exit_idle_on_tick(cpu_id, mono_ms);
+        }
+        let _ = trace::watchdog::poll_neighbor_cpu_lockup(
+            cpu_id,
+            cpu_local::online_cpu_mask(),
+            mono_ms,
+            trace::watchdog::DEFAULT_CPU_LOCKUP_TIMEOUT_MS,
+        );
+        let _tripped = poll_watchdogs(mono_ms);
 
         // Observability: Sample RIP for PC profiler on all CPUs.
         // This captures the instruction pointer where the timer interrupted execution.
@@ -4627,7 +4957,6 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         // 通过钩子调用调度器的时钟 tick 处理
         // 调度器会更新时间片并设置 NEED_RESCHED 标志（如需要）
         // All CPUs need scheduler ticks for time slice management
-        let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
         on_scheduler_tick_with_mode_and_delta(in_user_mode, delta_ticks);
     }
 
@@ -4664,8 +4993,9 @@ extern "C" fn timer_irq_exit_user(
         match kernel_core::process::try_defer_pending_process_exit(pid) {
             kernel_core::process::IrqExitDefer::Local(code) => {
                 // EOI and irq_exit are complete on the task's own stack.
-                // Keep the task schedulable through blocking file releases.
-                kernel_core::process::terminate_self_and_halt(pid, code);
+                // Keep the task schedulable through blocking file releases and
+                // attempt eligible core dumps for remotely delivered signals.
+                kernel_core::process::terminate_pending_exit_and_halt(pid, code);
             }
             kernel_core::process::IrqExitDefer::Queued => {
                 // Queue claim, pending consumption, and provisional
@@ -4957,7 +5287,7 @@ extern "C" fn timer_irq_exit_user(
                 }
                 kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
                     x86_interrupts::disable();
-                    kernel_core::process::terminate_self_and_halt(pid, code);
+                    kernel_core::process::terminate_pending_exit_and_halt(pid, code);
                 }
             }
         }
@@ -5040,6 +5370,16 @@ extern "C" fn timer_irq_exit_user(
                 }
             }
         }
+    }
+
+    // If a paced `sch_fq` TX deadline matured while CPU-bound Ring-3 code was
+    // running without syscalls, drain or wake `SoftirqVec::NetTx` now on the
+    // task's own kernel stack (zero kernel locks held, `!in_irq()`) before
+    // returning to user mode.
+    if kernel_core::softirq::has_pending_net_tx_softirq() {
+        x86_interrupts::enable();
+        kernel_core::softirq::drain_or_wake_net_tx_on_user_irq_exit();
+        x86_interrupts::disable();
     }
 
     // Check need_resched with IRQs off immediately before iretq.
@@ -5801,6 +6141,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arch4_user_fault_burst_reports_suppression_once_per_cpu() {
+        let limits = [const { klog::RateLimitState::new(100, 2) }; 2];
+        let mut output = alloc::string::String::new();
+        let mut fault = |cpu: usize, now| {
+            log_user_fault_at(&limits[cpu], now, format_args!("cpu{cpu}\n"), |args| {
+                use core::fmt::Write;
+                output.write_fmt(args).unwrap();
+            });
+        };
+
+        for _ in 0..1024 {
+            fault(0, 0);
+        }
+        fault(1, 50);
+        fault(0, 99);
+        fault(0, 100);
+        fault(0, 101);
+        assert_eq!(
+            output,
+            "cpu0\ncpu0\ncpu1\n[#PF] 1023 messages suppressed\ncpu0\ncpu0\n"
+        );
+    }
+
+    #[test]
+    fn arch4_user_fault_console_requires_interruptible_user_frame() {
+        use x86_64::registers::rflags::RFlags;
+
+        assert!(can_log_user_fault(0x23, RFlags::INTERRUPT_FLAG));
+        assert!(!can_log_user_fault(0x23, RFlags::empty()));
+        assert!(!can_log_user_fault(0x08, RFlags::INTERRUPT_FLAG));
+        assert!(!can_log_user_fault(0x08, RFlags::empty()));
+    }
+
+    #[test]
+    fn arch4_full_console_does_not_retry_or_bypass_the_burst_limit() {
+        let limit = klog::RateLimitState::default_new();
+        let mut attempts = 0;
+        for _ in 0..4096 {
+            // Model a saturated nonblocking sink that drops every record.
+            log_user_fault_at(&limit, 0, format_args!("fault"), |_| attempts += 1);
+        }
+        assert_eq!(attempts, klog::DEFAULT_RATELIMIT_BURST);
+    }
+
+    #[test]
     fn arch3_sigframe_fpu_capture_never_fabricates_default_on_contention() {
         let mut sentinel_xmm = [0u8; kernel_core::fpu::FPU_STATE_SIZE];
         sentinel_xmm[24..28].copy_from_slice(&0x1fa0u32.to_le_bytes()); // non-default MXCSR
@@ -6011,5 +6396,20 @@ mod spurious_idt_tests {
                 eoi_slave: true,
             }
         );
+    }
+
+    #[test]
+    fn ptrace_demand_fault_return_validation_rejects_kernel_and_noncanonical_addrs() {
+        let user_top = kernel_core::USER_SPACE_TOP as u64;
+        assert!(is_valid_ptrace_return(0x40_1000, 0x7fff_ff00_0000));
+        assert!(is_valid_ptrace_return(user_top - 1, user_top - 8));
+        // Kernel-space and noncanonical addresses must be rejected before VirtAddr::new().
+        assert!(!is_valid_ptrace_return(user_top, 0x7fff_ff00_0000));
+        assert!(!is_valid_ptrace_return(0x40_1000, user_top));
+        assert!(!is_valid_ptrace_return(
+            0x0000_8000_0000_0000,
+            0x7fff_ff00_0000
+        ));
+        assert!(!is_valid_ptrace_return(0x40_1000, 0xffff_8000_0000_0000));
     }
 }

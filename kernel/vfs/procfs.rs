@@ -468,6 +468,17 @@ impl FileSystem for ProcFs {
                 attached: true,
             }));
         }
+        if inode.as_any().is::<ProcSysUserDirInode>() {
+            let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?;
+            return Ok(Some(crate::traits::DirectoryParent {
+                inode: parent,
+                name: crate::types::try_dirent_name("user")?,
+                attached: true,
+            }));
+        }
         if inode.as_any().is::<ProcSysKernelRandomDirInode>() {
             let parent: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcSysKernelDirInode {
                 fs_id: self.fs_id,
@@ -568,7 +579,7 @@ impl FileSystem for ProcFs {
 
         // Check if parent is a PID directory
         if let Some(proc_dir) = parent.as_any().downcast_ref::<ProcPidDirInode>() {
-            return proc_dir.lookup_child(name);
+            return proc_dir.lookup_child(name, ProcStatScope::Pid);
         }
 
         // Traverse /proc/self/<...> by delegating to the current PID directory
@@ -578,7 +589,7 @@ impl FileSystem for ProcFs {
                 identity: self_link.identity.clone(),
                 _heap_charge: None,
             };
-            return alias_dir.lookup_child(name);
+            return alias_dir.lookup_child(name, ProcStatScope::Pid);
         }
 
         // Resolve entries under /proc/[pid]/fd
@@ -655,6 +666,9 @@ impl FileSystem for ProcFs {
         }
         if let Some(core_sys) = parent.as_any().downcast_ref::<ProcSysNetCoreDirInode>() {
             return core_sys.lookup_child(name);
+        }
+        if let Some(user_sys) = parent.as_any().downcast_ref::<ProcSysUserDirInode>() {
+            return user_sys.lookup_child(name);
         }
         if let Some(attr_dir) = parent.as_any().downcast_ref::<ProcPidAttrDirInode>() {
             return attr_dir.lookup_child(name);
@@ -997,8 +1011,14 @@ impl Inode for ProcSelfSymlink {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        // Use namespace-local PID for symlink target display.
-        let target = format!("{}", self.display_pid());
+        // Compute namespace-local PID symlink length on the stack without heap
+        // allocation so `stat(/proc/self)` is infallible under memory pressure.
+        let mut pid = self.display_pid();
+        let mut size = 1u64;
+        while pid >= 10 {
+            pid /= 10;
+            size += 1;
+        }
         Ok(Stat {
             dev: self.fs_id,
             ino: 2,
@@ -1007,7 +1027,7 @@ impl Inode for ProcSelfSymlink {
             uid: 0,
             gid: 0,
             rdev: 0,
-            size: target.len() as u64,
+            size,
             blksize: 4096,
             blocks: 0,
             atime: TimeSpec::now(),
@@ -1154,9 +1174,9 @@ impl Inode for ProcThreadSelfSymlink {
         if validate_proc_identity(&self.identity).is_none() {
             return Err(FsError::PermDenied);
         }
-        pid_dir_readdir(
+        task_dir_readdir(
             task_tid_dir_ino(self.group_display, self.identity.display_pid),
-            &TASK_TID_DIR_ENTRIES,
+            self.identity.display_pid,
             offset,
         )
     }
@@ -1258,6 +1278,23 @@ fn pid_dir_readdir(
     )))
 }
 
+/// One fixed entry of a per-task directory (`/proc/<pid>/task/<tid>` and
+/// `/proc/thread-self`), ensuring `stat` advertises the same `task_stat_ino`
+/// returned by child lookup.
+fn task_dir_readdir(
+    dir_ino: u64,
+    tid_display: u32,
+    offset: usize,
+) -> Result<Option<(usize, DirEntry)>, FsError> {
+    let Some((next, mut entry)) = pid_dir_readdir(dir_ino, &TASK_TID_DIR_ENTRIES, offset)? else {
+        return Ok(None);
+    };
+    if entry.name == "stat" {
+        entry.ino = task_stat_ino(tid_display);
+    }
+    Ok(Some((next, entry)))
+}
+
 struct ProcPidDirInode {
     fs_id: u64,
     identity: ProcIdentity,
@@ -1265,7 +1302,11 @@ struct ProcPidDirInode {
 }
 
 impl ProcPidDirInode {
-    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+    fn lookup_child(
+        &self,
+        name: &str,
+        stat_scope: ProcStatScope,
+    ) -> Result<Arc<dyn Inode>, FsError> {
         // A newly-created user namespace has no UID mapping yet, so its
         // creator cannot pass the normal host-UID /proc DAC check.  Permit the
         // two map files through the narrowly-scoped map validator; every
@@ -1293,6 +1334,7 @@ impl ProcPidDirInode {
             "stat" => Ok(try_new_procfs_arc(|charge| ProcPidStatInode {
                 fs_id: self.fs_id,
                 identity: self.identity.clone(),
+                scope: stat_scope,
                 _heap_charge: Some(charge),
             })?),
             "maps" => Ok(try_new_procfs_arc(|charge| ProcPidMapsInode {
@@ -2629,17 +2671,30 @@ impl Inode for ProcPidCmdlineInode {
 // /proc/[pid]/stat
 // ============================================================================
 
+/// The leader also has a per-task stat file under `task/<tgid>`.
+#[derive(Clone, Copy)]
+enum ProcStatScope {
+    Pid,
+    Task,
+}
+
 // Bind procfs authorization to process identity (generation)
 struct ProcPidStatInode {
     fs_id: u64,
     identity: ProcIdentity,
+    scope: ProcStatScope,
     _heap_charge: Option<HeapCharge>,
 }
 
 impl Inode for ProcPidStatInode {
     fn ino(&self) -> u64 {
-        // Namespace-local PID for inode number
-        30000 + self.identity.display_pid as u64
+        // Distinguish process-wide `/proc/<pid>/stat` from per-task
+        // `/proc/<pid>/task/<tid>/stat`, which expose different CPU counters
+        // for the thread-group leader.
+        match self.scope {
+            ProcStatScope::Pid => 30000 + self.identity.display_pid as u64,
+            ProcStatScope::Task => task_stat_ino(self.identity.display_pid),
+        }
     }
 
     fn fs_id(&self) -> u64 {
@@ -2690,7 +2745,7 @@ impl Inode for ProcPidStatInode {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         // Validate both ownership and generation
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let content = generate_stat(&self.identity, &process)?;
+        let content = generate_stat(&self.identity, &process, self.scope)?;
         read_from_content(&content, offset, buf)
     }
 
@@ -3131,6 +3186,9 @@ impl ProcPidFdSymlink {
                         mount: Arc::clone(mount),
                         inode: Arc::clone(&src_fh.inode),
                         parent_dir: src_fh.pinned_parent().cloned(),
+                        parent_leaf: src_fh
+                            .pinned_leaf()
+                            .and_then(crate::traits::PinnedLeafName::from_path),
                     });
                 }
                 // Anonymous unmounted regular files (e.g. `memfd_create`) must stay
@@ -3910,9 +3968,15 @@ impl Inode for ProcPidLimitsInode {
 /// directory never shares an inode number with a pid directory or file.
 const TASK_DIR_INO_BASE: u64 = 1 << 48;
 const TASK_TID_DIR_INO_BASE: u64 = 2 << 48;
+// Bands 3..=9 are reserved by TIMENS_OFFSETS..=LIMITS_INO_BASE.
+const TASK_STAT_INO_BASE: u64 = 10 << 48;
 
 fn task_dir_ino(group_display: u32) -> u64 {
     TASK_DIR_INO_BASE | u64::from(group_display)
+}
+
+fn task_stat_ino(tid_display: u32) -> u64 {
+    TASK_STAT_INO_BASE | u64::from(tid_display)
 }
 
 /// Task ids are below `PID_MAX` (2^15), so 24 bits per id keep the pair
@@ -4064,7 +4128,7 @@ fn task_entry_lookup(
         identity: task.clone(),
         _heap_charge: None,
     };
-    alias_dir.lookup_child(name)
+    alias_dir.lookup_child(name, ProcStatScope::Task)
 }
 
 impl Inode for ProcTaskTidDirInode {
@@ -4123,7 +4187,7 @@ impl Inode for ProcTaskTidDirInode {
         if validate_proc_identity_for_id_map(&self.task).is_none() {
             return Err(FsError::PermDenied);
         }
-        pid_dir_readdir(self.ino(), &TASK_TID_DIR_ENTRIES, offset)
+        task_dir_readdir(self.ino(), self.task.display_pid, offset)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -4446,7 +4510,7 @@ impl Inode for ProcStatInode {
                     if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
                         continue;
                     }
-                    if p.sleep_uninterruptible.load(Ordering::Acquire) {
+                    if p.is_sleep_uninterruptible() {
                         procs_blocked = procs_blocked.saturating_add(1);
                     } else if matches!(p.state, ProcessState::Ready | ProcessState::Running)
                         && !p.is_sched_stopped()
@@ -4630,7 +4694,9 @@ impl Inode for ProcPidCommInode {
         let mut s = alloc::string::String::new();
         s.try_reserve(text.len()).map_err(|_| FsError::NoMem)?;
         s.push_str(text);
-        process.lock().name = s;
+        let mut proc = process.lock();
+        proc.name = s;
+        proc.bump_task_slow_event_seq();
         Ok(data.len())
     }
 
@@ -6100,17 +6166,9 @@ impl Inode for ProcPidPathLinkInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let _ = authorize_proc_ptrace_read(&self.identity, |_| ())?;
-        if self.is_root {
-            return read_from_content("/", offset, buf);
-        }
-        let caller = get_current_pid();
-        if caller == self.identity.pid {
-            if let Ok(cwd) = crate::manager::VFS.getcwd() {
-                return read_from_content(&cwd, offset, buf);
-            }
-        }
-        read_from_content("/", offset, buf)
+        let context = crate::context::OperationContext::current()?;
+        let target = crate::manager::VFS.render_proc_dir_link(&context, self)?;
+        read_from_content(&target, offset, buf)
     }
 
     fn is_symlink(&self) -> bool {
@@ -6839,6 +6897,10 @@ impl ProcSysDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "user" => Ok(try_new_procfs_arc(|charge| ProcSysUserDirInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -6921,8 +6983,232 @@ impl Inode for ProcSysDirInode {
                     file_type: FileType::Directory,
                 },
             ))),
+            4 => Ok(Some((
+                5,
+                DirEntry {
+                    name: crate::types::try_dirent_name("user")?,
+                    ino: 84,
+                    file_type: FileType::Directory,
+                },
+            ))),
             _ => Ok(None),
         }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/user` directory inode (inode 84) exposing Linux-compatible
+/// per-host-UID namespace quotas (`max_*_namespaces`).
+struct ProcSysUserDirInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+const PROC_SYS_USER_NS_ENTRIES: [(&str, u64, kernel_core::namespace_accounting::NamespaceKind);
+    kernel_core::namespace_accounting::NAMESPACE_KIND_COUNT] = [
+    (
+        "max_user_namespaces",
+        85,
+        kernel_core::namespace_accounting::NamespaceKind::User,
+    ),
+    (
+        "max_pid_namespaces",
+        86,
+        kernel_core::namespace_accounting::NamespaceKind::Pid,
+    ),
+    (
+        "max_mnt_namespaces",
+        87,
+        kernel_core::namespace_accounting::NamespaceKind::Mount,
+    ),
+    (
+        "max_ipc_namespaces",
+        88,
+        kernel_core::namespace_accounting::NamespaceKind::Ipc,
+    ),
+    (
+        "max_uts_namespaces",
+        89,
+        kernel_core::namespace_accounting::NamespaceKind::Uts,
+    ),
+    (
+        "max_cgroup_namespaces",
+        90,
+        kernel_core::namespace_accounting::NamespaceKind::Cgroup,
+    ),
+    (
+        "max_time_namespaces",
+        91,
+        kernel_core::namespace_accounting::NamespaceKind::Time,
+    ),
+    (
+        "max_net_namespaces",
+        92,
+        kernel_core::namespace_accounting::NamespaceKind::Net,
+    ),
+];
+
+impl ProcSysUserDirInode {
+    fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        for &(entry_name, ino, kind) in &PROC_SYS_USER_NS_ENTRIES {
+            if entry_name == name {
+                return Ok(try_new_procfs_arc(|charge| ProcSysUserNsLimitInode {
+                    fs_id: self.fs_id,
+                    ino,
+                    kind,
+                    _heap_charge: Some(charge),
+                })?);
+            }
+        }
+        Err(FsError::NotFound)
+    }
+}
+
+impl Inode for ProcSysUserDirInode {
+    fn ino(&self) -> u64 {
+        84
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 84,
+            mode: FileMode::directory(0o555),
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
+
+    fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+        let Some(&(name, ino, _)) = PROC_SYS_USER_NS_ENTRIES.get(offset) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            offset + 1,
+            DirEntry {
+                name: crate::types::try_dirent_name(name)?,
+                ino,
+                file_type: FileType::Regular,
+            },
+        )))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Live root-writable `/proc/sys/user/max_*_namespaces` sysctl inode wired
+/// directly to `kernel_core::namespace_accounting`.
+struct ProcSysUserNsLimitInode {
+    fs_id: u64,
+    ino: u64,
+    kind: kernel_core::namespace_accounting::NamespaceKind,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSysUserNsLimitInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        if !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let val = kernel_core::namespace_accounting::max_namespaces_per_user(self.kind);
+        let content = try_format_content(format_args!("{}\n", val))?;
+        read_from_content(&content, offset, buf)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data)
+            .map_err(|_| FsError::Invalid)?
+            .trim();
+        let val: u32 = text.parse().map_err(|_| FsError::Invalid)?;
+        kernel_core::namespace_accounting::set_max_namespaces_per_user(self.kind, val)
+            .map_err(|_| FsError::Invalid)?;
+        Ok(data.len())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -7030,6 +7316,10 @@ impl ProcSysKernelDirInode {
                 fs_id: self.fs_id,
                 ino: 79,
                 content: "0\n",
+                _heap_charge: Some(charge),
+            })?),
+            "perf_event_paranoid" => Ok(try_new_procfs_arc(|charge| ProcPerfEventParanoidInode {
+                fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
             "random" => Ok(try_new_procfs_arc(|charge| ProcSysKernelRandomDirInode {
@@ -7230,8 +7520,121 @@ impl Inode for ProcSysKernelDirInode {
                     file_type: FileType::Regular,
                 },
             ))),
+            18 => Ok(Some((
+                19,
+                DirEntry {
+                    name: crate::types::try_dirent_name("perf_event_paranoid")?,
+                    ino: PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
             _ => Ok(None),
         }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Unique procfs inode number for `/proc/sys/kernel/perf_event_paranoid`
+/// (distinct from `/proc/sys/user/max_*_namespaces` inodes 85..=92).
+const PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO: u64 = 93;
+
+/// `/proc/sys/kernel/perf_event_paranoid` sysctl file.
+struct ProcPerfEventParanoidInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPerfEventParanoidInode {
+    fn ino(&self) -> u64 {
+        PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let val = kernel_core::syscall::perf_event_paranoid();
+        let mut tmp = [0u8; 24];
+        let mut cursor = tmp.len();
+        cursor -= 1;
+        tmp[cursor] = b'\n';
+        let neg = val < 0;
+        let mut mag = val.unsigned_abs();
+        if mag == 0 {
+            cursor -= 1;
+            tmp[cursor] = b'0';
+        } else {
+            while mag > 0 {
+                cursor -= 1;
+                tmp[cursor] = b'0' + (mag % 10) as u8;
+                mag /= 10;
+            }
+        }
+        if neg {
+            cursor -= 1;
+            tmp[cursor] = b'-';
+        }
+        let slice = &tmp[cursor..];
+        let off = offset as usize;
+        if off >= slice.len() {
+            return Ok(0);
+        }
+        let avail = &slice[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
+        let val = text.trim().parse::<i32>().map_err(|_| FsError::Invalid)?;
+        kernel_core::syscall::set_perf_event_paranoid(val).map_err(|_| FsError::Invalid)?;
+        Ok(data.len())
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -10340,6 +10743,16 @@ struct ThreadGroupFacts {
     /// The leader's id in the viewer's namespace while its PID chain is
     /// attached (the chain is detached when the leader exits).
     leader_display: Option<u32>,
+    /// Group user and system time, including reaped members, before tick conversion.
+    cpu_ms: (u64, u64),
+}
+
+fn add_task_cpu_ms((user, sys): (u64, u64), task: &process::Process) -> (u64, u64) {
+    let kernel = u64::from(task.sys_ticks);
+    (
+        user.saturating_add(task.cpu_time.saturating_sub(kernel)),
+        sys.saturating_add(kernel),
+    )
 }
 
 /// Scan PROCESS_TABLE once for the members of `bound`'s thread group.
@@ -10367,7 +10780,12 @@ fn scan_thread_group(
     // Read under PROCESS_TABLE: the CLONE_THREAD commit installs a new
     // member's group while holding it.
     let group = Arc::clone(&bound.lock().thread_group);
-    let mut facts = ThreadGroupFacts::default();
+    // The reaper transfers ticks and removes the PCB under the table write
+    // lock. Sample both sources under this read lock to count each task once.
+    let mut facts = ThreadGroupFacts {
+        cpu_ms: group.exited_member_ticks(),
+        ..ThreadGroupFacts::default()
+    };
     for (pid, slot) in table.iter().enumerate().skip(1) {
         let Some(task) = slot.as_ref() else {
             continue;
@@ -10376,6 +10794,8 @@ fn scan_thread_group(
         if !Arc::ptr_eq(&task.thread_group, &group) {
             continue;
         }
+        // A zombie worker disappears from the listing before it is reaped.
+        facts.cpu_ms = add_task_cpu_ms(facts.cpu_ms, &task);
         let display = match viewer_ns {
             Some(ns) => task
                 .pid_ns_chain
@@ -10440,6 +10860,8 @@ struct TaskGroupFields {
     ns_ppid: usize,
     /// Live members of the group.
     threads: usize,
+    /// Total user and system milliseconds for the group.
+    cpu_ms: (u64, u64),
 }
 
 fn task_group_fields(
@@ -10447,7 +10869,7 @@ fn task_group_fields(
     bound: &BoundProcess,
 ) -> Result<TaskGroupFields, FsError> {
     let viewer = identity.viewer_ns.as_ref();
-    let (tgid, pid, own_ppid, cached_ns_tgid, owned_by_viewer, alone) = {
+    let (tgid, pid, own_ppid, cached_ns_tgid, owned_by_viewer, solo_cpu_ms) = {
         let task = bound.lock();
         let owned_by_viewer = match (viewer, task.pid_ns_chain.last()) {
             (Some(ns), Some(owning)) => Arc::ptr_eq(ns, &owning.ns),
@@ -10462,12 +10884,13 @@ fn task_group_fields(
             // Each member PCB holds one reference to the group, so a count
             // of one proves no other task shares it; every single-threaded
             // process takes this path and skips the table scan.
-            Arc::strong_count(&task.thread_group) == 1,
+            (Arc::strong_count(&task.thread_group) == 1)
+                .then(|| add_task_cpu_ms(task.thread_group.exited_member_ticks(), &task)),
         )
     };
     let leader = is_thread_group_leader(pid, tgid);
-    let (threads, group_ppid, leader_display) = if alone {
-        (1, own_ppid, None)
+    let (threads, group_ppid, leader_display, cpu_ms) = if let Some(cpu_ms) = solo_cpu_ms {
+        (1, own_ppid, None, cpu_ms)
     } else {
         let facts = scan_thread_group(bound, viewer, None)?;
         // A thread is outside the process tree (ppid 0); its group's parent
@@ -10477,7 +10900,7 @@ fn task_group_fields(
         } else {
             facts.leader_ppid.unwrap_or(own_ppid)
         };
-        (facts.live, group_ppid, facts.leader_display)
+        (facts.live, group_ppid, facts.leader_display, facts.cpu_ms)
     };
     // PID-namespace lookups run with no PROCESS_TABLE or PCB lock held.
     let ns_tgid = match viewer {
@@ -10498,6 +10921,7 @@ fn task_group_fields(
         ns_tgid,
         ns_ppid,
         threads,
+        cpu_ms,
     })
 }
 
@@ -10727,7 +11151,7 @@ fn generate_status(
             _ if process.ptrace_stopped => ('t', "tracing stop"),
             _ if process.stopped => ('T', "stopped"),
             ProcessState::Ready | ProcessState::Running if process.is_sleep_armed() => {
-                if process.sleep_uninterruptible.load(Ordering::Acquire) {
+                if process.is_sleep_uninterruptible() {
                     ('D', "disk sleep")
                 } else {
                     ('S', "sleeping")
@@ -10823,10 +11247,13 @@ fn generate_status(
     }
 }
 
-/// Generate /proc/[pid]/stat content
-///
-/// Now uses real process data
-fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<AdmittedString, FsError> {
+/// Generate a process or task stat line, converting CPU time to USER_HZ only
+/// after combining the millisecond counters.
+fn generate_stat(
+    identity: &ProcIdentity,
+    bound: &BoundProcess,
+    scope: ProcStatScope,
+) -> Result<AdmittedString, FsError> {
     const MS_PER_USER_TICK: u64 = 10;
     // Snapshot the exact bound process object.
     let snapshot = {
@@ -10839,7 +11266,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             _ if process.ptrace_stopped => 't',
             _ if process.stopped => 'T',
             ProcessState::Ready | ProcessState::Running if process.is_sleep_armed() => {
-                if process.sleep_uninterruptible.load(Ordering::Acquire) {
+                if process.is_sleep_uninterruptible() {
                     'D'
                 } else {
                     'S'
@@ -10848,15 +11275,16 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             ProcessState::Ready | ProcessState::Running => 'R',
             ProcessState::Provisioning | ProcessState::Blocked | ProcessState::Sleeping => 'S',
         };
-        let sys_ms = process.sys_ticks as u64;
-        let user_ms = process.cpu_time.saturating_sub(sys_ms);
+        // A direct /proc/<nonleader-tid>/stat lookup also names one task.
+        let whole_group = matches!(scope, ProcStatScope::Pid)
+            && is_thread_group_leader(process.pid, process.tgid);
+        let task_cpu_ms = (!whole_group).then(|| add_task_cpu_ms((0, 0), &process));
         let (cu_ms, cs_ms, _) = process.thread_group.children_rusage();
         (
             AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
                 .map_err(|_| FsError::NoMem)?,
             state_char,
-            user_ms / MS_PER_USER_TICK,
-            sys_ms / MS_PER_USER_TICK,
+            task_cpu_ms,
             cu_ms / MS_PER_USER_TICK,
             cs_ms / MS_PER_USER_TICK,
             process.priority,
@@ -10866,11 +11294,12 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
         )
     };
 
-    let (name, state_char, utime, stime, cutime, cstime, priority, nice, starttime, processor) =
+    let (name, state_char, task_cpu_ms, cutime, cstime, priority, nice, starttime, processor) =
         snapshot;
     // G8: the parent, process group and num_threads of a thread are
     // its group's.
     let group = task_group_fields(identity, bound)?;
+    let (user_ms, sys_ms) = task_cpu_ms.unwrap_or(group.cpu_ms);
 
     let mut output = AdmittedString::new(HeapClass::Procfs);
     write_stat_line(
@@ -10882,8 +11311,8 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             ppid: group.ns_ppid,
             pgrp: group.ns_tgid,
             session: group.ns_tgid,
-            utime,
-            stime,
+            utime: user_ms / MS_PER_USER_TICK,
+            stime: sys_ms / MS_PER_USER_TICK,
             cutime,
             cstime,
             priority,
@@ -11563,7 +11992,7 @@ fn generate_limits(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
 
     let rlimits = {
         let p = bound.lock();
-        p.rlimits
+        p.effective_rlimits()
     };
 
     let mut out = AdmittedString::new(HeapClass::Procfs);
@@ -11652,7 +12081,16 @@ fn generate_meminfo() -> Result<AdmittedString, FsError> {
     // Convert pages to KB (4KB pages)
     let total_kb = mem_stats.total_physical_pages * 4;
     let free_kb = mem_stats.free_physical_pages * 4;
-    let used_kb = mem_stats.used_physical_pages * 4;
+    // Match /proc/vmstat. Cached pages already belong to one of the file LRUs.
+    let vm = mm::reclaim::vmstat_snapshot();
+    let active_kb = vm
+        .nr_active_anon
+        .saturating_add(vm.nr_active_file)
+        .saturating_mul(4);
+    let inactive_kb = vm
+        .nr_inactive_anon
+        .saturating_add(vm.nr_inactive_file)
+        .saturating_mul(4);
     let cached_kb = cache_stats.nr_pages as usize * 4;
     let buffers_kb = cache_stats.nr_dirty as usize * 4;
     let available_kb = free_kb + cached_kb;
@@ -11684,8 +12122,8 @@ fn generate_meminfo() -> Result<AdmittedString, FsError> {
         cached_kb,
         swap_total_kb,
         swap_free_kb,
-        used_kb,    // Active = used pages
-        cached_kb,  // Inactive = cached pages
+        active_kb,
+        inactive_kb,
         buffers_kb, // Dirty = dirty pages in cache
         mem_stats.heap_used_bytes / 1024,
         hp.total,
@@ -11906,13 +12344,12 @@ fn format_u32_decimal(mut n: u32, buf: &mut [u8; 12]) -> &str {
 
 /// Generate /proc/uptime content
 ///
-/// Shows system uptime in seconds (timer tick count / 1000 assuming 1kHz timer).
+/// Only uptime follows the time namespace. Idle time is summed over the CPUs.
 /// Format: uptime_seconds idle_seconds
 fn generate_uptime() -> Result<AdmittedString, FsError> {
-    let ticks = time::get_ticks();
-    // Internal kernel ticks run at 1000 Hz (1 tick = 1 ms).
-    let uptime_secs = ticks / 1000;
-    let uptime_frac = (ticks % 1000) / 10; // Two decimal places
+    let uptime = time::current_boottime_ns();
+    let uptime_secs = uptime / 1_000_000_000;
+    let uptime_frac = (uptime % 1_000_000_000) / 10_000_000;
 
     // Sum idle milliseconds across all online CPUs (matching Linux /proc/uptime).
     let mut online_mask = process::sched_online_cpu_mask();
@@ -12486,6 +12923,16 @@ mod thread_listing_tests {
         }
         // Same tgid number, different group object: never a member.
         impostor.lock().tgid = leader_pid;
+        for (member, user, sys) in [
+            (&leader, 86, 59),
+            (&thread, 167, 17),
+            (&second, 18, 17),
+            (&impostor, 5000, 5000),
+        ] {
+            let mut task = member.lock();
+            task.cpu_time = user + u64::from(sys);
+            task.sys_ticks = sys;
+        }
 
         {
             let mut table = PROCESS_TABLE.lock();
@@ -12593,6 +13040,21 @@ mod thread_listing_tests {
         let leader_status = read_all(&fs.lookup(&leader_dir, "status").expect("status"));
         assert!(leader_status.contains("Threads:\t3\n"), "{leader_status}");
 
+        // The group has 271 user and 93 system ms. Rounding each thread
+        // separately would lose ticks in both fields.
+        let stat_ticks = |dir: &Arc<dyn Inode>| {
+            let line = read_all(&fs.lookup(dir, "stat").expect("stat"));
+            let mut fields = line.split_whitespace().skip(13);
+            let user = fields.next().unwrap().parse::<u64>().unwrap();
+            let sys = fields.next().unwrap().parse::<u64>().unwrap();
+            (user, sys)
+        };
+        let leader_task = fs.lookup(&task_dir, &all[0]).expect("leader task");
+        assert_eq!(stat_ticks(&leader_dir), (27, 9));
+        assert_eq!(stat_ticks(&leader_task), (8, 5));
+        assert_eq!(stat_ticks(&tid_dir), (16, 1));
+        assert_eq!(stat_ticks(&thread_dir), (16, 1));
+
         // `..` walks back up the new directories.
         let up = fs
             .directory_parent(&tid_dir)
@@ -12617,9 +13079,14 @@ mod thread_listing_tests {
             format!("{leader_pid}/task/{thread_pid}")
         );
 
-        // A zombie member leaves the listing and the count.
+        assert_eq!(stat_ticks(&self_link), (27, 9));
+        assert_eq!(stat_ticks(&thread_self), (16, 1));
+
+        // A zombie member leaves the listing and the count, but retains its
+        // CPU time through the transfer to the reaped-member counters.
         process::set_current_pid(Some(leader_pid));
         second.lock().state = ProcessState::Zombie;
+        assert_eq!(stat_ticks(&leader_dir), (27, 9));
         assert_eq!(
             names(&task_dir),
             [leader_pid.to_string(), thread_pid.to_string()]
@@ -12628,7 +13095,15 @@ mod thread_listing_tests {
         assert!(leader_status.contains("Threads:\t2\n"), "{leader_status}");
 
         // A member still being created is neither listed nor reachable.
-        second.lock().state = ProcessState::Provisioning;
+        {
+            let mut task = second.lock();
+            group.record_exited_member_ticks(18, 17);
+            task.cpu_time = 0;
+            task.sys_ticks = 0;
+            task.state = ProcessState::Provisioning;
+        }
+        assert_eq!(stat_ticks(&leader_dir), (27, 9));
+        assert_eq!(stat_ticks(&leader_task), (8, 5));
         assert_eq!(
             names(&task_dir),
             [leader_pid.to_string(), thread_pid.to_string()]
@@ -13281,6 +13756,19 @@ mod thread_listing_tests {
             read_all(&proc_fs.lookup(&attr_dir, "current").expect("attr/current")),
             "unconfined\n"
         );
+        // Direct inode reads use the global VFS. Bind the fixture to a real
+        // root so both links can render their saved directory handles.
+        let vfs = &*crate::manager::VFS;
+        if matches!(vfs.stat_trusted("/"), Err(FsError::NotFound)) {
+            vfs.mount_in_namespace(
+                &kernel_core::ROOT_MNT_NAMESPACE,
+                "/",
+                crate::RamFs::try_new().unwrap(),
+            )
+            .unwrap();
+        }
+        let (_, context) = vfs.exec_path_test_context("/").unwrap();
+        let _ = proc_arc.lock().fs.replace(context.fs);
         let cwd_inode = proc_fs.lookup(&pid_dir, "cwd").expect("cwd");
         assert!(cwd_inode.stat().expect("stat cwd").mode.is_symlink());
         assert_eq!(read_all(&cwd_inode), "/");
@@ -13885,6 +14373,33 @@ mod thread_listing_tests {
         assert_eq!(fields[18], "5", "field 19 nice");
         assert_eq!(fields[38], "2", "field 39 processor (last_cpu)");
 
+        // With no sibling PCB left, process time still includes reaped
+        // workers. The leader's own task line remains unchanged.
+        proc_arc
+            .lock()
+            .thread_group
+            .record_exited_member_ticks(31, 22);
+        let after = read_all(&stat_inode);
+        let mut times = after.split_whitespace().skip(13);
+        assert_eq!((times.next(), times.next()), (Some("18"), Some("12")));
+        let tasks = proc_fs.lookup(&dir, "task").unwrap();
+        let own = proc_fs.lookup(&tasks, &format!("{pid}")).unwrap();
+        let own_stat_inode = proc_fs.lookup(&own, "stat").unwrap();
+        let timens_inode = proc_fs.lookup(&dir, "timens_offsets").unwrap();
+        assert_ne!(
+            stat_inode.ino(),
+            own_stat_inode.ino(),
+            "/proc/<pid>/stat and /proc/<pid>/task/<pid>/stat must have distinct inodes"
+        );
+        assert_ne!(
+            own_stat_inode.ino(),
+            timens_inode.ino(),
+            "/proc/<pid>/task/<pid>/stat must not collide with /proc/<pid>/timens_offsets"
+        );
+        let own_stat = read_all(&own_stat_inode);
+        let mut times = own_stat.split_whitespace().skip(13);
+        assert_eq!((times.next(), times.next()), (Some("15"), Some("10")));
+
         // 2) sleep_until_ns armed only -> still S (sleeping)
         {
             let g = proc_arc.lock();
@@ -13898,16 +14413,13 @@ mod thread_listing_tests {
         );
 
         // 3) uninterruptible sleep -> D (disk sleep)
-        proc_arc
-            .lock()
-            .sleep_uninterruptible
-            .store(true, Ordering::Release);
+        proc_arc.lock().set_sleep_uninterruptible(true);
         assert!(read_all(&status_inode).contains("State:\tD (disk sleep)\n"));
 
         // 4) disarmed -> R (running)
         {
             let g = proc_arc.lock();
-            g.sleep_uninterruptible.store(false, Ordering::Release);
+            g.set_sleep_uninterruptible(false);
             g.sleep_until_ns.store(0, Ordering::Release);
         }
         assert!(read_all(&status_inode).contains("State:\tR (running)\n"));
@@ -14089,6 +14601,113 @@ mod thread_listing_tests {
         // Cleanup table slot & restore current_pid.
         process::set_current_pid(prev_pid);
         PROCESS_TABLE.lock()[self_pid] = None;
+    }
+
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    #[test]
+    fn proc_sys_user_namespace_limits_roundtrip_and_bounds() {
+        use kernel_core::namespace_accounting::{
+            max_namespaces_per_user, set_max_namespaces_per_user, NamespaceKind,
+            MAX_SYSCTL_NS_PER_USER,
+        };
+
+        let _serial = TEST_LOCK.lock();
+
+        let root_pid = {
+            let table = PROCESS_TABLE.read();
+            let mut found = None;
+            for pid in 256..512 {
+                if table.get(pid).is_none_or(Option::is_none) {
+                    found = Some(pid);
+                    break;
+                }
+            }
+            found.expect("free pid slot")
+        };
+
+        let proc_arc = Process::try_new_pcb(
+            root_pid,
+            1,
+            ProcessNameSnapshot::from_parts("sysctl-root", ""),
+            120,
+        )
+        .expect("root pcb");
+        {
+            let p = proc_arc.lock();
+            p.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.cap_effective = 1u64 << kernel_core::process::CAP_SYS_ADMIN;
+                c.cap_permitted = 1u64 << kernel_core::process::CAP_SYS_ADMIN;
+            });
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= root_pid {
+                let missing = root_pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= root_pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[root_pid] = Some(proc_arc.clone());
+        }
+
+        let prev_pid = process::current_pid();
+        process::set_current_pid(None);
+
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+        let sys_dir = fs.lookup(&root, "sys").expect("lookup /proc/sys");
+        let user_dir = fs.lookup(&sys_dir, "user").expect("lookup /proc/sys/user");
+
+        let mut names = alloc::vec::Vec::new();
+        let mut off = 0usize;
+        while let Some((next, entry)) = user_dir.readdir(off).expect("readdir /proc/sys/user") {
+            names.push(entry.name);
+            off = next;
+        }
+        assert_eq!(names.len(), 8);
+        assert!(names.iter().any(|n| n == "max_user_namespaces"));
+        assert!(names.iter().any(|n| n == "max_net_namespaces"));
+
+        let max_user = fs
+            .lookup(&user_dir, "max_user_namespaces")
+            .expect("lookup max_user_namespaces");
+        let orig = max_namespaces_per_user(NamespaceKind::User);
+
+        // Unprivileged / missing caller cannot write sysctl.
+        assert_eq!(max_user.write_at(0, b"128\n"), Err(FsError::PermDenied));
+
+        // Root in initial user namespace with CAP_SYS_ADMIN can read and tune the limit.
+        process::set_current_pid(Some(root_pid));
+
+        let mut buf = [0u8; 32];
+        let n = max_user.read_at(0, &mut buf).expect("read default");
+        let expected_default = alloc::format!("{}\n", orig);
+        assert_eq!(&buf[..n], expected_default.as_bytes());
+
+        assert_eq!(max_user.write_at(0, b"128\n"), Ok(4));
+        assert_eq!(max_namespaces_per_user(NamespaceKind::User), 128);
+        let n2 = max_user.read_at(0, &mut buf).expect("read updated");
+        assert_eq!(&buf[..n2], b"128\n");
+
+        // Reject out-of-range and non-numeric writes without changing value.
+        let too_large = alloc::format!("{}\n", MAX_SYSCTL_NS_PER_USER + 1);
+        assert_eq!(
+            max_user.write_at(0, too_large.as_bytes()),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            max_user.write_at(0, b"not-a-number\n"),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(max_namespaces_per_user(NamespaceKind::User), 128);
+
+        // Restore original limit, current_pid, and PROCESS_TABLE slot.
+        let _ = set_max_namespaces_per_user(NamespaceKind::User, orig);
+        process::set_current_pid(prev_pid);
+        PROCESS_TABLE.lock()[root_pid] = None;
     }
 
     #[test]
@@ -14305,5 +14924,49 @@ mod thread_listing_tests {
                 table[pid] = None;
             }
         }
+    }
+
+    #[test]
+    fn proc_sys_kernel_perf_event_paranoid_has_unique_inode_identity() {
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+        let sys = fs.lookup(&root, "sys").expect("lookup sys");
+        let kernel_dir = fs.lookup(&sys, "kernel").expect("lookup kernel");
+        let user_dir = fs.lookup(&sys, "user").expect("lookup user");
+
+        let paranoid_inode = fs
+            .lookup(&kernel_dir, "perf_event_paranoid")
+            .expect("lookup perf_event_paranoid");
+        let userns_inode = fs
+            .lookup(&user_dir, "max_user_namespaces")
+            .expect("lookup max_user_namespaces");
+
+        let paranoid_stat = paranoid_inode.stat().expect("stat perf_event_paranoid");
+        let userns_stat = userns_inode.stat().expect("stat max_user_namespaces");
+
+        assert_eq!(
+            paranoid_inode.ino(),
+            PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO
+        );
+        assert_eq!(paranoid_stat.ino, PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO);
+        assert_ne!(
+            (paranoid_stat.dev, paranoid_stat.ino),
+            (userns_stat.dev, userns_stat.ino),
+            "/proc/sys/kernel/perf_event_paranoid must not collide with /proc/sys/user/max_user_namespaces"
+        );
+
+        let mut found_dirent_ino = None;
+        let mut off = 0usize;
+        while let Some((next, entry)) = kernel_dir.readdir(off).expect("readdir kernel") {
+            if entry.name == "perf_event_paranoid" {
+                found_dirent_ino = Some(entry.ino);
+                break;
+            }
+            off = next;
+        }
+        assert_eq!(
+            found_dirent_ino,
+            Some(PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO)
+        );
     }
 }

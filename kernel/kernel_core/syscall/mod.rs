@@ -71,7 +71,7 @@ pub(super) fn runtime_max_arg_count() -> usize {
 mod abi;
 mod aio_legacy_compat;
 mod cgroups;
-pub(crate) use compat_keyring_numa::cleanup_process_keyrings;
+pub(crate) use compat_keyring_numa::{cleanup_process_keyrings, retire_user_ns_keyrings};
 mod compat_keyring_numa;
 mod epoll;
 mod event_fd;
@@ -90,6 +90,8 @@ mod ns;
 mod packet_sock;
 mod poll;
 mod proc;
+#[cfg(test)]
+pub(crate) use proc::begin_clone_thread_nproc_commit_gate;
 pub(crate) mod ptrace;
 
 /// Register core syscall entrypoints as symbolic kprobe targets.
@@ -106,11 +108,14 @@ mod pty_ioctl;
 mod sandbox;
 mod signal;
 mod socket;
+#[cfg(test)]
+pub(crate) use socket::probe_legacy_iptables_getsockopt_in_ns;
 pub(crate) use socket::{wake_unix_queue_all_sync, wake_unix_queue_one_sync};
 mod sys;
 mod time;
 mod unix_sock;
 pub(crate) mod uring_security;
+pub use uring_security::{perf_event_paranoid, set_perf_event_paranoid};
 pub mod vsock_sock;
 mod xattr;
 
@@ -244,10 +249,11 @@ pub(crate) use helpers::{
 pub use memory::{arm_populate_fault_probe, POPULATE_FAULT_PROBE_PAGES};
 pub(crate) use memory::{
     copy_to_user, debug_validate_mmap_entry, decide_mremap_placement, mmap_region_len,
-    mremap_byte_delta, mremap_tail_len, mremap_uncharged_reserve, EagerPopulator, FailedPopulate,
-    MremapPlacement, RecordingFrameAllocator, MMAP_REGION_FLAG_FILE, MMAP_REGION_FLAG_LAZY_ANON,
-    MMAP_REGION_FLAG_MASK, MMAP_REGION_FLAG_PENDING_MAP, MMAP_REGION_FLAG_PROT_NONE,
-    MMAP_REGION_FLAG_SHARED, MMAP_REGION_FLAG_TRANSIENT_MASK, MMAP_REGION_FLAG_UNFAULTED,
+    mremap_byte_delta, mremap_tail_len, mremap_uncharged_reserve, verify_user_memory,
+    EagerPopulator, FailedPopulate, MremapPlacement, RecordingFrameAllocator,
+    MMAP_REGION_FLAG_FILE, MMAP_REGION_FLAG_LAZY_ANON, MMAP_REGION_FLAG_MASK,
+    MMAP_REGION_FLAG_PENDING_MAP, MMAP_REGION_FLAG_PROT_NONE, MMAP_REGION_FLAG_SHARED,
+    MMAP_REGION_FLAG_TRANSIENT_MASK, MMAP_REGION_FLAG_UNFAULTED,
 };
 pub use memory::{current_overcommit_policy, set_overcommit_policy, OvercommitPolicy};
 pub use memory::{
@@ -283,16 +289,17 @@ pub use signal::{
     try_deliver_signal_on_irq_return, try_has_deliverable_irq_signal, ExceptionSignalOutcome,
     IrqSignalRedirect,
 };
-pub(crate) use socket::wait_queue_uninterruptible_since;
 pub use socket::{
     check_socket_timeouts, drain_socket_waiter_cleanup, register_cgroup_port_hooks,
     register_netns_device_hooks, register_socket_hooks, run_socket_waiter_deferred_free_self_test,
     KernelSocketWaitHooks,
 };
+pub(crate) use socket::{
+    try_wake_all_socket_waiters, try_wake_one_socket_waiter, wait_queue_killable_since,
+    wait_queue_uninterruptible_since,
+};
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
-#[cfg(feature = "host_harness")]
-pub use uring_security::LandlockLayer;
 pub(crate) use uring_security::{detach_xdp_for_ifindex, drain_xdp_for_netns};
 pub use uring_security::{
     has_active_landlock_fs_domains, perf_on_pmu_overflow_sample, perf_on_timer_tick_sample,
@@ -304,6 +311,8 @@ pub use uring_security::{
     LANDLOCK_ACCESS_FS_REMOVE_DIR, LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
     LANDLOCK_ACCESS_FS_WRITE_FILE,
 };
+#[cfg(feature = "host_harness")]
+pub use uring_security::{LandlockLayer, LandlockPathRule};
 
 /// Maximum number of mmap regions per process.
 ///
@@ -520,6 +529,7 @@ pub enum SyscallError {
     ENOMSG = -42, // 无所需类型的消息
     EIDRM = -43,  // IPC 标识符已删除
     // Keyring service (Linux ENOKEY = 126, EKEYEXPIRED = 127, EKEYREVOKED = 128)
+    EDQUOT = -122,      // Key quota exceeded
     ENOKEY = -126,      // 所需密钥不可用
     EKEYEXPIRED = -127, // 密钥已过期
     EKEYREVOKED = -128, // 密钥已被撤销
@@ -655,7 +665,8 @@ fn audit_fast_leaf_err(
     syscall_num: u64,
     args: [u64; 6],
     tgid: u64,
-    euid_egid: u64,
+    audit_host_euid_egid: u64,
+    audit_user_ns_id: u64,
     err: SyscallError,
 ) {
     let errno = err.as_i64() as i32;
@@ -665,15 +676,16 @@ fn audit_fast_leaf_err(
     };
     if audit::is_active() {
         let clean_args = mask_audited_syscall_args(syscall_num, args);
-        let _ = audit::emit_syscall_fast(
+        let _ = audit::emit_syscall_fast_in_user_ns(
             syscall_num,
             &clean_args,
             false,
             outcome,
             errno,
             tgid as u32,
-            euid_egid as u32,
-            (euid_egid >> 32) as u32,
+            audit_host_euid_egid as u32,
+            (audit_host_euid_egid >> 32) as u32,
+            audit_user_ns_id,
             crate::time::get_ticks(),
         );
     }
@@ -784,10 +796,10 @@ pub fn try_dispatch_tier0_leaf(
 
 /// Ultra-compact zero-spill, zero-call Tier-0 inline fast path.
 ///
-/// Checks ALL 6 global fast-path blockers (GS identity, LSM permissive, audit
-/// mode != All, deferred work == 0, port uncharges == 0, pending IRETQ == 0) in
-/// ONE single 64-bit load (`cpu_local::syscall_fast_blockers() == 0`) on the
-/// exact same cache line as `slow_event_seq`.
+/// Checks all global fast-path blockers (GS identity, LSM permissive, audit
+/// mode != All, deferred work == 0, port uncharges == 0) in ONE single 64-bit
+/// load (`cpu_local::syscall_fast_blockers() == 0`), then validates per-CPU
+/// periodic tick, IRETQ overlay, resched flags, and combined slow-event epoch.
 #[cfg(not(feature = "kcov"))]
 #[inline(always)]
 pub fn try_dispatch_tier0_leaf(
@@ -923,7 +935,9 @@ pub fn try_dispatch_tier0_leaf(
     // checking `verify_seqlock`, `slow_event_seq`, and `per_cpu` flags ONCE here
     // (after the tag dispatch) keeps live register pressure low (zero spills).
     if !slot.verify_seqlock()
-        || cpu_local::syscall_slow_event_seq() != slot.event_seq
+        || cpu_local::syscall_slow_event_seq_on_cpu(per_cpu) != slot.event_seq
+        || per_cpu.has_periodic_tick_pending()
+        || per_cpu.has_syscall_iretq_pending()
         || per_cpu
             .need_resched
             .load(core::sync::atomic::Ordering::Acquire)
@@ -965,21 +979,28 @@ fn validate_short_user_cstr_on_cpu(
 
 #[cfg(not(feature = "kcov"))]
 #[inline(never)]
-fn emit_tier1_audit(syscall_num: u64, args: &[u64; 6], tgid: u64, euid_egid: u64) {
+fn emit_tier1_audit(
+    syscall_num: u64,
+    args: &[u64; 6],
+    tgid: u64,
+    audit_host_euid_egid: u64,
+    audit_user_ns_id: u64,
+) {
     if !audit::is_active() {
         return;
     }
     let clean_args = mask_audited_syscall_args(syscall_num, *args);
     let zero_arg = syscall_num == 112;
-    let _ = audit::emit_syscall_fast(
+    let _ = audit::emit_syscall_fast_in_user_ns(
         syscall_num,
         &clean_args,
         zero_arg,
         AuditOutcome::Success,
         0,
         tgid as u32,
-        euid_egid as u32,
-        (euid_egid >> 32) as u32,
+        audit_host_euid_egid as u32,
+        (audit_host_euid_egid >> 32) as u32,
+        audit_user_ns_id,
         crate::time::get_ticks(),
     );
 }
@@ -990,13 +1011,20 @@ fn audit_tier1_epilogue(
     syscall_num: u64,
     args: [u64; 6],
     tgid: u64,
-    euid_egid: u64,
+    audit_host_euid_egid: u64,
+    audit_user_ns_id: u64,
     result: &SyscallResult,
 ) -> bool {
     match result {
         Ok(_) => {
             if audit::is_security_relevant_syscall(syscall_num, args[0], args[2], 0) {
-                emit_tier1_audit(syscall_num, &args, tgid, euid_egid);
+                emit_tier1_audit(
+                    syscall_num,
+                    &args,
+                    tgid,
+                    audit_host_euid_egid,
+                    audit_user_ns_id,
+                );
                 return true;
             }
             false
@@ -1004,7 +1032,14 @@ fn audit_tier1_epilogue(
         Err(err) => {
             let errno = err.as_i64() as i32;
             if audit::is_security_relevant_syscall(syscall_num, args[0], args[2], errno) {
-                audit_fast_leaf_err(syscall_num, args, tgid, euid_egid, *err);
+                audit_fast_leaf_err(
+                    syscall_num,
+                    args,
+                    tgid,
+                    audit_host_euid_egid,
+                    audit_user_ns_id,
+                    *err,
+                );
                 return true;
             }
             false
@@ -1206,18 +1241,18 @@ const TIER1_BITMAP: [u64; 8] = {
         90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 103, 105, 106, 109, 112, 113, 114, 116,
         117, 118, 119, 120, 122, 123, 125, 126, 127, 128, 129, 131, 132, 134, 135, 136, 137, 138,
         139, 141, 142, 143, 144, 145, 146, 147, 148, 151, 152, 153, 154, 155, 156, 157, 158, 160,
-        161, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179,
-        180, 181, 182, 183, 184, 185, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198,
-        199, 200, 201, 202, 203, 204, 205, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218,
-        219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 232, 233, 234, 235, 236, 237,
-        238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 257, 258,
-        260, 261, 262, 263, 264, 265, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278,
-        279, 280, 281, 282, 283, 284, 285, 286, 287, 289, 290, 291, 292, 293, 294, 295, 296, 297,
-        298, 299, 300, 301, 302, 303, 304, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316,
-        317, 318, 320, 321, 323, 324, 326, 327, 328, 329, 330, 331, 332, 333, 334, 336, 424, 426,
-        427, 428, 429, 430, 431, 432, 433, 434, 436, 437, 438, 439, 441, 442, 443, 444, 445, 446,
-        447, 448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464,
-        465, 466, 467, 468, 469, 470, 471, 472,
+        161, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180,
+        181, 182, 183, 184, 185, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199,
+        200, 201, 202, 203, 204, 205, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219,
+        220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 232, 233, 234, 235, 236, 237, 238,
+        239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 257, 258, 260,
+        261, 262, 263, 264, 265, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279,
+        280, 281, 282, 283, 284, 285, 286, 287, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298,
+        299, 300, 301, 302, 303, 304, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317,
+        318, 320, 321, 323, 324, 326, 327, 328, 329, 330, 331, 332, 333, 334, 336, 424, 426, 427,
+        428, 429, 430, 431, 432, 433, 434, 436, 437, 438, 439, 441, 442, 443, 444, 445, 446, 447,
+        448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464, 465,
+        466, 467, 468, 469, 470, 471, 472,
     ];
     let mut bm = [0u64; 8];
     let mut i = 0;
@@ -1277,6 +1312,9 @@ fn try_dispatch_tier1_leaf(
     // Never re-read a possibly replaced slot or replay a completed syscall.
     let tgid = slot.tgid();
     let euid_egid = slot.euid_egid();
+    let entry_is_root_user_ns = slot.is_root_user_ns();
+    let (audit_host_euid_egid, audit_user_ns_id) =
+        slot.audit_host_ids(euid_egid, entry_is_root_user_ns);
     let event_seq = slot.event_seq;
     if !slot.verify_seqlock() {
         return None;
@@ -1307,10 +1345,11 @@ fn try_dispatch_tier1_leaf(
         }
         204 if arg0 == 0 => {
             let allowed = slot.allowed_cpus();
+            let cgroup_id = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
             }
-            sys_sched_getaffinity_self_fast(arg1 as usize, arg2 as *mut u8, allowed)
+            sys_sched_getaffinity_self_fast(arg1 as usize, arg2 as *mut u8, allowed, cgroup_id)
         }
         9 if arg0 == 0
             && arg1 == 0x1000
@@ -2525,7 +2564,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
-            let uid_gid = slot.uid_gid();
             let nofile = slot.rlim_nofile_cur();
             let fs_ptr = slot.fs_ctx_ptr();
             if fs_ptr == 0 || !slot.verify_seqlock() {
@@ -2546,7 +2584,7 @@ fn try_dispatch_tier1_leaf(
                 arg1 as u32,
                 arg2 as u32,
                 umask,
-                uid_gid,
+                audit_host_euid_egid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 event_seq,
@@ -2565,7 +2603,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
-            let uid_gid = slot.uid_gid();
             let nofile = slot.rlim_nofile_cur();
             let fs_ptr = slot.fs_ctx_ptr();
             if fs_ptr == 0 || !slot.verify_seqlock() {
@@ -2582,7 +2619,7 @@ fn try_dispatch_tier1_leaf(
                 CREAT_FLAGS,
                 arg1 as u32,
                 umask,
-                uid_gid,
+                audit_host_euid_egid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 event_seq,
@@ -2604,7 +2641,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
-            let uid_gid = slot.uid_gid();
             let nofile = slot.rlim_nofile_cur();
             let fs_ptr = slot.fs_ctx_ptr();
             if fs_ptr == 0 || !slot.verify_seqlock() {
@@ -2626,7 +2662,7 @@ fn try_dispatch_tier1_leaf(
                 arg2 as u32,
                 arg3 as u32,
                 umask,
-                uid_gid,
+                audit_host_euid_egid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 event_seq,
@@ -2643,7 +2679,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
-            let uid_gid = slot.uid_gid();
             let nofile = slot.rlim_nofile_cur();
             if !slot.verify_seqlock() {
                 return None;
@@ -2658,7 +2693,7 @@ fn try_dispatch_tier1_leaf(
                 arg1 as *const u8,
                 arg2 as *const OpenHow,
                 arg3 as usize,
-                uid_gid,
+                audit_host_euid_egid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
                 event_seq,
@@ -3480,7 +3515,8 @@ fn try_dispatch_tier1_leaf(
                 files_ptr,
                 cap_ptr,
                 rlim_nofile_cur,
-                euid_egid,
+                audit_host_euid_egid,
+                audit_user_ns_id,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4545,7 +4581,8 @@ fn try_dispatch_tier1_leaf(
                     files_ptr,
                     cap_ptr,
                     rlim_nofile_cur,
-                    euid_egid,
+                    audit_host_euid_egid,
+                    audit_user_ns_id,
                     cgroup_id,
                 ) {
                     Some(r) => r,
@@ -4613,7 +4650,8 @@ fn try_dispatch_tier1_leaf(
                 files_ptr,
                 cap_ptr,
                 rlim_nofile_cur,
-                euid_egid,
+                audit_host_euid_egid,
+                audit_user_ns_id,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4638,7 +4676,8 @@ fn try_dispatch_tier1_leaf(
                 files_ptr,
                 cap_ptr,
                 rlim_nofile_cur,
-                euid_egid,
+                audit_host_euid_egid,
+                audit_user_ns_id,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4660,7 +4699,8 @@ fn try_dispatch_tier1_leaf(
                 files_ptr,
                 cap_ptr,
                 rlim_nofile_cur,
-                euid_egid,
+                audit_host_euid_egid,
+                audit_user_ns_id,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4682,7 +4722,8 @@ fn try_dispatch_tier1_leaf(
                 files_ptr,
                 cap_ptr,
                 rlim_nofile_cur,
-                euid_egid,
+                audit_host_euid_egid,
+                audit_user_ns_id,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4704,7 +4745,8 @@ fn try_dispatch_tier1_leaf(
                 files_ptr,
                 cap_ptr,
                 rlim_nofile_cur,
-                euid_egid,
+                audit_host_euid_egid,
+                audit_user_ns_id,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4725,7 +4767,8 @@ fn try_dispatch_tier1_leaf(
                 files_ptr,
                 cap_ptr,
                 rlim_nofile_cur,
-                euid_egid,
+                audit_host_euid_egid,
+                audit_user_ns_id,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -5085,6 +5128,9 @@ fn try_dispatch_tier1_leaf(
                         && target == suid
                         && fsuid_eq_euid
                     {
+                        if (cap_eff & (1u64 << crate::process::CAP_SETUID)) != 0 {
+                            crate::process::mark_current_acct_su();
+                        }
                         Ok(0)
                     } else {
                         sys_setuid(target)
@@ -5098,6 +5144,9 @@ fn try_dispatch_tier1_leaf(
                         && target == sgid
                         && fsgid_eq_egid
                     {
+                        if (cap_eff & (1u64 << crate::process::CAP_SETGID)) != 0 {
+                            crate::process::mark_current_acct_su();
+                        }
                         Ok(0)
                     } else {
                         sys_setgid(target)
@@ -5160,6 +5209,7 @@ fn try_dispatch_tier1_leaf(
                         && setgroups_allowed
                         && (cap_eff & (1u64 << 6)) != 0
                     {
+                        crate::process::mark_current_acct_su();
                         Ok(0)
                     } else {
                         sys_setgroups(arg0 as usize, arg1 as *const u32)
@@ -5666,26 +5716,6 @@ fn try_dispatch_tier1_leaf(
                 Err(SyscallError::EOPNOTSUPP)
             }
         }
-        163 => {
-            let (cap_eff, _, _) = slot.caps();
-            let root_ns = slot.is_root_user_ns();
-            if !slot.verify_seqlock() {
-                return None;
-            }
-            if !root_ns || (cap_eff & (1u64 << 20)) == 0 {
-                Err(SyscallError::EPERM)
-            } else if arg0 == 0 {
-                Ok(0)
-            } else {
-                match validate_short_user_cstr_on_cpu(cpu, pid, arg0 as *const u8) {
-                    Some(Ok(_)) => Err(SyscallError::EOPNOTSUPP),
-                    Some(Err(e)) => Err(e),
-                    None => {
-                        with_user_path_str(arg0 as *const u8, |_| Err(SyscallError::EOPNOTSUPP))
-                    }
-                }
-            }
-        }
         164 => sys_settimeofday_on_cpu(cpu, pid, arg0 as *const TimeVal, arg1 as *const u8),
         172 => sys_iopl(arg0 as u32),
         173 => sys_ioperm(arg0 as usize, arg1 as usize, arg2 as i32),
@@ -5912,7 +5942,14 @@ fn try_dispatch_tier1_leaf(
         336 => sys_uprobe(),
         _ => return None,
     };
-    let _ = audit_tier1_epilogue(syscall_num, args, tgid, euid_egid, &result);
+    let _ = audit_tier1_epilogue(
+        syscall_num,
+        args,
+        tgid,
+        audit_host_euid_egid,
+        audit_user_ns_id,
+        &result,
+    );
     let ret = match result {
         Ok(v) => v as i64,
         Err(err) => err.as_i64(),
@@ -5939,7 +5976,8 @@ fn try_dispatch_tier1_leaf(
         // SAFETY: `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0` verified above guarantees
         // `IdentityMethod::GsBase` is permanently active on this CPU.
         && unsafe { cpu_local::try_current_cpu_id_and_data_gs_unchecked() }.is_some_and(|(_, p)| {
-            !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
+            !p.has_periodic_tick_pending()
+                && !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
                 && p.sched_pending_flags
                     .load(core::sync::atomic::Ordering::Acquire)
                     == 0
@@ -6056,6 +6094,7 @@ fn syscall_dispatcher_full(
     let mut exec_handoff = false;
     let mut entry_tgid: ProcessId = 0;
     let mut entry_creds: Option<crate::process::CredentialIds> = None;
+    let mut entry_audit_ids: Option<(u32, u32, u64)> = None;
     let mut fast_ns_id: Option<Result<usize, ()>> = None;
     let mut fast_cache: Option<crate::process::SyscallEntryFastCache> = None;
     let mut fast_clean_tail = false;
@@ -6081,6 +6120,7 @@ fn syscall_dispatcher_full(
             verdict,
             tgid,
             creds,
+            audit_ids,
             fast_ns_id: ns_id,
             fast_cache: entry_fast_cache,
             fast_clean_tail: clean_tail,
@@ -6095,6 +6135,7 @@ fn syscall_dispatcher_full(
             exec_handoff = handoff;
             entry_tgid = tgid;
             entry_creds = creds;
+            entry_audit_ids = audit_ids;
             fast_ns_id = ns_id;
             fast_cache = entry_fast_cache;
             fast_clean_tail = clean_tail;
@@ -6136,6 +6177,7 @@ fn syscall_dispatcher_full(
                     verdict,
                     tgid,
                     creds,
+                    audit_ids,
                     fast_ns_id: ns_id,
                     fast_cache: entry_fast_cache,
                     fast_clean_tail: clean_tail,
@@ -6146,6 +6188,7 @@ fn syscall_dispatcher_full(
                     exec_handoff = handoff;
                     entry_tgid = tgid;
                     entry_creds = creds;
+                    entry_audit_ids = audit_ids;
                     fast_ns_id = ns_id;
                     fast_cache = entry_fast_cache;
                     fast_clean_tail = clean_tail;
@@ -6202,6 +6245,7 @@ fn syscall_dispatcher_full(
                                 verdict,
                                 tgid,
                                 creds,
+                                audit_ids,
                                 fast_ns_id: ns_id,
                                 fast_cache: entry_fast_cache,
                                 fast_clean_tail: clean_tail,
@@ -6212,6 +6256,7 @@ fn syscall_dispatcher_full(
                                 exec_handoff = handoff;
                                 entry_tgid = tgid;
                                 entry_creds = creds;
+                                entry_audit_ids = audit_ids;
                                 fast_ns_id = ns_id;
                                 fast_cache = entry_fast_cache;
                                 fast_clean_tail = clean_tail;
@@ -6238,7 +6283,7 @@ fn syscall_dispatcher_full(
                     }
                     ptrace::PtraceSyscallEntryOutcome::Fatal(exit_code) => {
                         increment_counter(TraceCounter::SyscallExit, 1);
-                        terminate_self_and_halt(pid, exit_code);
+                        crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                     }
                 }
             } else {
@@ -6254,39 +6299,51 @@ fn syscall_dispatcher_full(
             // thread group (KillProcess / SECCOMP_RET_KILL_PROCESS) with SIGSYS
             // semantics and NEVER return.
 
-            if let Some(creds) = entry_creds {
-                seccomp::notify_violation(
-                    pid as u32,
-                    creds.uid,
-                    creds.gid,
-                    syscall_num,
-                    &verdict,
-                    crate::time::get_ticks(),
-                );
-            }
+            let (audit_uid, audit_gid, audit_user_ns_id) = entry_audit_ids.unwrap_or_else(|| {
+                crate::process::audit_ids_for_pid(pid).unwrap_or((
+                    AuditSubject::UNKNOWN_ID,
+                    AuditSubject::UNKNOWN_ID,
+                    AuditSubject::ROOT_USER_NS_ID,
+                ))
+            });
+            seccomp::notify_violation_in_user_ns(
+                pid as u32,
+                audit_uid,
+                audit_gid,
+                audit_user_ns_id,
+                syscall_num,
+                &verdict,
+                crate::time::get_ticks(),
+            );
 
             // Release cached ProcessArc before abandoning the syscall stack so
             // reaping can reclaim the PCB allocation and its admission slot.
             drop(entry_proc);
             if matches!(verdict.action, seccomp::SeccompAction::KillProcess) {
-                crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+                crate::process::terminate_group_with_signal_and_halt(pid, 31);
             } else {
-                terminate_self_and_halt(pid, 128 + 31);
+                crate::process::terminate_thread_with_signal_and_halt(pid, 31);
             }
         }
         seccomp::SeccompAction::Trap(trap_data) => {
             increment_counter(TraceCounter::SyscallDenied, 1);
 
-            if let Some(creds) = entry_creds {
-                seccomp::notify_violation(
-                    pid as u32,
-                    creds.uid,
-                    creds.gid,
-                    syscall_num,
-                    &verdict,
-                    crate::time::get_ticks(),
-                );
-            }
+            let (audit_uid, audit_gid, audit_user_ns_id) = entry_audit_ids.unwrap_or_else(|| {
+                crate::process::audit_ids_for_pid(pid).unwrap_or((
+                    AuditSubject::UNKNOWN_ID,
+                    AuditSubject::UNKNOWN_ID,
+                    AuditSubject::ROOT_USER_NS_ID,
+                ))
+            });
+            seccomp::notify_violation_in_user_ns(
+                pid as u32,
+                audit_uid,
+                audit_gid,
+                audit_user_ns_id,
+                syscall_num,
+                &verdict,
+                crate::time::get_ticks(),
+            );
 
             return signal::deliver_seccomp_trap_signal(pid, entry_proc, trap_data, syscall_num);
         }
@@ -6333,16 +6390,22 @@ fn syscall_dispatcher_full(
             // Without a `PTRACE_O_TRACESECCOMP` tracer, Linux fails SECCOMP_RET_TRACE
             // with -ENOSYS (-38).
             increment_counter(TraceCounter::SyscallDenied, 1);
-            if let Some(creds) = entry_creds {
-                seccomp::notify_violation(
-                    pid as u32,
-                    creds.uid,
-                    creds.gid,
-                    syscall_num,
-                    &verdict,
-                    crate::time::get_ticks(),
-                );
-            }
+            let (audit_uid, audit_gid, audit_user_ns_id) = entry_audit_ids.unwrap_or_else(|| {
+                crate::process::audit_ids_for_pid(pid).unwrap_or((
+                    AuditSubject::UNKNOWN_ID,
+                    AuditSubject::UNKNOWN_ID,
+                    AuditSubject::ROOT_USER_NS_ID,
+                ))
+            });
+            seccomp::notify_violation_in_user_ns(
+                pid as u32,
+                audit_uid,
+                audit_gid,
+                audit_user_ns_id,
+                syscall_num,
+                &verdict,
+                crate::time::get_ticks(),
+            );
             return finish_syscall_tail_raw(
                 SyscallError::ENOSYS.as_i64(),
                 false,
@@ -6355,31 +6418,43 @@ fn syscall_dispatcher_full(
         seccomp::SeccompAction::Errno(e) => {
             increment_counter(TraceCounter::SyscallDenied, 1);
             // Return the error code - audit the violation
-            if let Some(creds) = entry_creds {
-                seccomp::notify_violation(
-                    pid as u32,
-                    creds.uid,
-                    creds.gid,
-                    syscall_num,
-                    &verdict,
-                    crate::time::get_ticks(),
-                );
-            }
+            let (audit_uid, audit_gid, audit_user_ns_id) = entry_audit_ids.unwrap_or_else(|| {
+                crate::process::audit_ids_for_pid(pid).unwrap_or((
+                    AuditSubject::UNKNOWN_ID,
+                    AuditSubject::UNKNOWN_ID,
+                    AuditSubject::ROOT_USER_NS_ID,
+                ))
+            });
+            seccomp::notify_violation_in_user_ns(
+                pid as u32,
+                audit_uid,
+                audit_gid,
+                audit_user_ns_id,
+                syscall_num,
+                &verdict,
+                crate::time::get_ticks(),
+            );
             let ret = -(e as i64);
             return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
         }
         seccomp::SeccompAction::Log => {
             // Log the violation but continue
-            if let Some(creds) = entry_creds {
-                seccomp::notify_violation(
-                    pid as u32,
-                    creds.uid,
-                    creds.gid,
-                    syscall_num,
-                    &verdict,
-                    crate::time::get_ticks(),
-                );
-            }
+            let (audit_uid, audit_gid, audit_user_ns_id) = entry_audit_ids.unwrap_or_else(|| {
+                crate::process::audit_ids_for_pid(pid).unwrap_or((
+                    AuditSubject::UNKNOWN_ID,
+                    AuditSubject::UNKNOWN_ID,
+                    AuditSubject::ROOT_USER_NS_ID,
+                ))
+            });
+            seccomp::notify_violation_in_user_ns(
+                pid as u32,
+                audit_uid,
+                audit_gid,
+                audit_user_ns_id,
+                syscall_num,
+                &verdict,
+                crate::time::get_ticks(),
+            );
             // Fall through to dispatch
         }
         seccomp::SeccompAction::Allow => {
@@ -6406,7 +6481,11 @@ fn syscall_dispatcher_full(
             }),
             syscall_num,
             &args,
-        );
+        )
+        .map(|ctx| match entry_audit_ids {
+            Some((u, g, ns)) => ctx.with_audit_ids(u, g, ns),
+            None => ctx,
+        });
         let ctx = match lsm_ctx {
             Some(ctx) => ctx,
             None => {
@@ -6444,7 +6523,7 @@ fn syscall_dispatcher_full(
             syscall_num,
             &args,
             audit_pid,
-            audit_creds,
+            entry_audit_ids,
             None,
             result,
             false,
@@ -7663,7 +7742,7 @@ fn syscall_dispatcher_full(
         syscall_num,
         &args,
         audit_pid,
-        audit_creds,
+        entry_audit_ids,
         lsm_ctx.as_ref(),
         result,
         true,
@@ -7683,7 +7762,7 @@ fn finish_syscall(
     syscall_num: u64,
     args: &[u64; 6],
     audit_pid: ProcessId,
-    audit_creds: crate::process::CredentialIds,
+    audit_ids: Option<(u32, u32, u64)>,
     lsm_ctx: Option<&lsm::SyscallCtx>,
     result: SyscallResult,
     dispatched: bool,
@@ -7692,7 +7771,7 @@ fn finish_syscall(
     entry_event_seq: u64,
 ) -> i64 {
     if dispatched {
-        audit_syscall_exit(syscall_num, args, audit_pid, audit_creds, lsm_ctx, &result);
+        audit_syscall_exit(syscall_num, args, audit_pid, audit_ids, lsm_ctx, &result);
     }
     let voluntary_yield = dispatched && syscall_num == 24 && result.is_ok();
     let restart_nr = if dispatched && matches!(result, Err(SyscallError::ERESTARTNOINTR)) {
@@ -7715,18 +7794,31 @@ fn finish_syscall(
     )
 }
 
+/// Hosted integration-test entrypoint invoking the production `audit_syscall_exit`
+/// dispatch boundary from an isolated integration binary that owns `AUDIT_RING`.
+#[cfg(feature = "host_harness")]
+pub fn host_test_audit_syscall_exit(
+    syscall_num: u64,
+    args: &[u64; 6],
+    audit_pid: ProcessId,
+    audit_ids: Option<(u32, u32, u64)>,
+    result: &SyscallResult,
+) {
+    audit_syscall_exit(syscall_num, args, audit_pid, audit_ids, None, result);
+}
+
 /// Audit record and LSM exit hook for a dispatched call.
 #[inline]
 fn audit_syscall_exit(
     syscall_num: u64,
     args: &[u64; 6],
     audit_pid: ProcessId,
-    audit_creds: crate::process::CredentialIds,
+    audit_ids: Option<(u32, u32, u64)>,
     lsm_ctx: Option<&lsm::SyscallCtx>,
     result: &SyscallResult,
 ) {
     // Emit audit event via the in-place per-CPU fast path (single Acquire check
-    // on AUDIT_ACTIVE, single CPU-ID lookup, zero intermediate 128B stack copy,
+    // on AUDIT_ACTIVE, single CPU-ID lookup, zero intermediate stack copy,
     // and lazy `get_ticks()` only when an audit event is actually emitted).
     let (outcome, errno) = match result {
         Ok(_) => (AuditOutcome::Success, 0),
@@ -7741,15 +7833,23 @@ fn audit_syscall_exit(
             24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186
         );
         let clean_args = mask_audited_syscall_args(syscall_num, *args);
-        let _ = audit::emit_syscall_fast(
+        let (audit_uid, audit_gid, audit_user_ns_id) = audit_ids.unwrap_or_else(|| {
+            crate::process::audit_ids_for_pid(audit_pid).unwrap_or((
+                AuditSubject::UNKNOWN_ID,
+                AuditSubject::UNKNOWN_ID,
+                AuditSubject::ROOT_USER_NS_ID,
+            ))
+        });
+        let _ = audit::emit_syscall_fast_in_user_ns(
             syscall_num,
             &clean_args,
             zero_arg,
             outcome,
             errno,
             audit_pid as u32,
-            audit_creds.euid,
-            audit_creds.egid,
+            audit_uid,
+            audit_gid,
+            audit_user_ns_id,
             crate::time::get_ticks(),
         );
     }
@@ -7849,7 +7949,7 @@ fn finish_syscall_tail_raw(
                     ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val, &mut restart_nr)
                 {
                     increment_counter(TraceCounter::SyscallExit, 1);
-                    terminate_self_and_halt(pid, exit_code);
+                    crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                 }
             }
         }
@@ -7908,7 +8008,7 @@ fn finish_syscall_tail_raw(
                             &mut no_restart,
                         ) {
                             increment_counter(TraceCounter::SyscallExit, 1);
-                            terminate_self_and_halt(pid, exit_code);
+                            crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                         }
                     }
                     if let Some(handoff_arc) = get_process(pid) {
@@ -9421,6 +9521,11 @@ mod extended_syscall_tests {
             );
             assert!(seccomp::syscall_table::DispatchedSyscall::from_nr(nr).is_some());
         }
+        // Regression guard: `acct(163)` must never be short-circuited by the
+        // Tier-1 fast-leaf dispatcher (which previously stubbed it with
+        // `EOPNOTSUPP` / no-op `Ok(0)`).
+        #[cfg(not(feature = "kcov"))]
+        assert_eq!(TIER1_BITMAP[163 >> 6] & (1u64 << (163 & 63)), 0);
     }
 
     #[test]
@@ -9686,7 +9791,14 @@ mod extended_syscall_tests {
                 [0; 6]
             };
             let expected_ok = audit::is_security_relevant_syscall(nr, args[0], args[2], 0);
-            let emitted_ok = audit_tier1_epilogue(nr, args, 1234, (1000u64 << 32) | 1000, &Ok(0));
+            let emitted_ok = audit_tier1_epilogue(
+                nr,
+                args,
+                1234,
+                (1000u64 << 32) | 1000,
+                AuditSubject::ROOT_USER_NS_ID,
+                &Ok(0),
+            );
             assert_eq!(
                 emitted_ok, expected_ok,
                 "Tier-1 Ok audit mismatch for syscall nr={nr}"
@@ -9701,6 +9813,7 @@ mod extended_syscall_tests {
                     [0; 6],
                     1234,
                     (1000u64 << 32) | 1000,
+                    AuditSubject::ROOT_USER_NS_ID,
                     &Err(SyscallError::EPERM),
                 ),
                 "Tier-1 EPERM denial must be audited for syscall nr={nr}"
@@ -9711,7 +9824,7 @@ mod extended_syscall_tests {
             let in_tier1 = (TIER1_BITMAP[(nr as usize) >> 6] & (1u64 << (nr & 63))) != 0;
             assert!(in_tier1, "expected nr={nr} in TIER1_BITMAP");
             assert!(
-                audit_tier1_epilogue(nr, [0; 6], 1234, 0, &Ok(0)),
+                audit_tier1_epilogue(nr, [0; 6], 1234, 0, AuditSubject::ROOT_USER_NS_ID, &Ok(0)),
                 "previously silent Tier-1 nr={nr} must now audit on Ok(0)"
             );
         }
@@ -9721,9 +9834,17 @@ mod extended_syscall_tests {
             [16, 0, 0, 0, 0, 0],
             1234,
             0,
+            AuditSubject::ROOT_USER_NS_ID,
             &Ok(0)
         ));
-        assert!(!audit_tier1_epilogue(302, [0; 6], 1234, 0, &Ok(0)));
+        assert!(!audit_tier1_epilogue(
+            302,
+            [0; 6],
+            1234,
+            0,
+            AuditSubject::ROOT_USER_NS_ID,
+            &Ok(0)
+        ));
         // Tier-0 must never short-circuit any security-relevant syscall before
         // Tier-1 / full-path audit emission runs.
         for nr in 0..TIER0_TABLE_LEN as u64 {

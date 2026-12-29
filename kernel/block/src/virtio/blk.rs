@@ -46,6 +46,12 @@ const DEFAULT_QUEUE_SIZE: u16 = 128;
 /// Maximum pending requests.
 const MAX_PENDING: usize = 64;
 
+const SUPPORTED_FEATURES: u64 = VIRTIO_F_VERSION_1
+    | blk_features::VIRTIO_BLK_F_RO
+    | blk_features::VIRTIO_BLK_F_FLUSH
+    | blk_features::VIRTIO_BLK_F_BLK_SIZE
+    | blk_features::VIRTIO_BLK_F_TOPOLOGY;
+
 // ============================================================================
 // Timeout Resource Tracking
 // ============================================================================
@@ -491,6 +497,52 @@ impl VirtQueue {
 // VirtIO Block Device
 // ============================================================================
 
+/// Read only negotiated fields, so a capacity-only config needs just eight bytes.
+/// The physical size is a topology hint and never changes logical or wire LBAs.
+///
+/// Wraps the multi-field / 64-bit configuration reads in a VirtIO 1.2 §2.5.1
+/// `config_generation` consistency loop with a bounded retry budget, using
+/// aligned 32-bit loads for capacity halves and `blk_size` (VirtIO 1.2
+/// §§4.1.3.1 & 4.2.2.2) and a byte read for `physical_block_exp`.
+fn read_geometry(
+    features: u64,
+    config_gen: impl Fn() -> u32,
+    read_u32: impl Fn(usize) -> Option<u32>,
+    read_u8: impl Fn(usize) -> Option<u8>,
+) -> Result<(BlockGeometry, u32), BlockError> {
+    const MAX_CONFIG_GEN_RETRIES: usize = 32;
+    for _ in 0..MAX_CONFIG_GEN_RETRIES {
+        let gen_before = config_gen();
+        core::sync::atomic::fence(Ordering::Acquire);
+        let cap_lo = read_u32(0).ok_or(BlockError::NotSupported)?;
+        let cap_hi = read_u32(4).ok_or(BlockError::NotSupported)?;
+        let capacity = u64::from(cap_lo) | (u64::from(cap_hi) << 32);
+        let logical = if features & blk_features::VIRTIO_BLK_F_BLK_SIZE != 0 {
+            read_u32(20).ok_or(BlockError::NotSupported)?
+        } else {
+            crate::DEFAULT_SECTOR_SIZE
+        };
+        // VirtIO 1.2 §5.2.4 gives log2(logical blocks per physical block).
+        let physical_block_exp = if features & blk_features::VIRTIO_BLK_F_TOPOLOGY != 0 {
+            read_u8(24).ok_or(BlockError::NotSupported)?
+        } else {
+            0
+        };
+        core::sync::atomic::fence(Ordering::Acquire);
+        if config_gen() != gen_before {
+            core::hint::spin_loop();
+            continue;
+        }
+        let geometry = BlockGeometry::from_virtio(capacity, logical)?;
+        let physical = 1u32
+            .checked_shl(u32::from(physical_block_exp))
+            .and_then(|blocks| logical.checked_mul(blocks))
+            .ok_or(BlockError::Invalid)?;
+        return Ok((geometry, physical));
+    }
+    Err(BlockError::Io)
+}
+
 /// VirtIO block device.
 pub struct VirtioBlkDevice {
     /// Device name.
@@ -500,15 +552,20 @@ pub struct VirtioBlkDevice {
     /// PCI identity retained for fail-closed bus-master shutdown on reset failure.
     /// MMIO transports have no PCI command register and store `None`.
     pci_id: Option<PciDeviceId>,
+    /// Whether this PCI device was attached to the IOMMU during discovery so
+    /// unacknowledged reset / stuck-BME containment can retire its context entry.
+    iommu_attached: bool,
     /// Owned DMA buffer for virtqueue memory.
-    /// Keeps the IOMMU mapping alive for the device's lifetime without mem::forget.
-    /// Field is intentionally never read — held purely for RAII lifetime management.
-    #[allow(dead_code)]
-    virtqueue_dma: DmaBuffer,
+    /// Keeps the IOMMU mapping alive for the device's lifetime without mem::forget,
+    /// and can be permanently quarantined on unacknowledged runtime reset so a
+    /// final `Arc<VirtioBlkDevice>` drop never returns live ring pages to the buddy.
+    virtqueue_dma: Mutex<Option<DmaBuffer>>,
     /// Virtqueue for requests.
     queue: VirtQueue,
     /// Checked byte capacity and logical-sector units.
     geometry: BlockGeometry,
+    /// Physical block size in bytes, validated alongside the logical geometry.
+    physical_block_size: u32,
     /// Read-only flag.
     read_only: bool,
     /// Negotiated features.
@@ -555,7 +612,7 @@ impl LegacyDmaPool {
 }
 
 /// Buffer for a single request.
-struct RequestBuffer {
+struct RequestSlot<M = RequestMeta> {
     /// Request header.
     header: VirtioBlkReqHeader,
     /// Status byte.
@@ -563,8 +620,10 @@ struct RequestBuffer {
     /// In use flag.
     in_use: bool,
     /// In-flight tracking metadata for safe completion handling.
-    pending: Option<RequestMeta>,
+    pending: Option<M>,
 }
+
+type RequestBuffer = RequestSlot<RequestMeta>;
 
 /// Metadata tracked per in-flight request to safely pair completions.
 ///
@@ -617,6 +676,21 @@ impl SyncRequestData<'_> {
 unsafe impl Send for VirtioBlkDevice {}
 unsafe impl Sync for VirtioBlkDevice {}
 
+/// Verify that geometry read after device reset still matches the published
+/// `(geometry, physical_block_size)` before restoring `DRIVER_OK`.
+fn validate_reset_geometry(
+    expected: (BlockGeometry, u32),
+    observed: Result<(BlockGeometry, u32), BlockError>,
+) -> Result<(), BlockError> {
+    if observed == Ok(expected) {
+        return Ok(());
+    }
+    Err(match observed {
+        Err(BlockError::NotSupported) => BlockError::NotSupported,
+        _ => BlockError::Offline,
+    })
+}
+
 impl VirtioBlkDevice {
     /// Probe for a virtio-blk device using MMIO transport.
     ///
@@ -649,13 +723,20 @@ impl VirtioBlkDevice {
                     return Err(BlockError::NotFound);
                 }
             };
-        Self::probe_with_transport(VirtioTransport::Mmio(transport), None, virt_offset, name)
+        Self::probe_with_transport(
+            VirtioTransport::Mmio(transport),
+            None,
+            false,
+            virt_offset,
+            name,
+        )
     }
 
     /// Probe for a virtio-blk device using virtio-pci modern transport.
     ///
     /// # Arguments
     /// * `pci_id` - PCI bus/device/function identity used for fail-closed shutdown
+    /// * `iommu_attached` - Whether `pci_id` is attached to an active IOMMU domain
     /// * `pci_addrs` - Parsed PCI capability addresses
     /// * `virt_offset` - Offset to add for virtual address conversion
     /// * `name` - Device name (e.g., "vda")
@@ -664,6 +745,7 @@ impl VirtioBlkDevice {
     /// Caller must ensure the MMIO windows are mapped (identity mapped low memory).
     pub unsafe fn probe_pci(
         pci_id: PciDeviceId,
+        iommu_attached: bool,
         pci_addrs: VirtioPciAddrs,
         virt_offset: u64,
         name: &str,
@@ -673,6 +755,7 @@ impl VirtioBlkDevice {
         Self::probe_with_transport(
             VirtioTransport::Pci(transport),
             Some(pci_id),
+            iommu_attached,
             virt_offset,
             name,
         )
@@ -682,6 +765,7 @@ impl VirtioBlkDevice {
     unsafe fn probe_with_transport(
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
+        iommu_attached: bool,
         virt_offset: u64,
         name: &str,
     ) -> Result<Arc<Self>, BlockError> {
@@ -697,13 +781,14 @@ impl VirtioBlkDevice {
             return Err(BlockError::NotSupported);
         }
 
-        Self::init_device(transport, pci_id, virt_offset, name)
+        Self::init_device(transport, pci_id, iommu_attached, virt_offset, name)
     }
 
     /// Initialize the device.
     unsafe fn init_device(
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
+        iommu_attached: bool,
         virt_offset: u64,
         name: &str,
     ) -> Result<Arc<Self>, BlockError> {
@@ -711,7 +796,7 @@ impl VirtioBlkDevice {
         // function.  Do not negotiate against a device that merely accepted a
         // one-shot status=0 write: require the reset acknowledgement before any
         // queue ownership is constructed or published.
-        Self::reset_probe_transport(transport, pci_id, "initialization")?;
+        Self::reset_initial_probe_transport(transport, pci_id, iommu_attached, "initialization")?;
 
         // Acknowledge device
         transport.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
@@ -725,19 +810,15 @@ impl VirtioBlkDevice {
 
         // Modern virtio devices (1.0+) MUST offer VIRTIO_F_VERSION_1.
         if device_features & VIRTIO_F_VERSION_1 == 0 {
-            Self::reset_probe_transport(transport, pci_id, "missing VIRTIO_F_VERSION_1")?;
+            Self::reset_probe_transport(
+                transport,
+                pci_id,
+                iommu_attached,
+                "missing VIRTIO_F_VERSION_1",
+            )?;
             return Err(BlockError::NotSupported);
         }
-        let mut driver_features = VIRTIO_F_VERSION_1;
-        if device_features & blk_features::VIRTIO_BLK_F_RO != 0 {
-            driver_features |= blk_features::VIRTIO_BLK_F_RO;
-        }
-        if device_features & blk_features::VIRTIO_BLK_F_FLUSH != 0 {
-            driver_features |= blk_features::VIRTIO_BLK_F_FLUSH;
-        }
-        if device_features & blk_features::VIRTIO_BLK_F_BLK_SIZE != 0 {
-            driver_features |= blk_features::VIRTIO_BLK_F_BLK_SIZE;
-        }
+        let driver_features = device_features & SUPPORTED_FEATURES;
 
         // Write driver features
         transport.write_driver_features(driver_features);
@@ -749,34 +830,29 @@ impl VirtioBlkDevice {
         // Verify FEATURES_OK
         let status = transport.status();
         if status & VIRTIO_STATUS_FEATURES_OK == 0 {
-            Self::reset_probe_transport(transport, pci_id, "FEATURES_OK refusal")?;
+            Self::reset_probe_transport(transport, pci_id, iommu_attached, "FEATURES_OK refusal")?;
             return Err(BlockError::NotSupported);
         }
 
-        // Capacity is the only mandatory virtio-blk config field. Read
-        // exactly its eight bytes so a spec-valid minimal device-config window is
-        // accepted. `blk_size` lives at offset 20 and is required/read only when
-        // VIRTIO_BLK_F_BLK_SIZE was actually negotiated.
-        let mut capacity_bytes = [0u8; 8];
-        if !transport.read_config_bytes(0, &mut capacity_bytes) {
-            Self::reset_probe_transport(transport, pci_id, "capacity window too small")?;
-            return Err(BlockError::NotSupported);
-        }
-        let capacity = u64::from_le_bytes(capacity_bytes);
-        let sector_size = if driver_features & blk_features::VIRTIO_BLK_F_BLK_SIZE != 0 {
-            let mut block_size_bytes = [0u8; 4];
-            if !transport.read_config_bytes(20, &mut block_size_bytes) {
-                Self::reset_probe_transport(transport, pci_id, "block-size window too small")?;
-                return Err(BlockError::NotSupported);
-            }
-            u32::from_le_bytes(block_size_bytes)
-        } else {
-            512
-        };
-        let geometry = match BlockGeometry::from_virtio(capacity, sector_size) {
-            Ok(geometry) => geometry,
+        let (geometry, physical_block_size) = match read_geometry(
+            driver_features,
+            || transport.config_generation(),
+            |offset| transport.read_config_u32(offset),
+            |offset| {
+                let mut byte = [0u8; 1];
+                transport
+                    .read_config_bytes(offset, &mut byte)
+                    .then_some(byte[0])
+            },
+        ) {
+            Ok(sizes) => sizes,
             Err(error) => {
-                Self::reset_probe_transport(transport, pci_id, "invalid logical block geometry")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "invalid block geometry",
+                )?;
                 return Err(error);
             }
         };
@@ -787,7 +863,7 @@ impl VirtioBlkDevice {
         let queue_size = queue_size_max.min(DEFAULT_QUEUE_SIZE);
 
         if queue_size == 0 {
-            Self::reset_probe_transport(transport, pci_id, "invalid queue size")?;
+            Self::reset_probe_transport(transport, pci_id, iommu_attached, "invalid queue size")?;
             return Err(BlockError::NotSupported);
         }
 
@@ -826,14 +902,24 @@ impl VirtioBlkDevice {
         let estimated_heap_bytes = match estimated_heap_bytes {
             Ok(bytes) => bytes,
             Err(_) => {
-                Self::reset_probe_transport(transport, pci_id, "heap estimate failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "heap estimate failure",
+                )?;
                 return Err(BlockError::NoMem);
             }
         };
         let mut heap_reservation = match try_reserve_heap(HeapClass::Device, estimated_heap_bytes) {
             Ok(reservation) => reservation,
             Err(_) => {
-                Self::reset_probe_transport(transport, pci_id, "heap admission failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "heap admission failure",
+                )?;
                 return Err(BlockError::NoMem);
             }
         };
@@ -844,14 +930,24 @@ impl VirtioBlkDevice {
         // descriptor return never need to grow them under pressure.
         let mut owned_name = String::new();
         if owned_name.try_reserve_exact(name.len()).is_err() {
-            Self::reset_probe_transport(transport, pci_id, "name allocation failure")?;
+            Self::reset_probe_transport(
+                transport,
+                pci_id,
+                iommu_attached,
+                "name allocation failure",
+            )?;
             return Err(BlockError::NoMem);
         }
         owned_name.push_str(name);
 
         let mut req_buffers = Vec::new();
         if req_buffers.try_reserve_exact(MAX_PENDING).is_err() {
-            Self::reset_probe_transport(transport, pci_id, "request allocation failure")?;
+            Self::reset_probe_transport(
+                transport,
+                pci_id,
+                iommu_attached,
+                "request allocation failure",
+            )?;
             return Err(BlockError::NoMem);
         }
         for _ in 0..MAX_PENDING {
@@ -870,7 +966,12 @@ impl VirtioBlkDevice {
         let virtqueue_dma = match Self::alloc_dma_memory(queue_mem_size) {
             Ok(dma) => dma,
             Err(error) => {
-                Self::reset_probe_transport(transport, pci_id, "queue DMA allocation failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "queue DMA allocation failure",
+                )?;
                 return Err(error);
             }
         };
@@ -884,7 +985,12 @@ impl VirtioBlkDevice {
         let queue = match VirtQueue::try_new(queue_phys, queue_size, virt_offset, notify_off) {
             Ok(queue) => queue,
             Err(error) => {
-                Self::reset_probe_transport(transport, pci_id, "virtqueue construction failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "virtqueue construction failure",
+                )?;
                 return Err(error);
             }
         };
@@ -915,18 +1021,33 @@ impl VirtioBlkDevice {
         let actual_heap_bytes = match actual_heap_bytes {
             Ok(bytes) => bytes,
             Err(error) => {
-                Self::reset_probe_transport(transport, pci_id, "heap reconciliation failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "heap reconciliation failure",
+                )?;
                 return Err(error);
             }
         };
         if heap_reservation.resize(actual_heap_bytes).is_err() {
-            Self::reset_probe_transport(transport, pci_id, "heap reservation resize failure")?;
+            Self::reset_probe_transport(
+                transport,
+                pci_id,
+                iommu_attached,
+                "heap reservation resize failure",
+            )?;
             return Err(BlockError::NoMem);
         }
         let heap_charge = match heap_reservation.commit() {
             Ok(charge) => charge,
             Err(_) => {
-                Self::reset_probe_transport(transport, pci_id, "heap reservation commit failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "heap reservation commit failure",
+                )?;
                 return Err(BlockError::NoMem);
             }
         };
@@ -940,9 +1061,11 @@ impl VirtioBlkDevice {
             name: owned_name,
             transport,
             pci_id,
-            virtqueue_dma,
+            iommu_attached,
+            virtqueue_dma: Mutex::new(Some(virtqueue_dma)),
             queue,
             geometry,
+            physical_block_size,
             read_only,
             features: driver_features,
             lock: Mutex::new(()),
@@ -956,6 +1079,7 @@ impl VirtioBlkDevice {
                 Self::reset_probe_transport(
                     reset_transport,
                     pci_id,
+                    iommu_attached,
                     "device owner allocation failure",
                 )?;
                 return Err(BlockError::NoMem);
@@ -988,15 +1112,24 @@ impl VirtioBlkDevice {
             let reset_acked = device.transport.reset_and_await_ack(INIT_RESET_ACK_SPINS);
             mb();
             if !reset_acked {
-                if let Some(pci_id) = device.pci_id {
-                    if !crate::pci::disable_bus_master(pci_id) {
-                        panic!(
-                            "R180-27: cannot fail closed: PCI BME remains set for {:02x}:{:02x}.{} after init reset timeout",
-                            pci_id.bus, pci_id.device, pci_id.function
-                        );
-                    }
-                }
+                let pci_id = device.pci_id;
+                let teardown = contain_unacked_pci_reset(
+                    pci_id,
+                    device.iommu_attached,
+                    "initialization DRIVER_OK failure",
+                    crate::pci::disable_bus_master,
+                    crate::pci::detach_or_verify_iommu_isolated,
+                );
                 core::mem::forget(device);
+                if let (Some(id), Some((outcome, iommu_detached))) = (pci_id, teardown) {
+                    crate::pci::panic_if_uncontained_bme(
+                        id,
+                        outcome,
+                        iommu_detached,
+                        "initialization DRIVER_OK failure",
+                    );
+                }
+                return Err(BlockError::Offline);
             }
             return Err(BlockError::Io);
         }
@@ -1006,14 +1139,44 @@ impl VirtioBlkDevice {
 
     /// Quiesce a probe that has not returned a published device owner.
     ///
-    /// A failed reset on PCI is contained by disabling and read-back verifying
-    /// bus mastering before any staged allocation is allowed to drop.  MMIO
-    /// transports have no equivalent DMA gate, so continuing after an
-    /// unacknowledged reset cannot be made memory-safe and is terminal.
+    /// A failed reset on PCI is contained by clearing MSE/BME, detaching the
+    /// IOMMU context entry when attached, and returning `Offline` without
+    /// panicking the kernel. All call sites execute before `setup_queue`, so
+    /// no DMA rings have been exposed to the device yet.
+    /// Initial probe reset before any reset has succeeded on this transport.
+    /// For MMIO transports (which have neither PCI BME control nor IOMMU
+    /// attachment here), an unacknowledged initial reset fails closed via panic
+    /// because firmware or a prior driver may still have an active DMA queue.
+    unsafe fn reset_initial_probe_transport(
+        transport: VirtioTransport,
+        pci_id: Option<PciDeviceId>,
+        iommu_attached: bool,
+        phase: &'static str,
+    ) -> Result<(), BlockError> {
+        unsafe { Self::reset_probe_transport_inner(transport, pci_id, iommu_attached, phase, true) }
+    }
+
+    /// Bounded probe/cleanup reset after the initial reset has already been
+    /// acknowledged and before `setup_queue` exposes any DMA rings to hardware.
+    /// An unacknowledged MMIO cleanup reset has no outstanding queue ownership
+    /// and therefore marks the device offline without halting the kernel.
     unsafe fn reset_probe_transport(
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
+        iommu_attached: bool,
         phase: &'static str,
+    ) -> Result<(), BlockError> {
+        unsafe {
+            Self::reset_probe_transport_inner(transport, pci_id, iommu_attached, phase, false)
+        }
+    }
+
+    unsafe fn reset_probe_transport_inner(
+        transport: VirtioTransport,
+        pci_id: Option<PciDeviceId>,
+        iommu_attached: bool,
+        phase: &'static str,
+        panic_on_mmio_unacked: bool,
     ) -> Result<(), BlockError> {
         const PROBE_RESET_ACK_SPINS: u32 = 1_000_000;
 
@@ -1022,21 +1185,30 @@ impl VirtioBlkDevice {
             return Ok(());
         }
 
-        if let Some(pci_id) = pci_id {
-            if !crate::pci::disable_bus_master(pci_id) {
+        let teardown = contain_unacked_pci_reset(
+            pci_id,
+            iommu_attached,
+            phase,
+            crate::pci::disable_bus_master,
+            crate::pci::detach_or_verify_iommu_isolated,
+        );
+        mb();
+        match (pci_id, teardown) {
+            (Some(id), Some((outcome, iommu_detached))) => {
+                crate::pci::panic_if_uncontained_bme(id, outcome, iommu_detached, phase);
+            }
+            (None, _) if panic_on_mmio_unacked => {
+                // MMIO transports have neither PCI BME control nor IOMMU
+                // attachment here; an already-active device that refuses initial
+                // reset can retain a prior queue configuration and continue DMA.
                 panic!(
-                    "RF180-21: cannot fail closed: PCI BME remains set for {:02x}:{:02x}.{} after {} reset timeout",
-                    pci_id.bus, pci_id.device, pci_id.function, phase
+                    "SECURITY: virtio-blk MMIO transport did not acknowledge reset during {}",
+                    phase
                 );
             }
-            mb();
-            return Err(BlockError::Io);
+            _ => {}
         }
-
-        panic!(
-            "RF180-21: MMIO virtio-blk {} reset was not acknowledged and no DMA gate exists",
-            phase
-        );
+        Err(BlockError::Offline)
     }
 
     /// Allocate DMA-able memory using the unified DMA allocator with IOMMU mapping.
@@ -1201,42 +1373,60 @@ impl VirtioBlkDevice {
         let reset_acked = unsafe { self.transport.reset_and_await_ack(RESET_ACK_SPINS) };
         mb();
         if !reset_acked {
-            // A PCI device that ignores the VirtIO reset may remain capable of
-            // DMA. Clear and read back BME before quarantining the buffers so
-            // the failed device cannot issue new transactions into them.
-            if let Some(pci_id) = self.pci_id {
-                if !crate::pci::disable_bus_master(pci_id) {
-                    panic!(
-                        "R180-16/17: cannot fail closed: PCI BME remains set for {:02x}:{:02x}.{} after reset timeout",
-                        pci_id.bus, pci_id.device, pci_id.function
-                    );
-                }
-            }
+            // A failed or surprise-removed device that ignores the VirtIO reset
+            // must be contained without panicking the whole kernel: keep
+            // `device_failed` sticky, attempt PCI MSE/BME clear, retire its
+            // IOMMU context entry if attached, quarantine all in-flight DMA
+            // buffers permanently, and return `BlockError::Offline`.
+            let outcome = contain_unacked_pci_reset(
+                self.pci_id,
+                self.iommu_attached,
+                "runtime reset timeout",
+                crate::pci::disable_bus_master,
+                crate::pci::detach_or_verify_iommu_isolated,
+            );
             klog!(
                 Error,
-                "[virtio-blk] R180-16: reset not acknowledged for {} — quarantining in-flight DMA",
-                self.name
+                "[virtio-blk] reset not acknowledged for {} (pci_teardown={:?}) — quarantining virtqueue + in-flight DMA and marking offline",
+                self.name,
+                outcome
             );
+            // Permanently quarantine the virtqueue ring DMA buffer and any
+            // cached legacy bounce buffers so dropping the final Arc never
+            // returns DMA-reachable pages to the buddy allocator.
+            if let Some(ring_dma) = self.virtqueue_dma.lock().take() {
+                core::mem::forget(ring_dma);
+            }
+            {
+                let mut pool = self.legacy_dma_pool.lock();
+                for hdr in &mut pool.headers {
+                    if let Some(dma) = hdr.take() {
+                        core::mem::forget(dma);
+                    }
+                }
+                if let Some(dma) = pool.data_4k.take() {
+                    core::mem::forget(dma);
+                }
+                if let Some(dma) = pool.data_64k.take() {
+                    core::mem::forget(dma);
+                }
+            }
             // Quarantine: forget RequestMeta so DmaBuffers are never Drop'd into
             // the buddy. Leave in_use=true so slots are not refilled while the
             // device is sticky-failed (descriptor indices stay allocated too —
             // correct because device_failed blocks new I/O permanently here).
             let mut buffers = self.req_buffers.lock();
-            for buffer in buffers.iter_mut() {
-                if !buffer.in_use {
-                    continue;
-                }
-                if let Some(m) = buffer.pending.take() {
-                    // Intentionally leak DmaBuffers + descriptor accounting.
-                    core::mem::forget(m);
-                }
-                // Keep in_use=true: slot must not look free while descs/DMA are
-                // quarantined. device_failed stays sticky (no re-init below).
+            quarantine_in_flight_buffers(&mut buffers);
+            drop(buffers);
+            if let (Some(id), Some((bme_outcome, iommu_detached))) = (self.pci_id, outcome) {
+                crate::pci::panic_if_uncontained_bme(
+                    id,
+                    bme_outcome,
+                    iommu_detached,
+                    "runtime reset timeout",
+                );
             }
-            // Leave device_failed set and do not re-init. For PCI transports BME
-            // is now verified clear; leaked DMA remains the conservative floor
-            // because reset acknowledgement (and thus full quiescence) failed.
-            return Err(BlockError::Io);
+            return Err(BlockError::Offline);
         }
 
         // Reclaim all in-use request buffers and their DMA resources.
@@ -1351,6 +1541,7 @@ impl VirtioBlkDevice {
                 || (reset_device_features & blk_features::VIRTIO_BLK_F_RO)
                     != (driver_features & blk_features::VIRTIO_BLK_F_RO)
             {
+                let status = self.transport.status();
                 self.transport.set_status(status | VIRTIO_STATUS_FAILED);
                 klog!(
                     Error,
@@ -1377,33 +1568,28 @@ impl VirtioBlkDevice {
                 return Err(BlockError::NotSupported);
             }
 
-            // Device configuration is not immutable across a
-            // reset. Re-read the authoritative capacity and negotiated block
-            // size before publishing DRIVER_OK; if geometry changed, keep the
-            // device failed rather than issuing requests with stale bounds.
-            let mut capacity_bytes = [0u8; 8];
-            if !self.transport.read_config_bytes(0, &mut capacity_bytes) {
-                self.transport.set_status(VIRTIO_STATUS_FAILED);
-                return Err(BlockError::NotSupported);
-            }
-            let reset_capacity = u64::from_le_bytes(capacity_bytes);
-            let reset_sector_size = if driver_features & blk_features::VIRTIO_BLK_F_BLK_SIZE != 0 {
-                let mut block_size_bytes = [0u8; 4];
-                if !self.transport.read_config_bytes(20, &mut block_size_bytes) {
-                    self.transport.set_status(VIRTIO_STATUS_FAILED);
-                    return Err(BlockError::NotSupported);
-                }
-                u32::from_le_bytes(block_size_bytes)
-            } else {
-                512
-            };
-            if BlockGeometry::from_virtio(reset_capacity, reset_sector_size) != Ok(self.geometry) {
-                self.transport.set_status(VIRTIO_STATUS_FAILED);
+            // Revalidate the entire published geometry before restoring DRIVER_OK.
+            let reset_geometry = read_geometry(
+                driver_features,
+                || self.transport.config_generation(),
+                |offset| self.transport.read_config_u32(offset),
+                |offset| {
+                    let mut byte = [0u8; 1];
+                    self.transport
+                        .read_config_bytes(offset, &mut byte)
+                        .then_some(byte[0])
+                },
+            );
+            if let Err(err) =
+                validate_reset_geometry((self.geometry, self.physical_block_size), reset_geometry)
+            {
+                let status = self.transport.status();
+                self.transport.set_status(status | VIRTIO_STATUS_FAILED);
                 klog!(
                     Error,
                     "[virtio-blk] geometry changed or became invalid across reset"
                 );
-                return Err(BlockError::Offline);
+                return Err(err);
             }
 
             // Validate queue size is still compatible.
@@ -1867,7 +2053,9 @@ impl VirtioBlkDevice {
                 }
                 // Leave req_buffers[buf_idx].in_use = true to prevent reuse until device completes
                 // Attempt device reset to recover resources.
-                let _ = self.reset_device(&_lock);
+                if let Err(BlockError::Offline) = self.reset_device(&_lock) {
+                    return Err(BlockError::Offline);
+                }
                 return Err(BlockError::Io);
             }
         };
@@ -2112,7 +2300,9 @@ impl VirtioBlkDevice {
                     |v| v.checked_add(abandoned_now),
                 );
             }
-            let _ = self.reset_device(&_lock);
+            if let Err(BlockError::Offline) = self.reset_device(&_lock) {
+                return Err(BlockError::Offline);
+            }
             return Err(BlockError::Io);
         }
 
@@ -2130,6 +2320,10 @@ impl BlockDevice for VirtioBlkDevice {
 
     fn sector_size(&self) -> u32 {
         self.geometry.sector_size()
+    }
+
+    fn physical_block_size(&self) -> u32 {
+        self.physical_block_size
     }
 
     fn max_sectors_per_bio(&self) -> u32 {
@@ -2537,7 +2731,9 @@ impl BlockDevice for VirtioBlkDevice {
                     );
                 }
                 // Attempt device reset to recover resources.
-                let _ = self.reset_device(&_lock);
+                if let Err(BlockError::Offline) = self.reset_device(&_lock) {
+                    return Err(BlockError::Offline);
+                }
                 return Err(BlockError::Io);
             }
         };
@@ -2570,12 +2766,116 @@ impl BlockDevice for VirtioBlkDevice {
         // posted DMA writes have drained. Reset acknowledgement is the only
         // ownership-release proof, so every unacknowledged reset returns an
         // error and makes the probe guard quarantine the final Arc. We still
-        // disable BME as defense in depth to stop further bus-master traffic.
-        if let Some(pci_id) = self.pci_id {
-            let _ = crate::pci::disable_bus_master(pci_id);
+        // disable BME, detach any IOMMU entry, and quarantine the ring DMA as
+        // defense in depth.
+        if let Some(ring_dma) = self.virtqueue_dma.lock().take() {
+            core::mem::forget(ring_dma);
+        }
+        let teardown = contain_unacked_pci_reset(
+            self.pci_id,
+            self.iommu_attached,
+            "unpublished rollback",
+            crate::pci::disable_bus_master,
+            crate::pci::detach_or_verify_iommu_isolated,
+        );
+        if let (Some(id), Some((outcome, iommu_detached))) = (self.pci_id, teardown) {
+            crate::pci::panic_if_uncontained_bme(
+                id,
+                outcome,
+                iommu_detached,
+                "unpublished rollback",
+            );
         }
 
         Err(BlockError::Offline)
+    }
+}
+
+/// Fail-closed containment for an unacknowledged VirtIO reset.
+///
+/// Never panics: attempts to clear PCI MSE/BME, classifies `Cleared` /
+/// `DeviceGone` / `StillEnabled`, retires the IOMMU context entry when
+/// attached so DMA is cut off even if BME sticks on readback, and logs the
+/// actual outcome (including any IOMMU detach failure) for operators. Callers
+/// must keep `device_failed` sticky and quarantine any in-flight/ring DMA buffers.
+fn contain_unacked_pci_reset<FDisable, FDetach>(
+    pci_id: Option<PciDeviceId>,
+    iommu_attached: bool,
+    phase: &'static str,
+    disable_bme: FDisable,
+    detach_iommu: FDetach,
+) -> Option<(crate::pci::BusMasterDisableOutcome, bool)>
+where
+    FDisable: FnOnce(PciDeviceId) -> crate::pci::BusMasterDisableOutcome,
+    FDetach: FnOnce(PciDeviceId) -> bool,
+{
+    let Some(pci_id) = pci_id else {
+        klog!(
+            Error,
+            "[virtio-blk] MMIO transport did not acknowledge reset during {}; marking device offline",
+            phase
+        );
+        return None;
+    };
+
+    let outcome = disable_bme(pci_id);
+    let iommu_detached = if iommu_attached {
+        let ok = detach_iommu(pci_id);
+        if !ok {
+            klog!(
+                Error,
+                "[virtio-blk] IOMMU detach failed for PCI {:02x}:{:02x}.{} during {}; retaining DMA quarantine",
+                pci_id.bus,
+                pci_id.device,
+                pci_id.function,
+                phase
+            );
+        }
+        ok
+    } else {
+        false
+    };
+    match outcome {
+        crate::pci::BusMasterDisableOutcome::Cleared => {}
+        crate::pci::BusMasterDisableOutcome::DeviceGone => {
+            klog!(
+                Warn,
+                "[virtio-blk] PCI {:02x}:{:02x}.{} vanished (0xFFFF) during {} (iommu_detached={}); quarantining DMA and taking offline",
+                pci_id.bus,
+                pci_id.device,
+                pci_id.function,
+                phase,
+                iommu_detached
+            );
+        }
+        crate::pci::BusMasterDisableOutcome::StillEnabled => {
+            klog!(
+                Error,
+                "[virtio-blk] PCI {:02x}:{:02x}.{} kept MSE/BME set during {} (iommu_detached={}); quarantining DMA and taking offline",
+                pci_id.bus,
+                pci_id.device,
+                pci_id.function,
+                phase,
+                iommu_detached
+            );
+        }
+    }
+    Some((outcome, iommu_detached))
+}
+
+/// Quarantine every in-flight request slot so its `DmaBuffer`s are never
+/// returned to the page allocator while a failed/unacked device might still
+/// hold stale references.
+fn quarantine_in_flight_buffers<T>(buffers: &mut [RequestSlot<T>]) {
+    for buffer in buffers.iter_mut() {
+        if !buffer.in_use {
+            continue;
+        }
+        if let Some(m) = buffer.pending.take() {
+            core::mem::forget(m);
+        }
+        // Keep in_use=true: slot must not look free while descs/DMA are
+        // quarantined.
     }
 }
 
@@ -2583,6 +2883,157 @@ impl BlockDevice for VirtioBlkDevice {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    fn config_geometry(offered: u64, config: &[u8]) -> Result<(BlockGeometry, u32), BlockError> {
+        read_geometry(
+            offered & SUPPORTED_FEATURES,
+            || 0,
+            |offset| {
+                let bytes: [u8; 4] = config.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
+            },
+            |offset| config.get(offset).copied(),
+        )
+    }
+
+    #[test]
+    fn read_geometry_retries_on_config_generation_change_and_rejects_instability() {
+        use blk_features::{VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_TOPOLOGY};
+        use core::cell::Cell;
+
+        let features = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_TOPOLOGY;
+        let mut torn = [0u8; 25];
+        torn[..8].copy_from_slice(&0u64.to_le_bytes()); // Invalid if accepted without retry
+        torn[20..24].copy_from_slice(&512u32.to_le_bytes());
+        torn[24] = 31; // Invalid exponent if accepted without retry
+
+        let mut stable = [0u8; 25];
+        stable[..8].copy_from_slice(&256u64.to_le_bytes());
+        stable[20..24].copy_from_slice(&512u32.to_le_bytes());
+        stable[24] = 3;
+
+        // First snapshot experiences a 32-bit MMIO generation change whose low
+        // 8 bits match (0x0000_0001 -> 0x0000_0101); second is stable.
+        let gen_reads = Cell::new(0u32);
+        let attempt = Cell::new(0u32);
+        let (geom, physical) = read_geometry(
+            features,
+            || {
+                let call = gen_reads.get();
+                gen_reads.set(call + 1);
+                if call == 0 {
+                    0x0000_0001
+                } else {
+                    0x0000_0101
+                }
+            },
+            |offset| {
+                let cur = if offset == 0 {
+                    let a = attempt.get();
+                    attempt.set(a + 1);
+                    a
+                } else {
+                    attempt.get().saturating_sub(1)
+                };
+                let src = if cur == 0 { &torn } else { &stable };
+                let bytes: [u8; 4] = src.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
+            },
+            |offset| {
+                let cur = attempt.get().saturating_sub(1);
+                let src = if cur == 0 { &torn } else { &stable };
+                src.get(offset).copied()
+            },
+        )
+        .expect("retry after 32-bit config_generation change should succeed with stable snapshot");
+        assert_eq!(geom.capacity_sectors(), 256);
+        assert_eq!((geom.sector_size(), physical), (512, 4096));
+
+        // Persistent instability must fail closed after bounded retries.
+        let always_changing = Cell::new(0u32);
+        let err = read_geometry(
+            features,
+            || {
+                let g = always_changing.get();
+                always_changing.set(g.wrapping_add(0x100));
+                g
+            },
+            |offset| {
+                let bytes: [u8; 4] = stable.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
+            },
+            |offset| stable.get(offset).copied(),
+        );
+        assert_eq!(err, Err(BlockError::Io));
+    }
+
+    #[test]
+    fn topology_preserves_logical_capacity_and_wire_sectors() {
+        use blk_features::{VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_TOPOLOGY};
+
+        let mut config = [0; 25];
+        config[..8].copy_from_slice(&128u64.to_le_bytes());
+        config[20..24].copy_from_slice(&512u32.to_le_bytes());
+        config[24] = 3;
+        let features = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_TOPOLOGY;
+        let (geometry, physical) = config_geometry(features, &config).unwrap();
+        assert_eq!((geometry.sector_size(), physical), (512, 4096));
+        assert_eq!(geometry.capacity_sectors(), 128);
+        assert_eq!(geometry.virtio_header_sector(1, 512), Ok(1));
+
+        // Reset must reject even a change confined to the physical block size.
+        config[24] = 0;
+        let changed = config_geometry(features, &config);
+        assert_eq!(changed, Ok((geometry, 512)));
+        assert_eq!(
+            validate_reset_geometry((geometry, physical), changed),
+            Err(BlockError::Offline)
+        );
+        assert_eq!(
+            validate_reset_geometry((geometry, physical), Ok((geometry, physical))),
+            Ok(())
+        );
+        assert_eq!(
+            validate_reset_geometry((geometry, physical), Err(BlockError::NotSupported)),
+            Err(BlockError::NotSupported)
+        );
+        config[20..24].copy_from_slice(&4096u32.to_le_bytes());
+        config[24] = 1;
+        let (large, physical) = config_geometry(features, &config).unwrap();
+        assert_eq!((large.sector_size(), physical), (4096, 8192));
+        assert_eq!(large.capacity_sectors(), 16);
+        assert_eq!(large.virtio_header_sector(1, 4096), Ok(8));
+
+        // Only read fields negotiated independently of each other.
+        let size = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_BLK_SIZE;
+        let topology = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_TOPOLOGY;
+        assert_eq!(config_geometry(size, &config[..24]), Ok((large, 4096)));
+        assert_eq!(config_geometry(topology, &config), Ok((geometry, 1024)));
+        assert_eq!(
+            config_geometry(VIRTIO_F_VERSION_1, &config[..8]),
+            Ok((geometry, 512))
+        );
+    }
+
+    #[test]
+    fn topology_rejects_short_config_and_overflow() {
+        let mut config = [0; 25];
+        config[..8].copy_from_slice(&128u64.to_le_bytes());
+        config[20..24].copy_from_slice(&512u32.to_le_bytes());
+        for len in [7, 23, 24] {
+            assert_eq!(
+                config_geometry(SUPPORTED_FEATURES, &config[..len]),
+                Err(BlockError::NotSupported)
+            );
+        }
+        for exp in [23, 32, u8::MAX] {
+            config[24] = exp;
+            assert_eq!(
+                config_geometry(SUPPORTED_FEATURES, &config),
+                Err(BlockError::Invalid)
+            );
+        }
+    }
 
     #[test]
     fn wait_budget_is_monotonic_and_bounded() {
@@ -2784,5 +3235,111 @@ mod tests {
             !wait_should_continue(true, queue.is_fatal(), wait.expired()),
             "an unreconcilable completion must end the wait instead of draining on"
         );
+    }
+
+    #[test]
+    fn block2_unacked_reset_device_gone_and_stuck_bme_contain_without_panic_or_dma_free() {
+        use core::sync::atomic::AtomicUsize;
+
+        struct DropTrackedDma<'a>(&'a AtomicUsize);
+        impl Drop for DropTrackedDma<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let pci_id = PciDeviceId::from_bdf(0, 4, 0);
+
+        // Case (a): surprise-removed device whose PCI config reads return 0xFFFF.
+        let drops_gone = AtomicUsize::new(0);
+        let detached_gone = AtomicUsize::new(0);
+        let mut slots_gone = [RequestSlot {
+            header: VirtioBlkReqHeader::default(),
+            status: 0,
+            in_use: true,
+            pending: Some(DropTrackedDma(&drops_gone)),
+        }];
+        let outcome_gone = contain_unacked_pci_reset(
+            Some(pci_id),
+            true,
+            "test-device-gone",
+            |_id| crate::pci::classify_bus_master_readback(0xFFFF, 0xFFFF),
+            |_id| {
+                detached_gone.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        );
+        quarantine_in_flight_buffers(&mut slots_gone);
+        assert_eq!(
+            outcome_gone,
+            Some((crate::pci::BusMasterDisableOutcome::DeviceGone, true))
+        );
+        assert!(!crate::pci::is_uncontained_bme(
+            crate::pci::BusMasterDisableOutcome::DeviceGone,
+            false
+        ));
+        assert!(crate::pci::is_uncontained_bme(
+            crate::pci::BusMasterDisableOutcome::StillEnabled,
+            false
+        ));
+        assert!(!crate::pci::is_uncontained_bme(
+            crate::pci::BusMasterDisableOutcome::StillEnabled,
+            true
+        ));
+        assert!(!crate::pci::is_uncontained_bme(
+            crate::pci::BusMasterDisableOutcome::Cleared,
+            false
+        ));
+        assert_eq!(detached_gone.load(Ordering::SeqCst), 1);
+        assert!(slots_gone[0].in_use);
+        assert!(slots_gone[0].pending.is_none());
+        assert_eq!(
+            drops_gone.load(Ordering::SeqCst),
+            0,
+            "quarantined DMA handle must never drop back to allocator"
+        );
+
+        // Case (b): hostile/faulty device whose BME stays set on readback and IOMMU detach fails.
+        let drops_stuck = AtomicUsize::new(0);
+        let detached_stuck = AtomicUsize::new(0);
+        let mut slots_stuck = [RequestSlot {
+            header: VirtioBlkReqHeader::default(),
+            status: 0,
+            in_use: true,
+            pending: Some(DropTrackedDma(&drops_stuck)),
+        }];
+        let outcome_stuck = contain_unacked_pci_reset(
+            Some(pci_id),
+            true,
+            "test-bme-stuck",
+            |_id| crate::pci::classify_bus_master_readback(0x1AF4, 0x0004),
+            |_id| {
+                detached_stuck.fetch_add(1, Ordering::SeqCst);
+                false
+            },
+        );
+        quarantine_in_flight_buffers(&mut slots_stuck);
+        assert_eq!(
+            outcome_stuck,
+            Some((crate::pci::BusMasterDisableOutcome::StillEnabled, false))
+        );
+        assert_eq!(detached_stuck.load(Ordering::SeqCst), 1);
+        assert!(slots_stuck[0].in_use);
+        assert!(slots_stuck[0].pending.is_none());
+        assert_eq!(
+            drops_stuck.load(Ordering::SeqCst),
+            0,
+            "quarantined DMA handle must never drop back to allocator"
+        );
+
+        // Case (c): MMIO transport unacked reset does not panic either.
+        let outcome_mmio = contain_unacked_pci_reset(
+            None,
+            false,
+            "test-mmio-unacked",
+            |_id| unreachable!("MMIO has no PCI id"),
+            |_id| unreachable!("MMIO has no IOMMU PCI id"),
+        );
+        assert_eq!(outcome_mmio, None);
     }
 }

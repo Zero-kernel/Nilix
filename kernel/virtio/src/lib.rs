@@ -161,6 +161,8 @@ pub mod mmio {
     pub const QUEUE_USED_LOW: usize = 0x0A0;
     /// Queue used ring address (high).
     pub const QUEUE_USED_HIGH: usize = 0x0A4;
+    /// Configuration atomicity value (VirtIO 1.2 §4.2.2).
+    pub const CONFIG_GENERATION: usize = 0x0FC;
     /// Config space starts here.
     pub const CONFIG: usize = 0x100;
 }

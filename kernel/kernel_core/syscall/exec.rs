@@ -108,7 +108,13 @@ pub(super) fn drain_thread_group_for_exec(
     process: &crate::process::ProcessArc,
     pid: ProcessId,
     handoff_guard: Option<ExecDrainGuard>,
-) -> Result<Option<ExecDrainGuard>, SyscallError> {
+) -> Result<
+    (
+        Option<ExecDrainGuard>,
+        Option<crate::process::ExecNprocFreezeGuard>,
+    ),
+    SyscallError,
+> {
     use crate::process::{
         address_space_foreign_sharers, request_exit_group_atomic, tgid_reap_in_flight,
     };
@@ -126,14 +132,22 @@ pub(super) fn drain_thread_group_for_exec(
         guard
     } else {
         if group.members() <= 1 {
-            return Ok(None);
+            // Single-threaded exec: validate & freeze NPROC accounting before
+            // replacing user state so no concurrent transition can intervene.
+            crate::process::check_and_freeze_exec_nproc(process, &group)?;
+            return Ok((None, Some(crate::process::ExecNprocFreezeGuard::new(group))));
         }
         if tgid != pid {
             // Non-leaders hand their exec to the leader before reaching here.
             return Err(SyscallError::EBUSY);
         }
         wait_for_posted_group_exit(&group, pid)?;
-        claim_exec_drain(&group, pid)?
+        let guard = claim_exec_drain(&group, pid)?;
+        // Authoritative synchronized NPROC check + freeze BEFORE terminating
+        // any sibling thread. On EAGAIN, dropping `guard` releases `exec_drain`
+        // with zero sibling side effects.
+        crate::process::check_and_freeze_exec_nproc(process, &group)?;
+        guard
     };
     wait_for_posted_group_exit(&group, pid)?;
 
@@ -159,7 +173,7 @@ pub(super) fn drain_thread_group_for_exec(
             return Err(SyscallError::EINTR);
         }
         if group.members() == 1 && files.lock().owners() == 1 && !tgid_reap_in_flight(tgid) {
-            return Ok(Some(guard));
+            return Ok((Some(guard), None));
         }
         yield_and_halt();
     }
@@ -316,6 +330,10 @@ pub(super) fn begin_exec_handoff(
     };
     wait_for_posted_group_exit(&group, pid)?;
     let claim = claim_exec_drain(&group, pid)?;
+    // Authoritative NPROC eligibility check + accounting freeze BEFORE
+    // snapshotting `HandoffThreadState` or publishing the irreversible handoff
+    // to the leader. On EAGAIN, dropping `claim` releases `exec_drain` cleanly.
+    crate::process::check_and_freeze_exec_nproc(process, &group)?;
     if address_space_foreign_sharers(memory_space, &group) > 0 {
         return Err(SyscallError::EBUSY);
     }
@@ -402,6 +420,8 @@ pub(super) fn begin_exec_handoff(
             pending: 0,
             rt_sigqueue: crate::signal::RtSigQueue::new(),
             rlimits: proc.rlimits,
+            nproc_observed_epoch: proc.nproc_observed_epoch(),
+            nproc_exceeded: proc.nproc_exceeded(),
             allowed_cpus: proc.allowed_cpus,
             seccomp_state,
             seccomp_generation: proc.seccomp_generation,
@@ -546,6 +566,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
     let Some(taken) = crate::process::take_exec_handoff(&process) else {
         return Err(SyscallError::EINTR);
     };
+    let invoking_subject = get_audit_subject();
     let peak = taken.peak;
     let result = exec_from_bytes(
         process,
@@ -569,17 +590,17 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
     let _ = audit::emit(
         AuditKind::Syscall,
         outcome,
-        get_audit_subject(),
+        invoking_subject,
         AuditObject::None,
         &[59, 0, 0, 0, 0, 0, 0],
         errno,
         crate::time::get_ticks(),
     );
     if let Some(exit_code) = crate::process::take_pending_process_exit(pid) {
-        terminate_self_and_halt(pid, exit_code);
+        crate::process::terminate_pending_exit_and_halt(pid, exit_code);
     }
     if result.is_err() {
-        crate::process::terminate_group_self_and_halt(pid, signal_exit_code(Signal::SIGSEGV));
+        crate::process::terminate_group_with_signal_and_halt(pid, Signal::SIGSEGV.as_u8());
     }
     result
 }
@@ -843,6 +864,13 @@ pub(super) fn exec_from_bytes(
         return Err(SyscallError::EINVAL);
     }
 
+    // Enforce Linux `PF_NPROC_EXCEEDED`: for direct callers (not a non-leader
+    // handoff already validated & frozen before point of no return), reject
+    // early with `EAGAIN` before LSM checks, ELF validation, or sibling drain.
+    if !via_handoff {
+        crate::process::check_execve_nproc_exceeded(&process)?;
+    }
+
     // LSM hook uses SHA-256 of ELF content instead of argv[0]
     //
     // SECURITY: Previously used argv[0] (user-controlled) for policy checks,
@@ -990,8 +1018,9 @@ pub(super) fn exec_from_bytes(
 
     // (exec step 1): a group leader ends every other member first,
     // as Linux de_thread does. The guard keeps the group closed to new threads
-    // until this function returns; it drops after the exec guards below.
-    let _exec_drain = drain_thread_group_for_exec(&process, process_pid, handoff_guard)?;
+    // (and keeps NPROC accounting frozen) until this function returns.
+    let (_exec_drain, _exec_nproc_freeze) =
+        drain_thread_group_for_exec(&process, process_pid, handoff_guard)?;
 
     // Refuse exec while other threads share this address space.
     // Calling exec in a multithreaded process would free the page tables while
@@ -1196,7 +1225,7 @@ pub(super) fn exec_from_bytes(
         // This arm is also the mutual-exclusion edge against concurrent
         // sys_clone(CLONE_VM) attach (clone rechecks exec_in_progress).
         proc.exec_in_progress = true;
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
         if !detaching_vfork_vm {
             proc.mm.lock().exec_pending_bytes = 0; // Clear any stale value
         }
@@ -1359,8 +1388,12 @@ pub(super) fn exec_from_bytes(
         min_initial_stack_bytes,
     )
     .map_err(|e| {
-        klog!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
-        SyscallError::ENOEXEC
+        klog_ratelimited!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
+        match e {
+            crate::elf_loader::ElfLoadError::OutOfMemory
+            | crate::elf_loader::ElfLoadError::CgroupLimitExceeded => SyscallError::ENOMEM,
+            _ => SyscallError::ENOEXEC,
+        }
     })?;
     // load_elf has consumed every byte it needs. Release the image
     // allocations before building argv/envp/auxv staging so the admitted peak is
@@ -1549,6 +1582,7 @@ pub(super) fn exec_from_bytes(
             return Err(SyscallError::ENOMEM);
         }
     }
+    let new_elf_unfaulted_pages = load_result.demand_virtual_pages();
     let new_elf_segments = if load_result.loaded_segments.is_empty() {
         None
     } else {
@@ -1571,6 +1605,7 @@ pub(super) fn exec_from_bytes(
             mm.pt_ledger_authoritative = true;
             mm.apply_exec_access(stack_creds.at_secure, &exec_user_ns);
             mm.elf_charged_bytes = load_result.charged_bytes;
+            mm.elf_unfaulted_pages = new_elf_unfaulted_pages;
             let _ = mm.sample_hiwater_rss();
             mm.elf_segments = new_elf_segments.clone();
             mm.elf_demand_segments = new_elf_demand_segments.clone();
@@ -1606,15 +1641,25 @@ pub(super) fn exec_from_bytes(
     // under `PROCESS_TABLE.lock()` (`PROCESS_TABLE -> PCB` canonical order),
     // establishing an exact single-owner decision `owns_old_space` for releasing
     // `old_space` / `old_user_space`. No fallible operations follow this point.
-    let (old_space, old_user_space, owns_old_space, owned_old_mm, retired_exec_gen) =
-        crate::process::commit_exec_memory_space_swap(
-            process_pid,
-            &process,
-            new_memory_space,
-            new_user_memory_space,
-            stack_creds.at_secure,
-            detached_mm_to_publish,
-        );
+    debug_assert!(
+        pending_exec_creds.is_none() || stack_creds.at_secure,
+        "setuid/setgid exec transition must always set AT_SECURE"
+    );
+    let (
+        old_space,
+        old_user_space,
+        owns_old_space,
+        owned_old_mm,
+        retired_exec_gen,
+        mut exec_perf_detach,
+    ) = crate::process::commit_exec_memory_space_swap(
+        process_pid,
+        &process,
+        new_memory_space,
+        new_user_memory_space,
+        stack_creds.at_secure,
+        detached_mm_to_publish,
+    );
 
     // 更新进程 PCB
     let (
@@ -1635,6 +1680,7 @@ pub(super) fn exec_from_bytes(
         vfork_parent_to_wake,
         old_mm_ptr_for_uring,
         old_mm_exec_gen_for_uring,
+        exec_pid_gen,
     ) = {
         let mut proc = process.lock();
         debug_assert_eq!(proc.memory_space, new_memory_space);
@@ -1645,6 +1691,7 @@ pub(super) fn exec_from_bytes(
         let old_uffd_ranges;
         let old_mm_ptr_for_uring;
         let old_mm_exec_gen_for_uring;
+        let exec_pid_gen = proc.generation;
 
         // M0 #1: store the actual entry stack pointer (matches the CLONE-with-stack
         // convention at sys_clone, and what procfs reports), not the loader's top.
@@ -1728,6 +1775,7 @@ pub(super) fn exec_from_bytes(
                     cgroup::uncharge_memory(cgroup_id, old_mm.elf_charged_bytes);
                     old_mm.elf_charged_bytes = 0;
                 }
+                old_mm.elf_unfaulted_pages = 0;
                 if old_mm.pt_charged_bytes > 0 {
                     cgroup::uncharge_memory(cgroup_id, old_mm.pt_charged_bytes);
                     old_mm.pt_charged_bytes = 0;
@@ -1833,6 +1881,7 @@ pub(super) fn exec_from_bytes(
             mm.fork_in_progress = false;
             mm.fork_inhibit = 0;
             mm.fork_waiters = 0;
+            mm.uffd_inhibit = 0;
             mm.brk_grow_resv_lo = 0;
             mm.brk_grow_resv_hi = 0;
             mm.stack_grow_pending_bytes = 0;
@@ -1842,6 +1891,7 @@ pub(super) fn exec_from_bytes(
             mm.mremap_lazy_uncharged_reserve_bytes = 0;
             mm.exec_pending_bytes = 0;
             mm.elf_charged_bytes = load_result.charged_bytes;
+            mm.elf_unfaulted_pages = new_elf_unfaulted_pages;
             mm.elf_segments = new_elf_segments;
             old_elf_demand_segments =
                 core::mem::replace(&mut mm.elf_demand_segments, new_elf_demand_segments);
@@ -1983,6 +2033,7 @@ pub(super) fn exec_from_bytes(
         proc.ptrace_single_step = false;
         proc.ptrace_forced_tf = false;
         proc.ptrace_irq_rip_rflags.clear();
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
         if proc.tracer_pid.is_some() {
             let trace_exec = (proc.ptrace_options as u64 & super::ptrace::PTRACE_O_TRACEEXEC) != 0;
             // Queue PTRACE_EVENT_EXEC on the explicit request-stop path
@@ -2023,6 +2074,7 @@ pub(super) fn exec_from_bytes(
                     let _ = proc.rt_sigqueue.push(si);
                 }
                 proc.pending_signals.set(trap);
+                proc.bump_task_slow_event_seq();
             }
             // Otherwise (e.g. seized tracee without PTRACE_O_TRACEEXEC), leave
             // any outstanding PTRACE_INTERRUPT / request stop intact so the
@@ -2042,7 +2094,7 @@ pub(super) fn exec_from_bytes(
         }
         // POSIX/Linux execve(2) disables any established alternate signal stack.
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
         // Mark process as having executed a new image (POSIX setpgid EACCES rule).
         proc.thread_group.mark_execed();
         let exec_tgid = proc.tgid;
@@ -2117,6 +2169,7 @@ pub(super) fn exec_from_bytes(
             vfork_parent_to_wake,
             old_mm_ptr_for_uring,
             old_mm_exec_gen_for_uring,
+            exec_pid_gen,
         )
     };
     drop(displaced_exe_path);
@@ -2130,9 +2183,17 @@ pub(super) fn exec_from_bytes(
     // process before applying post-exec credentials or returning to the new image.
     super::uring_security::cancel_io_uring_for_exec(
         process_pid,
+        exec_pid_gen,
         old_mm_ptr_for_uring,
         old_mm_exec_gen_for_uring,
     );
+    // Detach any unprivileged perf_event samplers/counters targeting this task
+    // before committing post-exec credentials on a setuid/setgid or AT_SECURE
+    // image transition. The target generation, revocation generation, and
+    // pre-exec CPU-time cutoff were captured atomically inside
+    // `commit_exec_memory_space_swap`, and the task perf ledger is drained here
+    // outside `PROCESS_TABLE` / `Process` locks.
+    super::uring_security::detach_unpriv_perf_events_for_exec(&mut exec_perf_detach);
     // P-1: Disarm any POSIX mq_notify registrations owned by this process
     // before committing post-exec credentials so an unprivileged pre-exec
     // registration cannot deliver signals across a setuid/execve boundary.
@@ -2182,6 +2243,11 @@ pub(super) fn exec_from_bytes(
         crate::probes::cleanup_pending_uprobe_step_for_tid(tid);
     }
     crate::probes::cleanup_uprobes_for_exec(exec_tgid, old_space as u64, !owns_old_space);
+    // Retire all image-bound uprobe perf_event descriptors using the generation
+    // and cutoff metadata captured at image commit now that old-AS `int3`
+    // instructions have been disarmed (and restored in a surviving vfork parent
+    // AS when `!owns_old_space`).
+    super::uring_security::detach_uprobe_perf_events_for_exec(exec_perf_detach);
 
     // Drop the closed CLOEXEC
     // FileDescriptors and uncharge the per-cgroup FD budget OUTSIDE the Process
@@ -2763,6 +2829,9 @@ pub(super) fn sys_execve(
     let mut peak = acquire_exec_peak_blocking(pid)?;
 
     // FRONT-HALF user copy — runs EXACTLY ONCE; after this, kernel buffers only.
+    // Acquire and validate pathname BEFORE checking `PF_NPROC_EXCEEDED` so
+    // Linux pathname-error precedence (`EFAULT`/`ENOENT`/`EINVAL` before
+    // `EAGAIN`, `do_execveat_common`) is preserved.
     let path_bytes = copy_user_cstring(pathname)?; // NULL ptr => EFAULT
     let orig_path = utf8_path(&path_bytes)?; // non-UTF-8 => EINVAL
     if orig_path.is_empty() {
@@ -2771,6 +2840,7 @@ pub(super) fn sys_execve(
     if orig_path.len() > MAX_EXEC_PATH_LEN {
         return Err(SyscallError::EINVAL);
     }
+    crate::process::check_execve_nproc_exceeded(&process)?;
     // Preserve relative bytes: VFS resolves them through the process's owned
     // cwd/root handles, and exec retains those bindings after image replacement.
     let mut arg_env_bytes = 0usize;
@@ -2859,6 +2929,9 @@ pub(super) fn sys_execveat(
     validate_user_ptr(pathname, 1)?;
     let mut peak = acquire_exec_peak_blocking(pid)?;
 
+    // Acquire and validate pathname BEFORE checking `PF_NPROC_EXCEEDED` so
+    // Linux pathname-error precedence (`EFAULT`/`ENOENT`/`EINVAL` before
+    // `EAGAIN`, `do_execveat_common`) is preserved.
     let path_bytes = copy_user_cstring(pathname)?;
     let orig_path = utf8_path(&path_bytes)?;
     if orig_path.is_empty() && !empty_path {
@@ -2867,6 +2940,7 @@ pub(super) fn sys_execveat(
     if orig_path.len() > MAX_EXEC_PATH_LEN {
         return Err(SyscallError::EINVAL);
     }
+    crate::process::check_execve_nproc_exceeded(&process)?;
 
     let mut arg_env_bytes = 0usize;
     let mut arg_env_entries = 0usize;
