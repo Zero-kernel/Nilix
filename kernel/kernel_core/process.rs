@@ -9191,6 +9191,9 @@ pub struct UnresolvedWeightSeg {
     /// `ExecAcctExt`) and avoids any sentinel collision with `target_gen ==
     /// u64::MAX` (`A25-9 / B25-07`).
     pub prepriced: bool,
+    /// Per-task dequeue/placement epoch tag (`A30-04..06 / B30-07..09 / B30-15`)
+    /// preventing coalescing or scalar folding across dequeue/wakeup boundaries.
+    pub dequeue_epoch: u16,
 }
 
 impl UnresolvedWeightSeg {
@@ -9211,6 +9214,64 @@ impl UnresolvedWeightSeg {
             placed: false,
             slice_applied: false,
             prepriced: false,
+            dequeue_epoch: 0,
+        }
+    }
+}
+
+/// Maximum chained unresolved dequeue/wakeup epochs tracked out-of-line in
+/// `.bss` `ExecAcctExt` (`A30-04 / B30-07 / B30-08 / C30-M3`).
+pub const MAX_DEFERRED_LAG_EPOCHS: usize = 8;
+
+/// Chronological dequeue-lag & early-placement epoch record stored out-of-line
+/// in `.bss` `ExecAcctExt` (zero impact on `size_of::<Process>()`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeferredDequeueEpoch {
+    /// Highest `dequeue_epoch` whose unresolved service belongs to this dequeue.
+    pub max_epoch: u16,
+    pub peer_avg: i64,
+    pub peer_weight: u64,
+    pub cgid: u64,
+    pub base_vruntime: i64,
+    pub provisional_vlag: i64,
+    pub replayed_vdelta: u64,
+    pub entity_weight: u64,
+    pub slice_ns: u64,
+    pub policy: u32,
+    pub nice: i8,
+    /// Encoded [`DequeueReason`] (`0` = unused, `1` = VoluntaryBlock,
+    /// `2` = Throttle, `3` = Migration, `4` = Stop, `5` = Exit).
+    pub reason: u8,
+    /// True if `place_eevdf_and_apply_unplaced()` placed this task before the
+    /// pre-dequeue unresolved work resolved (`A-05 / B29-06 / B30-07`).
+    pub placed_early: bool,
+    /// Exact clamped lag subtracted by early `place()` (`avg_vruntime - vruntime_after`).
+    pub place_applied_vlag: i64,
+    /// Destination `slice_ns` active at early `place()` (`B30-07`).
+    pub place_slice_ns: u64,
+    /// Destination `weight` active at early `place()` (`B30-07`).
+    pub place_weight: u64,
+}
+
+impl DeferredDequeueEpoch {
+    pub const fn zeroed() -> Self {
+        Self {
+            max_epoch: 0,
+            peer_avg: 0,
+            peer_weight: 0,
+            cgid: 0,
+            base_vruntime: 0,
+            provisional_vlag: 0,
+            replayed_vdelta: 0,
+            entity_weight: 0,
+            slice_ns: 0,
+            policy: 0,
+            nice: 0,
+            reason: 0,
+            placed_early: false,
+            place_applied_vlag: 0,
+            place_slice_ns: 0,
+            place_weight: 0,
         }
     }
 }
@@ -9365,36 +9426,22 @@ pub struct ExecAcctExt {
     pub pending_prior_cgid: u64,
     pub pending_prior_gen: u64,
     pub pending_prior_scale: u64,
-    /// Deferred dequeue-time peer & entity snapshot (`B-02 / A-05 / A-06`):
-    /// when a Fair/Idle task switches out while unresolved weight execution is
-    /// pending, record the remaining runqueue peers' `(avg_vruntime,
-    /// total_weight)` AND the dequeued entity's own historical cgroup/policy/
-    /// nice/slice/base_vruntime/provisional_vlag so lag is recalculated and
-    /// clamped ONCE against the resolved `vruntime` and resolved historical
-    /// `weight` after replay completes — even across early wakeup or migration.
-    pub deferred_lag_peer_avg: i64,
-    pub deferred_lag_peer_weight: u64,
-    pub deferred_lag_cgid: u64,
-    pub deferred_lag_base_vruntime: i64,
-    pub deferred_lag_provisional_vlag: i64,
-    pub deferred_lag_replayed_vdelta: u64,
-    pub deferred_lag_entity_weight: u64,
-    pub deferred_lag_slice_ns: u64,
-    pub deferred_lag_policy: u32,
-    pub deferred_lag_nice: i8,
-    /// Number of queued (inline + overflow + hosted spill) segments that
-    /// existed at dequeue time so post-wakeup unresolved segments are never
-    /// conflated with pre-dequeue virtual runtime (`A-05 / B29-06`).
-    pub deferred_lag_pre_seg_rem: u32,
-    /// True if a scalar `pending_commit_*` accumulator existed at dequeue time.
-    pub deferred_lag_pre_has_pending: bool,
-    /// Encoded [`DequeueReason`] (`0` = inactive, `1` = VoluntaryBlock,
-    /// `2` = Throttle, `3` = Migration, `4` = Stop, `5` = Exit).
-    pub deferred_lag_reason: u8,
-    /// True if `place_eevdf_and_apply_unplaced()` placed this task before the
-    /// pre-dequeue unresolved work resolved (`A-05 / B29-06`), so finalization
-    /// applies the exact `(provisional_vlag - resolved_vlag)` delta once.
-    pub deferred_lag_placed_early: bool,
+    /// Chronological deferred dequeue-time peer & early-placement snapshots
+    /// (`B-02 / A-05 / A-06 / A30-04..06 / B30-07..09 / C30-M3`).
+    pub deferred_lag_epochs: [DeferredDequeueEpoch; MAX_DEFERRED_LAG_EPOCHS],
+    pub deferred_lag_len: u8,
+    /// Monotonic per-task epoch counter tagging newly queued segments and
+    /// `pending_commit_*` scalars so coalescing/compaction/folding never cross
+    /// dequeue or early-placement boundaries (`A30-05 / B30-09 / B30-15`).
+    pub cur_dequeue_epoch: u16,
+    /// `dequeue_epoch` of the active `pending_commit_*` scalar accumulator.
+    pub pending_commit_epoch: u16,
+    /// Any unplaced segment (`!slice_applied`) with `epoch < unplaced_placed_before_epoch`
+    /// (when `unplaced_placed_before_valid` is set) already crossed an early
+    /// `place_eevdf_and_apply_unplaced()` boundary and must be charged to that
+    /// placement epoch rather than deferred to the next wakeup (`A30-06`).
+    pub unplaced_placed_before_epoch: u16,
+    pub unplaced_placed_before_valid: bool,
     /// Hosted-only flag mirror of `sched_policy::HOSTED_PRESAMPLE_SPILL` so
     /// `has_unresolved_weight_work()` never overlooks spilled segments
     /// (`A-10 / B29-11`; zero bytes in bare-metal builds).
@@ -9442,20 +9489,12 @@ impl ExecAcctExt {
             pending_prior_cgid: 0,
             pending_prior_gen: 0,
             pending_prior_scale: 0,
-            deferred_lag_peer_avg: 0,
-            deferred_lag_peer_weight: 0,
-            deferred_lag_cgid: 0,
-            deferred_lag_base_vruntime: 0,
-            deferred_lag_provisional_vlag: 0,
-            deferred_lag_replayed_vdelta: 0,
-            deferred_lag_entity_weight: 0,
-            deferred_lag_slice_ns: 0,
-            deferred_lag_policy: 0,
-            deferred_lag_nice: 0,
-            deferred_lag_pre_seg_rem: 0,
-            deferred_lag_pre_has_pending: false,
-            deferred_lag_reason: 0,
-            deferred_lag_placed_early: false,
+            deferred_lag_epochs: [DeferredDequeueEpoch::zeroed(); MAX_DEFERRED_LAG_EPOCHS],
+            deferred_lag_len: 0,
+            cur_dequeue_epoch: 0,
+            pending_commit_epoch: 0,
+            unplaced_placed_before_epoch: 0,
+            unplaced_placed_before_valid: false,
             #[cfg(any(test, feature = "host_harness"))]
             hosted_spill_nonempty: false,
         }

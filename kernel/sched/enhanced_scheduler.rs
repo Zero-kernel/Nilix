@@ -11254,9 +11254,14 @@ mod exact_exec_integration_tests {
                         "switch-out settlement during active staging must leave unresolved work pending"
                     );
                     assert_eq!(
-                        old.exec_ext().deferred_lag_reason,
+                        old.exec_ext().deferred_lag_len,
                         1,
-                        "prepare_switch_inner must record VoluntaryBlock deferred dequeue lag (C29-m3)"
+                        "prepare_switch_inner must record VoluntaryBlock deferred dequeue lag epoch (C29-m3)"
+                    );
+                    assert_eq!(
+                        old.exec_ext().deferred_lag_epochs[0].reason,
+                        1,
+                        "prepare_switch_inner must record VoluntaryBlock reason (C29-m3)"
                     );
                 },
             )
@@ -11268,7 +11273,7 @@ mod exact_exec_integration_tests {
             let _ = sched_policy::flush_unresolved_fair_weight_exec(&mut old, TICK_NS);
             assert!(!old.exec_ext().has_unresolved_weight_work());
             assert_eq!(old.eevdf.weight, 512);
-            assert_eq!(old.exec_ext().deferred_lag_reason, 0);
+            assert_eq!(old.exec_ext().deferred_lag_len, 0);
             assert_eq!(old.eevdf.vruntime, 15_000_000);
             if !has_peer {
                 assert_eq!(

@@ -613,6 +613,7 @@ where
         crate::scheduler_hook::notify_sched_param_changed(pid);
     }
     cgroup::notify_task_migrated_cpuset(cgroup_id, is_self);
+    cgroup::reclaim_empty_evicted_archives_process_ctx();
     let _ = audit::emit_cgroup_governance_event(
         get_audit_subject(),
         audit::AuditCgroupGovernanceOp::Attach,
@@ -1165,5 +1166,72 @@ mod cgroup_attach_exec_tests {
             ..Default::default()
         })
         .expect("restore dst unlimited");
+
+        // C30-m3 / B29-03: Verify destination committed weight is sampled
+        // BEFORE source settlement in `sys_cgroup_attach_with_clock`: inject a
+        // destination weight publication (`100 -> 50 @ 35ms`) inside the locked
+        // source-settlement clock hook so `[34ms, 36ms)` after attach splits
+        // across `35ms` (`1ms @ 1024 + 1ms @ 512 = 3_000_000` vns), proving
+        // pre-settlement baseline sampling rather than post-settlement `512`
+        // (which would misprice as `4_000_000` vns)!
+        let dst_pre_w = cgroup::create_cgroup(
+            parent.id(),
+            CgroupControllers::CPU | CgroupControllers::PIDS,
+        )
+        .expect("create dst_pre_w");
+        let _cleanup_dst_pre_w = {
+            struct DropGuard(cgroup::CgroupArc, u64);
+            impl Drop for DropGuard {
+                fn drop(&mut self) {
+                    let _ = self.0.detach_task(self.1);
+                    let _ = cgroup::delete_cgroup(self.0.id());
+                }
+            }
+            DropGuard(dst_pre_w.clone(), pid as u64)
+        };
+        {
+            let mut proc = pcb.lock();
+            proc.sched_policy = crate::sched_policy::SCHED_OTHER;
+            proc.eevdf.short_burst = false;
+            proc.eevdf.place(10_000_000, false);
+            proc.on_cpu
+                .store(true, core::sync::atomic::Ordering::Release);
+            crate::sched_policy::arm_task_exec(&mut proc, 0, 33_000_000, 33_000_000);
+        }
+        let mut injected_dst_pub = false;
+        let pre_w_res = sys_cgroup_attach_with_clock(
+            dst_pre_w.id(),
+            Some(&pcb),
+            || {
+                if !injected_dst_pub {
+                    injected_dst_pub = true;
+                    dst_pre_w
+                        .set_limit_with_clock(
+                            CgroupLimits {
+                                cpu_weight: Some(50),
+                                ..Default::default()
+                            },
+                            || (35_000_000, 35_000_000),
+                        )
+                        .expect("inject dst 50 @ 35ms during source settlement");
+                }
+                (34_000_000, 34_000_000)
+            },
+            || 34_000_000,
+        );
+        assert_eq!(pre_w_res, Ok(0));
+        {
+            let mut proc = pcb.lock();
+            let vr_before = proc.eevdf.vruntime;
+            let _ = crate::sched_policy::account_fair_slice_update_at(
+                &mut proc, 2_000_000, 36_000_000, 1_000_000,
+            );
+            assert_eq!(
+                proc.eevdf.vruntime - vr_before,
+                3_000_000,
+                "pre-settlement destination weight sampling must split [34ms,36ms) at 35ms -> 1ms@1024 + 1ms@512 = 3ms (C30-m3 / B29-03)"
+            );
+            assert_eq!(proc.eevdf.weight, 512);
+        }
     }
 }
