@@ -113,6 +113,8 @@ pub enum WaitKey {
     DiskMeta(u64),
     /// Filesystem lifecycle finalization completion wait key.
     FsShutdown(u64),
+    /// Cgroup v2 PSI trigger readiness (`cpu.pressure`, `memory.pressure`, `io.pressure`).
+    CgroupPsi(u64),
     /// Per-entry sleepable userspace-blocking VFS mutation serialization wait key.
     VfsUnlockedEntry(u64),
     /// Linux `perf_event_open(2)` FD readiness (sample available or retirement `POLLHUP`).
@@ -168,6 +170,7 @@ impl WaitKey {
             Self::VfsUnlockedEntry(id) => (37, id),
             Self::PerfEvent(id) => (38, id),
             Self::FsShutdown(id) => (39, id),
+            Self::CgroupPsi(id) => (40, id),
         }
     }
 
@@ -214,6 +217,7 @@ impl WaitKey {
             37 => Some(Self::VfsUnlockedEntry(id)),
             38 => Some(Self::PerfEvent(id)),
             39 => Some(Self::FsShutdown(id)),
+            40 => Some(Self::CgroupPsi(id)),
             _ => None,
         }
     }
@@ -1884,14 +1888,22 @@ fn wake_poll_slots_for<const TRY: bool>(key: WaitKey) -> bool {
     let Some(masks) = matches else {
         return false;
     };
+    let mut all_ok = true;
     for (word, mut mask) in masks.into_iter().enumerate() {
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            POLL_WAIT_QUEUES[word * 64 + bit].wake_all();
+            if TRY {
+                if !crate::syscall::try_wake_all_socket_waiters(&POLL_WAIT_QUEUES[word * 64 + bit])
+                {
+                    all_ok = false;
+                }
+            } else {
+                POLL_WAIT_QUEUES[word * 64 + bit].wake_all();
+            }
         }
     }
-    true
+    all_ok
 }
 
 /// Non-blocking, IRQ-safe best-effort variant of [`notify_wait_key`] for
@@ -1942,15 +1954,15 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
         let _ = bump_wait_key_epoch_irq(key);
     }
 
-    if !wake_poll_slots_for::<true>(key) {
-        return false;
-    }
+    // Never short-circuit io_uring or epoll wakeups when an unrelated poll
+    // wait-queue hash bucket transiently contends; accumulate delivery status.
+    let mut all_ok = wake_poll_slots_for::<true>(key);
 
     if ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) == 0 {
         if DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
             dispatch_io_uring_wait_key_hook::<true>(key, notif_id);
         }
-        return true;
+        return all_ok;
     }
 
     let source_key = if notif_id != 0 {
@@ -2000,7 +2012,8 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
                         epoll_id, exclusive, source_key, notif_id,
                     )
                 else {
-                    return false;
+                    all_ok = false;
+                    continue;
                 };
                 if exclusive && woke {
                     exclusive_woken = true;
@@ -2023,15 +2036,16 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
             if DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
                 dispatch_io_uring_wait_key_hook::<true>(key, notif_id);
             }
-            return true;
+            return all_ok;
         }
     }
 
-    let ok = notify_wait_key_nested_slow::<true, true, TRY_FRONTIER_CAP>(key, source_key, notif_id);
-    if ok && DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
+    let nested_ok =
+        notify_wait_key_nested_slow::<true, true, TRY_FRONTIER_CAP>(key, source_key, notif_id);
+    if DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
         dispatch_io_uring_wait_key_hook::<true>(key, notif_id);
     }
-    ok
+    all_ok && nested_ok
 }
 
 /// Non-blocking level-triggered `poll`/`select` recovery for
@@ -2080,6 +2094,64 @@ pub fn try_wake_all_perf_poll_slots() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_bucket_contention_does_not_short_circuit_nested_epoll_try_notify() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Register a nested epoll chain: key -> ep_child -> ep_parent
+        // and arm a poll slot on `key` so `try_notify_wait_key(key)` enters the
+        // slow nested epoll path. Holding `POLL_INDEX[poll_bucket(key)].slots`
+        // causes `wake_poll_slots_for::<true>(key)` to return `false`;
+        // `notify_wait_key_nested_slow` MUST STILL run and bump `ep_parent`'s epoch!
+        let ep_child = crate::epoll::create_epoll_instance().expect("ep_child");
+        let ep_parent = crate::epoll::create_epoll_instance().expect("ep_parent");
+        let ep_child_id = ep_child.id;
+        let ep_parent_id = ep_parent.id;
+        let child_bucket = poll_bucket(WaitKey::Epoll(ep_child_id));
+        let parent_bucket = poll_bucket(WaitKey::Epoll(ep_parent_id));
+        let mut key_id = 999_881u64;
+        while poll_bucket(WaitKey::CgroupPsi(key_id)) == child_bucket
+            || poll_bucket(WaitKey::CgroupPsi(key_id)) == parent_bucket
+        {
+            key_id += 1;
+        }
+        let key = WaitKey::CgroupPsi(key_id);
+        subscribe_epoll(key, ep_child_id, false).expect("sub child");
+        subscribe_epoll(WaitKey::Epoll(ep_child_id), ep_parent_id, false).expect("sub parent");
+        let slot_guard = PollWaitGuard::try_acquire(&[key]).expect("poll slot");
+
+        let parent_epoch_before = current_epoch(WaitKey::Epoll(ep_parent_id));
+        let mut saw_nested_delivery = false;
+        for _ in 0..64 {
+            let delivered = {
+                // Contend the independent poll-index bucket lock for `key` so
+                // `wake_poll_slots_for::<true>(key)` fails without blocking.
+                let _contend = POLL_INDEX[poll_bucket(key)].slots.lock();
+                try_notify_wait_key(key)
+            };
+            assert!(
+                !delivered,
+                "contended poll bucket must still report overall retry needed (false)"
+            );
+            if current_epoch(WaitKey::Epoll(ep_parent_id)) > parent_epoch_before {
+                saw_nested_delivery = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        assert!(
+            saw_nested_delivery,
+            "poll-bucket contention must NOT short-circuit nested epoll delivery"
+        );
+
+        drop(slot_guard);
+        unsubscribe_epoll(WaitKey::Epoll(ep_child_id), ep_parent_id, false);
+        unsubscribe_epoll(key, ep_child_id, false);
+        let _ = crate::epoll::close_epoll_instance(ep_parent_id);
+        let _ = crate::epoll::close_epoll_instance(ep_child_id);
+    }
 
     #[test]
     fn wait_key_epoch_and_poll_slot_wake_lifecycle() {
@@ -2145,6 +2217,12 @@ mod tests {
         assert!(!queue.try_consume_wakeup());
         guard.update_keys(&[key, collision]);
         assert!(try_notify_wait_key(collision));
+        assert!(queue.try_consume_wakeup());
+        guard.update_keys(&[collision]);
+        guard.prepare_scan();
+        notify_wait_key(key);
+        assert!(!queue.try_consume_wakeup());
+        notify_wait_key(collision);
         assert!(queue.try_consume_wakeup());
         let many: [WaitKey; POLL_SLOT_MAX_KEYS + 1] =
             core::array::from_fn(|i| WaitKey::Fifo(i as u64));

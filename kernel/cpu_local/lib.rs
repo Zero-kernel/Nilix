@@ -2306,6 +2306,73 @@ pub fn try_current_online_cpu_in_irq_context() -> Option<bool> {
     Some(PER_CPU_DATA.get_cpu(cpu_id)?.in_irq())
 }
 
+/// Return whether the current CPU is in a preemptible, interrupts-enabled task
+/// context suitable for blocking enforcement (strictly local-CPU: does NOT read
+/// the global cross-CPU `nmi_active()` counter, so an unrelated CPU's NMI
+/// cannot falsely reject a live task on this CPU).
+#[inline]
+pub fn current_cpu_is_preemptible_task_context() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        if !interrupts_enabled() {
+            return false;
+        }
+        let Some(cpu_id) = try_current_registered_online_cpu_id() else {
+            return false;
+        };
+        let Some(per_cpu) = PER_CPU_DATA.get_cpu(cpu_id) else {
+            return false;
+        };
+        !per_cpu.in_irq() && !per_cpu.in_soft_progress() && per_cpu.preemptible()
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
+        true
+    }
+}
+
+/// Pure decision helper for [`current_cpu_is_non_irq_preemptible_bsp`].
+#[cfg(any(test, all(target_arch = "x86_64", not(feature = "host_harness"))))]
+#[inline]
+const fn is_non_irq_preemptible_bsp(
+    cpu_id: usize,
+    in_irq: bool,
+    in_soft_progress: bool,
+    preemptible: bool,
+) -> bool {
+    cpu_id == 0 && !in_irq && !in_soft_progress && preemptible
+}
+
+/// Return whether the current CPU is the BSP (CPU 0) in a non-IRQ,
+/// non-soft-progress, preemptible context without checking architectural `IF`.
+///
+/// Used ONLY for single-BSP early-boot kernel I/O before `sti` and before
+/// `process_deferred_work_ready()` is published (e.g. loading Ring-3 init from
+/// `/mnt` ext2 at boot stage `[9/9]`). Post-boot callers MUST use
+/// [`current_cpu_is_preemptible_task_context`].
+#[inline]
+pub fn current_cpu_is_non_irq_preemptible_bsp() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        let Some(cpu_id) = try_current_registered_online_cpu_id() else {
+            return false;
+        };
+        let Some(per_cpu) = PER_CPU_DATA.get_cpu(cpu_id) else {
+            return false;
+        };
+        is_non_irq_preemptible_bsp(
+            cpu_id,
+            per_cpu.in_irq(),
+            per_cpu.in_soft_progress(),
+            per_cpu.preemptible(),
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
+        true
+    }
+}
+
 /// A non-sendable preemption pin for a registered, online CPU.
 ///
 /// The pin holds the validated per-CPU reference so dropping it never repeats
@@ -3091,5 +3158,14 @@ mod host_harness_tests {
             super::syscall_slow_event_seq_on_cpu(&cpu_b),
             seq_b_before.wrapping_add(1)
         );
+    }
+
+    #[test]
+    fn early_boot_bsp_preemptible_predicate_checks_all_flags() {
+        assert!(super::is_non_irq_preemptible_bsp(0, false, false, true));
+        assert!(!super::is_non_irq_preemptible_bsp(1, false, false, true));
+        assert!(!super::is_non_irq_preemptible_bsp(0, true, false, true));
+        assert!(!super::is_non_irq_preemptible_bsp(0, false, true, true));
+        assert!(!super::is_non_irq_preemptible_bsp(0, false, false, false));
     }
 }

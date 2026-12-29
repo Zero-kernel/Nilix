@@ -3196,6 +3196,32 @@ unsafe fn pipe_direct_read_commit(
         })
 }
 
+unsafe fn pipe_direct_read_partial_commit(
+    raw: *const (),
+    is_write_end: bool,
+    buf: &mut [u8],
+    copyout: &mut dyn FnMut(&[u8]) -> Result<usize, SyscallError>,
+) -> Result<usize, SyscallError> {
+    if is_write_end {
+        return Err(SyscallError::EBADF);
+    }
+    let allocator = unsafe { (*raw.cast::<Pipe>()).arc_allocator };
+    let pipe =
+        core::mem::ManuallyDrop::new(unsafe { Arc::from_raw_in(raw.cast::<Pipe>(), allocator) });
+    pipe.add_reader();
+    let _guard = ScopedPipeReader(&pipe);
+    let flags = PipeFlags {
+        nonblock: (pipe.read_status.load(Ordering::Relaxed) & FILE_STATUS_NONBLOCK) != 0,
+        cloexec: false,
+    };
+    OwnedPipe(&pipe)
+        .read_with_partial_commit(buf, flags, copyout)
+        .map_err(|err| match err {
+            PipeReadTransactionError::Pipe(pipe_err) => crate::pipe_error_to_syscall(pipe_err),
+            PipeReadTransactionError::Commit(sys_err) => sys_err,
+        })
+}
+
 unsafe fn pipe_direct_write(
     raw: *const (),
     is_write_end: bool,
@@ -3983,10 +4009,11 @@ impl FileOps for PipeHandle {
         let is_write_end = self.end_type == PipeEndType::Write;
         let (raw, _) = Arc::into_raw_with_allocator((*self.pipe).clone());
         Some(unsafe {
-            kernel_core::poll::OwnedDirectRw::from_raw_owned(
+            kernel_core::poll::OwnedDirectRw::from_raw_owned_with_partial_commit(
                 raw.cast::<()>(),
                 is_write_end,
                 pipe_direct_read_commit,
+                Some(pipe_direct_read_partial_commit),
                 pipe_direct_write,
                 pipe_direct_read_nonblock_commit,
                 pipe_direct_write_nonblock,

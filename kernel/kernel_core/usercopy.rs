@@ -1814,9 +1814,69 @@ fn try_fault_in_user_range_with_last_fault(
     // so migration or another usercopy cannot overwrite it if a sibling resolved
     // the faulting page before our range scan.
     let fault_va = slot.last_fault_addr.swap(0, Ordering::Relaxed);
-    resolve_user_range_with_last_fault(base, len, fault_va, |scan_base, scan_len| {
+    let swapped = resolve_user_range_with_last_fault(base, len, fault_va, |scan_base, scan_len| {
+        if crate::cgroup::has_deferred_nonblocking_io_throttle() {
+            return 0;
+        }
         try_fault_in_user_range(pid, scan_base, scan_len, is_write)
-    })
+    });
+    if swapped == 0 && crate::cgroup::has_deferred_nonblocking_io_throttle() {
+        let target_base = if fault_va >= MMAP_MIN_ADDR && fault_va < USER_SPACE_TOP {
+            fault_va & !0xfff
+        } else {
+            base
+        };
+        let target_len = if fault_va >= MMAP_MIN_ADDR && fault_va < USER_SPACE_TOP {
+            4096
+        } else {
+            len
+        };
+        crate::cgroup::note_nonblocking_io_throttle_user_range(target_base, target_len, is_write);
+    }
+    swapped
+}
+
+/// Fault in a user virtual address range OUTSIDE OFD/filesystem locks (used
+/// when a nested demand-paged file fault deferred `io.max` throttling under an
+/// OFD position guard). When `target` is `Some((target_pid, target_gen, exec_gen))`
+/// (e.g. an `io-wq` worker copying into its owner's address space), delegates
+/// directly to generation- and `mm_exec_gen`-pinned
+/// `try_fault_in_elf_demand_range_checked` so an intervening `exec` or PID
+/// replacement can never fault a different address space. Returns
+/// `Ok(pages_faulted)` or `Err(EINTR)` on fatal signal interruption.
+pub fn prefault_user_range_blocking_for_target(
+    target: Option<(usize, u64, u64)>,
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> Result<usize, crate::syscall::SyscallError> {
+    let caller_pid = crate::process::current_pid();
+    let n = match target {
+        Some((tpid, tgen, texec_gen)) => crate::fork::try_fault_in_elf_demand_range_checked(
+            tpid, tgen, texec_gen, base, len, is_write,
+        ),
+        None => match caller_pid {
+            Some(pid) => try_fault_in_user_range(pid, base, len, is_write),
+            None => return Ok(0),
+        },
+    };
+    if n == 0 {
+        if let Some(cpid) = caller_pid {
+            if crate::process::wait_should_abort(cpid) || crate::signal::has_pending_sigkill(cpid) {
+                return Err(crate::syscall::SyscallError::EINTR);
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Fault in the current task's user virtual address range OUTSIDE OFD/filesystem locks.
+pub fn prefault_user_range_blocking(
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> Result<usize, crate::syscall::SyscallError> {
+    prefault_user_range_blocking_for_target(None, base, len, is_write)
 }
 
 #[inline]

@@ -446,6 +446,14 @@ enum OwnedDirectRwInner {
             &mut [u8],
             &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
         ) -> Result<usize, crate::syscall::SyscallError>,
+        read_partial_commit: Option<
+            unsafe fn(
+                *const (),
+                bool,
+                &mut [u8],
+                &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+            ) -> Result<usize, crate::syscall::SyscallError>,
+        >,
         write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
         try_read_nonblock_commit: unsafe fn(
             *const (),
@@ -469,6 +477,11 @@ enum OwnedDirectRwInner {
             &mut [u8],
             &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
         ) -> Result<usize, crate::syscall::SyscallError>,
+        read_partial_commit: unsafe fn(
+            *const u8,
+            &mut [u8],
+            &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError>,
         read_uninit_commit: unsafe fn(
             *const u8,
             &mut [core::mem::MaybeUninit<u8>],
@@ -480,6 +493,7 @@ enum OwnedDirectRwInner {
             unsafe fn(*const u8, u64, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
         sync_barrier: unsafe fn(*const u8, u32) -> Result<(), crate::syscall::SyscallError>,
         direct_io_align: unsafe fn(*const u8) -> Option<usize>,
+        is_append_mode: unsafe fn(*const u8) -> bool,
         drop_in_place: unsafe fn(*mut u8),
         is_console: bool,
     },
@@ -527,12 +541,66 @@ impl OwnedDirectRw {
             -> Option<Result<usize, crate::syscall::SyscallError>>,
         drop_owner: unsafe fn(*const (), bool),
     ) -> Self {
+        unsafe {
+            Self::from_raw_owned_with_partial_commit(
+                ptr,
+                is_write_end,
+                read_commit,
+                None,
+                write,
+                try_read_nonblock_commit,
+                try_write_nonblock,
+                drop_owner,
+            )
+        }
+    }
+
+    /// Build a type-erased direct I/O handle from one raw strong reference with
+    /// an optional genuine partial-commit read trampoline (e.g. pipes).
+    ///
+    /// # Safety
+    /// Same safety invariants as [`Self::from_raw_owned`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_raw_owned_with_partial_commit(
+        ptr: *const (),
+        is_write_end: bool,
+        read_commit: unsafe fn(
+            *const (),
+            bool,
+            &mut [u8],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError>,
+        read_partial_commit: Option<
+            unsafe fn(
+                *const (),
+                bool,
+                &mut [u8],
+                &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+            ) -> Result<usize, crate::syscall::SyscallError>,
+        >,
+        write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        try_read_nonblock_commit: unsafe fn(
+            *const (),
+            bool,
+            &mut [core::mem::MaybeUninit<u8>],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        )
+            -> Option<Result<usize, crate::syscall::SyscallError>>,
+        try_write_nonblock: unsafe fn(
+            *const (),
+            bool,
+            &[u8],
+        )
+            -> Option<Result<usize, crate::syscall::SyscallError>>,
+        drop_owner: unsafe fn(*const (), bool),
+    ) -> Self {
         debug_assert!(!ptr.is_null());
         Self {
             inner: OwnedDirectRwInner::Raw {
                 ptr,
                 is_write_end,
                 read_commit,
+                read_partial_commit,
                 write,
                 try_read_nonblock_commit,
                 try_write_nonblock,
@@ -558,6 +626,14 @@ impl OwnedDirectRw {
         ) -> Result<usize, crate::syscall::SyscallError> {
             let this = &*(raw as *const T);
             this.read_with_commit(buf, copyout)
+        }
+        unsafe fn read_partial_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            buf: &mut [u8],
+            copyout: &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.read_with_partial_commit(buf, copyout)
         }
         unsafe fn read_uninit_trampoline<T: DirectRwInline>(
             raw: *const u8,
@@ -603,6 +679,10 @@ impl OwnedDirectRw {
             let this = &*(raw as *const T);
             this.direct_io_align()
         }
+        unsafe fn is_append_mode_trampoline<T: DirectRwInline>(raw: *const u8) -> bool {
+            let this = &*(raw as *const T);
+            this.is_append_mode()
+        }
         unsafe fn drop_trampoline<T>(raw: *mut u8) {
             core::ptr::drop_in_place(raw as *mut T);
         }
@@ -615,12 +695,14 @@ impl OwnedDirectRw {
             inner: OwnedDirectRwInner::Inline {
                 buf,
                 read_commit: read_trampoline::<T>,
+                read_partial_commit: read_partial_trampoline::<T>,
                 read_uninit_commit: read_uninit_trampoline::<T>,
                 write: write_trampoline::<T>,
                 pread: pread_trampoline::<T>,
                 pwrite: pwrite_trampoline::<T>,
                 sync_barrier: sync_barrier_trampoline::<T>,
                 direct_io_align: direct_io_align_trampoline::<T>,
+                is_append_mode: is_append_mode_trampoline::<T>,
                 drop_in_place: drop_trampoline::<T>,
                 is_console,
             },
@@ -656,6 +738,58 @@ impl OwnedDirectRw {
                 direct_io_align,
                 ..
             } => unsafe { direct_io_align(storage.as_ptr().cast::<u8>()) },
+        }
+    }
+
+    #[inline]
+    pub fn is_append_mode(&self) -> bool {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => false,
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                is_append_mode,
+                ..
+            } => unsafe { is_append_mode(storage.as_ptr().cast::<u8>()) },
+        }
+    }
+
+    #[inline]
+    pub fn read_with_partial_commit(
+        &self,
+        buf: &mut [u8],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw {
+                ptr,
+                is_write_end,
+                read_commit,
+                read_partial_commit,
+                ..
+            } => {
+                if let Some(partial_fn) = read_partial_commit {
+                    return unsafe { partial_fn(*ptr, *is_write_end, buf, copyout) };
+                }
+                let mut copied = 0usize;
+                let n = unsafe {
+                    read_commit(*ptr, *is_write_end, buf, &mut |chunk| {
+                        let c = copyout(chunk)?;
+                        if c < chunk.len() {
+                            // Backend is all-or-nothing: abort so unread bytes are
+                            // never consumed/discarded on a partial scatter fault.
+                            return Err(crate::syscall::SyscallError::EFAULT);
+                        }
+                        copied = c;
+                        Ok(())
+                    })
+                }?;
+                Ok(copied.min(n))
+            }
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                read_partial_commit,
+                ..
+            } => unsafe { read_partial_commit(storage.as_ptr().cast::<u8>(), buf, copyout) },
         }
     }
 
@@ -830,6 +964,29 @@ pub trait DirectRwInline {
         copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
     ) -> Result<usize, crate::syscall::SyscallError>;
 
+    /// Like [`Self::read_with_commit`], but allows `copyout` to report a partial
+    /// prefix (`Ok(copied)` where `copied <= chunk.len()`) so multi-iovec
+    /// shared-offset `READV` commits only the successfully scattered prefix and
+    /// advances the OFD offset by `copied` when a later iovec faults.
+    fn read_with_partial_commit(
+        &self,
+        buf: &mut [u8],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        let mut committed = 0usize;
+        let n = self.read_with_commit(buf, &mut |chunk| {
+            let c = copyout(chunk)?;
+            if c < chunk.len() {
+                // Default all-or-nothing backend: abort transaction rather than
+                // consuming unread bytes on a partial scatter copyout fault.
+                return Err(crate::syscall::SyscallError::EFAULT);
+            }
+            committed = c;
+            Ok(())
+        })?;
+        Ok(committed.min(n))
+    }
+
     fn read_uninit_with_commit(
         &self,
         buf: &mut [core::mem::MaybeUninit<u8>],
@@ -866,6 +1023,10 @@ pub trait DirectRwInline {
 
     fn direct_io_align(&self) -> Option<usize> {
         None
+    }
+
+    fn is_append_mode(&self) -> bool {
+        false
     }
 
     fn is_console_device(&self) -> bool {
@@ -961,6 +1122,12 @@ pub enum PollArm {
     FuseDev { conn_id: u64 },
     /// A `/dev/input/event0` descriptor (Copy-only client ID).
     Evdev { client_id: u64 },
+    /// A cgroup v2 PSI control file (`cpu.pressure`, `memory.pressure`, `io.pressure`).
+    CgroupPsi {
+        cgroup_id: u64,
+        resource: crate::cgroup::PsiResource,
+        trigger_id: u64,
+    },
 }
 
 impl PollArm {
@@ -994,6 +1161,9 @@ impl PollArm {
             }),
             Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
             Self::Evdev { .. } => Some(WaitKey::Evdev(0)),
+            Self::CgroupPsi { trigger_id, .. } => {
+                (*trigger_id != 0).then_some(WaitKey::CgroupPsi(*trigger_id))
+            }
         }
     }
 

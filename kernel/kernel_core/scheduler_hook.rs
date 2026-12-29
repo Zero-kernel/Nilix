@@ -337,6 +337,9 @@ const DEFERRED_BIT_LOOP_AUTOCLEAR: u32 = 1 << 14;
 /// handoffs.
 pub(crate) const DEFERRED_BIT_PERF_PROCESS_WORK: u32 = 1 << 15;
 pub(crate) const DEFERRED_BIT_FS_SHUTDOWN: u32 = 1 << 16;
+/// Process-context sleepable deferred drain for cgroup IO PSI reconciliation
+/// when all non-blocking softirq workqueue handoffs were rejected (`B15-M2`).
+pub(crate) const DEFERRED_BIT_PSI_PROCESS_WORK: u32 = 1 << 17;
 pub(crate) const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
@@ -828,6 +831,9 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         crate::workqueue::drain_deferred_workqueue_wakes();
         crate::syscall::uring_security::drain_deferred_perf_process_ctx();
     }
+    if claimed_bits & DEFERRED_BIT_PSI_PROCESS_WORK != 0 {
+        crate::cgroup::drain_deferred_psi_process_ctx();
+    }
     if plan.run_orphan_dispatch {
         if let Some(dispatch) = ORPHAN_DISPATCH.get() {
             dispatch();
@@ -877,6 +883,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         }
         if periodic
             || (claimed_bits & (DEFERRED_BIT_STDIN_WAKES | DEFERRED_BIT_SOCKET_WAITER_CLEANUP)) != 0
+            || crate::cgroup::has_deferred_psi_notifications()
         {
             softirq_mask |= SoftirqVec::IrqPoll.bit();
         }

@@ -298,6 +298,7 @@ fn softirq_timer_handler() {
     crate::time::drain_deferred_tcp_timers();
     crate::time::drain_deferred_process_timers();
     crate::event_fd::drain_deferred_timerfds();
+    crate::cgroup::drain_deferred_psi_notifications();
 }
 
 /// Decide whether `SoftirqVec::NetTx` should immediately re-raise itself after
@@ -368,6 +369,7 @@ fn softirq_irq_poll_handler() {
     crate::evdev::drain_deferred_evdev_wakes();
     crate::syscall::uring_security::drain_deferred_perf_wakes();
     crate::syscall::drain_socket_waiter_cleanup();
+    crate::cgroup::drain_deferred_psi_notifications();
 }
 
 fn softirq_tasklet_handler() {

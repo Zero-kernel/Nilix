@@ -85,8 +85,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                     .sleep_until_tick
                     .load(core::sync::atomic::Ordering::Acquire);
                 if cur == 0 || cur <= now_tick || cur > deadline_tick {
-                    proc.sleep_until_tick
-                        .store(deadline_tick, core::sync::atomic::Ordering::Release);
+                    proc.set_sleep_until_tick_locked(deadline_tick, now_tick);
                     updated = true;
                 }
             });
@@ -102,10 +101,10 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
             }
             if let Some(pid) = self.pid {
                 let is_current = current_pid() == Some(pid);
+                let now_tick = crate::time::get_ticks();
                 let _ = crate::process::with_process_ref(pid, |proc_arc| {
                     let mut proc = proc_arc.lock();
-                    proc.sleep_until_tick
-                        .store(0, core::sync::atomic::Ordering::Release);
+                    proc.set_sleep_until_tick_locked(0, now_tick);
                     if is_current
                         && proc.on_cpu.load(core::sync::atomic::Ordering::Acquire)
                         && !proc.is_sleep_armed()
@@ -752,8 +751,7 @@ pub(super) fn sys_clock_nanosleep(
                     .sleep_until_tick
                     .load(core::sync::atomic::Ordering::Acquire);
                 if cur == 0 || cur <= now_tick || cur > wake_tick {
-                    proc.sleep_until_tick
-                        .store(wake_tick, core::sync::atomic::Ordering::Release);
+                    proc.set_sleep_until_tick_locked(wake_tick, now_tick);
                     updated = true;
                 }
             });
@@ -769,10 +767,10 @@ pub(super) fn sys_clock_nanosleep(
             }
             if let Some(pid) = self.pid {
                 let is_current = current_pid() == Some(pid);
+                let now_tick = crate::time::get_ticks();
                 let _ = crate::process::with_process_ref(pid, |proc_arc| {
                     let mut proc = proc_arc.lock();
-                    proc.sleep_until_tick
-                        .store(0, core::sync::atomic::Ordering::Release);
+                    proc.set_sleep_until_tick_locked(0, now_tick);
                     if is_current
                         && proc.on_cpu.load(core::sync::atomic::Ordering::Acquire)
                         && !proc.is_sleep_armed()

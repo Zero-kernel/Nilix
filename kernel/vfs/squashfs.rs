@@ -2934,6 +2934,20 @@ impl Inode for SquashFsInode {
         self.fs_id
     }
 
+    fn is_io_throttled(&self, _op: kernel_core::cgroup::IoDirection) -> bool {
+        true
+    }
+
+    fn io_device_key(
+        &self,
+        _op: kernel_core::cgroup::IoDirection,
+    ) -> kernel_core::cgroup::IoDeviceKey {
+        self.fs
+            .upgrade()
+            .map(|fs| crate::traits::block_device_io_key(fs.dev.as_ref()))
+            .unwrap_or(kernel_core::cgroup::IoDeviceKey::WILDCARD)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         let size = match self.meta.kind {
@@ -3114,7 +3128,7 @@ impl Inode for SquashFsInode {
                     .map_err(|_| FsError::NoMem)?;
             }
         }
-        let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        let page_cache_owner = kernel_core::process::current_authoritative_io_cgroup_id();
         let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
         let fill = |page_entry: &mm::PageCacheEntry| -> Result<(), ()> {
             #[cfg(not(any(test, feature = "host_harness")))]

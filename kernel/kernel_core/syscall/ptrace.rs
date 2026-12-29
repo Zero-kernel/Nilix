@@ -1128,11 +1128,17 @@ fn peek_tracee_word(
                     target_pid, target_gen, page_base, exec_gen, false, false,
                 ) {
                     Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        return Err(SyscallError::EAGAIN);
+                    }
                     Err(crate::fork::ElfDemandFaultError::Retry) => {
                         if wait_should_abort(caller_pid) {
                             return Err(SyscallError::EINTR);
                         }
                         crate::force_reschedule();
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Interrupted) => {
+                        return Err(SyscallError::EINTR);
                     }
                     Err(
                         crate::fork::ElfDemandFaultError::Bus
@@ -1773,11 +1779,17 @@ fn poke_tracee_word(
                     target_pid, target_gen, page_base, exec_gen, false, false,
                 ) {
                     Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        break Err(SyscallError::EAGAIN);
+                    }
                     Err(crate::fork::ElfDemandFaultError::Retry) => {
                         if wait_should_abort(caller_pid) {
                             break Err(SyscallError::EINTR);
                         }
                         crate::force_reschedule();
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Interrupted) => {
+                        break Err(SyscallError::EINTR);
                     }
                     Err(
                         crate::fork::ElfDemandFaultError::Bus
@@ -6644,6 +6656,12 @@ fn read_remote_vm_chunk(
                     target_pid, target_gen, page_base, exec_gen, false, false,
                 ) {
                     Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        crate::cgroup::note_nonblocking_io_throttle_user_range(
+                            page_base, 4096, false,
+                        );
+                        return Err(SyscallError::EAGAIN);
+                    }
                     Err(crate::fork::ElfDemandFaultError::Retry) => {
                         if let Some(pid) = current_pid() {
                             if wait_should_abort(pid) {
@@ -6655,6 +6673,13 @@ fn read_remote_vm_chunk(
                             }
                         }
                         crate::force_reschedule();
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Interrupted) => {
+                        return if copied > 0 {
+                            Ok(copied)
+                        } else {
+                            Err(SyscallError::EINTR)
+                        };
                     }
                     Err(
                         crate::fork::ElfDemandFaultError::Bus
@@ -7344,6 +7369,13 @@ fn write_remote_vm_chunk(
                     target_pid, target_gen, page_base, exec_gen, req_write, false,
                 ) {
                     Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        crate::cgroup::note_nonblocking_io_throttle_remote_user_range(
+                            target_pid, target_gen, exec_gen, page_base, 4096, req_write,
+                        );
+                        loop_outcome = Err(SyscallError::EAGAIN);
+                        break;
+                    }
                     Err(crate::fork::ElfDemandFaultError::Retry) => {
                         if wait_should_abort(caller_pid) {
                             loop_outcome = if written > 0 {
@@ -7354,6 +7386,14 @@ fn write_remote_vm_chunk(
                             break;
                         }
                         crate::force_reschedule();
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Interrupted) => {
+                        loop_outcome = if written > 0 {
+                            Ok(written)
+                        } else {
+                            Err(SyscallError::EINTR)
+                        };
+                        break;
                     }
                     Err(
                         crate::fork::ElfDemandFaultError::Bus
