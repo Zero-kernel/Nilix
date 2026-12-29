@@ -11320,6 +11320,7 @@ fn generate_status(
         cap_amb: u64,
         no_new_privs: u8,
         seccomp_mode: u8,
+        allowed_cpus: u64,
         memory: Option<TaskMemory>,
         signals: StatusSignals,
     }
@@ -11330,6 +11331,7 @@ fn generate_status(
         .and_then(|pid| process::with_process_ref(pid, |p| Arc::clone(&p.lock().user_ns)));
     let (snap, groups) = {
         let process = bound.lock();
+        let allowed_cpus = process::try_task_cpu_mask(&process).ok_or(FsError::Busy)?;
         let signals = status_signals(&process);
         let (state_char, state_name) = match process.state {
             ProcessState::Zombie => ('Z', "zombie"),
@@ -11380,6 +11382,7 @@ fn generate_status(
             cap_amb: creds.cap_ambient,
             no_new_privs: u8::from(process.seccomp_state.no_new_privs),
             seccomp_mode,
+            allowed_cpus,
             memory,
             signals,
         };
@@ -11474,7 +11477,9 @@ fn generate_status(
                  CapBnd:\t{:016x}\n\
                  CapAmb:\t{:016x}\n\
                  NoNewPrivs:\t{}\n\
-                 Seccomp:\t{}\n",
+                 Seccomp:\t{}\n\
+                 Cpus_allowed:\t{:08x},{:08x}\n\
+                 Cpus_allowed_list:\t",
             s.signals.pending,
             s.signals.shared_pending,
             s.signals.blocked,
@@ -11487,8 +11492,12 @@ fn generate_status(
             s.cap_amb,
             s.no_new_privs,
             s.seccomp_mode,
+            // The possible CPU set spans 64 bits, in high-to-low 32-bit groups.
+            s.allowed_cpus >> 32,
+            s.allowed_cpus as u32,
         )
         .map_err(|_| FsError::NoMem)?;
+        crate::cgroupfs::write_cpulist(&mut output, s.allowed_cpus)?;
         Ok(output)
     }
 }
@@ -13565,6 +13574,75 @@ mod thread_listing_tests {
         assert!(other_text.contains(
             "\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000200\nSigBlk:\t0000000000000200\n"
         ), "{other_text}");
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn status_cpu_masks_follow_the_bound_task_and_online_set() {
+        let _serial = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                process::set_test_online_cpu_mask_override(0);
+            }
+        }
+        let _restore = Restore;
+        process::set_test_online_cpu_mask_override(0x8000_0001_8000_002d);
+        let fixture = listing_tasks();
+        let [leader, worker, _, _] = &fixture.tasks;
+        let pid = leader.lock().pid;
+        let tid = worker.lock().pid;
+        process::set_current_pid(Some(pid));
+        leader.lock().allowed_cpus = 0;
+        // Includes offline CPU 62 and a contiguous range crossing a word boundary.
+        worker.lock().allowed_cpus = 0x4000_0001_8000_002c;
+
+        let fs = ProcFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let dir = fs.lookup(&root, &pid.to_string()).unwrap();
+        let tasks = fs.lookup(&dir, "task").unwrap();
+        let thread = fs.lookup(&tasks, &tid.to_string()).unwrap();
+        let file = fs.lookup(&thread, "status").unwrap();
+        let leader_text = read_all(&fs.lookup(&dir, "status").unwrap());
+        assert!(
+            leader_text.contains(
+                "\nCpus_allowed:\t80000001,8000002d\nCpus_allowed_list:\t0,2-3,5,31-32,63\n"
+            ),
+            "{leader_text}"
+        );
+        let direct = fs.lookup(&root, &tid.to_string()).unwrap();
+        let text = read_all(&file);
+        assert_eq!(text, read_all(&fs.lookup(&direct, "status").unwrap()));
+        assert!(
+            text.contains("\nCpus_allowed:\t00000001,8000002c\nCpus_allowed_list:\t2-3,5,31-32\n"),
+            "{text}"
+        );
+        let pos = text.find("Cpus_allowed_list:").unwrap();
+        let mut buf = [0; 7];
+        assert_eq!(file.read_at(pos as u64, &mut buf), Ok(buf.len()));
+        assert_eq!(buf, *b"Cpus_al");
+        assert_eq!(file.read_at(text.len() as u64, &mut buf), Ok(0));
+
+        // Re-read the same file with a different affinity and topology.
+        worker.lock().allowed_cpus = 1 << 63;
+        let single = read_all(&file);
+        assert!(
+            single.contains("\nCpus_allowed:\t80000000,00000000\nCpus_allowed_list:\t63\n"),
+            "{single}"
+        );
+        worker.lock().is_kthread = true;
+        process::set_test_online_cpu_mask_override(1);
+        let pinned = read_all(&file);
+        assert!(
+            pinned.contains("\nCpus_allowed:\t00000000,00000000\nCpus_allowed_list:\t\n"),
+            "{pinned}"
+        );
+
+        // The hosted fixture has no scheduler registry. A non-root cpuset
+        // cannot be inferred from the PCB or an online-mask override.
+        worker.lock().cpuset_id = 1;
+        assert_eq!(file.read_at(0, &mut buf), Err(FsError::Busy));
     }
 
     #[test]

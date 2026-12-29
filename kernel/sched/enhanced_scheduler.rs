@@ -646,6 +646,16 @@ fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveM
     }
 }
 
+/// Status readers need to distinguish an empty set from lock contention.
+/// Use the same task, cpuset and cgroup decision as the scheduler's picks.
+pub(crate) fn try_task_cpu_mask(task: &Process) -> Option<u64> {
+    match try_effective_allowed_cpus_state_inner(task) {
+        EffectiveMaskLookup::Allowed(mask) => Some(mask),
+        EffectiveMaskLookup::Empty => Some(0),
+        EffectiveMaskLookup::Contended => None,
+    }
+}
+
 /// Per-CPU pending state for outgoing Ready tasks whose effective CPU affinity
 /// excludes this CPU.
 ///

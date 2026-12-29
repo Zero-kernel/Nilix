@@ -546,6 +546,9 @@ pub type CpusetTaskLeftCallback = fn(u32);
 /// Parameter: cpu_mask (u64) of CPUs to reschedule/evict.
 pub type CpusetKickCpusCallback = fn(u64);
 
+/// Nonblocking effective-affinity lookup with the task's PCB already locked.
+pub type TaskCpuMaskCallback = fn(&Process) -> Option<u64>;
+
 /// KPTI: Callback to update per-CPU GS-addressable CR3 pair
 ///
 /// Called during context switch to keep the syscall entry/exit assembly's
@@ -16158,6 +16161,7 @@ static CPUSET_TASK_JOINED: spin::Once<CpusetTaskJoinedCallback> = spin::Once::ne
 /// Cpuset: Task left callback (for process exit)
 static CPUSET_TASK_LEFT: spin::Once<CpusetTaskLeftCallback> = spin::Once::new();
 static CPUSET_KICK_CPUS: spin::Once<CpusetKickCpusCallback> = spin::Once::new();
+static TASK_CPU_MASK: spin::Once<TaskCpuMaskCallback> = spin::Once::new();
 
 /// Issue #109 §4.2: lock-free cached physical address of the boot PML4 root.
 ///
@@ -32097,6 +32101,32 @@ pub fn register_cpuset_task_left(callback: CpusetTaskLeftCallback) {
 /// Cpuset: Register callback to kick online CPUs removed from a cgroup/cpuset mask.
 pub fn register_cpuset_kick_cpus(callback: CpusetKickCpusCallback) {
     let _ = CPUSET_KICK_CPUS.call_once(|| callback);
+}
+
+/// Register the scheduler's read-only eligibility lookup during cpuset init.
+pub fn register_task_cpu_mask(callback: TaskCpuMaskCallback) {
+    TASK_CPU_MASK.call_once(|| callback);
+}
+
+/// Snapshot a bound task's effective CPU mask without waiting on a registry.
+/// Some(0) means no eligible CPU. None means a snapshot is unavailable.
+pub fn try_task_cpu_mask(task: &Process) -> Option<u64> {
+    if let Some(lookup) = TASK_CPU_MASK.get() {
+        return lookup(task);
+    }
+
+    // Before cpuset init (including hosted VFS tests), only the root set
+    // and plain task affinity are known. Never guess at a restricted mask.
+    if task.cpuset_id != 0 || (task.cgroup_id != 0 && crate::cgroup::has_active_cpuset_overrides())
+    {
+        return None;
+    }
+    let online = sched_online_cpu_mask();
+    Some(if task.allowed_cpus == 0 {
+        online
+    } else {
+        task.allowed_cpus & online
+    })
 }
 
 /// Cpuset: Notify that a task joined a cpuset
