@@ -15330,7 +15330,15 @@ impl Process {
     /// observation, and return the exact PSI-accounted runnable state.
     #[inline]
     pub fn reconcile_runnable_for_migration_locked(&mut self, now_tick: u64) -> bool {
-        let now_ns = crate::time::monotonic_ns();
+        self.reconcile_runnable_for_migration_locked_at(now_tick, crate::time::monotonic_ns())
+    }
+
+    #[inline]
+    pub(crate) fn reconcile_runnable_for_migration_locked_at(
+        &mut self,
+        now_tick: u64,
+        now_ns: u64,
+    ) -> bool {
         let deadline = self.active_sleep_deadline_at(now_tick, now_ns);
         if deadline.is_none()
             && ((self.sleep_mode.load(Ordering::Acquire) & Self::SLEEP_MODE_PSI_SLEEPING_BIT) != 0
@@ -15348,8 +15356,9 @@ impl Process {
     fn clear_sleep_deadlines_locked_at(&mut self, now_tick: u64, now_ns: u64) {
         let was_runnable = self.is_effectively_runnable_at_ns(now_tick, now_ns);
         let was_psi_sleeping = self.take_psi_sleeping_bit();
-        let had_sleep_deadline = self.sleep_until_tick.swap(0, Ordering::AcqRel) != 0
-            || self.sleep_until_ns.swap(0, Ordering::AcqRel) != 0;
+        let had_tick = self.sleep_until_tick.swap(0, Ordering::AcqRel) != 0;
+        let had_ns = self.sleep_until_ns.swap(0, Ordering::AcqRel) != 0;
+        let had_sleep_deadline = had_tick || had_ns;
         self.clear_sleep_mode();
         if had_sleep_deadline
             && !self.on_cpu.load(Ordering::Acquire)

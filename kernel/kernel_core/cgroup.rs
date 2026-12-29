@@ -4762,6 +4762,20 @@ impl WeightPubMonoEvictedArchive {
     }
 
     #[inline]
+    fn lookup_gen_checked(&self, gen: u64) -> Result<Option<(u64, u64)>, ()> {
+        if gen == 0 {
+            return Ok(None);
+        }
+        if let Some(found) = self.lookup_gen(gen) {
+            return Ok(Some(found));
+        }
+        if self.dropped_max_gen != 0 && weight_gen_is_newer_or_eq(self.dropped_max_gen, gen) {
+            return Err(());
+        }
+        Ok(None)
+    }
+
+    #[inline]
     fn push_prereserved(&mut self, entry: ArchivedPubMono) {
         let slot = (entry.gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1);
         if let Some(buckets) = self.buckets.as_mut() {
@@ -6186,13 +6200,8 @@ fn try_weight_gen_committed_or_archived_pub_info_inner(
         if arch.epoch != archive_state_epoch(WEIGHT_ARCHIVE_STATE.load(Ordering::Acquire)) {
             return Ok(None);
         }
-        if let Some((pub_mono_ns, pub_seq)) = arch.lookup_gen(gen) {
-            return Ok(Some((pub_mono_ns, pub_seq, true)));
-        }
-        if arch.dropped_max_gen != 0 && weight_gen_is_newer_or_eq(arch.dropped_max_gen, gen) {
-            return Err(());
-        }
-        Ok(None)
+        arch.lookup_gen_checked(gen)
+            .map(|opt| opt.map(|(pub_mono_ns, pub_seq)| (pub_mono_ns, pub_seq, true)))
     })
 }
 
@@ -6466,11 +6475,31 @@ pub(crate) fn test_verify_weight_archive_rollover() {
         bucket.chunks[0].binary_search_gen(u64::MAX.wrapping_add(1u64 << 63)),
         None
     );
-    // A48-05 / B48-05: wrap-safe `dropped_max_gen` / overflow comparisons.
-    assert!(weight_gen_is_newer_or_eq(2, u64::MAX));
-    assert!(!weight_gen_is_newer_or_eq(u64::MAX, 1));
-    assert!(weight_gen_is_newer(1, u64::MAX));
-    assert!(!weight_gen_is_newer(u64::MAX, 1));
+    // A48-05 / B48-05 / C49-m2: exercise the actual production archive
+    // `lookup_gen_checked` and `weight_hist_overflow_covers_gen` decisions
+    // across wraparound, equality, and zero sentinels!
+    let mut pm_arch = WeightPubMonoEvictedArchive::new();
+    assert_eq!(pm_arch.lookup_gen_checked(u64::MAX), Ok(None));
+    assert_eq!(pm_arch.lookup_gen_checked(1), Ok(None));
+    assert_eq!(pm_arch.lookup_gen_checked(0), Ok(None));
+    pm_arch.dropped_max_gen = 2;
+    assert_eq!(pm_arch.lookup_gen_checked(u64::MAX), Err(()));
+    assert_eq!(pm_arch.lookup_gen_checked(2), Err(()));
+    assert_eq!(pm_arch.lookup_gen_checked(3), Ok(None));
+    assert_eq!(pm_arch.lookup_gen_checked(0), Ok(None));
+    pm_arch.dropped_max_gen = u64::MAX;
+    assert_eq!(pm_arch.lookup_gen_checked(u64::MAX), Err(()));
+    assert_eq!(pm_arch.lookup_gen_checked(u64::MAX - 1), Err(()));
+    assert_eq!(pm_arch.lookup_gen_checked(1), Ok(None));
+
+    assert!(!weight_hist_overflow_covers_gen(0, 1));
+    assert!(!weight_hist_overflow_covers_gen(0, u64::MAX));
+    assert!(!weight_hist_overflow_covers_gen(2, 0));
+    assert!(weight_hist_overflow_covers_gen(2, u64::MAX));
+    assert!(weight_hist_overflow_covers_gen(2, 2));
+    assert!(!weight_hist_overflow_covers_gen(2, 3));
+    assert!(!weight_hist_overflow_covers_gen(u64::MAX, 1));
+    assert!(weight_hist_overflow_covers_gen(u64::MAX, u64::MAX));
 }
 
 #[cfg(test)]
@@ -8255,6 +8284,11 @@ pub fn collect_weight_transitions_after(
     try_collect_weight_transitions_after(cgroup_id, after_gen, up_to_gen, out).unwrap_or((0, false))
 }
 
+#[inline]
+fn weight_hist_overflow_covers_gen(overflow_gen: u64, target_gen: u64) -> bool {
+    overflow_gen != 0 && target_gen != 0 && weight_gen_is_newer_or_eq(overflow_gen, target_gen)
+}
+
 /// Lock-free lookup of `cgroup_id`'s Phase-1 transition scale at `target_gen`
 /// (returns `Ok(Some(new_scale))` when `cgroup_id` is in the publishing subtree,
 /// `Ok(None)` when unaffected, or `Err(())` on transient rehash/seqlock
@@ -8266,8 +8300,8 @@ pub fn weight_transition_scale_at_gen(
     if cgroup_id == 0 || target_gen == 0 {
         return Ok(None);
     }
-    let ovf = WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire);
-    if ovf != 0 && weight_gen_is_newer_or_eq(ovf, target_gen) {
+    if weight_hist_overflow_covers_gen(WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire), target_gen)
+    {
         return Err(());
     }
     let Some(slot_idx) = lookup_weight_hist_slot_lockfree(cgroup_id)? else {
@@ -8287,8 +8321,8 @@ pub fn weight_transition_scale_at_gen_via_registry(
     if cgroup_id == 0 || target_gen == 0 {
         return Ok(None);
     }
-    let ovf = WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire);
-    if ovf != 0 && weight_gen_is_newer_or_eq(ovf, target_gen) {
+    if weight_hist_overflow_covers_gen(WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire), target_gen)
+    {
         return Err(());
     }
     let slot_idx = if let Some(registry) = CGROUP_REGISTRY.try_read() {
