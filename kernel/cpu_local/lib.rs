@@ -1246,9 +1246,8 @@ impl PerCpuData {
 
 /// Issue #109 §5: 64-byte cache-line wrapper for per-CPU slots.
 ///
-/// Prevents adjacent CPUs' `CpuLocal<T>` elements (such as `CURRENT_PID`,
-/// `SMAP_GUARD_DEPTH`, `IRQ_RESCHED_PENDING`, `USER_COPY_STATE`, and
-/// `PER_CPU_DATA`) from sharing a cache line and causing MESI ping-pong.
+/// Keeps adjacent CPUs' `CpuLocal<T>` slots, such as the RCU reader counts,
+/// on separate cache lines to avoid false sharing.
 #[repr(align(64))]
 struct CacheAligned<T>(T);
 

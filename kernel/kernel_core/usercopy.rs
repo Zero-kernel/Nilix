@@ -921,9 +921,8 @@ fn with_smap_depth<R>(cpu_id: usize, f: impl FnOnce(&AtomicUsize) -> R) -> R {
     f(&percpu_usercopy_slot(cpu_id).smap_depth)
 }
 
-/// Per-CPU usercopy locals now reside in fixed `.bss`
-/// (`PERCPU_USERCOPY`), so they are initialized at link time with zero lazy
-/// heap allocation. Kept as a no-op for boot call-site compatibility.
+/// Compatibility no-op. `PERCPU_USERCOPY` statically stores each CPU's
+/// fault-tracking state and SMAP nesting depth.
 pub fn force_init_usercopy_locals() {}
 
 /// Combined SMAP + per-CPU fault-tracking scope for hot usercopy paths.

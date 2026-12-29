@@ -69,10 +69,7 @@ impl AlignedFpuBuf {
     }
 }
 
-/// Legacy initialization hook retained for BSP/AP boot callers.
-///
-/// Soft-float IRQ handlers no longer allocate per-CPU `IRQ_FPU_DEPTH` or
-/// `IRQ_FPU_TS_WAS_SET` `CpuLocal` slots.
+/// Compatibility no-op. Soft-float IRQ handlers need no per-CPU FPU save slots.
 pub fn force_init_irq_cpu_locals() {}
 
 /// Cached indicator that SMAP (`CPUID.07H:EBX[20]` + `CR4.SMAP`) is active on

@@ -16549,12 +16549,7 @@ fn current_kcov_slot(cpu_id: usize) -> Option<&'static AtomicPtr<Mutex<coverage:
     CURRENT_KCOV_BUFFER.get(cpu_id)
 }
 
-/// (force-init): pre-allocate the `CURRENT_PID` per-CPU slab in process context
-/// before IRQs are enabled. `current_pid()` is called from the raw timer ISR
-/// (arch/interrupts.rs) BEFORE `on_scheduler_tick`; without this the first AP timer IRQ
-/// would lazily `Box::new_uninit_slice` the CpuLocal slab while the heap lock may be
-/// held, deadlocking in IRQ (the R151-5 class). Call on the BSP before `start_aps()`;
-/// the single global `Once` covers every CPU.
+/// Compatibility no-op. Each static `CURRENT_PID` slot starts with no running task.
 pub fn force_init_current_pid() {}
 
 /// Next PID allocation hint for circular scan.

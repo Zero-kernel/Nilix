@@ -64,17 +64,8 @@ use kernel_core::process::{current_host_operation_allowed, HostOperation};
 // Observability: Counter integration for allocation failures
 use trace::counters::{increment_counter, TraceCounter};
 
-/// Guard flag to prevent recursive allocation in alloc_error_handler.
-///
-/// `increment_counter()` uses `CpuLocal` which lazy-initializes via heap
-/// allocation (`Box::new_uninit_slice`). If the very first allocation fails
-/// before counters are initialized, calling `increment_counter` from
-/// `alloc_error_handler` would re-enter the allocator, causing infinite
-/// recursion or `spin::Once` deadlock.
-///
-/// This flag is set to `true` after the first successful counter increment
-/// (which happens during early boot via timer ISR). The alloc_error_handler
-/// only increments the counter when this flag is `true`.
+/// Enable allocation-failure accounting once boot reaches trace initialization.
+/// Counter storage itself is static and available to earlier IRQ handlers.
 static COUNTERS_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Flag to distinguish early-boot context from post-boot kernel threads.
@@ -1275,27 +1266,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         // C3 repair 2 (#90): publish the BSP's id in IA32_TSC_AUX. Every lookup
         // still reads the LAPIC until start_aps selects the method.
         arch::publish_identity(0);
-        // Force-initialize IRQ-path CpuLocal statics before interrupts
-        // are enabled. Without this, the first IRQ triggering irq_save_fpu() can
-        // deadlock if Once::call_once() heap-allocates while the heap lock is held.
-        arch::interrupts::force_init_irq_cpu_locals();
+        // Allocate the scheduler and RCU CpuLocal slots before starting APs.
+        // The first timer interrupt can already enter RCU on an AP.
         kernel_core::force_init_resched_locals();
-        // Force-init the usercopy CpuLocal statics (SMAP_GUARD_DEPTH +
-        // USER_COPY_STATE) before interrupts are enabled. R163-6 added this helper
-        // but never wired it into either boot path (falsely "verified" in R164), so
-        // the page-fault handler's first USER_COPY_STATE.with() could lazily heap-
-        // allocate in IRQ/fault context and deadlock against the heap lock. Must run
-        // here in process context, mirroring force_init_irq_cpu_locals.
-        kernel_core::force_init_usercopy_locals();
-        // (force-init): three MORE lazy per-CPU CpuLocals are reachable from the
-        // FIRST AP timer IRQ — PER_CPU_COUNTERS (increment_counter in the raw timer ISR),
-        // CURRENT_PID (current_pid() in the ISR), and RCU_READERS (rcu_timer_tick via
-        // on_scheduler_tick, every tick). Force-init them here (BSP, before start_aps), or
-        // an AP's first tick lazily Box-allocates the slab in IRQ and deadlocks on the heap
-        // lock (the same R151-5 class as the three calls above). One BSP call each; the
-        // single global Once covers every CPU.
-        trace::counters::force_init_per_cpu_counters();
-        kernel_core::process::force_init_current_pid();
         kernel_core::rcu::force_init_rcu_locals();
         #[cfg(feature = "kcov")]
         {
@@ -2266,10 +2239,6 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     } else {
         klog_always!("      - Encrypted kdump disabled (no recipient key provisioned)");
     }
-    // Force-initialize per-CPU counter storage and mark counters as ready.
-    // This ensures the CpuLocal<PerCpuCounters> lazy init happens during boot
-    // (when heap is available), not in alloc_error_handler where it could recurse.
-    increment_counter(TraceCounter::Custom0, 0); // no-op increment to trigger init
     COUNTERS_READY.store(true, core::sync::atomic::Ordering::Release);
     // Metrics require a root-namespace trace or administration grant.
     // Export is fail-closed until this guard exists, and a guard
@@ -2588,8 +2557,6 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 #[cfg(not(test))]
 #[alloc_error_handler]
 fn alloc_error_handler(layout: alloc::alloc::Layout) -> ! {
-    // Track allocation failures for observability.
-    // Only attempt if counters are initialized (avoids recursive allocation).
     if COUNTERS_READY.load(core::sync::atomic::Ordering::Relaxed) {
         increment_counter(TraceCounter::AllocFailures, 1);
     }
