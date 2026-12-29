@@ -11302,6 +11302,7 @@ fn generate_status(
         name: process::ProcessNameSnapshot,
         tracer: Option<(usize, u64)>,
         fd_size: usize,
+        is_kthread: bool,
         umask: u16,
         state_char: char,
         state_name: &'static str,
@@ -11361,6 +11362,7 @@ fn generate_status(
                 .tracer_pid
                 .map(|pid| (pid, process.tracer_generation)),
             fd_size: process.fd_table_size(),
+            is_kthread: process.is_kthread,
             umask: process.fs.umask(),
             state_char,
             state_name,
@@ -11445,6 +11447,8 @@ fn generate_status(
             group.threads,
         )
         .map_err(|_| FsError::NoMem)?;
+        writeln!(&mut output, "Kthread:\t{}", u8::from(s.is_kthread))
+            .map_err(|_| FsError::NoMem)?;
         if let Some(bytes) = s.memory.vsize_bytes {
             writeln!(&mut output, "VmSize:\t{:8} kB", bytes / 1024).map_err(|_| FsError::NoMem)?;
         }
@@ -13132,6 +13136,51 @@ mod thread_listing_tests {
             offset = next;
         }
         out
+    }
+
+    #[test]
+    fn status_kthread_uses_the_bound_task_flag_even_without_an_address_space() {
+        let _serial = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fixture = listing_tasks();
+        let [leader, worker, _, _] = &fixture.tasks;
+        let pid = leader.lock().pid;
+        let tid = worker.lock().pid;
+        process::set_current_pid(Some(pid));
+        let fs = ProcFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let dir = fs.lookup(&root, &pid.to_string()).unwrap();
+        let tasks = fs.lookup(&dir, "task").unwrap();
+        let status = |dir: &Arc<dyn Inode>| fs.lookup(dir, "status").unwrap();
+        let leader_status = status(&dir);
+        let direct = status(&fs.lookup(&root, &tid.to_string()).unwrap());
+        let nested = status(&fs.lookup(&tasks, &tid.to_string()).unwrap());
+        let check = |file: &Arc<dyn Inode>, expected: &str| {
+            let text = read_all(file);
+            let mut fields = text.lines().filter(|line| line.starts_with("Kthread:"));
+            assert_eq!(fields.next(), Some(expected), "{text}");
+            assert_eq!(fields.next(), None, "{text}");
+        };
+
+        // A detached user task also has no address space. Vary the flag
+        // independently on the same bound inodes, leaving the leader intact.
+        for (space, flag, expected) in [
+            (0x1000, false, "Kthread:\t0"),
+            (0, false, "Kthread:\t0"),
+            (0, true, "Kthread:\t1"),
+            (0x1000, true, "Kthread:\t1"),
+        ] {
+            {
+                let mut task = worker.lock();
+                task.memory_space = space;
+                task.is_kthread = flag;
+            }
+            check(&leader_status, "Kthread:\t0");
+            check(&direct, expected);
+            check(&nested, expected);
+        }
+        leader.lock().is_kthread = true;
+        check(&leader_status, "Kthread:\t1");
     }
 
     #[cfg(feature = "host_harness")]
