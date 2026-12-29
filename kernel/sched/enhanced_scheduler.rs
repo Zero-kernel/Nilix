@@ -7254,30 +7254,44 @@ impl Scheduler {
                         // Exact elapsed execution was already accounted in
                         // pre-selection settlement; compute pre-dequeue
                         // weighted average INCLUDING `old` before saving lag.
-                        let target_avg = if class == SchedClass::Idle {
-                            if selection.peer_idle_weight > 0 {
-                                sched_policy::compute_weighted_avg_vruntime(
-                                    &[
-                                        (selection.peer_idle_avg, selection.peer_idle_weight),
-                                        (old.eevdf.vruntime, old.eevdf.weight),
-                                    ],
-                                    combined_idle_avg,
-                                )
-                            } else {
-                                old.eevdf.vruntime
-                            }
-                        } else if selection.peer_fair_weight > 0 {
+                        // When unresolved weight work is still pending on `old`,
+                        // also capture `(peer_avg, peer_weight, dequeue_reason)`
+                        // so lag is recalculated and clamped ONCE against the
+                        // resolved `vruntime` and resolved `weight` after replay
+                        // completes (`B-02`).
+                        let (peer_avg, peer_weight, fallback_avg) = if class == SchedClass::Idle {
+                            (
+                                selection.peer_idle_avg,
+                                selection.peer_idle_weight,
+                                combined_idle_avg,
+                            )
+                        } else {
+                            (
+                                selection.peer_fair_avg,
+                                selection.peer_fair_weight,
+                                combined_avg,
+                            )
+                        };
+                        let target_avg = if peer_weight > 0 {
                             sched_policy::compute_weighted_avg_vruntime(
                                 &[
-                                    (selection.peer_fair_avg, selection.peer_fair_weight),
+                                    (peer_avg, peer_weight),
                                     (old.eevdf.vruntime, old.eevdf.weight),
                                 ],
-                                combined_avg,
+                                fallback_avg,
                             )
                         } else {
                             old.eevdf.vruntime
                         };
                         old.eevdf.save_lag_for_reason(target_avg, dequeue_reason);
+                        if old.exec_ext().has_unresolved_weight_work() {
+                            sched_policy::record_deferred_dequeue_lag_locked(
+                                old,
+                                peer_avg,
+                                peer_weight,
+                                dequeue_reason,
+                            );
+                        }
                     }
                 }
                 if old.rseq_addr != 0 {

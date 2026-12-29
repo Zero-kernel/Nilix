@@ -9297,6 +9297,21 @@ pub struct ExecAcctExt {
     pub pending_prior_cgid: u64,
     pub pending_prior_gen: u64,
     pub pending_prior_scale: u64,
+    /// Deferred dequeue-time peer snapshot (`B-02`): when a Fair/Idle task
+    /// switches out while unresolved weight execution is pending, record the
+    /// remaining runqueue peers' `(avg_vruntime, total_weight)` and dequeue
+    /// reason so lag is recalculated and clamped ONCE against the resolved
+    /// `vruntime` and resolved `weight` after replay finishes.
+    pub deferred_lag_peer_avg: i64,
+    pub deferred_lag_peer_weight: u64,
+    /// Encoded [`DequeueReason`] (`0` = inactive, `1` = VoluntaryBlock,
+    /// `2` = Throttle, `3` = Migration).
+    pub deferred_lag_reason: u8,
+    /// Set when `set_cgroup_id` entered a non-root cgroup while committed
+    /// weight lookup was contended (`B-03`), preventing execution from being
+    /// consumed at a guessed neutral weight until the destination baseline is
+    /// resolved.
+    pub weight_baseline_unresolved: bool,
 }
 
 impl ExecAcctExt {
@@ -9339,6 +9354,10 @@ impl ExecAcctExt {
             pending_prior_cgid: 0,
             pending_prior_gen: 0,
             pending_prior_scale: 0,
+            deferred_lag_peer_avg: 0,
+            deferred_lag_peer_weight: 0,
+            deferred_lag_reason: 0,
+            weight_baseline_unresolved: false,
         }
     }
 
@@ -9366,6 +9385,10 @@ impl ExecAcctExt {
         if self.unresolved_overflow_head != 0 {
             crate::sched_policy::release_unresolved_weight_overflow(self.unresolved_overflow_head);
         }
+        #[cfg(any(test, feature = "host_harness"))]
+        crate::sched_policy::clear_hosted_presample_spill_for_ext(
+            self as *const ExecAcctExt as usize,
+        );
         if self.exec_pi_fallback_rt_epoch != 0 {
             crate::sched_policy::release_pi_fallback_handle(self.exec_pi_fallback_rt_epoch);
         }
@@ -13601,6 +13624,18 @@ impl Process {
     /// A shared table is never re-pointed: cgroup migration is refused while
     /// the address space (and so any CLONE_FILES table) is shared.
     pub fn set_cgroup_id(&mut self, cgroup_id: crate::cgroup::CgroupId) {
+        self.set_cgroup_id_with_weight(cgroup_id, None);
+    }
+
+    /// Re-point cgroup membership with an optional pre-resolved committed
+    /// `(scale, gen)` from the migration caller (`B-03`), ensuring destination
+    /// execution never silently falls back to neutral scale 100 when
+    /// `CGROUP_REGISTRY` / history lookups are contended.
+    pub fn set_cgroup_id_with_weight(
+        &mut self,
+        cgroup_id: crate::cgroup::CgroupId,
+        pre_resolved_weight: Option<(u64, u64)>,
+    ) {
         // Attempt to flush any already-resolvable commit-stage segments, but
         // NEVER discard still-pending source-cgroup segments: each segment
         // carries its own `cgroup_id`, `old_weight_gen`, `policy`, `nice`, and
@@ -13615,13 +13650,16 @@ impl Process {
         }
         // Install the destination cgroup's exact committed scale even if an
         // unrelated cgroup's publication is paused mid-flight (A8-MAJOR-02 /
-        // B8-03 / C8-M2).
-        if let Some((cg_scale, com_gen)) =
-            crate::cgroup::try_effective_committed_cpu_weight_scale(cgroup_id)
-        {
+        // B8-03 / C8-M2 / B-03).
+        let resolved = pre_resolved_weight
+            .or_else(|| crate::cgroup::try_effective_committed_cpu_weight_scale(cgroup_id));
+        if let Some((cg_scale, com_gen)) = resolved {
+            self.exec_ext_mut().weight_baseline_unresolved = false;
             self.apply_eevdf_weight_scale(cg_scale, com_gen);
         } else {
-            self.exec_ext_mut().weight_gen = 0;
+            let ext = self.exec_ext_mut();
+            ext.weight_gen = 0;
+            ext.weight_baseline_unresolved = cgroup_id != 0;
             self.apply_eevdf_weight_scale(100, 0);
         }
         self.bump_task_slow_event_seq();
@@ -14197,6 +14235,7 @@ impl Process {
             ext.committed_cg_scale = clamped_scale as u16;
             if weight_gen != 0 {
                 ext.weight_gen = weight_gen;
+                ext.weight_baseline_unresolved = false;
             }
         }
         let base_slice = crate::sched_policy::uclamp_adjusted_slice_ns(

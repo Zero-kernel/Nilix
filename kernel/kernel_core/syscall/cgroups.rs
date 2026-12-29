@@ -594,7 +594,8 @@ where
     cgroup::commit_memory_peak(cgroup_id);
     cgroup::uncharge_fds(from_id, fd_count);
 
-    proc.set_cgroup_id(cgroup_id);
+    let dest_weight = cgroup::effective_committed_cpu_weight_scale_blocking(cgroup_id);
+    proc.set_cgroup_id_with_weight(cgroup_id, dest_weight);
     drop(proc);
     if is_self {
         // Revalidate the destination cgroup's quota/throttle state before

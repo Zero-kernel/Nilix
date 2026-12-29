@@ -1497,6 +1497,224 @@ pub fn is_weight_sample_owner_on_current_exec() -> bool {
     owner != 0 && owner == current_weight_sample_owner_token()
 }
 
+#[cfg(test)]
+mod test_odd_seq_tracker {
+    extern crate std;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static DEPTH: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(super) struct Guard;
+
+    impl Guard {
+        #[inline]
+        pub(super) fn enter() -> Self {
+            DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+            Self
+        }
+    }
+
+    impl Drop for Guard {
+        #[inline]
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_held() -> bool {
+        DEPTH.with(|d| d.get() > 0)
+    }
+}
+
+/// Returns `true` iff the current test thread artificially holds a synthetic
+/// odd-seqlock test injector (`with_weight_gen_pub_mono_odd_seq` /
+/// `with_weight_hist_index_odd_seq`), preventing same-thread self-deadlock on
+/// active-stage contention retries while bare-metal production always retries
+/// deterministically (`B-01`).
+#[inline]
+pub fn is_test_artificial_odd_seq_held_on_current_thread() -> bool {
+    #[cfg(test)]
+    {
+        test_odd_seq_tracker::is_held()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+const WEIGHT_EVICTED_ARCHIVE_CAP: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct ArchivedWeightTransition {
+    cgroup_id: u64,
+    gen: u64,
+    pub_mono_ns: u64,
+    new_scale: u32,
+    pub_mono_valid: u8,
+}
+
+impl ArchivedWeightTransition {
+    const fn zeroed() -> Self {
+        Self {
+            cgroup_id: 0,
+            gen: 0,
+            pub_mono_ns: 0,
+            new_scale: 0,
+            pub_mono_valid: 0,
+        }
+    }
+}
+
+struct WeightHistEvictedArchive {
+    entries: [ArchivedWeightTransition; WEIGHT_EVICTED_ARCHIVE_CAP],
+    len: usize,
+    write_idx: usize,
+    dropped_max_gen: u64,
+    max_gen: u64,
+}
+
+impl WeightHistEvictedArchive {
+    const fn new() -> Self {
+        Self {
+            entries: [ArchivedWeightTransition::zeroed(); WEIGHT_EVICTED_ARCHIVE_CAP],
+            len: 0,
+            write_idx: 0,
+            dropped_max_gen: 0,
+            max_gen: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, entry: ArchivedWeightTransition) {
+        if self.len >= WEIGHT_EVICTED_ARCHIVE_CAP {
+            let old = self.entries[self.write_idx];
+            if old.gen > self.dropped_max_gen {
+                self.dropped_max_gen = old.gen;
+            }
+        } else {
+            self.len += 1;
+        }
+        if entry.gen > self.max_gen {
+            self.max_gen = entry.gen;
+        }
+        self.entries[self.write_idx] = entry;
+        self.write_idx = (self.write_idx + 1) & (WEIGHT_EVICTED_ARCHIVE_CAP - 1);
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.write_idx = 0;
+        self.dropped_max_gen = 0;
+        self.max_gen = 0;
+    }
+}
+
+/// Highest generation ever evicted from `WEIGHT_HIST_SLOTS` without remaining
+/// in `WEIGHT_HIST_EVICTED_ARCHIVE` (either evicted while pending count was 0
+/// or cleared after pending count dropped to 0), ensuring archived recovery
+/// NEVER falsely reports `complete = true` for unarchived evictions (`B-06`).
+static WEIGHT_HIST_UNARCHIVED_MAX_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn note_unarchived_weight_hist_eviction(gen: u64) {
+    if gen == 0 {
+        return;
+    }
+    let _ =
+        WEIGHT_HIST_UNARCHIVED_MAX_GEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (gen > cur).then_some(gen)
+        });
+}
+
+#[derive(Clone, Copy)]
+struct ArchivedPubMono {
+    gen: u64,
+    pub_mono_ns: u64,
+    pub_seq: u64,
+}
+
+impl ArchivedPubMono {
+    const fn zeroed() -> Self {
+        Self {
+            gen: 0,
+            pub_mono_ns: 0,
+            pub_seq: 0,
+        }
+    }
+}
+
+struct WeightPubMonoEvictedArchive {
+    entries: [ArchivedPubMono; WEIGHT_EVICTED_ARCHIVE_CAP],
+    len: usize,
+    write_idx: usize,
+}
+
+impl WeightPubMonoEvictedArchive {
+    const fn new() -> Self {
+        Self {
+            entries: [ArchivedPubMono::zeroed(); WEIGHT_EVICTED_ARCHIVE_CAP],
+            len: 0,
+            write_idx: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, entry: ArchivedPubMono) {
+        if self.len < WEIGHT_EVICTED_ARCHIVE_CAP {
+            self.len += 1;
+        }
+        self.entries[self.write_idx] = entry;
+        self.write_idx = (self.write_idx + 1) & (WEIGHT_EVICTED_ARCHIVE_CAP - 1);
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.write_idx = 0;
+    }
+}
+
+/// Leaf-locked archive preserving committed per-cgroup weight transitions
+/// evicted from `WEIGHT_HIST_SLOTS` while unresolved weight segments are still
+/// pending (`B-06`). Automatically cleared once pending count returns to 0.
+static WEIGHT_HIST_EVICTED_ARCHIVE: Mutex<WeightHistEvictedArchive> =
+    Mutex::new(WeightHistEvictedArchive::new());
+
+/// Leaf-locked archive preserving committed `(gen, pub_mono_ns, pub_seq)`
+/// metadata evicted from `WEIGHT_GEN_PUB_MONO` after `G+768` collisions while
+/// unresolved weight segments/scalars are still pending (`B-07`). Automatically
+/// cleared once pending count returns to 0.
+static WEIGHT_PUB_MONO_EVICTED_ARCHIVE: Mutex<WeightPubMonoEvictedArchive> =
+    Mutex::new(WeightPubMonoEvictedArchive::new());
+
+/// Clear evicted weight archives once no unresolved weight work remains across
+/// any task (`B-06 / B-07`). Uses non-blocking `try_lock()` so IRQ/scheduler
+/// callers never stall.
+#[inline]
+pub fn maybe_clear_evicted_weight_archives() {
+    if crate::sched_policy::unresolved_weight_pending_count() != 0 {
+        return;
+    }
+    without_irqs_cgroup(|| {
+        if let Some(mut arch) = WEIGHT_HIST_EVICTED_ARCHIVE.try_lock() {
+            if crate::sched_policy::unresolved_weight_pending_count() == 0 && arch.len > 0 {
+                note_unarchived_weight_hist_eviction(arch.max_gen);
+                arch.clear();
+            }
+        }
+        if let Some(mut arch) = WEIGHT_PUB_MONO_EVICTED_ARCHIVE.try_lock() {
+            if crate::sched_policy::unresolved_weight_pending_count() == 0 && arch.len > 0 {
+                arch.clear();
+            }
+        }
+    });
+}
+
 /// Undo/staged-slot list for Phase-1 `WEIGHT_HIST_SLOTS` double-buffered
 /// staging (`A27-3 / B27-05 / C27-M2`): Phase 1 writes ONLY each slot's
 /// dedicated `(staged_gen, staged_scale)` without mutating the 8 committed ring
@@ -1858,12 +2076,42 @@ pub fn weight_gen_pub_mono_ns(gen: u64) -> Option<u64> {
 
 /// Lock-free lookup of staged or committed publication metadata
 /// `(pub_mono_ns, pub_seq, is_committed)` for `gen`, distinguishing transient
-/// seqlock contention (`Err(())`) from confirmed absence (`Ok(None)`) so
-/// unresolved-weight replay never mistakes a mid-commit metadata rewrite for
-/// an abort (A10-MAJOR-02..03 / A12-5 / B10-04..05 / C10-M2..M3).
+/// seqlock contention (`Err(())`) from confirmed absence (`Ok(None)`).
 #[inline]
 pub fn try_weight_gen_staged_pub_info(gen: u64) -> Result<Option<(u64, u64, bool)>, ()> {
     read_weight_gen_pub_info_checked(gen)
+}
+
+/// Replay-safe publication metadata lookup (`B-07`): consults the lock-free
+/// `WEIGHT_GEN_PUB_MONO` ring first, and ONLY on `Ok(None)` while unresolved
+/// weight work is pending checks `WEIGHT_PUB_MONO_EVICTED_ARCHIVE` so a
+/// committed generation evicted after `G+768` collisions is never mistaken for
+/// an aborted publication.
+#[inline]
+pub fn try_weight_gen_committed_or_archived_pub_info(
+    gen: u64,
+) -> Result<Option<(u64, u64, bool)>, ()> {
+    if let Some(info) = read_weight_gen_pub_info_checked(gen)? {
+        return Ok(Some(info));
+    }
+    if gen == 0 || crate::sched_policy::unresolved_weight_pending_count() == 0 {
+        return Ok(None);
+    }
+    without_irqs_cgroup(|| {
+        let Some(arch) = WEIGHT_PUB_MONO_EVICTED_ARCHIVE.try_lock() else {
+            return Err(());
+        };
+        let stored = arch.len.min(WEIGHT_EVICTED_ARCHIVE_CAP);
+        let oldest = (arch.write_idx + WEIGHT_EVICTED_ARCHIVE_CAP - stored)
+            & (WEIGHT_EVICTED_ARCHIVE_CAP - 1);
+        for offset in (0..stored).rev() {
+            let e = arch.entries[(oldest + offset) & (WEIGHT_EVICTED_ARCHIVE_CAP - 1)];
+            if e.gen == gen {
+                return Ok(Some((e.pub_mono_ns, e.pub_seq, true)));
+            }
+        }
+        Ok(None)
+    })
 }
 
 /// Lock-free lookup of staged or committed publication metadata
@@ -1893,6 +2141,12 @@ pub fn weight_gen_committed_seq(gen: u64) -> Option<u64> {
 #[cfg(test)]
 pub fn with_weight_gen_pub_mono_odd_seq<R>(gen: u64, f: impl FnOnce() -> R) -> R {
     let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+    with_weight_gen_pub_mono_odd_seq_already_locked(gen, f)
+}
+
+#[cfg(test)]
+pub fn with_weight_gen_pub_mono_odd_seq_already_locked<R>(gen: u64, f: impl FnOnce() -> R) -> R {
+    let _odd_guard = test_odd_seq_tracker::Guard::enter();
     let slot = &WEIGHT_GEN_PUB_MONO[(gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1)];
     struct SeqGuard(&'static WeightGenPubMonoSlot, u64);
     impl Drop for SeqGuard {
@@ -1915,6 +2169,7 @@ pub fn with_weight_hist_index_odd_seq<R>(f: impl FnOnce() -> R) -> R {
 
 #[cfg(test)]
 pub fn with_weight_hist_index_odd_seq_already_locked<R>(f: impl FnOnce() -> R) -> R {
+    let _odd_guard = test_odd_seq_tracker::Guard::enter();
     struct HistSeqGuard(u64);
     impl Drop for HistSeqGuard {
         fn drop(&mut self) {
@@ -1958,6 +2213,19 @@ fn record_weight_gen_pub_mono_locked(gen: u64, pub_mono_ns: u64, pub_seq: u64, c
             if old_gen != 0 && old_gen != gen {
                 let old_prev_gen = slot.prev_gen.load(Ordering::Relaxed);
                 if old_prev_gen != 0 {
+                    let old_prev2_gen = slot.prev2_gen.load(Ordering::Relaxed);
+                    if old_prev2_gen != 0
+                        && crate::sched_policy::unresolved_weight_pending_count() > 0
+                    {
+                        let old_prev2_mono = slot.prev2_pub_mono_ns.load(Ordering::Relaxed);
+                        let old_prev2_seq = slot.prev2_pub_seq.load(Ordering::Relaxed);
+                        let mut arch = WEIGHT_PUB_MONO_EVICTED_ARCHIVE.lock();
+                        arch.push(ArchivedPubMono {
+                            gen: old_prev2_gen,
+                            pub_mono_ns: old_prev2_mono,
+                            pub_seq: old_prev2_seq,
+                        });
+                    }
                     slot.prev2_gen.store(old_prev_gen, Ordering::Relaxed);
                     slot.prev2_pub_mono_ns.store(
                         slot.prev_pub_mono_ns.load(Ordering::Relaxed),
@@ -2439,6 +2707,28 @@ fn commit_weight_hist_staged_locked(published_gen: u64, pub_mono_ns: u64) {
                     let old_evicted_max = slot.evicted_max_gen.load(Ordering::Relaxed);
                     let old_prev_gen = slot.prev_evicted_gen.load(Ordering::Relaxed);
                     if old_prev_gen != 0 {
+                        let old_prev2_gen = slot.prev2_evicted_gen.load(Ordering::Relaxed);
+                        if old_prev2_gen != 0 {
+                            if crate::sched_policy::unresolved_weight_pending_count() > 0 {
+                                let cid = slot.cgroup_id.load(Ordering::Relaxed);
+                                let old_prev2_scale =
+                                    slot.prev2_evicted_scale.load(Ordering::Relaxed);
+                                let old_prev2_mono =
+                                    slot.prev2_evicted_pub_mono_ns.load(Ordering::Relaxed);
+                                let old_prev2_valid =
+                                    slot.prev2_evicted_pub_mono_valid.load(Ordering::Relaxed);
+                                let mut arch = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
+                                arch.push(ArchivedWeightTransition {
+                                    cgroup_id: cid,
+                                    gen: old_prev2_gen,
+                                    pub_mono_ns: old_prev2_mono,
+                                    new_scale: old_prev2_scale,
+                                    pub_mono_valid: old_prev2_valid,
+                                });
+                            } else {
+                                note_unarchived_weight_hist_eviction(old_prev2_gen);
+                            }
+                        }
                         slot.prev2_evicted_gen
                             .store(old_prev_gen, Ordering::Relaxed);
                         slot.prev2_evicted_prev_max.store(
@@ -2638,7 +2928,8 @@ pub fn try_collect_weight_transitions_after(
 ///   and `CGROUP_REGISTRY`.
 /// - Prefers validated per-slot committed `pub_mono_ns` (`prefer_slot_mono =
 ///   true`), bypassing `WEIGHT_GEN_PUB_MONO` seqlock contention (`B26-02`).
-/// - Bounded 64-iteration slot-seqlock retry (`A26-3`; all writers run under
+/// - Unbounded deadlock-free slot-seqlock read loop (`max_slot_retries = 0`,
+///   `A27-4`; all `slot.seq` writers execute pure atomic stores under
 ///   `without_irqs_cgroup`).
 pub fn try_collect_weight_transitions_via_registry_after(
     cgroup_id: CgroupId,
@@ -2769,6 +3060,51 @@ fn collect_weight_transitions_from_slot(
                 Err(()) => Err(()),
             }
         };
+        // If committed transitions older than `prev2_evicted` were irreversibly
+        // evicted while unresolved segments were pending (`B-06`), recover them
+        // in ascending generation order from `WEIGHT_HIST_EVICTED_ARCHIVE`
+        // BEFORE appending `prev2_evicted`, `prev_evicted`, and the ring entries.
+        if !complete && crate::sched_policy::unresolved_weight_pending_count() > 0 {
+            let arch_limit = effective_evicted_max.min(up_to_gen);
+            let arch_ok = without_irqs_cgroup(|| {
+                let Some(arch) = WEIGHT_HIST_EVICTED_ARCHIVE.try_lock() else {
+                    return Err(());
+                };
+                if arch.len == 0 {
+                    return Ok(false);
+                }
+                let mut arch_complete = arch.dropped_max_gen <= after_gen
+                    && WEIGHT_HIST_UNARCHIVED_MAX_GEN.load(Ordering::Acquire) <= after_gen;
+                let a_stored = arch.len.min(WEIGHT_EVICTED_ARCHIVE_CAP);
+                let a_oldest = (arch.write_idx + WEIGHT_EVICTED_ARCHIVE_CAP - a_stored)
+                    & (WEIGHT_EVICTED_ARCHIVE_CAP - 1);
+                for offset in 0..a_stored {
+                    let e = arch.entries[(a_oldest + offset) & (WEIGHT_EVICTED_ARCHIVE_CAP - 1)];
+                    if e.cgroup_id != cgroup_id || e.gen <= after_gen || e.gen > arch_limit {
+                        continue;
+                    }
+                    let Some(mono) = resolve_mono(e.gen, e.pub_mono_ns, e.pub_mono_valid)? else {
+                        arch_complete = false;
+                        continue;
+                    };
+                    if count < out.len() {
+                        out[count] = WeightTransition {
+                            gen: e.gen,
+                            pub_mono_ns: mono,
+                            new_scale: e.new_scale as u64,
+                        };
+                        count += 1;
+                    } else {
+                        arch_complete = false;
+                        break;
+                    }
+                }
+                Ok(arch_complete)
+            })?;
+            if arch_ok {
+                complete = true;
+            }
+        }
         if has_prev2 && prev2_evicted_gen > after_gen && prev2_evicted_gen <= up_to_gen {
             match resolve_mono(
                 prev2_evicted_gen,
@@ -2863,8 +3199,62 @@ pub fn weight_transition_scale_at_gen(
     let Some(slot_idx) = lookup_weight_hist_slot_lockfree(cgroup_id)? else {
         return Ok(None);
     };
+    read_weight_transition_scale_from_slot(slot_idx, cgroup_id, target_gen, 4)
+}
+
+/// Registry / direct-slot fallback for [`weight_transition_scale_at_gen`] used
+/// during active commit-stage recovery when `WEIGHT_HIST_INDEX_SEQ` or a
+/// bounded `slot.seq` retry contended (`B-01`). Uses a standard deadlock-free
+/// seqlock loop (`max_slot_retries = 0`) on `slot.seq`.
+pub fn weight_transition_scale_at_gen_via_registry(
+    cgroup_id: CgroupId,
+    target_gen: u64,
+) -> Result<Option<u64>, ()> {
+    if cgroup_id == 0 || target_gen == 0 {
+        return Ok(None);
+    }
+    if WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire) >= target_gen {
+        return Err(());
+    }
+    let slot_idx = if let Some(registry) = CGROUP_REGISTRY.try_read() {
+        let Some(node) = registry.get(&cgroup_id) else {
+            return Ok(None);
+        };
+        let slot_plus_one = node.weight_hist_slot_plus_one.load(Ordering::Acquire) as usize;
+        drop(registry);
+        if slot_plus_one == 0 || slot_plus_one > MAX_CGROUPS {
+            return Ok(None);
+        }
+        slot_plus_one - 1
+    } else {
+        let mut found = None;
+        for (idx, slot) in WEIGHT_HIST_SLOTS.iter().enumerate() {
+            if slot.cgroup_id.load(Ordering::Acquire) == cgroup_id {
+                found = Some(idx);
+                break;
+            }
+        }
+        let Some(idx) = found else {
+            return Ok(None);
+        };
+        idx
+    };
+    read_weight_transition_scale_from_slot(slot_idx, cgroup_id, target_gen, 0)
+}
+
+fn read_weight_transition_scale_from_slot(
+    slot_idx: usize,
+    cgroup_id: CgroupId,
+    target_gen: u64,
+    max_slot_retries: usize,
+) -> Result<Option<u64>, ()> {
     let slot = &WEIGHT_HIST_SLOTS[slot_idx];
-    for _ in 0..4 {
+    let mut attempts = 0usize;
+    loop {
+        if max_slot_retries != 0 && attempts >= max_slot_retries {
+            return Err(());
+        }
+        attempts += 1;
         let s1 = slot.seq.load(Ordering::Acquire);
         if (s1 & 1) != 0 {
             core::hint::spin_loop();
@@ -2913,7 +3303,6 @@ pub fn weight_transition_scale_at_gen(
         }
         return Ok(None);
     }
-    Err(())
 }
 
 /// Lock-free check whether `cgroup_id`'s dedicated slot already carries a
@@ -3944,6 +4333,9 @@ struct CpuQuotaInner {
     throttled_start_ns: u64,
     /// Deduplicates `nr_throttled` to at most one increment per quota period.
     throttled_in_period: bool,
+    /// True while a throttle duration segment is open (`B-08`: distinguishes
+    /// an active throttle starting at `now_ns == 0` from no active throttle).
+    throttled_active: bool,
     /// Number of times this cgroup has been throttled (per-charge counter).
     throttle_events: u64,
     /// Number of completed quota periods observed for `cpu.stat` (`nr_periods`).
@@ -3972,6 +4364,7 @@ impl CpuQuotaInner {
             throttled_until_ns: 0,
             throttled_start_ns: 0,
             throttled_in_period: false,
+            throttled_active: false,
             throttle_events: 0,
             nr_periods: 0,
             nr_throttled: 0,
@@ -3984,7 +4377,7 @@ impl CpuQuotaInner {
 
     #[inline]
     fn finalize_throttle_segment(&mut self, end_ns: u64) {
-        if self.throttled_start_ns != 0 {
+        if self.throttled_active {
             let cap = if self.throttled_until_ns != 0 {
                 end_ns.min(self.throttled_until_ns)
             } else {
@@ -3994,6 +4387,7 @@ impl CpuQuotaInner {
             if delta > 0 {
                 self.throttled_ns = self.throttled_ns.saturating_add(delta);
             }
+            self.throttled_active = false;
             self.throttled_start_ns = 0;
         }
         self.throttled_until_ns = 0;
@@ -4008,6 +4402,7 @@ impl CpuQuotaInner {
             self.period_usage_ns = 0;
             self.throttled_until_ns = 0;
             self.throttled_start_ns = 0;
+            self.throttled_active = false;
             self.throttled_in_period = false;
             return;
         }
@@ -4031,7 +4426,8 @@ impl CpuQuotaInner {
             self.throttled_in_period = true;
             self.nr_throttled = self.nr_throttled.saturating_add(1);
         }
-        if self.throttled_start_ns == 0 {
+        if !self.throttled_active {
+            self.throttled_active = true;
             self.throttled_start_ns = now_ns.max(self.period_start_ns);
         }
     }
@@ -4199,8 +4595,26 @@ impl CpuQuotaState {
                         new_deadline < old_deadline
                     }
                 } else {
-                    self.cached_throttled_until_ns.store(0, Ordering::Release);
-                    false
+                    // Refresh against `new_period_ns` in case shortening the
+                    // period expired the active window, then immediately
+                    // throttle if accumulated usage already exceeds the newly
+                    // lowered quota (`B-04`).
+                    if inner.period_started {
+                        inner.refresh_window_locked(now_ns, new_period_ns);
+                    }
+                    if inner.period_started && inner.period_usage_ns > new_max_ns {
+                        let new_deadline = inner
+                            .period_start_ns
+                            .saturating_add(new_period_ns)
+                            .max(now_ns.saturating_add(1));
+                        inner.record_throttle_locked(now_ns, new_deadline);
+                        self.cached_throttled_until_ns
+                            .store(new_deadline, Ordering::Release);
+                        true
+                    } else {
+                        self.cached_throttled_until_ns.store(0, Ordering::Release);
+                        false
+                    }
                 }
             }
         })
@@ -4334,7 +4748,7 @@ impl CpuQuotaState {
                 periods = periods.saturating_add(1);
             }
             let mut throttled_ns = inner.throttled_ns;
-            if inner.throttled_start_ns != 0 && inner.throttled_until_ns != 0 {
+            if inner.throttled_active && inner.throttled_until_ns != 0 {
                 let end = now_ns.min(inner.throttled_until_ns);
                 throttled_ns =
                     throttled_ns.saturating_add(end.saturating_sub(inner.throttled_start_ns));
@@ -9005,6 +9419,55 @@ pub fn try_effective_committed_cpu_weight_scale(cgroup_id: CgroupId) -> Option<(
 
 pub fn try_effective_cpu_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
     try_effective_committed_cpu_weight_scale(cgroup_id).map(|(scale, _)| scale)
+}
+
+/// Process-context blocking hierarchical cgroup v2 `cpu.weight` scale lookup
+/// returning `(committed_scale, committed_gen)` that NEVER observes uncommitted
+/// weights even while another publication is in flight (`B-03`). Safe to call
+/// from `sys_cgroup_attach` (`CGROUP_REGISTRY.read()` is already acquired inside
+/// `migrate_task`) so migrated tasks always start with an exact destination
+/// baseline rather than neutral scale 100.
+pub fn effective_committed_cpu_weight_scale_blocking(cgroup_id: CgroupId) -> Option<(u64, u64)> {
+    if cgroup_id == 0 {
+        return Some((100, CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire)));
+    }
+    let registry = CGROUP_REGISTRY.read();
+    for _ in 0..8 {
+        let seq1 = CGROUP_WEIGHT_PUB_SEQ.load(Ordering::Acquire);
+        let com1 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+        let pub1 = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
+        let done1 = CGROUP_WEIGHT_PHASE2_DONE_GEN.load(Ordering::Acquire);
+        let pub_root = PUBLISHING_ROOT_CGROUP_ID.load(Ordering::Acquire);
+        let prev_w = PUBLISHING_ROOT_PREV_WEIGHT.load(Ordering::Acquire);
+        let override_node = (pub_root != 0 && pub1 != com1).then_some((pub_root, prev_w));
+        let scale = compute_effective_cpu_weight_scale_from_registry_override(
+            &registry,
+            cgroup_id,
+            override_node,
+        )?;
+        let cache_mono = if pub1 == com1 && done1 >= com1 {
+            registry.get(&cgroup_id).map_or(u64::MAX, |n| {
+                n.last_weight_pub_mono_ns.load(Ordering::Acquire)
+            })
+        } else {
+            u64::MAX
+        };
+        core::sync::atomic::fence(Ordering::Acquire);
+        let com2 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+        let pub2 = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
+        let pub_root2 = PUBLISHING_ROOT_CGROUP_ID.load(Ordering::Acquire);
+        let seq2 = CGROUP_WEIGHT_PUB_SEQ.load(Ordering::Acquire);
+        if com1 == com2 && pub1 == pub2 && pub_root == pub_root2 && seq1 == seq2 {
+            drop(registry);
+            if pub1 == com1 {
+                populate_weight_scale_cache(cgroup_id, com1, seq1, scale, cache_mono);
+            }
+            return Some((scale, com1));
+        }
+        core::hint::spin_loop();
+    }
+    drop(registry);
+    latest_published_weight_scale_and_gen(cgroup_id)
 }
 
 /// Process-context blocking hierarchical cgroup v2 `cpu.weight` scale lookup
@@ -17547,6 +18010,57 @@ mod cgroup_kill_race_tests {
                 verified_ring_restore,
                 "B11-05 256-entry ring collision rollback regression must execute"
             );
+        }
+
+        // B-04 & B-08:
+        // (1) Lowering an active quota below accumulated usage while previously
+        //     eligible MUST immediately throttle and return `true` to trigger
+        //     CPU rescheduling (`B-04`).
+        // (2) Exceeding quota at `now_ns == 0` MUST preserve `throttled_ns`
+        //     both mid-period (snapshot) and after finalization (`B-08`).
+        {
+            let q = CpuQuotaState::new();
+            let now_ns = crate::get_ticks().saturating_mul(1_000_000);
+            assert!(!q.apply_limit(40_000, 100_000));
+            let res = q.charge_blocking_debt(30_000_000, now_ns);
+            assert_eq!(res, 0);
+            assert!(q.try_check_throttled(now_ns).is_none());
+            // Lower quota from 40ms to 20ms while 30ms already consumed:
+            assert!(
+                q.apply_limit(20_000, 100_000),
+                "lowering active quota below accumulated usage must immediately trigger throttle kick (B-04)"
+            );
+            let until = q.try_check_throttled(now_ns).expect(
+                "cgroup must be immediately throttled after lowering quota below usage (B-04)",
+            );
+            assert!(until > now_ns);
+            let (_, nr_throttled, _) = q.snapshot_stats();
+            assert_eq!(nr_throttled, 1);
+
+            // B-08: throttle beginning at timestamp zero preserves duration statistics.
+            let q0 = CpuQuotaState::new();
+            {
+                let mut inner = q0.inner.lock();
+                inner.configured_max_ns = Some(10_000_000);
+                inner.configured_period_ns = 100_000_000;
+                q0.has_finite_limit.store(true, Ordering::Release);
+                let until0 = q0.charge_under_guard(&mut inner, 15_000_000, 0, false);
+                assert_eq!(until0, 100_000_000);
+                assert!(inner.throttled_active);
+                assert_eq!(inner.throttled_start_ns, 0);
+                // Mid-period snapshot at t = 50ms:
+                let mid_delta = 50_000_000u64
+                    .min(inner.throttled_until_ns)
+                    .saturating_sub(inner.throttled_start_ns);
+                assert_eq!(mid_delta, 50_000_000);
+                // Finalize at t = 100ms:
+                inner.finalize_throttle_segment(100_000_000);
+                assert!(!inner.throttled_active);
+                assert_eq!(
+                    inner.throttled_ns, 100_000_000,
+                    "throttle starting at timestamp 0 must record full 100ms throttled_ns (B-08)"
+                );
+            }
         }
 
         reset_throttle_trackers_for_test();
