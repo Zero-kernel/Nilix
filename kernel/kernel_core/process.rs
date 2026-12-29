@@ -9396,6 +9396,53 @@ impl DeferredDequeueEpoch {
     }
 }
 
+/// Compact tail O(1) dual commit/abort accumulator (`A46-01 / B46-03 / C46-M1`)
+/// used ONLY when `pending_commit_*` is held by an older finished publication
+/// alongside a full non-compactable inline FIFO under 100% overflow exhaustion.
+/// Always chronologically strictly AFTER `unresolved_segs`, overflow, hosted
+/// spill, and `pending_commit_*`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TailPendingCommit {
+    pub gen: u64,
+    pub seq: u64,
+    pub cgid: u64,
+    pub pub_mono_ns: u64,
+    pub max_end_ns: u64,
+    pub placed_commit_vdelta_ns: u64,
+    pub placed_abort_vdelta_ns: u64,
+    pub unplaced_phys_ns: u64,
+    pub unplaced_commit_vdelta_ns: u64,
+    pub unplaced_abort_vdelta_ns: u64,
+    pub prior_cgid: u64,
+    pub prior_gen: u64,
+    pub post_scale: u16,
+    pub prior_scale: u16,
+    pub epoch: u16,
+}
+
+impl TailPendingCommit {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            gen: 0,
+            seq: 0,
+            cgid: 0,
+            pub_mono_ns: 0,
+            max_end_ns: 0,
+            placed_commit_vdelta_ns: 0,
+            placed_abort_vdelta_ns: 0,
+            unplaced_phys_ns: 0,
+            unplaced_commit_vdelta_ns: 0,
+            unplaced_abort_vdelta_ns: 0,
+            prior_cgid: 0,
+            prior_gen: 0,
+            post_scale: 0,
+            prior_scale: 0,
+            epoch: 0,
+        }
+    }
+}
+
 /// Out-of-line exact-execution accounting extension stored in a `.bss` table
 /// (`EXEC_ACCT_SLOTS`) indexed by a 2-byte `ExecAcctSlot(u16)` on `Process`.
 ///
@@ -9546,6 +9593,10 @@ pub struct ExecAcctExt {
     pub pending_prior_cgid: u64,
     pub pending_prior_gen: u64,
     pub pending_prior_scale: u64,
+    /// Tail O(1) active-stage dual commit/abort accumulator when `pending_commit_*`
+    /// is occupied by an older finished publication alongside a full non-compactable
+    /// inline FIFO under 100% overflow exhaustion (`A46-01 / B46-03 / C46-M1`).
+    pub tail_pending: TailPendingCommit,
     /// Chronological deferred dequeue-time peer & early-placement snapshots
     /// (`B-02 / A-05 / A-06 / A30-04..06 / B30-07..09 / C30-M3`).
     pub deferred_lag_epochs: [DeferredDequeueEpoch; MAX_DEFERRED_LAG_EPOCHS],
@@ -9637,6 +9688,7 @@ impl ExecAcctExt {
             pending_prior_cgid: 0,
             pending_prior_gen: 0,
             pending_prior_scale: 0,
+            tail_pending: TailPendingCommit::zeroed(),
             deferred_lag_epochs: [DeferredDequeueEpoch::zeroed(); MAX_DEFERRED_LAG_EPOCHS],
             deferred_lag_len: 0,
             deferred_epoch_overflow_head: 0,
@@ -9668,17 +9720,26 @@ impl ExecAcctExt {
     }
 
     #[inline]
-    pub const fn has_unresolved_weight_work(&self) -> bool {
+    pub const fn has_hosted_spill(&self) -> bool {
         #[cfg(any(test, feature = "host_harness"))]
-        let has_spill = self.hosted_spill_nonempty;
+        {
+            self.hosted_spill_nonempty
+        }
         #[cfg(not(any(test, feature = "host_harness")))]
-        let has_spill = false;
+        {
+            false
+        }
+    }
+
+    #[inline]
+    pub const fn has_unresolved_weight_work(&self) -> bool {
         self.unresolved_weight_len > 0
             || self.unresolved_overflow_head != 0
             || self.pending_commit_gen != 0
+            || self.tail_pending.gen != 0
             || self.deferred_pending_commit_count > 0
             || self.dual_carry_gen != 0
-            || has_spill
+            || self.has_hosted_spill()
     }
 
     #[inline]
@@ -14747,7 +14808,9 @@ impl Process {
     /// publication can never overwrite a newer scale (A6-MAJOR-01 / B6-03 / C6-M3).
     #[inline]
     pub fn apply_eevdf_weight_scale_if_newer(&mut self, cg_scale: u64, weight_gen: u64) {
-        if weight_gen != 0 && self.exec_ext().weight_gen >= weight_gen {
+        if weight_gen != 0
+            && crate::cgroup::weight_gen_is_newer_or_eq(self.exec_ext().weight_gen, weight_gen)
+        {
             return;
         }
         self.apply_eevdf_weight_scale(cg_scale, weight_gen);
