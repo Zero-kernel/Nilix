@@ -185,6 +185,17 @@ pub const PTE_UFFD_WP: PageTableFlags = PageTableFlags::BIT_52;
 /// Uses bit 53 (distinct from `BIT_9` CoW, `BIT_10` CoW-RO, and `BIT_52` UFFD-WP).
 pub const PTE_SWAP_WP: PageTableFlags = PageTableFlags::BIT_53;
 
+/// A temporary mremap slot. Nonpresent, zero address, no swap signature.
+/// Only visible in a PENDING_MAP VMA while the source is PENDING_UNMAP.
+const MOVE_RESERVATION: u64 = 1 << 54;
+const _: () =
+    assert!(MOVE_RESERVATION & (PTE_ADDR_MASK | 1) == 0 && !is_swap_pte(MOVE_RESERVATION));
+
+fn movable_user_leaf(raw: u64) -> bool {
+    let flags = PageTableFlags::from_bits_truncate(raw);
+    flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) || is_swap_pte(raw)
+}
+
 /// Non-present Swap PTE signature bit (bit 11, with `PRESENT=0` and `USER=0`).
 ///
 /// Layout of a 64-bit Swap PTE:
@@ -2146,7 +2157,8 @@ impl PageTableManager {
                         && actual_flags.contains(PageTableFlags::USER_ACCESSIBLE)
                     {
                         let va = span.va_start + (offset as u64) * 4096;
-                        let _ = crate::rmap::rmap_remove(actual_phys, self.root_phys, va as usize);
+                        let _ =
+                            crate::rmap::rmap_remove_pte(actual_phys, self.root_phys, va as usize);
                     }
                     cleared += 1;
                     if actual_phys == expected {
@@ -2233,6 +2245,53 @@ impl PageTableManager {
         })
     }
 
+    /// Atomically set `PageTableFlags::DIRTY` on an already-present 4 KiB or
+    /// 2 MiB user leaf covering `page_va` after writing to its physical frame
+    /// through the kernel direct map (preserving `msync`/unmap writeback
+    /// dirty-tracking without disturbing hardware `ACCESSED` updates).
+    pub fn mark_present_leaf_dirty(&mut self, page_va: VirtAddr) -> bool {
+        let addr = page_va.as_u64();
+        if addr >= USER_HALF_END {
+            return false;
+        }
+        let phys_offset = self.mapper.phys_offset().as_u64();
+        let mut table = self.mapper.level_4_table_mut();
+        for (level, index) in [
+            (4u8, page_va.p4_index()),
+            (3u8, page_va.p3_index()),
+            (2u8, page_va.p2_index()),
+        ] {
+            let entry = &mut table[index];
+            let flags = entry.flags();
+            if !flags.contains(PageTableFlags::PRESENT) {
+                return false;
+            }
+            if flags.contains(PageTableFlags::HUGE_PAGE) {
+                if level == 2 && flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                    let slot = unsafe { &*(entry as *mut PageTableEntry).cast::<AtomicU64>() };
+                    slot.fetch_or(PageTableFlags::DIRTY.bits(), Ordering::Release);
+                    return true;
+                }
+                return false;
+            }
+            if !page_table_frame_address_valid(entry.addr().as_u64()) {
+                return false;
+            }
+            // SAFETY: AS PT lock protects this present, offset-mapped table.
+            table = unsafe {
+                &mut *(phys_offset.wrapping_add(entry.addr().as_u64()) as *mut PageTable)
+            };
+        }
+        let entry = &mut table[page_va.p1_index()];
+        let flags = entry.flags();
+        if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+            return false;
+        }
+        let slot = unsafe { &*(entry as *mut PageTableEntry).cast::<AtomicU64>() };
+        slot.fetch_or(PageTableFlags::DIRTY.bits(), Ordering::Release);
+        true
+    }
+
     /// Return whether the exact 4 KiB leaf slot is structurally unused.
     ///
     /// Unlike `translate_addr`, this treats a non-present PTE that still
@@ -2294,7 +2353,13 @@ impl PageTableManager {
     /// Translate one exact 4 KiB page. Huge-parent mappings are rejected.
     #[inline]
     pub fn translate_page_4k(&self, page: Page<Size4KiB>) -> Option<PhysFrame<Size4KiB>> {
-        self.mapper.translate_page(page).ok()
+        let frame = self.mapper.translate_page(page).ok()?;
+        if frame.start_address().as_u64() == 0
+            && self.read_raw_user_pte(page.start_address()) == Some(MOVE_RESERVATION)
+        {
+            return None;
+        }
+        Some(frame)
     }
 
     pub fn map_page(
@@ -3011,7 +3076,7 @@ impl PageTableManager {
                     {
                         let base_phys = pde.addr().as_u64() & !0x1f_ffff;
                         pde.set_unused();
-                        let _ = crate::rmap::rmap_remove_huge_2m(
+                        let _ = crate::rmap::rmap_remove_pte_huge_2m(
                             base_phys,
                             self.root_phys,
                             cur_v as usize,
@@ -3042,7 +3107,7 @@ impl PageTableManager {
                                 let frame = PhysFrame::containing_address(pte.addr());
                                 pte.set_unused();
                                 let va = cur_v + (offset as u64) * 4096;
-                                let _ = crate::rmap::rmap_remove(
+                                let _ = crate::rmap::rmap_remove_pte(
                                     frame.start_address().as_u64(),
                                     self.root_phys,
                                     va as usize,
@@ -3061,7 +3126,7 @@ impl PageTableManager {
                                         let frame = PhysFrame::containing_address(phys);
                                         pte.set_unused();
                                         let va = cur_v + (offset as u64) * 4096;
-                                        let _ = crate::rmap::rmap_remove(
+                                        let _ = crate::rmap::rmap_remove_pte(
                                             phys.as_u64(),
                                             self.root_phys,
                                             va as usize,
@@ -3084,6 +3149,14 @@ impl PageTableManager {
     /// non-present entries such as Swap PTEs. Returns `None` if an intermediate
     /// table is absent or maps a 2 MiB / 1 GiB huge page.
     pub fn read_raw_user_pte(&self, addr: VirtAddr) -> Option<u64> {
+        let slot = self.user_pte_slot(addr)?;
+        // SAFETY: a checked user PT under the caller's page-table lock.
+        Some(unsafe { core::ptr::read_volatile(slot) })
+    }
+
+    // Derive the pointer from the direct map, never from a shared leaf
+    // reference. It is valid only while this page-table lock remains held.
+    fn user_pte_slot(&self, addr: VirtAddr) -> Option<*mut u64> {
         let addr_u = addr.as_u64();
         if addr_u >= USER_HALF_END {
             return None;
@@ -3117,9 +3190,107 @@ impl PageTableManager {
         {
             return None;
         }
-        let pt = unsafe { &*(phys_offset.wrapping_add(pde.addr().as_u64()) as *const PageTable) };
-        let pte = &pt[addr.p1_index()];
-        Some(unsafe { *(pte as *const PageTableEntry as *const u64) })
+        let pt = phys_offset.wrapping_add(pde.addr().as_u64()) as *mut u64;
+        Some(pt.wrapping_add(usize::from(addr.p1_index())))
+    }
+
+    /// Reserve an empty leaf without granting access or acquiring a second
+    /// frame / swap reference. The nonzero slot keeps its parents live even
+    /// when a sibling prunes the last mapping next to the destination.
+    ///
+    /// # Safety
+    /// Hold the AS page-table lock. The caller owns disjoint transient VMAs
+    /// through commit or cancellation and supplies preallocated table frames.
+    pub unsafe fn reserve_user_move_no_flush<A: FrameAllocator<Size4KiB>>(
+        &mut self,
+        src: VirtAddr,
+        dst: VirtAddr,
+        lazy: bool,
+        tables: &mut A,
+    ) -> Result<(), MapError> {
+        let raw = self.read_raw_user_pte(src).ok_or(MapError::InvalidRange)?;
+        if raw == 0 && lazy {
+            return Ok(());
+        }
+        if !movable_user_leaf(raw) {
+            return Err(MapError::InvalidRange);
+        }
+        if self.read_raw_user_pte(dst).is_some_and(|p| p != 0) {
+            return Err(MapError::PageAlreadyMapped);
+        }
+        self.write_raw_user_pte_alloc_no_flush(dst, MOVE_RESERVATION, tables)
+    }
+
+    /// Undo only our own nonpresent reservation. No positive translation
+    /// or reverse mapping ever existed for it.
+    ///
+    /// # Safety
+    /// Caller holds the AS page-table lock and owns the pending destination.
+    pub unsafe fn cancel_user_move_no_flush(&mut self, dst: VirtAddr) -> bool {
+        self.assert_domain_allows_mutation(Page::containing_address(dst));
+        let Some(slot) = self.user_pte_slot(dst) else {
+            return false;
+        };
+        if core::ptr::read_volatile(slot) != MOVE_RESERVATION {
+            return false;
+        }
+        core::ptr::write_volatile(slot, 0);
+        true
+    }
+
+    /// Commit one reserved slot. A hole has no marker and needs no work.
+    /// COW can replace a present source between the two passes, so transfer
+    /// its *current* value under this lock. A swap slot changes owners without
+    /// ever incrementing or dropping its reference.
+    ///
+    /// # Safety
+    /// Both VMAs remain claimed as in `reserve_user_move_no_flush`. No
+    /// structural edits can remove or create source leaves in that interval.
+    /// Hold the AS page-table lock through the source TLB shootdown.
+    pub unsafe fn commit_user_move_no_flush(
+        &mut self,
+        src: VirtAddr,
+        dst: VirtAddr,
+        writable: bool,
+    ) -> bool {
+        self.assert_domain_allows_mutation(Page::containing_address(src));
+        self.assert_domain_allows_mutation(Page::containing_address(dst));
+        let Some(to) = self.user_pte_slot(dst) else {
+            return false;
+        };
+        if core::ptr::read_volatile(to) != MOVE_RESERVATION {
+            return false;
+        }
+        // A live source PTE and its marker each pin their entire table path.
+        // Neither pointer survives this lock, including for a shared edge PT.
+        let from = self.user_pte_slot(src).expect("claimed mremap source PT");
+        // Only hardware A/D updates can race this transfer. Check the
+        // current value before clearing the slot, retaining those updates.
+        let mut raw = AtomicU64::from_ptr(from)
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pte| {
+                movable_user_leaf(pte).then_some(0)
+            })
+            .expect("claimed mremap source leaf");
+        if !is_swap_pte(raw) {
+            // The destination does not inherit the UFFD registration. Never
+            // undo a concurrent COW, read-only COW or swap write barrier.
+            if raw & PTE_UFFD_WP.bits() != 0 {
+                raw &= !PTE_UFFD_WP.bits();
+                let protected = PageTableFlags::BIT_9 | PageTableFlags::BIT_10 | PTE_SWAP_WP;
+                if writable && raw & protected.bits() == 0 {
+                    raw |= PageTableFlags::WRITABLE.bits();
+                }
+            }
+            let phys = raw & PTE_ADDR_MASK;
+            let root = self.root_phys;
+            let va = src.as_u64() as usize;
+            let kind = crate::rmap::rmap_lookup_flags(phys, root, va)
+                .unwrap_or(crate::rmap::RMAP_FLAG_ANON);
+            let _ = crate::rmap::rmap_remove_pte(phys, root, va);
+            let _ = crate::rmap::rmap_add(phys, root, dst.as_u64() as usize, kind);
+        }
+        core::ptr::write_volatile(to, raw);
+        true
     }
 
     /// Overwrite an existing user-half 4 KiB leaf PTE with a raw 64-bit value
@@ -3178,7 +3349,7 @@ impl PageTableManager {
                 && !is_swap_pte(old_raw)
                 && old_phys != 0)
         {
-            let _ = crate::rmap::rmap_remove(old_phys, self.root_phys, addr_u as usize);
+            let _ = crate::rmap::rmap_remove_pte(old_phys, self.root_phys, addr_u as usize);
         }
         let new_flags = PageTableFlags::from_bits_truncate(raw);
         let new_phys = raw & 0x000f_ffff_ffff_f000;
@@ -3305,7 +3476,7 @@ impl PageTableManager {
                 && !is_swap_pte(old_raw)
                 && old_phys != 0)
         {
-            let _ = crate::rmap::rmap_remove(old_phys, self.root_phys, addr_u as usize);
+            let _ = crate::rmap::rmap_remove_pte(old_phys, self.root_phys, addr_u as usize);
         }
         let new_flags = PageTableFlags::from_bits_truncate(raw);
         let new_phys = raw & 0x000f_ffff_ffff_f000;
@@ -3826,6 +3997,13 @@ impl PageTableManager {
         // Atomically replace the single 2 MiB rmap entry with 512 4 KiB entries
         // under `split_state` protection (preserving backing classification) and
         // notify `hugetlb` that this span was split into order-0 pages.
+        //
+        // All current user 2 MiB PDEs installed via `map_user_huge_2m_no_flush`
+        // are anonymous, so defaulting to `RMAP_FLAG_ANON` on an uncached lookup
+        // miss preserves anonymous classification; if a mixed uncached 2 MiB file
+        // alias ever coexists (`META_FLAG_UNTRACKED_FILE_2M`), `rmap_split_huge_2m`
+        // conservatively suppresses the inferred 2 MiB anonymous debit. Any future
+        // file-backed huge PDE path should pass authoritative VMA backing here.
         let va_2m = (addr_u & !0x1f_ffff) as usize;
         let sub_rflags = crate::rmap::rmap_lookup_flags(base_phys, self.root_phys, va_2m)
             .unwrap_or(crate::rmap::RMAP_FLAG_ANON)
@@ -3923,6 +4101,8 @@ impl PageTableManager {
         let pde_atomic = unsafe { &*(pde as *mut PageTableEntry as *const AtomicU64) };
         pde_atomic.store(new_pde_raw, Ordering::Release);
 
+        // Same anonymous-only huge-PDE invariant and `META_FLAG_UNTRACKED_FILE_2M`
+        // conservative split safeguard as `split_user_2m_to_4k_no_flush`.
         let va_2m = (addr_u & !0x1f_ffff) as usize;
         let sub_rflags = crate::rmap::rmap_lookup_flags(base_phys, self.root_phys, va_2m)
             .unwrap_or(crate::rmap::RMAP_FLAG_ANON)
@@ -4134,7 +4314,7 @@ impl PageTableManager {
         // the single 2 MiB anonymous huge-page entry.
         let va_2m = addr_u as usize;
         for (i, &old_phys) in expected_4k_phys.iter().enumerate() {
-            let _ = crate::rmap::rmap_remove(old_phys, self.root_phys, va_2m + i * 4096);
+            let _ = crate::rmap::rmap_remove_pte(old_phys, self.root_phys, va_2m + i * 4096);
         }
         let _ = crate::rmap::rmap_add(
             phys_u,
@@ -4263,7 +4443,7 @@ impl PageTableManager {
                         had_huge = true;
                         let base_phys = pde.addr().as_u64() & !0x1f_ffff;
                         pde.set_unused();
-                        let _ = crate::rmap::rmap_remove_huge_2m(
+                        let _ = crate::rmap::rmap_remove_pte_huge_2m(
                             base_phys,
                             self.root_phys,
                             cur_v as usize,
@@ -4294,7 +4474,7 @@ impl PageTableManager {
                                 let frame = PhysFrame::containing_address(pte.addr());
                                 pte.set_unused();
                                 let va = cur_v + (offset as u64) * 4096;
-                                let _ = crate::rmap::rmap_remove(
+                                let _ = crate::rmap::rmap_remove_pte(
                                     frame.start_address().as_u64(),
                                     self.root_phys,
                                     va as usize,
@@ -4313,7 +4493,7 @@ impl PageTableManager {
                                         let frame = PhysFrame::containing_address(phys);
                                         pte.set_unused();
                                         let va = cur_v + (offset as u64) * 4096;
-                                        let _ = crate::rmap::rmap_remove(
+                                        let _ = crate::rmap::rmap_remove_pte(
                                             phys.as_u64(),
                                             self.root_phys,
                                             va as usize,
@@ -4378,7 +4558,7 @@ impl PageTableManager {
         )?;
         if addr.as_u64() < USER_HALF_END && expected_frame != new_frame {
             let va = addr.as_u64() as usize;
-            let _ = crate::rmap::rmap_remove(
+            let _ = crate::rmap::rmap_remove_pte(
                 expected_frame.start_address().as_u64(),
                 self.root_phys,
                 va,
@@ -4415,7 +4595,7 @@ impl PageTableManager {
         flush.ignore();
         crate::tlb_shootdown::flush_page_local(page.start_address());
         if page.start_address().as_u64() < USER_HALF_END {
-            let _ = crate::rmap::rmap_remove(
+            let _ = crate::rmap::rmap_remove_pte(
                 frame.start_address().as_u64(),
                 self.root_phys,
                 page.start_address().as_u64() as usize,
@@ -4508,7 +4688,8 @@ impl PageTableManager {
         let frame = PhysFrame::containing_address(phys);
         pte.set_unused();
         if addr.as_u64() < USER_HALF_END {
-            let _ = crate::rmap::rmap_remove(phys.as_u64(), self.root_phys, addr.as_u64() as usize);
+            let _ =
+                crate::rmap::rmap_remove_pte(phys.as_u64(), self.root_phys, addr.as_u64() as usize);
         }
         Some(frame)
     }
@@ -4826,7 +5007,7 @@ impl PageTableManager {
         };
 
         if let Some(frame) = removed_leaf {
-            let _ = crate::rmap::rmap_remove(
+            let _ = crate::rmap::rmap_remove_pte(
                 frame.start_address().as_u64(),
                 self.root_phys,
                 start_u as usize,
@@ -4932,7 +5113,7 @@ impl PageTableManager {
             }
         };
         if let Some(frame) = removed {
-            let _ = crate::rmap::rmap_remove(
+            let _ = crate::rmap::rmap_remove_pte(
                 frame.start_address().as_u64(),
                 self.root_phys,
                 start_u as usize,
@@ -5235,12 +5416,7 @@ impl PageTableManager {
     }
 
     pub fn translate_addr(&self, addr: VirtAddr) -> Option<PhysAddr> {
-        use x86_64::structures::paging::mapper::TranslateResult;
-
-        match self.mapper.translate(addr) {
-            TranslateResult::Mapped { frame, offset, .. } => Some(frame.start_address() + offset),
-            TranslateResult::NotMapped | TranslateResult::InvalidFrameAddress(_) => None,
-        }
+        self.translate_with_flags(addr).map(|(phys, _)| phys)
     }
 
     /// 转换虚拟地址到物理地址并返回页表标志
@@ -5248,6 +5424,13 @@ impl PageTableManager {
         use x86_64::structures::paging::mapper::TranslateResult;
 
         match self.mapper.translate(addr) {
+            // The mapper treats any nonzero final slot as mapped. A
+            // reservation is never a translation to physical page zero.
+            TranslateResult::Mapped { frame, flags, .. }
+                if flags.bits() == MOVE_RESERVATION && frame.start_address().as_u64() == 0 =>
+            {
+                None
+            }
             TranslateResult::Mapped {
                 frame,
                 offset,
@@ -5841,6 +6024,16 @@ impl PresentLeafMut<'_> {
         self.entry.flags()
     }
 
+    /// Publish a store made through the kernel mapping of this user page.
+    /// Only set D: hardware may have set A since the walk read the flags.
+    /// The caller holds the address-space PT lock throughout the copy.
+    #[inline]
+    pub fn mark_dirty(self) {
+        // Same repr(transparent) and alignment contract as replace_present_leaf.
+        let slot = unsafe { &*(self.entry as *mut PageTableEntry).cast::<AtomicU64>() };
+        slot.fetch_or(PageTableFlags::DIRTY.bits(), Ordering::Release);
+    }
+
     #[inline]
     pub fn replace(
         self,
@@ -5851,7 +6044,7 @@ impl PresentLeafMut<'_> {
         replace_present_leaf(self.entry, expected_frame, new_frame, flags)?;
         if self.virt_addr < USER_HALF_END && expected_frame != new_frame {
             let va = self.virt_addr as usize;
-            let _ = crate::rmap::rmap_remove(
+            let _ = crate::rmap::rmap_remove_pte(
                 expected_frame.start_address().as_u64(),
                 self.root_phys,
                 va,
@@ -6697,6 +6890,28 @@ mod cow_replace_tests {
     }
 
     #[test]
+    fn direct_map_store_publishes_only_dirty_on_the_existing_user_leaf() {
+        let mut entry = PageTableEntry::new();
+        let original = PageTableFlags::PRESENT
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::ACCESSED
+            | PageTableFlags::BIT_10;
+        entry.set_frame(frame(0x3000), original);
+        for _ in 0..2 {
+            PresentLeafMut {
+                entry: &mut entry,
+                root_phys: 0x1000,
+                virt_addr: 0x2000,
+            }
+            .mark_dirty();
+            assert_eq!(entry.frame().unwrap(), frame(0x3000));
+            assert_eq!(entry.flags(), original | PageTableFlags::DIRTY);
+        }
+    }
+
+    #[test]
     fn replacement_errors_leave_the_old_leaf_untouched() {
         let flags =
             PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::BIT_9;
@@ -7455,6 +7670,60 @@ unsafe fn split_1g_entry(
 }
 
 #[cfg(target_os = "none")]
+unsafe fn ensure_pte_level_on_root_no_flush(
+    root_phys: u64,
+    page: Page<Size4KiB>,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    mutated: &mut bool,
+) -> Result<(), MapError> {
+    let phys_offset = get_phys_offset();
+    let pml4 = table_at(root_phys);
+
+    let pml4e = &mut pml4[page.p4_index()];
+    if pml4e.is_unused() {
+        return Err(MapError::ParentEntryHugePage);
+    }
+
+    let pdpt = &mut *(phys_offset + pml4e.addr().as_u64()).as_mut_ptr::<PageTable>();
+    let pdpte = &mut pdpt[page.p3_index()];
+    if pdpte.flags().contains(PageTableFlags::HUGE_PAGE) {
+        split_1g_entry(pdpte, frame_allocator)?;
+        *mutated = true;
+    }
+    if pdpte.is_unused() {
+        let pd_frame = frame_allocator
+            .allocate_frame()
+            .ok_or(MapError::FrameAllocationFailed)?;
+        let pd_virt = phys_offset + pd_frame.start_address().as_u64();
+        core::ptr::write_bytes(pd_virt.as_mut_ptr::<u8>(), 0, 4096);
+        pdpte.set_addr(
+            pd_frame.start_address(),
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+        );
+        *mutated = true;
+    }
+
+    let pd = &mut *(phys_offset + pdpte.addr().as_u64()).as_mut_ptr::<PageTable>();
+    let pde = &mut pd[page.p2_index()];
+    if pde.flags().contains(PageTableFlags::HUGE_PAGE) {
+        split_2m_entry(pde, frame_allocator)?;
+        *mutated = true;
+    } else if pde.is_unused() {
+        let pt_frame = frame_allocator
+            .allocate_frame()
+            .ok_or(MapError::FrameAllocationFailed)?;
+        let pt_virt = phys_offset + pt_frame.start_address().as_u64();
+        core::ptr::write_bytes(pt_virt.as_mut_ptr::<u8>(), 0, 4096);
+        pde.set_addr(
+            pt_frame.start_address(),
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+        );
+        *mutated = true;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "none")]
 unsafe fn ensure_pte_level_on_root(
     root_phys: u64,
     page: Page<Size4KiB>,
@@ -7607,160 +7876,480 @@ unsafe fn is_va_mapped_present_on_root(root_phys: u64, va: VirtAddr) -> bool {
     pte.flags().contains(PageTableFlags::PRESENT)
 }
 
-/// Alias bitmask returned by [`unmap_direct_map_page`] for symmetric teardown in
-/// [`remap_direct_map_page`].
+/// Alias bitmask returned by [`unmap_direct_map_page`] / [`unmap_direct_map_pages`]
+/// for symmetric teardown in [`remap_direct_map_page`] / [`remap_direct_map_pages`].
 pub const SECRET_ALIAS_LOW: u8 = 1 << 0;
 pub const SECRET_ALIAS_BOOT_ID: u8 = 1 << 1;
 
-/// Unmap a single 4 KiB physical page from the kernel direct map, the `< 1 GiB`
-/// `KERNEL_VIRT_BASE` linear alias if present, and the `< 4 GiB` `boot_pml4[0]`
-/// read-only identity map if present, splitting any 1 GiB / 2 MiB huge pages as
-/// needed and broadcasting a global TLB shootdown.
+/// Chunk size (pages) used when batching `memfd_secret(447)` direct-map unmap/remap
+/// transactions so a 64 MiB region performs ~128 shootdowns instead of 16,384.
+pub const SECRETMEM_DIRECT_MAP_CHUNK_PAGES: usize = 128;
+
+/// Monotonic counter of batched direct-map global TLB flushes issued by
+/// [`unmap_direct_map_pages`] and [`remap_direct_map_pages`].
+static DIRECT_MAP_BATCH_FLUSHES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Read the cumulative count of direct-map batch TLB flushes issued so far.
+#[inline]
+pub fn direct_map_batch_flush_count() -> u64 {
+    DIRECT_MAP_BATCH_FLUSHES.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_os = "none"))]
+static HOSTED_DIRECT_MAP_FAIL_UNMAP_CALL: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(not(target_os = "none"))]
+static HOSTED_DIRECT_MAP_UNMAP_CALLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Test hook (hosted builds only): fail the Nth 1-based `unmap_direct_map_pages`
+/// call (`0` disables fault injection) and reset the hosted call counter.
+#[cfg(not(target_os = "none"))]
+pub fn set_hosted_direct_map_unmap_fail_on_call(call_index_1based: u64) {
+    HOSTED_DIRECT_MAP_UNMAP_CALLS.store(0, Ordering::SeqCst);
+    HOSTED_DIRECT_MAP_FAIL_UNMAP_CALL.store(call_index_1based, Ordering::SeqCst);
+}
+
+#[cfg(any(target_os = "none", test))]
+const BOOT_ID_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Low-level page-table operations executed under `KERNEL_PT_LOCK` during a
+/// batched direct-map unmap/remap transaction. Shared between bare-metal page
+/// tables and hosted regression-test backends so rollback and flush invariants
+/// are verified against the exact production batch state machine.
+#[cfg(any(target_os = "none", test))]
+pub(crate) trait DirectMapBatchOps {
+    fn direct_map_limit(&self) -> u64;
+    fn has_boot_root(&self) -> bool;
+    fn ensure_direct_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError>;
+    fn is_low_alias_present(&self, phys: PhysAddr) -> bool;
+    fn ensure_low_alias_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError>;
+    fn is_boot_id_present(&self, phys: PhysAddr) -> bool;
+    fn ensure_boot_id_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError>;
+    fn unmap_direct_4k(&mut self, phys: PhysAddr) -> Result<(), MapError>;
+    fn unmap_low_alias_4k(&mut self, phys: PhysAddr) -> Result<(), MapError>;
+    fn unmap_boot_id_4k(&mut self, phys: PhysAddr) -> Result<(), MapError>;
+    fn restore_direct_4k(&mut self, phys: PhysAddr) -> Result<(), MapError>;
+    fn restore_low_alias_4k(&mut self, phys: PhysAddr) -> Result<(), MapError>;
+    fn restore_boot_id_4k(&mut self, phys: PhysAddr) -> Result<(), MapError>;
+}
+
+/// Core batched direct-map unmap state machine (lock-held phase).
 ///
-/// Used by `memfd_secret(447)` so secret user pages cannot be accessed via any
-/// kernel linear alias. Returns `Ok(alias_mask)` for symmetric remap on teardown.
-pub fn unmap_direct_map_page(phys: PhysAddr) -> Result<u8, MapError> {
-    let phys_u64 = phys.as_u64();
-    if (phys_u64 & 0xfff) != 0 {
-        return Err(MapError::InvalidRange);
+/// Returns `(result, mutated_pt)` where `mutated_pt == true` iff at least one
+/// huge-page split, page-table allocation, or PTE write occurred; the caller
+/// MUST emit a global TLB shootdown strictly AFTER dropping `KERNEL_PT_LOCK`
+/// whenever `mutated_pt == true` — including on partial-failure rollback.
+#[cfg(any(target_os = "none", test))]
+pub(crate) fn unmap_direct_map_pages_locked<B: DirectMapBatchOps>(
+    ops: &mut B,
+    phys_pages: &[PhysAddr],
+    alias_masks: &mut [u8],
+) -> (Result<(), MapError>, bool) {
+    if phys_pages.len() != alias_masks.len() {
+        return (Err(MapError::InvalidRange), false);
+    }
+    if phys_pages.is_empty() {
+        return (Ok(()), false);
+    }
+    let dm_limit = ops.direct_map_limit();
+    for &phys in phys_pages {
+        let phys_u64 = phys.as_u64();
+        if (phys_u64 & 0xfff) != 0 || phys_u64 >= dm_limit {
+            return (Err(MapError::InvalidRange), false);
+        }
     }
 
-    #[cfg(not(target_os = "none"))]
-    {
-        Ok(0)
+    let has_boot_root = ops.has_boot_root();
+    let mut mutated = false;
+    let mut unmapped_count = 0usize;
+
+    for (idx, &phys) in phys_pages.iter().enumerate() {
+        let phys_u64 = phys.as_u64();
+        let step_res = (|| -> Result<u8, MapError> {
+            ops.ensure_direct_4k(phys, &mut mutated)?;
+
+            let mut unmapped_low = false;
+            if phys_u64 < DEFAULT_DIRECT_MAP_LIMIT && ops.is_low_alias_present(phys) {
+                ops.ensure_low_alias_4k(phys, &mut mutated)?;
+                unmapped_low = true;
+            }
+
+            let mut unmapped_boot_id = false;
+            if has_boot_root && phys_u64 < BOOT_ID_LIMIT && ops.is_boot_id_present(phys) {
+                ops.ensure_boot_id_4k(phys, &mut mutated)?;
+                unmapped_boot_id = true;
+            }
+
+            let mut mask = 0u8;
+            ops.unmap_direct_4k(phys)?;
+            mutated = true;
+
+            if unmapped_low {
+                if let Err(e) = ops.unmap_low_alias_4k(phys) {
+                    let _ = ops.restore_direct_4k(phys);
+                    return Err(e);
+                }
+                mask |= SECRET_ALIAS_LOW;
+            }
+            if unmapped_boot_id {
+                if let Err(e) = ops.unmap_boot_id_4k(phys) {
+                    if (mask & SECRET_ALIAS_LOW) != 0 {
+                        let _ = ops.restore_low_alias_4k(phys);
+                    }
+                    let _ = ops.restore_direct_4k(phys);
+                    return Err(e);
+                }
+                mask |= SECRET_ALIAS_BOOT_ID;
+            }
+            Ok(mask)
+        })();
+
+        match step_res {
+            Ok(mask) => {
+                alias_masks[idx] = mask;
+                unmapped_count += 1;
+            }
+            Err(e) => {
+                for j in 0..unmapped_count {
+                    let prev_phys = phys_pages[j];
+                    let prev_mask = alias_masks[j];
+                    let _ = ops.restore_direct_4k(prev_phys);
+                    if (prev_mask & SECRET_ALIAS_LOW) != 0 {
+                        let _ = ops.restore_low_alias_4k(prev_phys);
+                    }
+                    if (prev_mask & SECRET_ALIAS_BOOT_ID) != 0 && has_boot_root {
+                        let _ = ops.restore_boot_id_4k(prev_phys);
+                    }
+                    alias_masks[j] = 0;
+                }
+                return (Err(e), mutated);
+            }
+        }
     }
 
-    #[cfg(target_os = "none")]
-    {
-        const BOOT_ID_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
-        let dm_limit = direct_map_limit();
-        if phys_u64 >= dm_limit {
+    (Ok(()), mutated)
+}
+
+/// Core batched direct-map remap state machine (lock-held phase).
+///
+/// Returns `(restored, mutated_pt)`. Restores each page atomically across its
+/// writable aliases (rolling back `direct_4k` if `low_alias` restoration fails
+/// so an unscrubbed secret frame is never left exposed), and signals
+/// `mutated_pt = true` whenever any PTE write occurred so the caller still
+/// issues a global TLB shootdown even if a page had to be rolled back.
+#[cfg(any(target_os = "none", test))]
+pub(crate) fn remap_direct_map_pages_locked<B: DirectMapBatchOps>(
+    ops: &mut B,
+    phys_pages: &[PhysAddr],
+    alias_masks: &[u8],
+    remapped_ok: &mut [bool],
+) -> (usize, bool) {
+    if phys_pages.len() != alias_masks.len() || phys_pages.len() != remapped_ok.len() {
+        return (0, false);
+    }
+    if phys_pages.is_empty() {
+        return (0, false);
+    }
+    for ok in remapped_ok.iter_mut() {
+        *ok = false;
+    }
+
+    let has_boot_root = ops.has_boot_root();
+    let mut restored = 0usize;
+    let mut mutated = false;
+    for (idx, &phys) in phys_pages.iter().enumerate() {
+        if (phys.as_u64() & 0xfff) != 0 {
+            continue;
+        }
+        let alias_mask = alias_masks[idx];
+        if ops.restore_direct_4k(phys).is_err() {
+            continue;
+        }
+        mutated = true;
+        if (alias_mask & SECRET_ALIAS_LOW) != 0 && ops.restore_low_alias_4k(phys).is_err() {
+            // Roll back direct-map restore so this unscrubbed secret frame cannot
+            // remain exposed via a partial writable alias.
+            let _ = ops.unmap_direct_4k(phys);
+            continue;
+        }
+        if (alias_mask & SECRET_ALIAS_BOOT_ID) != 0 && has_boot_root {
+            let _ = ops.restore_boot_id_4k(phys);
+        }
+        remapped_ok[idx] = true;
+        restored += 1;
+    }
+    (restored, mutated)
+}
+
+#[cfg(target_os = "none")]
+struct KernelDirectMapOps {
+    root_phys: u64,
+    boot_root: u64,
+    dm_limit: u64,
+    frame_alloc: crate::memory::FrameAllocator,
+}
+
+#[cfg(target_os = "none")]
+impl DirectMapBatchOps for KernelDirectMapOps {
+    #[inline]
+    fn direct_map_limit(&self) -> u64 {
+        self.dm_limit
+    }
+
+    #[inline]
+    fn has_boot_root(&self) -> bool {
+        self.boot_root != 0
+    }
+
+    fn ensure_direct_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError> {
+        let direct_va = phys_to_virt(phys);
+        unsafe {
+            ensure_pte_level_on_root_no_flush(
+                self.root_phys,
+                Page::<Size4KiB>::containing_address(direct_va),
+                &mut self.frame_alloc,
+                mutated,
+            )
+        }
+    }
+
+    fn is_low_alias_present(&self, phys: PhysAddr) -> bool {
+        let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys.as_u64());
+        unsafe { is_va_mapped_present_on_root(self.root_phys, low_alias_va) }
+    }
+
+    fn ensure_low_alias_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError> {
+        let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys.as_u64());
+        unsafe {
+            ensure_pte_level_on_root_no_flush(
+                self.root_phys,
+                Page::<Size4KiB>::containing_address(low_alias_va),
+                &mut self.frame_alloc,
+                mutated,
+            )
+        }
+    }
+
+    fn is_boot_id_present(&self, phys: PhysAddr) -> bool {
+        self.boot_root != 0
+            && unsafe { is_va_mapped_present_on_root(self.boot_root, VirtAddr::new(phys.as_u64())) }
+    }
+
+    fn ensure_boot_id_4k(&mut self, phys: PhysAddr, mutated: &mut bool) -> Result<(), MapError> {
+        unsafe {
+            ensure_pte_level_on_root_no_flush(
+                self.boot_root,
+                Page::<Size4KiB>::containing_address(VirtAddr::new(phys.as_u64())),
+                &mut self.frame_alloc,
+                mutated,
+            )
+        }
+    }
+
+    fn unmap_direct_4k(&mut self, phys: PhysAddr) -> Result<(), MapError> {
+        let direct_va = phys_to_virt(phys);
+        let direct_pte = unsafe { pte_entry_mut_4k_on_root(self.root_phys, direct_va)? };
+        if !direct_pte.flags().contains(PageTableFlags::PRESENT) {
             return Err(MapError::InvalidRange);
         }
-        let alias_mask = unsafe {
-            let mask = interrupts::without_interrupts(|| -> Result<u8, MapError> {
-                let mut mask = 0u8;
-                let _pt_guard = lock_kernel_pt();
-                let root_phys = edit_root(kpti_root_pair());
-                let mut frame_alloc = crate::memory::FrameAllocator::new();
+        direct_pte.set_unused();
+        Ok(())
+    }
 
-                let direct_va = phys_to_virt(phys);
-                ensure_pte_level_on_root(
-                    root_phys,
-                    Page::<Size4KiB>::containing_address(direct_va),
-                    &mut frame_alloc,
-                )?;
+    fn unmap_low_alias_4k(&mut self, phys: PhysAddr) -> Result<(), MapError> {
+        let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys.as_u64());
+        let low_pte = unsafe { pte_entry_mut_4k_on_root(self.root_phys, low_alias_va)? };
+        low_pte.set_unused();
+        Ok(())
+    }
 
-                let mut unmapped_low = false;
-                if phys_u64 < DEFAULT_DIRECT_MAP_LIMIT {
-                    let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys_u64);
-                    if is_va_mapped_present_on_root(root_phys, low_alias_va) {
-                        ensure_pte_level_on_root(
-                            root_phys,
-                            Page::<Size4KiB>::containing_address(low_alias_va),
-                            &mut frame_alloc,
-                        )?;
-                        unmapped_low = true;
-                    }
-                }
+    fn unmap_boot_id_4k(&mut self, phys: PhysAddr) -> Result<(), MapError> {
+        let id_pte =
+            unsafe { pte_entry_mut_4k_on_root(self.boot_root, VirtAddr::new(phys.as_u64()))? };
+        id_pte.set_unused();
+        Ok(())
+    }
 
-                let boot_root = BOOT_ROOT_PHYS.load(Ordering::Acquire);
-                let mut unmapped_boot_id = false;
-                if boot_root != 0 && phys_u64 < BOOT_ID_LIMIT {
-                    let id_va = VirtAddr::new(phys_u64);
-                    if is_va_mapped_present_on_root(boot_root, id_va) {
-                        ensure_pte_level_on_root(
-                            boot_root,
-                            Page::<Size4KiB>::containing_address(id_va),
-                            &mut frame_alloc,
-                        )?;
-                        unmapped_boot_id = true;
-                    }
-                }
+    fn restore_direct_4k(&mut self, phys: PhysAddr) -> Result<(), MapError> {
+        let rw_nx = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        let direct_pte = unsafe { pte_entry_mut_4k_on_root(self.root_phys, phys_to_virt(phys))? };
+        direct_pte.set_addr(phys, rw_nx);
+        Ok(())
+    }
 
-                let rw_nx =
-                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-                let direct_pte = pte_entry_mut_4k_on_root(root_phys, direct_va)?;
-                direct_pte.set_unused();
-                if unmapped_low {
-                    let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys_u64);
-                    match pte_entry_mut_4k_on_root(root_phys, low_alias_va) {
-                        Ok(low_pte) => {
-                            low_pte.set_unused();
-                            mask |= SECRET_ALIAS_LOW;
-                        }
-                        Err(e) => {
-                            if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
-                                pte.set_addr(phys, rw_nx);
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-                if unmapped_boot_id {
-                    let id_va = VirtAddr::new(phys_u64);
-                    if let Ok(id_pte) = pte_entry_mut_4k_on_root(boot_root, id_va) {
-                        id_pte.set_unused();
-                        mask |= SECRET_ALIAS_BOOT_ID;
-                    }
-                }
-                Ok(mask)
-            })?;
-            // Drop KERNEL_PT_LOCK and re-enable IRQs before broadcasting the global TLB shootdown.
-            crate::tlb_shootdown::flush_all_address_spaces();
-            mask
-        };
-        Ok(alias_mask)
+    fn restore_low_alias_4k(&mut self, phys: PhysAddr) -> Result<(), MapError> {
+        let rw_nx = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        let low_va = VirtAddr::new(KERNEL_VIRT_BASE + phys.as_u64());
+        let low_pte = unsafe { pte_entry_mut_4k_on_root(self.root_phys, low_va)? };
+        low_pte.set_addr(phys, rw_nx);
+        Ok(())
+    }
+
+    fn restore_boot_id_4k(&mut self, phys: PhysAddr) -> Result<(), MapError> {
+        let ro_nx = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
+        let id_pte =
+            unsafe { pte_entry_mut_4k_on_root(self.boot_root, VirtAddr::new(phys.as_u64()))? };
+        id_pte.set_addr(phys, ro_nx);
+        Ok(())
     }
 }
 
-/// Restore a previously direct-map-unmapped 4 KiB physical page (`memfd_secret`
-/// teardown) back to `PRESENT | WRITABLE | NO_EXECUTE` on the direct map (plus
-/// any aliases recorded in `alias_mask`) and flush TLBs across all CPUs.
-pub fn remap_direct_map_page(phys: PhysAddr, alias_mask: u8) -> Result<(), MapError> {
-    let phys_u64 = phys.as_u64();
-    if (phys_u64 & 0xfff) != 0 {
+/// Unmap a batch of 4 KiB physical pages from the kernel direct map, the
+/// `< 1 GiB` `KERNEL_VIRT_BASE` linear alias if present, and the `< 4 GiB`
+/// `boot_pml4[0]` read-only identity map if present under a SINGLE
+/// `KERNEL_PT_LOCK` hold and emit ONE global TLB shootdown after releasing
+/// the lock and re-enabling interrupts.
+///
+/// Atomic on error: if splitting or unmapping any page in `phys_pages` fails,
+/// all earlier pages in the same batch are restored, and a global TLB shootdown
+/// is still issued if any page-table mutation occurred before returning `Err`.
+pub fn unmap_direct_map_pages(
+    phys_pages: &[PhysAddr],
+    alias_masks: &mut [u8],
+) -> Result<(), MapError> {
+    if phys_pages.len() != alias_masks.len() {
         return Err(MapError::InvalidRange);
+    }
+    if phys_pages.is_empty() {
+        return Ok(());
+    }
+    for &phys in phys_pages {
+        if (phys.as_u64() & 0xfff) != 0 {
+            return Err(MapError::InvalidRange);
+        }
     }
 
     #[cfg(not(target_os = "none"))]
     {
-        let _ = alias_mask;
+        for i in 0..phys_pages.len() {
+            for j in (i + 1)..phys_pages.len() {
+                if phys_pages[i] == phys_pages[j] {
+                    return Err(MapError::InvalidRange);
+                }
+            }
+        }
+        let fail_target = HOSTED_DIRECT_MAP_FAIL_UNMAP_CALL.load(Ordering::SeqCst);
+        if fail_target != 0 {
+            let call_num = HOSTED_DIRECT_MAP_UNMAP_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+            if call_num == fail_target {
+                for mask in alias_masks.iter_mut() {
+                    *mask = 0;
+                }
+                DIRECT_MAP_BATCH_FLUSHES.fetch_add(1, Ordering::Relaxed);
+                return Err(MapError::FrameAllocationFailed);
+            }
+        }
+        for mask in alias_masks.iter_mut() {
+            *mask = 0;
+        }
+        DIRECT_MAP_BATCH_FLUSHES.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     #[cfg(target_os = "none")]
     {
-        unsafe {
-            interrupts::without_interrupts(|| -> Result<(), MapError> {
-                let _pt_guard = lock_kernel_pt();
-                let root_phys = edit_root(kpti_root_pair());
-                let rw_nx =
-                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-                let direct_va = phys_to_virt(phys);
-                let direct_pte = pte_entry_mut_4k_on_root(root_phys, direct_va)?;
-                direct_pte.set_addr(phys, rw_nx);
-                if (alias_mask & SECRET_ALIAS_LOW) != 0 {
-                    let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys_u64);
-                    let low_pte = pte_entry_mut_4k_on_root(root_phys, low_alias_va)?;
-                    low_pte.set_addr(phys, rw_nx);
-                }
-                if (alias_mask & SECRET_ALIAS_BOOT_ID) != 0 {
-                    let boot_root = BOOT_ROOT_PHYS.load(Ordering::Acquire);
-                    if boot_root != 0 {
-                        let ro_nx = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
-                        if let Ok(id_pte) =
-                            pte_entry_mut_4k_on_root(boot_root, VirtAddr::new(phys_u64))
-                        {
-                            id_pte.set_addr(phys, ro_nx);
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-            crate::tlb_shootdown::flush_all_address_spaces();
+        let dm_limit = direct_map_limit();
+        for &phys in phys_pages {
+            if phys.as_u64() >= dm_limit {
+                return Err(MapError::InvalidRange);
+            }
         }
+        let (res, mutated) = interrupts::without_interrupts(|| {
+            let _pt_guard = lock_kernel_pt();
+            let mut ops = KernelDirectMapOps {
+                root_phys: edit_root(kpti_root_pair()),
+                boot_root: BOOT_ROOT_PHYS.load(Ordering::Acquire),
+                dm_limit,
+                frame_alloc: crate::memory::FrameAllocator::new(),
+            };
+            unmap_direct_map_pages_locked(&mut ops, phys_pages, alias_masks)
+        });
+        // Drop KERNEL_PT_LOCK and re-enable IRQs before broadcasting ONE global
+        // TLB shootdown — including on rollback if any huge-page split or PTE
+        // mutation occurred before failure.
+        if mutated {
+            crate::tlb_shootdown::flush_all_address_spaces();
+            DIRECT_MAP_BATCH_FLUSHES.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+}
+
+/// Unmap a single 4 KiB physical page from the kernel direct map and aliases.
+pub fn unmap_direct_map_page(phys: PhysAddr) -> Result<u8, MapError> {
+    let mut masks = [0u8; 1];
+    unmap_direct_map_pages(&[phys], &mut masks)?;
+    Ok(masks[0])
+}
+
+/// Restore a batch of previously direct-map-unmapped 4 KiB physical pages
+/// (`memfd_secret` teardown) back to `PRESENT | WRITABLE | NO_EXECUTE` under
+/// ONE `KERNEL_PT_LOCK` hold and emit ONE global TLB shootdown after releasing
+/// the lock. Sets `remapped_ok[i] = true` for each page restored; callers MUST
+/// scrub and release frames strictly AFTER this call returns.
+pub fn remap_direct_map_pages(
+    phys_pages: &[PhysAddr],
+    alias_masks: &[u8],
+    remapped_ok: &mut [bool],
+) -> usize {
+    if phys_pages.len() != alias_masks.len() || phys_pages.len() != remapped_ok.len() {
+        return 0;
+    }
+    if phys_pages.is_empty() {
+        return 0;
+    }
+    for ok in remapped_ok.iter_mut() {
+        *ok = false;
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        let mut restored = 0usize;
+        for (idx, &phys) in phys_pages.iter().enumerate() {
+            if (phys.as_u64() & 0xfff) == 0 {
+                remapped_ok[idx] = true;
+                restored += 1;
+            }
+        }
+        if restored > 0 {
+            DIRECT_MAP_BATCH_FLUSHES.fetch_add(1, Ordering::Relaxed);
+        }
+        restored
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        let (count, mutated) = interrupts::without_interrupts(|| {
+            let _pt_guard = lock_kernel_pt();
+            let mut ops = KernelDirectMapOps {
+                root_phys: edit_root(kpti_root_pair()),
+                boot_root: BOOT_ROOT_PHYS.load(Ordering::Acquire),
+                dm_limit: direct_map_limit(),
+                frame_alloc: crate::memory::FrameAllocator::new(),
+            };
+            remap_direct_map_pages_locked(&mut ops, phys_pages, alias_masks, remapped_ok)
+        });
+        if count > 0 || mutated {
+            crate::tlb_shootdown::flush_all_address_spaces();
+            DIRECT_MAP_BATCH_FLUSHES.fetch_add(1, Ordering::Relaxed);
+        }
+        count
+    }
+}
+
+/// Restore a single previously direct-map-unmapped 4 KiB physical page.
+pub fn remap_direct_map_page(phys: PhysAddr, alias_mask: u8) -> Result<(), MapError> {
+    if (phys.as_u64() & 0xfff) != 0 {
+        return Err(MapError::InvalidRange);
+    }
+    let mut ok = [false; 1];
+    let restored = remap_direct_map_pages(&[phys], &[alias_mask], &mut ok);
+    if restored == 1 && ok[0] {
         Ok(())
+    } else {
+        Err(MapError::InvalidRange)
     }
 }
 
@@ -8749,6 +9338,7 @@ mod tests {
     /// Local heap-backed page-table arena (`tables[0]` unused so valid frames
     /// start at physical `0x1000`, `tables[1]` is the PML4 root).
     struct HostedPtArena {
+        _lru_serial: spin::MutexGuard<'static, ()>,
         tables: Box<[PageTable; 10]>,
     }
 
@@ -8773,6 +9363,7 @@ mod tests {
     impl HostedPtArena {
         fn new() -> Self {
             Self {
+                _lru_serial: crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock(),
                 tables: Box::new([const { PageTable::new() }; 10]),
             }
         }
@@ -9045,6 +9636,20 @@ mod tests {
             mgr.lookup_present_leaf_mut(kernel_low_page).err(),
             Some(ReplacePageError::KernelOwned)
         );
+
+        // `mark_present_leaf_dirty` marks BOTH 4 KiB and 2 MiB present user leaves
+        // dirty while rejecting absent and supervisor-only leaves.
+        assert!(mgr.mark_present_leaf_dirty(VirtAddr::new(0x40_3000)));
+        assert_eq!(
+            mgr.translate_with_flags(VirtAddr::new(0x40_3000)),
+            Some((PhysAddr::new(0x12_0000), user_rw | PageTableFlags::DIRTY))
+        );
+        assert!(mgr.mark_present_leaf_dirty(VirtAddr::new(0x80_0000)));
+        assert!(arena.tables[3][4]
+            .flags()
+            .contains(PageTableFlags::DIRTY | PageTableFlags::HUGE_PAGE));
+        assert!(!mgr.mark_present_leaf_dirty(VirtAddr::new(0x40_4000)));
+        assert!(!mgr.mark_present_leaf_dirty(VirtAddr::new(0xa0_0000)));
     }
 
     #[test]
@@ -9271,6 +9876,127 @@ mod tests {
         );
         assert_eq!(sup_err, Err((0, Ok(MapError::KernelOwned))));
         assert_eq!(sup_called, 0);
+    }
+
+    #[test]
+    fn mremap_reservations_never_alias_and_cancel_on_partial_failure() {
+        let mut arena = HostedPtArena::new();
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 6,
+        };
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        // Destination straddles a PT boundary. Exhaust the staged frames
+        // immediately after the first reservation, as a late failure would.
+        let src = VirtAddr::new(0x10_000);
+        let dst = VirtAddr::new(0x3f_f000);
+        let swap = encode_swap_pte(18, 357, true, true, false);
+        unsafe {
+            for i in 0u64..2 {
+                mgr.write_raw_user_pte_alloc_no_flush(src + i * 4096u64, swap, &mut alloc)
+                    .unwrap();
+            }
+            mgr.reserve_user_move_no_flush(src, dst, false, &mut alloc)
+                .unwrap();
+            assert_eq!(mgr.read_raw_user_pte(dst), Some(MOVE_RESERVATION));
+            assert_eq!(mgr.translate_page_4k(Page::containing_address(dst)), None);
+            assert_eq!(mgr.translate_with_flags(dst), None);
+            assert!(mgr.inspect_user_leaf(dst).is_none());
+            assert_eq!(mgr.translate_addr(dst), None);
+            assert_eq!(
+                mgr.reserve_user_move_no_flush(src + 4096u64, dst + 4096u64, false, &mut alloc),
+                Err(MapError::FrameAllocationFailed)
+            );
+            assert!(mgr.cancel_user_move_no_flush(dst));
+            assert!(!mgr.cancel_user_move_no_flush(dst));
+            assert_eq!(mgr.read_raw_user_pte(dst), Some(0));
+            assert_eq!(mgr.read_raw_user_pte(src), Some(swap));
+            assert_eq!(mgr.read_raw_user_pte(src + 4096u64), Some(swap));
+
+            // The failing slot is neither overwritten nor cleared by rollback.
+            assert_eq!(
+                mgr.reserve_user_move_no_flush(src, src + 4096u64, false, &mut alloc),
+                Err(MapError::PageAlreadyMapped)
+            );
+            assert!(!mgr.cancel_user_move_no_flush(src + 4096u64));
+            assert_eq!(mgr.read_raw_user_pte(src + 4096u64), Some(swap));
+            mgr.reserve_user_move_no_flush(src, dst, false, &mut alloc)
+                .unwrap();
+            assert!(mgr.commit_user_move_no_flush(src, dst, false));
+            assert_eq!(mgr.read_raw_user_pte(src), Some(0));
+            assert_eq!(mgr.read_raw_user_pte(dst), Some(swap));
+            assert!(!mgr.commit_user_move_no_flush(src, dst, false));
+            assert_eq!(mgr.read_raw_user_pte(dst), Some(swap));
+        }
+    }
+
+    #[test]
+    fn mremap_reloads_cow_leaf_and_preserves_write_barriers() {
+        use PageTableFlags as F;
+        let mut arena = HostedPtArena::new();
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 10,
+        };
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let src = VirtAddr::new(0xb0_000);
+        let dst = src + 4096u64; // distinct slots in the very same PT
+        let flags = F::PRESENT | F::USER_ACCESSIBLE | F::NO_EXECUTE;
+        let original = 0x3c10_0000 | (flags | F::BIT_9).bits();
+        unsafe {
+            for barrier in [F::empty(), F::BIT_9, F::BIT_10, PTE_SWAP_WP] {
+                mgr.write_raw_user_pte_alloc_no_flush(src, original, &mut alloc)
+                    .unwrap();
+                mgr.reserve_user_move_no_flush(src, dst, false, &mut alloc)
+                    .unwrap();
+                assert_eq!(mgr.translate_addr(dst), None);
+                // Simulate a COW resolution under another PT lock hold.
+                let latest = 0x3c20_0000 | (flags | barrier | PTE_UFFD_WP).bits();
+                mgr.write_raw_user_pte_no_flush(src, latest).unwrap();
+                assert!(mgr.commit_user_move_no_flush(src, dst, true));
+                assert_eq!(mgr.read_raw_user_pte(src), Some(0));
+                let expected = (latest & !PTE_UFFD_WP.bits())
+                    | if barrier.is_empty() {
+                        F::WRITABLE.bits()
+                    } else {
+                        0
+                    };
+                assert_eq!(mgr.read_raw_user_pte(dst), Some(expected));
+                assert_eq!(
+                    crate::rmap::rmap_lookup_flags(
+                        0x3c20_0000,
+                        mgr.root_phys(),
+                        src.as_u64() as usize
+                    ),
+                    None
+                );
+                assert_eq!(
+                    crate::rmap::rmap_lookup_flags(
+                        0x3c20_0000,
+                        mgr.root_phys(),
+                        dst.as_u64() as usize
+                    ),
+                    Some(crate::rmap::RMAP_FLAG_ANON)
+                );
+                mgr.write_raw_user_pte_no_flush(dst, 0).unwrap();
+            }
+            mgr.reserve_user_move_no_flush(src, dst, true, &mut alloc)
+                .unwrap();
+            assert_eq!(mgr.read_raw_user_pte(dst), Some(0));
+            assert!(!mgr.commit_user_move_no_flush(src, dst, true));
+            assert_eq!(
+                mgr.reserve_user_move_no_flush(src, dst, false, &mut alloc),
+                Err(MapError::InvalidRange)
+            );
+            // An occupied, nonpresent retained frame is never a lazy hole.
+            mgr.write_raw_user_pte_no_flush(src, 0x3c30_0000 | F::NO_EXECUTE.bits())
+                .unwrap();
+            assert_eq!(
+                mgr.reserve_user_move_no_flush(src, dst, true, &mut alloc),
+                Err(MapError::InvalidRange)
+            );
+            mgr.write_raw_user_pte_no_flush(src, 0).unwrap();
+        }
     }
 
     #[test]
@@ -9561,3 +10287,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/memfd_secret_batch_flush.rs"]
+mod memfd_secret_batch_flush_regression_tests;

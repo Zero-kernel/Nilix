@@ -183,8 +183,10 @@ pub enum TxError {
     /// does not return it for live namespaces — it parks the frame and
     /// probes instead (retransmit-on-learn, drop-on-expiry).
     NeighborUnresolved,
-    /// Buffer is invalid (too large, misaligned, etc.).
+    /// Buffer is invalid (malformed header, misaligned, etc.).
     InvalidBuffer,
+    /// Packet exceeds the egress interface or path MTU (`EMSGSIZE`).
+    MessageTooLarge,
     /// Ordinary heap/admission failed while preparing the packet owner.
     NoMemory,
     /// DMA/network buffer ownership could not be obtained.
@@ -266,6 +268,21 @@ pub trait NetDevice: Send {
 
     /// Set the MAC address, if supported by the device.
     fn set_mac_address(&mut self, mac: MacAddress) -> Result<(), NetError>;
+
+    /// Program the hardware multicast MAC filter list, if supported.
+    ///
+    /// Drivers that support hardware multicast hash tables (e.g. e1000 MTA)
+    /// program the exact multicast MACs supplied here and disable multicast
+    /// promiscuous fallback; other devices leave multicast reception unchanged.
+    fn set_multicast_filter(&mut self, _addrs: &[MacAddress]) -> Result<(), NetError> {
+        Ok(())
+    }
+
+    /// Enable or disable hardware multicast promiscuous mode (accept all
+    /// multicast frames and let the network stack filter by group membership).
+    fn set_multicast_promisc(&mut self, _enabled: bool) -> Result<(), NetError> {
+        Ok(())
+    }
 
     /// Get device capabilities.
     fn capabilities(&self) -> DeviceCaps;

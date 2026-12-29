@@ -55,11 +55,12 @@ impl Drop for TunTapHandle {
         let state = *self.attached.lock();
         if let Some(st) = state {
             let ns_id = self.net_ns.id().0;
-            let (deleted, dev_id, cascade_vlans) = net::tuntap::detach_tuntap(ns_id, st.ifindex);
+            let (deleted, dev_id, cascade_vlans, _retire_guard) =
+                net::tuntap::detach_tuntap(ns_id, st.ifindex);
             if deleted {
-                self.net_ns.remove_routes_for_ifindex(st.ifindex);
+                self.net_ns.cleanup_deleted_ifindex(st.ifindex);
                 for &vidx in cascade_vlans.as_slice() {
-                    self.net_ns.remove_routes_for_ifindex(vidx);
+                    self.net_ns.cleanup_deleted_ifindex(vidx);
                     crate::netlink::emit_netdev_uevent(ns_id, "remove", "", vidx);
                 }
             }
@@ -186,11 +187,12 @@ impl TunTapEndpoint {
         };
         if let Some(st) = state {
             let ns_id = self.handle.net_ns.id().0;
-            let (deleted, dev_id, cascade_vlans) = net::tuntap::detach_tuntap(ns_id, st.ifindex);
+            let (deleted, dev_id, cascade_vlans, _retire_guard) =
+                net::tuntap::detach_tuntap(ns_id, st.ifindex);
             if deleted {
-                self.handle.net_ns.remove_routes_for_ifindex(st.ifindex);
+                self.handle.net_ns.cleanup_deleted_ifindex(st.ifindex);
                 for &vidx in cascade_vlans.as_slice() {
-                    self.handle.net_ns.remove_routes_for_ifindex(vidx);
+                    self.handle.net_ns.cleanup_deleted_ifindex(vidx);
                 }
             }
             if let Some(id) = dev_id {
@@ -321,6 +323,8 @@ impl TunTapEndpoint {
 
         inject_res.map_err(|e| match e {
             net::TxError::InvalidBuffer => SyscallError::EINVAL,
+            net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
+            net::TxError::QueueFull => SyscallError::EAGAIN,
             net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
             net::TxError::LinkDown => SyscallError::ENETDOWN,
             _ => SyscallError::EIO,

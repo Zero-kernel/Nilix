@@ -7,12 +7,11 @@
 
 use super::*;
 use crate::ipc_sysv::{
-    self, MqAttr, MsgInfo, MsqidDs, SemInfo, Sembuf, SemidDs, ShmInfoLimits, ShmInfoStats, ShmidDs,
-    SigEvent, GETALL, GETNCNT, GETPID, GETVAL, GETZCNT, IPC_INFO, IPC_RMID, IPC_SET, IPC_STAT,
-    MSG_INFO, MSG_STAT, MSG_STAT_ANY, O_ACCMODE_MQ, O_CLOEXEC_MQ, O_CREAT_MQ, O_NONBLOCK_MQ,
-    O_RDONLY_MQ, O_RDWR_MQ, O_WRONLY_MQ, SEM_INFO, SEM_MAX_OPS, SEM_STAT, SEM_STAT_ANY, SETALL,
-    SETVAL, SHM_EXEC, SHM_INFO, SHM_LOCK, SHM_RDONLY, SHM_REMAP, SHM_RND, SHM_STAT, SHM_STAT_ANY,
-    SHM_UNLOCK,
+    self, MqAttr, MsqidDs, Sembuf, SemidDs, ShmidDs, SigEvent, GETALL, GETNCNT, GETPID, GETVAL,
+    GETZCNT, IPC_INFO, IPC_RMID, IPC_SET, IPC_STAT, MSG_INFO, MSG_STAT, MSG_STAT_ANY, O_ACCMODE_MQ,
+    O_CLOEXEC_MQ, O_CREAT_MQ, O_NONBLOCK_MQ, O_RDONLY_MQ, O_RDWR_MQ, O_WRONLY_MQ, SEM_INFO,
+    SEM_MAX_OPS, SEM_STAT, SEM_STAT_ANY, SETALL, SETVAL, SHM_EXEC, SHM_INFO, SHM_LOCK, SHM_RDONLY,
+    SHM_REMAP, SHM_RND, SHM_STAT, SHM_STAT_ANY, SHM_UNLOCK,
 };
 
 #[inline]
@@ -59,13 +58,17 @@ struct CallerIpcAuth {
     ipc_ns_id: u64,
     // Keep the namespace live through publication, including user copies.
     ipc_ns: Arc<crate::ipc_namespace::IpcNamespace>,
-    /// Host-mapped effective UID/GID (common identity space across user_ns).
+    /// Host-mapped real UID (for `RLIMIT_MSGQUEUE` per-user accounting) and
+    /// effective UID/GID (for IPC object ownership and DAC checks).
+    ruid: u32,
     euid: u32,
     egid: u32,
     umask: u32,
     has_cap_dac_override: bool,
     has_cap_ipc_owner: bool,
     has_cap_sys_admin: bool,
+    has_cap_sys_resource: bool,
+    rlimit_msgqueue: u64,
     user_ns: alloc::sync::Arc<crate::user_namespace::UserNamespace>,
     lsm_ctx: lsm::ProcessCtx,
 }
@@ -78,25 +81,22 @@ fn current_ipc_auth() -> Result<CallerIpcAuth, SyscallError> {
         let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
         let lsm_ctx = lsm_process_ctx_from_credentials(&proc, &creds);
         let root_ns = proc.user_ns.is_root();
-        let host_euid = proc
-            .user_ns
-            .map_uid_from_ns(creds.euid)
-            .unwrap_or(OVERFLOW_ID);
-        let host_egid = proc
-            .user_ns
-            .map_gid_from_ns(creds.egid)
-            .unwrap_or(OVERFLOW_ID);
+        let (host_ruid, _) = creds.host_real_ids(&proc.user_ns);
+        let (host_euid, host_egid) = creds.host_effective_ids(&proc.user_ns);
         Ok(CallerIpcAuth {
             pid,
             tgid: proc.tgid,
             ipc_ns_id: proc.ipc_ns.id().raw(),
             ipc_ns: Arc::clone(&proc.ipc_ns),
-            euid: host_euid,
-            egid: host_egid,
+            ruid: host_ruid.unwrap_or_else(|| proc.user_ns.network_owner_uid()),
+            euid: host_euid.unwrap_or(OVERFLOW_ID),
+            egid: host_egid.unwrap_or(OVERFLOW_ID),
             umask: proc.fs.umask() as u32,
             has_cap_dac_override: root_ns && creds.has_cap(CAP_DAC_OVERRIDE_IPC),
             has_cap_ipc_owner: root_ns && creds.has_cap(CAP_IPC_OWNER),
             has_cap_sys_admin: root_ns && creds.has_cap(CAP_SYS_ADMIN_IPC),
+            has_cap_sys_resource: root_ns && creds.has_cap(crate::process::CAP_SYS_RESOURCE),
+            rlimit_msgqueue: proc.rlimits[crate::process::RLIMIT_MSGQUEUE].rlim_cur,
             user_ns: alloc::sync::Arc::clone(&proc.user_ns),
             lsm_ctx,
         })
@@ -241,6 +241,11 @@ pub(super) fn sys_shmat(shmid: i32, shmaddr: usize, shmflg: i32) -> SyscallResul
 pub(super) fn sys_shmctl(shmid: i32, cmd: i32, buf: *mut u8) -> SyscallResult {
     let auth = current_ipc_auth()?;
     let raw_cmd = cmd & !0x100; // Strip IPC_64 compatibility bit
+    let shmid = if matches!(raw_cmd, SHM_STAT | SHM_STAT_ANY) {
+        ipc_sysv::shm_id_at(auth.ipc_ns_id, shmid)?
+    } else {
+        shmid
+    };
     lsm::hook_ipc_shm(&auth.lsm_ctx, shmid as u64, 0, cap::CapRights::RW)
         .map_err(lsm_error_to_syscall)?;
 
@@ -289,19 +294,19 @@ pub(super) fn sys_shmctl(shmid: i32, cmd: i32, buf: *mut u8) -> SyscallResult {
             if buf.is_null() {
                 return Err(SyscallError::EFAULT);
             }
-            let info: ShmInfoLimits = ipc_sysv::shm_info_limits();
+            let (max_index, info) = ipc_sysv::shm_info_limits(auth.ipc_ns_id);
             // lint-repr-c-copy: allow (ShmInfoLimits is 72B Linux ABI struct)
             copy_to_user_struct(buf, &info)?;
-            Ok(0)
+            Ok(max_index)
         }
         SHM_INFO => {
             if buf.is_null() {
                 return Err(SyscallError::EFAULT);
             }
-            let info: ShmInfoStats = ipc_sysv::shm_info_stats(auth.ipc_ns_id);
+            let (max_index, info) = ipc_sysv::shm_info_stats(auth.ipc_ns_id);
             // lint-repr-c-copy: allow (ShmInfoStats is 48B Linux ABI struct)
             copy_to_user_struct(buf, &info)?;
-            Ok(0)
+            Ok(max_index)
         }
         SHM_LOCK | SHM_UNLOCK => {
             let _ = ipc_sysv::shm_stat(
@@ -416,6 +421,11 @@ pub(super) fn sys_semtimedop(
 pub(super) fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> SyscallResult {
     let auth = current_ipc_auth()?;
     let raw_cmd = cmd & !0x100; // Strip IPC_64 compatibility bit
+    let semid = if matches!(raw_cmd, SEM_STAT | SEM_STAT_ANY) {
+        ipc_sysv::sem_id_at(auth.ipc_ns_id, semid)?
+    } else {
+        semid
+    };
     match raw_cmd {
         IPC_STAT | SEM_STAT | SEM_STAT_ANY => {
             if arg == 0 {
@@ -461,10 +471,10 @@ pub(super) fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> Sysca
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
-            let info: SemInfo = ipc_sysv::sem_info(auth.ipc_ns_id, raw_cmd == SEM_INFO);
+            let (max_index, info) = ipc_sysv::sem_info(auth.ipc_ns_id, raw_cmd == SEM_INFO);
             // lint-repr-c-copy: allow (SemInfo is 40B Linux ABI struct)
             copy_to_user_struct(arg as *mut u8, &info)?;
-            Ok(0)
+            Ok(max_index)
         }
         GETVAL | GETPID | GETNCNT | GETZCNT | SETVAL => ipc_sysv::sem_ctl_single(
             auth.ipc_ns_id,
@@ -635,6 +645,11 @@ pub(super) fn sys_msgrcv(
 pub(super) fn sys_msgctl(msqid: i32, cmd: i32, buf: *mut u8) -> SyscallResult {
     let auth = current_ipc_auth()?;
     let raw_cmd = cmd & !0x100; // Strip IPC_64 compatibility bit
+    let msqid = if matches!(raw_cmd, MSG_STAT | MSG_STAT_ANY) {
+        ipc_sysv::msg_id_at(auth.ipc_ns_id, msqid)?
+    } else {
+        msqid
+    };
     let ipc_ctx = lsm::IpcCtx::new(msqid as u64, 0);
     lsm::hook_ipc_send(&auth.lsm_ctx, &ipc_ctx).map_err(lsm_error_to_syscall)?;
 
@@ -683,10 +698,10 @@ pub(super) fn sys_msgctl(msqid: i32, cmd: i32, buf: *mut u8) -> SyscallResult {
             if buf.is_null() {
                 return Err(SyscallError::EFAULT);
             }
-            let info: MsgInfo = ipc_sysv::msg_info(auth.ipc_ns_id, raw_cmd == MSG_INFO);
+            let (max_index, info) = ipc_sysv::msg_info(auth.ipc_ns_id, raw_cmd == MSG_INFO);
             // lint-repr-c-copy: allow (MsgInfo is 32B Linux ABI struct)
             copy_to_user_struct(buf, &info)?;
-            Ok(0)
+            Ok(max_index)
         }
         _ => Err(SyscallError::EINVAL),
     }
@@ -761,16 +776,19 @@ pub(super) fn sys_mq_open(
     let fd_reservation = FdPublicationReservation::try_new(proc_arc, cloexec)?;
 
     let (mq_id, mq_arc) = with_user_path_str(name, |name_str| {
-        ipc_sysv::mq_open_arc(
+        ipc_sysv::mq_open_arc_with_limits(
             auth.ipc_ns_id,
             name_str,
             oflag_u32,
             mode,
             auth.umask,
             parsed_attr,
+            auth.ruid,
             auth.euid,
             auth.egid,
             auth.has_cap_dac_override,
+            auth.has_cap_sys_resource,
+            auth.rlimit_msgqueue,
         )
     })?;
 
@@ -1058,8 +1076,9 @@ pub(super) fn sys_mq_open_fast_on_cpu(
     mode: u32,
     attr: *const u8,
 ) -> Option<SyscallResult> {
-    // Child namespace creation needs a strong pin and a retirement slot.
-    if ipc_ns_id != 0 && (oflag as u32 & O_CREAT_MQ != 0) {
+    // Queue creation must enforce live `RLIMIT_MSGQUEUE`, `CAP_SYS_RESOURCE`,
+    // and child-namespace retirement pinning through the full `sys_mq_open` path.
+    if (oflag as u32 & O_CREAT_MQ) != 0 {
         return None;
     }
     if files_ptr == 0 || fs_ptr == 0 || name.is_null() {

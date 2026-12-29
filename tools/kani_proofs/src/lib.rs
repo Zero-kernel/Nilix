@@ -27,11 +27,13 @@ mod cap {
 mod ebpf {
     use crate::model::agreed;
 
-    /// The errors that the extracted code names.
+    /// The errors that the extracted code names, with the kernel's values.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SyscallError {
-        EACCES,
-        EINVAL,
+        ENOENT = -2,
+        E2BIG = -7,
+        EACCES = -13,
+        EINVAL = -22,
     }
 
     /// The current frame of a `VerifierState`, which is all that ALU uses.
@@ -49,6 +51,7 @@ mod ebpf {
     /// The call stack of the verifier, for a program inside one call.
     struct VerifierState {
         frames: Frames,
+        acquired_refs: u32,
     }
 
     struct Frames([CallFrame; 2]);
@@ -63,6 +66,14 @@ mod ebpf {
     impl core::ops::DerefMut for Frames {
         fn deref_mut(&mut self) -> &mut [CallFrame] {
             &mut self.0
+        }
+    }
+
+    impl<'a> IntoIterator for &'a mut Frames {
+        type Item = &'a mut CallFrame;
+        type IntoIter = core::slice::IterMut<'a, CallFrame>;
+        fn into_iter(self) -> Self::IntoIter {
+            self.0.iter_mut()
         }
     }
 
@@ -130,6 +141,9 @@ mod ebpf {
 
         include!(concat!(env!("OUT_DIR"), "/ebpf_jump.rs"));
     }
+
+    /// The verifier's checks of a helper call, and the helpers themselves.
+    mod call;
 
     mod proofs;
 }

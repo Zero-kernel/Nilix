@@ -85,8 +85,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                     .sleep_until_tick
                     .load(core::sync::atomic::Ordering::Acquire);
                 if cur == 0 || cur <= now_tick || cur > deadline_tick {
-                    proc.sleep_until_tick
-                        .store(deadline_tick, core::sync::atomic::Ordering::Release);
+                    proc.set_sleep_until_tick_locked(deadline_tick, now_tick);
                     updated = true;
                 }
             });
@@ -101,11 +100,9 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                 return;
             }
             if let Some(pid) = self.pid {
+                let now_tick = crate::time::get_ticks();
                 let _ = crate::process::with_process_ref(pid, |proc_arc| {
-                    proc_arc
-                        .lock()
-                        .sleep_until_tick
-                        .store(0, core::sync::atomic::Ordering::Release);
+                    proc_arc.lock().set_sleep_until_tick_locked(0, now_tick);
                 });
             }
         }
@@ -303,6 +300,17 @@ pub(super) fn timeval_pair_to_ns(sec: i64, usec: i64) -> Result<u64, SyscallErro
         .saturating_add((usec as u64).saturating_mul(1_000)))
 }
 
+// CPU clocks expose integral millisecond accounting even with a high-resolution HPET.
+fn resolution_for_clock_ns(clockid: i32) -> u64 {
+    match clockid {
+        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => 1_000_000,
+        _ => crate::time::clock_resolution_ns(matches!(
+            clockid,
+            CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE
+        )),
+    }
+}
+
 /// Read the nanosecond timestamp for a supported `CLOCK_*` id, applying active
 /// `CLONE_NEWTIME` namespace offsets to `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_COARSE`,
 /// and `CLOCK_BOOTTIME` (never `CLOCK_REALTIME` or `CLOCK_MONOTONIC_RAW`).
@@ -322,18 +330,29 @@ pub(super) fn read_clock_ns(clockid: i32) -> Result<u64, SyscallError> {
         CLOCK_PROCESS_CPUTIME_ID => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let (self_ticks, tgid, multi_thread) = {
+            let (self_ticks, tgid, single_member, exited_u, exited_s, group) = {
                 let proc = proc_arc.lock();
-                (proc.cpu_time, proc.tgid, proc.thread_group.members() > 1)
+                // Read `members()` BEFORE `exited_member_ticks()` (matching
+                // `sys_getrusage`) so a concurrent reaper that records worker
+                // ticks and then decrements `members` to 1 can never cause the
+                // single-member fast path to observe stale exited totals.
+                let single_member = proc.thread_group.members() <= 1;
+                let (eu, es) = proc.thread_group.exited_member_ticks();
+                (
+                    proc.cpu_time,
+                    proc.tgid,
+                    single_member,
+                    eu,
+                    es,
+                    Arc::clone(&proc.thread_group),
+                )
             };
-            let mut total_ticks = self_ticks;
-            if multi_thread {
-                if let Ok(siblings) = crate::process::collect_thread_group_siblings(tgid, pid) {
-                    for s in siblings.as_slice() {
-                        total_ticks = total_ticks.saturating_add(s.lock().cpu_time);
-                    }
-                }
-            }
+            let total_ticks = if single_member {
+                self_ticks.saturating_add(exited_u).saturating_add(exited_s)
+            } else {
+                let (u, s) = super::sys::thread_group_user_sys_ticks_total(tgid, &group);
+                u.saturating_add(s)
+            };
             Ok(total_ticks.saturating_mul(1_000_000))
         }
         CLOCK_THREAD_CPUTIME_ID => {
@@ -342,14 +361,7 @@ pub(super) fn read_clock_ns(clockid: i32) -> Result<u64, SyscallError> {
                 .ok_or(SyscallError::ESRCH)?;
             Ok(ticks.saturating_mul(1_000_000))
         }
-        CLOCK_BOOTTIME => {
-            let host_ns = crate::time::monotonic_ns();
-            if !crate::time_namespace::any_nonzero_timens_offsets() {
-                return Ok(host_ns);
-            }
-            Ok(crate::process::current_time_ns()
-                .map_or(host_ns, |ns| ns.apply_boottime_ns(host_ns)))
-        }
+        CLOCK_BOOTTIME => Ok(crate::time::current_boottime_ns()),
         _ => Err(SyscallError::EINVAL),
     }
 }
@@ -442,7 +454,11 @@ fn caller_has_root_cap(cap: u32) -> Result<bool, SyscallError> {
     let proc = proc_arc.lock();
     let creds_arc = proc.shared_credentials();
     let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-    Ok(proc.user_ns.is_root() && creds.has_cap(cap))
+    let ok = proc.user_ns.is_root() && creds.has_cap(cap);
+    if ok {
+        proc.thread_group.mark_acct_su();
+    }
+    Ok(ok)
 }
 
 /// sys_time - query current wall-clock time in seconds since Unix epoch (syscall 201).
@@ -596,8 +612,7 @@ pub(super) fn sys_clock_getres_on_cpu(
     if res.is_null() {
         return Ok(0);
     }
-    let coarse = matches!(clockid, CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE);
-    let res_ts = timespec_from_ns(crate::time::clock_resolution_ns(coarse));
+    let res_ts = timespec_from_ns(resolution_for_clock_ns(clockid));
     crate::usercopy::copy_to_user_u64x2_on_cpu(
         cpu,
         pid,
@@ -619,8 +634,7 @@ pub(super) fn sys_clock_getres(clockid: i32, res: *mut TimeSpec) -> SyscallResul
     if res.is_null() {
         return Ok(0);
     }
-    let coarse = matches!(clockid, CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE);
-    let res_ts = timespec_from_ns(crate::time::clock_resolution_ns(coarse));
+    let res_ts = timespec_from_ns(resolution_for_clock_ns(clockid));
     // lint-repr-c-copy: allow (no-padding: TimeSpec {i64,i64} = 16 bytes)
     let bytes = unsafe {
         core::slice::from_raw_parts(
@@ -714,8 +728,7 @@ pub(super) fn sys_clock_nanosleep(
                     .sleep_until_tick
                     .load(core::sync::atomic::Ordering::Acquire);
                 if cur == 0 || cur <= now_tick || cur > wake_tick {
-                    proc.sleep_until_tick
-                        .store(wake_tick, core::sync::atomic::Ordering::Release);
+                    proc.set_sleep_until_tick_locked(wake_tick, now_tick);
                     updated = true;
                 }
             });
@@ -730,11 +743,9 @@ pub(super) fn sys_clock_nanosleep(
                 return;
             }
             if let Some(pid) = self.pid {
+                let now_tick = crate::time::get_ticks();
                 let _ = crate::process::with_process_ref(pid, |proc_arc| {
-                    proc_arc
-                        .lock()
-                        .sleep_until_tick
-                        .store(0, core::sync::atomic::Ordering::Release);
+                    proc_arc.lock().set_sleep_until_tick_locked(0, now_tick);
                 });
             }
         }
@@ -1549,6 +1560,9 @@ mod timer_tests {
 
     #[test]
     fn clock_resolution_and_abstime_deadline_math() {
+        for clock in [CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID] {
+            assert_eq!(resolution_for_clock_ns(clock), 1_000_000);
+        }
         assert_eq!(crate::time::clock_resolution_ns(true), 1_000_000);
         assert!(crate::time::clock_resolution_ns(false) >= 1);
         assert_eq!(
@@ -1662,5 +1676,60 @@ mod timer_tests {
         // Process exit cleanup removes ITIMER_REAL too.
         cleanup_all_timers_for_process(tgid);
         assert_eq!(get_real_itimer(tgid), (0, 0));
+    }
+
+    #[test]
+    fn process_cputime_clock_retains_exited_worker_ticks() {
+        mm::publish_heap_budgets();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let (pid, proc_arc) = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let slot = (20..256)
+                .find(|&p| table.get(p).is_none_or(Option::is_none))
+                .expect("unused process slot");
+            let p = crate::process::Process::try_new_pcb(
+                slot,
+                0,
+                crate::process::ProcessNameSnapshot::from_parts("cputime-test", ""),
+                120,
+            )
+            .expect("pcb");
+            if table.len() <= slot {
+                let missing = slot + 1 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() <= slot {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            table[slot] = Some(p.clone());
+            (slot, p)
+        };
+        struct Cleanup {
+            prev: Option<ProcessId>,
+            pid: ProcessId,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.pid) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev: current_pid(),
+            pid,
+        };
+        crate::process::set_current_pid(Some(pid));
+
+        {
+            let mut p = proc_arc.lock();
+            p.cpu_time = 12;
+            p.sys_ticks = 4;
+            p.thread_group.record_exited_member_ticks(70, 30);
+        }
+        assert_eq!(read_clock_ns(CLOCK_PROCESS_CPUTIME_ID), Ok(112_000_000));
+        assert_eq!(read_clock_ns(CLOCK_THREAD_CPUTIME_ID), Ok(12_000_000));
     }
 }
