@@ -26437,6 +26437,11 @@ pub const CAP_AUDIT_READ: u32 = 37;
 pub const CAP_LAST_CAP: u32 = 40;
 pub const CAP_VALID_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
 
+/// Fixed userspace display values for unmapped IDs, exposed in /proc/sys/kernel.
+/// Authorization and ID comparisons must retain the unmapped state.
+pub const OVERFLOW_UID: u32 = 65534;
+pub const OVERFLOW_GID: u32 = 65534;
+
 /// Inherited IDs keep the single-write map in which they were assigned.
 /// A new user namespace can reuse the same numbers for unrelated IDs.
 /// The namespace chain is immutable. Store the ancestor level plus one
@@ -26887,12 +26892,12 @@ impl Credentials {
 
     pub(crate) fn visible_uids(&self, ns: &crate::UserNamespace) -> [u32; 4] {
         self.local_uids(ns)
-            .map(|id| if id == u32::MAX { 65534 } else { id })
+            .map(|id| if id == u32::MAX { OVERFLOW_UID } else { id })
     }
 
     pub(crate) fn visible_gids(&self, ns: &crate::UserNamespace) -> [u32; 4] {
         self.local_gids(ns)
-            .map(|id| if id == u32::MAX { 65534 } else { id })
+            .map(|id| if id == u32::MAX { OVERFLOW_GID } else { id })
     }
 
     pub fn host_group(&self, ns: &crate::UserNamespace, gid: u32) -> Option<u32> {
@@ -26916,7 +26921,7 @@ impl Credentials {
         }
         self.host_group(ns, gid)
             .and_then(|host| ns.map_gid_to_ns(host))
-            .unwrap_or(65534)
+            .unwrap_or(OVERFLOW_GID)
     }
 
     /// True if the effective Linux capability bit `cap` is currently raised.
