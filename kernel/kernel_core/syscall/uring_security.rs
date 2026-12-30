@@ -18204,9 +18204,9 @@ fn execute_io_uring_timeout(state: &IoUringState, sqe: &IoUringSqe) -> i32 {
         } else {
             crate::scheduler_hook::force_reschedule();
             #[cfg(target_os = "none")]
-            unsafe {
+            crate::process::halt_in_place_parked_process_ctx(|| unsafe {
                 core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-            }
+            });
             #[cfg(not(target_os = "none"))]
             core::hint::spin_loop();
         }
@@ -20039,9 +20039,9 @@ pub(super) fn sys_io_uring_enter(
             } else {
                 crate::scheduler_hook::force_reschedule();
                 #[cfg(target_os = "none")]
-                unsafe {
+                crate::process::halt_in_place_parked_process_ctx(|| unsafe {
                     core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-                }
+                });
                 #[cfg(not(target_os = "none"))]
                 core::hint::spin_loop();
             }
@@ -21981,8 +21981,7 @@ pub(super) fn mmap_secretmem_fd(
     offset: u64,
     is_shared: bool,
     prot: i32,
-    fixed: bool,
-    remap: bool,
+    arm: super::memory::MmapArm,
 ) -> Result<usize, SyscallError> {
     if !is_shared {
         return Err(SyscallError::EINVAL);
@@ -21990,7 +21989,8 @@ pub(super) fn mmap_secretmem_fd(
     if (offset & 0xfff) != 0 || length_aligned == 0 || (length_aligned & 0xfff) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if (fixed || remap) && (addr == 0 || (addr & 0xfff) != 0) {
+    let remap = arm == super::memory::MmapArm::Fixed;
+    if arm.is_fixed() && (addr == 0 || (addr & 0xfff) != 0) {
         return Err(SyscallError::EINVAL);
     }
     // Reject unknown prot bits or PROT_NONE (secretmem must be mapped with real perms).
@@ -22036,8 +22036,7 @@ pub(super) fn mmap_secretmem_fd(
                 addr,
                 length_aligned,
                 prot,
-                fixed,
-                remap,
+                arm,
                 Arc::clone(&existing),
                 page_offset,
                 None,
@@ -22102,8 +22101,7 @@ pub(super) fn mmap_secretmem_fd(
                 addr,
                 length_aligned,
                 prot,
-                fixed,
-                remap,
+                arm,
                 Arc::clone(&created),
                 page_offset,
                 remap,
