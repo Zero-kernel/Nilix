@@ -102,6 +102,34 @@ ffffffff80100267: ret
 ffffffff80100280 <kernel_core::scheduler_hook::reschedule_if_needed_inner>:
 ffffffff80100280: sub rsp, 0x320
 ffffffff80100287: ret
+
+ffffffff801002a0 <kernel_core::pid_namespace::assign_pid_chain_with_requested>:
+ffffffff801002a0: sub rsp, 0xa0
+ffffffff801002a7: ret
+
+ffffffff801002c0 <kernel_core::pid_namespace::assign_pid_chain_slow>:
+ffffffff801002c0: sub rsp, 0x700
+ffffffff801002c7: ret
+
+ffffffff801002e0 <kernel_core::pid_namespace::detach_pid_chain>:
+ffffffff801002e0: sub rsp, 0x100
+ffffffff801002e7: ret
+
+ffffffff80100300 <kernel_core::fork::copy_page_table_cow_with_shared_and_pool>:
+ffffffff80100300: sub rsp, 0xa00
+ffffffff80100307: ret
+
+ffffffff80100320 <<vfs::ext2::Ext2Inode>::write_buffered_mutation_inner>:
+ffffffff80100320: sub rsp, 0x1200
+ffffffff80100327: ret
+
+ffffffff80100340 <<vfs::ext2::Ext2Inode>::write_mutation_inner>:
+ffffffff80100340: sub rsp, 0x280
+ffffffff80100347: ret
+
+ffffffff80100360 <<vfs::ext2::Ext2Fs>::commit_metadata_transaction_inner>:
+ffffffff80100360: sub rsp, 0x700
+ffffffff80100367: ret
 """
 
 

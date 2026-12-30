@@ -730,6 +730,7 @@ macro_rules! define_paranoid_idt_stub_err {
                 "push r15",
                 "xor r12d, r12d",
                 "xor r14d, r14d",
+                "mov r13, cr3",
                 "mov ecx, 0xC0000101",
                 "rdmsr",
                 "test edx, edx",
@@ -745,7 +746,6 @@ macro_rules! define_paranoid_idt_stub_err {
                 "mov rax, qword ptr gs:[{percpu_kpti_kernel_cr3}]",
                 "test rax, rax",
                 "jz 2f",
-                "mov r13, cr3",
                 "mov rdx, rax",
                 "btr rdx, 63",
                 "cmp r13, rdx",
@@ -755,6 +755,10 @@ macro_rules! define_paranoid_idt_stub_err {
                 "2:",
                 "lea rdi, [rsp + {gpr_bytes} + 8]",
                 "mov rsi, [rsp + {gpr_bytes}]",
+                "mov rdx, r13",
+                "mov ecx, r14d",
+                "shl ecx, 1",
+                "or ecx, r12d",
                 "mov rbp, rsp",
                 "and rsp, -16",
                 "cld",
@@ -2893,6 +2897,8 @@ extern "C" fn device_not_available_handler(stack_frame: &mut InterruptStackFrame
 extern "C" fn double_fault_handler(
     stack_frame: &mut InterruptStackFrameValue,
     error_code: u64,
+    entry_cr3: u64,
+    stub_flags: u64,
 ) -> ! {
     // Immediately restore SMAP protection
     clac_if_smap();
@@ -2902,7 +2908,7 @@ extern "C" fn double_fault_handler(
     crate::syscall::assert_kernel_gs_base();
 
     #[cfg(not(feature = "ci_fault_diagnostics"))]
-    let _ = error_code;
+    let _ = (error_code, entry_cr3, stub_flags);
 
     // Emit detailed register/stack diagnostics lock-free in dedicated CI
     // diagnostic builds (never taking SERIAL_LOCK or dereferencing faulting RSP)
@@ -2910,11 +2916,16 @@ extern "C" fn double_fault_handler(
     #[cfg(feature = "ci_fault_diagnostics")]
     unsafe {
         let cpu = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(cpu_local::current_cpu_id);
+        let pid = kernel_core::process::current_pid_on_cpu(cpu).unwrap_or(0);
         let cr2 = x86_64::registers::control::Cr2::read_raw();
+        let (cr3_frame, cr3_pcid) = x86_64::registers::control::Cr3::read_raw();
+        let cur_cr3 = cr3_frame.start_address().as_u64() | (cr3_pcid as u64);
         let rsp0 = crate::gdt::get_kernel_stack().as_u64();
         let irqtop = crate::gdt::hardirq_stack_top(cpu);
         serial_write_str("\n[DOUBLE FAULT] cpu=");
         serial_write_hex(cpu as u64);
+        serial_write_str(" pid=");
+        serial_write_hex(pid as u64);
         serial_write_str(" err=");
         serial_write_hex(error_code);
         serial_write_str(" rip=");
@@ -2929,6 +2940,12 @@ extern "C" fn double_fault_handler(
         serial_write_hex(stack_frame.cpu_flags.bits());
         serial_write_str(" cr2=");
         serial_write_hex(cr2);
+        serial_write_str(" entry_cr3=");
+        serial_write_hex(entry_cr3);
+        serial_write_str(" cr3=");
+        serial_write_hex(cur_cr3);
+        serial_write_str(" swap=");
+        serial_write_hex(stub_flags);
         serial_write_str(" rsp0=");
         serial_write_hex(rsp0);
         serial_write_str(" irqtop=");

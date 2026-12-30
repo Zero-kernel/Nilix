@@ -82,6 +82,13 @@ CRITICAL_SYMBOL_FRAME_CAPS: tuple[tuple[str, int, bool], ...] = (
     ("kernel_core::syscall::fs::sys_splice_resolved", 5120, True),
     ("kernel_core::unix_socket::begin_unix_recv", 2048, True),
     ("audit::drain_all_per_cpu_with_token_until_cutoff", 2048, True),
+    ("kernel_core::pid_namespace::assign_pid_chain_with_requested", 1024, True),
+    ("kernel_core::pid_namespace::assign_pid_chain_slow", 3072, True),
+    ("kernel_core::pid_namespace::detach_pid_chain", 1024, True),
+    ("kernel_core::fork::copy_page_table_cow_with_shared_and_pool", 4096, True),
+    ("<vfs::ext2::Ext2Inode>::write_buffered_mutation_inner", 5632, True),
+    ("<vfs::ext2::Ext2Inode>::write_mutation_inner", 2048, True),
+    ("<vfs::ext2::Ext2Fs>::commit_metadata_transaction_inner", 3072, True),
 )
 
 # Forbidden direct call / tail-jump edges that previously caused catastrophic

@@ -4538,6 +4538,7 @@ pub unsafe fn copy_page_table_cow_with_shared(
     .map(|(user_root, _, _, _)| user_root)
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn copy_page_table_cow_with_shared_and_pool(
     parent_page_table: usize,
@@ -10343,13 +10344,13 @@ struct LeafUpdate {
     is_huge_2m: bool,
 }
 
-// Release builds have full NRVO and tiny stack frames, so 64 inline leaves
-// (~2 KiB) avoid heap allocation on typical processes. Unoptimized debug
-// builds duplicate value-returned structs across helper frames, so cap inline
-// capacity to 8 (~320 B) there to keep the fork call chain well under the
-// 32 KiB kernel stack budget.
+// Keep `CowClonePlan` compact on the fixed 32 KiB per-task kernel stack
+// (`KSTACK_PAGES = 8`): 32 inline leaves (~1.28 KiB) avoid heap allocation on
+// small processes while larger forks spill cleanly to `ChunkedLeafUpdates`,
+// cutting ~6.4 KiB off `copy_page_table_cow_with_shared_and_pool` vs 192.
+// Unoptimized debug builds cap inline capacity to 8 (~320 B).
 #[cfg(not(debug_assertions))]
-const COW_INLINE_LEAVES: usize = 192;
+const COW_INLINE_LEAVES: usize = 32;
 #[cfg(debug_assertions)]
 const COW_INLINE_LEAVES: usize = 8;
 const COW_INLINE_TABLES: usize = 16;
@@ -10400,8 +10401,8 @@ impl ChunkedLeafUpdates {
 }
 
 /// Small-buffer-optimized leaf ledger: avoids global heap allocator lock
-/// acquisitions on typical processes (<= 192 leaves) while falling back cleanly
-/// to fixed 40 KiB heap chunks for large address spaces (1M+ leaves).
+/// acquisitions on small processes (<= `COW_INLINE_LEAVES`) while falling back
+/// cleanly to fixed 40 KiB heap chunks for large address spaces (1M+ leaves).
 enum InlineLeafUpdates {
     Inline {
         buf: [core::mem::MaybeUninit<LeafUpdate>; COW_INLINE_LEAVES],

@@ -17118,6 +17118,7 @@ impl Ext2Fs {
             })
     }
 
+    #[inline(never)]
     fn commit_metadata_transaction_inner(
         &self,
         journal: &mut Ext2Journal,
@@ -24048,11 +24049,12 @@ impl Ext2Inode {
         self.write_buffered_mutation_inner(mode, data, None)
     }
 
+    #[inline(never)]
     fn write_buffered_mutation_inner(
         &self,
         mode: Ext2WriteMode,
         data: &[u8],
-        mapped_source: Option<&PageCacheEntry>,
+        mut mapped_source: Option<(&PageCacheEntry, &mut [u8; PAGE_SIZE])>,
     ) -> Result<(usize, u64), FsError> {
         if !self.is_file_inner() {
             return Err(self.non_regular_io_error());
@@ -24089,7 +24091,6 @@ impl Ext2Inode {
         // `O_APPEND` offset, mapped-page snapshot, and flags are recomputed
         // atomically on re-entry under the exact lock that commits the bytes.
         let preserve_mapped_cache = mapped_source.is_some();
-        let mut snap_buf = [0u8; PAGE_SIZE];
         let mut retried_inode_cap = false;
         let (inode_guard, raw_guard, offset, active_len, snap_gen) = loop {
             let inode_guard = self.write_lock.lock();
@@ -24122,9 +24123,9 @@ impl Ext2Inode {
             {
                 return Err(FsError::PermDenied);
             }
-            let (active_len, snap_gen) = if let Some(src_page) = mapped_source {
+            let (active_len, snap_gen) = if let Some((src_page, ref mut dst)) = mapped_source {
                 let (valid_len, gen) =
-                    Self::snapshot_mapped_page_bytes(src_page, current_size, offset, &mut snap_buf);
+                    Self::snapshot_mapped_page_bytes(src_page, current_size, offset, dst);
                 if valid_len == 0 {
                     if let Some(g) = gen {
                         let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
@@ -24177,11 +24178,12 @@ impl Ext2Inode {
             }
             break (inode_guard, raw_guard, offset, active_len, snap_gen);
         };
-        let data: &[u8] = if mapped_source.is_some() {
-            &snap_buf[..active_len]
-        } else {
-            data
-        };
+        let (mapped_page, data): (Option<&PageCacheEntry>, &[u8]) =
+            if let Some((src_page, snap)) = mapped_source {
+                (Some(src_page), &snap[..active_len])
+            } else {
+                (None, data)
+            };
 
         let mut scratch_opt: Option<Ext2MutationScratch> = None;
         let mut written = 0usize;
@@ -24232,7 +24234,7 @@ impl Ext2Inode {
                         scratch,
                     );
                     if let (Ok((count, _)), Some(src_page), Some(g)) =
-                        (&result, mapped_source, snap_gen)
+                        (&result, mapped_page, snap_gen)
                     {
                         if *count == data.len() {
                             let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
@@ -24396,7 +24398,7 @@ impl Ext2Inode {
             cursor = chunk_end;
         }
 
-        if let (Some(src_page), Some(g)) = (mapped_source, snap_gen) {
+        if let (Some(src_page), Some(g)) = (mapped_page, snap_gen) {
             let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
         }
         drop(raw_guard);
@@ -24412,13 +24414,14 @@ impl Ext2Inode {
         self.write_mutation_inner(mode, data, false, None, None)
     }
 
+    #[inline(never)]
     fn write_mutation_inner(
         &self,
         mode: Ext2WriteMode,
         data: &[u8],
         initializing: bool,
         direct_align: Option<usize>,
-        mapped_source: Option<&PageCacheEntry>,
+        mapped_source: Option<(&PageCacheEntry, &mut [u8; PAGE_SIZE])>,
     ) -> Result<(usize, u64), FsError> {
         if !initializing && !self.is_file_inner() {
             return Err(self.non_regular_io_error());
@@ -24470,21 +24473,21 @@ impl Ext2Inode {
                 current_size
             }
         };
-        let mut snap_buf = [0u8; PAGE_SIZE];
-        let (data, snap_gen) = if let Some(src_page) = mapped_source {
-            let (valid_len, gen) =
-                Self::snapshot_mapped_page_bytes(src_page, current_size, offset, &mut snap_buf);
-            if valid_len == 0 {
-                if let Some(g) = gen {
-                    let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
+        let (mapped_page, data, snap_gen): (Option<&PageCacheEntry>, &[u8], Option<u64>) =
+            if let Some((src_page, snap)) = mapped_source {
+                let (valid_len, gen) =
+                    Self::snapshot_mapped_page_bytes(src_page, current_size, offset, snap);
+                if valid_len == 0 {
+                    if let Some(g) = gen {
+                        let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
+                    }
+                    return Ok((0, offset));
                 }
-                return Ok((0, offset));
-            }
-            (&snap_buf[..valid_len], gen)
-        } else {
-            (data, None)
-        };
-        let preserve_mapped_cache = mapped_source.is_some();
+                (Some(src_page), &snap[..valid_len], gen)
+            } else {
+                (None, data, None)
+            };
+        let preserve_mapped_cache = mapped_page.is_some();
         if let Some(align) = direct_align {
             if !offset.is_multiple_of(align as u64) || !data.len().is_multiple_of(align) {
                 return Err(FsError::Invalid);
@@ -24634,7 +24637,7 @@ impl Ext2Inode {
             None,
         );
         if res.is_ok() {
-            if let (Some(src_page), Some(g)) = (mapped_source, snap_gen) {
+            if let (Some(src_page), Some(g)) = (mapped_page, snap_gen) {
                 let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
             }
         }
@@ -26682,13 +26685,14 @@ impl Inode for Ext2Inode {
         let page_off = page_index
             .checked_mul(PAGE_SIZE as u64)
             .ok_or(FsError::Invalid)?;
+        let mut snap_buf = [0u8; PAGE_SIZE];
         if sync_to_disk {
             let (written, _) = self.write_mutation_inner(
                 Ext2WriteMode::Positioned(page_off),
                 &[],
                 false,
                 None,
-                Some(page),
+                Some((page, &mut snap_buf)),
             )?;
             if written > 0 {
                 mm::page_cache::record_pages_written(1);
@@ -26697,7 +26701,7 @@ impl Inode for Ext2Inode {
             let _ = self.write_buffered_mutation_inner(
                 Ext2WriteMode::Positioned(page_off),
                 &[],
-                Some(page),
+                Some((page, &mut snap_buf)),
             )?;
         }
         Ok(())
