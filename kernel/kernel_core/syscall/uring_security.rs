@@ -3747,6 +3747,7 @@ static DEFERRED_URING_FALLBACK_OVERFLOW: AtomicBool = AtomicBool::new(false);
 /// can NEVER spin the deferred `io_uring` worker or trap inline callers.
 const DEFERRED_URING_ENOMEM_RETRY_SLOTS: usize = 64;
 const DEFERRED_URING_ENOMEM_BACKOFF_MS: u64 = 5;
+#[cfg(feature = "host_harness")]
 const DEFERRED_URING_ENOMEM_BACKOFF_NS: u64 = DEFERRED_URING_ENOMEM_BACKOFF_MS * 1_000_000;
 static DEFERRED_URING_ENOMEM_RETRY_RING_IDS: [AtomicU64; DEFERRED_URING_ENOMEM_RETRY_SLOTS] =
     [const { AtomicU64::new(0) }; DEFERRED_URING_ENOMEM_RETRY_SLOTS];
@@ -4340,22 +4341,25 @@ fn schedule_deferred_uring_perf_wake_work() {
         crate::workqueue::try_schedule_work_nosleep(drain_deferred_uring_perf_wakes_work, 0).is_ok()
     };
     if !queued {
-        // When invoked from a sleepable process context where no workqueue
-        // kthread is booted (e.g. hosted unit tests), execute inline strictly
-        // outside softirq/IRQ while keeping `DEFERRED_URING_WAKE_WORK_QUEUED`
-        // latched until the drain finishes its Dekker re-check. Inside softirq
-        // or IRQ context, release the queued flag, arm BOTH the softirq retry
-        // AND the process-context `DEFERRED_BIT_PERF_PROCESS_WORK` bit (which
-        // guarantees cold-start system workqueue startup in `reschedule_if_needed`),
-        // and NEVER touch `IO_URING_RINGS`.
+        // Under `host_harness` where kworker kthreads are not spawned, execute
+        // inline in sleepable process context while keeping
+        // `DEFERRED_URING_WAKE_WORK_QUEUED` latched until the Dekker re-check.
+        // On bare-metal, NEVER run the deep `io_uring` completion drain inline
+        // on an arbitrary caller stack (`reschedule_if_needed`, `#PF`,
+        // `sys_mmap`/`sys_clone`/`terminate_process`), which can exceed the
+        // 32 KiB per-task kernel stack; release the queued flag and arm retry
+        // via `DEFERRED_BIT_PERF_PROCESS_WORK` instead.
+        #[cfg(feature = "host_harness")]
         if can_sleep {
             drain_deferred_uring_perf_wakes_process_ctx();
-        } else {
-            DEFERRED_URING_WAKE_WORK_QUEUED.store(false, Ordering::Release);
-            DEFERRED_URING_WAKE_WORK_RETRY.store(true, Ordering::Release);
-            crate::scheduler_hook::notify_deferred_work(
-                crate::scheduler_hook::DEFERRED_BIT_PERF_PROCESS_WORK,
-            );
+            return;
+        }
+        DEFERRED_URING_WAKE_WORK_QUEUED.store(false, Ordering::Release);
+        DEFERRED_URING_WAKE_WORK_RETRY.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_PERF_PROCESS_WORK,
+        );
+        if !can_sleep {
             crate::request_resched_from_irq();
         }
     }
@@ -4672,19 +4676,31 @@ pub(crate) fn drain_deferred_perf_process_ctx() {
         schedule_deferred_uring_perf_wake_work();
     }
     if need_enomem && !schedule_deferred_uring_enomem_retry_work() {
-        // Delayed-work submission unavailable or failed (cold boot, hosted
-        // harness, or saturated delayed queue): atomically claim the monotonic
-        // backoff deadline via `fetch_update` so strictly ONE CPU executes a
-        // bounded retry pass per interval.
-        let now = crate::time::monotonic_ns();
-        let next_deadline = now.saturating_add(DEFERRED_URING_ENOMEM_BACKOFF_NS);
-        let claimed = DEFERRED_URING_ENOMEM_RETRY_NEXT_NS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur == 0 || now >= cur).then_some(next_deadline)
-            })
-            .is_ok();
-        if claimed {
-            drain_deferred_uring_enomem_retries_once();
+        // Under `host_harness` where delayed-work kworkers are not booted,
+        // fall back to a rate-limited inline retry pass. On bare-metal, NEVER
+        // run the deep `io_uring` completion drain inline on an arbitrary
+        // `reschedule_if_needed_inner` caller stack (`sys_clone`, `sys_execve`,
+        // `sys_mmap`, `#PF`, `timer_irq_exit_user`, `terminate_process`); keep
+        // `DEFERRED_BIT_PERF_PROCESS_WORK` armed so a `system_wq` kworker
+        // retries once delayed-work queue capacity reopens.
+        #[cfg(feature = "host_harness")]
+        {
+            let now = crate::time::monotonic_ns();
+            let next_deadline = now.saturating_add(DEFERRED_URING_ENOMEM_BACKOFF_NS);
+            let claimed = DEFERRED_URING_ENOMEM_RETRY_NEXT_NS
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (cur == 0 || now >= cur).then_some(next_deadline)
+                })
+                .is_ok();
+            if claimed {
+                drain_deferred_uring_enomem_retries_once();
+            }
+        }
+        #[cfg(not(feature = "host_harness"))]
+        {
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_PERF_PROCESS_WORK,
+            );
         }
     }
 }
@@ -7631,6 +7647,7 @@ fn finalize_removed_async_req_no_drain(
     )
 }
 
+#[inline(never)]
 fn finalize_removed_async_req_inner(
     state: &IoUringState,
     entry: AsyncReqEntry,
@@ -8285,10 +8302,13 @@ fn commit_observed_poll_readiness(
     }
 }
 
+const ASYNC_POLL_SNAP_BATCH: usize = 8;
+
 /// Probe all armed `IORING_OP_POLL_ADD` requests on `state` strictly outside
 /// `state.async_reqs` lock in bounded batches, completing ready oneshot polls
 /// and emitting `IORING_CQE_F_MORE` CQEs for ready multishot polls only on
 /// per-key readiness notifications.
+#[inline(never)]
 fn check_async_polls(state: &IoUringState) -> usize {
     resume_ready_iowq_jobs(state);
     let mut completed = flush_pending_poll_cqes(state);
@@ -8300,7 +8320,7 @@ fn check_async_polls(state: &IoUringState) -> usize {
             bool,
             Option<Arc<super::poll::FdKind>>,
             Option<(crate::process::ProcessId, u64)>,
-        ); 32] = [const { (0, 0, false, None, None) }; 32];
+        ); ASYNC_POLL_SNAP_BATCH] = [const { (0, 0, false, None, None) }; ASYNC_POLL_SNAP_BATCH];
         let mut snap_len = 0usize;
         #[cfg(test)]
         let before_probe;
@@ -8561,6 +8581,7 @@ enum MultishotCancelAction {
 
 /// Complete a `MultishotCancelAction` strictly outside `state.async_reqs.lock()`.
 /// Returns `1` if a terminal `-ECANCELED` CQE was published now, else `0`.
+#[inline(never)]
 fn finish_multishot_cancel_action(state: &IoUringState, action: MultishotCancelAction) -> usize {
     match action {
         MultishotCancelAction::None => 0,
@@ -8718,11 +8739,301 @@ fn commit_multishot_shot(
     }
 }
 
+#[inline(never)]
+fn commit_and_finalize_multishot_shot(
+    state: &IoUringState,
+    req_id: u64,
+    res: i32,
+    flags: u32,
+    accept_cap_id: Option<cap::CapId>,
+) -> (usize, bool) {
+    match commit_multishot_shot(state, req_id, res, flags, accept_cap_id) {
+        MultishotCommit::PostedActive => {
+            notify_cqe_published(state, true);
+            complete_count_reached_timeouts(state);
+            (1, false)
+        }
+        MultishotCommit::PostedAndFinalized(entry, final_res) => {
+            finalize_removed_async_req_already_posted(state, entry, final_res);
+            (1, true)
+        }
+        MultishotCommit::RetainedPending => (0, true),
+    }
+}
+
+#[inline(never)]
+fn execute_multishot_accept_shot(
+    state: &IoUringState,
+    req_id: u64,
+    fd: i32,
+    accept_flags: i32,
+    file: Arc<FileDescriptor>,
+    cap_entry: Option<cap::CapEntry>,
+    owner: IoUringOwnerCtx,
+) -> usize {
+    let mut completed = 0usize;
+    let mut shots_this_pass = 0usize;
+    let mut shot_released = false;
+    let mut rearm_notify = false;
+    let Ok(target_proc) = owner.verify_live() else {
+        let (delta, _) =
+            commit_and_finalize_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None);
+        return delta;
+    };
+    while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
+        if owner.verify_live().is_err() {
+            let (delta, _) =
+                commit_and_finalize_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None);
+            completed += delta;
+            shot_released = true;
+            break;
+        }
+        if !cq_has_free_slot(state) {
+            rearm_notify = true;
+            break;
+        }
+        match sys_accept4_file_nonblock_for_proc(
+            &target_proc,
+            &file,
+            cap_entry.as_ref(),
+            accept_flags,
+        ) {
+            Ok((new_fd, new_cap)) => {
+                // Close TOCTOU window: if the target process exec'd
+                // concurrently while accept installed `new_fd`, immediately
+                // revoke that exact FD by unique `new_cap` and cancel.
+                if owner.verify_live().is_err() {
+                    owner.close_fd_if_cap_matches(new_fd as i32, new_cap);
+                    let (delta, _) = commit_and_finalize_multishot_shot(
+                        state,
+                        req_id,
+                        IORING_ERR_ECANCELED,
+                        0,
+                        None,
+                    );
+                    completed += delta;
+                    shot_released = true;
+                    break;
+                }
+                audit_io_uring_sqe_result(
+                    IORING_OP_ACCEPT,
+                    &[fd as i64 as u64, 0, 0, accept_flags as u64, 0, 0],
+                    new_fd as i32,
+                    Some(&owner),
+                );
+                let (delta, released) = commit_and_finalize_multishot_shot(
+                    state,
+                    req_id,
+                    new_fd as i32,
+                    IORING_CQE_F_MORE,
+                    Some(new_cap),
+                );
+                completed += delta;
+                if released {
+                    shot_released = true;
+                    break;
+                }
+                shots_this_pass += 1;
+            }
+            Err(SyscallError::EAGAIN) => {
+                break;
+            }
+            Err(err) => {
+                audit_io_uring_sqe_result(
+                    IORING_OP_ACCEPT,
+                    &[fd as i64 as u64, 0, 0, accept_flags as u64, 0, 0],
+                    err as i32,
+                    Some(&owner),
+                );
+                let (delta, _) =
+                    commit_and_finalize_multishot_shot(state, req_id, err as i32, 0, None);
+                completed += delta;
+                shot_released = true;
+                break;
+            }
+        }
+    }
+    if !shot_released {
+        if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
+            rearm_notify = true;
+        }
+        let cancel_action = release_claimed_multishot_shot(state, req_id, rearm_notify);
+        completed += finish_multishot_cancel_action(state, cancel_action);
+    }
+    completed
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn execute_multishot_recv_shot(
+    state: &IoUringState,
+    cur_pid: Option<crate::process::ProcessId>,
+    req_id: u64,
+    fd: i32,
+    recv_flags: i32,
+    bgid: u16,
+    is_stream: bool,
+    file: Arc<FileDescriptor>,
+    cap_entry: Option<cap::CapEntry>,
+    owner: IoUringOwnerCtx,
+) -> usize {
+    let mut completed = 0usize;
+    let mut shots_this_pass = 0usize;
+    let mut shot_released = false;
+    let mut rearm_notify = false;
+    let Ok(verified_proc) = owner.verify_live() else {
+        let (delta, _) =
+            commit_and_finalize_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None);
+        return delta;
+    };
+    let in_owner_ctx = cur_pid == Some(owner.pid);
+    while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
+        if owner.verify_live().is_err() {
+            let (delta, _) =
+                commit_and_finalize_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None);
+            completed += delta;
+            shot_released = true;
+            break;
+        }
+        if !cq_has_free_slot(state) {
+            rearm_notify = true;
+            break;
+        }
+        let picked = match pop_provided_or_pbuf_ring(state, bgid, Some(&owner)) {
+            Ok(b) => b,
+            Err(err) => {
+                audit_io_uring_sqe_result(
+                    IORING_OP_RECV,
+                    &[fd as i64 as u64, 0, 0, recv_flags as u64, 0, 0],
+                    err as i32,
+                    Some(&owner),
+                );
+                let (delta, _) =
+                    commit_and_finalize_multishot_shot(state, req_id, err as i32, 0, None);
+                completed += delta;
+                shot_released = true;
+                break;
+            }
+        };
+        let recv_res: SyscallResult = if in_owner_ctx {
+            sys_recvfrom_file_nonblock(
+                &file,
+                cap_entry.as_ref(),
+                picked.buf.addr as *mut u8,
+                picked.buf.len as usize,
+                recv_flags,
+            )
+        } else {
+            let buf_len = picked.buf.len as usize;
+            let mut dst_off = 0usize;
+            sys_recvfrom_file_nonblock_with_commit(
+                &verified_proc,
+                &file,
+                cap_entry.as_ref(),
+                buf_len,
+                recv_flags,
+                |chunk| {
+                    let dst_addr = (picked.buf.addr as usize)
+                        .checked_add(dst_off)
+                        .ok_or(SyscallError::EFAULT)?;
+                    owner.copy_to_user_bytes(dst_addr, chunk)?;
+                    dst_off = dst_off.saturating_add(chunk.len());
+                    Ok(())
+                },
+            )
+        };
+        let (picked_addr, picked_len) = (picked.buf.addr, picked.buf.len as u64);
+        match recv_res {
+            Ok(0) if is_stream => {
+                restore_provided_or_pbuf_ring(state, bgid, picked);
+                audit_io_uring_sqe_result(
+                    IORING_OP_RECV,
+                    &[
+                        fd as i64 as u64,
+                        picked_addr,
+                        picked_len,
+                        recv_flags as u64,
+                        0,
+                        0,
+                    ],
+                    0,
+                    Some(&owner),
+                );
+                let (delta, _) = commit_and_finalize_multishot_shot(state, req_id, 0, 0, None);
+                completed += delta;
+                shot_released = true;
+                break;
+            }
+            Ok(n) => {
+                commit_provided_or_pbuf_ring(state, bgid, &picked);
+                audit_io_uring_sqe_result(
+                    IORING_OP_RECV,
+                    &[
+                        fd as i64 as u64,
+                        picked_addr,
+                        picked_len,
+                        recv_flags as u64,
+                        0,
+                        0,
+                    ],
+                    n as i32,
+                    Some(&owner),
+                );
+                let cqe_flags = IORING_CQE_F_MORE
+                    | IORING_CQE_F_BUFFER
+                    | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT);
+                let (delta, released) =
+                    commit_and_finalize_multishot_shot(state, req_id, n as i32, cqe_flags, None);
+                completed += delta;
+                if released {
+                    shot_released = true;
+                    break;
+                }
+                shots_this_pass += 1;
+            }
+            Err(SyscallError::EAGAIN) => {
+                restore_provided_or_pbuf_ring(state, bgid, picked);
+                break;
+            }
+            Err(err) => {
+                restore_provided_or_pbuf_ring(state, bgid, picked);
+                audit_io_uring_sqe_result(
+                    IORING_OP_RECV,
+                    &[
+                        fd as i64 as u64,
+                        picked_addr,
+                        picked_len,
+                        recv_flags as u64,
+                        0,
+                        0,
+                    ],
+                    err as i32,
+                    Some(&owner),
+                );
+                let (delta, _) =
+                    commit_and_finalize_multishot_shot(state, req_id, err as i32, 0, None);
+                completed += delta;
+                shot_released = true;
+                break;
+            }
+        }
+    }
+    if !shot_released {
+        if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
+            rearm_notify = true;
+        }
+        let cancel_action = release_claimed_multishot_shot(state, req_id, rearm_notify);
+        completed += finish_multishot_cancel_action(state, cancel_action);
+    }
+    completed
+}
+
 /// Drain ready `IORING_ACCEPT_MULTISHOT` and `IORING_RECV_MULTISHOT` requests
 /// from either the owning process context OR a background readiness worker
 /// (`io-ctrl` / `SQPOLL`) using the retained `owner` context. Completing shots
 /// directly on worker callbacks ensures CQEs are published and any `poll()`,
 /// `epoll_wait()`, or registered `eventfd` waiter wakes immediately.
+#[inline(never)]
 fn check_async_multishot_ops(state: &IoUringState) -> usize {
     enum ShotSnap {
         Accept {
@@ -8905,127 +9216,15 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                 owner,
             } => {
                 cursor_req_id = req_id;
-                let mut shots_this_pass = 0usize;
-                let mut shot_released = false;
-                let mut rearm_notify = false;
-                let Ok(target_proc) = owner.verify_live() else {
-                    match commit_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None) {
-                        MultishotCommit::PostedAndFinalized(entry, res) => {
-                            finalize_removed_async_req_already_posted(state, entry, res);
-                            completed += 1;
-                        }
-                        MultishotCommit::RetainedPending | MultishotCommit::PostedActive => {}
-                    }
-                    continue;
-                };
-                while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
-                    if owner.verify_live().is_err() {
-                        match commit_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None) {
-                            MultishotCommit::PostedAndFinalized(entry, res) => {
-                                finalize_removed_async_req_already_posted(state, entry, res);
-                                completed += 1;
-                            }
-                            MultishotCommit::RetainedPending | MultishotCommit::PostedActive => {}
-                        }
-                        shot_released = true;
-                        break;
-                    }
-                    if !cq_has_free_slot(state) {
-                        rearm_notify = true;
-                        break;
-                    }
-                    match sys_accept4_file_nonblock_for_proc(
-                        &target_proc,
-                        &file,
-                        cap_entry.as_ref(),
-                        accept_flags,
-                    ) {
-                        Ok((new_fd, new_cap)) => {
-                            // Close TOCTOU window: if the target process exec'd
-                            // concurrently while accept installed `new_fd`, immediately
-                            // revoke that exact FD by unique `new_cap` and cancel.
-                            if owner.verify_live().is_err() {
-                                owner.close_fd_if_cap_matches(new_fd as i32, new_cap);
-                                match commit_multishot_shot(
-                                    state,
-                                    req_id,
-                                    IORING_ERR_ECANCELED,
-                                    0,
-                                    None,
-                                ) {
-                                    MultishotCommit::PostedAndFinalized(entry, res) => {
-                                        finalize_removed_async_req_already_posted(
-                                            state, entry, res,
-                                        );
-                                        completed += 1;
-                                    }
-                                    MultishotCommit::RetainedPending
-                                    | MultishotCommit::PostedActive => {}
-                                }
-                                shot_released = true;
-                                break;
-                            }
-                            audit_io_uring_sqe_result(
-                                IORING_OP_ACCEPT,
-                                &[fd as i64 as u64, 0, 0, accept_flags as u64, 0, 0],
-                                new_fd as i32,
-                                Some(&owner),
-                            );
-                            match commit_multishot_shot(
-                                state,
-                                req_id,
-                                new_fd as i32,
-                                IORING_CQE_F_MORE,
-                                Some(new_cap),
-                            ) {
-                                MultishotCommit::PostedActive => {
-                                    notify_cqe_published(state, true);
-                                    complete_count_reached_timeouts(state);
-                                    completed += 1;
-                                    shots_this_pass += 1;
-                                }
-                                MultishotCommit::PostedAndFinalized(entry, res) => {
-                                    finalize_removed_async_req_already_posted(state, entry, res);
-                                    completed += 1;
-                                    shot_released = true;
-                                    break;
-                                }
-                                MultishotCommit::RetainedPending => {
-                                    shot_released = true;
-                                    break;
-                                }
-                            }
-                        }
-                        Err(SyscallError::EAGAIN) => {
-                            break;
-                        }
-                        Err(err) => {
-                            audit_io_uring_sqe_result(
-                                IORING_OP_ACCEPT,
-                                &[fd as i64 as u64, 0, 0, accept_flags as u64, 0, 0],
-                                err as i32,
-                                Some(&owner),
-                            );
-                            match commit_multishot_shot(state, req_id, err as i32, 0, None) {
-                                MultishotCommit::PostedAndFinalized(entry, res) => {
-                                    finalize_removed_async_req_already_posted(state, entry, res);
-                                    completed += 1;
-                                }
-                                MultishotCommit::RetainedPending
-                                | MultishotCommit::PostedActive => {}
-                            }
-                            shot_released = true;
-                            break;
-                        }
-                    }
-                }
-                if !shot_released {
-                    if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
-                        rearm_notify = true;
-                    }
-                    let cancel_action = release_claimed_multishot_shot(state, req_id, rearm_notify);
-                    completed += finish_multishot_cancel_action(state, cancel_action);
-                }
+                completed += execute_multishot_accept_shot(
+                    state,
+                    req_id,
+                    fd,
+                    accept_flags,
+                    file,
+                    cap_entry,
+                    owner,
+                );
             }
             ShotSnap::Recv {
                 req_id,
@@ -9038,188 +9237,9 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                 owner,
             } => {
                 cursor_req_id = req_id;
-                let mut shots_this_pass = 0usize;
-                let mut shot_released = false;
-                let mut rearm_notify = false;
-                let Ok(verified_proc) = owner.verify_live() else {
-                    match commit_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None) {
-                        MultishotCommit::PostedAndFinalized(entry, res) => {
-                            finalize_removed_async_req_already_posted(state, entry, res);
-                            completed += 1;
-                        }
-                        MultishotCommit::RetainedPending | MultishotCommit::PostedActive => {}
-                    }
-                    continue;
-                };
-                let in_owner_ctx = cur_pid == Some(owner.pid);
-                while shots_this_pass < IORING_MULTISHOT_BATCH_LIMIT {
-                    if owner.verify_live().is_err() {
-                        match commit_multishot_shot(state, req_id, IORING_ERR_ECANCELED, 0, None) {
-                            MultishotCommit::PostedAndFinalized(entry, res) => {
-                                finalize_removed_async_req_already_posted(state, entry, res);
-                                completed += 1;
-                            }
-                            MultishotCommit::RetainedPending | MultishotCommit::PostedActive => {}
-                        }
-                        shot_released = true;
-                        break;
-                    }
-                    if !cq_has_free_slot(state) {
-                        rearm_notify = true;
-                        break;
-                    }
-                    let picked = match pop_provided_or_pbuf_ring(state, bgid, Some(&owner)) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            audit_io_uring_sqe_result(
-                                IORING_OP_RECV,
-                                &[fd as i64 as u64, 0, 0, recv_flags as u64, 0, 0],
-                                err as i32,
-                                Some(&owner),
-                            );
-                            match commit_multishot_shot(state, req_id, err as i32, 0, None) {
-                                MultishotCommit::PostedAndFinalized(entry, res) => {
-                                    finalize_removed_async_req_already_posted(state, entry, res);
-                                    completed += 1;
-                                }
-                                MultishotCommit::RetainedPending
-                                | MultishotCommit::PostedActive => {}
-                            }
-                            shot_released = true;
-                            break;
-                        }
-                    };
-                    let recv_res: SyscallResult = if in_owner_ctx {
-                        sys_recvfrom_file_nonblock(
-                            &file,
-                            cap_entry.as_ref(),
-                            picked.buf.addr as *mut u8,
-                            picked.buf.len as usize,
-                            recv_flags,
-                        )
-                    } else {
-                        let buf_len = picked.buf.len as usize;
-                        let mut dst_off = 0usize;
-                        sys_recvfrom_file_nonblock_with_commit(
-                            &verified_proc,
-                            &file,
-                            cap_entry.as_ref(),
-                            buf_len,
-                            recv_flags,
-                            |chunk| {
-                                let dst_addr = (picked.buf.addr as usize)
-                                    .checked_add(dst_off)
-                                    .ok_or(SyscallError::EFAULT)?;
-                                owner.copy_to_user_bytes(dst_addr, chunk)?;
-                                dst_off = dst_off.saturating_add(chunk.len());
-                                Ok(())
-                            },
-                        )
-                    };
-                    let (picked_addr, picked_len) = (picked.buf.addr, picked.buf.len as u64);
-                    match recv_res {
-                        Ok(0) if is_stream => {
-                            restore_provided_or_pbuf_ring(state, bgid, picked);
-                            audit_io_uring_sqe_result(
-                                IORING_OP_RECV,
-                                &[
-                                    fd as i64 as u64,
-                                    picked_addr,
-                                    picked_len,
-                                    recv_flags as u64,
-                                    0,
-                                    0,
-                                ],
-                                0,
-                                Some(&owner),
-                            );
-                            match commit_multishot_shot(state, req_id, 0, 0, None) {
-                                MultishotCommit::PostedAndFinalized(entry, res) => {
-                                    finalize_removed_async_req_already_posted(state, entry, res);
-                                    completed += 1;
-                                }
-                                MultishotCommit::RetainedPending
-                                | MultishotCommit::PostedActive => {}
-                            }
-                            shot_released = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            commit_provided_or_pbuf_ring(state, bgid, &picked);
-                            audit_io_uring_sqe_result(
-                                IORING_OP_RECV,
-                                &[
-                                    fd as i64 as u64,
-                                    picked_addr,
-                                    picked_len,
-                                    recv_flags as u64,
-                                    0,
-                                    0,
-                                ],
-                                n as i32,
-                                Some(&owner),
-                            );
-                            let cqe_flags = IORING_CQE_F_MORE
-                                | IORING_CQE_F_BUFFER
-                                | (u32::from(picked.buf.bid) << IORING_CQE_BUFFER_SHIFT);
-                            match commit_multishot_shot(state, req_id, n as i32, cqe_flags, None) {
-                                MultishotCommit::PostedActive => {
-                                    notify_cqe_published(state, true);
-                                    complete_count_reached_timeouts(state);
-                                    completed += 1;
-                                    shots_this_pass += 1;
-                                }
-                                MultishotCommit::PostedAndFinalized(entry, res) => {
-                                    finalize_removed_async_req_already_posted(state, entry, res);
-                                    completed += 1;
-                                    shot_released = true;
-                                    break;
-                                }
-                                MultishotCommit::RetainedPending => {
-                                    shot_released = true;
-                                    break;
-                                }
-                            }
-                        }
-                        Err(SyscallError::EAGAIN) => {
-                            restore_provided_or_pbuf_ring(state, bgid, picked);
-                            break;
-                        }
-                        Err(err) => {
-                            restore_provided_or_pbuf_ring(state, bgid, picked);
-                            audit_io_uring_sqe_result(
-                                IORING_OP_RECV,
-                                &[
-                                    fd as i64 as u64,
-                                    picked_addr,
-                                    picked_len,
-                                    recv_flags as u64,
-                                    0,
-                                    0,
-                                ],
-                                err as i32,
-                                Some(&owner),
-                            );
-                            match commit_multishot_shot(state, req_id, err as i32, 0, None) {
-                                MultishotCommit::PostedAndFinalized(entry, res) => {
-                                    finalize_removed_async_req_already_posted(state, entry, res);
-                                    completed += 1;
-                                }
-                                MultishotCommit::RetainedPending
-                                | MultishotCommit::PostedActive => {}
-                            }
-                            shot_released = true;
-                            break;
-                        }
-                    }
-                }
-                if !shot_released {
-                    if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
-                        rearm_notify = true;
-                    }
-                    let cancel_action = release_claimed_multishot_shot(state, req_id, rearm_notify);
-                    completed += finish_multishot_cancel_action(state, cancel_action);
-                }
+                completed += execute_multishot_recv_shot(
+                    state, cur_pid, req_id, fd, recv_flags, bgid, is_stream, file, cap_entry, owner,
+                );
             }
         }
     }
@@ -9241,6 +9261,350 @@ fn check_async_timeouts_at(state: &IoUringState, now_ns: u64) -> usize {
     check_async_timeouts_at_inner(state, now_ns, None)
 }
 
+#[inline(never)]
+fn expire_one_async_timeout_at_inner(
+    state: &IoUringState,
+    now_ns: u64,
+    executing_req_id: Option<u64>,
+) -> bool {
+    #[allow(clippy::large_enum_variant)]
+    enum TimeoutOutcome {
+        PostedAndRemoved {
+            t_entry: AsyncReqEntry,
+            timeout_res: i32,
+            target_posted: Option<AsyncReqEntry>,
+            target_detached: Option<DetachedAsyncResources>,
+        },
+        RetainedInPlace {
+            t_detached: DetachedAsyncResources,
+            target_posted: Option<AsyncReqEntry>,
+            target_detached: Option<DetachedAsyncResources>,
+        },
+    }
+    let mut outcome: Option<TimeoutOutcome> = None;
+    {
+        let mut reqs = state.async_reqs.lock();
+        let mut idx = 0usize;
+        while idx < reqs.len() {
+            // Reconcile count-based satisfaction BEFORE checking deadline so
+            // a satisfied timeout whose completion hit CQ saturation can
+            // NEVER subsequently expire with `-ETIME`.
+            if let AsyncReqKind::Timeout {
+                start_cq_seq,
+                target_events,
+                linked_target_id: None,
+                ref mut satisfied_pending,
+                completed_res: None,
+                ..
+            } = reqs.as_mut_slice()[idx].kind
+            {
+                if count_timeout_is_satisfied(
+                    state,
+                    start_cq_seq,
+                    target_events,
+                    *satisfied_pending,
+                ) {
+                    *satisfied_pending = true;
+                    idx += 1;
+                    continue;
+                }
+            }
+            let is_expired = match reqs.as_slice()[idx].kind {
+                AsyncReqKind::Timeout {
+                    deadline_ns,
+                    claimed_by_worker: false,
+                    satisfied_pending: false,
+                    completed_res: None,
+                    ..
+                } => now_ns >= deadline_ns,
+                _ => false,
+            };
+            if is_expired {
+                // A stream attempt may still return zero-progress EAGAIN.
+                // Leave its expired timer attached until the worker can
+                // distinguish that case from a committed prefix.
+                if let AsyncReqKind::Timeout {
+                    linked_target_id: Some(target),
+                    ..
+                } = reqs.as_slice()[idx].kind
+                {
+                    if let Some(parent) =
+                        reqs.as_mut_slice().iter_mut().find(|r| r.req_id == target)
+                    {
+                        if let AsyncReqKind::IoWq {
+                            running: true,
+                            wait_key,
+                            can_park_throttle,
+                            completed_cqe: None,
+                            completed_primary_res: None,
+                            ref mut cancel_if_blocked,
+                            ref mut timer_expired,
+                            ..
+                        } = parent.kind
+                        {
+                            if wait_key.is_some() || can_park_throttle {
+                                *cancel_if_blocked = true;
+                                *timer_expired = true;
+                                if let AsyncReqKind::Timeout {
+                                    ref mut claimed_by_worker,
+                                    ..
+                                } = reqs.as_mut_slice()[idx].kind
+                                {
+                                    *claimed_by_worker = true;
+                                }
+                                if Some(reqs.as_slice()[idx].req_id) == executing_req_id {
+                                    reqs.as_mut_slice()[idx].work_id = None;
+                                }
+                                idx += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let t_req_id = reqs.as_slice()[idx].req_id;
+                let t_ud = reqs.as_slice()[idx].user_data;
+                let linked_tid = match reqs.as_slice()[idx].kind {
+                    AsyncReqKind::Timeout {
+                        linked_target_id, ..
+                    } => linked_target_id,
+                    _ => None,
+                };
+                if Some(t_req_id) == executing_req_id {
+                    reqs.as_mut_slice()[idx].work_id = None;
+                }
+                let mut timeout_res = IORING_ERR_ETIME;
+                let mut target_posted: Option<AsyncReqEntry> = None;
+                let mut target_detached: Option<DetachedAsyncResources> = None;
+                if let Some(tid) = linked_tid {
+                    if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == tid) {
+                        match reqs.as_mut_slice()[pos].kind {
+                            AsyncReqKind::IoWq {
+                                running: true,
+                                completed_cqe: None,
+                                completed_primary_res: None,
+                                ref mut cancel_if_blocked,
+                                ..
+                            } => {
+                                *cancel_if_blocked = true;
+                                reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                timeout_res = IORING_ERR_ECANCELED;
+                            }
+                            AsyncReqKind::IoWq {
+                                completed_cqe: Some(_),
+                                ..
+                            }
+                            | AsyncReqKind::IoWq {
+                                completed_primary_res: Some(_),
+                                ..
+                            }
+                            | AsyncReqKind::Timeout {
+                                completed_res: Some(_),
+                                ..
+                            } => {
+                                reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                timeout_res = IORING_ERR_ECANCELED;
+                            }
+                            AsyncReqKind::Timeout {
+                                start_cq_seq,
+                                target_events,
+                                linked_target_id: None,
+                                ref mut satisfied_pending,
+                                ..
+                            } if count_timeout_is_satisfied(
+                                state,
+                                start_cq_seq,
+                                target_events,
+                                *satisfied_pending,
+                            ) =>
+                            {
+                                *satisfied_pending = true;
+                                reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                timeout_res = IORING_ERR_ECANCELED;
+                            }
+                            AsyncReqKind::MultishotAccept {
+                                shot_in_progress,
+                                pending_cqe,
+                                ref mut cancel_pending,
+                                ref mut notify_pending,
+                                ..
+                            }
+                            | AsyncReqKind::MultishotRecv {
+                                shot_in_progress,
+                                pending_cqe,
+                                ref mut cancel_pending,
+                                ref mut notify_pending,
+                                ..
+                            } if shot_in_progress || pending_cqe.is_some() => {
+                                let already_terminal =
+                                    pending_cqe.is_some_and(|p| (p.flags & IORING_CQE_F_MORE) == 0);
+                                if !already_terminal {
+                                    *cancel_pending = true;
+                                    *notify_pending = true;
+                                }
+                                reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                timeout_res = IORING_ERR_ECANCELED;
+                            }
+                            AsyncReqKind::Poll {
+                                pending_terminal_cqe: Some(_),
+                                ..
+                            } => {
+                                // Already captured terminal readiness: do not set
+                                // `cancel_pending` so `MORE -> POLLHUP` flushes intact.
+                                reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                timeout_res = IORING_ERR_ECANCELED;
+                            }
+                            AsyncReqKind::Poll {
+                                pending_cqe: Some(pending),
+                                ref mut cancel_pending,
+                                ..
+                            } => {
+                                if !pending.terminal {
+                                    *cancel_pending = true;
+                                }
+                                reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                timeout_res = IORING_ERR_ECANCELED;
+                            }
+                            _ => {
+                                reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                let target_ud = reqs.as_slice()[pos].user_data;
+                                let target_is_to = matches!(
+                                    reqs.as_slice()[pos].kind,
+                                    AsyncReqKind::Timeout {
+                                        linked_target_id: None,
+                                        ..
+                                    }
+                                );
+                                if write_cqe_slot_full(
+                                    state,
+                                    target_ud,
+                                    IORING_ERR_ECANCELED,
+                                    0,
+                                    false,
+                                    target_is_to,
+                                    None,
+                                    0,
+                                    false,
+                                )
+                                .is_some()
+                                {
+                                    target_posted = reqs.remove(pos);
+                                    if pos < idx {
+                                        idx -= 1;
+                                    }
+                                } else {
+                                    target_detached = Some(mark_async_req_canceled_in_place(
+                                        &mut reqs.as_mut_slice()[pos],
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        // Parent already won completion and was removed from `reqs`.
+                        timeout_res = IORING_ERR_ECANCELED;
+                    }
+                }
+
+                // Publish timeout CQE BEFORE removing; if CQ+overflow are full
+                // or OOM, durably retain `completed_res` inside `state.async_reqs`.
+                if write_cqe_slot_full(
+                    state,
+                    t_ud,
+                    timeout_res,
+                    0,
+                    false,
+                    linked_tid.is_none(),
+                    None,
+                    0,
+                    false,
+                )
+                .is_some()
+                {
+                    if let Some(t_entry) = reqs.remove(idx) {
+                        outcome = Some(TimeoutOutcome::PostedAndRemoved {
+                            t_entry,
+                            timeout_res,
+                            target_posted,
+                            target_detached,
+                        });
+                        break;
+                    }
+                } else {
+                    let t_wid = reqs.as_mut_slice()[idx].work_id.take();
+                    if let AsyncReqKind::Timeout {
+                        ref mut claimed_by_worker,
+                        ref mut completed_res,
+                        ..
+                    } = reqs.as_mut_slice()[idx].kind
+                    {
+                        *claimed_by_worker = false;
+                        *completed_res = Some(timeout_res);
+                    }
+                    outcome = Some(TimeoutOutcome::RetainedInPlace {
+                        t_detached: DetachedAsyncResources {
+                            req_id: t_req_id,
+                            is_timeout: true,
+                            work_id: t_wid,
+                            wait_key: None,
+                            file: None,
+                            arc_file: None,
+                            throttle_cookie: 0,
+                            throttle_work_id: None,
+                        },
+                        target_posted,
+                        target_detached,
+                    });
+                    break;
+                }
+            }
+            idx += 1;
+        }
+    }
+    let Some(res_out) = outcome else {
+        return false;
+    };
+    match res_out {
+        TimeoutOutcome::PostedAndRemoved {
+            t_entry,
+            timeout_res,
+            target_posted,
+            target_detached,
+        } => {
+            if let Some(target) = target_posted {
+                finalize_removed_async_req_already_posted_at(
+                    state,
+                    target,
+                    IORING_ERR_ECANCELED,
+                    now_ns,
+                );
+            }
+            if let Some(td) = target_detached {
+                cleanup_detached_async_resources_at(state, td, Some(now_ns));
+            }
+            finalize_removed_async_req_already_posted_at(state, t_entry, timeout_res, now_ns);
+        }
+        TimeoutOutcome::RetainedInPlace {
+            t_detached,
+            target_posted,
+            target_detached,
+        } => {
+            if let Some(target) = target_posted {
+                finalize_removed_async_req_already_posted_at(
+                    state,
+                    target,
+                    IORING_ERR_ECANCELED,
+                    now_ns,
+                );
+            }
+            if let Some(td) = target_detached {
+                cleanup_detached_async_resources_at(state, td, Some(now_ns));
+            }
+            cleanup_detached_async_resources_at(state, t_detached, Some(now_ns));
+        }
+    }
+    true
+}
+
+#[inline(never)]
 fn check_async_timeouts_at_inner(
     state: &IoUringState,
     now_ns: u64,
@@ -9248,343 +9612,8 @@ fn check_async_timeouts_at_inner(
 ) -> usize {
     let count_completed = complete_ready_count_timeouts_no_drain(state);
     let mut total_expired = count_completed;
-    loop {
-        #[allow(clippy::large_enum_variant)]
-        enum TimeoutOutcome {
-            PostedAndRemoved {
-                t_entry: AsyncReqEntry,
-                timeout_res: i32,
-                target_posted: Option<AsyncReqEntry>,
-                target_detached: Option<DetachedAsyncResources>,
-            },
-            RetainedInPlace {
-                t_detached: DetachedAsyncResources,
-                target_posted: Option<AsyncReqEntry>,
-                target_detached: Option<DetachedAsyncResources>,
-            },
-        }
-        let mut outcome: Option<TimeoutOutcome> = None;
-        {
-            let mut reqs = state.async_reqs.lock();
-            let mut idx = 0usize;
-            while idx < reqs.len() {
-                // Reconcile count-based satisfaction BEFORE checking deadline so
-                // a satisfied timeout whose completion hit CQ saturation can
-                // NEVER subsequently expire with `-ETIME`.
-                if let AsyncReqKind::Timeout {
-                    start_cq_seq,
-                    target_events,
-                    linked_target_id: None,
-                    ref mut satisfied_pending,
-                    completed_res: None,
-                    ..
-                } = reqs.as_mut_slice()[idx].kind
-                {
-                    if count_timeout_is_satisfied(
-                        state,
-                        start_cq_seq,
-                        target_events,
-                        *satisfied_pending,
-                    ) {
-                        *satisfied_pending = true;
-                        idx += 1;
-                        continue;
-                    }
-                }
-                let is_expired = match reqs.as_slice()[idx].kind {
-                    AsyncReqKind::Timeout {
-                        deadline_ns,
-                        claimed_by_worker: false,
-                        satisfied_pending: false,
-                        completed_res: None,
-                        ..
-                    } => now_ns >= deadline_ns,
-                    _ => false,
-                };
-                if is_expired {
-                    // A stream attempt may still return zero-progress EAGAIN.
-                    // Leave its expired timer attached until the worker can
-                    // distinguish that case from a committed prefix.
-                    if let AsyncReqKind::Timeout {
-                        linked_target_id: Some(target),
-                        ..
-                    } = reqs.as_slice()[idx].kind
-                    {
-                        if let Some(parent) =
-                            reqs.as_mut_slice().iter_mut().find(|r| r.req_id == target)
-                        {
-                            if let AsyncReqKind::IoWq {
-                                running: true,
-                                wait_key,
-                                can_park_throttle,
-                                completed_cqe: None,
-                                completed_primary_res: None,
-                                ref mut cancel_if_blocked,
-                                ref mut timer_expired,
-                                ..
-                            } = parent.kind
-                            {
-                                if wait_key.is_some() || can_park_throttle {
-                                    *cancel_if_blocked = true;
-                                    *timer_expired = true;
-                                    if let AsyncReqKind::Timeout {
-                                        ref mut claimed_by_worker,
-                                        ..
-                                    } = reqs.as_mut_slice()[idx].kind
-                                    {
-                                        *claimed_by_worker = true;
-                                    }
-                                    if Some(reqs.as_slice()[idx].req_id) == executing_req_id {
-                                        reqs.as_mut_slice()[idx].work_id = None;
-                                    }
-                                    idx += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    let t_req_id = reqs.as_slice()[idx].req_id;
-                    let t_ud = reqs.as_slice()[idx].user_data;
-                    let linked_tid = match reqs.as_slice()[idx].kind {
-                        AsyncReqKind::Timeout {
-                            linked_target_id, ..
-                        } => linked_target_id,
-                        _ => None,
-                    };
-                    if Some(t_req_id) == executing_req_id {
-                        reqs.as_mut_slice()[idx].work_id = None;
-                    }
-                    let mut timeout_res = IORING_ERR_ETIME;
-                    let mut target_posted: Option<AsyncReqEntry> = None;
-                    let mut target_detached: Option<DetachedAsyncResources> = None;
-                    if let Some(tid) = linked_tid {
-                        if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == tid) {
-                            match reqs.as_mut_slice()[pos].kind {
-                                AsyncReqKind::IoWq {
-                                    running: true,
-                                    completed_cqe: None,
-                                    completed_primary_res: None,
-                                    ref mut cancel_if_blocked,
-                                    ..
-                                } => {
-                                    *cancel_if_blocked = true;
-                                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                    timeout_res = IORING_ERR_ECANCELED;
-                                }
-                                AsyncReqKind::IoWq {
-                                    completed_cqe: Some(_),
-                                    ..
-                                }
-                                | AsyncReqKind::IoWq {
-                                    completed_primary_res: Some(_),
-                                    ..
-                                }
-                                | AsyncReqKind::Timeout {
-                                    completed_res: Some(_),
-                                    ..
-                                } => {
-                                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                    timeout_res = IORING_ERR_ECANCELED;
-                                }
-                                AsyncReqKind::Timeout {
-                                    start_cq_seq,
-                                    target_events,
-                                    linked_target_id: None,
-                                    ref mut satisfied_pending,
-                                    ..
-                                } if count_timeout_is_satisfied(
-                                    state,
-                                    start_cq_seq,
-                                    target_events,
-                                    *satisfied_pending,
-                                ) =>
-                                {
-                                    *satisfied_pending = true;
-                                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                    timeout_res = IORING_ERR_ECANCELED;
-                                }
-                                AsyncReqKind::MultishotAccept {
-                                    shot_in_progress,
-                                    pending_cqe,
-                                    ref mut cancel_pending,
-                                    ref mut notify_pending,
-                                    ..
-                                }
-                                | AsyncReqKind::MultishotRecv {
-                                    shot_in_progress,
-                                    pending_cqe,
-                                    ref mut cancel_pending,
-                                    ref mut notify_pending,
-                                    ..
-                                } if shot_in_progress || pending_cqe.is_some() => {
-                                    let already_terminal = pending_cqe
-                                        .is_some_and(|p| (p.flags & IORING_CQE_F_MORE) == 0);
-                                    if !already_terminal {
-                                        *cancel_pending = true;
-                                        *notify_pending = true;
-                                    }
-                                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                    timeout_res = IORING_ERR_ECANCELED;
-                                }
-                                AsyncReqKind::Poll {
-                                    pending_terminal_cqe: Some(_),
-                                    ..
-                                } => {
-                                    // Already captured terminal readiness: do not set
-                                    // `cancel_pending` so `MORE -> POLLHUP` flushes intact.
-                                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                    timeout_res = IORING_ERR_ECANCELED;
-                                }
-                                AsyncReqKind::Poll {
-                                    pending_cqe: Some(pending),
-                                    ref mut cancel_pending,
-                                    ..
-                                } => {
-                                    if !pending.terminal {
-                                        *cancel_pending = true;
-                                    }
-                                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                    timeout_res = IORING_ERR_ECANCELED;
-                                }
-                                _ => {
-                                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                    let target_ud = reqs.as_slice()[pos].user_data;
-                                    let target_is_to = matches!(
-                                        reqs.as_slice()[pos].kind,
-                                        AsyncReqKind::Timeout {
-                                            linked_target_id: None,
-                                            ..
-                                        }
-                                    );
-                                    if write_cqe_slot_full(
-                                        state,
-                                        target_ud,
-                                        IORING_ERR_ECANCELED,
-                                        0,
-                                        false,
-                                        target_is_to,
-                                        None,
-                                        0,
-                                        false,
-                                    )
-                                    .is_some()
-                                    {
-                                        target_posted = reqs.remove(pos);
-                                        if pos < idx {
-                                            idx -= 1;
-                                        }
-                                    } else {
-                                        target_detached = Some(mark_async_req_canceled_in_place(
-                                            &mut reqs.as_mut_slice()[pos],
-                                        ));
-                                    }
-                                }
-                            }
-                        } else {
-                            // Parent already won completion and was removed from `reqs`.
-                            timeout_res = IORING_ERR_ECANCELED;
-                        }
-                    }
-
-                    // Publish timeout CQE BEFORE removing; if CQ+overflow are full
-                    // or OOM, durably retain `completed_res` inside `state.async_reqs`.
-                    if write_cqe_slot_full(
-                        state,
-                        t_ud,
-                        timeout_res,
-                        0,
-                        false,
-                        linked_tid.is_none(),
-                        None,
-                        0,
-                        false,
-                    )
-                    .is_some()
-                    {
-                        if let Some(t_entry) = reqs.remove(idx) {
-                            outcome = Some(TimeoutOutcome::PostedAndRemoved {
-                                t_entry,
-                                timeout_res,
-                                target_posted,
-                                target_detached,
-                            });
-                            break;
-                        }
-                    } else {
-                        let t_wid = reqs.as_mut_slice()[idx].work_id.take();
-                        if let AsyncReqKind::Timeout {
-                            ref mut claimed_by_worker,
-                            ref mut completed_res,
-                            ..
-                        } = reqs.as_mut_slice()[idx].kind
-                        {
-                            *claimed_by_worker = false;
-                            *completed_res = Some(timeout_res);
-                        }
-                        outcome = Some(TimeoutOutcome::RetainedInPlace {
-                            t_detached: DetachedAsyncResources {
-                                req_id: t_req_id,
-                                is_timeout: true,
-                                work_id: t_wid,
-                                wait_key: None,
-                                file: None,
-                                arc_file: None,
-                                throttle_cookie: 0,
-                                throttle_work_id: None,
-                            },
-                            target_posted,
-                            target_detached,
-                        });
-                        break;
-                    }
-                }
-                idx += 1;
-            }
-        }
-        let Some(res_out) = outcome else {
-            break;
-        };
-        match res_out {
-            TimeoutOutcome::PostedAndRemoved {
-                t_entry,
-                timeout_res,
-                target_posted,
-                target_detached,
-            } => {
-                if let Some(target) = target_posted {
-                    finalize_removed_async_req_already_posted_at(
-                        state,
-                        target,
-                        IORING_ERR_ECANCELED,
-                        now_ns,
-                    );
-                }
-                if let Some(td) = target_detached {
-                    cleanup_detached_async_resources_at(state, td, Some(now_ns));
-                }
-                finalize_removed_async_req_already_posted_at(state, t_entry, timeout_res, now_ns);
-                total_expired += 1;
-            }
-            TimeoutOutcome::RetainedInPlace {
-                t_detached,
-                target_posted,
-                target_detached,
-            } => {
-                if let Some(target) = target_posted {
-                    finalize_removed_async_req_already_posted_at(
-                        state,
-                        target,
-                        IORING_ERR_ECANCELED,
-                        now_ns,
-                    );
-                }
-                if let Some(td) = target_detached {
-                    cleanup_detached_async_resources_at(state, td, Some(now_ns));
-                }
-                cleanup_detached_async_resources_at(state, t_detached, Some(now_ns));
-                total_expired += 1;
-            }
-        }
+    while expire_one_async_timeout_at_inner(state, now_ns, executing_req_id) {
+        total_expired += 1;
     }
     if count_completed > 0 {
         // Drain any deferred linked chains or follow-on completions queued by
@@ -10682,6 +10711,7 @@ fn cancel_async_reqs_with_credit(
     )
 }
 
+#[inline(never)]
 fn cancel_async_reqs_with_credit_at(
     state: &IoUringState,
     sqe: &IoUringSqe,
@@ -10690,6 +10720,7 @@ fn cancel_async_reqs_with_credit_at(
     deferred_owner_ctx: Option<&IoUringOwnerCtx>,
     now_ns_override: Option<u64>,
 ) -> SyscallResult {
+    const CANCEL_BATCH: usize = 2;
     let (filter_poll_only, filter_timeout_only, cancel_all, match_fd, match_any, match_fixed) =
         match sqe.opcode {
             IORING_OP_POLL_REMOVE => {
@@ -10731,9 +10762,11 @@ fn cancel_async_reqs_with_credit_at(
     let mut scan_after_req_id = 0u64;
 
     loop {
-        let mut posted_batch: [Option<AsyncReqEntry>; 8] = [const { None }; 8];
+        let mut posted_batch: [Option<AsyncReqEntry>; CANCEL_BATCH] =
+            [const { None }; CANCEL_BATCH];
         let mut posted_len = 0usize;
-        let mut detached_batch: [Option<DetachedAsyncResources>; 16] = [const { None }; 16];
+        let mut detached_batch: [Option<DetachedAsyncResources>; CANCEL_BATCH * 2] =
+            [const { None }; CANCEL_BATCH * 2];
         let mut detached_len = 0usize;
         let mut stop_after_batch = false;
         let mut picked_len = 0usize;
@@ -10744,11 +10777,11 @@ fn cancel_async_reqs_with_credit_at(
                 deferred_revoked = true;
                 stop_after_batch = true;
             } else {
-                // Pass 1: Select up to 8 matching requests with the SMALLEST
-                // `req_id`s strictly in `(scan_after_req_id, before)`,
+                // Pass 1: Select up to `CANCEL_BATCH` matching requests with the
+                // SMALLEST `req_id`s strictly in `(scan_after_req_id, before)`,
                 // independent of physical storage order in `state.async_reqs`
                 // (`A15-M1 / B15-M4 / C-M1`). Zero heap allocation.
-                let mut picked_ids: [u64; 8] = [u64::MAX; 8];
+                let mut picked_ids: [u64; CANCEL_BATCH] = [u64::MAX; CANCEL_BATCH];
                 for entry in reqs.as_slice() {
                     let entry_req_id = entry.req_id;
                     if entry_req_id >= before || entry_req_id <= scan_after_req_id {
@@ -11092,6 +11125,7 @@ enum TimeoutArmOutcome {
 
 /// Arm an asynchronous `IORING_OP_TIMEOUT` or `IORING_OP_LINK_TIMEOUT` in
 /// `state.async_reqs` and schedule its `Workqueue` delayed timer callback.
+#[inline(never)]
 fn arm_async_timeout(
     state: &IoUringState,
     sqe: &IoUringSqe,
@@ -11658,6 +11692,7 @@ fn arm_async_poll_add(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn arm_async_poll_add_with_credit<'tail>(
     state: &IoUringState,
     sqe: &IoUringSqe,
@@ -12218,6 +12253,7 @@ fn classify_socket_fd_for_multishot(
     Ok((kind, file_arc, cap_entry, owner, is_stream))
 }
 
+#[inline(never)]
 fn arm_async_multishot_accept(
     state: &IoUringState,
     sqe: &IoUringSqe,
@@ -12315,6 +12351,7 @@ fn arm_async_multishot_accept(
     Ok(req_id)
 }
 
+#[inline(never)]
 fn arm_async_multishot_recv(
     state: &IoUringState,
     sqe: &IoUringSqe,
@@ -12415,6 +12452,7 @@ fn arm_async_multishot_recv(
 /// retaining `completed_cqe = Some((err_res, 0))` in place (`IORING_FEAT_NODROP`)
 /// so >32 simultaneous worker-queue/resumption failures NEVER overflow the
 /// emergency queue or drop completions (`B15-M2`).
+#[inline(never)]
 fn fail_iowq_req_durably(
     state: &IoUringState,
     req_id: u64,
@@ -12745,6 +12783,7 @@ const fn iowq_dispatch_eligible(opcode: u8) -> bool {
     )
 }
 
+#[inline(never)]
 fn try_dispatch_iowq_sqe(
     state: &IoUringState,
     sqe: &IoUringSqe,
@@ -16035,17 +16074,249 @@ fn submit_sqe_batch(
     .submitted
 }
 
+#[inline(never)]
+fn handle_immediate_link_timeout<'a>(
+    state: &'a IoUringState,
+    sqe: &IoUringSqe,
+    target_id: u64,
+    from_async_ctx: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+    mut active_credit: Option<&mut CqeCreditGuard<'a>>,
+) -> bool {
+    // Zero/already-elapsed linked timeout: cancel target if still live
+    // and NOT already committed to running I/O or terminal completion.
+    #[allow(clippy::large_enum_variant)]
+    enum ImmTargetAction {
+        Deferred,
+        AlreadyDone,
+        PostedAndRemoved(AsyncReqEntry),
+        MarkedInPlace(DetachedAsyncResources),
+    }
+    let leave_free = usize::from(active_credit.as_ref().is_none_or(|c| c.remaining == 0));
+    let target_action = {
+        let mut reqs = state.async_reqs.lock();
+        if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == target_id) {
+            match reqs.as_mut_slice()[pos].kind {
+                AsyncReqKind::IoWq {
+                    running: true,
+                    completed_cqe: None,
+                    completed_primary_res: None,
+                    ref mut cancel_if_blocked,
+                    wait_key,
+                    can_park_throttle,
+                    ref mut immediate_timeout,
+                    ..
+                } => {
+                    if (wait_key.is_some() || can_park_throttle) && immediate_timeout.is_none() {
+                        *cancel_if_blocked = true;
+                        *immediate_timeout = Some(sqe.user_data);
+                        ImmTargetAction::Deferred
+                    } else {
+                        ImmTargetAction::AlreadyDone
+                    }
+                }
+                AsyncReqKind::IoWq {
+                    completed_cqe: Some(_),
+                    ..
+                }
+                | AsyncReqKind::IoWq {
+                    completed_primary_res: Some(_),
+                    ..
+                }
+                | AsyncReqKind::Timeout {
+                    completed_res: Some(_),
+                    ..
+                } => {
+                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                    ImmTargetAction::AlreadyDone
+                }
+                AsyncReqKind::Timeout {
+                    start_cq_seq,
+                    target_events,
+                    linked_target_id: None,
+                    ref mut satisfied_pending,
+                    ..
+                } if count_timeout_is_satisfied(
+                    state,
+                    start_cq_seq,
+                    target_events,
+                    *satisfied_pending,
+                ) =>
+                {
+                    *satisfied_pending = true;
+                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                    ImmTargetAction::AlreadyDone
+                }
+                AsyncReqKind::Poll {
+                    pending_terminal_cqe: Some(_),
+                    ..
+                } => {
+                    // Retain already-captured terminal readiness intact.
+                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                    ImmTargetAction::AlreadyDone
+                }
+                AsyncReqKind::Poll {
+                    pending_cqe: Some(pending),
+                    ref mut cancel_pending,
+                    ..
+                } => {
+                    if !pending.terminal {
+                        *cancel_pending = true;
+                    }
+                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                    ImmTargetAction::AlreadyDone
+                }
+                AsyncReqKind::MultishotAccept {
+                    shot_in_progress,
+                    pending_cqe,
+                    ref mut cancel_pending,
+                    ref mut notify_pending,
+                    ..
+                }
+                | AsyncReqKind::MultishotRecv {
+                    shot_in_progress,
+                    pending_cqe,
+                    ref mut cancel_pending,
+                    ref mut notify_pending,
+                    ..
+                } if shot_in_progress || pending_cqe.is_some() => {
+                    let already_terminal =
+                        pending_cqe.is_some_and(|p| (p.flags & IORING_CQE_F_MORE) == 0);
+                    if !already_terminal {
+                        *cancel_pending = true;
+                        *notify_pending = true;
+                    }
+                    reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                    ImmTargetAction::AlreadyDone
+                }
+                _ => {
+                    let target_ud = reqs.as_slice()[pos].user_data;
+                    let target_is_to = matches!(
+                        reqs.as_slice()[pos].kind,
+                        AsyncReqKind::Timeout {
+                            linked_target_id: None,
+                            ..
+                        }
+                    );
+                    if write_cqe_slot_full(
+                        state,
+                        target_ud,
+                        IORING_ERR_ECANCELED,
+                        0,
+                        false,
+                        target_is_to,
+                        None,
+                        leave_free,
+                        false,
+                    )
+                    .is_some()
+                    {
+                        if let Some(t) = reqs.remove(pos) {
+                            ImmTargetAction::PostedAndRemoved(t)
+                        } else {
+                            ImmTargetAction::AlreadyDone
+                        }
+                    } else {
+                        let det = mark_async_req_canceled_in_place(&mut reqs.as_mut_slice()[pos]);
+                        ImmTargetAction::MarkedInPlace(det)
+                    }
+                }
+            }
+        } else {
+            ImmTargetAction::AlreadyDone
+        }
+    };
+    match target_action {
+        ImmTargetAction::PostedAndRemoved(t) => {
+            finalize_removed_async_req_already_posted(state, t, IORING_ERR_ECANCELED);
+            publish_sqe_cqe_with_credit(
+                state,
+                sqe,
+                IORING_ERR_ETIME,
+                0,
+                from_async_ctx,
+                owner_ctx,
+                active_credit.as_deref_mut(),
+            );
+            true
+        }
+        ImmTargetAction::MarkedInPlace(det) => {
+            cleanup_detached_async_resources(state, det);
+            publish_sqe_cqe_with_credit(
+                state,
+                sqe,
+                IORING_ERR_ETIME,
+                0,
+                from_async_ctx,
+                owner_ctx,
+                active_credit.as_deref_mut(),
+            );
+            true
+        }
+        ImmTargetAction::AlreadyDone => {
+            // Target already completed or is actively executing I/O.
+            publish_sqe_cqe_with_credit(
+                state,
+                sqe,
+                IORING_ERR_ECANCELED,
+                0,
+                from_async_ctx,
+                owner_ctx,
+                active_credit.as_deref_mut(),
+            );
+            false
+        }
+        ImmTargetAction::Deferred => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn submit_sqe_batch_inner<'a>(
+    state: &'a IoUringState,
+    batch: &[IoUringSqe],
+    preimported_iovecs: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
+    preimported_meta: Option<&mut [Option<DeferredSubmitMeta>]>,
+    from_async_ctx: bool,
+    in_completion_drain: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+    credit: Option<&mut CqeCreditGuard<'a>>,
+) -> BatchExecOutcome {
+    if from_async_ctx {
+        submit_sqe_batch_inner_impl::<true>(
+            state,
+            batch,
+            preimported_iovecs,
+            preimported_meta,
+            in_completion_drain,
+            owner_ctx,
+            credit,
+        )
+    } else {
+        submit_sqe_batch_inner_impl::<false>(
+            state,
+            batch,
+            preimported_iovecs,
+            preimported_meta,
+            in_completion_drain,
+            owner_ctx,
+            credit,
+        )
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn submit_sqe_batch_inner_impl<'a, const FROM_ASYNC_CTX: bool>(
     state: &'a IoUringState,
     batch: &[IoUringSqe],
     mut preimported_iovecs: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
     mut preimported_meta: Option<&mut [Option<DeferredSubmitMeta>]>,
-    from_async_ctx: bool,
     in_completion_drain: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
     mut credit: Option<&mut CqeCreditGuard<'a>>,
 ) -> BatchExecOutcome {
+    let from_async_ctx = FROM_ASYNC_CTX;
     let mut in_link_chain = false;
     let mut link_broken = false;
     let mut last_async_req_id: Option<u64> = None;
@@ -16225,206 +16496,17 @@ fn submit_sqe_batch_inner<'a>(
                             continue;
                         }
                         Ok(TimeoutArmOutcome::ImmediateTimeout) => {
-                            // Zero/already-elapsed linked timeout: cancel target if still live
-                            // and NOT already committed to running I/O or terminal completion.
-                            #[allow(clippy::large_enum_variant)]
-                            enum ImmTargetAction {
-                                Deferred,
-                                AlreadyDone,
-                                PostedAndRemoved(AsyncReqEntry),
-                                MarkedInPlace(DetachedAsyncResources),
-                            }
-                            let leave_free = usize::from(
-                                active_credit.as_ref().is_none_or(|c| c.remaining == 0),
-                            );
-                            let target_action = {
-                                let mut reqs = state.async_reqs.lock();
-                                if let Some(pos) =
-                                    reqs.as_slice().iter().position(|r| r.req_id == target_id)
-                                {
-                                    match reqs.as_mut_slice()[pos].kind {
-                                        AsyncReqKind::IoWq {
-                                            running: true,
-                                            completed_cqe: None,
-                                            completed_primary_res: None,
-                                            ref mut cancel_if_blocked,
-                                            wait_key,
-                                            can_park_throttle,
-                                            ref mut immediate_timeout,
-                                            ..
-                                        } => {
-                                            if (wait_key.is_some() || can_park_throttle)
-                                                && immediate_timeout.is_none()
-                                            {
-                                                *cancel_if_blocked = true;
-                                                *immediate_timeout = Some(sqe.user_data);
-                                                ImmTargetAction::Deferred
-                                            } else {
-                                                ImmTargetAction::AlreadyDone
-                                            }
-                                        }
-                                        AsyncReqKind::IoWq {
-                                            completed_cqe: Some(_),
-                                            ..
-                                        }
-                                        | AsyncReqKind::IoWq {
-                                            completed_primary_res: Some(_),
-                                            ..
-                                        }
-                                        | AsyncReqKind::Timeout {
-                                            completed_res: Some(_),
-                                            ..
-                                        } => {
-                                            reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                            ImmTargetAction::AlreadyDone
-                                        }
-                                        AsyncReqKind::Timeout {
-                                            start_cq_seq,
-                                            target_events,
-                                            linked_target_id: None,
-                                            ref mut satisfied_pending,
-                                            ..
-                                        } if count_timeout_is_satisfied(
-                                            state,
-                                            start_cq_seq,
-                                            target_events,
-                                            *satisfied_pending,
-                                        ) =>
-                                        {
-                                            *satisfied_pending = true;
-                                            reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                            ImmTargetAction::AlreadyDone
-                                        }
-                                        AsyncReqKind::Poll {
-                                            pending_terminal_cqe: Some(_),
-                                            ..
-                                        } => {
-                                            // Retain already-captured terminal readiness intact.
-                                            reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                            ImmTargetAction::AlreadyDone
-                                        }
-                                        AsyncReqKind::Poll {
-                                            pending_cqe: Some(pending),
-                                            ref mut cancel_pending,
-                                            ..
-                                        } => {
-                                            if !pending.terminal {
-                                                *cancel_pending = true;
-                                            }
-                                            reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                            ImmTargetAction::AlreadyDone
-                                        }
-                                        AsyncReqKind::MultishotAccept {
-                                            shot_in_progress,
-                                            pending_cqe,
-                                            ref mut cancel_pending,
-                                            ref mut notify_pending,
-                                            ..
-                                        }
-                                        | AsyncReqKind::MultishotRecv {
-                                            shot_in_progress,
-                                            pending_cqe,
-                                            ref mut cancel_pending,
-                                            ref mut notify_pending,
-                                            ..
-                                        } if shot_in_progress || pending_cqe.is_some() => {
-                                            let already_terminal = pending_cqe.is_some_and(|p| {
-                                                (p.flags & IORING_CQE_F_MORE) == 0
-                                            });
-                                            if !already_terminal {
-                                                *cancel_pending = true;
-                                                *notify_pending = true;
-                                            }
-                                            reqs.as_mut_slice()[pos].linked_timeout_id = None;
-                                            ImmTargetAction::AlreadyDone
-                                        }
-                                        _ => {
-                                            let target_ud = reqs.as_slice()[pos].user_data;
-                                            let target_is_to = matches!(
-                                                reqs.as_slice()[pos].kind,
-                                                AsyncReqKind::Timeout {
-                                                    linked_target_id: None,
-                                                    ..
-                                                }
-                                            );
-                                            if write_cqe_slot_full(
-                                                state,
-                                                target_ud,
-                                                IORING_ERR_ECANCELED,
-                                                0,
-                                                false,
-                                                target_is_to,
-                                                None,
-                                                leave_free,
-                                                false,
-                                            )
-                                            .is_some()
-                                            {
-                                                if let Some(t) = reqs.remove(pos) {
-                                                    ImmTargetAction::PostedAndRemoved(t)
-                                                } else {
-                                                    ImmTargetAction::AlreadyDone
-                                                }
-                                            } else {
-                                                let det = mark_async_req_canceled_in_place(
-                                                    &mut reqs.as_mut_slice()[pos],
-                                                );
-                                                ImmTargetAction::MarkedInPlace(det)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    ImmTargetAction::AlreadyDone
-                                }
-                            };
-                            match target_action {
-                                ImmTargetAction::PostedAndRemoved(t) => {
-                                    finalize_removed_async_req_already_posted(
-                                        state,
-                                        t,
-                                        IORING_ERR_ECANCELED,
-                                    );
-                                    publish_sqe_cqe_with_credit(
-                                        state,
-                                        sqe,
-                                        IORING_ERR_ETIME,
-                                        0,
-                                        from_async_ctx,
-                                        owner_ctx,
-                                        active_credit.as_deref_mut(),
-                                    );
-                                    if is_link && !is_hardlink {
-                                        link_broken = true;
-                                    }
-                                }
-                                ImmTargetAction::MarkedInPlace(det) => {
-                                    cleanup_detached_async_resources(state, det);
-                                    publish_sqe_cqe_with_credit(
-                                        state,
-                                        sqe,
-                                        IORING_ERR_ETIME,
-                                        0,
-                                        from_async_ctx,
-                                        owner_ctx,
-                                        active_credit.as_deref_mut(),
-                                    );
-                                    if is_link && !is_hardlink {
-                                        link_broken = true;
-                                    }
-                                }
-                                ImmTargetAction::AlreadyDone => {
-                                    // Target already completed or is actively executing I/O.
-                                    publish_sqe_cqe_with_credit(
-                                        state,
-                                        sqe,
-                                        IORING_ERR_ECANCELED,
-                                        0,
-                                        from_async_ctx,
-                                        owner_ctx,
-                                        active_credit.as_deref_mut(),
-                                    );
-                                }
-                                ImmTargetAction::Deferred => {}
+                            if handle_immediate_link_timeout(
+                                state,
+                                sqe,
+                                target_id,
+                                from_async_ctx,
+                                owner_ctx,
+                                active_credit.as_deref_mut(),
+                            ) && is_link
+                                && !is_hardlink
+                            {
+                                link_broken = true;
                             }
                             if tail_already_deferred {
                                 break;
@@ -18430,6 +18512,7 @@ fn post_msg_ring_cqe(
     Ok(())
 }
 
+#[inline(never)]
 fn execute_io_uring_msg_ring(
     sqe: &IoUringSqe,
     fixed: bool,
@@ -18469,6 +18552,7 @@ fn execute_io_uring_msg_ring(
     Ok(0)
 }
 
+#[inline(never)]
 fn execute_io_uring_sqe(
     state: &IoUringState,
     sqe: &IoUringSqe,
@@ -19261,6 +19345,7 @@ fn decode_io_uring_epoll_ctl_sqe(
 /// `FTRUNCATE`, `BIND`, `LISTEN`) on a non-SQPOLL ring using the captured
 /// submitter `IoUringOwnerCtx` (rather than `current_pid()`, which is a kthread
 /// when resuming a linked chain after an async predecessor completes).
+#[inline(never)]
 fn execute_deferred_owner_syscall_sqe(
     sqe: &IoUringSqe,
     fixed: bool,
@@ -25158,32 +25243,30 @@ impl Drop for PerfSleepLockGuard<'_> {
 /// lost across direct nonblocking or lazy retirement paths.
 struct PendingRetireCleanup {
     state: Arc<PerfEventState>,
-    ev_type: u32,
-    probe_slot_id: u64,
     detached_bpf: Option<Arc<BpfProgState>>,
-    unlink_ledger: Option<(ProcessId, u64, u64)>,
-    notify_event_id: u64,
+    probe_slot_id: u64,
     notify_notif_id: u64,
 }
 
+const _: () = assert!(1 + MAX_PERF_GROUP_MEMBERS <= 64);
+const _: () = assert!(core::mem::size_of::<Option<PendingRetireCleanup>>() <= 32);
+
 impl PendingRetireCleanup {
-    fn finish(self) {
+    #[inline(never)]
+    fn finish(self, unlink_from_ledger: bool, notify_retire: bool) {
         let Self {
             state,
-            ev_type,
-            probe_slot_id,
             detached_bpf,
-            unlink_ledger,
-            notify_event_id,
+            probe_slot_id,
             notify_notif_id,
         } = self;
         drop(detached_bpf);
         drain_deferred_perf_probe_removals();
         if probe_slot_id != 0 {
             if !perf_can_sleep_for_probe_removal()
-                || !remove_probe_slot_direct(ev_type, probe_slot_id)
+                || !remove_probe_slot_direct(state.ev_type, probe_slot_id)
             {
-                enqueue_deferred_probe_removal(ev_type, probe_slot_id);
+                enqueue_deferred_probe_removal(state.ev_type, probe_slot_id);
             }
         }
         state.cleanup_probe_slot();
@@ -25197,10 +25280,12 @@ impl PendingRetireCleanup {
                 lc.phase = PerfEventPhase::Retired;
             }
         }
-        if let Some((pid, gen, id)) = unlink_ledger {
-            unlink_task_perf_event(pid, gen, id);
+        if unlink_from_ledger {
+            if let Some((pid, gen)) = state.target_pid.zip(state.target_generation) {
+                unlink_task_perf_event(pid, gen, state.id);
+            }
         }
-        if notify_event_id != 0 {
+        if notify_retire {
             notify_perf_waiter_retire(&state, notify_notif_id);
         }
     }
@@ -25209,29 +25294,52 @@ impl PendingRetireCleanup {
 struct RetireCleanupBatch {
     items: [Option<PendingRetireCleanup>; 1 + MAX_PERF_GROUP_MEMBERS],
     len: usize,
+    unlink_mask: u64,
+    notify_mask: u64,
 }
 
 impl RetireCleanupBatch {
+    #[inline]
     fn new() -> Self {
         Self {
-            items: core::array::from_fn(|_| None),
+            items: [const { None }; 1 + MAX_PERF_GROUP_MEMBERS],
             len: 0,
+            unlink_mask: 0,
+            notify_mask: 0,
         }
     }
 
-    fn push(&mut self, item: Option<PendingRetireCleanup>) {
-        if let Some(c) = item {
-            if self.len < self.items.len() {
-                self.items[self.len] = Some(c);
-                self.len += 1;
+    fn push_entry(
+        &mut self,
+        item: PendingRetireCleanup,
+        unlink_from_ledger: bool,
+        notify_retire: bool,
+    ) {
+        if self.len < self.items.len() {
+            let idx = self.len;
+            self.items[idx] = Some(item);
+            if unlink_from_ledger {
+                self.unlink_mask |= 1u64 << idx;
             }
+            if notify_retire {
+                self.notify_mask |= 1u64 << idx;
+            }
+            self.len += 1;
         }
     }
 
-    fn finish(mut self) {
-        for slot in self.items.iter_mut().take(self.len) {
-            if let Some(item) = slot.take() {
-                item.finish();
+    #[inline(never)]
+    fn finish(&mut self) {
+        let len = self.len;
+        self.len = 0;
+        let unlink_mask = self.unlink_mask;
+        let notify_mask = self.notify_mask;
+        self.unlink_mask = 0;
+        self.notify_mask = 0;
+        for idx in 0..len {
+            if let Some(item) = self.items[idx].take() {
+                let bit = 1u64 << idx;
+                item.finish((unlink_mask & bit) != 0, (notify_mask & bit) != 0);
             }
         }
     }
@@ -25706,6 +25814,7 @@ impl PerfEventState {
     /// and publishing `is_group_leader = true`, so no concurrent caller can
     /// observe a partially promoted leader or admit descendants with a stale
     /// disabled gate.
+    #[inline(never)]
     fn detach_on_fd_close(self: &Arc<Self>) {
         if !self.is_stopping() && self.is_group_leader.load(Ordering::Acquire) {
             let mut batch = RetireCleanupBatch::new();
@@ -25713,7 +25822,7 @@ impl PerfEventState {
                 let _op = self.group_op_lock.lock();
                 if !self.is_stopping() {
                     let mut out: [Option<Arc<PerfEventState>>; MAX_PERF_GROUP_MEMBERS] =
-                        core::array::from_fn(|_| None);
+                        [const { None }; MAX_PERF_GROUP_MEMBERS];
                     let mut count = 0usize;
                     let retired_cap = {
                         let mut guard = self.group_members.lock();
@@ -25757,12 +25866,14 @@ impl PerfEventState {
     /// `PERF_READINESS_DEAD_BIT` + `target_dead = true`. NEVER sleeps, NEVER
     /// acquires `group_op_lock` or `UPROBE_ADMIN`, and NEVER drops
     /// `Arc<BpfProgState>` or calls `notify_perf_waiter_retire`. Always carries
-    /// `Arc::clone(self)` in the returned `PendingRetireCleanup`.
-    fn retire_phase1_nonblocking(
+    /// `Arc::clone(self)` in the queued `PendingRetireCleanup`.
+    #[inline(never)]
+    fn retire_phase1_nonblocking_into(
         self: &Arc<Self>,
         authoritative_task_cpu_ns: Option<u64>,
         unlink_from_ledger: bool,
-    ) -> Option<PendingRetireCleanup> {
+        batch: &mut RetireCleanupBatch,
+    ) {
         let now = crate::time::monotonic_ns();
         let raw = self.sample_raw_counter();
 
@@ -25771,25 +25882,22 @@ impl PerfEventState {
             if lc.phase != PerfEventPhase::Live {
                 drop(lc);
                 let probe_slot = self.probe_slot_id.swap(0, Ordering::AcqRel);
-                let unlink = if unlink_from_ledger {
-                    self.target_pid
-                        .zip(self.target_generation)
-                        .map(|(pid, gen)| (pid, gen, self.id))
-                } else {
-                    None
-                };
-                if probe_slot != 0 || unlink.is_some() {
-                    return Some(PendingRetireCleanup {
-                        state: Arc::clone(self),
-                        ev_type: self.ev_type,
-                        probe_slot_id: probe_slot,
-                        detached_bpf: None,
-                        unlink_ledger: unlink,
-                        notify_event_id: 0,
-                        notify_notif_id: 0,
-                    });
+                let has_unlink = unlink_from_ledger
+                    && self.target_pid.is_some()
+                    && self.target_generation.is_some();
+                if probe_slot != 0 || has_unlink {
+                    batch.push_entry(
+                        PendingRetireCleanup {
+                            state: Arc::clone(self),
+                            detached_bpf: None,
+                            probe_slot_id: probe_slot,
+                            notify_notif_id: 0,
+                        },
+                        has_unlink,
+                        false,
+                    );
                 }
-                return None;
+                return;
             }
             lc.phase = PerfEventPhase::Retiring;
             lc.revision = lc.revision.wrapping_add(1);
@@ -25877,23 +25985,34 @@ impl PerfEventState {
             .unwrap_or_else(next_perf_notif_id)
         };
 
-        let unlink_ledger = if unlink_from_ledger {
-            self.target_pid
-                .zip(self.target_generation)
-                .map(|(pid, gen)| (pid, gen, self.id))
-        } else {
-            None
-        };
+        let has_unlink =
+            unlink_from_ledger && self.target_pid.is_some() && self.target_generation.is_some();
 
-        Some(PendingRetireCleanup {
-            state: Arc::clone(self),
-            ev_type: self.ev_type,
-            probe_slot_id,
-            detached_bpf,
-            unlink_ledger,
-            notify_event_id: self.id,
-            notify_notif_id: retire_notif_id,
-        })
+        batch.push_entry(
+            PendingRetireCleanup {
+                state: Arc::clone(self),
+                detached_bpf,
+                probe_slot_id,
+                notify_notif_id: retire_notif_id,
+            },
+            has_unlink,
+            self.id != 0,
+        );
+    }
+
+    #[cfg(test)]
+    fn retire_phase1_nonblocking(
+        self: &Arc<Self>,
+        authoritative_task_cpu_ns: Option<u64>,
+        unlink_from_ledger: bool,
+    ) -> RetireCleanupBatch {
+        let mut batch = RetireCleanupBatch::new();
+        self.retire_phase1_nonblocking_into(
+            authoritative_task_cpu_ns,
+            unlink_from_ledger,
+            &mut batch,
+        );
+        batch
     }
 
     /// Unified non-blocking retirement under an ALREADY-HELD authoritative
@@ -25908,7 +26027,7 @@ impl PerfEventState {
         unlink_from_ledger: bool,
         batch: &mut RetireCleanupBatch,
     ) {
-        batch.push(self.retire_phase1_nonblocking(authoritative_task_cpu_ns, unlink_from_ledger));
+        self.retire_phase1_nonblocking_into(authoritative_task_cpu_ns, unlink_from_ledger, batch);
         if self.is_group_leader.load(Ordering::Acquire) {
             let (members, count) = self.live_group_members();
             for member in members.iter().take(count).flatten() {
@@ -25917,6 +26036,7 @@ impl PerfEventState {
         }
     }
 
+    #[inline(never)]
     fn retire_inner(
         self: &Arc<Self>,
         authoritative_task_cpu_ns: Option<u64>,
@@ -25935,8 +26055,10 @@ impl PerfEventState {
                     &mut batch,
                 );
             } else {
-                batch.push(
-                    self.retire_phase1_nonblocking(authoritative_task_cpu_ns, unlink_from_ledger),
+                self.retire_phase1_nonblocking_into(
+                    authoritative_task_cpu_ns,
+                    unlink_from_ledger,
+                    &mut batch,
                 );
             }
         });
@@ -26427,15 +26549,16 @@ impl PerfEventState {
         }
     }
 
+    #[inline(never)]
     fn live_group_members(&self) -> ([Option<Arc<PerfEventState>>; MAX_PERF_GROUP_MEMBERS], usize) {
         let mut out: [Option<Arc<PerfEventState>>; MAX_PERF_GROUP_MEMBERS] =
-            core::array::from_fn(|_| None);
+            [const { None }; MAX_PERF_GROUP_MEMBERS];
         if !self.is_group_leader.load(Ordering::Acquire) {
             return (out, 0);
         }
         let mut count = 0usize;
         let mut pruned: [Option<alloc::sync::Weak<PerfEventState>>; MAX_PERF_GROUP_MEMBERS] =
-            core::array::from_fn(|_| None);
+            [const { None }; MAX_PERF_GROUP_MEMBERS];
         let mut pruned_cnt = 0usize;
         let retired_cap = {
             let mut guard = self.group_members.lock();
@@ -26471,7 +26594,7 @@ impl PerfEventState {
         > = None;
         loop {
             let mut pruned: [Option<alloc::sync::Weak<PerfEventState>>; MAX_PERF_GROUP_MEMBERS] =
-                core::array::from_fn(|_| None);
+                [const { None }; MAX_PERF_GROUP_MEMBERS];
             let mut pruned_cnt = 0usize;
             let mut pending_batch = RetireCleanupBatch::new();
             let (need_cap, retired_cap, res) = {
@@ -26560,10 +26683,9 @@ impl PerfEventState {
     }
 
     fn reset(self: &Arc<Self>) {
-        let batch = self.with_group_lock(|_| {
-            let mut batch = RetireCleanupBatch::new();
+        let mut batch = RetireCleanupBatch::new();
+        self.with_group_lock(|_| {
             self.reset_self_nonblocking(&mut batch);
-            batch
         });
         batch.finish();
     }
@@ -37577,7 +37699,14 @@ mod uring_wave4_tests {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
-        for n in [31usize, 32, 33, 64, 128] {
+        for n in [
+            ASYNC_POLL_SNAP_BATCH - 1,
+            ASYNC_POLL_SNAP_BATCH,
+            ASYNC_POLL_SNAP_BATCH + 1,
+            ASYNC_POLL_SNAP_BATCH * 2,
+            64,
+            128,
+        ] {
             let state = make_test_io_uring_state(99_071, 64, 64);
             // AlwaysReady reports normal read/write readiness, never POLLPRI.
             for i in 0..n {
@@ -37594,7 +37723,7 @@ mod uring_wave4_tests {
             let reqs = state.async_reqs.lock();
             assert_eq!(reqs.len(), n);
             assert_eq!(reqs.poll_scan.candidate_visits, n);
-            assert_eq!(reqs.poll_scan.batches, n.div_ceil(32));
+            assert_eq!(reqs.poll_scan.batches, n.div_ceil(ASYNC_POLL_SNAP_BATCH));
         }
     }
 
@@ -37606,7 +37735,8 @@ mod uring_wave4_tests {
         let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let state = make_test_io_uring_state(99_072, 64, 64);
-        let ids: [u64; 36] = core::array::from_fn(|_| next_async_req_id().unwrap());
+        const TOTAL: usize = ASYNC_POLL_SNAP_BATCH + 4;
+        let ids: [u64; TOTAL] = core::array::from_fn(|_| next_async_req_id().unwrap());
         for (idx, &id) in ids.iter().enumerate().rev() {
             let user_data = idx as u64 + 1;
             push_scan_poll(
@@ -37615,7 +37745,7 @@ mod uring_wave4_tests {
                 user_data,
                 crate::poll::POLLIN,
                 true,
-                user_data != 36,
+                user_data != TOTAL as u64,
             );
         }
 
@@ -37626,9 +37756,9 @@ mod uring_wave4_tests {
                     .try_lock()
                     .expect("probe outside request lock");
                 let slice = reqs.as_mut_slice();
-                // The first 32 notifications were claimed. The last batch is untouched.
+                // The first batch of notifications was claimed. The last batch is untouched.
                 assert!(matches!(
-                    slice[34].kind,
+                    slice[TOTAL - 2].kind,
                     AsyncReqKind::Poll {
                         notify_pending: true,
                         ..
@@ -37645,7 +37775,10 @@ mod uring_wave4_tests {
                 *notify_pending = true;
             }
             // Remove the cursor itself and one still-unclaimed request.
-            for addr in [32, 34] {
+            for addr in [
+                ASYNC_POLL_SNAP_BATCH as u64,
+                (ASYNC_POLL_SNAP_BATCH + 2) as u64,
+            ] {
                 let remove = IoUringSqe {
                     opcode: IORING_OP_POLL_REMOVE,
                     addr,
@@ -37654,12 +37787,18 @@ mod uring_wave4_tests {
                 assert_eq!(cancel_async_reqs(state, &remove), Ok(0));
             }
         });
-        assert_eq!(check_async_polls(&state), 33);
-        for ud in [32, 34] {
+        assert_eq!(check_async_polls(&state), TOTAL - 3);
+        for ud in [
+            ASYNC_POLL_SNAP_BATCH as u64,
+            (ASYNC_POLL_SNAP_BATCH + 2) as u64,
+        ] {
             assert_eq!(pop_test_cqe(&state), Some((ud, IORING_ERR_ECANCELED, 0)));
         }
         let more = |ud| Some((ud, i32::from(crate::poll::POLLIN), IORING_CQE_F_MORE));
-        for ud in (1..=31).chain([33, 35]) {
+        for ud in (1..ASYNC_POLL_SNAP_BATCH as u64).chain([
+            (ASYNC_POLL_SNAP_BATCH + 1) as u64,
+            (ASYNC_POLL_SNAP_BATCH + 3) as u64,
+        ]) {
             assert_eq!(pop_test_cqe(&state), more(ud));
         }
         assert_eq!(pop_test_cqe(&state), None);
@@ -43495,10 +43634,9 @@ mod uring_wave4_tests {
                 leader.reset();
             } else {
                 // Lazy retirement via locked group read (`current_value_locked_group`).
-                let batch = leader.with_group_lock(|_| {
-                    let mut batch = RetireCleanupBatch::new();
+                let mut batch = RetireCleanupBatch::new();
+                leader.with_group_lock(|_| {
                     let _ = leader.current_value_locked_group(&mut batch);
-                    batch
                 });
                 batch.finish();
             }

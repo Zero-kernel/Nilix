@@ -25,6 +25,7 @@ export NILIX_USERSPACE_TARGET
 export NILIX_SYSTEM_TARGET
 ESP_DIR = $(shell pwd)/esp/EFI/BOOT
 KERNEL_LD = $(shell pwd)/kernel/kernel.ld
+KERNEL_FEATURES ?= retpoline
 MUSL_TARGET_DIR := kernel-target/musl
 MUSL_KERNEL := $(MUSL_TARGET_DIR)/x86_64-unknown-none/release/kernel
 # RF180-59 FIX: the feature artifact's final package/boot input is isolated too.
@@ -86,7 +87,7 @@ build:
 	@echo "=== 构建 Kernel (Bare Metal) ==="
 	cd kernel && \
 	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
-	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline
+	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features $(KERNEL_FEATURES)
 
 	@echo "=== 准备 EFI ESP 目录 ==="
 	mkdir -p $(ESP_DIR)
@@ -100,13 +101,19 @@ build:
 	@echo "=== 验证 Retpoline ELF 覆盖率 ==="
 	python3 scripts/tools/retpoline_elf_oracle.py esp/kernel.elf
 
+	@echo "=== 验证 Kernel ELF 最大栈帧阈值 ==="
+	python3 scripts/tools/stack_frame_elf_oracle.py esp/kernel.elf
+
 	@echo "=== 内核信息 ==="
 	@readelf -h esp/kernel.elf | grep "Entry\|Type"
 	@echo "=== 构建完成 ==="
 
-.PHONY: retpoline-check
+.PHONY: retpoline-check stack-frame-check
 retpoline-check:
 	python3 scripts/tools/retpoline_elf_oracle.py --self-test esp/kernel.elf
+
+stack-frame-check:
+	python3 scripts/tools/stack_frame_elf_oracle.py --self-test esp/kernel.elf
 
 # Build with interactive shell instead of hello test
 build-shell:

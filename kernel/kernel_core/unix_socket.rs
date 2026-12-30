@@ -3952,7 +3952,408 @@ where
 /// installation.
 ///
 /// The caller MUST invoke either [`commit_unix_recv`] or [`rollback_unix_recv`]
+#[allow(clippy::large_enum_variant)]
+enum UnixRecvStep {
+    Ready(StagedUnixRecv),
+    RingBusy,
+    Wait,
+}
+
+#[inline(never)]
+fn try_stage_unix_recv_step(
+    sock: &Arc<UnixSocketState>,
+    max_len: usize,
+    is_peek: bool,
+) -> Result<UnixRecvStep, SyscallError> {
+    let mut flushed_ring_peer: Option<Option<u64>> = None;
+    let step = {
+        let mut inner = sock.inner.lock();
+        if inner.state == UnixConnState::Closed {
+            return Err(SyscallError::EBADF);
+        }
+        let shut_rd = (inner.shut_flags & SHUT_RD_BIT) != 0;
+
+        if sock.ring_is_busy() {
+            UnixRecvStep::RingBusy
+        } else {
+            if sock.stream_ring_len() > 0 {
+                if let Err(e) = sock.flush_stream_ring_locked(&mut inner, true) {
+                    return Err(e);
+                }
+                flushed_ring_peer = Some(inner.peer_id);
+            }
+
+            if inner.rx_queue.is_empty() {
+                if shut_rd
+                    || (sock.ty.is_connection_oriented()
+                        && (inner.peer_closed || inner.peer_shut_wr))
+                {
+                    // EOF on stream/seqpacket or local SHUT_RD.
+                    UnixRecvStep::Ready(StagedUnixRecv {
+                        chunk: UnixRecvChunk {
+                            data: AdmittedVec::new(HeapClass::SocketPayload),
+                            sender_addr: UnixBoundAddr::Unbound,
+                            sender_cred: UnixPeerCred::default(),
+                            rights: AdmittedVec::new(HeapClass::SocketPayload),
+                            orig_len: 0,
+                            truncated: false,
+                            eor: false,
+                            eof: true,
+                        },
+                        rollback_msgs: AdmittedVec::new(HeapClass::SocketObject),
+                        commit_remainder: None,
+                        committed_bytes: 0,
+                        is_peek,
+                    })
+                } else {
+                    UnixRecvStep::Wait
+                }
+            } else if sock.ty.preserves_boundaries() {
+                // DGRAM / SEQPACKET: atomic 1-message-per-recv.
+                if is_peek {
+                    let front = inner.rx_queue.front().expect("non-empty rx_queue");
+                    let avail = front.remaining_slice();
+                    let copy_len = avail.len().min(max_len);
+                    let mut out = AdmittedVec::new(HeapClass::SocketPayload);
+                    if copy_len > 0 {
+                        out.try_extend_from_slice(&avail[..copy_len])
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                    let truncated = avail.len() > max_len;
+                    let eor = sock.ty == UnixSockType::SeqPacket && !truncated;
+                    UnixRecvStep::Ready(StagedUnixRecv {
+                        chunk: UnixRecvChunk {
+                            data: out,
+                            sender_addr: front.sender_addr,
+                            sender_cred: front.sender_cred,
+                            rights: AdmittedVec::new(HeapClass::SocketPayload),
+                            orig_len: avail.len(),
+                            truncated,
+                            eor,
+                            eof: false,
+                        },
+                        rollback_msgs: AdmittedVec::new(HeapClass::SocketObject),
+                        commit_remainder: None,
+                        committed_bytes: 0,
+                        is_peek: true,
+                    })
+                } else {
+                    let mut msg = inner
+                        .rx_queue
+                        .pop_front_retaining_capacity()
+                        .expect("non-empty rx_queue");
+                    let full_len = msg.remaining_len();
+                    let copy_len = full_len.min(max_len);
+                    let truncated = full_len > max_len;
+                    let eor = sock.ty == UnixSockType::SeqPacket && !truncated;
+                    let mut out = AdmittedVec::new(HeapClass::SocketPayload);
+                    if copy_len > 0 {
+                        if let Err(_) =
+                            out.try_extend_from_slice(&msg.remaining_slice()[..copy_len])
+                        {
+                            let _ = inner.rx_queue.try_push_front(msg);
+                            return Err(SyscallError::ENOMEM);
+                        }
+                    }
+                    let sender_addr = msg.sender_addr;
+                    let sender_cred = msg.sender_cred;
+                    let rights = core::mem::replace(
+                        &mut msg.rights,
+                        AdmittedVec::new(HeapClass::SocketPayload),
+                    );
+                    let mut rollback_msgs = AdmittedVec::new(HeapClass::SocketObject);
+                    if let Err((_, returned)) = rollback_msgs.try_push(msg) {
+                        // Put rights back and restore queue.
+                        let mut restored = returned;
+                        restored.rights = rights;
+                        let _ = inner.rx_queue.try_push_front(restored);
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    // Record staged slot + in-flight AF_UNIX rights before unlock
+                    // so concurrent sends preserve deque capacity and see cycle edges.
+                    let unix_id_count = rights
+                        .as_slice()
+                        .iter()
+                        .filter(|r| r.unix_id.is_some())
+                        .count()
+                        .min(SCM_MAX_FD);
+                    let mut staged_ids = AdmittedVec::new(HeapClass::SocketPayload);
+                    if unix_id_count > 0 {
+                        if staged_ids.try_reserve_exact(unix_id_count).is_err() {
+                            if let Some(mut restored) = rollback_msgs.pop() {
+                                restored.rights = rights;
+                                let _ = inner.rx_queue.try_push_front(restored);
+                            }
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        for r in rights.as_slice() {
+                            if let Some(uid) = r.unix_id {
+                                if staged_ids.len() < SCM_MAX_FD {
+                                    let _ = staged_ids.try_push(uid);
+                                }
+                            }
+                        }
+                    }
+                    inner.staged_slots = 1;
+                    inner.staged_front_len = Some(full_len);
+                    inner.staged_unix_ids = staged_ids;
+                    UnixRecvStep::Ready(StagedUnixRecv {
+                        chunk: UnixRecvChunk {
+                            data: out,
+                            sender_addr,
+                            sender_cred,
+                            rights,
+                            orig_len: full_len,
+                            truncated,
+                            eor,
+                            eof: false,
+                        },
+                        rollback_msgs,
+                        commit_remainder: None,
+                        committed_bytes: full_len,
+                        is_peek: false,
+                    })
+                }
+            } else {
+                // SOCK_STREAM coalesces only bytes from the same sender
+                // and stops at an SCM_RIGHTS boundary on both paths.
+                if is_peek {
+                    let mut out = AdmittedVec::new(HeapClass::SocketPayload);
+                    let mut sender_addr = UnixBoundAddr::Unbound;
+                    let mut sender_cred = UnixPeerCred::default();
+                    for (idx, msg) in inner.rx_queue.iter().enumerate() {
+                        if idx == 0 {
+                            sender_addr = msg.sender_addr;
+                            sender_cred = msg.sender_cred;
+                        } else if !msg.continues_stream(sender_cred) {
+                            break;
+                        }
+                        let rem = max_len.saturating_sub(out.len());
+                        if rem == 0 {
+                            break;
+                        }
+                        let take = msg.remaining_len().min(rem);
+                        if take > 0 {
+                            out.try_extend_from_slice(&msg.remaining_slice()[..take])
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        }
+                        if !msg.rights.is_empty() {
+                            break;
+                        }
+                    }
+                    let orig_len = out.len();
+                    UnixRecvStep::Ready(StagedUnixRecv {
+                        chunk: UnixRecvChunk {
+                            data: out,
+                            sender_addr,
+                            sender_cred,
+                            rights: AdmittedVec::new(HeapClass::SocketPayload),
+                            orig_len,
+                            truncated: false,
+                            eor: false,
+                            eof: false,
+                        },
+                        rollback_msgs: AdmittedVec::new(HeapClass::SocketObject),
+                        commit_remainder: None,
+                        committed_bytes: 0,
+                        is_peek: true,
+                    })
+                } else {
+                    let mut out = AdmittedVec::new(HeapClass::SocketPayload);
+                    let mut rollback_msgs = AdmittedVec::new(HeapClass::SocketObject);
+                    let mut commit_remainder: Option<UnixMessage> = None;
+                    let mut rights = AdmittedVec::new(HeapClass::SocketPayload);
+                    let mut sender_addr = UnixBoundAddr::Unbound;
+                    let mut sender_cred = UnixPeerCred::default();
+                    let mut committed_bytes = 0usize;
+                    let mut first = true;
+                    let mut alloc_failed = false;
+
+                    while let Some(front) = inner.rx_queue.front() {
+                        if !first && !front.continues_stream(sender_cred) {
+                            break;
+                        }
+                        let rem_cap = max_len.saturating_sub(out.len());
+                        if !first && rem_cap == 0 {
+                            break;
+                        }
+
+                        let mut msg = inner
+                            .rx_queue
+                            .pop_front_retaining_capacity()
+                            .expect("non-empty rx_queue");
+                        let avail = msg.remaining_len();
+                        let take = avail.min(rem_cap);
+
+                        if first {
+                            sender_addr = msg.sender_addr;
+                            sender_cred = msg.sender_cred;
+                            rights = core::mem::replace(
+                                &mut msg.rights,
+                                AdmittedVec::new(HeapClass::SocketPayload),
+                            );
+                        }
+
+                        if take > 0 {
+                            if out
+                                .try_extend_from_slice(&msg.remaining_slice()[..take])
+                                .is_err()
+                            {
+                                if first {
+                                    msg.rights = core::mem::replace(
+                                        &mut rights,
+                                        AdmittedVec::new(HeapClass::SocketPayload),
+                                    );
+                                }
+                                let _ = inner.rx_queue.try_push_front(msg);
+                                alloc_failed = true;
+                                break;
+                            }
+                        }
+
+                        let orig_offset = msg.offset;
+                        let has_rights = first && !rights.is_empty();
+                        if take < avail {
+                            // Partial consumption of this stream chunk: keep a
+                            // remainder clone/slice for commit, and save original
+                            // (at orig_offset) for rollback.
+                            let mut rem_data = AdmittedVec::new(HeapClass::SocketPayload);
+                            if rem_data
+                                .try_extend_from_slice(&msg.remaining_slice()[take..])
+                                .is_err()
+                            {
+                                if first {
+                                    msg.rights = core::mem::replace(
+                                        &mut rights,
+                                        AdmittedVec::new(HeapClass::SocketPayload),
+                                    );
+                                }
+                                let _ = inner.rx_queue.try_push_front(msg);
+                                alloc_failed = true;
+                                break;
+                            }
+                            commit_remainder = Some(UnixMessage {
+                                data: rem_data,
+                                offset: 0,
+                                sender_addr: msg.sender_addr,
+                                sender_cred: msg.sender_cred,
+                                rights: AdmittedVec::new(HeapClass::SocketPayload),
+                            });
+                            msg.offset = orig_offset;
+                            if let Err((_, returned)) = rollback_msgs.try_push(msg) {
+                                let mut restored = returned;
+                                if first {
+                                    restored.rights = core::mem::replace(
+                                        &mut rights,
+                                        AdmittedVec::new(HeapClass::SocketPayload),
+                                    );
+                                }
+                                let _ = inner.rx_queue.try_push_front(restored);
+                                commit_remainder = None;
+                                alloc_failed = true;
+                                break;
+                            }
+                            committed_bytes = committed_bytes.saturating_add(take);
+                            break;
+                        } else {
+                            // Whole message consumed.
+                            if let Err((_, returned)) = rollback_msgs.try_push(msg) {
+                                let mut restored = returned;
+                                if first {
+                                    restored.rights = core::mem::replace(
+                                        &mut rights,
+                                        AdmittedVec::new(HeapClass::SocketPayload),
+                                    );
+                                }
+                                let _ = inner.rx_queue.try_push_front(restored);
+                                alloc_failed = true;
+                                break;
+                            }
+                            committed_bytes = committed_bytes.saturating_add(take);
+                            first = false;
+                            if has_rights || out.len() >= max_len {
+                                break;
+                            }
+                        }
+                    }
+
+                    if alloc_failed {
+                        // Restore any previously popped messages in reverse order.
+                        while let Some(mut m) = rollback_msgs.pop() {
+                            if rollback_msgs.is_empty() && !rights.is_empty() {
+                                m.rights = core::mem::replace(
+                                    &mut rights,
+                                    AdmittedVec::new(HeapClass::SocketPayload),
+                                );
+                            }
+                            let _ = inner.rx_queue.try_push_front(m);
+                        }
+                        return Err(SyscallError::ENOMEM);
+                    }
+
+                    // Record staged slots + in-flight AF_UNIX rights before unlock.
+                    let unix_id_count = rights
+                        .as_slice()
+                        .iter()
+                        .filter(|r| r.unix_id.is_some())
+                        .count()
+                        .min(SCM_MAX_FD);
+                    let mut staged_ids = AdmittedVec::new(HeapClass::SocketPayload);
+                    if unix_id_count > 0 {
+                        if staged_ids.try_reserve_exact(unix_id_count).is_err() {
+                            while let Some(mut m) = rollback_msgs.pop() {
+                                if rollback_msgs.is_empty() && !rights.is_empty() {
+                                    m.rights = core::mem::replace(
+                                        &mut rights,
+                                        AdmittedVec::new(HeapClass::SocketPayload),
+                                    );
+                                }
+                                let _ = inner.rx_queue.try_push_front(m);
+                            }
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        for r in rights.as_slice() {
+                            if let Some(uid) = r.unix_id {
+                                if staged_ids.len() < SCM_MAX_FD {
+                                    let _ = staged_ids.try_push(uid);
+                                }
+                            }
+                        }
+                    }
+                    inner.staged_slots = rollback_msgs.len();
+                    inner.staged_unix_ids = staged_ids;
+
+                    let orig_len = out.len();
+                    UnixRecvStep::Ready(StagedUnixRecv {
+                        chunk: UnixRecvChunk {
+                            data: out,
+                            sender_addr,
+                            sender_cred,
+                            rights,
+                            orig_len,
+                            truncated: false,
+                            eor: false,
+                            eof: false,
+                        },
+                        rollback_msgs,
+                        commit_remainder,
+                        committed_bytes,
+                        is_peek: false,
+                    })
+                }
+            }
+        }
+    };
+
+    if let Some(peer_id) = flushed_ring_peer {
+        sock.notify_tx_capacity_growth(peer_id);
+    }
+
+    Ok(step)
+}
+
 /// after completing usercopy and `SCM_RIGHTS` FD installation!
+#[inline(never)]
 pub fn begin_unix_recv(
     sock: &Arc<UnixSocketState>,
     max_len: usize,
@@ -4033,405 +4434,14 @@ pub fn begin_unix_recv(
     acquire_rx_progress(&mut progress_guard)?;
 
     loop {
-        #[allow(clippy::large_enum_variant)]
-        enum Step {
-            Ready(StagedUnixRecv),
-            RingBusy,
-            Wait,
-        }
-
-        let mut flushed_ring_peer: Option<Option<u64>> = None;
-        let step = {
-            let mut inner = sock.inner.lock();
-            if inner.state == UnixConnState::Closed {
-                return Err(SyscallError::EBADF);
-            }
-            let shut_rd = (inner.shut_flags & SHUT_RD_BIT) != 0;
-
-            if sock.ring_is_busy() {
-                Step::RingBusy
-            } else {
-                if sock.stream_ring_len() > 0 {
-                    if let Err(e) = sock.flush_stream_ring_locked(&mut inner, true) {
-                        return Err(e);
-                    }
-                    flushed_ring_peer = Some(inner.peer_id);
-                }
-
-                if inner.rx_queue.is_empty() {
-                    if shut_rd
-                        || (sock.ty.is_connection_oriented()
-                            && (inner.peer_closed || inner.peer_shut_wr))
-                    {
-                        // EOF on stream/seqpacket or local SHUT_RD.
-                        Step::Ready(StagedUnixRecv {
-                            chunk: UnixRecvChunk {
-                                data: AdmittedVec::new(HeapClass::SocketPayload),
-                                sender_addr: UnixBoundAddr::Unbound,
-                                sender_cred: UnixPeerCred::default(),
-                                rights: AdmittedVec::new(HeapClass::SocketPayload),
-                                orig_len: 0,
-                                truncated: false,
-                                eor: false,
-                                eof: true,
-                            },
-                            rollback_msgs: AdmittedVec::new(HeapClass::SocketObject),
-                            commit_remainder: None,
-                            committed_bytes: 0,
-                            is_peek,
-                        })
-                    } else {
-                        Step::Wait
-                    }
-                } else if sock.ty.preserves_boundaries() {
-                    // DGRAM / SEQPACKET: atomic 1-message-per-recv.
-                    if is_peek {
-                        let front = inner.rx_queue.front().expect("non-empty rx_queue");
-                        let avail = front.remaining_slice();
-                        let copy_len = avail.len().min(max_len);
-                        let mut out = AdmittedVec::new(HeapClass::SocketPayload);
-                        if copy_len > 0 {
-                            out.try_extend_from_slice(&avail[..copy_len])
-                                .map_err(|_| SyscallError::ENOMEM)?;
-                        }
-                        let truncated = avail.len() > max_len;
-                        let eor = sock.ty == UnixSockType::SeqPacket && !truncated;
-                        Step::Ready(StagedUnixRecv {
-                            chunk: UnixRecvChunk {
-                                data: out,
-                                sender_addr: front.sender_addr,
-                                sender_cred: front.sender_cred,
-                                rights: AdmittedVec::new(HeapClass::SocketPayload),
-                                orig_len: avail.len(),
-                                truncated,
-                                eor,
-                                eof: false,
-                            },
-                            rollback_msgs: AdmittedVec::new(HeapClass::SocketObject),
-                            commit_remainder: None,
-                            committed_bytes: 0,
-                            is_peek: true,
-                        })
-                    } else {
-                        let mut msg = inner
-                            .rx_queue
-                            .pop_front_retaining_capacity()
-                            .expect("non-empty rx_queue");
-                        let full_len = msg.remaining_len();
-                        let copy_len = full_len.min(max_len);
-                        let truncated = full_len > max_len;
-                        let eor = sock.ty == UnixSockType::SeqPacket && !truncated;
-                        let mut out = AdmittedVec::new(HeapClass::SocketPayload);
-                        if copy_len > 0 {
-                            if let Err(_) =
-                                out.try_extend_from_slice(&msg.remaining_slice()[..copy_len])
-                            {
-                                let _ = inner.rx_queue.try_push_front(msg);
-                                return Err(SyscallError::ENOMEM);
-                            }
-                        }
-                        let sender_addr = msg.sender_addr;
-                        let sender_cred = msg.sender_cred;
-                        let rights = core::mem::replace(
-                            &mut msg.rights,
-                            AdmittedVec::new(HeapClass::SocketPayload),
-                        );
-                        let mut rollback_msgs = AdmittedVec::new(HeapClass::SocketObject);
-                        if let Err((_, returned)) = rollback_msgs.try_push(msg) {
-                            // Put rights back and restore queue.
-                            let mut restored = returned;
-                            restored.rights = rights;
-                            let _ = inner.rx_queue.try_push_front(restored);
-                            return Err(SyscallError::ENOMEM);
-                        }
-                        // Record staged slot + in-flight AF_UNIX rights before unlock
-                        // so concurrent sends preserve deque capacity and see cycle edges.
-                        let unix_id_count = rights
-                            .as_slice()
-                            .iter()
-                            .filter(|r| r.unix_id.is_some())
-                            .count()
-                            .min(SCM_MAX_FD);
-                        let mut staged_ids = AdmittedVec::new(HeapClass::SocketPayload);
-                        if unix_id_count > 0 {
-                            if staged_ids.try_reserve_exact(unix_id_count).is_err() {
-                                if let Some(mut restored) = rollback_msgs.pop() {
-                                    restored.rights = rights;
-                                    let _ = inner.rx_queue.try_push_front(restored);
-                                }
-                                return Err(SyscallError::ENOMEM);
-                            }
-                            for r in rights.as_slice() {
-                                if let Some(uid) = r.unix_id {
-                                    if staged_ids.len() < SCM_MAX_FD {
-                                        let _ = staged_ids.try_push(uid);
-                                    }
-                                }
-                            }
-                        }
-                        inner.staged_slots = 1;
-                        inner.staged_front_len = Some(full_len);
-                        inner.staged_unix_ids = staged_ids;
-                        Step::Ready(StagedUnixRecv {
-                            chunk: UnixRecvChunk {
-                                data: out,
-                                sender_addr,
-                                sender_cred,
-                                rights,
-                                orig_len: full_len,
-                                truncated,
-                                eor,
-                                eof: false,
-                            },
-                            rollback_msgs,
-                            commit_remainder: None,
-                            committed_bytes: full_len,
-                            is_peek: false,
-                        })
-                    }
-                } else {
-                    // SOCK_STREAM coalesces only bytes from the same sender
-                    // and stops at an SCM_RIGHTS boundary on both paths.
-                    if is_peek {
-                        let mut out = AdmittedVec::new(HeapClass::SocketPayload);
-                        let mut sender_addr = UnixBoundAddr::Unbound;
-                        let mut sender_cred = UnixPeerCred::default();
-                        for (idx, msg) in inner.rx_queue.iter().enumerate() {
-                            if idx == 0 {
-                                sender_addr = msg.sender_addr;
-                                sender_cred = msg.sender_cred;
-                            } else if !msg.continues_stream(sender_cred) {
-                                break;
-                            }
-                            let rem = max_len.saturating_sub(out.len());
-                            if rem == 0 {
-                                break;
-                            }
-                            let take = msg.remaining_len().min(rem);
-                            if take > 0 {
-                                out.try_extend_from_slice(&msg.remaining_slice()[..take])
-                                    .map_err(|_| SyscallError::ENOMEM)?;
-                            }
-                            if !msg.rights.is_empty() {
-                                break;
-                            }
-                        }
-                        let orig_len = out.len();
-                        Step::Ready(StagedUnixRecv {
-                            chunk: UnixRecvChunk {
-                                data: out,
-                                sender_addr,
-                                sender_cred,
-                                rights: AdmittedVec::new(HeapClass::SocketPayload),
-                                orig_len,
-                                truncated: false,
-                                eor: false,
-                                eof: false,
-                            },
-                            rollback_msgs: AdmittedVec::new(HeapClass::SocketObject),
-                            commit_remainder: None,
-                            committed_bytes: 0,
-                            is_peek: true,
-                        })
-                    } else {
-                        let mut out = AdmittedVec::new(HeapClass::SocketPayload);
-                        let mut rollback_msgs = AdmittedVec::new(HeapClass::SocketObject);
-                        let mut commit_remainder: Option<UnixMessage> = None;
-                        let mut rights = AdmittedVec::new(HeapClass::SocketPayload);
-                        let mut sender_addr = UnixBoundAddr::Unbound;
-                        let mut sender_cred = UnixPeerCred::default();
-                        let mut committed_bytes = 0usize;
-                        let mut first = true;
-                        let mut alloc_failed = false;
-
-                        while let Some(front) = inner.rx_queue.front() {
-                            if !first && !front.continues_stream(sender_cred) {
-                                break;
-                            }
-                            let rem_cap = max_len.saturating_sub(out.len());
-                            if !first && rem_cap == 0 {
-                                break;
-                            }
-
-                            let mut msg = inner
-                                .rx_queue
-                                .pop_front_retaining_capacity()
-                                .expect("non-empty rx_queue");
-                            let avail = msg.remaining_len();
-                            let take = avail.min(rem_cap);
-
-                            if first {
-                                sender_addr = msg.sender_addr;
-                                sender_cred = msg.sender_cred;
-                                rights = core::mem::replace(
-                                    &mut msg.rights,
-                                    AdmittedVec::new(HeapClass::SocketPayload),
-                                );
-                            }
-
-                            if take > 0 {
-                                if out
-                                    .try_extend_from_slice(&msg.remaining_slice()[..take])
-                                    .is_err()
-                                {
-                                    if first {
-                                        msg.rights = core::mem::replace(
-                                            &mut rights,
-                                            AdmittedVec::new(HeapClass::SocketPayload),
-                                        );
-                                    }
-                                    let _ = inner.rx_queue.try_push_front(msg);
-                                    alloc_failed = true;
-                                    break;
-                                }
-                            }
-
-                            let orig_offset = msg.offset;
-                            let has_rights = first && !rights.is_empty();
-                            if take < avail {
-                                // Partial consumption of this stream chunk: keep a
-                                // remainder clone/slice for commit, and save original
-                                // (at orig_offset) for rollback.
-                                let mut rem_data = AdmittedVec::new(HeapClass::SocketPayload);
-                                if rem_data
-                                    .try_extend_from_slice(&msg.remaining_slice()[take..])
-                                    .is_err()
-                                {
-                                    if first {
-                                        msg.rights = core::mem::replace(
-                                            &mut rights,
-                                            AdmittedVec::new(HeapClass::SocketPayload),
-                                        );
-                                    }
-                                    let _ = inner.rx_queue.try_push_front(msg);
-                                    alloc_failed = true;
-                                    break;
-                                }
-                                commit_remainder = Some(UnixMessage {
-                                    data: rem_data,
-                                    offset: 0,
-                                    sender_addr: msg.sender_addr,
-                                    sender_cred: msg.sender_cred,
-                                    rights: AdmittedVec::new(HeapClass::SocketPayload),
-                                });
-                                msg.offset = orig_offset;
-                                if let Err((_, returned)) = rollback_msgs.try_push(msg) {
-                                    let mut restored = returned;
-                                    if first {
-                                        restored.rights = core::mem::replace(
-                                            &mut rights,
-                                            AdmittedVec::new(HeapClass::SocketPayload),
-                                        );
-                                    }
-                                    let _ = inner.rx_queue.try_push_front(restored);
-                                    commit_remainder = None;
-                                    alloc_failed = true;
-                                    break;
-                                }
-                                committed_bytes = committed_bytes.saturating_add(take);
-                                break;
-                            } else {
-                                // Whole message consumed.
-                                if let Err((_, returned)) = rollback_msgs.try_push(msg) {
-                                    let mut restored = returned;
-                                    if first {
-                                        restored.rights = core::mem::replace(
-                                            &mut rights,
-                                            AdmittedVec::new(HeapClass::SocketPayload),
-                                        );
-                                    }
-                                    let _ = inner.rx_queue.try_push_front(restored);
-                                    alloc_failed = true;
-                                    break;
-                                }
-                                committed_bytes = committed_bytes.saturating_add(take);
-                                first = false;
-                                if has_rights || out.len() >= max_len {
-                                    break;
-                                }
-                            }
-                        }
-
-                        if alloc_failed {
-                            // Restore any previously popped messages in reverse order.
-                            while let Some(mut m) = rollback_msgs.pop() {
-                                if rollback_msgs.is_empty() && !rights.is_empty() {
-                                    m.rights = core::mem::replace(
-                                        &mut rights,
-                                        AdmittedVec::new(HeapClass::SocketPayload),
-                                    );
-                                }
-                                let _ = inner.rx_queue.try_push_front(m);
-                            }
-                            return Err(SyscallError::ENOMEM);
-                        }
-
-                        // Record staged slots + in-flight AF_UNIX rights before unlock.
-                        let unix_id_count = rights
-                            .as_slice()
-                            .iter()
-                            .filter(|r| r.unix_id.is_some())
-                            .count()
-                            .min(SCM_MAX_FD);
-                        let mut staged_ids = AdmittedVec::new(HeapClass::SocketPayload);
-                        if unix_id_count > 0 {
-                            if staged_ids.try_reserve_exact(unix_id_count).is_err() {
-                                while let Some(mut m) = rollback_msgs.pop() {
-                                    if rollback_msgs.is_empty() && !rights.is_empty() {
-                                        m.rights = core::mem::replace(
-                                            &mut rights,
-                                            AdmittedVec::new(HeapClass::SocketPayload),
-                                        );
-                                    }
-                                    let _ = inner.rx_queue.try_push_front(m);
-                                }
-                                return Err(SyscallError::ENOMEM);
-                            }
-                            for r in rights.as_slice() {
-                                if let Some(uid) = r.unix_id {
-                                    if staged_ids.len() < SCM_MAX_FD {
-                                        let _ = staged_ids.try_push(uid);
-                                    }
-                                }
-                            }
-                        }
-                        inner.staged_slots = rollback_msgs.len();
-                        inner.staged_unix_ids = staged_ids;
-
-                        let orig_len = out.len();
-                        Step::Ready(StagedUnixRecv {
-                            chunk: UnixRecvChunk {
-                                data: out,
-                                sender_addr,
-                                sender_cred,
-                                rights,
-                                orig_len,
-                                truncated: false,
-                                eor: false,
-                                eof: false,
-                            },
-                            rollback_msgs,
-                            commit_remainder,
-                            committed_bytes,
-                            is_peek: false,
-                        })
-                    }
-                }
-            }
-        };
-
-        if let Some(peer_id) = flushed_ring_peer {
-            sock.notify_tx_capacity_growth(peer_id);
-        }
-
-        match step {
-            Step::Ready(staged) => {
+        match try_stage_unix_recv_step(sock, max_len, is_peek)? {
+            UnixRecvStep::Ready(staged) => {
                 // Transfer rx_in_progress ownership to the caller (released in
                 // commit_unix_recv / rollback_unix_recv).
                 progress_guard.armed = false;
                 return Ok(staged);
             }
-            Step::RingBusy => {
+            UnixRecvStep::RingBusy => {
                 if let Some(pid) = crate::process::current_pid() {
                     if crate::syscall::should_interrupt_blocking_wait(pid) {
                         return Err(SyscallError::EINTR);
@@ -4439,7 +4449,7 @@ pub fn begin_unix_recv(
                 }
                 crate::cond_resched();
             }
-            Step::Wait => {
+            UnixRecvStep::Wait => {
                 if timeout_ns == Some(0) {
                     return Err(SyscallError::EAGAIN);
                 }

@@ -1673,6 +1673,7 @@ pub fn assign_pid_chain(
 /// requested PIDs ordered from innermost (`set_tid_leaf_to_root[0]`) to outermost.
 /// Any explicit `0` entry is rejected with `PidNamespaceError::InvalidPid`; omitted
 /// trailing levels (`index >= set_tid_leaf_to_root.len()`) use normal automatic allocation.
+#[inline(never)]
 pub fn assign_pid_chain_with_requested(
     leaf: PidNamespaceArc,
     global_pid: ProcessId,
@@ -1750,6 +1751,21 @@ pub fn assign_pid_chain_with_requested(
         drop(chain);
     }
 
+    assign_pid_chain_slow(leaf, global_pid, set_tid_leaf_to_root)
+}
+
+/// Detached-prepare multi-level PID assignment slow path.
+///
+/// Outlined with `#[inline(never)]` and backed by pre-reserved `AdmittedVec`
+/// storage for capacity preparations/retirements so neither the root-namespace
+/// fast path nor deep `sys_clone3` stacks reserve ~11 KiB of `[Option<_>; 33]`
+/// arrays on the 32 KiB per-task kernel stack.
+#[inline(never)]
+fn assign_pid_chain_slow(
+    leaf: PidNamespaceArc,
+    global_pid: ProcessId,
+    set_tid_leaf_to_root: &[ProcessId],
+) -> Result<AdmittedVec<PidNamespaceMembership>, PidNamespaceError> {
     // Hierarchy discovery is bounded and heap-free. The retained
     // membership chain is admitted before the first PID-map mutation.
     let mut path: [Option<PidNamespaceArc>; PID_PATH_SLOTS] = core::array::from_fn(|_| None);
@@ -1779,13 +1795,34 @@ pub fn assign_pid_chain_with_requested(
         .try_reserve_exact(path_len)
         .map_err(|_| PidNamespaceError::OutOfMemory)?;
 
+    // Pre-reserve retirement slots strictly outside `PID_MAPPING_TRANSACTION`
+    // so no heap allocation occurs while holding the transaction lock.
+    let mut retired: AdmittedVec<Option<RetiredPidMappingCapacity>> =
+        AdmittedVec::new(HeapClass::CoreProcess);
+    retired
+        .try_reserve_exact(path_len)
+        .map_err(|_| PidNamespaceError::OutOfMemory)?;
+    for _ in 0..path_len {
+        retired
+            .push_reserved(None)
+            .map_err(|_| PidNamespaceError::OutOfMemory)?;
+    }
+
     // Prepare every dual-map growth leg outside PID/map locks, then validate
     // the complete root-to-leaf set under one writer transaction. If a writer
     // changed a capacity snapshot, discard detached preparation after unlocking
     // and retry; no partial capacity publication is visible.
     let (mut prepared, transaction) = loop {
-        let mut candidates: [Option<PreparedPidMappingCapacity>; PID_PATH_SLOTS] =
-            core::array::from_fn(|_| None);
+        let mut candidates: AdmittedVec<Option<PreparedPidMappingCapacity>> =
+            AdmittedVec::new(HeapClass::CoreProcess);
+        candidates
+            .try_reserve_exact(path_len)
+            .map_err(|_| PidNamespaceError::OutOfMemory)?;
+        for _ in 0..path_len {
+            candidates
+                .push_reserved(None)
+                .map_err(|_| PidNamespaceError::OutOfMemory)?;
+        }
         for index in (0..path_len).rev() {
             let ns = path[index].as_ref().expect("PID path prefix must be dense");
             let mut no_fault = PidMappingPrepareFault::default();
@@ -1808,8 +1845,6 @@ pub fn assign_pid_chain_with_requested(
         drop(candidates);
     };
 
-    let mut retired: [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS] =
-        core::array::from_fn(|_| None);
     for index in (0..path_len).rev() {
         let ns = path[index].as_ref().expect("PID path prefix must be dense");
         retired[index] = Some(
@@ -1824,29 +1859,28 @@ pub fn assign_pid_chain_with_requested(
     let mut mapped = [false; PID_PATH_SLOTS];
     let mut prior_next: [Option<ProcessId>; PID_PATH_SLOTS] = [None; PID_PATH_SLOTS];
 
-    let rollback =
-        |mapped: &[bool; PID_PATH_SLOTS],
-         prior_next: &[Option<ProcessId>; PID_PATH_SLOTS],
-         retired: &mut [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS]| {
-            for index in 0..path_len {
-                if !mapped[index] {
-                    continue;
-                }
-                let ns = path[index].as_ref().expect("PID path prefix must be dense");
-                ns.clear_init(global_pid);
-                ns.remove_pid_reserved(global_pid);
-                if let Some(previous) = prior_next[index] {
-                    *ns.next_pid.lock() = previous;
-                }
+    let rollback = |mapped: &[bool; PID_PATH_SLOTS],
+                    prior_next: &[Option<ProcessId>; PID_PATH_SLOTS],
+                    retired: &mut [Option<RetiredPidMappingCapacity>]| {
+        for index in 0..path_len {
+            if !mapped[index] {
+                continue;
             }
-            for index in (0..path_len).rev() {
-                let ns = path[index].as_ref().expect("PID path prefix must be dense");
-                let old = retired[index]
-                    .take()
-                    .expect("installed PID map retirement prefix must be dense");
-                retired[index] = Some(ns.restore_mapping_capacity(old));
+            let ns = path[index].as_ref().expect("PID path prefix must be dense");
+            ns.clear_init(global_pid);
+            ns.remove_pid_reserved(global_pid);
+            if let Some(previous) = prior_next[index] {
+                *ns.next_pid.lock() = previous;
             }
-        };
+        }
+        for index in (0..path_len).rev() {
+            let ns = path[index].as_ref().expect("PID path prefix must be dense");
+            let old = retired[index]
+                .take()
+                .expect("installed PID map retirement prefix must be dense");
+            retired[index] = Some(ns.restore_mapping_capacity(old));
+        }
+    };
 
     for index in (0..path_len).rev() {
         let ns = Arc::clone(path[index].as_ref().expect("PID path prefix must be dense"));
@@ -1944,58 +1978,80 @@ pub fn assign_pid_chain_with_requested(
 ///
 /// * `chain` - The process's namespace membership chain
 /// * `global_pid` - The process's global PID
+#[inline(never)]
 pub fn detach_pid_chain(chain: &[PidNamespaceMembership], global_pid: ProcessId) {
     if chain.is_empty() {
         return;
     }
+    if chain.len() == 1 {
+        let mut cascade: Option<PidNamespaceArc> = None;
+        let retired = {
+            let _transaction = PID_MAPPING_TRANSACTION.lock();
+            detach_one_membership(&chain[0], global_pid, &mut |ns| {
+                cascade = Some(ns);
+            })
+        };
+        drop(retired);
+        if let Some(ns) = cascade {
+            crate::process::cascade_namespace_shutdown(global_pid, &ns);
+        }
+        return;
+    }
+    detach_pid_chain_multi(chain, global_pid);
+}
+
+#[inline]
+fn detach_one_membership(
+    membership: &PidNamespaceMembership,
+    global_pid: ProcessId,
+    on_cascade: &mut impl FnMut(PidNamespaceArc),
+) -> RetiredPidMappingCapacity {
+    let ns = &membership.ns;
+    // Real init death latches shutdown in handle_namespace_init_death
+    // before detach. A failed first fork skips that step.
+    let is_child_init = membership.pid == 1 && !ns.is_root() && ns.is_init(global_pid);
+    if is_child_init && !ns.is_shutting_down() {
+        if ns.member_count() == 1 {
+            // Removing the sole member will leave the namespace empty.
+            *ns.next_pid.lock() = 1;
+        } else if ns.mark_shutting_down() {
+            // Block publication of other mapped children before clearing init,
+            // and run the init-death victim cascade once PID_MAPPING_TRANSACTION
+            // is released so already-published siblings and descendants cannot
+            // survive without a namespace init.
+            on_cascade(Arc::clone(ns));
+        }
+    }
+    // Clear before removal so a recycled global PID cannot become a stale reaper.
+    ns.clear_init(global_pid);
+    ns.remove_pid_and_take_empty_reserved(global_pid)
+}
+
+/// Outlined multi-level detach path so the dominant single-namespace exit path
+/// does not reserve `[Option<RetiredPidMappingCapacity>; 33]` (~8.5 KiB) on
+/// the 32 KiB per-task kernel stack. Kept heap-free so process exit remains
+/// infallible under OOM.
+#[inline(never)]
+fn detach_pid_chain_multi(chain: &[PidNamespaceMembership], global_pid: ProcessId) {
     let mut cascade_namespaces: [Option<PidNamespaceArc>; PID_PATH_SLOTS] =
         core::array::from_fn(|_| None);
     let mut cascade_count = 0usize;
-    // Both paths hold PID_MAPPING_TRANSACTION across removal and cursor
-    // repair, so a concurrent fork cannot allocate against a missing init.
-    let mut detach = |membership: &PidNamespaceMembership| {
-        let ns = &membership.ns;
-        // Real init death latches shutdown in handle_namespace_init_death
-        // before detach. A failed first fork skips that step.
-        let is_child_init = membership.pid == 1 && !ns.is_root() && ns.is_init(global_pid);
-        if is_child_init && !ns.is_shutting_down() {
-            if ns.member_count() == 1 {
-                // Removing the sole member will leave the namespace empty.
-                *ns.next_pid.lock() = 1;
-            } else if ns.mark_shutting_down() {
-                // Block publication of other mapped children before clearing init,
-                // and run the init-death victim cascade once PID_MAPPING_TRANSACTION
-                // is released so already-published siblings and descendants cannot
-                // survive without a namespace init.
-                if cascade_count < cascade_namespaces.len() {
-                    cascade_namespaces[cascade_count] = Some(Arc::clone(ns));
-                    cascade_count += 1;
-                }
+    let transaction = PID_MAPPING_TRANSACTION.lock();
+    let mut retired: [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS] =
+        core::array::from_fn(|_| None);
+    for (index, membership) in chain.iter().enumerate() {
+        let removed_backing = detach_one_membership(membership, global_pid, &mut |ns| {
+            if cascade_count < cascade_namespaces.len() {
+                cascade_namespaces[cascade_count] = Some(ns);
+                cascade_count += 1;
             }
+        });
+        if index < retired.len() {
+            retired[index] = Some(removed_backing);
         }
-        // Clear before removal so a recycled global PID cannot become a stale reaper.
-        ns.clear_init(global_pid);
-        ns.remove_pid_and_take_empty_reserved(global_pid)
-    };
-    if chain.len() == 1 {
-        let retired = {
-            let _transaction = PID_MAPPING_TRANSACTION.lock();
-            detach(&chain[0])
-        };
-        drop(retired);
-    } else {
-        let transaction = PID_MAPPING_TRANSACTION.lock();
-        let mut retired: [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS] =
-            core::array::from_fn(|_| None);
-        for (index, membership) in chain.iter().enumerate() {
-            let removed_backing = detach(membership);
-            if index < retired.len() {
-                retired[index] = Some(removed_backing);
-            }
-        }
-        drop(transaction);
-        drop(retired);
     }
+    drop(transaction);
+    drop(retired);
     for ns in cascade_namespaces[..cascade_count].iter().flatten() {
         crate::process::cascade_namespace_shutdown(global_pid, ns);
     }

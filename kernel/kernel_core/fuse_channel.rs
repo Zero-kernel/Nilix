@@ -2112,8 +2112,9 @@ impl FuseChannel {
     /// Abort the channel (on `/dev/fuse` close or `umount`), immediately waking
     /// every blocked VFS caller and `/dev/fuse` reader with zero heap allocation
     /// and O(1) lock-held detachment of intrusive release/forget queues.
+    #[inline(never)]
     pub fn abort(&self) {
-        const BATCH: usize = 64;
+        const BATCH: usize = 8;
         let conn_id = self.conn_id;
 
         loop {

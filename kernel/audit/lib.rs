@@ -3825,6 +3825,24 @@ fn drain_all_per_cpu_with_token_bounded(
     )
 }
 
+struct AuditMergeScratch {
+    curs: [usize; MAX_AUDIT_CPUS],
+    tails: [usize; MAX_AUDIT_CPUS],
+    committed_per_cpu: [usize; MAX_AUDIT_CPUS],
+    head_seqs: [u64; MAX_AUDIT_CPUS],
+}
+
+/// Static multi-CPU k-way merge scratch guarded by `AUDIT_RING` single-consumer
+/// serialization (with a leaf mutex for hosted parallel tests), keeping 2 KiB
+/// of merge arrays off deep `net`/`lsm`/`syscall` kernel stacks.
+static AUDIT_MERGE_SCRATCH: Mutex<AuditMergeScratch> = Mutex::new(AuditMergeScratch {
+    curs: [0; MAX_AUDIT_CPUS],
+    tails: [0; MAX_AUDIT_CPUS],
+    committed_per_cpu: [0; MAX_AUDIT_CPUS],
+    head_seqs: [u64::MAX; MAX_AUDIT_CPUS],
+});
+
+#[inline(never)]
 fn drain_all_per_cpu_with_token_until_cutoff(
     ring: &mut AuditRing,
     token: Option<&kernel_crypto::sha256::ShaNiBatchToken<'_>>,
@@ -3913,10 +3931,13 @@ fn drain_all_per_cpu_with_token_until_cutoff(
     // Zero-copy in-place multi-CPU k-way merge: `AUDIT_RING` guarantees a
     // single consumer, and `[curs[c], tails[c])` are immutably owned by this
     // consumer until `PER_CPU_AUDIT_META[c].head` advances.
-    let mut curs = [0usize; MAX_AUDIT_CPUS];
-    let mut tails = [0usize; MAX_AUDIT_CPUS];
-    let mut committed_per_cpu = [0usize; MAX_AUDIT_CPUS];
-    let mut head_seqs = [u64::MAX; MAX_AUDIT_CPUS];
+    let mut merge = AUDIT_MERGE_SCRATCH.lock();
+    let AuditMergeScratch {
+        curs,
+        tails,
+        committed_per_cpu,
+        head_seqs,
+    } = &mut *merge;
     let mut remaining_mask = 0u64;
     let mut scan_init = active_mask;
     while scan_init != 0 {
@@ -3933,6 +3954,8 @@ fn drain_all_per_cpu_with_token_until_cutoff(
         let cur = meta.head.load(Ordering::Relaxed);
         curs[cpu] = cur;
         tails[cpu] = observed_tail;
+        committed_per_cpu[cpu] = 0;
+        head_seqs[cpu] = u64::MAX;
         if cur != observed_tail {
             let (ring_ptr, cap) = per_cpu_ring_buf(cpu);
             // SAFETY: `cur` is inside `[head, observed_tail)` owned by consumer.

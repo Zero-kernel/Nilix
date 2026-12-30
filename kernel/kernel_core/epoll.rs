@@ -4135,12 +4135,13 @@ pub fn epoll_ctl_del_for_target(
 /// Drain all watches matching `predicate` from `ep` in O(watches) single-pass
 /// order-preserving batches (preserving `watch_id`-sorted order and dropping
 /// removed watches + unsubscribing strictly OUTSIDE `ep.inner` lock) (#442).
+#[inline(never)]
 fn detach_matching_watches_in_instance(
     ep: &Arc<EpollInstance>,
     track_dedup: bool,
-    mut predicate: impl FnMut(&EpollWatch) -> bool,
+    mut predicate: &mut dyn FnMut(&EpollWatch) -> bool,
 ) {
-    const DRAIN_BATCH: usize = 32;
+    const DRAIN_BATCH: usize = 4;
     let mut keep_cursor = None;
     loop {
         let mut drained: [Option<EpollWatch>; DRAIN_BATCH] = [const { None }; DRAIN_BATCH];
@@ -4189,16 +4190,17 @@ fn detach_matching_watches_in_instance(
 /// Detach watches matching `predicate` across ONLY the epoll instances
 /// currently subscribed to `wait_key` in `WAIT_KEY_HUB`, avoiding any
 /// system-wide scan over unrelated epoll instances (#442 `kc-events-tty-4`).
+#[inline(never)]
 fn detach_watches_for_key_matching(
     wait_key: WaitKey,
-    mut predicate: impl FnMut(&EpollWatch) -> bool,
+    predicate: &mut dyn FnMut(&EpollWatch) -> bool,
 ) {
     let track_dedup = tracks_dedup_key(wait_key) || matches!(wait_key, WaitKey::Epoll(_));
     wait_key::for_each_subscribed_epoll(wait_key, |ep_id, ep_opt| {
         let Some(ep) = ep_opt.or_else(|| get_epoll_instance(ep_id)) else {
             return;
         };
-        detach_matching_watches_in_instance(&ep, track_dedup, &mut predicate);
+        detach_matching_watches_in_instance(&ep, track_dedup, predicate);
     });
 }
 
@@ -4213,7 +4215,7 @@ pub fn detach_watches_for_evdev_client(client_id: u64) {
 
     detach_watches_for_key_matching(
         WaitKey::Evdev(0),
-        |w| matches!(w.target, EpollTarget::Evdev { client_id: cid } if cid == client_id),
+        &mut |w| matches!(w.target, EpollTarget::Evdev { client_id: cid } if cid == client_id),
     );
 }
 
@@ -4236,7 +4238,7 @@ pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, wr
         return;
     }
 
-    detach_watches_for_key_matching(wait_key, |w| {
+    detach_watches_for_key_matching(wait_key, &mut |w| {
         w.owner_tgid == owner_tgid && w.wait_key == wait_key && w.target.is_write_end() == write_end
     });
 }
@@ -4250,7 +4252,7 @@ pub fn detach_watches_for_psi_trigger(trigger_id: u64) {
         return;
     }
     let key = WaitKey::CgroupPsi(trigger_id);
-    detach_watches_for_key_matching(key, |w| {
+    detach_watches_for_key_matching(key, &mut |w| {
         matches!(
             w.target,
             EpollTarget::CgroupPsi {
@@ -4272,7 +4274,7 @@ pub fn detach_watches_for_wait_key_end(wait_key: WaitKey, write_end: bool) {
         return;
     }
 
-    detach_watches_for_key_matching(wait_key, |w| {
+    detach_watches_for_key_matching(wait_key, &mut |w| {
         w.wait_key == wait_key && w.target.is_write_end() == write_end
     });
 }
@@ -4287,7 +4289,7 @@ pub fn detach_watches_for_wait_key(wait_key: WaitKey) {
         return;
     }
 
-    detach_watches_for_key_matching(wait_key, |w| w.wait_key == wait_key);
+    detach_watches_for_key_matching(wait_key, &mut |w| w.wait_key == wait_key);
 }
 
 /// Non-blocking softirq-safe recovery entry point delegating to

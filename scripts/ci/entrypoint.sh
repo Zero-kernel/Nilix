@@ -172,6 +172,7 @@ case "$group" in
         gate build -- make build
         check usercopy -- python3 kernel/tests/usercopy_exception_table_test.py --runtime --kernel-elf esp/kernel.elf
         check retpoline-elf -- python3 scripts/tools/retpoline_elf_oracle.py esp/kernel.elf
+        check stack-frame-elf -- python3 scripts/tools/stack_frame_elf_oracle.py esp/kernel.elf --json-out "$out/stack-frame-oracle.json"
         ;;
     runtime)
         # The CI job downloads the normal ESP built by the build group. Local

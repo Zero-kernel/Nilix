@@ -3860,6 +3860,7 @@ impl FqDrainStepOutcome {
         out
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn settled_drop(tok: &FqInflightItem<FqTxTcpSegment>) -> Self {
         let mut out = Self::ok();
@@ -3871,6 +3872,14 @@ impl FqDrainStepOutcome {
             fq_segment_wake_info(&tok.item.payload),
         );
         out
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.backpressured = false;
+        self.settled_len = 0;
+        self.requeue.clear();
+        self.single_requeue = None;
     }
 
     #[inline]
@@ -3973,12 +3982,14 @@ fn apply_drain_step(
 pub(crate) fn fq_drain_ready_tcp_v4_with_backpressure<F>(
     now_ns: u64,
     budget: usize,
-    on_event: F,
+    mut on_event: F,
 ) -> usize
 where
     F: FnMut(Option<FqInflightItem<FqTxTcpSegment>>) -> FqDrainStepOutcome,
 {
-    fq_drain_ready_tcp_v4_impl(now_ns, budget, false, None, on_event)
+    fq_drain_ready_tcp_v4_impl(now_ns, budget, false, None, |ev, step| {
+        *step = on_event(ev);
+    })
 }
 
 /// Like [`fq_drain_ready_tcp_v4_with_backpressure`], resetting `*wake_count` to 0
@@ -3988,7 +3999,32 @@ where
 /// in O(1) per settled packet. Because each settled segment permanently consumes
 /// 1 unit of `effective_budget <= wake_buf.len()`, `wake_buf` can never overflow
 /// and rolled-back items emit no wakeups.
+#[cfg(test)]
 pub(crate) fn fq_drain_ready_tcp_v4_with_backpressure_wakes<F>(
+    now_ns: u64,
+    budget: usize,
+    wake_buf: &mut [FqSettledWake],
+    wake_count: &mut usize,
+    mut on_event: F,
+) -> usize
+where
+    F: FnMut(Option<FqInflightItem<FqTxTcpSegment>>) -> FqDrainStepOutcome,
+{
+    fq_drain_ready_tcp_v4_with_backpressure_wakes_into(
+        now_ns,
+        budget,
+        wake_buf,
+        wake_count,
+        |ev, step| {
+            *step = on_event(ev);
+        },
+    )
+}
+
+/// Zero-copy out-parameter variant of [`fq_drain_ready_tcp_v4_with_backpressure_wakes`]
+/// that reuses a single caller-invisible [`FqDrainStepOutcome`] buffer across every
+/// packet and flush callback instead of returning `FqDrainStepOutcome` by value.
+pub(crate) fn fq_drain_ready_tcp_v4_with_backpressure_wakes_into<F>(
     now_ns: u64,
     budget: usize,
     wake_buf: &mut [FqSettledWake],
@@ -3996,7 +4032,7 @@ pub(crate) fn fq_drain_ready_tcp_v4_with_backpressure_wakes<F>(
     on_event: F,
 ) -> usize
 where
-    F: FnMut(Option<FqInflightItem<FqTxTcpSegment>>) -> FqDrainStepOutcome,
+    F: FnMut(Option<FqInflightItem<FqTxTcpSegment>>, &mut FqDrainStepOutcome),
 {
     *wake_count = 0;
     let effective_budget = budget.min(wake_buf.len());
@@ -4017,7 +4053,7 @@ fn fq_drain_ready_tcp_v4_impl<F>(
     mut on_event: F,
 ) -> usize
 where
-    F: FnMut(Option<FqInflightItem<FqTxTcpSegment>>) -> FqDrainStepOutcome,
+    F: FnMut(Option<FqInflightItem<FqTxTcpSegment>>, &mut FqDrainStepOutcome),
 {
     if budget == 0 {
         return 0;
@@ -4049,11 +4085,13 @@ where
     let mut attempted = usize::from(first_item.is_some());
     let mut max_steps = budget.saturating_mul(2).max(budget);
     let mut next_item = first_item;
+    let mut step = FqDrainStepOutcome::ok();
     let need_kick;
 
     loop {
         while let Some(item) = next_item {
-            let mut step = on_event(Some(item));
+            step.reset();
+            on_event(Some(item), &mut step);
             let want_next = attempted < budget && max_steps > 0;
             if step.has_work() || want_next {
                 let mut state = FQ_TX_QDISC.lock();
@@ -4090,7 +4128,8 @@ where
 
         // Flush any accumulated TX batch strictly before idle GC, follow-up
         // handoff, or releasing drainer ownership so packet ordering is preserved.
-        let mut flush_step = on_event(None);
+        step.reset();
+        on_event(None, &mut step);
 
         let mut state = FQ_TX_QDISC.lock();
         effective_now_ns = effective_now_ns.max(state.drain_pending_now_ns);
@@ -4098,9 +4137,8 @@ where
             effective_now_ns = effective_now_ns.max(mono);
         }
         guard.effective_now_ns = effective_now_ns;
-        if flush_step.has_work() {
-            let (n, _) =
-                apply_drain_step(&mut state, &mut flush_step, effective_now_ns, &mut wake_out);
+        if step.has_work() {
+            let (n, _) = apply_drain_step(&mut state, &mut step, effective_now_ns, &mut wake_out);
             sent += n;
         }
         if commit_remaining_on_flush {
@@ -4156,9 +4194,8 @@ pub fn fq_drain_ready_tcp_v4_scoped<F>(now_ns: u64, budget: usize, mut on_event:
 where
     F: FnMut(Option<FqTxTcpSegment>),
 {
-    fq_drain_ready_tcp_v4_impl(now_ns, budget, true, None, |ev| {
+    fq_drain_ready_tcp_v4_impl(now_ns, budget, true, None, |ev, _step| {
         on_event(ev.map(|tok| tok.item.payload));
-        FqDrainStepOutcome::ok()
     })
 }
 
