@@ -10836,10 +10836,9 @@ struct ThreadGroupFacts {
 }
 
 fn add_task_cpu_ms((user, sys): (u64, u64), task: &process::Process) -> (u64, u64) {
-    let kernel = u64::from(task.sys_ticks);
     (
-        user.saturating_add(task.cpu_time.saturating_sub(kernel)),
-        sys.saturating_add(kernel),
+        user.saturating_add(task.user_ticks()),
+        sys.saturating_add(task.sys_ticks_u64()),
     )
 }
 

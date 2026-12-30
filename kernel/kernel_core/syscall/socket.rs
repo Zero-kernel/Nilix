@@ -1403,12 +1403,24 @@ fn sleep_current_bounded_step(
         }
 
         fn disarm(&self) {
+            let is_current = current_pid() == Some(self.pid);
             let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
-                let proc = proc_arc.lock();
+                let mut proc = proc_arc.lock();
                 proc.sleep_until_tick
                     .store(0, core::sync::atomic::Ordering::Release);
                 if self.mode != SocketWaitMode::Interruptible {
                     proc.clear_sleep_mode();
+                }
+                if is_current
+                    && proc.on_cpu.load(core::sync::atomic::Ordering::Acquire)
+                    && !proc.is_sleep_armed()
+                    && matches!(
+                        proc.state,
+                        crate::process::ProcessState::Running | crate::process::ProcessState::Ready
+                    )
+                    && !proc.eevdf.is_exec_active()
+                {
+                    proc.arm_exec_clock_now();
                 }
             });
         }

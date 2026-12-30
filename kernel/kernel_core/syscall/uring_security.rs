@@ -18204,9 +18204,9 @@ fn execute_io_uring_timeout(state: &IoUringState, sqe: &IoUringSqe) -> i32 {
         } else {
             crate::scheduler_hook::force_reschedule();
             #[cfg(target_os = "none")]
-            unsafe {
+            crate::process::halt_in_place_parked_process_ctx(|| unsafe {
                 core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-            }
+            });
             #[cfg(not(target_os = "none"))]
             core::hint::spin_loop();
         }
@@ -20039,9 +20039,9 @@ pub(super) fn sys_io_uring_enter(
             } else {
                 crate::scheduler_hook::force_reschedule();
                 #[cfg(target_os = "none")]
-                unsafe {
+                crate::process::halt_in_place_parked_process_ctx(|| unsafe {
                     core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-                }
+                });
                 #[cfg(not(target_os = "none"))]
                 core::hint::spin_loop();
             }
