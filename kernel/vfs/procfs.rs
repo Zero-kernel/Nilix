@@ -11251,19 +11251,22 @@ struct StatusPidPath {
 }
 
 impl StatusPidPath {
+    const EMPTY: Self = Self {
+        ids: [0; kernel_core::MAX_PID_NS_LEVEL as usize + 1],
+        len: 0,
+    };
+
     fn capture(
+        &mut self,
         task: &process::Process,
         viewer: Option<&kernel_core::PidNamespaceArc>,
-    ) -> Result<Self, FsError> {
-        let mut path = Self {
-            ids: [0; kernel_core::MAX_PID_NS_LEVEL as usize + 1],
-            len: 0,
-        };
+    ) -> Result<(), FsError> {
+        self.len = 0;
         // Only an unnamespaced view of an unnamespaced task uses global IDs.
         if viewer.is_none() && task.pid_ns_chain.is_empty() {
-            path.ids[0] = u32::try_from(task.pid).map_err(|_| FsError::Invalid)?;
-            path.len = 1;
-            return Ok(path);
+            self.ids[0] = u32::try_from(task.pid).map_err(|_| FsError::Invalid)?;
+            self.len = 1;
+            return Ok(());
         }
         let first = match viewer {
             Some(ns) => task
@@ -11274,11 +11277,11 @@ impl StatusPidPath {
             None => 0,
         };
         for member in &task.pid_ns_chain.as_slice()[first..] {
-            let id = path.ids.get_mut(path.len).ok_or(FsError::Invalid)?;
+            let id = self.ids.get_mut(self.len).ok_or(FsError::Invalid)?;
             *id = u32::try_from(member.pid).map_err(|_| FsError::Invalid)?;
-            path.len += 1;
+            self.len += 1;
         }
-        Ok(path)
+        Ok(())
     }
 }
 
@@ -11299,31 +11302,31 @@ struct StatusPidPaths {
 }
 
 impl StatusPidPaths {
+    const EMPTY: Self = Self {
+        tgids: StatusPidPath::EMPTY,
+        tids: StatusPidPath::EMPTY,
+        pgids: StatusPidPath::EMPTY,
+        sids: StatusPidPath::EMPTY,
+    };
+
     fn capture_task(
+        &mut self,
         task: &process::Process,
         viewer: Option<&kernel_core::PidNamespaceArc>,
-    ) -> Result<Self, FsError> {
-        let tids = StatusPidPath::capture(task, viewer)?;
+    ) -> Result<(), FsError> {
+        self.tids.capture(task, viewer)?;
         let job = task.thread_group.job_pid_snapshot();
-        let mut pgids = StatusPidPath {
-            ids: [0; kernel_core::MAX_PID_NS_LEVEL as usize + 1],
-            len: tids.len,
-        };
-        let mut sids = pgids;
+        self.pgids.len = self.tids.len;
+        self.sids.len = self.tids.len;
         // Reuse exactly the suffix validated by NSpid. Only a task with
         // no namespace chain has a single synthetic global column.
         let mut memberships = task.pid_ns_chain.iter().rev();
-        for index in (0..tids.len).rev() {
+        for index in (0..self.tids.len).rev() {
             let (pgid, sid) = job.ids_in(memberships.next().map(|m| &m.ns));
-            pgids.ids[index] = u32::try_from(pgid).map_err(|_| FsError::Invalid)?;
-            sids.ids[index] = u32::try_from(sid).map_err(|_| FsError::Invalid)?;
+            self.pgids.ids[index] = u32::try_from(pgid).map_err(|_| FsError::Invalid)?;
+            self.sids.ids[index] = u32::try_from(sid).map_err(|_| FsError::Invalid)?;
         }
-        Ok(Self {
-            tgids: tids,
-            tids,
-            pgids,
-            sids,
-        })
+        Ok(())
     }
 }
 
@@ -11334,15 +11337,17 @@ fn status_pid_paths(
     identity: &ProcIdentity,
     bound: &BoundProcess,
     ns_tgid: usize,
-) -> Result<StatusPidPaths, FsError> {
+    paths: &mut StatusPidPaths,
+) -> Result<(), FsError> {
     let viewer = identity.viewer_ns.as_ref();
     let task = bound.lock();
-    let mut paths = StatusPidPaths::capture_task(&task, viewer)?;
+    paths.capture_task(&task, viewer)?;
     if paths.tids.ids[0] != identity.display_pid || !proc_task_visible(&task) {
         return Err(FsError::NotFound);
     }
     if task.pid == task.tgid {
-        return Ok(paths);
+        paths.tgids = paths.tids;
+        return Ok(());
     }
     let tgid = task.tgid;
     let group = Arc::clone(&task.thread_group);
@@ -11357,7 +11362,8 @@ fn status_pid_paths(
         if let (Some(ns), Some(own)) = (viewer, owner.as_ref()) {
             if Arc::ptr_eq(ns, own) && cached != 0 && cached == ns_tgid {
                 paths.tgids.ids[0] = u32::try_from(cached).map_err(|_| FsError::Invalid)?;
-                return Ok(paths);
+                paths.tgids.len = 1;
+                return Ok(());
             }
         }
         return Err(FsError::NotFound);
@@ -11375,12 +11381,11 @@ fn status_pid_paths(
         (None, None) => {}
         _ => return Err(FsError::NotFound),
     }
-    let tgids = StatusPidPath::capture(&leader, viewer)?;
-    if tgids.len != paths.tids.len || tgids.ids[0] as usize != ns_tgid {
+    paths.tgids.capture(&leader, viewer)?;
+    if paths.tgids.len != paths.tids.len || paths.tgids.ids[0] as usize != ns_tgid {
         return Err(FsError::NotFound);
     }
-    paths.tgids = tgids;
-    Ok(paths)
+    Ok(())
 }
 
 /// A ptrace attachment belongs to one task. Resolve its generation and
@@ -11530,12 +11535,16 @@ fn generate_status(
     };
     // G8: Tgid, PPid and Threads describe the task's thread group.
     let group = task_group_fields(identity, bound)?;
+    // Fill one stack snapshot in place. Borrow its columns only after
+    // capture succeeds and the task and leader guards have been released.
+    let mut paths = StatusPidPaths::EMPTY;
+    status_pid_paths(identity, bound, group.ns_tgid, &mut paths)?;
     let StatusPidPaths {
         tgids,
         tids,
         pgids,
         sids,
-    } = status_pid_paths(identity, bound, group.ns_tgid)?;
+    } = &paths;
 
     {
         let s = snap;
@@ -13350,6 +13359,11 @@ mod thread_listing_tests {
                 )),
                 "{status}"
             );
+            // A short read rebuilds the snapshot and crosses the PGID/SID boundary.
+            let offset = status.find("\nNSsid:").unwrap() - 1;
+            let mut chunk = [0; 10];
+            assert_eq!(file.read_at(offset as u64, &mut chunk), Ok(chunk.len()));
+            assert_eq!(&chunk[..], &status.as_bytes()[offset..offset + chunk.len()]);
             file
         };
         check(
