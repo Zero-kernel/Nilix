@@ -1255,53 +1255,59 @@ class EvidenceControls(unittest.TestCase):
                         self.assertEqual(runner._DEFER_DEPTH, 0)
 
                 # SIGTERM injected immediately after `_publish_report()` returns inside
-                # `_publish_under_lock()` (when `_defer_cancellation` is still active and
-                # right after exiting it) must keep exit code, console, and JSON consistent.
-                post_write_events = []
-                post_write_state = {"fired": False}
-                post_write_stdout = io.StringIO()
+                # `_publish_under_lock()` AND at the `call` event to `_enter_post_commit_deferral()`
+                # after the first report write must keep exit code, console, and JSON consistent.
+                for pw_point in ("post_write_line", "post_commit_deferral_call"):
+                    with self.subTest(post_write_point=pw_point):
+                        post_write_events = []
+                        post_write_state = {"fired": False}
+                        post_write_stdout = io.StringIO()
 
-                def post_write_fn(path, payload):
-                    post_write_events.append((payload["status"], lock_held["value"]))
-                    orig_write_atomic(path, payload)
+                        def post_write_fn(path, payload):
+                            post_write_events.append((payload["status"], lock_held["value"]))
+                            orig_write_atomic(path, payload)
 
-                def post_write_trace(frame, event, _arg):
-                    if (
-                        not post_write_state["fired"]
-                        and len(post_write_events) == 1
-                        and event == "line"
-                        and frame.f_code.co_name == "_publish_under_lock"
-                    ):
-                        post_write_state["fired"] = True
-                        signal.raise_signal(signal.SIGTERM)
-                    return post_write_trace
+                        def post_write_trace(frame, event, _arg):
+                            if not post_write_state["fired"] and len(post_write_events) == 1:
+                                if (
+                                    pw_point == "post_write_line"
+                                    and event == "line"
+                                    and frame.f_code.co_name == "_publish_under_lock"
+                                ) or (
+                                    pw_point == "post_commit_deferral_call"
+                                    and event == "call"
+                                    and frame.f_code.co_name == "_enter_post_commit_deferral"
+                                ):
+                                    post_write_state["fired"] = True
+                                    signal.raise_signal(signal.SIGTERM)
+                            return post_write_trace
 
-                with patch.object(runner, "_publication_lock", tracked_pub_lock), patch.object(
-                    runner, "_target_lock"
-                ), patch.object(
-                    runner,
-                    "_load_locked_contract",
-                    return_value=(contract_pub, {"a": "1", runner_key: runner_sha}),
-                ), patch.object(
-                    runner,
-                    "compute_evidence_sha256",
-                    return_value={"a": "1", runner_key: runner_sha},
-                ), patch.object(runner, "check_cargo_lock"), patch.object(
-                    runner, "_run_command_with_process_group", return_value=good_ver_pub
-                ), patch.object(
-                    runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
-                ), patch.object(
-                    runner, "_write_json_atomic", side_effect=post_write_fn
-                ), redirect_stdout(post_write_stdout), _with_trace(post_write_trace):
-                    rc_pw = runner.main(
-                        ["--target-dir", str(pub_target), "--output", str(pub_out)]
-                    )
-                self.assertTrue(post_write_state["fired"])
-                self.assertEqual(rc_pw, 128 + int(signal.SIGTERM))
-                self.assertIn("FAILED:", post_write_stdout.getvalue())
-                self.assertEqual(post_write_events, [("passed", True), ("failed", True)])
-                self.assertEqual(json.loads(pub_out.read_text())["status"], "failed")
-                self.assertEqual(runner._DEFER_DEPTH, 0)
+                        with patch.object(runner, "_publication_lock", tracked_pub_lock), patch.object(
+                            runner, "_target_lock"
+                        ), patch.object(
+                            runner,
+                            "_load_locked_contract",
+                            return_value=(contract_pub, {"a": "1", runner_key: runner_sha}),
+                        ), patch.object(
+                            runner,
+                            "compute_evidence_sha256",
+                            return_value={"a": "1", runner_key: runner_sha},
+                        ), patch.object(runner, "check_cargo_lock"), patch.object(
+                            runner, "_run_command_with_process_group", return_value=good_ver_pub
+                        ), patch.object(
+                            runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+                        ), patch.object(
+                            runner, "_write_json_atomic", side_effect=post_write_fn
+                        ), redirect_stdout(post_write_stdout), _with_trace(post_write_trace):
+                            rc_pw = runner.main(
+                                ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                            )
+                        self.assertTrue(post_write_state["fired"])
+                        self.assertEqual(rc_pw, 128 + int(signal.SIGTERM))
+                        self.assertIn("FAILED:", post_write_stdout.getvalue())
+                        self.assertEqual(post_write_events, [("passed", True), ("failed", True)])
+                        self.assertEqual(json.loads(pub_out.read_text())["status"], "failed")
+                        self.assertEqual(runner._DEFER_DEPTH, 0)
 
                 # Close failure AFTER unlock must NOT trigger an unlocked report rewrite (MINOR 2).
                 close_events = []
