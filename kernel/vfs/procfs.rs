@@ -1579,7 +1579,20 @@ impl ProcPidIdMapInode {
     }
 }
 
+// These writable controls have no stored file contents to discard. Opt in
+// per inode so read-only entries and controls with their own truncate checks
+// retain those checks. Only write_at parses and applies a new value.
+macro_rules! proc_control_open_truncate {
+    () => {
+        fn truncate_on_open(&self) -> Result<bool, FsError> {
+            Ok(false)
+        }
+    };
+}
+
 impl Inode for ProcPidIdMapInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         let base = match self.kind {
             // Keep the map files in their own inode-number bands.  40000 and
@@ -4617,6 +4630,8 @@ struct ProcPidCommInode {
 }
 
 impl Inode for ProcPidCommInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         150000 + self.identity.display_pid as u64
     }
@@ -4716,6 +4731,8 @@ struct ProcPidSetgroupsInode {
 }
 
 impl Inode for ProcPidSetgroupsInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         160000 + self.identity.display_pid as u64
     }
@@ -4849,6 +4866,8 @@ struct ProcPidOomScoreAdjInode {
 }
 
 impl Inode for ProcPidOomScoreAdjInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         170000 + self.identity.display_pid as u64
     }
@@ -5110,6 +5129,8 @@ fn str_to_uts_field(s: &str) -> Result<[u8; 65], FsError> {
 }
 
 impl Inode for ProcUtsSysctlInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         match self.kind {
             ProcUtsSysctlKind::Ostype => 33,
@@ -5725,6 +5746,8 @@ impl Inode for ProcSysNetDirInode {
     }
 }
 
+const PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO: u64 = 96;
+
 struct ProcSysNetIpv4DirInode {
     fs_id: u64,
     _heap_charge: Option<HeapCharge>,
@@ -5741,6 +5764,11 @@ impl ProcSysNetIpv4DirInode {
                 fs_id: self.fs_id,
                 ino: 56,
                 content: "1024\n",
+                _heap_charge: Some(charge),
+            })?),
+            "ip_local_port_range" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::IpLocalPortRange,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -5809,6 +5837,14 @@ impl Inode for ProcSysNetIpv4DirInode {
                     file_type: FileType::Regular,
                 },
             ))),
+            2 => Ok(Some((
+                3,
+                DirEntry {
+                    name: crate::types::try_dirent_name("ip_local_port_range")?,
+                    ino: PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
             _ => Ok(None),
         }
     }
@@ -5828,6 +5864,8 @@ struct ProcSysNetIpForwardInode {
 }
 
 impl Inode for ProcSysNetIpForwardInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         55
     }
@@ -5989,6 +6027,7 @@ enum ProcNetInfoKind {
     Unix,
     IfInet6,
     Ipv6Route,
+    IpLocalPortRange,
 }
 
 struct ProcNetInfoInode {
@@ -6007,6 +6046,7 @@ impl Inode for ProcNetInfoInode {
             ProcNetInfoKind::Unix => 64,
             ProcNetInfoKind::IfInet6 => 65,
             ProcNetInfoKind::Ipv6Route => 66,
+            ProcNetInfoKind::IpLocalPortRange => PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO,
         }
     }
 
@@ -6037,12 +6077,22 @@ impl Inode for ProcNetInfoInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if matches!(self.kind, ProcNetInfoKind::IpLocalPortRange) && flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         match self.kind {
+            ProcNetInfoKind::IpLocalPortRange => {
+                use kernel_core::net_namespace::{EPHEMERAL_PORT_END, EPHEMERAL_PORT_START};
+                let content = try_format_content(format_args!(
+                    "{EPHEMERAL_PORT_START}\t{EPHEMERAL_PORT_END}\n"
+                ))?;
+                read_from_content(&content, offset, buf)
+            }
             ProcNetInfoKind::Dev => {
                 let s = kernel_core::net_namespace::format_current_net_dev()
                     .map_err(|_| FsError::NoMem)?;
@@ -7322,6 +7372,18 @@ impl ProcSysKernelDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "overflowuid" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
+                fs_id: self.fs_id,
+                ino: PROC_SYS_KERNEL_OVERFLOW_UID_INO,
+                getter: || process::OVERFLOW_UID as usize,
+                _heap_charge: Some(charge),
+            })?),
+            "overflowgid" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
+                fs_id: self.fs_id,
+                ino: PROC_SYS_KERNEL_OVERFLOW_GID_INO,
+                getter: || process::OVERFLOW_GID as usize,
+                _heap_charge: Some(charge),
+            })?),
             "random" => Ok(try_new_procfs_arc(|charge| ProcSysKernelRandomDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
@@ -7528,6 +7590,22 @@ impl Inode for ProcSysKernelDirInode {
                     file_type: FileType::Regular,
                 },
             ))),
+            19 => Ok(Some((
+                20,
+                DirEntry {
+                    name: crate::types::try_dirent_name("overflowuid")?,
+                    ino: PROC_SYS_KERNEL_OVERFLOW_UID_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            20 => Ok(Some((
+                21,
+                DirEntry {
+                    name: crate::types::try_dirent_name("overflowgid")?,
+                    ino: PROC_SYS_KERNEL_OVERFLOW_GID_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
             _ => Ok(None),
         }
     }
@@ -7544,6 +7622,8 @@ impl Inode for ProcSysKernelDirInode {
 /// Unique procfs inode number for `/proc/sys/kernel/perf_event_paranoid`
 /// (distinct from `/proc/sys/user/max_*_namespaces` inodes 85..=92).
 const PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO: u64 = 93;
+const PROC_SYS_KERNEL_OVERFLOW_UID_INO: u64 = 94;
+const PROC_SYS_KERNEL_OVERFLOW_GID_INO: u64 = 95;
 
 /// `/proc/sys/kernel/perf_event_paranoid` sysctl file.
 struct ProcPerfEventParanoidInode {
@@ -7833,15 +7913,15 @@ impl Inode for ProcKexecLoadedInode {
     }
 }
 
-/// Read-only live dynamic `usize` sysctl inode under `/proc/sys/fs/*`.
-struct ProcSysFsDynamicUsizeInode {
+/// Read-only numeric sysctl under `/proc/sys`.
+struct ProcReadOnlyUsizeInode {
     fs_id: u64,
     ino: u64,
     getter: fn() -> usize,
     _heap_charge: Option<HeapCharge>,
 }
 
-impl Inode for ProcSysFsDynamicUsizeInode {
+impl Inode for ProcReadOnlyUsizeInode {
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -7903,7 +7983,7 @@ struct ProcSysFsEpollDirInode {
 impl ProcSysFsEpollDirInode {
     fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
         match name {
-            "max_user_watches" => Ok(try_new_procfs_arc(|charge| ProcSysFsDynamicUsizeInode {
+            "max_user_watches" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
                 fs_id: self.fs_id,
                 ino: 82,
                 getter: kernel_core::epoll::runtime_epoll_max_watches,
@@ -8004,7 +8084,7 @@ impl ProcSysFsDirInode {
                 content: "9223372036854775807\n",
                 _heap_charge: Some(charge),
             })?),
-            "nr_open" => Ok(try_new_procfs_arc(|charge| ProcSysFsDynamicUsizeInode {
+            "nr_open" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
                 fs_id: self.fs_id,
                 ino: 48,
                 getter: proc_fs_nr_open,
@@ -8791,6 +8871,8 @@ struct ProcSysVmOvercommitInode {
 }
 
 impl Inode for ProcSysVmOvercommitInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         45
     }
@@ -8953,6 +9035,8 @@ struct ProcSysVmSwappinessInode {
 }
 
 impl Inode for ProcSysVmSwappinessInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         74
     }
@@ -9068,6 +9152,8 @@ struct ProcSysVmDirtyInode {
 }
 
 impl Inode for ProcSysVmDirtyInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         self.kind.ino()
     }
@@ -9526,6 +9612,8 @@ struct ProcPressureFileInode {
 }
 
 impl Inode for ProcPressureFileInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -13472,6 +13560,101 @@ mod thread_listing_tests {
     }
 
     #[test]
+    fn proc_sys_kernel_overflow_ids_have_distinct_directory_entries() {
+        let _serial = TEST_LOCK.lock();
+        let fs = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let kernel = fs.lookup(&sys, "kernel").expect("kernel");
+        let user = fs.lookup(&sys, "user").expect("user");
+
+        // Include the neighboring max_*_namespaces inode range in the collision check.
+        let mut seen = Vec::new();
+        let mut listed = Vec::new();
+        for dir in [&kernel, &user] {
+            let mut off = 0;
+            while let Some((next, entry)) = dir.readdir(off).expect("readdir sysctl") {
+                assert!(next > off);
+                let inode = fs.lookup(dir, &entry.name).expect("lookup listed sysctl");
+                let stat = inode.stat().expect("stat listed sysctl");
+                assert_eq!((stat.dev, stat.ino), (fs.fs_id(), entry.ino));
+                assert_eq!(inode.ino(), entry.ino);
+                assert_eq!(stat.mode.file_type, entry.file_type);
+                assert!(
+                    !seen.contains(&entry.ino),
+                    "duplicate inode for {}",
+                    entry.name
+                );
+                seen.push(entry.ino);
+                if dir.ino() == kernel.ino() {
+                    listed.push(entry.name);
+                }
+                off = next;
+            }
+        }
+        assert_eq!(
+            &listed[17..21],
+            [
+                "tainted",
+                "perf_event_paranoid",
+                "overflowuid",
+                "overflowgid"
+            ]
+        );
+        assert!(kernel.readdir(usize::MAX).unwrap().is_none());
+        assert!(matches!(
+            fs.lookup(&kernel, "overflowid"),
+            Err(FsError::NotFound)
+        ));
+        assert!(matches!(
+            fs.lookup(&user, "overflowuid"),
+            Err(FsError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn proc_sys_kernel_overflow_ids_are_read_only_proc_text() {
+        let _serial = TEST_LOCK.lock();
+        let fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let kernel = fs.lookup(&sys, "kernel").expect("kernel");
+        let prepare = || {
+            PreparedFileHandle::try_new()
+                .expect("prepare sysctl handle")
+                .bind_filesystem(Arc::clone(&fs))
+        };
+        for name in ["overflowuid", "overflowgid"] {
+            let inode = fs.lookup(&kernel, name).expect("lookup overflow ID");
+            let stat = inode.stat().expect("stat overflow ID");
+            assert_eq!(stat.mode, FileMode::regular(0o444));
+            assert_eq!(stat.ino, fs.lookup(&kernel, name).unwrap().ino());
+            for flags in [OpenFlags::O_WRONLY, OpenFlags::O_RDWR] {
+                assert!(matches!(
+                    Arc::clone(&inode).open(OpenFlags(flags), prepare()),
+                    Err(FsError::PermDenied)
+                ));
+            }
+            assert_eq!(inode.write_at(0, b"0\n"), Err(FsError::NotSupported));
+            assert_eq!(inode.truncate(0), Err(FsError::NotSupported));
+            assert_eq!(read_all(&inode), "65534\n");
+            assert_eq!(inode.read_at(0, &mut []), Ok(0));
+            assert_eq!(inode.read_at(u64::MAX, &mut [0; 1]), Ok(0));
+
+            let fd = inode
+                .open(OpenFlags(OpenFlags::O_RDONLY), prepare())
+                .expect("open overflow ID");
+            let file = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .unwrap();
+            let mut buf = [0u8; 8];
+            assert_eq!(file.read(&mut buf[..2]), Ok(2));
+            assert_eq!(file.read(&mut buf[2..]), Ok(4));
+            assert_eq!(&buf, b"65534\n\0\0");
+            assert_eq!(file.read(&mut buf), Ok(0));
+        }
+    }
+
+    #[test]
     fn proc_sys_kernel_sched_sysctls_roundtrip() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         let proc_fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs fixture");
@@ -14924,6 +15107,67 @@ mod thread_listing_tests {
                 table[pid] = None;
             }
         }
+    }
+
+    #[test]
+    fn proc_sys_ipv4_local_port_range_is_read_only_and_tracks_allocator() {
+        use kernel_core::net_namespace::{EPHEMERAL_PORT_END, EPHEMERAL_PORT_START};
+
+        let _serial = TEST_LOCK.lock();
+        let fs = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let net = fs.lookup(&sys, "net").expect("sys/net");
+        let ipv4 = fs.lookup(&net, "ipv4").expect("sys/net/ipv4");
+        for (offset, name, ino, mode) in [
+            (0, "ip_forward", 55, 0o644),
+            (1, "ip_unprivileged_port_start", 56, 0o444),
+            (2, "ip_local_port_range", 96, 0o444),
+        ] {
+            let (next, entry) = ipv4.readdir(offset).expect("readdir").expect("entry");
+            assert_eq!(next, offset + 1);
+            assert_eq!(entry.name, name);
+            assert_eq!(entry.file_type, FileType::Regular);
+            assert_eq!(entry.ino, ino);
+            let child = fs.lookup(&ipv4, name).expect("lookup ipv4 entry");
+            let stat = child.stat().expect("stat ipv4 entry");
+            assert_eq!(child.ino(), ino);
+            assert_eq!((stat.dev, stat.ino), (ipv4.fs_id(), ino));
+            assert_eq!(stat.mode, FileMode::regular(mode));
+        }
+        assert!(ipv4.readdir(3).expect("directory EOF").is_none());
+
+        let range = fs.lookup(&ipv4, "ip_local_port_range").expect("port range");
+        let text = read_all(&range);
+        let (start, end) = text.strip_suffix('\n').unwrap().split_once('\t').unwrap();
+        assert_eq!(start.parse::<u16>(), Ok(EPHEMERAL_PORT_START));
+        assert_eq!(end.parse::<u16>(), Ok(EPHEMERAL_PORT_END));
+
+        let prepare = || {
+            PreparedFileHandle::try_new()
+                .expect("prepare")
+                .bind_filesystem(fs.clone())
+        };
+        for flags in [OpenFlags::O_WRONLY, OpenFlags::O_RDWR] {
+            assert!(matches!(
+                range.clone().open(OpenFlags(flags), prepare()),
+                Err(FsError::PermDenied)
+            ));
+        }
+        let fd = range
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepare())
+            .expect("open");
+        let file = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("file handle");
+        let mut buf = [0; 4];
+        for chunk in text.as_bytes().chunks(buf.len()) {
+            assert_eq!(file.read(&mut buf), Ok(chunk.len()));
+            assert_eq!(&buf[..chunk.len()], chunk);
+        }
+        assert_eq!(file.read(&mut buf), Ok(0));
+        assert_eq!(range.read_at(u64::MAX, &mut buf), Ok(0));
     }
 
     #[test]

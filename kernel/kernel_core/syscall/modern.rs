@@ -261,12 +261,13 @@ pub(super) fn sys_rseq(rseq_ptr: u64, rseq_len: u32, flags: i32, sig: u32) -> Sy
 
     if (flags & RSEQ_FLAG_UNREGISTER) != 0 {
         let mut proc = proc_arc.lock();
-        if proc.rseq_addr == 0
-            || proc.rseq_addr != rseq_ptr
-            || u32::from(proc.rseq_len) != rseq_len
-            || proc.rseq_sig != sig
+        // Linux reports a bad signature only after matching the registered area.
+        if proc.rseq_addr == 0 || proc.rseq_addr != rseq_ptr || u32::from(proc.rseq_len) != rseq_len
         {
             return Err(SyscallError::EINVAL);
+        }
+        if proc.rseq_sig != sig {
+            return Err(SyscallError::EPERM);
         }
         proc.rseq_addr = 0;
         proc.rseq_len = 0;
@@ -595,6 +596,85 @@ mod modern_syscall_tests {
         assert_eq!(IrqRseqFault(7).into_current_target(Some(7)), Some(7));
         assert_eq!(IrqRseqFault(7).into_current_target(Some(8)), None);
         assert_eq!(IrqRseqFault(7).into_current_target(None), None);
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn rseq_unregister_errno_precedence_and_state() {
+        use crate::process::{self, Process, ProcessNameSnapshot};
+        use SyscallError::{EBUSY, EINVAL, EPERM};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let [pid] = process::reserve_test_pids();
+        let name = ProcessNameSnapshot::from_parts("rseq-test", "");
+        let pcb = Process::try_new_pcb(pid, 0, name, 120).expect("test process");
+        struct RestorePid(ProcessId, Option<ProcessId>, ProcessArc);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                process::remove_process_for_test(self.0, &self.2);
+            }
+        }
+        process::insert_process_for_test(pid, pcb.clone());
+        let _restore = RestorePid(pid, current_pid(), pcb.clone());
+        process::set_current_pid(Some(pid));
+
+        let state = || {
+            let p = pcb.lock();
+            (p.rseq_addr, p.rseq_len, p.rseq_sig, p.rseq_last_cpu)
+        };
+        let empty = (0, 0, 0, u32::MAX);
+        let addr = 0x4000_0000;
+        let len = ORIG_RSEQ_SIZE;
+        let unregister = RSEQ_FLAG_UNREGISTER;
+        let signature = 0x5305_3053;
+
+        // Even a request matching the empty address and length has no registration.
+        for sig in [0, signature] {
+            assert_eq!(sys_rseq(0, 0, unregister, sig), Err(EINVAL));
+            assert_eq!(state(), empty);
+        }
+
+        for (sig, wrong) in [
+            (signature, 0),
+            (0, signature),
+            (signature, signature ^ (1 << 31)),
+        ] {
+            // Seed the PCB directly because initial registration needs a user address space.
+            {
+                let mut p = pcb.lock();
+                p.rseq_addr = addr;
+                p.rseq_len = len as u16;
+                p.rseq_sig = sig;
+                p.rseq_last_cpu = 7;
+            }
+            let registered = state();
+            for (ptr, size, flags, supplied, error) in [
+                (addr + 32, len, unregister, sig, EINVAL),
+                (addr + 32, len, unregister, wrong, EINVAL),
+                (addr, len + 8, unregister, sig, EINVAL),
+                (addr, len + 8, unregister, wrong, EINVAL),
+                (addr, len + 0x1_0000, unregister, wrong, EINVAL),
+                (addr, len, unregister | 2, wrong, EINVAL),
+                (addr, len, unregister | 2, sig, EINVAL),
+                (addr, len, 0, wrong, EINVAL),
+                (addr, len, 0, sig, EBUSY),
+                (addr, len, unregister, wrong, EPERM),
+            ] {
+                assert_eq!(
+                    sys_rseq(ptr, size, flags, supplied),
+                    Err(error),
+                    "ptr={ptr:#x}, len={size}, flags={flags}, sig={sig:#x}, supplied={supplied:#x}"
+                );
+                assert_eq!(state(), registered);
+            }
+
+            assert_eq!(sys_rseq(addr, len, unregister, sig), Ok(0));
+            assert_eq!(state(), empty);
+            assert_eq!(sys_rseq(addr, len, unregister, sig), Err(EINVAL));
+            assert_eq!(state(), empty);
+        }
     }
 
     #[test]
