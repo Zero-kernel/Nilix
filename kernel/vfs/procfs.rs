@@ -1579,7 +1579,20 @@ impl ProcPidIdMapInode {
     }
 }
 
+// These writable controls have no stored file contents to discard. Opt in
+// per inode so read-only entries and controls with their own truncate checks
+// retain those checks. Only write_at parses and applies a new value.
+macro_rules! proc_control_open_truncate {
+    () => {
+        fn truncate_on_open(&self) -> Result<bool, FsError> {
+            Ok(false)
+        }
+    };
+}
+
 impl Inode for ProcPidIdMapInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         let base = match self.kind {
             // Keep the map files in their own inode-number bands.  40000 and
@@ -4617,6 +4630,8 @@ struct ProcPidCommInode {
 }
 
 impl Inode for ProcPidCommInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         150000 + self.identity.display_pid as u64
     }
@@ -4716,6 +4731,8 @@ struct ProcPidSetgroupsInode {
 }
 
 impl Inode for ProcPidSetgroupsInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         160000 + self.identity.display_pid as u64
     }
@@ -4849,6 +4866,8 @@ struct ProcPidOomScoreAdjInode {
 }
 
 impl Inode for ProcPidOomScoreAdjInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         170000 + self.identity.display_pid as u64
     }
@@ -5110,6 +5129,8 @@ fn str_to_uts_field(s: &str) -> Result<[u8; 65], FsError> {
 }
 
 impl Inode for ProcUtsSysctlInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         match self.kind {
             ProcUtsSysctlKind::Ostype => 33,
@@ -5828,6 +5849,8 @@ struct ProcSysNetIpForwardInode {
 }
 
 impl Inode for ProcSysNetIpForwardInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         55
     }
@@ -8821,6 +8844,8 @@ struct ProcSysVmOvercommitInode {
 }
 
 impl Inode for ProcSysVmOvercommitInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         45
     }
@@ -8983,6 +9008,8 @@ struct ProcSysVmSwappinessInode {
 }
 
 impl Inode for ProcSysVmSwappinessInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         74
     }
@@ -9098,6 +9125,8 @@ struct ProcSysVmDirtyInode {
 }
 
 impl Inode for ProcSysVmDirtyInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         self.kind.ino()
     }
@@ -9556,6 +9585,8 @@ struct ProcPressureFileInode {
 }
 
 impl Inode for ProcPressureFileInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         self.ino
     }
