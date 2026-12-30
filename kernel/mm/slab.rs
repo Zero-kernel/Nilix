@@ -760,9 +760,20 @@ const SLAB_PROACTIVE_DRAIN_WATERMARK: usize = crate::heap_admission::BOOT_PEAK_U
 /// ping-pong when running above the watermark).
 const SLAB_PROACTIVE_DRAIN_HYSTERESIS: usize = 4 * SLAB_CPU_CREDIT_MAX;
 
-/// Bounded number of drain sweeps attempted on near-cap admission failure to
-/// catch lock-free credit transfers that moved behind the first scan cursor.
+/// Bounded number of drain sweeps attempted on near-cap admission failure or a
+/// first `BOOT_PEAK_USED_MAX_BYTES` crossing (Sweep 1 is non-freezing; Sweep 2
+/// escalates to a quiescent frozen-credit drain so moving credits cannot escape).
 const SLAB_MAX_CAP_DRAIN_SWEEPS: usize = 2;
+
+/// High-bit sentinel stored inside `PerCpuSlabBank::credit_bytes` during a
+/// quiescent frozen drain (`drain_all_cpu_credits_frozen_locked`).
+///
+/// Fast-path alloc (`try_reserve_small_or_chunk`) and fast-path local free
+/// (`release_live`) test this bit on the value already loaded from their own
+/// private CPU credit cache line (zero extra memory loads or global atomics).
+/// When set, both paths bypass the frozen bank and serialize on `accounting`.
+const SLAB_CREDIT_FROZEN_BIT: usize = 1usize << (usize::BITS - 1);
+const SLAB_CREDIT_VALUE_MASK: usize = !SLAB_CREDIT_FROZEN_BIT;
 
 /// Diagnostics can read a credit without invalidating the local hit counters.
 #[repr(align(64))]
@@ -935,9 +946,14 @@ pub struct SlabHeap<B: PageBackend> {
     /// published with `Release` AFTER `peak_reserved_bytes` is updated.
     /// `live_bytes()` subtracts unspent per-CPU credits from this value.
     committed_reserved_atomic: AtomicUsize,
-    /// High-water mark including early boot allocations and committed slab
-    /// reservations (including outstanding CPU credits). Only slow-path global
-    /// commitments can increase it; never read or written on local credit hits.
+    /// High-water mark of `early_used + committed_reserved_bytes` across all
+    /// committed slab reservations (including outstanding CPU credits). Starts
+    /// at `0` at activation (so before the first committed slab allocation it
+    /// remains `0` even if `early_used > 0`); callers reporting total kernel
+    /// heap peak MUST combine it with `EARLY_PEAK_USED_BYTES` via
+    /// `combine_heap_peak_used_bytes(early_peak, slab.peak_reserved_bytes())`.
+    /// Only slow-path global commitments can increase it; never read or written
+    /// on local credit hits.
     peak_reserved_bytes: AtomicUsize,
     #[cfg(all(test, feature = "host_harness"))]
     diagnostic_credit_reads: AtomicUsize,
@@ -1013,6 +1029,9 @@ impl<B: PageBackend> SlabHeap<B> {
     /// Boot precondition: called once during initialization while early-heap
     /// allocation is serialized (before SMP APs start, and under
     /// `with_early_allocator_lock` in `memory::activate_scaled_slab_heap`).
+    /// Leaves `peak_reserved_bytes` at `0` until the first committed slab
+    /// reservation; total kernel heap peak is computed via
+    /// `max(EARLY_PEAK_USED_BYTES, SLAB_HEAP.peak_reserved_bytes())`.
     pub fn activate(&self, capacity_bytes: usize) {
         assert!(capacity_bytes > 0, "N3.1b slab capacity must be non-zero");
         self.config
@@ -1067,7 +1086,7 @@ impl<B: PageBackend> SlabHeap<B> {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.per_cpu[cpu].credit_bytes.0.load(Ordering::Acquire)
+        self.per_cpu[cpu].credit_bytes.0.load(Ordering::Acquire) & SLAB_CREDIT_VALUE_MASK
     }
 
     #[inline]
@@ -1079,7 +1098,9 @@ impl<B: PageBackend> SlabHeap<B> {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.per_cpu[cpu].credit_bytes.0.swap(0, Ordering::AcqRel)
+        let prev = self.per_cpu[cpu].credit_bytes.0.swap(0, Ordering::AcqRel);
+        debug_assert_eq!(prev & SLAB_CREDIT_FROZEN_BIT, 0);
+        prev & SLAB_CREDIT_VALUE_MASK
     }
 
     #[inline]
@@ -1112,6 +1133,10 @@ impl<B: PageBackend> SlabHeap<B> {
         reserved.saturating_sub(credits)
     }
 
+    /// Committed slab-era peak (`early_used + committed_reserved_bytes`), or `0`
+    /// before the first committed slab allocation. Combine with
+    /// `EARLY_PEAK_USED_BYTES` via `max(early_peak, slab_peak)` to preserve
+    /// `peak >= early_used + live_bytes()` before the first slab commit.
     #[inline]
     pub fn peak_reserved_bytes(&self) -> usize {
         self.load_peak_reserved_bytes()
@@ -1144,6 +1169,17 @@ impl<B: PageBackend> SlabHeap<B> {
             .credit_bytes
             .0
             .load(Ordering::Acquire)
+            & SLAB_CREDIT_VALUE_MASK
+    }
+
+    #[cfg(all(test, feature = "host_harness"))]
+    pub(crate) fn test_is_credit_frozen(&self, cpu: usize) -> bool {
+        (self.per_cpu[cpu % MAX_SLAB_CPUS]
+            .credit_bytes
+            .0
+            .load(Ordering::Acquire)
+            & SLAB_CREDIT_FROZEN_BIT)
+            != 0
     }
 
     #[cfg(all(test, feature = "host_harness"))]
@@ -1157,13 +1193,13 @@ impl<B: PageBackend> SlabHeap<B> {
     }
 
     /// Reclaim all unspent per-CPU byte credits back into `committed_reserved_bytes`
-    /// while holding the leaf `accounting` lock so competing drainers never
-    /// observe zeroed credit banks against stale global totals.
+    /// while holding the leaf `accounting` lock (fast non-freezing sweep).
     ///
     /// Note: lock-free local frees (`release_live`) and local credit hits
-    /// intentionally run outside `accounting` without a stop-the-world barrier,
-    /// so near-cap callers perform up to [`SLAB_MAX_CAP_DRAIN_SWEEPS`] bounded
-    /// sweeps to reclaim credits moved behind the first scan cursor.
+    /// intentionally run outside `accounting` during this first sweep. If a
+    /// near-cap check or first `BOOT_PEAK_USED_MAX_BYTES` crossing still fails
+    /// after Sweep 1, callers escalate to [`Self::drain_all_cpu_credits_frozen_locked`]
+    /// on Sweep 2 so moving credits cannot escape.
     fn drain_all_cpu_credits_locked(&self, state: &mut GlobalAccountingState) {
         #[cfg(all(test, feature = "host_harness"))]
         self.diagnostic_credit_drains
@@ -1187,12 +1223,96 @@ impl<B: PageBackend> SlabHeap<B> {
         }
     }
 
+    /// Quiescently freeze and drain all per-CPU byte credits back into
+    /// `committed_reserved_bytes` while holding the leaf `accounting` lock.
+    ///
+    /// Swapping `SLAB_CREDIT_FROZEN_BIT` into each CPU bank prevents any
+    /// already-scanned CPU from depositing or consuming local credits behind
+    /// the scan cursor; concurrent fast-path allocs and frees on frozen banks
+    /// serialize on `accounting`. Once all banks are frozen, zero unspent
+    /// credits exist anywhere in the system and `committed_reserved_bytes`
+    /// equals exact true live bytes at that linearization point. An RAII guard
+    /// unconditionally clears every frozen bank back to `0` before returning
+    /// (even if a test hook panics).
+    fn drain_all_cpu_credits_frozen_locked(&self, state: &mut GlobalAccountingState) {
+        struct UnfreezeCreditsGuard<'a, B: PageBackend> {
+            heap: &'a SlabHeap<B>,
+            frozen_count: usize,
+        }
+        impl<B: PageBackend> Drop for UnfreezeCreditsGuard<'_, B> {
+            fn drop(&mut self) {
+                for cpu in 0..self.frozen_count {
+                    let prev = self.heap.per_cpu[cpu]
+                        .credit_bytes
+                        .0
+                        .swap(0, Ordering::AcqRel);
+                    debug_assert_eq!(
+                        prev, SLAB_CREDIT_FROZEN_BIT,
+                        "N3.1b slab frozen credit bank mutated while frozen on cpu {}",
+                        cpu
+                    );
+                }
+            }
+        }
+
+        #[cfg(all(test, feature = "host_harness"))]
+        self.diagnostic_credit_drains
+            .fetch_add(1, Ordering::Relaxed);
+        let mut guard = UnfreezeCreditsGuard {
+            heap: self,
+            frozen_count: 0,
+        };
+        let mut reclaimed = 0usize;
+        for cpu in 0..MAX_SLAB_CPUS {
+            #[cfg(all(test, feature = "host_harness"))]
+            notify_publish_point(PublishPoint::BeforeDrainBankSwap { cpu });
+            #[cfg(all(test, feature = "host_harness"))]
+            if cpu != current_slab_cpu() {
+                self.diagnostic_remote_credit_ops
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let prev = self.per_cpu[cpu]
+                .credit_bytes
+                .0
+                .swap(SLAB_CREDIT_FROZEN_BIT, Ordering::AcqRel);
+            guard.frozen_count = cpu + 1;
+            debug_assert_eq!(prev & SLAB_CREDIT_FROZEN_BIT, 0);
+            reclaimed = reclaimed.saturating_add(prev & SLAB_CREDIT_VALUE_MASK);
+        }
+        if reclaimed > 0 {
+            assert!(
+                state.committed_reserved_bytes >= reclaimed,
+                "N3.1b slab live_bytes frozen credit drain underflow: prev={} sub={}",
+                state.committed_reserved_bytes,
+                reclaimed
+            );
+            state.committed_reserved_bytes -= reclaimed;
+            self.committed_reserved_atomic
+                .store(state.committed_reserved_bytes, Ordering::Release);
+        }
+        drop(guard);
+    }
+
+    /// Perform one bounded credit drain sweep, using the fast non-freezing scan
+    /// on Sweep 1 (`*drain_sweeps == 0`) and escalating to the quiescent frozen
+    /// drain on Sweep 2 (`*drain_sweeps >= 1`).
+    #[inline]
+    fn drain_sweep_locked(&self, state: &mut GlobalAccountingState, drain_sweeps: &mut usize) {
+        if *drain_sweeps == 0 {
+            self.drain_all_cpu_credits_locked(state);
+        } else {
+            self.drain_all_cpu_credits_frozen_locked(state);
+        }
+        *drain_sweeps += 1;
+    }
+
     /// Flush any per-CPU credit excess above `SLAB_CPU_CREDIT_MAX` back into
     /// `committed_reserved_bytes` under `accounting_lock`.
     fn flush_excess_cpu_credit_locked(&self, cpu: usize, state: &mut GlobalAccountingState) {
         let credit = &self.per_cpu[cpu].credit_bytes.0;
         let mut flushed = 0usize;
         let mut cur = credit.load(Ordering::Acquire);
+        debug_assert_eq!(cur & SLAB_CREDIT_FROZEN_BIT, 0);
         while cur > SLAB_CPU_CREDIT_MAX {
             let next = cur - SLAB_CPU_CREDIT_CHUNK;
             match credit.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
@@ -1200,7 +1320,10 @@ impl<B: PageBackend> SlabHeap<B> {
                     flushed = flushed.saturating_add(SLAB_CPU_CREDIT_CHUNK);
                     cur = next;
                 }
-                Err(observed) => cur = observed,
+                Err(observed) => {
+                    debug_assert_eq!(observed & SLAB_CREDIT_FROZEN_BIT, 0);
+                    cur = observed;
+                }
             }
         }
         if flushed > 0 {
@@ -1257,8 +1380,7 @@ impl<B: PageBackend> SlabHeap<B> {
                 };
                 let mut next = Some(next_committed);
                 while *drain_sweeps < max_sweeps {
-                    self.drain_all_cpu_credits_locked(state);
-                    *drain_sweeps += 1;
+                    self.drain_sweep_locked(state, drain_sweeps);
                     early_now = early_used.load(Ordering::Acquire);
                     next = checked(state, early_now);
                     match next {
@@ -1284,14 +1406,11 @@ impl<B: PageBackend> SlabHeap<B> {
         }
 
         // Near capacity: perform up to `SLAB_MAX_CAP_DRAIN_SWEEPS` bounded
-        // sweeps so lock-free credit transfers that moved behind the first
-        // scan cursor are still reclaimed. If a first-sweep recovery still
-        // crosses `BOOT_PEAK_USED_MAX_BYTES` while sweep budget remains,
-        // consume the remaining bounded sweep to avoid inflating peak on
-        // moving credits.
+        // sweeps (Sweep 1 fast non-freezing; Sweep 2 quiescent frozen drain) so
+        // lock-free credit transfers cannot cause false OOM or inflate peak
+        // across `BOOT_PEAK_USED_MAX_BYTES`.
         while *drain_sweeps < SLAB_MAX_CAP_DRAIN_SWEEPS {
-            self.drain_all_cpu_credits_locked(state);
-            *drain_sweeps += 1;
+            self.drain_sweep_locked(state, drain_sweeps);
             early_now = early_used.load(Ordering::Acquire);
             if let Some(next_committed) = checked(state, early_now) {
                 let projected_peak = next_committed.saturating_add(early_now);
@@ -1320,7 +1439,7 @@ impl<B: PageBackend> SlabHeap<B> {
         debug_assert!(bytes <= SLAB_CPU_CREDIT_CHUNK);
         let hit_local = self.with_local_credit_bank(|_cpu, credit| {
             let mut cur = credit.load(Ordering::Acquire);
-            while cur >= bytes {
+            while (cur & SLAB_CREDIT_FROZEN_BIT) == 0 && cur >= bytes {
                 match credit.compare_exchange_weak(
                     cur,
                     cur - bytes,
@@ -1383,6 +1502,7 @@ impl<B: PageBackend> SlabHeap<B> {
                         let cpu = current_slab_cpu();
                         let credit = self.local_credit(cpu);
                         let prev = credit.fetch_add(surplus, Ordering::AcqRel);
+                        debug_assert_eq!(prev & SLAB_CREDIT_FROZEN_BIT, 0);
                         if prev.saturating_add(surplus) > SLAB_CPU_CREDIT_MAX {
                             self.flush_excess_cpu_credit_locked(cpu, state);
                         }
@@ -1440,8 +1560,9 @@ impl<B: PageBackend> SlabHeap<B> {
             };
             if !fits(state) {
                 let mut admitted = false;
-                for _ in 0..SLAB_MAX_CAP_DRAIN_SWEEPS {
-                    self.drain_all_cpu_credits_locked(state);
+                let mut drain_sweeps = 0usize;
+                while drain_sweeps < SLAB_MAX_CAP_DRAIN_SWEEPS {
+                    self.drain_sweep_locked(state, &mut drain_sweeps);
                     if fits(state) {
                         admitted = true;
                         break;
@@ -1502,8 +1623,9 @@ impl<B: PageBackend> SlabHeap<B> {
                 } else {
                     1
                 };
-                for _ in 0..max_sweeps {
-                    self.drain_all_cpu_credits_locked(state);
+                let mut drain_sweeps = 0usize;
+                while drain_sweeps < max_sweeps {
+                    self.drain_sweep_locked(state, &mut drain_sweeps);
                     early_now = early_used.load(Ordering::Acquire);
                     if !crossing_boot_ceiling
                         || state
@@ -1536,20 +1658,49 @@ impl<B: PageBackend> SlabHeap<B> {
 
     fn release_live(&self, bytes: usize) {
         if bytes <= SLAB_CPU_CREDIT_CHUNK {
-            let flush_cpu = self.with_local_credit_bank(|cpu, credit| {
-                let prev = credit.fetch_add(bytes, Ordering::AcqRel);
-                if prev.saturating_add(bytes) > SLAB_CPU_CREDIT_MAX {
-                    Some(cpu)
-                } else {
-                    None
+            enum LocalRelease {
+                Done,
+                FlushExcess(usize),
+                BankFrozen,
+            }
+            let outcome = self.with_local_credit_bank(|cpu, credit| {
+                let mut cur = credit.load(Ordering::Acquire);
+                loop {
+                    if (cur & SLAB_CREDIT_FROZEN_BIT) != 0 {
+                        return LocalRelease::BankFrozen;
+                    }
+                    let next = cur.saturating_add(bytes);
+                    debug_assert_eq!(next & SLAB_CREDIT_FROZEN_BIT, 0);
+                    match credit.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            return if next > SLAB_CPU_CREDIT_MAX {
+                                LocalRelease::FlushExcess(cpu)
+                            } else {
+                                LocalRelease::Done
+                            };
+                        }
+                        Err(observed) => cur = observed,
+                    }
                 }
             });
-            if let Some(cpu) = flush_cpu {
-                with_accounting_lock(&self.accounting, |state| {
-                    self.flush_excess_cpu_credit_locked(cpu, state);
-                });
+            match outcome {
+                LocalRelease::Done => return,
+                LocalRelease::FlushExcess(cpu) => {
+                    with_accounting_lock(&self.accounting, |state| {
+                        self.flush_excess_cpu_credit_locked(cpu, state);
+                    });
+                    return;
+                }
+                LocalRelease::BankFrozen => {
+                    // Bank is frozen during a quiescent drain: serialize on
+                    // `accounting` and subtract directly from committed bytes.
+                }
             }
-            return;
         }
         with_accounting_lock(&self.accounting, |state| {
             assert!(
@@ -2265,16 +2416,17 @@ mod tests {
                     // enforces test-only recursion fail-fast). Both nested
                     // operations still invoke `PageBackend` independently of
                     // `accounting` to release/allocate backing pages.
-                    let cpu0_bytes = large_alloc_pages(cpu0_layout)
-                        .map(|(raw_pages, _)| raw_pages * SLAB_PAGE_SIZE)
-                        .unwrap_or_else(|| {
-                            SLAB_CLASSES[slab_class_index(cpu0_layout).unwrap()].slot_size
-                        });
-                    let cpu3_bytes = large_alloc_pages(cpu3_layout)
-                        .map(|(raw_pages, _)| raw_pages * SLAB_PAGE_SIZE)
-                        .unwrap_or_else(|| {
-                            SLAB_CLASSES[slab_class_index(cpu3_layout).unwrap()].slot_size
-                        });
+                    let layout_logical_bytes = |layout: Layout| -> usize {
+                        if let Some(class_idx) = slab_class_index(layout) {
+                            SLAB_CLASSES[class_idx].slot_size
+                        } else {
+                            let (raw_pages, _) = large_alloc_pages(layout)
+                                .expect("test layout must fit slab or large buddy");
+                            raw_pages * SLAB_PAGE_SIZE
+                        }
+                    };
+                    let cpu0_bytes = layout_logical_bytes(cpu0_layout);
+                    let cpu3_bytes = layout_logical_bytes(cpu3_layout);
                     assert!(
                         heap.cpu_credit_bytes(0).saturating_add(cpu0_bytes) <= SLAB_CPU_CREDIT_MAX,
                         "CPU 0 free must stay within local credit cap to avoid re-entering accounting"
@@ -3087,7 +3239,7 @@ mod tests {
         let _cpu0 = TestCpuGuard::new(0);
         let early = 4096usize;
         let heap = new_hook_heap(crate::memory::NORMAL_HEAP_SIZE_BYTES);
-        let heap_addr = (&*heap as *const SlabHeap<HookPageBackend>) as usize;
+        let heap_for_pub = Arc::clone(&heap);
 
         // Install a publication-boundary observer that fires AT the exact
         // instant BEFORE surplus credit is published, BEFORE
@@ -3101,9 +3253,7 @@ mod tests {
         let s_committed = Arc::clone(&saw_committed_point);
         let s_rollback = Arc::clone(&saw_rollback_point);
         let _pub_guard = PublishHookGuard::install(move |point| {
-            // SAFETY: `heap` (`Box`) outlives `_pub_guard` on this thread and
-            // is accessed exclusively via shared reference.
-            let h = unsafe { &*(heap_addr as *const SlabHeap<HookPageBackend>) };
+            let h = &*heap_for_pub;
             match point {
                 PublishPoint::BeforeSurplusCreditPublish { total, surplus } => {
                     assert!(surplus > 0);
@@ -4056,6 +4206,11 @@ mod tests {
             let mut p_cpu0_slot = Some(SendNonNull(p_cpu0));
             *heap.backend.hook.lock() = Some(Box::new(move |_h, pages| {
                 assert_eq!(pages, 128);
+                assert_eq!(
+                    heap_for_hook.test_pending_large_bytes(),
+                    440 * 1024,
+                    "Scenario G requires exact 440 KiB pending reservation before CPU 2 alloc"
+                );
                 let fixture = install_moving_credit_drain_hook(
                     std::sync::Arc::clone(&heap_for_hook),
                     p_cpu0_slot
@@ -4080,6 +4235,11 @@ mod tests {
                     .expect("cpu3 hook must consume 8 KiB during sweep");
                 drop(fixture);
                 assert!(moved);
+                assert_eq!(
+                    heap_for_hook.test_pending_large_bytes(),
+                    440 * 1024,
+                    "CPU 2 alloc must preserve outer 440 KiB pending reservation"
+                );
                 assert_eq!(
                     heap_for_hook.diagnostic_counters().2 - drains_before,
                     SLAB_MAX_CAP_DRAIN_SWEEPS,
@@ -4107,6 +4267,11 @@ mod tests {
             }
             assert!(scenario_g_ran.load(Ordering::Acquire));
             assert_eq!(
+                heap.test_pending_large_bytes(),
+                0,
+                "failed outer 440 KiB allocation must roll back pending reservation to 0"
+            );
+            assert_eq!(
                 heap.test_peek_peak_reserved_bytes(),
                 crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
             );
@@ -4123,6 +4288,193 @@ mod tests {
                 heap.backend.inner.allocated_pages.load(Ordering::Acquire),
                 0
             );
+        }
+
+        // Scenario H (multi-threaded 2-transfer counterexample):
+        // Reproduces moving credits across BOTH Sweep 1 and Sweep 2 on
+        // `commit_pending_large`:
+        // - Start: 1,504 KiB live (96 KiB early + 1,376 KiB baseline + CPU 0
+        //   16 KiB + CPU 1 16 KiB) + 16 KiB idle on CPU 3 = 1,520 KiB peak.
+        // - CPU 2 commits a 32 KiB large allocation (projected 1,552 KiB >
+        //   1,536 KiB).
+        // - Sweep 1 (non-freezing): at cpu=2, CPU 1 frees 16 KiB behind the
+        //   cursor while CPU 3 consumes 16 KiB ahead -> Sweep 1 reclaims 0.
+        // - Sweep 2 (quiescent frozen drain): after CPU 0 is frozen, a real
+        //   worker thread on CPU 0 attempts to free its 16 KiB behind the
+        //   cursor. Because `SLAB_CREDIT_FROZEN_BIT` is set on CPU 0, the
+        //   worker cannot deposit into CPU 0's bank and blocks on `accounting`,
+        //   while Sweep 2 freezes & reclaims CPU 1's 16 KiB -> peak stays exact
+        //   `1,536 KiB == BOOT_PEAK_USED_MAX_BYTES`, all banks unfreeze to 0,
+        //   and CPU 0's worker unblocks and finishes its dealloc cleanly.
+        {
+            use std::sync::{mpsc, Arc};
+
+            struct SendNonNull(NonNull<u8>);
+            impl SendNonNull {
+                fn into_inner(self) -> NonNull<u8> {
+                    self.0
+                }
+            }
+            // SAFETY: owned allocation on `heap` moved exclusively into the
+            // scoped worker thread for a single `dealloc`.
+            unsafe impl Send for SendNonNull {}
+
+            let heap = Arc::new(SlabHeap::new(HostPageBackend::new()));
+            heap.activate(crate::memory::NORMAL_HEAP_SIZE_BYTES);
+            let early_h = 96 * 1024usize;
+            let large32k = Layout::from_size_align(32 * 1024, 4096).unwrap();
+            let slab_base = (crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES - 64 * 1024) - early_h;
+            let mut base_ptrs = Vec::new();
+            {
+                let _cpu2 = TestCpuGuard::new(2);
+                let mut rem = slab_base;
+                while rem >= 64 * 1024 {
+                    base_ptrs.push((heap.alloc(baseline_chunk, early_h).unwrap(), baseline_chunk));
+                    rem -= 64 * 1024;
+                }
+                assert_eq!(rem, 32 * 1024);
+                base_ptrs.push((heap.alloc(large32k, early_h).unwrap(), large32k));
+            }
+            let p_cpu0 = {
+                let _cpu0 = TestCpuGuard::new(0);
+                heap.alloc(chunk16k, early_h).unwrap()
+            };
+            let p_cpu1 = {
+                let _cpu1 = TestCpuGuard::new(1);
+                heap.alloc(chunk16k, early_h).unwrap()
+            };
+            {
+                let _cpu3 = TestCpuGuard::new(3);
+                let p3 = heap.alloc(small, early_h).unwrap();
+                unsafe { heap.dealloc(p3.as_ptr(), small) };
+                assert_eq!(heap.cpu_credit_bytes(3), SLAB_CPU_CREDIT_CHUNK);
+            }
+            assert_eq!(
+                heap.test_peek_peak_reserved_bytes(),
+                crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES - 16 * 1024
+            );
+
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let cpu0_done = Arc::new(AtomicBool::new(false));
+            let cpu0_done_worker = Arc::clone(&cpu0_done);
+            let heap_worker = Arc::clone(&heap);
+            let p_cpu0_send = SendNonNull(p_cpu0);
+
+            let worker = std::thread::spawn(move || {
+                let _cpu0 = TestCpuGuard::new(0);
+                if go_rx.recv().is_err() {
+                    return;
+                }
+                let _ = entered_tx.send(());
+                unsafe { heap_worker.dealloc(p_cpu0_send.into_inner().as_ptr(), chunk16k) };
+                cpu0_done_worker.store(true, Ordering::Release);
+            });
+
+            let sweep_idx = Arc::new(AtomicUsize::new(0));
+            let sweep_idx_hook = Arc::clone(&sweep_idx);
+            let saw_frozen_block = Arc::new(AtomicBool::new(false));
+            let saw_frozen_hook = Arc::clone(&saw_frozen_block);
+            let cpu0_done_hook = Arc::clone(&cpu0_done);
+            let heap_hook = Arc::clone(&heap);
+            let cpu3_alloc = std::rc::Rc::new(std::cell::Cell::new(None));
+            let cpu3_hook = std::rc::Rc::clone(&cpu3_alloc);
+            let mut p_cpu1_slot = Some(p_cpu1);
+            let mut go_tx_slot = Some(go_tx);
+
+            let _pub_guard = PublishHookGuard::install(move |point| {
+                if let PublishPoint::BeforeDrainBankSwap { cpu } = point {
+                    if cpu == 0 {
+                        sweep_idx_hook.fetch_add(1, Ordering::AcqRel);
+                        return;
+                    }
+                    let sweep = sweep_idx_hook.load(Ordering::Acquire);
+                    if sweep == 1 && cpu == 2 {
+                        // Sweep 1 (non-freezing): CPU 1 frees behind cursor while
+                        // CPU 3 consumes its 16 KiB idle credit ahead of cursor.
+                        assert!(!heap_hook.test_is_credit_frozen(0));
+                        assert!(!heap_hook.test_is_credit_frozen(1));
+                        assert_eq!(heap_hook.cpu_credit_bytes(1), 0);
+                        assert_eq!(heap_hook.cpu_credit_bytes(3), SLAB_CPU_CREDIT_CHUNK);
+                        let ptr1 = p_cpu1_slot.take().expect("sweep 1 fires once");
+                        {
+                            let _cpu1 = TestCpuGuard::new(1);
+                            unsafe { heap_hook.dealloc(ptr1.as_ptr(), chunk16k) };
+                        }
+                        {
+                            let _cpu3 = TestCpuGuard::new(3);
+                            let p = heap_hook
+                                .alloc(chunk16k, early_h)
+                                .expect("cpu3 consumes local credit during sweep 1");
+                            cpu3_hook.set(Some(p));
+                        }
+                    } else if sweep == 2 && cpu == 1 {
+                        // Sweep 2 (quiescent frozen drain): CPU 0 is already
+                        // frozen. Wake the CPU 0 worker thread; it must NOT
+                        // complete its free into CPU 0's frozen bank while
+                        // `accounting` is held, and CPU 1's 16 KiB is about to
+                        // be reclaimed.
+                        assert!(heap_hook.test_is_credit_frozen(0));
+                        assert!(!heap_hook.test_is_credit_frozen(1));
+                        assert_eq!(heap_hook.cpu_credit_bytes(1), SLAB_CPU_CREDIT_CHUNK);
+                        if let Some(tx) = go_tx_slot.take() {
+                            tx.send(()).expect("signal cpu0 worker");
+                            entered_rx.recv().expect("cpu0 worker entered dealloc");
+                            for _ in 0..64 {
+                                std::thread::yield_now();
+                            }
+                            assert!(
+                                !cpu0_done_hook.load(Ordering::Acquire),
+                                "CPU 0 free must block on accounting while credit bank is frozen"
+                            );
+                            assert!(heap_hook.test_is_credit_frozen(0));
+                            saw_frozen_hook.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            });
+
+            let (_, _, drains_before, _, _) = heap.diagnostic_counters();
+            let p_large = {
+                let _cpu2 = TestCpuGuard::new(2);
+                heap.alloc(large32k, early_h).unwrap()
+            };
+            drop(_pub_guard);
+            worker.join().expect("cpu0 worker thread joins cleanly");
+
+            assert!(cpu0_done.load(Ordering::Acquire));
+            assert!(saw_frozen_block.load(Ordering::Acquire));
+            assert_eq!(
+                heap.diagnostic_counters().2 - drains_before,
+                SLAB_MAX_CAP_DRAIN_SWEEPS
+            );
+            assert_eq!(
+                heap.test_peek_peak_reserved_bytes(),
+                crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES,
+                "quiescent frozen Sweep 2 must block second transfer and preserve exact 1,536 KiB peak"
+            );
+            for cpu in 0..MAX_SLAB_CPUS {
+                assert!(
+                    !heap.test_is_credit_frozen(cpu),
+                    "bank {} must be unfrozen after frozen drain",
+                    cpu
+                );
+            }
+            let p_cpu3_new = cpu3_alloc
+                .get()
+                .expect("cpu3 must have consumed credit in sweep 1");
+
+            unsafe {
+                heap.dealloc(p_large.as_ptr(), large32k);
+                heap.dealloc(p_cpu3_new.as_ptr(), chunk16k);
+                for (p, l) in base_ptrs {
+                    heap.dealloc(p.as_ptr(), l);
+                }
+            }
+            assert_eq!(heap.live_bytes(), 0);
+            heap.reclaim_empty_slabs();
+            assert_eq!(heap.backing_pages(), 0);
+            assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
         }
     }
 
