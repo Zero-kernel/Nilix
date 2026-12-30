@@ -9,7 +9,7 @@
 //!   and `is_nonblocking_fast()` never acquire `PACKET_SOCK_TABLE` under PCB locks.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, HeapCharge, HeapClass};
 use spin::RwLock;
 
@@ -33,6 +33,7 @@ pub struct PacketSocketState {
     pub protocol: u32,
     refcount: AtomicU32,
     status_flags: Arc<AtomicU32>,
+    opt_broadcast: AtomicBool,
     rcvbuf_bytes: AtomicU32,
     sndbuf_bytes: AtomicU32,
     rcvtimeo_us: AtomicU64,
@@ -71,6 +72,16 @@ impl PacketSocketState {
     #[inline]
     pub fn is_nonblocking(&self) -> bool {
         (self.status_flags.load(Ordering::Acquire) & FILE_STATUS_NONBLOCK) != 0
+    }
+
+    #[inline]
+    pub fn broadcast(&self) -> bool {
+        self.opt_broadcast.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_broadcast(&self, enabled: bool) {
+        self.opt_broadcast.store(enabled, Ordering::Relaxed);
     }
 
     #[inline]
@@ -198,6 +209,7 @@ pub fn create_packet_socket_state(
         protocol,
         refcount: AtomicU32::new(1),
         status_flags,
+        opt_broadcast: AtomicBool::new(false),
         rcvbuf_bytes: AtomicU32::new(DEFAULT_PACKET_BUF_BYTES),
         sndbuf_bytes: AtomicU32::new(DEFAULT_PACKET_BUF_BYTES),
         rcvtimeo_us: AtomicU64::new(0),
