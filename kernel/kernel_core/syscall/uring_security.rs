@@ -13169,7 +13169,7 @@ impl IoWqJob {
         blocked: &mut bool,
     ) -> Result<usize, SyscallError> {
         if self.subscription.is_none() {
-            return direct.write(buf);
+            return direct.write_flags(buf, 0);
         }
         if desc.pipe_is_read_end() != Some(false) {
             return Err(SyscallError::EBADF);
@@ -14037,7 +14037,7 @@ fn execute_iowq_job_body(
                 let r = if sqe.off == u64::MAX {
                     job.write_once(desc, &direct, tmp.as_slice(), blocked)
                 } else {
-                    direct.pwrite(sqe.off, tmp.as_slice())
+                    direct.pwrite_flags(sqe.off, tmp.as_slice(), 0)
                 };
                 if let Some(g) = pre_scope {
                     outer_lease_used = !g.was_mismatched();
@@ -14050,6 +14050,11 @@ fn execute_iowq_job_body(
                     if outer_lease_used {
                         if let Some(lease) = io_lease {
                             lease.finish(n as u64);
+                        }
+                    }
+                    if n > 0 && job.subscription.is_none() {
+                        if let Err(e) = direct.sync_barrier(0) {
+                            return (e as i32, 0);
                         }
                     }
                     (n as i32, 0)
@@ -14613,19 +14618,10 @@ fn execute_iowq_job_body(
                     break;
                 }
                 let Ok(mut tmp) = IoScratchBuffer::try_zeroed(batch_len) else {
-                    if outer_lease_bytes > 0 {
-                        if let Some(lease) = io_lease {
-                            lease.finish(outer_lease_bytes as u64);
-                        }
+                    if total > 0 {
+                        break;
                     }
-                    return (
-                        if total > 0 {
-                            total as i32
-                        } else {
-                            SyscallError::ENOMEM as i32
-                        },
-                        0,
-                    );
+                    return (SyscallError::ENOMEM as i32, 0);
                 };
                 let mut filled = 0usize;
                 let mut copy_in_stopped = false;
@@ -14667,12 +14663,10 @@ fn execute_iowq_job_body(
                         ) {
                             Ok(g) => Some(g),
                             Err(e) => {
-                                if outer_lease_bytes > 0 {
-                                    if let Some(lease) = io_lease {
-                                        lease.finish(outer_lease_bytes as u64);
-                                    }
+                                if total > 0 {
+                                    break;
                                 }
-                                return (if total > 0 { total as i32 } else { e as i32 }, 0);
+                                return (e as i32, 0);
                             }
                         }
                     } else {
@@ -14681,7 +14675,7 @@ fn execute_iowq_job_body(
                     let r = if cur_off == u64::MAX {
                         job.write_once(desc, &direct, &tmp.as_slice()[..filled], blocked)
                     } else {
-                        direct.pwrite(cur_off, &tmp.as_slice()[..filled])
+                        direct.pwrite_flags(cur_off, &tmp.as_slice()[..filled], 0)
                     };
                     if let Some(g) = pre_scope {
                         batch_used_outer = !g.was_mismatched();
@@ -14718,6 +14712,11 @@ fn execute_iowq_job_body(
             if outer_lease_bytes > 0 {
                 if let Some(lease) = io_lease {
                     lease.finish(outer_lease_bytes as u64);
+                }
+            }
+            if total > 0 && job.subscription.is_none() {
+                if let Err(e) = direct.sync_barrier(0) {
+                    return (e as i32, 0);
                 }
             }
             (total as i32, 0)
@@ -17900,29 +17899,23 @@ fn fixed_file_writev_slice(
                         match IoScratchBuffer::try_zeroed(single_len) {
                             Ok(buf) => buf,
                             Err(err) => {
-                                if outer_lease_bytes > 0 {
-                                    if let Some(lease) = io_lease {
-                                        lease.finish(outer_lease_bytes as u64);
-                                    }
+                                if total > 0 {
+                                    break;
                                 }
-                                return if total > 0 { Ok(total) } else { Err(err) };
+                                return Err(err);
                             }
                         }
                     } else {
-                        if outer_lease_bytes > 0 {
-                            if let Some(lease) = io_lease {
-                                lease.finish(outer_lease_bytes as u64);
-                            }
+                        if total > 0 {
+                            break;
                         }
-                        return if total > 0 { Ok(total) } else { Err(e) };
+                        return Err(e);
                     }
                 } else {
-                    if outer_lease_bytes > 0 {
-                        if let Some(lease) = io_lease {
-                            lease.finish(outer_lease_bytes as u64);
-                        }
+                    if total > 0 {
+                        break;
                     }
-                    return if total > 0 { Ok(total) } else { Err(e) };
+                    return Err(e);
                 }
             }
         };
@@ -17966,21 +17959,19 @@ fn fixed_file_writev_slice(
                 match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(lease.dev()) {
                     Ok(g) => Some(g),
                     Err(e) => {
-                        if outer_lease_bytes > 0 {
-                            if let Some(lease) = io_lease {
-                                lease.finish(outer_lease_bytes as u64);
-                            }
+                        if total > 0 {
+                            break;
                         }
-                        return if total > 0 { Ok(total) } else { Err(e) };
+                        return Err(e);
                     }
                 }
             } else {
                 None
             };
             let r = if cur_off == u64::MAX {
-                direct.write(&tmp.as_slice()[..filled])
+                direct.write_flags(&tmp.as_slice()[..filled], 0)
             } else {
-                direct.pwrite(cur_off, &tmp.as_slice()[..filled])
+                direct.pwrite_flags(cur_off, &tmp.as_slice()[..filled], 0)
             };
             if let Some(g) = pre_scope {
                 batch_used_outer = !g.was_mismatched();
@@ -18019,8 +18010,11 @@ fn fixed_file_writev_slice(
             lease.finish(outer_lease_bytes as u64);
         }
     }
-    if total > 0 && direct.is_buffered_file() {
-        crate::bdi_flush::balance_dirty_pages();
+    if total > 0 {
+        if direct.is_buffered_file() {
+            crate::bdi_flush::balance_dirty_pages();
+        }
+        direct.sync_barrier(0)?;
     }
     Ok(total)
 }
@@ -61500,10 +61494,16 @@ mod uring_wave4_tests {
         let sink = Arc::new(spin::Mutex::new(alloc::vec![0u8; TOTAL_LEN]));
         // lint-fallible: BOUNDED(test-only fixture)
         let ofd_off = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        // lint-fallible: BOUNDED(test-only fixture)
+        let barrier_calls = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        // lint-fallible: BOUNDED(test-only fixture)
+        let barrier_fail = Arc::new(core::sync::atomic::AtomicBool::new(false));
 
         struct RecordingVectorDirect {
             sink: Arc<spin::Mutex<alloc::vec::Vec<u8>>>,
             ofd_off: Arc<core::sync::atomic::AtomicUsize>,
+            barrier_calls: Arc<core::sync::atomic::AtomicUsize>,
+            barrier_fail: Arc<core::sync::atomic::AtomicBool>,
         }
         impl crate::poll::DirectRwInline for RecordingVectorDirect {
             fn read_with_commit(
@@ -61545,11 +61545,22 @@ mod uring_wave4_tests {
                 dst[start..start + n].copy_from_slice(&data[..n]);
                 Ok(n)
             }
+            fn sync_barrier(&self, _rwf_flags: u32) -> Result<(), SyscallError> {
+                // lint-fetch-add: allow (test-only barrier counter)
+                self.barrier_calls.fetch_add(1, Ordering::SeqCst);
+                if self.barrier_fail.load(Ordering::Acquire) {
+                    Err(SyscallError::EIO)
+                } else {
+                    Ok(())
+                }
+            }
         }
 
         struct RecordingVectorFile {
             sink: Arc<spin::Mutex<alloc::vec::Vec<u8>>>,
             ofd_off: Arc<core::sync::atomic::AtomicUsize>,
+            barrier_calls: Arc<core::sync::atomic::AtomicUsize>,
+            barrier_fail: Arc<core::sync::atomic::AtomicBool>,
         }
         impl crate::process::FileOps for RecordingVectorFile {
             fn clone_box(&self) -> Result<FileDescriptor, ()> {
@@ -61557,6 +61568,8 @@ mod uring_wave4_tests {
                     RecordingVectorFile {
                         sink: Arc::clone(&self.sink),
                         ofd_off: Arc::clone(&self.ofd_off),
+                        barrier_calls: Arc::clone(&self.barrier_calls),
+                        barrier_fail: Arc::clone(&self.barrier_fail),
                     },
                     mm::HeapClass::CoreProcess,
                 )
@@ -61600,6 +61613,8 @@ mod uring_wave4_tests {
                     RecordingVectorDirect {
                         sink: Arc::clone(&self.sink),
                         ofd_off: Arc::clone(&self.ofd_off),
+                        barrier_calls: Arc::clone(&self.barrier_calls),
+                        barrier_fail: Arc::clone(&self.barrier_fail),
                     },
                 ))
             }
@@ -61617,6 +61632,8 @@ mod uring_wave4_tests {
             RecordingVectorFile {
                 sink: Arc::clone(&sink),
                 ofd_off: Arc::clone(&ofd_off),
+                barrier_calls: Arc::clone(&barrier_calls),
+                barrier_fail: Arc::clone(&barrier_fail),
             },
             mm::HeapClass::CoreProcess,
         )
@@ -61657,6 +61674,264 @@ mod uring_wave4_tests {
             );
             assert!(data[LEN_A + LEN_B..TOTAL_LEN].iter().all(|&b| b == 0xCC));
         }
+        assert_eq!(
+            barrier_calls.load(Ordering::SeqCst),
+            1,
+            "multi-batch positioned WRITEV must invoke exactly one trailing sync_barrier"
+        );
+
+        // 1b. [C25 / B-R5-3 / B-R5-4] Post-publication sync_barrier failure across
+        //     multi-batch positioned `fixed_file_writev_slice`:
+        //     - Must execute ONE trailing barrier after all accepted batches.
+        //     - Must return `Err(EIO)` (never suppress into an earlier prefix count).
+        //     - Must settle cgroup `io.stat` / `io.max` for the full 1.5 MiB accepted
+        //       bytes rather than refunding the outer lease.
+        barrier_calls.store(0, Ordering::SeqCst);
+        barrier_fail.store(true, Ordering::Release);
+        let st_before = cg.get_stats();
+        let err_res = fixed_file_writev_slice(&fd, &iovs_w, 0, |_base, dst| {
+            dst.fill(0x5Au8);
+            Ok(())
+        });
+        assert_eq!(
+            err_res,
+            Err(SyscallError::EIO),
+            "post-publication barrier EIO must never be suppressed into a partial write count"
+        );
+        assert_eq!(barrier_calls.load(Ordering::SeqCst), 1);
+        let st_after = cg.get_stats();
+        assert_eq!(
+            st_after.io_write_bytes - st_before.io_write_bytes,
+            TOTAL_LEN as u64,
+            "accepted bytes must remain settled in io.stat after post-publication barrier EIO"
+        );
+        assert_eq!(st_after.io_write_ios - st_before.io_write_ios, 1);
+
+        // 1c. [B-R5-3] Async iowq `IORING_OP_WRITE` and `IORING_OP_WRITEV` with
+        //     post-publication barrier EIO must likewise settle the outer lease
+        //     and return EIO to the CQE.
+        {
+            let ring = make_test_io_uring_state(98_920, 8, 16);
+            let [owner_pid] = crate::process::reserve_test_pids::<1>();
+            let owner_proc = crate::process::Process::try_new_pcb(
+                owner_pid,
+                1,
+                crate::process::ProcessNameSnapshot::from_parts("uring-sync-eio", ""),
+                120,
+            )
+            .expect("owner pcb");
+            owner_proc.lock().cgroup_id = cg.id();
+            let prev_pid = crate::process::current_pid();
+            {
+                let mut tbl = crate::process::PROCESS_TABLE.write();
+                tbl.as_mut_slice()[owner_pid] = Some(Arc::clone(&owner_proc));
+            }
+            struct RestorePidGuard {
+                prev: Option<crate::process::ProcessId>,
+                clear_pid: crate::process::ProcessId,
+            }
+            impl Drop for RestorePidGuard {
+                fn drop(&mut self) {
+                    crate::process::set_current_pid(self.prev);
+                    let mut tbl = crate::process::PROCESS_TABLE.write();
+                    if self.clear_pid < tbl.len() {
+                        tbl.as_mut_slice()[self.clear_pid] = None;
+                    }
+                }
+            }
+            crate::process::set_current_pid(Some(owner_pid));
+            let _restore_pid = RestorePidGuard {
+                prev: prev_pid,
+                clear_pid: owner_pid,
+            };
+            let make_ctx = || {
+                let p = owner_proc.lock();
+                let mm_exec_gen = p.mm.lock().mm_exec_gen;
+                IoUringOwnerCtx {
+                    pid: owner_pid,
+                    pid_gen: p.generation,
+                    proc_weak: Arc::downgrade(&owner_proc),
+                    mm_ptr: Arc::as_ptr(&p.mm) as usize,
+                    root_phys: p.memory_space as u64,
+                    mm_exec_gen,
+                    user_ns: Arc::clone(&p.user_ns),
+                    audit_tgid: p.tgid as u32,
+                    audit_euid: 0,
+                    audit_egid: 0,
+                }
+            };
+            let src_buf = alloc::vec![0x7Eu8; LEN_A];
+            struct HostedRangeGuard;
+            impl Drop for HostedRangeGuard {
+                fn drop(&mut self) {
+                    *HOSTED_IO_URING_USER_RANGES.lock() = [(0, 0); 4];
+                }
+            }
+            {
+                let mut ranges = HOSTED_IO_URING_USER_RANGES.lock();
+                ranges[0] = (
+                    src_buf.as_ptr() as usize,
+                    src_buf.as_ptr() as usize + src_buf.len(),
+                );
+            }
+            let _hosted_ranges = HostedRangeGuard;
+            let mut blocked = false;
+            let mut until = 0u64;
+
+            // Single IORING_OP_WRITE
+            barrier_calls.store(0, Ordering::SeqCst);
+            let st_w0 = cg.get_stats();
+            let mut write_job = IoWqJob {
+                ring_id: ring.id,
+                sqe: IoUringSqe {
+                    opcode: IORING_OP_WRITE,
+                    flags: IOSQE_FIXED_FILE,
+                    fd: 0,
+                    off: 0,
+                    addr: src_buf.as_ptr() as u64,
+                    len: 4096,
+                    ..IoUringSqe::default()
+                },
+                file: Some(fd.clone_box().unwrap()),
+                iovecs: None,
+                picked_buf: None,
+                owner: Some(make_ctx()),
+                slot_acquired: false,
+                subscription: None,
+                io_throttle: None,
+                io_admitted_len: None,
+                io_throttle_parked_at_ns: 0,
+            };
+            ring.async_reqs
+                .lock()
+                .try_push(AsyncReqEntry {
+                    req_id: 95_778,
+                    user_data: 0xF778,
+                    poll_arm_gen: 0,
+                    kind: AsyncReqKind::IoWq {
+                        fd: 0,
+                        fixed: true,
+                        opcode: IORING_OP_WRITE,
+                        running: true,
+                        wait_key: None,
+                        can_park_throttle: true,
+                        notify_pending: false,
+                        waiting: false,
+                        cancel_if_blocked: false,
+                        timer_expired: false,
+                        immediate_timeout: None,
+                        throttle_deadline_ns: 0,
+                        throttle_gen: 0,
+                        throttle_cookie: 0,
+                        throttle_work_id: None,
+                        completed_cqe: None,
+                        completed_primary_res: None,
+                        immediate_timeout_res: None,
+                        submitter: None,
+                    },
+                    linked_timeout_id: None,
+                    work_id: None,
+                    deferred_chain: None,
+                })
+                .unwrap();
+            let (w_res, _) = execute_iowq_job_body(
+                &ring,
+                95_778,
+                &mut write_job,
+                &mut blocked,
+                &mut until,
+                1_000_000_000,
+            );
+            assert_eq!(w_res, SyscallError::EIO as i32);
+            assert_eq!(barrier_calls.load(Ordering::SeqCst), 1);
+            let st_w1 = cg.get_stats();
+            assert_eq!(st_w1.io_write_bytes - st_w0.io_write_bytes, 4096);
+            assert_eq!(st_w1.io_write_ios - st_w0.io_write_ios, 1);
+
+            // Multi-batch positioned IORING_OP_WRITEV (1.5 MiB split across 2 batches)
+            barrier_calls.store(0, Ordering::SeqCst);
+            let st_v0 = cg.get_stats();
+            let mut iov_vec = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            iov_vec
+                .try_push((src_buf.as_ptr() as usize, LEN_A))
+                .unwrap();
+            iov_vec
+                .try_push((src_buf.as_ptr() as usize, LEN_B))
+                .unwrap();
+            iov_vec
+                .try_push((src_buf.as_ptr() as usize, LEN_C))
+                .unwrap();
+            let mut writev_job = IoWqJob {
+                ring_id: ring.id,
+                sqe: IoUringSqe {
+                    opcode: IORING_OP_WRITEV,
+                    flags: IOSQE_FIXED_FILE,
+                    fd: 0,
+                    off: 0,
+                    len: 3,
+                    ..IoUringSqe::default()
+                },
+                file: Some(fd.clone_box().unwrap()),
+                iovecs: Some(iov_vec),
+                picked_buf: None,
+                owner: Some(make_ctx()),
+                slot_acquired: false,
+                subscription: None,
+                io_throttle: None,
+                io_admitted_len: None,
+                io_throttle_parked_at_ns: 0,
+            };
+            ring.async_reqs
+                .lock()
+                .try_push(AsyncReqEntry {
+                    req_id: 95_779,
+                    user_data: 0xF779,
+                    poll_arm_gen: 0,
+                    kind: AsyncReqKind::IoWq {
+                        fd: 0,
+                        fixed: true,
+                        opcode: IORING_OP_WRITEV,
+                        running: true,
+                        wait_key: None,
+                        can_park_throttle: true,
+                        notify_pending: false,
+                        waiting: false,
+                        cancel_if_blocked: false,
+                        timer_expired: false,
+                        immediate_timeout: None,
+                        throttle_deadline_ns: 0,
+                        throttle_gen: 0,
+                        throttle_cookie: 0,
+                        throttle_work_id: None,
+                        completed_cqe: None,
+                        completed_primary_res: None,
+                        immediate_timeout_res: None,
+                        submitter: None,
+                    },
+                    linked_timeout_id: None,
+                    work_id: None,
+                    deferred_chain: None,
+                })
+                .unwrap();
+            let (v_res, _) = execute_iowq_job_body(
+                &ring,
+                95_779,
+                &mut writev_job,
+                &mut blocked,
+                &mut until,
+                2_000_000_000,
+            );
+            assert_eq!(v_res, SyscallError::EIO as i32);
+            assert_eq!(barrier_calls.load(Ordering::SeqCst), 1);
+            let st_v1 = cg.get_stats();
+            assert_eq!(
+                st_v1.io_write_bytes - st_v0.io_write_bytes,
+                TOTAL_LEN as u64
+            );
+            assert_eq!(st_v1.io_write_ios - st_v0.io_write_ios, 1);
+        }
+        barrier_fail.store(false, Ordering::Release);
+        sink.lock()[..512].fill(0xAA);
 
         // 2. [B3-M6] Shared-offset `READV` partial scatter commit:
         //    iovec[0] (512 B) succeeds, iovec[1] (512 B) faults with `EFAULT` ->

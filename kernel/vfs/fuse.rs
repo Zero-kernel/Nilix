@@ -4205,6 +4205,163 @@ mod tests {
         drop((prep1, fs1, ch1, dev1));
         assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count);
     }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying FUSE O_SYNC write and chunk barrier per-open FUSE_FSYNC)
+    fn test_fuse_sync_write_and_chunk_barrier_sends_per_open_fsync() {
+        extern crate std;
+        use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize};
+        use kernel_core::process::FileOps;
+        use std::sync::Arc as StdArc;
+
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const FILE_INO: u64 = 77;
+        const OPEN_FH: u64 = 0x1234_5678;
+
+        let dev = FuseDevEndpoint::open_new().expect("open /dev/fuse");
+        let ch = dev.channel();
+        let fs = FuseFs::mount(ch, FuseMountOptions::default()).expect("mount fuse");
+
+        let fsync_count = StdArc::new(AtomicUsize::new(0));
+        let fsync_fh = StdArc::new(core::sync::atomic::AtomicU64::new(0));
+        let fsync_err = StdArc::new(AtomicI32::new(0));
+        let stop = StdArc::new(AtomicBool::new(false));
+
+        let d_fsync = fsync_count.clone();
+        let d_fh = fsync_fh.clone();
+        let d_err = fsync_err.clone();
+        let d_stop = stop.clone();
+
+        let daemon = std::thread::spawn(move || {
+            let mut req_buf = alloc::vec![0u8; 4096];
+            loop {
+                match dev.read(&mut req_buf, true) {
+                    Ok(n) if n >= FUSE_IN_HEADER_LEN => {
+                        let opcode = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
+                        let unique = u64::from_le_bytes(req_buf[8..16].try_into().unwrap());
+                        let nodeid = u64::from_le_bytes(req_buf[16..24].try_into().unwrap());
+                        match opcode {
+                            FUSE_INIT => {
+                                let mut init_out = [0u8; 64];
+                                init_out[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+                                init_out[4..8]
+                                    .copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+                                init_out[8..12].copy_from_slice(&(65536u32).to_le_bytes());
+                                init_out[20..24].copy_from_slice(&(32768u32).to_le_bytes());
+                                let reply = make_test_reply(unique, 0, &init_out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_GETATTR => {
+                                let attr = if nodeid == FUSE_ROOT_ID {
+                                    make_fuse_attr(FUSE_ROOT_ID, 0, 0o040755)
+                                } else {
+                                    make_fuse_attr(nodeid, 16, 0o100644)
+                                };
+                                let mut out = [0u8; FUSE_ATTR_OUT_LEN];
+                                out[16..FUSE_ATTR_OUT_LEN].copy_from_slice(&attr);
+                                let reply = make_test_reply(unique, 0, &out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_LOOKUP => {
+                                let attr = make_fuse_attr(FILE_INO, 0, 0o100644);
+                                let mut out = [0u8; FUSE_ENTRY_OUT_LEN];
+                                out[0..8].copy_from_slice(&FILE_INO.to_le_bytes());
+                                out[40..40 + FUSE_ATTR_LEN].copy_from_slice(&attr);
+                                let reply = make_test_reply(unique, 0, &out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_OPEN => {
+                                let mut out = [0u8; 16];
+                                out[0..8].copy_from_slice(&OPEN_FH.to_le_bytes());
+                                let reply = make_test_reply(unique, 0, &out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_WRITE => {
+                                let body_off = FUSE_IN_HEADER_LEN;
+                                let write_size = u32::from_le_bytes(
+                                    req_buf[body_off + 16..body_off + 20].try_into().unwrap(),
+                                );
+                                let mut out = [0u8; 8];
+                                out[0..4].copy_from_slice(&write_size.to_le_bytes());
+                                let reply = make_test_reply(unique, 0, &out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_FSYNC => {
+                                let body_off = FUSE_IN_HEADER_LEN;
+                                let fh = u64::from_le_bytes(
+                                    req_buf[body_off..body_off + 8].try_into().unwrap(),
+                                );
+                                d_fh.store(fh, Ordering::SeqCst);
+                                // lint-fetch-add: allow (test fsync counter)
+                                d_fsync.fetch_add(1, Ordering::SeqCst);
+                                let err = d_err.load(Ordering::Acquire);
+                                let reply = make_test_reply(unique, err, &[]);
+                                let _ = dev.write(&reply);
+                            }
+                            _ => {
+                                let reply = make_test_reply(unique, 0, &[]);
+                                let _ = dev.write(&reply);
+                            }
+                        }
+                    }
+                    Err(kernel_core::SyscallError::EAGAIN) => {
+                        if d_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let root = fs.root_inode();
+        let file = fs.lookup(&root, "sync.bin").expect("lookup sync.bin");
+        let prepared = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(fs.clone());
+        let fd = file
+            .clone()
+            .open(
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_SYNC),
+                prepared,
+            )
+            .expect("open O_SYNC fuse file");
+        let fh_handle = fd.as_any().downcast_ref::<FileHandle>().unwrap();
+
+        // 1) Ordinary `FileHandle::write` on `O_SYNC` FUSE file sends one per-open FUSE_FSYNC.
+        assert_eq!(fh_handle.write(b"hello"), Ok(5));
+        assert_eq!(fsync_count.load(Ordering::SeqCst), 1);
+        assert_eq!(fsync_fh.load(Ordering::SeqCst), OPEN_FH);
+
+        // 2) Multi-chunk `write_file_chunk` defers barrier until one trailing `sync_write_barrier`.
+        assert_eq!(fd.write_file_chunk(b"chunk1"), Some(Ok(6)));
+        assert_eq!(fd.write_file_chunk(b"chunk2"), Some(Ok(6)));
+        assert_eq!(
+            fsync_count.load(Ordering::SeqCst),
+            1,
+            "write_file_chunk must not emit per-chunk FUSE_FSYNC"
+        );
+        assert_eq!(fd.sync_write_barrier(0), Ok(()));
+        assert_eq!(fsync_count.load(Ordering::SeqCst), 2);
+        assert_eq!(fsync_fh.load(Ordering::SeqCst), OPEN_FH);
+
+        // 3) Failing per-open FUSE_FSYNC surfaces EIO on both `write` and `sync_write_barrier`.
+        fsync_err.store(-5, Ordering::Release); // -EIO
+        assert_eq!(fh_handle.write(b"fail"), Err(FsError::Io));
+        assert_eq!(fsync_count.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            fd.sync_write_barrier(0),
+            Err(kernel_core::syscall::SyscallError::EIO)
+        );
+        assert_eq!(fsync_count.load(Ordering::SeqCst), 4);
+
+        drop((fd, file, root, fs));
+        stop.store(true, Ordering::Release);
+        let _ = daemon.join();
+    }
 }
 
 #[cfg(test)]

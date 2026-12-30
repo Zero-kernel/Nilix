@@ -1476,6 +1476,9 @@ impl ExtentTxBuilder {
                 }
                 if failure.poison {
                     fs.io_faulted.store(true, Ordering::Release);
+                    if Ext2Fs::is_clean_presubmit_error(failure.error) {
+                        failure.error = FsError::Io;
+                    }
                 }
                 Err(failure)
             }
@@ -2126,7 +2129,11 @@ impl Ext2Fs {
                             }
                             if let Err(error) = self.flush_device() {
                                 self.io_faulted.store(true, Ordering::Release);
-                                return Err(error);
+                                return Err(if Self::is_clean_presubmit_error(error) {
+                                    FsError::Io
+                                } else {
+                                    error
+                                });
                             }
                             None
                         };
@@ -2171,8 +2178,13 @@ impl Ext2Fs {
                         let block = base.checked_add(offset).ok_or(FsError::Invalid)?;
                         if block != phys {
                             if let Err(error) = self.write_block(block, scratch.block()) {
-                                if !Self::is_clean_presubmit_error(error) {
+                                if wrote_any || !Self::is_clean_presubmit_error(error) {
                                     self.io_faulted.store(true, Ordering::Release);
+                                    return Err(if Self::is_clean_presubmit_error(error) {
+                                        FsError::Io
+                                    } else {
+                                        error
+                                    });
                                 }
                                 return Err(error);
                             }
@@ -2182,7 +2194,11 @@ impl Ext2Fs {
                     if wrote_any {
                         if let Err(error) = self.flush_device() {
                             self.io_faulted.store(true, Ordering::Release);
-                            return Err(error);
+                            return Err(if Self::is_clean_presubmit_error(error) {
+                                FsError::Io
+                            } else {
+                                error
+                            });
                         }
                     }
                 } else if needs_split {
@@ -2429,12 +2445,22 @@ impl Ext2Fs {
                         if z_start == 0 && z_end == block_size_usize {
                             scratch.block_mut().fill(0);
                         } else {
-                            self.read_block(phys, scratch.block_mut())?;
+                            if let Err(error) = self.read_block(phys, scratch.block_mut()) {
+                                if publication.pending && Self::is_clean_presubmit_error(error) {
+                                    return Err(FsError::Io);
+                                }
+                                return Err(error);
+                            }
                             scratch.block_mut()[z_start..z_end].fill(0);
                         }
                         if let Err(error) = self.write_block(phys, scratch.block()) {
                             if publication.pending || !Self::is_clean_presubmit_error(error) {
                                 self.io_faulted.store(true, Ordering::Release);
+                                return Err(if Self::is_clean_presubmit_error(error) {
+                                    FsError::Io
+                                } else {
+                                    error
+                                });
                             }
                             return Err(error);
                         }
@@ -2444,7 +2470,13 @@ impl Ext2Fs {
                 cur_blk = last;
             }
             if publication.pending {
-                self.flush_device()?;
+                if let Err(error) = self.flush_device() {
+                    return Err(if Self::is_clean_presubmit_error(error) {
+                        FsError::Io
+                    } else {
+                        error
+                    });
+                }
             }
             let commit_result = tx.commit_staged_inode_outcome(
                 self, journal, inode.ino, raw_guard, &next_raw, None, scratch,
@@ -2888,12 +2920,31 @@ impl Ext2Fs {
         let tail_off = (punch_end % block_size) as usize;
         if tail_off != 0 && (head_off == 0 || punch_end / block_size != offset / block_size) {
             let tail_blk = u32::try_from(punch_end / block_size).map_err(|_| FsError::Invalid)?;
-            if let Some(phys) = self.map_extent_block(raw_guard, tail_blk, &[], &[], scratch)? {
-                self.read_block(phys, scratch.block_mut())?;
+            let tail_phys = match self.map_extent_block(raw_guard, tail_blk, &[], &[], scratch) {
+                Ok(phys) => phys,
+                Err(error) => {
+                    if zeroed_guard.pending && Self::is_clean_presubmit_error(error) {
+                        return Err(FsError::Io);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(phys) = tail_phys {
+                if let Err(error) = self.read_block(phys, scratch.block_mut()) {
+                    if zeroed_guard.pending && Self::is_clean_presubmit_error(error) {
+                        return Err(FsError::Io);
+                    }
+                    return Err(error);
+                }
                 scratch.block_mut()[..tail_off].fill(0);
                 if let Err(error) = self.write_block(phys, scratch.block()) {
                     if zeroed_guard.pending || !Self::is_clean_presubmit_error(error) {
                         self.io_faulted.store(true, Ordering::Release);
+                        return Err(if Self::is_clean_presubmit_error(error) {
+                            FsError::Io
+                        } else {
+                            error
+                        });
                     }
                     return Err(error);
                 }
@@ -2907,7 +2958,13 @@ impl Ext2Fs {
         }
         let zeroed_any = zeroed_guard.pending;
         if zeroed_guard.pending {
-            self.flush_device()?;
+            if let Err(error) = self.flush_device() {
+                return Err(if Self::is_clean_presubmit_error(error) {
+                    FsError::Io
+                } else {
+                    error
+                });
+            }
             zeroed_guard.pending = false;
         }
 
@@ -4485,11 +4542,12 @@ mod tests {
         assert!(!ext2_inode.dirty.read().is_empty());
 
         // Now let `write_block` succeed (skip=1) and exhaust `flush_device` with
-        // `NoMem`: the mount MUST poison fail-closed because storage changed.
+        // `NoMem`: the mount MUST poison fail-closed and normalize to `FsError::Io`
+        // because storage already changed.
         *dev.pressure.lock() = Some((1, 4, BlockError::NoMem));
         assert_eq!(
             ext2_inode.flush_dirty_to_disk_with_fs(&fs),
-            Err(FsError::NoMem)
+            Err(FsError::Io)
         );
         assert!(fs.io_faulted.load(Ordering::Acquire));
         assert_eq!(fs.ensure_io_healthy(), Err(FsError::Io));
@@ -4552,14 +4610,14 @@ mod tests {
                 4096
             );
             let failed = dev2.failed_ops.lock().take().unwrap();
-            assert_eq!(failed.len(), 4);
-            // Verify all 4 injected failures targeted the eager home-block write
-            // (never a flush and never a journal block >= journal first phys).
-            assert!(
-                failed
-                    .iter()
-                    .all(|&(is_flush, sector, len)| !is_flush && sector < 48 && len >= 4096),
-                "skip=5 must target eager home-block write: {failed:?}"
+            assert_eq!(fs2.superblock_home_target().0, 0);
+            assert_eq!(fs2.group_descs.read()[0].block_bitmap, 2);
+            // Verify all 4 injected failures targeted the exact coalesced eager
+            // home-block write (blocks 0..3: superblock + GD + block bitmap = 12 KiB).
+            assert_eq!(
+                failed,
+                [(false, 0, 3 * 4096); 4],
+                "skip=5 must target exact coalesced eager home-block write (blocks 0..3)"
             );
 
             // Remount a FRESH device constructed from the durable snapshot
@@ -4614,10 +4672,32 @@ mod tests {
             dev3.fail_read_sector.store(u64::MAX, Ordering::Release);
             fs3.meta_cache_enabled.store(true, Ordering::Release);
 
+            let raw3 = *f3.as_any().downcast_ref::<Ext2Inode>().unwrap().raw.read();
+            let mut sc3 = Ext2MutationScratch::try_new(4096).unwrap();
+            let data_phys = fs3
+                .map_extent_block(&raw3, 0, &[], &[], &mut sc3)
+                .unwrap()
+                .expect("mapped data block 0");
+            let data_sector = u64::from(data_phys) * (4096 / 512);
+            // Plant non-zero stale bytes beyond EOF on disk so the sparse-grow
+            // zeroing write is genuinely required to produce clean zeroes.
+            {
+                let mut disk = dev3.data.lock();
+                let off = (data_phys as usize) * 4096;
+                disk[off + 1024..off + 2048].fill(0xee);
+            }
+
+            *dev3.failed_ops.lock() = Some(Vec::new());
             *dev3.pressure.lock() = Some((0, 4, BlockError::Busy));
             assert_eq!(f3.truncate(2048), Err(FsError::Again));
             assert_eq!(dev3.writes.load(Ordering::Acquire), writes_before);
             assert_eq!(fs3.ensure_io_healthy(), Ok(()));
+            let grow_failed = dev3.failed_ops.lock().take().unwrap();
+            assert_eq!(
+                grow_failed,
+                [(false, data_sector, 4096); 4],
+                "sparse-grow Busy must target the retained extent's mapped data block"
+            );
             *dev3.pressure.lock() = None;
 
             assert_eq!(f3.truncate(2048), Ok(()));

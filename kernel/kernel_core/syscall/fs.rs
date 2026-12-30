@@ -6049,6 +6049,22 @@ impl PinnedIoTarget {
             }),
         }
     }
+
+    fn write_slice_deferred(&self, data: &[u8], nonblock_override: bool) -> SyscallResult {
+        match self {
+            Self::Console(_) | Self::Socket(_) => self.write_slice(data, nonblock_override),
+            Self::Direct(direct) => direct.write_flags(data, 0).inspect_err(|&e| {
+                deliver_sigpipe_if_epipe(e);
+            }),
+        }
+    }
+
+    fn sync_barrier(&self) -> Result<(), SyscallError> {
+        match self {
+            Self::Direct(direct) => direct.sync_barrier(0),
+            Self::Console(_) | Self::Socket(_) => Ok(()),
+        }
+    }
 }
 
 /// Seek a pinned descriptor relative to its current offset (`SEEK_CUR`),
@@ -6068,9 +6084,20 @@ pub(super) fn sys_sendfile(
     offset_ptr: *mut i64,
     count: usize,
 ) -> SyscallResult {
-    let mut user_off = read_user_opt_offset(offset_ptr)?;
+    let user_off = read_user_opt_offset(offset_ptr)?;
     let (in_desc, out_desc) = clone_fd_pair(in_fd, out_fd)?;
+    sys_sendfile_resolved(&in_desc, &out_desc, user_off, count, |off| {
+        write_user_offset(offset_ptr, off)
+    })
+}
 
+fn sys_sendfile_resolved(
+    in_desc: &crate::process::FileDescriptor,
+    out_desc: &crate::process::FileDescriptor,
+    mut user_off: Option<u64>,
+    count: usize,
+    mut write_off: impl FnMut(u64) -> Result<(), SyscallError>,
+) -> SyscallResult {
     let in_flags = in_desc.status_flags()?;
     let out_flags = out_desc.status_flags()?;
     check_fd_access(in_flags, true, false)?;
@@ -6092,7 +6119,7 @@ pub(super) fn sys_sendfile(
     let out_target = if out_is_pipe {
         None
     } else {
-        Some(PinnedIoTarget::from_desc(&out_desc, true)?)
+        Some(PinnedIoTarget::from_desc(out_desc, true)?)
     };
 
     let out_is_console = matches!(out_target.as_ref(), Some(PinnedIoTarget::Console(_)))
@@ -6158,7 +6185,7 @@ pub(super) fn sys_sendfile(
                 out_target
                     .as_ref()
                     .expect("non-pipe out_target")
-                    .write_slice(slice, w_nonblock)
+                    .write_slice_deferred(slice, w_nonblock)
             };
             match w_res {
                 Ok(0) => {
@@ -6176,7 +6203,7 @@ pub(super) fn sys_sendfile(
         }
         if written_chunk < n && user_off.is_none() {
             let rewind = -((n - written_chunk) as i64);
-            let _ = seek_pinned_cur(&in_desc, rewind);
+            let _ = seek_pinned_cur(in_desc, rewind);
         }
         total += written_chunk;
         remaining -= written_chunk;
@@ -6196,8 +6223,19 @@ pub(super) fn sys_sendfile(
         }
     }
 
+    let mut off_err: Option<SyscallError> = None;
     if let Some(off) = user_off {
-        write_user_offset(offset_ptr, off)?;
+        if let Err(e) = write_off(off) {
+            off_err = Some(e);
+        }
+    }
+    if total > 0 {
+        if let Some(ref target) = out_target {
+            target.sync_barrier()?;
+        }
+    }
+    if let Some(e) = off_err {
+        return Err(e);
     }
     Ok(total)
 }
@@ -6214,10 +6252,29 @@ pub(super) fn sys_copy_file_range(
     if flags != 0 {
         return Err(SyscallError::EINVAL);
     }
-    let mut user_off_in = read_user_opt_offset(off_in_ptr)?;
-    let mut user_off_out = read_user_opt_offset(off_out_ptr)?;
+    let user_off_in = read_user_opt_offset(off_in_ptr)?;
+    let user_off_out = read_user_opt_offset(off_out_ptr)?;
     let (in_desc, out_desc) = clone_fd_pair(fd_in, fd_out)?;
+    sys_copy_file_range_resolved(
+        &in_desc,
+        &out_desc,
+        user_off_in,
+        user_off_out,
+        len,
+        |off| write_user_offset(off_in_ptr, off),
+        |off| write_user_offset(off_out_ptr, off),
+    )
+}
 
+fn sys_copy_file_range_resolved(
+    in_desc: &crate::process::FileDescriptor,
+    out_desc: &crate::process::FileDescriptor,
+    mut user_off_in: Option<u64>,
+    mut user_off_out: Option<u64>,
+    len: usize,
+    mut write_off_in: impl FnMut(u64) -> Result<(), SyscallError>,
+    mut write_off_out: impl FnMut(u64) -> Result<(), SyscallError>,
+) -> SyscallResult {
     let in_flags = in_desc.status_flags()?;
     let out_flags = out_desc.status_flags()?;
     check_fd_access(in_flags, true, false)?;
@@ -6245,11 +6302,11 @@ pub(super) fn sys_copy_file_range(
 
     let start_in = match user_off_in {
         Some(off) => off,
-        None => seek_pinned_cur(&in_desc, 0)?,
+        None => seek_pinned_cur(in_desc, 0)?,
     };
     let start_out = match user_off_out {
         Some(off) => off,
-        None => seek_pinned_cur(&out_desc, 0)?,
+        None => seek_pinned_cur(out_desc, 0)?,
     };
 
     // Clamp remaining length to available bytes in source file BEFORE
@@ -6329,7 +6386,7 @@ pub(super) fn sys_copy_file_range(
             }
         }
         if written_chunk < n && user_off_in.is_none() {
-            let _ = seek_pinned_cur(&in_desc, -((n - written_chunk) as i64));
+            let _ = seek_pinned_cur(in_desc, -((n - written_chunk) as i64));
         }
         total += written_chunk;
         remaining -= written_chunk;
@@ -6352,14 +6409,22 @@ pub(super) fn sys_copy_file_range(
         }
     }
 
+    let mut copyout_err: Option<SyscallError> = None;
     if let Some(off) = user_off_in {
-        write_user_offset(off_in_ptr, off)?;
+        if let Err(e) = write_off_in(off) {
+            copyout_err.get_or_insert(e);
+        }
     }
     if let Some(off) = user_off_out {
-        write_user_offset(off_out_ptr, off)?;
+        if let Err(e) = write_off_out(off) {
+            copyout_err.get_or_insert(e);
+        }
     }
     if total > 0 {
         out_direct.sync_barrier(0)?;
+    }
+    if let Some(e) = copyout_err {
+        return Err(e);
     }
     Ok(total)
 }
@@ -6393,7 +6458,7 @@ pub(super) fn sys_splice(
 
     let user_off_in = read_user_opt_offset(off_in_ptr)?;
     let user_off_out = read_user_opt_offset(off_out_ptr)?;
-    let (total, new_in, new_out) = sys_splice_resolved(
+    let (total, new_in, new_out, barrier_err) = sys_splice_resolved(
         in_desc,
         in_pipe,
         user_off_in,
@@ -6403,13 +6468,24 @@ pub(super) fn sys_splice(
         len,
         force_nonblock,
     )?;
+    let mut copyout_err: Option<SyscallError> = None;
     if total > 0 {
         if let Some(off) = new_in {
-            write_user_offset(off_in_ptr, off)?;
+            if let Err(e) = write_user_offset(off_in_ptr, off) {
+                copyout_err.get_or_insert(e);
+            }
         }
         if let Some(off) = new_out {
-            write_user_offset(off_out_ptr, off)?;
+            if let Err(e) = write_user_offset(off_out_ptr, off) {
+                copyout_err.get_or_insert(e);
+            }
         }
+    }
+    if let Some(e) = barrier_err {
+        return Err(e);
+    }
+    if let Some(e) = copyout_err {
+        return Err(e);
     }
     Ok(total)
 }
@@ -6441,7 +6517,7 @@ pub(super) fn sys_splice_with_offsets(
         return Err(SyscallError::ESPIPE);
     }
 
-    sys_splice_resolved(
+    let (total, new_in, new_out, barrier_err) = sys_splice_resolved(
         in_desc,
         in_pipe,
         user_off_in,
@@ -6450,7 +6526,11 @@ pub(super) fn sys_splice_with_offsets(
         user_off_out,
         len,
         force_nonblock,
-    )
+    )?;
+    if let Some(e) = barrier_err {
+        return Err(e);
+    }
+    Ok((total, new_in, new_out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6463,7 +6543,7 @@ fn sys_splice_resolved(
     mut user_off_out: Option<u64>,
     len: usize,
     force_nonblock: bool,
-) -> Result<(usize, Option<u64>, Option<u64>), SyscallError> {
+) -> Result<(usize, Option<u64>, Option<u64>, Option<SyscallError>), SyscallError> {
     if let Some(is_read) = in_desc.pipe_is_read_end() {
         if !is_read {
             return Err(SyscallError::EBADF);
@@ -6509,7 +6589,7 @@ fn sys_splice_resolved(
 
     let mut remaining = len.min(MAX_KERNEL_TRANSFER);
     if remaining == 0 {
-        return Ok((0, user_off_in, user_off_out));
+        return Ok((0, user_off_in, user_off_out, None));
     }
 
     // R2-P0-1 & R2-P0-2 FIX: destination writes inside a read transaction are
@@ -6599,14 +6679,16 @@ fn sys_splice_resolved(
                         }
                     } else if let Some(off) = user_off_out {
                         match out_target.as_ref() {
-                            Some(PinnedIoTarget::Direct(direct)) => direct.pwrite(off, data),
+                            Some(PinnedIoTarget::Direct(direct)) => {
+                                direct.pwrite_flags(off, data, 0)
+                            }
                             _ => Err(SyscallError::ESPIPE),
                         }
                     } else {
                         out_target
                             .as_ref()
                             .expect("non-pipe out_target")
-                            .write_slice(data, true)
+                            .write_slice_deferred(data, true)
                     };
                     match w_res {
                         Ok(0) => {
@@ -6652,16 +6734,22 @@ fn sys_splice_resolved(
                     {
                         // Destination is full on a blocking splice (total == 0):
                         // wait outside all locks/transactions, then retry.
+                        // Regular/disk-backed `Direct` targets have no readiness
+                        // wait key (`PollArm::AlwaysReady`), so `EAGAIN` means
+                        // bounded storage submission retries already exhausted:
+                        // propagate `EAGAIN` instead of spinning indefinitely.
                         if out_is_console {
                             if !crate::tty::wait_console_tx_space(console_drain_seq) {
                                 return Err(SyscallError::EINTR);
                             }
+                            continue;
                         } else if let Some(ref guard) = dst_wait_guard {
                             let _ = guard.wait_with_timeout(None);
-                        } else {
+                            continue;
+                        } else if !matches!(out_target.as_ref(), Some(PinnedIoTarget::Direct(_))) {
                             crate::scheduler_hook::drain_and_force_reschedule();
+                            continue;
                         }
-                        continue;
                     }
                     if total > 0 {
                         break;
@@ -6856,7 +6944,17 @@ fn sys_splice_resolved(
         }
     }
 
-    Ok((total, user_off_in, user_off_out))
+    let barrier_err = if total > 0 {
+        if let Some(ref target) = out_target {
+            target.sync_barrier().err()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((total, user_off_in, user_off_out, barrier_err))
 }
 
 /// Linux `tee(2)` (syscall 276) — duplicate data between two pipes without consuming input.
@@ -12562,5 +12660,609 @@ mod vfs_abi_tests {
             sys_renameat2(AT_FDCWD, p, AT_FDCWD, p, RENAME_WHITEOUT | RENAME_NOREPLACE),
             Err(SyscallError::EPERM)
         );
+    }
+
+    #[test]
+    fn fallback_chunk_write_and_sync_barrier_semantics() {
+        use crate::process::FileOps;
+
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct FallbackSyncState {
+            flags: u32,
+            data: Vec<u8>,
+            chunks: Vec<usize>,
+            pwrite_calls: Vec<(u64, usize)>,
+            barriers: Vec<(u32, u32)>,
+            fail_after_chunks: Option<usize>,
+            barrier_err: Option<SyscallError>,
+        }
+
+        struct FallbackSyncFile {
+            state: Arc<spin::Mutex<FallbackSyncState>>,
+        }
+
+        impl FileOps for FallbackSyncFile {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(
+                    Self {
+                        state: Arc::clone(&self.state),
+                    },
+                    mm::HeapClass::Vfs,
+                )
+                .map_err(|_| ())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "FallbackSyncFile"
+            }
+            fn status_flags(&self) -> Result<u32, SyscallError> {
+                Ok(self.state.lock().flags)
+            }
+            fn supports_write_file(&self) -> bool {
+                true
+            }
+            fn write_file(&self, _data: &[u8]) -> Option<SyscallResult> {
+                panic!("write_pinned_buffers must call write_file_chunk, not write_file");
+            }
+            fn write_file_chunk(&self, data: &[u8]) -> Option<SyscallResult> {
+                let mut st = self.state.lock();
+                if st
+                    .fail_after_chunks
+                    .is_some_and(|limit| st.chunks.len() >= limit)
+                {
+                    return Some(Err(SyscallError::ENOSPC));
+                }
+                st.chunks.push(data.len());
+                st.data.extend_from_slice(data);
+                Some(Ok(data.len()))
+            }
+            fn pwrite_file(&self, _offset: u64, _data: &[u8]) -> Option<SyscallResult> {
+                panic!("fallback_pwrite_pinned must call pwrite_file_chunk, not pwrite_file");
+            }
+            fn pwrite_file_chunk(&self, offset: u64, data: &[u8]) -> Option<SyscallResult> {
+                let mut st = self.state.lock();
+                if st
+                    .fail_after_chunks
+                    .is_some_and(|limit| st.pwrite_calls.len() >= limit)
+                {
+                    return Some(Err(SyscallError::ENOSPC));
+                }
+                st.pwrite_calls.push((offset, data.len()));
+                let end = (offset as usize).saturating_add(data.len());
+                if st.data.len() < end {
+                    st.data.resize(end, 0);
+                }
+                st.data[offset as usize..end].copy_from_slice(data);
+                Some(Ok(data.len()))
+            }
+            fn sync_write_barrier(&self, rwf_flags: u32) -> Result<(), SyscallError> {
+                let mut st = self.state.lock();
+                let open_flags = st.flags;
+                st.barriers.push((open_flags, rwf_flags));
+                if let Some(err) = st.barrier_err {
+                    Err(err)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        const O_RDWR_FLAG: u32 = 0o2;
+        const O_DSYNC_BITS: u32 = 0o0010000;
+        const O_SYNC_BITS: u32 = 0o4010000;
+        const RWF_DSYNC_BIT: u32 = 0x0000_0002;
+        const RWF_SYNC_BIT: u32 = 0x0000_0004;
+
+        let make_fd = |flags: u32| {
+            let st = Arc::new(spin::Mutex::new(FallbackSyncState {
+                flags,
+                data: Vec::new(),
+                chunks: Vec::new(),
+                pwrite_calls: Vec::new(),
+                barriers: Vec::new(),
+                fail_after_chunks: None,
+                barrier_err: None,
+            }));
+            let fd = FileDescriptor::try_new(
+                FallbackSyncFile {
+                    state: Arc::clone(&st),
+                },
+                mm::HeapClass::Vfs,
+            )
+            .unwrap();
+            (st, fd)
+        };
+
+        let copy_slice = |ptr: *const u8, len: usize| -> Result<IoScratchBuffer, SyscallError> {
+            let mut buf = IoScratchBuffer::try_zeroed(len)?;
+            // lint-repr-c-copy: allow (test-only initialized u8 byte slice)
+            let src = unsafe { core::slice::from_raw_parts(ptr, len) };
+            buf.as_mut_slice().copy_from_slice(src);
+            Ok(buf)
+        };
+
+        // 1) Multi-chunk sequential fallback write with O_SYNC + RWF_DSYNC:
+        //    executes multiple chunks, emits exactly ONE trailing barrier.
+        let (st, fd) = make_fd(O_RDWR_FLAG | O_SYNC_BITS);
+        let payload_a = [0x11u8; 2048];
+        let payload_b = [0x22u8; 2048];
+        let iovs = [
+            Iovec {
+                iov_base: payload_a.as_ptr(),
+                iov_len: payload_a.len(),
+            },
+            Iovec {
+                iov_base: payload_b.as_ptr(),
+                iov_len: payload_b.len(),
+            },
+        ];
+        assert!(fd.direct_rw_arm().is_none());
+        let target = PinnedWrite::File(fd.try_clone().unwrap());
+        assert_eq!(
+            write_pinned_buffers(&target, &iovs, RWF_DSYNC_BIT, copy_slice),
+            Ok(4096)
+        );
+        {
+            let guard = st.lock();
+            assert_eq!(guard.data.len(), 4096);
+            assert_eq!(
+                guard.barriers,
+                alloc::vec![(O_RDWR_FLAG | O_SYNC_BITS, RWF_DSYNC_BIT)]
+            );
+        }
+
+        // 2) Zero-progress sequential write must NOT invoke a barrier.
+        let empty_iov = [Iovec {
+            iov_base: payload_a.as_ptr(),
+            iov_len: 0,
+        }];
+        st.lock().barriers.clear();
+        assert_eq!(
+            write_pinned_buffers(&target, &empty_iov, RWF_SYNC_BIT, copy_slice),
+            Ok(0)
+        );
+        assert!(st.lock().barriers.is_empty());
+
+        // 3) Partial progress (chunk 1 succeeds, chunk 2 errors): barrier still runs once!
+        let (st_part, fd_part) = make_fd(O_RDWR_FLAG | O_DSYNC_BITS);
+        st_part.lock().fail_after_chunks = Some(1);
+        let big = alloc::vec![0x33u8; 65536];
+        let big_iov = [Iovec {
+            iov_base: big.as_ptr(),
+            iov_len: big.len(),
+        }];
+        let target_part = PinnedWrite::File(fd_part);
+        assert_eq!(
+            write_pinned_buffers(&target_part, &big_iov, RWF_SYNC_BIT, copy_slice),
+            Ok(32768)
+        );
+        assert_eq!(
+            st_part.lock().barriers,
+            alloc::vec![(O_RDWR_FLAG | O_DSYNC_BITS, RWF_SYNC_BIT)]
+        );
+
+        // 4) Failing final barrier propagates EIO even after all chunks succeeded.
+        st.lock().barriers.clear();
+        st.lock().barrier_err = Some(SyscallError::EIO);
+        assert_eq!(
+            write_pinned_buffers(&target, &iovs, 0, copy_slice),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(st.lock().barriers.len(), 1);
+
+        // 5) Positioned fallback multi-chunk pwrite (`fallback_pwrite_pinned`):
+        //    emits one trailing barrier on success, and propagates EIO on barrier failure.
+        let (st_pw, fd_pw) = make_fd(O_RDWR_FLAG | O_DSYNC_BITS);
+        assert_eq!(
+            fallback_pwrite_pinned(&fd_pw, &payload_a, 128),
+            Ok(payload_a.len())
+        );
+        assert_eq!(fallback_fsync_pinned(&fd_pw, RWF_SYNC_BIT), Ok(()));
+        assert_eq!(
+            st_pw.lock().barriers,
+            alloc::vec![(O_RDWR_FLAG | O_DSYNC_BITS, RWF_SYNC_BIT)]
+        );
+        st_pw.lock().barrier_err = Some(SyscallError::EIO);
+        assert_eq!(fallback_fsync_pinned(&fd_pw, 0), Err(SyscallError::EIO));
+    }
+
+    #[test]
+    fn sendfile_splice_and_copy_file_range_post_publication_barrier_semantics() {
+        use crate::process::FileOps;
+
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct RecordingMemState {
+            ino: u64,
+            buf: Vec<u8>,
+            pos: usize,
+            barriers: usize,
+            barrier_err: Option<SyscallError>,
+            write_err: Option<SyscallError>,
+            write_attempts: usize,
+        }
+
+        struct RecordingMemDirect {
+            state: Arc<spin::Mutex<RecordingMemState>>,
+        }
+
+        impl crate::poll::DirectRwInline for RecordingMemDirect {
+            fn read_with_commit(
+                &self,
+                out: &mut [u8],
+                commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+            ) -> SyscallResult {
+                let mut st = self.state.lock();
+                let avail = st.buf.len().saturating_sub(st.pos).min(out.len());
+                out[..avail].copy_from_slice(&st.buf[st.pos..st.pos + avail]);
+                commit(&out[..avail])?;
+                st.pos += avail;
+                Ok(avail)
+            }
+            fn pread(&self, offset: u64, out: &mut [u8]) -> SyscallResult {
+                let st = self.state.lock();
+                let start = offset as usize;
+                let avail = st.buf.len().saturating_sub(start).min(out.len());
+                out[..avail].copy_from_slice(&st.buf[start..start + avail]);
+                Ok(avail)
+            }
+            fn write(&self, data: &[u8]) -> SyscallResult {
+                let mut st = self.state.lock();
+                st.write_attempts += 1;
+                if let Some(err) = st.write_err {
+                    return Err(err);
+                }
+                let start = st.pos;
+                let end = start + data.len();
+                if st.buf.len() < end {
+                    st.buf.resize(end, 0);
+                }
+                st.buf[start..end].copy_from_slice(data);
+                st.pos = end;
+                Ok(data.len())
+            }
+            fn pwrite(&self, offset: u64, data: &[u8]) -> SyscallResult {
+                let mut st = self.state.lock();
+                st.write_attempts += 1;
+                if let Some(err) = st.write_err {
+                    return Err(err);
+                }
+                let start = offset as usize;
+                let end = start + data.len();
+                if st.buf.len() < end {
+                    st.buf.resize(end, 0);
+                }
+                st.buf[start..end].copy_from_slice(data);
+                Ok(data.len())
+            }
+            fn sync_barrier(&self, _rwf_flags: u32) -> Result<(), SyscallError> {
+                let mut st = self.state.lock();
+                st.barriers += 1;
+                if let Some(err) = st.barrier_err {
+                    Err(err)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        struct RecordingMemFile {
+            state: Arc<spin::Mutex<RecordingMemState>>,
+        }
+
+        impl FileOps for RecordingMemFile {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(
+                    Self {
+                        state: Arc::clone(&self.state),
+                    },
+                    mm::HeapClass::Vfs,
+                )
+                .map_err(|_| ())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "RecordingMemFile"
+            }
+            fn status_flags(&self) -> Result<u32, SyscallError> {
+                Ok(0o2 | 0o4010000) // O_RDWR | O_SYNC
+            }
+            fn stat(&self) -> Result<crate::VfsStat, SyscallError> {
+                let st = self.state.lock();
+                Ok(crate::VfsStat {
+                    dev: 1,
+                    ino: st.ino,
+                    nlink: 1,
+                    mode: S_IFREG_MODE | 0o644,
+                    uid: 0,
+                    gid: 0,
+                    pad0: 0,
+                    rdev: 0,
+                    size: st.buf.len() as i64,
+                    blksize: 4096,
+                    blocks: 0,
+                    atime_sec: 0,
+                    atime_nsec: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    ctime_sec: 0,
+                    ctime_nsec: 0,
+                    unused0: 0,
+                    unused1: 0,
+                    unused2: 0,
+                })
+            }
+            fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+                Some(crate::poll::OwnedDirectRw::from_inline_ops(
+                    RecordingMemDirect {
+                        state: Arc::clone(&self.state),
+                    },
+                ))
+            }
+            fn try_seek_fast(&self, offset: i64, whence: i32) -> Option<Result<u64, SyscallError>> {
+                let mut st = self.state.lock();
+                let base = match whence {
+                    0 => 0i64,
+                    1 => st.pos as i64,
+                    2 => st.buf.len() as i64,
+                    _ => return Some(Err(SyscallError::EINVAL)),
+                };
+                let next = base.checked_add(offset)?;
+                if next < 0 {
+                    return Some(Err(SyscallError::EINVAL));
+                }
+                st.pos = next as usize;
+                Some(Ok(st.pos as u64))
+            }
+        }
+
+        let make_reg = |ino: u64, initial: Vec<u8>| {
+            let st = Arc::new(spin::Mutex::new(RecordingMemState {
+                ino,
+                buf: initial,
+                pos: 0,
+                barriers: 0,
+                barrier_err: None,
+                write_err: None,
+                write_attempts: 0,
+            }));
+            let fd = FileDescriptor::try_new(
+                RecordingMemFile {
+                    state: Arc::clone(&st),
+                },
+                mm::HeapClass::Vfs,
+            )
+            .unwrap();
+            (st, fd)
+        };
+
+        // 1) `sendfile` (C24-A / B-R5-2): 8 KiB (2 chunks) into an O_SYNC destination
+        //    whose trailing barrier fails with EIO must NOT rewind the source offset,
+        //    must invoke exactly 1 barrier, must return EIO, and retrying must NOT
+        //    duplicate bytes.
+        {
+            let mut src_bytes = alloc::vec![0xAAu8; 4096];
+            src_bytes.extend_from_slice(&[0xBBu8; 4096]);
+            let (src_st, src_fd) = make_reg(100, src_bytes.clone());
+            let (dst_st, dst_fd) = make_reg(101, Vec::new());
+            dst_st.lock().barrier_err = Some(SyscallError::EIO);
+
+            let res = sys_sendfile_resolved(&src_fd, &dst_fd, None, 8192, |_| Ok(()));
+            assert_eq!(res, Err(SyscallError::EIO));
+            assert_eq!(src_st.lock().pos, 8192, "source offset must not rewind");
+            assert_eq!(dst_st.lock().pos, 8192, "destination offset accepted 8 KiB");
+            assert_eq!(dst_st.lock().barriers, 1);
+            assert_eq!(dst_st.lock().buf, src_bytes);
+
+            // Clearing barrier failure and retrying sendfile reads EOF (0 bytes, no duplicates).
+            dst_st.lock().barrier_err = None;
+            assert_eq!(
+                sys_sendfile_resolved(&src_fd, &dst_fd, None, 8192, |_| Ok(())),
+                Ok(0)
+            );
+            assert_eq!(dst_st.lock().buf, src_bytes);
+
+            // Explicit source offset is also advanced accurately before returning EIO.
+            let (src2_st, src2_fd) = make_reg(102, src_bytes.clone());
+            let (dst2_st, dst2_fd) = make_reg(103, Vec::new());
+            dst2_st.lock().barrier_err = Some(SyscallError::EIO);
+            let mut reported_off = 0u64;
+            assert_eq!(
+                sys_sendfile_resolved(&src2_fd, &dst2_fd, Some(0), 4096, |off| {
+                    reported_off = off;
+                    Ok(())
+                }),
+                Err(SyscallError::EIO)
+            );
+            assert_eq!(reported_off, 4096);
+            assert_eq!(src2_st.lock().pos, 0);
+            assert_eq!(dst2_st.lock().barriers, 1);
+        }
+
+        // 2) `splice` (C24-B / B-R5-1 / B-R5-8): pipe -> O_SYNC file (both shared
+        //    offset and explicit `user_off_out`), first and second chunk barrier EIO:
+        //    pipe MUST consume exact accepted bytes so retry never duplicates data,
+        //    and blocking splice hitting storage EAGAIN on AlwaysReady direct file
+        //    MUST propagate EAGAIN immediately without spinning.
+        {
+            struct PipeReadTestFd {
+                data: Arc<spin::Mutex<Vec<u8>>>,
+            }
+            impl FileOps for PipeReadTestFd {
+                fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                    FileDescriptor::try_new(
+                        Self {
+                            data: Arc::clone(&self.data),
+                        },
+                        mm::HeapClass::Vfs,
+                    )
+                    .map_err(|_| ())
+                }
+                fn as_any(&self) -> &dyn core::any::Any {
+                    self
+                }
+                fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                    self
+                }
+                fn type_name(&self) -> &'static str {
+                    "PipeReadTestFd"
+                }
+                fn status_flags(&self) -> Result<u32, SyscallError> {
+                    Ok(0) // O_RDONLY
+                }
+                fn pipe_id(&self) -> Option<u64> {
+                    Some(999)
+                }
+                fn pipe_is_read_end(&self) -> Option<bool> {
+                    Some(true)
+                }
+                fn pipe_read_with_partial_commit_opt_nonblock(
+                    &self,
+                    buf: &mut [u8],
+                    _force_nonblock: bool,
+                    on_data: &mut dyn FnMut(&[u8]) -> Result<usize, SyscallError>,
+                ) -> SyscallResult {
+                    let avail = {
+                        let q = self.data.lock();
+                        if q.is_empty() {
+                            return Ok(0);
+                        }
+                        let n = q.len().min(buf.len());
+                        buf[..n].copy_from_slice(&q[..n]);
+                        n
+                    };
+                    match on_data(&buf[..avail]) {
+                        Ok(w) => {
+                            let consumed = w.min(avail);
+                            self.data.lock().drain(..consumed);
+                            Ok(consumed)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+
+            let mut payload = alloc::vec![0xCCu8; 4096];
+            payload.extend_from_slice(&[0xDDu8; 4096]);
+            let pipe_q = Arc::new(spin::Mutex::new(payload.clone()));
+            let pipe_fd = FileDescriptor::try_new(
+                PipeReadTestFd {
+                    data: Arc::clone(&pipe_q),
+                },
+                mm::HeapClass::Vfs,
+            )
+            .unwrap();
+            let (dst_st, dst_fd) = make_reg(104, Vec::new());
+            dst_st.lock().barrier_err = Some(SyscallError::EIO);
+
+            let (total, _, new_out, barrier_err) = sys_splice_resolved(
+                pipe_fd.try_clone().unwrap(),
+                Some(999),
+                None,
+                dst_fd.try_clone().unwrap(),
+                None,
+                Some(0),
+                8192,
+                false,
+            )
+            .expect("splice publishes accepted bytes and surfaces barrier_err separately");
+            assert_eq!(total, 8192);
+            assert_eq!(new_out, Some(8192));
+            assert_eq!(barrier_err, Some(SyscallError::EIO));
+            assert!(
+                pipe_q.lock().is_empty(),
+                "pipe MUST consume all 8 KiB already accepted by destination"
+            );
+            assert_eq!(dst_st.lock().buf, payload);
+            assert_eq!(dst_st.lock().barriers, 1);
+
+            // Retrying splice sees empty pipe (0 bytes, zero duplicates).
+            dst_st.lock().barrier_err = None;
+            let (retry_total, _, _, retry_barrier) = sys_splice_resolved(
+                pipe_fd.try_clone().unwrap(),
+                Some(999),
+                None,
+                dst_fd.try_clone().unwrap(),
+                None,
+                new_out,
+                8192,
+                false,
+            )
+            .unwrap();
+            assert_eq!(retry_total, 0);
+            assert_eq!(retry_barrier, None);
+            assert_eq!(dst_st.lock().buf, payload);
+
+            // Blocking splice hitting exhausted storage EAGAIN on AlwaysReady direct file
+            // must return EAGAIN in 1 attempt (never spin indefinitely).
+            pipe_q.lock().extend_from_slice(&[0xEEu8; 64]);
+            let (busy_st, busy_fd) = make_reg(105, Vec::new());
+            busy_st.lock().write_err = Some(SyscallError::EAGAIN);
+            let res = sys_splice_resolved(pipe_fd, Some(999), None, busy_fd, None, None, 64, false);
+            assert_eq!(res, Err(SyscallError::EAGAIN));
+            assert_eq!(busy_st.lock().write_attempts, 1);
+            assert_eq!(
+                pipe_q.lock().len(),
+                64,
+                "EAGAIN write leaves pipe bytes unconsumed"
+            );
+        }
+
+        // 3) `copy_file_range` (C26 / B-R5-7): offset-copyout EFAULT after positive
+        //    progress MUST still execute `sync_barrier(0)` exactly once.
+        {
+            let (src_st, src_fd) = make_reg(106, alloc::vec![0x55u8; 4096]);
+            let (dst_st, dst_fd) = make_reg(107, Vec::new());
+            let mut in_written = None;
+            let res = sys_copy_file_range_resolved(
+                &src_fd,
+                &dst_fd,
+                Some(0),
+                Some(0),
+                4096,
+                |off| {
+                    in_written = Some(off);
+                    Ok(())
+                },
+                |_off| Err(SyscallError::EFAULT),
+            );
+            assert_eq!(res, Err(SyscallError::EFAULT));
+            assert_eq!(in_written, Some(4096));
+            assert_eq!(src_st.lock().pos, 0);
+            assert_eq!(dst_st.lock().buf.len(), 4096);
+            assert_eq!(
+                dst_st.lock().barriers,
+                1,
+                "copy_file_range must execute sync_barrier even when offset copyout fails"
+            );
+
+            // When both copyout fails (EFAULT) and barrier fails (EIO), EIO takes precedence.
+            dst_st.lock().barriers = 0;
+            dst_st.lock().barrier_err = Some(SyscallError::EIO);
+            let res2 = sys_copy_file_range_resolved(
+                &src_fd,
+                &dst_fd,
+                Some(0),
+                Some(0),
+                4096,
+                |_| Err(SyscallError::EFAULT),
+                |_| Err(SyscallError::EFAULT),
+            );
+            assert_eq!(res2, Err(SyscallError::EIO));
+            assert_eq!(dst_st.lock().barriers, 1);
+        }
     }
 }
