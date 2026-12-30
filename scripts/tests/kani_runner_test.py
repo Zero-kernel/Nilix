@@ -73,9 +73,12 @@ class EvidenceControls(unittest.TestCase):
             "unsupported construct in harness",
             "Kani currently doesn't support inline asm",
             "CBMC failed with solver error",
+            "CBMC timed out. You may want to rerun your proof with a larger timeout",
+            "CBMC appears to have run out of memory.",
             "missing definition for helper",
             "undefined function foo",
             "error: verification aborted",
+            "error[E0308]: mismatched types",
             "panicked at fake.rs:10",
         ):
             text = harness_block(
@@ -89,9 +92,11 @@ class EvidenceControls(unittest.TestCase):
         # Separate diagnostic lines alongside an ordinary failed assertion must also reject.
         for diag in (
             "CBMC failed with status 6",
+            "CBMC appears to have run out of memory.",
             "internal error: unexpected state",
             "warning: ignored quantifier may produce unsound results",
             "error: verification aborted",
+            "error[E0308]: mismatched types",
             "note: unsupported construct encountered",
             "warning: unwinding bound exceeded",
         ):
@@ -103,6 +108,18 @@ class EvidenceControls(unittest.TestCase):
             )
             with self.subTest(diag=diag):
                 self.assertEqual(runner.parse(text)["cap::rule"][0], "tool error")
+
+        # Legitimate Rust `Error::` enum paths in source excerpts or assertions must NOT trip diagnostic matching.
+        rust_enum_ok = harness_block(
+            extra_lines=("87 | Err(HeapAdmissionError::LimitExceeded)",),
+        )
+        self.assertEqual(runner.parse(rust_enum_ok)["cap::rule"], ("proven", 0.1))
+        rust_enum_fail = harness_block(
+            end="FAILED",
+            failed_checks=("assertion failed: err == HeapAdmissionError::OwnerLimit",),
+            summary=" ** 1 of 4 failed",
+        )
+        self.assertEqual(runner.parse(rust_enum_fail)["cap::rule"], ("failed", 0.1))
 
     def test_rejects_contradictory_counts_ordering_and_corrupt_records(self):
         cases = [
@@ -148,13 +165,27 @@ class EvidenceControls(unittest.TestCase):
                 total=1,
                 failed_for=(),
             ),
-            # Failed-harness identity emitted before any harness header
+            # Failed-harness identity emitted before any harness header or before harness completion
             "Verification failed for - cap::proofs::rule\n" + harness_block(),
+            (
+                "Checking harness cap::proofs::rule...\n"
+                "Verification failed for - cap::proofs::rule\n"
+                " ** 1 of 4 failed\n"
+                "Failed Checks: assertion failed\n"
+                "VERIFICATION:- FAILED\n"
+                "Verification Time: 0.1s\n"
+                "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n"
+            ),
             # Near-protocol malformed markers beside a successful record
             harness_block() + "VERIFICATION: FAILED\n",
+            "VERIFICATION :- FAILED\n" + harness_block(),
             harness_block() + "Failed Checks : unwinding assertion\n",
             harness_block() + "Verification Time : nan\n",
             "Thread bad: VERIFICATION:- FAILED\n" + harness_block(),
+            # Trailing thread prefix after Complete
+            session_output([harness_block()], 1, 0, 1) + "Thread 1:\n",
+            # Complete total count disagrees with parsed harnesses (independent of prove/mutate)
+            session_output([harness_block()], 2, 0, 2),
             # Contradictory property counts and detail categories
             harness_block(end="SUCCESSFUL", summary=" ** 1 of 4 failed"),
             harness_block(
@@ -523,26 +554,269 @@ class EvidenceControls(unittest.TestCase):
                 self.assertEqual(payload["executed_mutations"], expected_executed)
                 self.assertTrue(payload["errors"])
 
-        # Worker subprocess or parser exception preserves baseline evidence.
-        for side_eff in (
-            lambda w, a, t, extra_env=None, exact=False: (
-                (0, baseline_out) if extra_env is None else (_ for _ in ()).throw(OSError("disk full"))
-            ),
-            lambda w, a, t, extra_env=None, exact=False: (
-                (0, baseline_out)
-                if extra_env is None
-                else (
-                    1,
-                    "Checking harness ebpf::proofs::helper_calls_are_safe::map_update...\n"
-                    f" ** {'9' * 5000} of {'9' * 5000} failed\n",
+        # Mandatory cover enforcement in proof and mutation workflows (missing, unsatisfied, satisfied, exempt).
+        no_cover_mut = session_output(
+            [
+                harness_block(
+                    name="ebpf::proofs::helper_calls_are_safe::map_update",
+                    end="FAILED",
+                    failed_checks=("assertion failed",),
+                    summary=" ** 1 of 4 failed",
+                    cover=None,
                 )
+            ],
+            passed=0,
+            failed=1,
+            total=1,
+            failed_for=("ebpf::proofs::helper_calls_are_safe::map_update",),
+        )
+        unsat_cover_mut = session_output(
+            [
+                harness_block(
+                    name="ebpf::proofs::helper_calls_are_safe::map_update",
+                    end="FAILED",
+                    failed_checks=("assertion failed",),
+                    summary=" ** 1 of 4 failed",
+                    cover=" ** 0 of 1 cover properties satisfied (1 unreachable)",
+                )
+            ],
+            passed=0,
+            failed=1,
+            total=1,
+            failed_for=("ebpf::proofs::helper_calls_are_safe::map_update",),
+        )
+        undet_cover_mut = session_output(
+            [
+                harness_block(
+                    name="ebpf::proofs::helper_calls_are_safe::map_update",
+                    end="FAILED",
+                    failed_checks=("assertion failed",),
+                    summary=" ** 1 of 4 failed",
+                    cover=" ** 0 of 1 cover properties satisfied (1 undetermined)",
+                )
+            ],
+            passed=0,
+            failed=1,
+            total=1,
+            failed_for=("ebpf::proofs::helper_calls_are_safe::map_update",),
+        )
+        for label, mtext in (
+            ("missing_cover", no_cover_mut),
+            ("unsatisfied_without_exemption", unsat_cover_mut),
+            ("undetermined_cover", undet_cover_mut),
+        ):
+            with self.subTest(cover_case=label):
+                with patch.object(
+                    runner,
+                    "kani",
+                    side_effect=lambda w, a, t, extra_env=None, exact=False, tx=mtext: (
+                        (0, baseline_out) if extra_env is None else (1, tx)
+                    ),
+                ):
+                    ok, payload = runner.mutate(contract, args)
+                self.assertFalse(ok)
+                self.assertNotEqual(payload["mutations"]["update bug"], "caught")
+
+        exempt_contract = json.loads(json.dumps(contract))
+        exempt_contract["mutations"][0]["allow_unsatisfied_cover"] = True
+        with patch.object(
+            runner,
+            "kani",
+            side_effect=lambda w, a, t, extra_env=None, exact=False: (
+                (0, baseline_out) if extra_env is None else (1, unsat_cover_mut)
             ),
         ):
-            with patch.object(runner, "kani", side_effect=side_eff):
-                ok, payload = runner.mutate(contract, args)
-            self.assertFalse(ok)
-            self.assertEqual(payload["baseline"]["status"], "passed")
-            self.assertTrue(payload["errors"])
+            ok, payload = runner.mutate(exempt_contract, args)
+        self.assertTrue(ok)
+        self.assertEqual(payload["mutations"]["update bug"], "caught")
+        for label, mtext in (("exempt_missing", no_cover_mut), ("exempt_undetermined", undet_cover_mut)):
+            with self.subTest(cover_case=label):
+                with patch.object(
+                    runner,
+                    "kani",
+                    side_effect=lambda w, a, t, extra_env=None, exact=False, tx=mtext: (
+                        (0, baseline_out) if extra_env is None else (1, tx)
+                    ),
+                ):
+                    ok, _ = runner.mutate(exempt_contract, args)
+                self.assertFalse(ok)
+
+        # Premature failed-harness summary and infra diagnostics in mutation mode must NEVER count as caught.
+        premature_mut = (
+            "Checking harness ebpf::proofs::helper_calls_are_safe::map_update...\n"
+            "Verification failed for - ebpf::proofs::helper_calls_are_safe::map_update\n"
+            " ** 1 of 4 failed\n"
+            " ** 1 of 1 cover properties satisfied\n"
+            "Failed Checks: assertion failed\n"
+            "VERIFICATION:- FAILED\n"
+            "Verification Time: 0.1s\n"
+            "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n"
+        )
+        premature_interleaved = (
+            "Thread 1: Checking harness ebpf::proofs::helper_calls_are_safe::map_update...\n"
+            "Thread 2: Verification failed for - ebpf::proofs::helper_calls_are_safe::map_update\n"
+            "Thread 1:  ** 1 of 4 failed\n"
+            "Thread 1:  ** 1 of 1 cover properties satisfied\n"
+            "Thread 1: Failed Checks: assertion failed\n"
+            "Thread 1: VERIFICATION:- FAILED\n"
+            "Thread 1: Verification Time: 0.1s\n"
+            "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n"
+        )
+        for bad_mut_case, bad_mut_text in (
+            ("premature_failed_for", premature_mut),
+            ("premature_interleaved", premature_interleaved),
+            (
+                "failed_check_timeout",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("CBMC timed out. You may want to rerun your proof with a larger timeout",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "failed_check_oom",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("CBMC appears to have run out of memory.",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "failed_check_rustc_code",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("error[E0308]: mismatched types",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "standalone_rustc_code",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("assertion failed",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                            extra_lines=("error[E0308]: mismatched types",),
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+        ):
+            with self.subTest(bad_mut_case=bad_mut_case):
+                with patch.object(
+                    runner,
+                    "kani",
+                    side_effect=lambda w, a, t, extra_env=None, exact=False, tx=bad_mut_text: (
+                        (0, baseline_out) if extra_env is None else (1, tx)
+                    ),
+                ):
+                    ok, payload = runner.mutate(contract, args)
+                self.assertFalse(ok)
+                self.assertNotEqual(payload["mutations"]["update bug"], "caught")
+
+        # Bounded numeric parsing rejects huge integers cleanly as tool error without raising.
+        huge_int_out = (
+            "Checking harness ebpf::proofs::helper_calls_are_safe::map_update...\n"
+            f" ** {'9' * 5000} of {'9' * 5000} failed\n"
+            " ** 1 of 1 cover properties satisfied\n"
+            "Failed Checks: assertion failed\n"
+            "VERIFICATION:- FAILED\n"
+            "Verification Time: 0.1s\n"
+            "Verification failed for - ebpf::proofs::helper_calls_are_safe::map_update\n"
+            "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n"
+        )
+        with patch.object(
+            runner,
+            "kani",
+            side_effect=lambda w, a, t, extra_env=None, exact=False: (
+                (0, baseline_out) if extra_env is None else (1, huge_int_out)
+            ),
+        ):
+            ok, payload = runner.mutate(contract, args)
+        self.assertFalse(ok)
+        self.assertEqual(payload["mutations"]["update bug"], "missed (tool error)")
+
+        # Worker subprocess exception preserves baseline evidence.
+        with patch.object(
+            runner,
+            "kani",
+            side_effect=lambda w, a, t, extra_env=None, exact=False: (
+                (0, baseline_out) if extra_env is None else (_ for _ in ()).throw(OSError("disk full"))
+            ),
+        ):
+            ok, payload = runner.mutate(contract, args)
+        self.assertFalse(ok)
+        self.assertEqual(payload["baseline"]["status"], "passed")
+        self.assertEqual(payload["attempted_mutations"], 1)
+        self.assertEqual(payload["executed_mutations"], 0)
+        self.assertIsNone(payload["mutation_details"]["update bug"]["exit_code"])
+
+        # Genuine post-subprocess parse_session() exception with 2 workers preserves sibling, exit_code, and attempted count.
+        two_contract = json.loads(json.dumps(contract))
+        two_contract["mutations"].append(
+            {
+                "bug": "update bug 2",
+                "file": "kernel_core/ebpf.rs",
+                "from": "old2",
+                "to": "new2",
+                "caught_by": "ebpf::helper_calls_are_safe::map_update",
+            }
+        )
+        two_args = argparse.Namespace(**vars(args))
+        two_args.jobs = 2
+        real_parse_session = runner.parse_session
+
+        def flaky_parse_session(output, **kwargs):
+            if "TRIGGER_PARSE_BOOM" in output:
+                raise ValueError("parse")
+            return real_parse_session(output, **kwargs)
+
+        def two_kani(wanted, _args, target, extra_env=None, exact=False):
+            if extra_env is None:
+                return (0, baseline_out)
+            if extra_env.get("KANI_MUTATION_FROM") == "old":
+                return (1, "TRIGGER_PARSE_BOOM\n")
+            return (1, mut_out)
+
+        with patch.object(runner, "kani", side_effect=two_kani), patch.object(
+            runner, "parse_session", side_effect=flaky_parse_session
+        ):
+            ok, payload = runner.mutate(two_contract, two_args)
+        self.assertFalse(ok)
+        self.assertEqual(payload["baseline"]["status"], "passed")
+        self.assertEqual(payload["selected_mutations"], 2)
+        self.assertEqual(payload["attempted_mutations"], 2)
+        self.assertEqual(payload["executed_mutations"], 1)
+        self.assertEqual(payload["mutations"]["update bug"], "missed (worker error)")
+        self.assertEqual(payload["mutations"]["update bug 2"], "caught")
+        self.assertEqual(payload["mutation_details"]["update bug"]["exit_code"], 1)
+        self.assertFalse(payload["mutation_details"]["update bug"]["harness_executed"])
+        self.assertIn("ValueError: parse", payload["mutation_details"]["update bug"]["errors"])
 
         # Duplicate mutation descriptions rejected before running Kani.
         dup_contract = json.loads(json.dumps(contract))
@@ -572,8 +846,14 @@ class EvidenceControls(unittest.TestCase):
                 "#[kani :: proof] fn spaced_inline_rule() {}\n"
                 "macro_rules! emit_lit { () => { #[kani::proof] fn macro_lit_rule() {} } }\n"
                 "emit_lit!();\n"
+                "macro_rules! emit_brace { () => { #[kani::proof] fn macro_brace_rule() {} } }\n"
+                "emit_brace! {}\n"
+                "macro_rules! emit_bracket { () => { #[kani::proof] fn macro_bracket_rule() {} } }\n"
+                "emit_bracket![];\n"
                 "macro_rules! emit_param { ($name:ident) => { #[kani::proof] fn $name() {} } }\n"
-                "emit_param!(macro_param_rule);\n"
+                "emit_param!(macro_param_paren);\n"
+                "emit_param! { macro_param_brace }\n"
+                "emit_param![macro_param_bracket];\n"
                 "#[kani::proof]\n"
                 "fn declared_rule() {}\n"
                 "mod split_rule {\n"
@@ -592,7 +872,11 @@ class EvidenceControls(unittest.TestCase):
                     "cap::blank_line_rule",
                     "cap::spaced_inline_rule",
                     "cap::macro_lit_rule",
-                    "cap::macro_param_rule",
+                    "cap::macro_brace_rule",
+                    "cap::macro_bracket_rule",
+                    "cap::macro_param_paren",
+                    "cap::macro_param_brace",
+                    "cap::macro_param_bracket",
                     "newmod::hidden_rule",
                 },
             )
@@ -643,6 +927,19 @@ class EvidenceControls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "report.json"
             target_dir = Path(tmp) / "target"
+            # Invalid CLI arguments with an unambiguous --output must overwrite any stale passed report.
+            for cli_err_args in (
+                ["--output", str(out_path), "--jobs", "0"],
+                ["--output", str(out_path), "--rule", "", "--rule", "cap"],
+            ):
+                out_path.write_text('{"status": "passed"}\n')
+                with self.subTest(cli_err_args=cli_err_args), self.assertRaises(SystemExit) as ctx:
+                    runner.main(cli_err_args)
+                self.assertEqual(ctx.exception.code, 2)
+                report = json.loads(out_path.read_text())
+                self.assertEqual(report["status"], "failed")
+                self.assertTrue(report["errors"])
+
             out_path.write_text('{"status": "passed"}\n')
             bad_ver = subprocess.CompletedProcess(
                 ["cargo", "kani", "--version"], 0, "Kani Rust Verifier 0.68.0-dev (cargo plugin)\n", ""

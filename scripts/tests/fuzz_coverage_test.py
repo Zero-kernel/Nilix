@@ -94,7 +94,12 @@ class FuzzCoverageTests(unittest.TestCase):
                     ("cfg_test", f"#[cfg(test)]\n{original_line}" if (original_line := next(l for l in original.splitlines() if call in l)) else ""),
                     ("cfg_any", f"#[cfg(any())]\n{original_line}"),
                     ("unused_fn", f"fn _unused(data: &[u8]) {{ {original_line.strip()} }}"),
-                    ("stringify", f'let _ = stringify!({original_line.strip()});'),
+                    ("attributed_unused_fn", f"#[allow(dead_code)]\nfn helper(data: &[u8]) {{\n    {original_line.strip()}\n}}"),
+                    ("if_false", f"if false {{\n    {original_line.strip()}\n}}"),
+                    ("unused_closure", f"let _unused = || {original_line.strip().rstrip(';')};"),
+                    ("stringify_paren", f"let _ = stringify!({original_line.strip()});"),
+                    ("stringify_brace", f"let _ = stringify! {{\n    {original_line.strip()}\n}};"),
+                    ("early_return", f"return;\n{original_line}"),
                     ("byte_quote_desync", f'let _ = b\'"\'; let _ = "{original_line.strip()}";'),
                 ):
                     mutated_src = "\n".join(
@@ -104,6 +109,20 @@ class FuzzCoverageTests(unittest.TestCase):
                     target_file.write_text(mutated_src)
                     with self.subTest(mode=mode, call=call), self.assertRaises(ValueError):
                         validate_contract(temp_root, self.contract)
+
+            # Simultaneous removal from BOTH target source and coverage.json must still be rejected.
+            stripped_heap = "\n".join(
+                line for line in original.splitlines() if "heap_owner_sequence" not in line
+            ) + "\n"
+            target_file.write_text(stripped_heap)
+            dropped_oracle = copy.deepcopy(self.contract)
+            dropped_oracle["targets"]["fuzz_ipc_message"]["oracle"] = ["real:pipe_sequence"]
+            with self.assertRaises(ValueError):
+                validate_contract(temp_root, dropped_oracle)
+            dropped_both = copy.deepcopy(dropped_oracle)
+            dropped_both["targets"]["fuzz_ipc_message"]["regressions"] = ["stateful::tests::pipe_state_machine"]
+            with self.assertRaises(ValueError):
+                validate_contract(temp_root, dropped_both)
 
         for bad_oracle in (
             ["real:pipe_sequence", "real:pipe_sequence"],

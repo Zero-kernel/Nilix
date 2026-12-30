@@ -156,72 +156,88 @@ def load_json_strict(text):
     return json.loads(text, object_pairs_hook=reject_duplicates)
 
 
-def parse_adapter_markers(output):
-    # Scan every reserved QEMU-FUZZ-* line so truncated/unknown markers cannot slip by.
-    reserved = list(re.finditer(r"^QEMU-FUZZ-\S*.*$", output, re.M))
-    smoke_matches = []
-    parsed = {}
-    last_marker_end = -1
-    for match in reserved:
+def parse_adapter_stream(output):
+    """Parse launches, per-seed markers, and final completion as one ordered event stream.
+
+    The sequential executor must emit each seed's `NILIX_SYZ_QEMU_STARTED`
+    immediately before its corresponding `QEMU-FUZZ-{SEED,WORKFLOW,ZERO-SMOKE}`
+    marker in EXPECTED_SEEDS order, followed by a single `QEMU-FUZZ-SMOKE PASS`.
+    """
+    stream_re = re.compile(r"^(?:NILIX_SYZ_QEMU_STARTED\b.*|QEMU-FUZZ-\S*.*)$", re.M)
+    launched = []
+    adapter_occupancy = {}
+    pair_index = 0
+    awaiting_marker = False
+    smoke_seen = False
+
+    for match in stream_re.finditer(output):
         line = match.group(0)
+        if smoke_seen:
+            raise RuntimeError(f"unexpected adapter event after completion: {line}")
+
+        if line.startswith("NILIX_SYZ_QEMU_STARTED"):
+            launch_match = re.fullmatch(r"NILIX_SYZ_QEMU_STARTED pid=([1-9][0-9]*) artifacts=(.+)", line)
+            if not launch_match:
+                raise RuntimeError(f"malformed QEMU launch record: {line}")
+            if awaiting_marker or pair_index >= len(EXPECTED_SEEDS):
+                raise RuntimeError(f"unexpected or out-of-order QEMU launch record: {line}")
+            launched.append(launch_match.groups())
+            awaiting_marker = True
+            continue
+
         if line.startswith("QEMU-FUZZ-SMOKE"):
             if line != f"QEMU-FUZZ-SMOKE PASS seeds={len(EXPECTED_SEEDS)}":
                 raise RuntimeError(f"malformed or conflicting adapter completion: {line}")
-            smoke_matches.append(match)
+            if awaiting_marker or pair_index != len(EXPECTED_SEEDS):
+                raise RuntimeError("adapter completion preceded seed launches or markers")
+            smoke_seen = True
             continue
+
         parsed_match = re.fullmatch(
             rf"QEMU-FUZZ-(SEED|WORKFLOW|ZERO-SMOKE) PASS name=([A-Za-z0-9_]+) occupied=({CANONICAL_UINT})",
             line,
         )
         if not parsed_match:
             raise RuntimeError(f"malformed or unknown adapter marker: {line}")
+        if not awaiting_marker or pair_index >= len(EXPECTED_SEEDS):
+            raise RuntimeError(f"seed marker without preceding launch: {line}")
         kind, name, occupied_text = parsed_match.groups()
+        expected_name, expected_kind = EXPECTED_SEEDS[pair_index]
+        if name != expected_name or kind != expected_kind:
+            raise RuntimeError(
+                f"out-of-order or mismatched adapter marker: got {kind}/{name}, "
+                f"expected {expected_kind}/{expected_name}"
+            )
         occupied = int(occupied_text)
         if occupied > MAX_KCOV_SLOTS:
             raise RuntimeError(
                 f"adapter occupancy {occupied} exceeds KCOV bitmap capacity {MAX_KCOV_SLOTS} for {name}"
             )
-        if name in parsed:
-            raise RuntimeError(f"duplicate adapter coverage marker for {name}")
-        parsed[name] = (kind, occupied)
-        last_marker_end = match.end()
-
-    if len(smoke_matches) != 1:
-        raise RuntimeError("missing or duplicate adapter completion")
-    if smoke_matches[0].start() < last_marker_end:
-        raise RuntimeError("adapter completion preceded seed coverage markers")
-
-    expected_map = dict(EXPECTED_SEEDS)
-    if set(parsed) != set(expected_map):
-        raise RuntimeError("adapter coverage markers do not match the expected four seeds")
-    for name, expected_kind in expected_map.items():
-        kind, occupied = parsed[name]
-        if kind != expected_kind:
-            raise RuntimeError(f"unexpected marker kind for {name}: {kind}")
         if expected_kind == "SEED" and occupied <= 0:
             raise RuntimeError(f"missing nonempty authenticated coverage for {name}")
         if expected_kind == "ZERO-SMOKE" and occupied != 0:
             raise RuntimeError(f"expected zero authenticated coverage for {name}")
-    return {name: occupied for name, (_, occupied) in parsed.items()}
+        adapter_occupancy[name] = occupied
+        awaiting_marker = False
+        pair_index += 1
+
+    if not smoke_seen or awaiting_marker or pair_index != len(EXPECTED_SEEDS):
+        raise RuntimeError("missing or incomplete sequential adapter launch/marker/completion stream")
+    return launched, adapter_occupancy
 
 
 def check_guest_evidence(artifact_root, output, reference=None):
     reference = linux_reference() if reference is None else reference
     runs = sorted(artifact_root.glob("nilix-syz-v2-*"))
-    launch_lines = re.findall(r"^NILIX_SYZ_QEMU_STARTED\b.*$", output, re.M)
-    launched = []
-    for line in launch_lines:
-        match = re.fullmatch(r"NILIX_SYZ_QEMU_STARTED pid=([1-9][0-9]*) artifacts=(.+)", line)
-        if not match:
-            raise RuntimeError(f"malformed QEMU launch record: {line}")
-        launched.append(match.groups())
+    launched, adapter_occupancy = parse_adapter_stream(output)
     if len(runs) != 4 or len(launched) != 4:
         raise RuntimeError("expected exactly four real QEMU launches and retained runs")
     if {Path(path).resolve() for _, path in launched} != {run.resolve() for run in runs}:
         raise RuntimeError("process launch records do not match the retained runs")
-    adapter_occupancy = parse_adapter_markers(output)
     # The adapter launches getpid, uname, getcwd_recovery, then sched_yield.
     # Do not associate semantic expectations with lexicographic tempdir order.
+    seen_runs = set()
+    prev_seq = None
     for index, (_, run_path) in enumerate(launched):
         run = Path(run_path)
         name, expected_kind = EXPECTED_SEEDS[index]
@@ -266,6 +282,13 @@ def check_guest_evidence(artifact_root, output, reference=None):
             val = receipt.get(field)
             if not isinstance(val, str) or not re.fullmatch(rf"[0-9a-f]{{{hex_len}}}", val):
                 raise RuntimeError(f"semantic receipt invalid {field}: {run}")
+        seq_val = int(receipt["sequence"], 16)
+        if prev_seq is not None and seq_val <= prev_seq:
+            raise RuntimeError(f"non-increasing sequence number across runs: {receipt['sequence']}")
+        prev_seq = seq_val
+        if receipt["run"] in seen_runs:
+            raise RuntimeError(f"duplicate run identity across runs: {receipt['run']}")
+        seen_runs.add(receipt["run"])
         identity = f"seq={receipt['sequence']} run={receipt['run']} program={receipt['program']}"
         if identity != begin_matches[0].group(1):
             raise RuntimeError(f"semantic receipt identity mismatch: {run}")
@@ -361,7 +384,17 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
             raise RuntimeError(f"adapter timed out after {timeout_seconds}s")
 
 
-def main():
+def _positive_timeout(value):
+    try:
+        parsed = int(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"invalid positive integer timeout: {value!r}") from err
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("--timeout must be positive")
+    return parsed
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--artifacts", type=Path)
@@ -369,11 +402,22 @@ def main():
     parser.add_argument("--revision")
     parser.add_argument(
         "--timeout",
-        type=int,
-        default=int(os.environ.get("QEMU_FUZZ_ADAPTER_TIMEOUT", "3900")),
+        type=_positive_timeout,
+        default=None,
         help="outer adapter deadline in seconds across all four guests",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.timeout is None:
+        raw_env = os.environ.get("QEMU_FUZZ_ADAPTER_TIMEOUT", "3900")
+        try:
+            args.timeout = _positive_timeout(raw_env)
+        except argparse.ArgumentTypeError as err:
+            parser.error(f"invalid QEMU_FUZZ_ADAPTER_TIMEOUT: {err}")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     root = Path(__file__).resolve().parents[3]
     artifact_root = (args.artifacts or root / "target/qemu-fuzz-smoke").resolve()
     artifact_root.mkdir(parents=True, exist_ok=True)

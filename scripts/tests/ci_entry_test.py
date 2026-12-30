@@ -151,7 +151,11 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
                 self.assertIn('--timeout', exec_cmd)
                 exec_timeout = int(exec_cmd[exec_cmd.index('--timeout') + 1])
                 workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml').read_text()
+                self.assertIn('timeout-minutes: ${{ matrix.gate.timeout }}', workflow)
                 self.assertIn('{group: qemu-fuzz, timeout: 110}', workflow)
+                # Four sequential guests (900s each) + 300s adapter/disk overhead minimum,
+                # while keeping kcov (2 attempts) + executor + 900s build/upload within 110m.
+                self.assertGreaterEqual(exec_timeout, 4 * 900 + 300)
                 self.assertLessEqual(2 * kcov_timeout + exec_timeout + 900, 110 * 60)
 
     def test_failed_proof_fails_the_group_but_still_checks_planted_bugs(self):

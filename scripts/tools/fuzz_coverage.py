@@ -109,46 +109,52 @@ def strip_rust_comments_and_strings(source):
     return "".join(out)
 
 
-def _extract_active_fuzz_target_statements(code_text):
-    """Extract executable top-level statements inside `fuzz_target!(|...| { ... })`.
-
-    Rejects `#[cfg(...)]` attributes, nested `fn`/`mod` definitions, and macro
-    invocations (like `stringify!(...)`) when checking oracle invocations.
-    """
-    matches = list(re.finditer(r"\bfuzz_target!\s*\(\s*\|[^|]*\|\s*\{", code_text))
-    if len(matches) != 1:
-        raise ValueError("fuzz target must contain exactly one fuzz_target!(|...| { ... }) block")
-    start = matches[0].end()
+def _scan_balanced(text, open_pos):
+    """Scan balanced (), {}, or [] starting at open_pos; return end_pos_exclusive or None."""
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    open_ch = text[open_pos]
+    close_ch = pairs[open_ch]
     depth = 1
-    pos = start
-    while pos < len(code_text) and depth > 0:
-        if code_text[pos] == "{":
+    pos = open_pos + 1
+    while pos < len(text) and depth > 0:
+        if text[pos] == open_ch:
             depth += 1
-        elif code_text[pos] == "}":
+        elif text[pos] == close_ch:
             depth -= 1
         pos += 1
-    if depth != 0:
-        raise ValueError("unbalanced braces in fuzz_target! block")
-    body = code_text[start:pos - 1]
+    return pos if depth == 0 else None
 
-    # Split top-level statements (at brace/paren/bracket depth 0) inside the closure.
+
+def _split_top_level_statements(body):
+    """Split a Rust block body into top-level statements/items at delimiter depth 0."""
     statements = []
     buf = []
     b_depth = p_depth = k_depth = 0
     for ch in body:
         if ch == "{":
             b_depth += 1
+            buf.append(ch)
         elif ch == "}":
             b_depth = max(0, b_depth - 1)
+            buf.append(ch)
+            if b_depth == 0 and p_depth == 0 and k_depth == 0:
+                stmt = "".join(buf).strip()
+                if stmt:
+                    statements.append(stmt)
+                buf = []
         elif ch == "(":
             p_depth += 1
+            buf.append(ch)
         elif ch == ")":
             p_depth = max(0, p_depth - 1)
+            buf.append(ch)
         elif ch == "[":
             k_depth += 1
+            buf.append(ch)
         elif ch == "]":
             k_depth = max(0, k_depth - 1)
-        if ch == ";" and b_depth == 0 and p_depth == 0 and k_depth == 0:
+            buf.append(ch)
+        elif ch == ";" and b_depth == 0 and p_depth == 0 and k_depth == 0:
             stmt = "".join(buf).strip()
             if stmt:
                 statements.append(stmt)
@@ -158,20 +164,95 @@ def _extract_active_fuzz_target_statements(code_text):
     tail = "".join(buf).strip()
     if tail:
         statements.append(tail)
+    return statements
 
-    executable = []
-    for stmt in statements:
-        # Never credit conditionally compiled statements, local fn/mod defs, or macro calls.
-        if re.search(r"#\s*\[\s*cfg\b", stmt):
+
+def _strip_leading_attrs(stmt):
+    """Strip leading #[...] attributes from a statement; return (core_stmt, has_cfg)."""
+    has_cfg = False
+    pos = 0
+    n = len(stmt)
+    while True:
+        while pos < n and stmt[pos].isspace():
+            pos += 1
+        if pos + 1 < n and stmt[pos] == "#" and stmt[pos + 1] == "[":
+            end = _scan_balanced(stmt, pos + 1)
+            if end is None:
+                return "", True
+            attr_body = stmt[pos + 2:end - 1].lstrip()
+            if re.match(r"^(?:cfg|cfg_attr)\b", attr_body):
+                has_cfg = True
+            pos = end
             continue
-        if re.match(r"^(?:pub(?:\([^)]*\))?\s+)?(?:fn|mod)\b", stmt):
+        break
+    return stmt[pos:].strip(), has_cfg
+
+
+DIRECT_ORACLE_CALL_RE = re.compile(
+    r"^(?:let\s+(?:mut\s+)?[A-Za-z_]\w*(?:\s*:\s*[^=]+)?\s*=\s*)?"
+    r"(?:(?:crate|nilix_fuzz)\s*::\s*)?stateful\s*::\s*([A-Za-z_]\w*)\s*\("
+)
+
+
+def _extract_direct_oracle_calls(code_text):
+    """Return the set of `stateful::<oracle>(...)` names invoked unconditionally at top level.
+
+    Enforces a strict callback structure inside `fuzz_target!(|...| { ... })`:
+    only direct, unconditional top-level call statements before any top-level
+    `return` count as active oracle invocations. Rejects `#[cfg(...)]`,
+    `if false { ... }`, unused closures, attributed/local `fn`/`mod`, and
+    macro invocations (`stringify! { ... }`, `stringify!(...)`, etc.).
+    """
+    matches = list(re.finditer(r"\bfuzz_target!\s*\(\s*\|[^|]*\|\s*\{", code_text))
+    if len(matches) != 1:
+        raise ValueError("fuzz target must contain exactly one fuzz_target!(|...| { ... }) block")
+    end_brace = _scan_balanced(code_text, matches[0].end() - 1)
+    if end_brace is None:
+        raise ValueError("unbalanced braces in fuzz_target! block")
+    body = code_text[matches[0].end():end_brace - 1]
+
+    called = set()
+    for stmt in _split_top_level_statements(body):
+        core, has_cfg = _strip_leading_attrs(stmt)
+        if has_cfg or not core:
             continue
-        if re.match(r"^[A-Za-z_]\w*\s*!", stmt):
+        # Stop at any unconditional top-level return; later statements are dead code.
+        if re.match(r"^return\b", core):
+            break
+        match = DIRECT_ORACLE_CALL_RE.match(core)
+        if not match:
             continue
-        # Strip any nested macro invocations like `stringify!(...)` inside an expression.
-        cleaned_stmt = re.sub(r"\b[A-Za-z_]\w*\s*!\s*\([^)]*\)", " ", stmt)
-        executable.append(cleaned_stmt)
-    return "\n".join(executable)
+        open_paren = match.end() - 1
+        close_end = _scan_balanced(core, open_paren)
+        if close_end == len(core):
+            called.add(match.group(1))
+    return called
+
+
+MANDATORY_PRODUCTION_ORACLES = {
+    "fuzz_cgroup_ops": {"real:cgroup_sequence"},
+    "fuzz_futex_ops": {"real:futex_word"},
+    "fuzz_ipc_message": {"real:pipe_sequence", "real:heap_owner_sequence"},
+    "fuzz_scheduler": {"real:scheduler_sequence"},
+    "fuzz_signal_delivery": {"real:signal_sequence"},
+    "fuzz_syscall": {"real:syscall_address"},
+}
+
+MANDATORY_REQUIRED_TESTS = {
+    "properties::tests::path_properties_regression",
+    "properties::tests::physical_range_properties_regression",
+    "stateful::tests::cgroup_hierarchy_rejection_rolls_back",
+    "stateful::tests::cgroup_state_machine",
+    "stateful::tests::concurrent_pid_admission_never_exceeds_limit",
+    "stateful::tests::failed_heap_growth_preserves_owner_ledger",
+    "stateful::tests::futex_arithmetic_differential",
+    "stateful::tests::heap_owner_state_machine",
+    "stateful::tests::hostile_signal_context_properties",
+    "stateful::tests::pipe_state_machine",
+    "stateful::tests::scheduler_state_machine",
+    "stateful::tests::signal_state_machine",
+    "stateful::tests::syscall_address_differential",
+}
 
 
 def validate_contract(root, contract):
@@ -190,6 +271,7 @@ def validate_contract(root, contract):
     if len(scheduled) != len(set(scheduled)) or set(scheduled) != expected:
         raise ValueError("scheduled campaigns drifted from coverage contract")
     required = set(contract["additional_required_tests"])
+    declared_component_oracles = {}
     for name, entry in targets.items():
         source = root / entry["source"]
         if source != root / "fuzz/fuzz_targets" / (name + ".rs") or not source.is_file():
@@ -211,18 +293,34 @@ def validate_contract(root, contract):
                 raise ValueError("component target oracle entries must be non-empty strings")
             if len(oracles) != len(set(oracles)) or not entry["regressions"]:
                 raise ValueError("component target is disconnected from its regression oracle")
-            active_code = _extract_active_fuzz_target_statements(code_text)
+            direct_calls = _extract_direct_oracle_calls(code_text)
             for raw_oracle in oracles:
                 if not raw_oracle.startswith("real:"):
                     raise ValueError("component target oracle must start with real:")
                 oracle = raw_oracle.removeprefix("real:")
                 if not re.fullmatch(r"[A-Za-z_]\w*", oracle):
                     raise ValueError(f"invalid oracle identifier: {oracle!r}")
-                if not re.search(rf"\bstateful::{re.escape(oracle)}\s*\(", active_code):
+                if oracle not in direct_calls:
                     raise ValueError("component target is disconnected from its regression oracle")
+            declared_component_oracles[name] = set(oracles)
         required.update(entry["regressions"])
+    for target_name, mandatory_oracles in MANDATORY_PRODUCTION_ORACLES.items():
+        entry = targets.get(target_name)
+        if (
+            not entry
+            or not entry.get("campaign")
+            or entry.get("level") != "production-component"
+            or not mandatory_oracles <= declared_component_oracles.get(target_name, set())
+        ):
+            raise ValueError(
+                f"mandatory production target/oracle contract drifted for {target_name}: "
+                f"expected {sorted(mandatory_oracles)}"
+            )
     if not required or any(name.startswith("mock_kernel::") for name in required):
         raise ValueError("required tests must exercise production oracles")
+    missing_mandatory = MANDATORY_REQUIRED_TESTS - required
+    if missing_mandatory:
+        raise ValueError(f"mandatory regression tests missing from contract: {sorted(missing_mandatory)}")
     return required
 
 

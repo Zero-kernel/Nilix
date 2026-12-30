@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Synthetic evidence fixtures; these tests do not execute a guest."""
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.gates.qemu.qemu_fuzz_smoke import (
     check_guest_evidence,
+    parse_args,
     run_adapter,
     sha256,
     source_identity,
@@ -24,14 +27,16 @@ class GuestEvidenceTests(unittest.TestCase):
         for index, (name, slots) in enumerate((("getpid", 1), ("uname", 1), ("getcwd_recovery", 0), ("sched_yield", 0))):
             run = self.root / f"nilix-syz-v2-{index}"
             run.mkdir()
-            identity = f"seq={index:016x} run={'a' * 32} program={'b' * 64}"
+            run_id = f"{'a' * 31}{index:x}"
+            prog_id = f"{'b' * 63}{index:x}"
+            identity = f"seq={index:016x} run={run_id} program={prog_id}"
             (run / "serial.log").write_text(
                 f"NILIX_SYZ_V2_BEGIN {identity}\n"
                 f"NILIX_SYZ_V2_PASS {identity} slots={slots} tag={'c' * 64}\n"
                 "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
             )
             (run / "authenticated-returns.json").write_text(json.dumps({
-                "sequence": f"{index:016x}", "run": "a" * 32, "program": "b" * 64,
+                "sequence": f"{index:016x}", "run": run_id, "program": prog_id,
                 "returns": [42, 42] if index == 0 else ([-34, 2, -34, 2] if index == 2 else [0]),
             }))
             (run / "syz-result.host.bin").write_bytes(b"synthetic fixture")
@@ -162,15 +167,60 @@ class GuestEvidenceTests(unittest.TestCase):
             _os.kill(child_pid, 0)
 
     def test_rejects_malformed_markers_impossible_counts_ordering_and_receipt_shapes(self):
-        # Unknown/truncated adapter markers, malformed launch records, and out-of-order completion must fail.
+        # Unknown/truncated adapter markers, malformed launch records, and out-of-order streams must fail.
+        output_lines = self.output.splitlines(keepends=True)
+        launches_only = [l for l in output_lines if l.startswith("NILIX_SYZ_QEMU_STARTED")]
+        markers_only = [l for l in output_lines if l.startswith("QEMU-FUZZ-")]
+        swapped_markers = self.output.replace(
+            "QEMU-FUZZ-SEED PASS name=getpid occupied=1\n", "__TMP__"
+        ).replace(
+            "QEMU-FUZZ-SEED PASS name=uname occupied=1\n",
+            "QEMU-FUZZ-SEED PASS name=getpid occupied=1\n",
+        ).replace(
+            "__TMP__", "QEMU-FUZZ-SEED PASS name=uname occupied=1\n"
+        )
         for bad_output in (
             self.output + "QEMU-FUZZ-UNKNOWN PASS name=foo occupied=0\n",
             self.output + "QEMU-FUZZ-WORKFLO PASS name=getcwd_recovery occupied=0\n",
             self.output + "NILIX_SYZ_QEMU_STARTED pid=bad artifacts=/tmp/x\n",
             "QEMU-FUZZ-SMOKE PASS seeds=4\n" + self.output.replace("QEMU-FUZZ-SMOKE PASS seeds=4\n", ""),
+            "".join(markers_only) + "".join(launches_only),
+            swapped_markers,
         ):
             with self.subTest(bad_output=bad_output[:80]), self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, bad_output)
+
+        # Duplicate cross-run identities or non-increasing sequences must be rejected.
+        log1 = self.root / "nilix-syz-v2-1/serial.log"
+        orig1 = log1.read_text()
+        rcpt1 = self.root / "nilix-syz-v2-1/authenticated-returns.json"
+        orig_rcpt1 = rcpt1.read_text()
+        try:
+            # Duplicate run ID matching run 0
+            log1.write_text(orig1.replace(f"{'a' * 31}1", f"{'a' * 31}0"))
+            rcpt1.write_text(orig_rcpt1.replace(f"{'a' * 31}1", f"{'a' * 31}0"))
+            with self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, self.output)
+            # Non-increasing sequence matching run 0
+            log1.write_text(orig1.replace("seq=0000000000000001", "seq=0000000000000000"))
+            rcpt1.write_text(orig_rcpt1.replace("0000000000000001", "0000000000000000"))
+            with self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, self.output)
+        finally:
+            log1.write_text(orig1)
+            rcpt1.write_text(orig_rcpt1)
+
+        # Malformed QEMU_FUZZ_ADAPTER_TIMEOUT must not break --timeout override or --help,
+        # and must fail cleanly via argparse when --timeout is omitted.
+        with patch.dict(os.environ, {"QEMU_FUZZ_ADAPTER_TIMEOUT": "bad"}, clear=False):
+            parsed = parse_args(["--timeout", "3900"])
+            self.assertEqual(parsed.timeout, 3900)
+            with self.assertRaises(SystemExit) as help_ctx:
+                parse_args(["--timeout", "3900", "--help"])
+            self.assertEqual(help_ctx.exception.code, 0)
+            with self.assertRaises(SystemExit) as bad_ctx:
+                parse_args([])
+            self.assertEqual(bad_ctx.exception.code, 2)
 
         # Matching occupancy > 32768 (4 KiB bitmap cap) or zero-padded decimals must fail.
         wf_marker = "QEMU-FUZZ-WORKFLOW PASS name=getcwd_recovery occupied=0\n"
@@ -208,8 +258,8 @@ class GuestEvidenceTests(unittest.TestCase):
             log0.write_text(orig0 + "NILIX_SYZ_V2_PAS truncated\n")
             with self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, self.output)
-            log0.write_text(orig0.replace("a" * 32, "wrong"))
-            receipt_path.write_text(orig_receipt.replace("a" * 32, "wrong"))
+            log0.write_text(orig0.replace(f"{'a' * 31}0", "wrong"))
+            receipt_path.write_text(orig_receipt.replace(f"{'a' * 31}0", "wrong"))
             with self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, self.output)
         finally:
@@ -223,8 +273,8 @@ class GuestEvidenceTests(unittest.TestCase):
                 "null",
                 '"scalar"',
                 '{"returns": [42, 42]}',
-                f'{{"sequence": "{"0" * 16}", "run": "{"a" * 32}", "program": "{"b" * 64}", "returns": [0, 0], "returns": [42, 42]}}',
-                f'{{"sequence": "{"0" * 16}", "sequence": "{"0" * 16}", "run": "{"a" * 32}", "program": "{"b" * 64}", "returns": [42, 42]}}',
+                f'{{"sequence": "{"0" * 16}", "run": "{"a" * 31}0", "program": "{"b" * 63}0", "returns": [0, 0], "returns": [42, 42]}}',
+                f'{{"sequence": "{"0" * 16}", "sequence": "{"0" * 16}", "run": "{"a" * 31}0", "program": "{"b" * 63}0", "returns": [42, 42]}}',
             ):
                 receipt_path.write_text(bad_json)
                 with self.subTest(bad_json=bad_json[:80]), self.assertRaises(RuntimeError):

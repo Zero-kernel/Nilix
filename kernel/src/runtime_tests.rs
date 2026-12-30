@@ -491,47 +491,45 @@ impl RuntimeTest for HeapOwnerWorkflowTest {
         "Replay reserve/refuse/commit/abort/absorb/release with exact owner accounting"
     }
     fn run(&self) -> TestResult {
+        fn fallible_fail(args: core::fmt::Arguments<'_>) -> TestResult {
+            // Format into a bounded stack buffer first so diagnostics never
+            // trigger an infallible String allocation/reallocation under heap exhaustion.
+            struct StackBuf {
+                bytes: [u8; 384],
+                len: usize,
+            }
+            impl core::fmt::Write for StackBuf {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let avail = self.bytes.len().saturating_sub(self.len);
+                    let mut take = s.len().min(avail);
+                    while take > 0 && !s.is_char_boundary(take) {
+                        take -= 1;
+                    }
+                    self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+                    self.len += take;
+                    Ok(())
+                }
+            }
+            let mut buf = StackBuf {
+                bytes: [0u8; 384],
+                len: 0,
+            };
+            let _ = core::fmt::write(&mut buf, args);
+            let mut msg = String::new();
+            if msg.try_reserve_exact(buf.len).is_ok() {
+                if let Ok(text) = core::str::from_utf8(&buf.bytes[..buf.len]) {
+                    msg.push_str(text);
+                }
+            }
+            TestResult::Fail(msg)
+        }
+
         if !mm::heap_budgets_published() {
-            return TestResult::Fail(String::from("heap budget publication is required"));
+            return fallible_fail(format_args!("heap budget publication is required"));
         }
         match heap_workflow::run_regressions() {
             Ok(()) => TestResult::Pass,
-            Err(err) => {
-                // Format into a bounded stack buffer first so formatting never
-                // triggers an infallible String reallocation under heap exhaustion.
-                struct StackBuf {
-                    bytes: [u8; 384],
-                    len: usize,
-                }
-                impl core::fmt::Write for StackBuf {
-                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                        let avail = self.bytes.len().saturating_sub(self.len);
-                        let mut take = s.len().min(avail);
-                        while take > 0 && !s.is_char_boundary(take) {
-                            take -= 1;
-                        }
-                        self.bytes[self.len..self.len + take]
-                            .copy_from_slice(&s.as_bytes()[..take]);
-                        self.len += take;
-                        Ok(())
-                    }
-                }
-                let mut buf = StackBuf {
-                    bytes: [0u8; 384],
-                    len: 0,
-                };
-                let _ = core::fmt::write(
-                    &mut buf,
-                    format_args!("heap_owner_workflow failed: {:?}", err),
-                );
-                let mut msg = String::new();
-                if msg.try_reserve_exact(buf.len).is_ok() {
-                    if let Ok(text) = core::str::from_utf8(&buf.bytes[..buf.len]) {
-                        msg.push_str(text);
-                    }
-                }
-                TestResult::Fail(msg)
-            }
+            Err(err) => fallible_fail(format_args!("heap_owner_workflow failed: {:?}", err)),
         }
     }
 }

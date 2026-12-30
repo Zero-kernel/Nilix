@@ -16,7 +16,7 @@
         "stateful::tests::cgroup_state_machine"
       ],
       "oracle": "real:cgroup_sequence",
-      "scope": "pids admission, overflow and release; no hierarchy/migration"
+      "scope": "pids admission, limit and release (<=512 ops from 0 in scheduled campaign; hosted regression additionally covers u64 near-overflow boundaries); no hierarchy/migration"
     },
     "fuzz_elf_loader": {
       "source": "fuzz/fuzz_targets/fuzz_elf_loader.rs",

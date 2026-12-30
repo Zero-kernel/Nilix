@@ -343,6 +343,44 @@ mod tests {
                 ..
             })
         ));
+        // Bounded growth (< owner ceiling) must reject impossible owner-local limit errors,
+        // while still accepting shared/global limit refusal when accounting is preserved.
+        for impossible_owner_err in [
+            mm::heap_admission::HeapAdmissionError::OwnerLimit,
+            mm::heap_admission::HeapAdmissionError::OwnerClassLimit,
+        ] {
+            let rejected = heap_workflow::verify_resize_outcome(
+                0,
+                4,
+                64,
+                128,
+                Err(impossible_owner_err),
+                64,
+                64,
+                0,
+                1,
+                64,
+                &mut stats,
+            );
+            assert!(matches!(
+                rejected,
+                Err(heap_workflow::WorkflowError::UnexpectedRefusalKind { .. })
+            ));
+        }
+        let shared_refusal = heap_workflow::verify_resize_outcome(
+            0,
+            5,
+            64,
+            128,
+            Err(mm::heap_admission::HeapAdmissionError::GlobalLimit),
+            64,
+            64,
+            0,
+            0,
+            64,
+            &mut stats,
+        );
+        assert_eq!(shared_refusal, Ok(64));
         inputs(heap_owner_sequence);
     }
     #[test]
@@ -458,13 +496,17 @@ mod tests {
                 let a = leaf.id();
                 let b = sibling.id();
                 scope.spawn(move || {
+                    let mut completed = 0usize;
                     for _ in 0..256 {
-                        if cgroup::migrate_fd_charges(1, a, b).is_ok() {
-                            // Four independent units; leaf capacity guarantees
-                            // every successful outbound unit can return.
-                            cgroup::migrate_fd_charges(1, b, a).unwrap();
-                        }
+                        // Headroom (parent=64, sibling=64, leaf=8 with 4 owned units)
+                        // guarantees every outbound and return migration must succeed.
+                        cgroup::migrate_fd_charges(1, a, b)
+                            .expect("outbound FD charge migration must succeed");
+                        cgroup::migrate_fd_charges(1, b, a)
+                            .expect("return FD charge migration must succeed");
+                        completed += 1;
                     }
+                    assert_eq!(completed, 256);
                 });
             }
         });

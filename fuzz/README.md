@@ -97,12 +97,13 @@ exact libFuzzer input bytes. Candidate IDs deduplicate inputs, not root causes:
 different IDs can still refer to the same defect. Historical ID-only reports cannot
 recover their lost inputs.
 
-### 2. `fuzz_vfs_path` - VFS Path Operations
-Tests filesystem operations:
-- **Path traversal** attacks (../, multiple slashes)
-- **Rename operations** - R172-14/15 (self-deadlock, ancestor TOCTOU)
-- **rmdir/unlink type gates** - R172 FOLLOW-ON
-- **Special paths** (/proc, /sys, /dev)
+### 2. `fuzz_vfs_path` - VFS Path Normalization and Splitting
+Exercises the pure host-callable path helpers (`vfs::normalize_path` / `vfs::split_path`):
+- **Path traversal / root confinement** (`..`, redundant/repeated slashes)
+- **Normalization idempotence** and parent/basename splitting
+- **Special path strings** (`/proc`, `/sys`, `/dev`)
+
+This target does **not** execute inode/mount mutations (`rename`, `unlink`, `rmdir`) or filesystem race conditions.
 
 ### 3. `fuzz_signal_delivery`
 Production PendingSignals state transitions against an independent boolean-set reference.
@@ -131,7 +132,7 @@ Tests packet handling:
 - Buffer overflows
 
 ### 8. `fuzz_cgroup_ops`
-Production pids admission/release with limit and overflow invariants.
+Production pids admission/limit/release (starting from 0 and running up to 512 operations in scheduled campaigns; the hosted `cgroup_state_machine` regression additionally seeds near-`u64::MAX` starting counters to test overflow boundaries).
 
 ### 9. `fuzz_elf_loader` - ELF Loading
 Tests ELF file parsing:
@@ -176,10 +177,11 @@ make fuzz-qemu-campaign
 make fuzz-qemu-overnight
 ```
 
-### Run all fuzz targets (parallel)
+### Run the ten hosted fuzz targets (parallel)
 
 ```bash
 ./run_all_fuzz.sh
+# or: bash run_all_fuzz.sh
 ```
 
 ### Check coverage
@@ -245,7 +247,7 @@ are historical and do not imply whole-subsystem coverage:
 | signal_delivery | PendingSignals state machine, order, coalescing | signal frames, SROP, cross-CPU delivery |
 | ipc_message | PipeInner ring FIFO, peek, read commit/abort; owned-heap reserve/resize/commit/absorb/abort/close accounting | blocking/wakeup, descriptor lifetime |
 | scheduler | StealHint generations, conclusive/stale scans | context switches, memory-order exploration |
-| cgroup_ops | pids admission/release, overflow; threaded limit test in PR | hierarchy, migration, memory accounting |
+| cgroup_ops | pids admission/release (<=512 ops from 0 in campaign; near-overflow boundaries in hosted regression; threaded limit test in PR) | hierarchy, migration, memory accounting |
 | futex_ops | FUTEX_WAKE_OP signed decode, operation, comparison | wait queues, requeue and PI |
 | memory_ops | physical-range admission against u128 reference | mmap, page-table mutation, TLB |
 | vfs_path | normalization, root confinement, split, idempotence | inode/mount operations |
@@ -330,8 +332,8 @@ they do not establish full-kernel correctness.
 - High-priority for regression prevention
 
 ### fuzz_vfs_path
-- Tests path normalization and race conditions
-- Critical for security (path traversal attacks)
+- Tests path normalization, root confinement, and parent/basename splitting
+- Critical for security (path traversal attacks); does not exercise inode/mount mutations or filesystem races
 
 ### fuzz_signal_delivery
 - PendingSignals ordering/coalescing/removal only (see coverage limits above)
@@ -350,7 +352,6 @@ they do not establish full-kernel correctness.
 - Set `-rss_limit_mb=` to prevent memory exhaustion
 - Use `-max_len=` to limit input size
 - Enable AddressSanitizer: `RUSTFLAGS="-Zsanitizer=address"`
-- Enable UndefinedBehaviorSanitizer: `RUSTFLAGS="-Zsanitizer=undefined"`
 
 ## Debugging
 

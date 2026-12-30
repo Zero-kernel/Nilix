@@ -63,6 +63,10 @@ INFRA_AND_DIAGNOSTIC_PATTERNS = (
     "unsupported construct",
     "kani currently doesn't support",
     "cbmc failed",
+    "cbmc timed out",
+    "verification timed out",
+    "run out of memory",
+    "out of memory",
     "solver error",
     "internal error",
     "missing definition",
@@ -71,11 +75,13 @@ INFRA_AND_DIAGNOSTIC_PATTERNS = (
     "unsound",
     "reached unreachable code during symbolic execution",
     "panicked at",
-    "error:",
     "kani has detected",
     "status: error",
     "checkstatus::error",
 )
+# Match compiler/tool error diagnostics (`error:`, `error[E0308]:`) without
+# matching Rust enum/module paths like `HeapAdmissionError::LimitExceeded`.
+RUSTC_OR_TOOL_ERROR_RE = re.compile(r"(?:^|[\s(\[])error(?:\[e\d+\])?:(?!:)", re.IGNORECASE)
 
 
 class RunnerError(RuntimeError):
@@ -187,13 +193,15 @@ def _is_infra_or_diagnostic_error(text):
     lowered = text.strip().lower()
     if not lowered:
         return True
-    return any(marker in lowered for marker in INFRA_AND_DIAGNOSTIC_PATTERNS)
+    if any(marker in lowered for marker in INFRA_AND_DIAGNOSTIC_PATTERNS):
+        return True
+    return bool(RUSTC_OR_TOOL_ERROR_RE.search(text))
 
 
 def _looks_like_malformed_protocol_line(line):
-    """Catch near-protocol lines like `VERIFICATION: FAILED`, `Failed Checks :`, `Thread foo:`."""
+    """Catch near-protocol lines like `VERIFICATION: FAILED`, `VERIFICATION :- FAILED`, `Failed Checks :`, `Thread foo:`."""
     stripped = line.lstrip()
-    if stripped.startswith("VERIFICATION:") and not line.startswith("VERIFICATION:- "):
+    if re.match(r"^VERIFICATION\s*[:-]", stripped, re.IGNORECASE) and not line.startswith("VERIFICATION:- "):
         return True
     if re.match(r"^Failed Checks\s+:", stripped):
         return True
@@ -225,6 +233,11 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
     allow_unsatisfied_cover = set(allow_unsatisfied_cover)
 
     for raw in output.splitlines():
+        if complete is not None:
+            if raw.strip():
+                session_errors.append(f"trailing content after session completion: {raw!r}")
+            continue
+
         if raw.startswith("Thread ") and not THREAD_RE.match(raw):
             session_errors.append(f"malformed thread prefix: {raw!r}")
             continue
@@ -235,10 +248,6 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
             line = raw
 
         stripped = line.lstrip()
-        if complete is not None:
-            if stripped:
-                session_errors.append(f"trailing content after session completion: {line!r}")
-            continue
 
         if _looks_like_malformed_protocol_line(line):
             session_errors.append(f"malformed protocol line: {line!r}")
@@ -274,6 +283,13 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
         if failed_for_match:
             if not results:
                 session_errors.append("failed-harness summary preceded harness output")
+            elif not all(
+                r["terminal"] is not None and (r["seconds"] is not None or r["timeout"])
+                for r in results.values()
+            ):
+                session_errors.append(
+                    f"failed-harness summary preceded harness completion: {line!r}"
+                )
             in_failed_for_phase = True
             norm = _normalize_kani_path(failed_for_match.group(1))
             if norm is None:
@@ -283,6 +299,13 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
             continue
         if line.startswith("Verification failed for"):
             session_errors.append(f"malformed failed-harness summary line: {line!r}")
+            continue
+
+        if in_failed_for_phase:
+            if stripped:
+                session_errors.append(
+                    f"unexpected record during failed-harness summary phase: {line!r}"
+                )
             continue
 
         if line.startswith("Checking harness"):
@@ -455,8 +478,12 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
                         verdict = "tool error"
         verdicts[name] = (verdict, row["seconds"])
 
-    # Reconcile `Verification failed for - ...` unconditionally against raw terminal
-    # non-success harnesses (preserving individual verdicts like `proven` and `timed out`).
+    # Reconcile `Verification failed for - ...` and `Complete - ...` counts unconditionally
+    # against parsed harness records (preserving individual verdicts like `proven` and `timed out`).
+    raw_passed = {
+        n for n, row in results.items()
+        if row["terminal"] == "SUCCESSFUL" and not row["timeout"]
+    }
     raw_failed = {
         n for n, row in results.items()
         if row["terminal"] == "FAILED" or row["timeout"]
@@ -464,6 +491,11 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
     if len(failed_for) != len(set(failed_for)):
         session_errors.append("duplicate Verification failed for entries")
     if complete is not None:
+        if complete["total"] != len(results) or complete["passed"] != len(raw_passed):
+            session_errors.append(
+                f"session completion counts {complete} disagree with parsed harnesses "
+                f"(parsed={len(results)}, raw_passed={len(raw_passed)}, raw_failed={len(raw_failed)})"
+            )
         if set(failed_for) != raw_failed or len(failed_for) != complete["failed"]:
             session_errors.append(
                 f"failed-harness summary {sorted(failed_for)} disagrees with "
@@ -813,17 +845,30 @@ def _strip_rust_comments_and_strings(source):
     return "".join(out)
 
 
-def _scan_braced_body(source, open_brace_end):
+def _scan_delimited(source, open_pos):
+    """Scan balanced (), {}, or [] starting at open_pos; return (inner_text, end_pos_exclusive)."""
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    open_ch = source[open_pos]
+    close_ch = pairs[open_ch]
     depth = 1
-    pos = open_brace_end
+    pos = open_pos + 1
     while pos < len(source) and depth > 0:
         ch = source[pos]
-        if ch == "{":
+        if ch == open_ch:
             depth += 1
-        elif ch == "}":
+        elif ch == close_ch:
             depth -= 1
         pos += 1
-    return source[open_brace_end:pos]
+    if depth != 0:
+        return None, pos
+    return source[open_pos + 1:pos - 1], pos
+
+
+def _scan_braced_body(source, open_brace_end):
+    inner, end_pos = _scan_delimited(source, open_brace_end - 1)
+    if inner is None:
+        return source[open_brace_end:end_pos]
+    return source[open_brace_end:end_pos]
 
 
 KANI_PROOF_ATTR_RE = r"#\[\s*kani\s*::\s*proof\s*\]"
@@ -833,12 +878,14 @@ def _extract_proof_rules(source):
     """Extract proof functions and proof-bearing submodules from a proofs.rs file."""
     cleaned = _strip_rust_comments_and_strings(source)
 
-    # Locate macro_rules! definitions and classify literal-fn and parameterized-ident proof macros.
+    # Locate macro_rules! definitions (any Rust delimiter) and classify proof macros.
     proof_macros = {}
     macro_spans = []
-    for match in re.finditer(r"\bmacro_rules!\s+(\w+)\s*\{", cleaned):
-        body = _scan_braced_body(cleaned, match.end())
-        macro_spans.append((match.start(), match.end() + len(body)))
+    for match in re.finditer(r"\bmacro_rules!\s+(\w+)\s*([(\[{])", cleaned):
+        body, end_pos = _scan_delimited(cleaned, match.end() - 1)
+        if body is None:
+            continue
+        macro_spans.append((match.start(), end_pos))
         if re.search(KANI_PROOF_ATTR_RE, body):
             literal_fns = re.findall(
                 rf"{KANI_PROOF_ATTR_RE}(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
@@ -848,15 +895,17 @@ def _extract_proof_rules(source):
                 rf"{KANI_PROOF_ATTR_RE}(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+\$(\w+)\s*\(",
                 body,
             )
+            generates_mod = bool(re.search(r"\bmod\s+\$\w+\s*\{", body))
             proof_macros[match.group(1)] = {
                 "literal": [fn for fn in literal_fns if not fn.startswith("$")],
                 "param_ident": bool(param_fns),
+                "generates_mod": generates_mod,
             }
 
     def _in_span(pos, spans):
         return any(s <= pos < e for s, e in spans)
 
-    split = set(re.findall(r"\bprove_for_\w+!\(\s*(\w+)", cleaned))
+    split = set(re.findall(r"\bprove_for_\w+!\s*[(\[{]\s*(\w+)", cleaned))
     mod_spans = []
     for match in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{", cleaned):
         if _in_span(match.start(), macro_spans):
@@ -879,16 +928,31 @@ def _extract_proof_rules(source):
         if not _in_span(match.start(), macro_spans) and not _in_span(match.start(), mod_spans):
             plain.add(match.group(1))
 
-    # Top-level invocations of literal-fn or parameterized-ident proof macros.
+    # Top-level invocations of proof macros across all Rust delimiters: (), {}, [].
     for macro, info in proof_macros.items():
-        for match in re.finditer(rf"\b{re.escape(macro)}!\s*\(([^)]*)\)", cleaned):
+        for match in re.finditer(rf"\b{re.escape(macro)}!\s*([(\[{{])", cleaned):
             if _in_span(match.start(), macro_spans) or _in_span(match.start(), mod_spans):
+                continue
+            arg_text, _ = _scan_delimited(cleaned, match.end() - 1)
+            if arg_text is None:
+                plain.add(f"<unsupported_macro_invocation:{macro}>")
+                continue
+            if info["generates_mod"]:
+                mod_match = re.match(r"\s*([A-Za-z_]\w*)\b", arg_text)
+                if mod_match:
+                    split.add(mod_match.group(1))
+                else:
+                    plain.add(f"<unsupported_macro_invocation:{macro}>")
                 continue
             plain.update(info["literal"])
             if info["param_ident"]:
-                first_arg = match.group(1).split(",", 1)[0].strip()
+                first_arg = arg_text.split(",", 1)[0].strip()
                 if re.fullmatch(r"[A-Za-z_]\w*", first_arg):
                     plain.add(first_arg)
+                else:
+                    plain.add(f"<unsupported_macro_invocation:{macro}>")
+            elif not info["literal"]:
+                plain.add(f"<unsupported_macro_invocation:{macro}>")
 
     return plain | split
 
@@ -976,7 +1040,16 @@ def mutate(contract, args):
     def one(item):
         index, bug = item
         env = {f"KANI_MUTATION_{k.upper()}": bug[k] for k in ("file", "from", "to")}
+        detail = {
+            "status": "missed (worker error)",
+            "attempted": False,
+            "exit_code": None,
+            "harness_executed": False,
+            "complete": None,
+            "errors": [],
+        }
         try:
+            detail["attempted"] = True
             code, output = kani(
                 [bug["caught_by"]],
                 args,
@@ -984,6 +1057,7 @@ def mutate(contract, args):
                 env,
                 exact=True,
             )
+            detail["exit_code"] = code
             allow_unsat = (
                 {bug["caught_by"]} if bug.get("allow_unsatisfied_cover", False) else ()
             )
@@ -992,9 +1066,10 @@ def mutate(contract, args):
                 cover_required=cover_required,
                 allow_unsatisfied_cover=allow_unsat,
             )
-            harness_executed = bug["caught_by"] in parsed
+            detail["harness_executed"] = bug["caught_by"] in parsed
             verdict = parsed.get(bug["caught_by"], ("missing",))[0]
             complete = session["complete"]
+            detail["complete"] = complete
             expected_complete = {"passed": 0, "failed": 1, "total": 1}
             item_errors = list(session["errors"])
             if code != 1:
@@ -1010,24 +1085,14 @@ def mutate(contract, args):
             if verdict != "failed":
                 print(output[-3000:], file=sys.stderr)
             label = "caught" if verdict == "failed" and not item_errors else f"missed ({verdict})"
-            detail = {
-                "status": label,
-                "exit_code": code,
-                "harness_executed": harness_executed,
-                "complete": complete,
-                "errors": item_errors,
-            }
-            return bug["bug"], label, detail, True
+            detail["status"] = label
+            detail["errors"] = item_errors
+            return bug["bug"], label, detail
         except Exception as error:
             msg = f"{type(error).__name__}: {error}"
-            detail = {
-                "status": "missed (worker error)",
-                "exit_code": None,
-                "harness_executed": False,
-                "complete": None,
-                "errors": [msg],
-            }
-            return bug["bug"], "missed (worker error)", detail, False
+            detail["status"] = "missed (worker error)"
+            detail["errors"].append(msg)
+            return bug["bug"], "missed (worker error)", detail
 
     with ThreadPoolExecutor(args.jobs) as pool:
         outcomes = list(pool.map(one, chosen))
@@ -1037,10 +1102,10 @@ def mutate(contract, args):
     errors = []
     attempted = 0
     executed = 0
-    for bug_name, status_label, detail, ran_ok in outcomes:
+    for bug_name, status_label, detail in outcomes:
         results[bug_name] = status_label
         details[bug_name] = detail
-        if ran_ok:
+        if detail["attempted"]:
             attempted += 1
         if detail["harness_executed"]:
             executed += 1
@@ -1142,10 +1207,69 @@ def _load_locked_contract():
     return contract, hashes
 
 
+def _extract_unambiguous_output_path(argv):
+    """Best-effort extraction of `--output` when unambiguous and not paired with `--watch`."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if "--watch" in tokens:
+        return None
+    outputs = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "--output":
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                outputs.append(tokens[i + 1])
+                i += 2
+                continue
+            return None
+        if tok.startswith("--output="):
+            val = tok.split("=", 1)[1]
+            if not val:
+                return None
+            outputs.append(val)
+        i += 1
+    if len(outputs) == 1:
+        return Path(outputs[0])
+    return None
+
+
+class _ReportingArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, output_hint=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._output_hint = output_hint
+
+    def error(self, message):
+        if self._output_hint is not None:
+            payload = {
+                "status": "failed",
+                "mode": "unknown",
+                "kani_version": None,
+                "solver": None,
+                "timeout_seconds": None,
+                "requested_slow": False,
+                "effective_slow": False,
+                "requested_rules": [],
+                "skipped_slow": [],
+                "selected_count": 0,
+                "executed_count": 0,
+                "exit_code": 2,
+                "expected_complete": None,
+                "actual_complete": None,
+                "evidence_sha256": {},
+                "errors": [f"argument error: {message}"],
+                "results": {},
+            }
+            _write_json_atomic(self._output_hint, payload)
+        super().error(message)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(
+    parser = _ReportingArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        output_hint=_extract_unambiguous_output_path(argv),
     )
     parser.add_argument("--rule", action="append", help="may be repeated; an empty value means every rule")
     parser.add_argument("--mutations", action="store_true")

@@ -158,24 +158,37 @@ class CryptoValidationTests(unittest.TestCase):
                 cv.parse_and_verify(expected, meta, stdout, bad_stderr)
 
     def test_rustc_version_and_probe_failures_retain_both_streams_in_report(self):
+        real_run = subprocess.run
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "crypto.json"
-            # rustc -Vv failure must capture stderr_tail.
+
+            # Verify rustc -Vv enforces check=True, capture_output=True, text=True, timeout=30.
+            def make_ver_fail(exc):
+                def _run(cmd, **kwargs):
+                    if cmd and cmd[0] == "uname":
+                        return real_run(cmd, **kwargs)
+                    self.assertEqual(cmd, ["rustc", "-Vv"])
+                    self.assertIs(kwargs.get("check"), True)
+                    self.assertIs(kwargs.get("capture_output"), True)
+                    self.assertIs(kwargs.get("text"), True)
+                    self.assertEqual(kwargs.get("timeout"), 30)
+                    raise exc
+                return _run
+
             ver_err = subprocess.CalledProcessError(
                 1, ["rustc", "-Vv"], output="", stderr="error: rustup toolchain missing"
             )
-            with patch.object(cv.subprocess, "run", side_effect=ver_err):
+            with patch.object(cv.subprocess, "run", side_effect=make_ver_fail(ver_err)):
                 with self.assertRaises(subprocess.CalledProcessError):
                     cv.main(["--output", str(out)])
             report = json.loads(out.read_text())
             self.assertEqual(report["status"], "failed")
             self.assertIn("toolchain missing", report["stderr_tail"])
 
-            # rustc -Vv timeout must capture both streams.
             ver_to = subprocess.TimeoutExpired(
                 ["rustc", "-Vv"], 30, output=b"partial ver", stderr=b"rustc hung"
             )
-            with patch.object(cv.subprocess, "run", side_effect=ver_to):
+            with patch.object(cv.subprocess, "run", side_effect=make_ver_fail(ver_to)):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     cv.main(["--output", str(out)])
             report = json.loads(out.read_text())
@@ -183,21 +196,40 @@ class CryptoValidationTests(unittest.TestCase):
             self.assertIn("partial ver", report["stdout_tail"])
             self.assertIn("rustc hung", report["stderr_tail"])
 
-            # Probe CalledProcessError and TimeoutExpired retain both streams.
+            # Verify all 4 subprocess steps (rustc -Vv, lib compile, probe compile, probe exec)
+            # and inject probe failures specifically on invocation 4 (probe execution).
+            def make_probe_fail(probe_exc):
+                seen = []
+
+                def _run(cmd, **kwargs):
+                    if cmd and cmd[0] == "uname":
+                        return real_run(cmd, **kwargs)
+                    seen.append((list(cmd), dict(kwargs)))
+                    self.assertIs(kwargs.get("check"), True)
+                    self.assertIs(kwargs.get("capture_output"), True)
+                    self.assertIs(kwargs.get("text"), True)
+                    if cmd == ["rustc", "-Vv"]:
+                        self.assertEqual(kwargs.get("timeout"), 30)
+                        return subprocess.CompletedProcess(cmd, 0, "rustc mock\n", "")
+                    if cmd[0] == "rustc":
+                        self.assertEqual(kwargs.get("timeout"), 120)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    # Invocation 4: actual probe execution with stdin corpus and 120s deadline.
+                    self.assertEqual(len(seen), 4)
+                    self.assertEqual(kwargs.get("timeout"), 120)
+                    self.assertIsInstance(kwargs.get("input"), str)
+                    raise probe_exc
+
+                return _run, seen
+
             probe_err = subprocess.CalledProcessError(
                 101, ["probe"], output="partial stdout", stderr="thread 'main' panicked at probe.rs:88"
             )
-            calls = [subprocess.CompletedProcess(["rustc", "-Vv"], 0, "rustc mock\n", ""), probe_err]
-
-            def seq_run(cmd, **_kwargs):
-                item = calls.pop(0)
-                if isinstance(item, BaseException):
-                    raise item
-                return item
-
-            with patch.object(cv.subprocess, "run", side_effect=seq_run):
+            run_err, seen_err = make_probe_fail(probe_err)
+            with patch.object(cv.subprocess, "run", side_effect=run_err):
                 with self.assertRaises(subprocess.CalledProcessError):
                     cv.main(["--output", str(out)])
+            self.assertEqual(len(seen_err), 4)
             report = json.loads(out.read_text())
             self.assertEqual(report["status"], "failed")
             self.assertIn("panicked at probe.rs:88", report["stderr_tail"])
@@ -206,17 +238,11 @@ class CryptoValidationTests(unittest.TestCase):
             timeout_err = subprocess.TimeoutExpired(
                 ["probe"], 120, output=b"partial digest output", stderr=b"stderr trace"
             )
-            calls2 = [subprocess.CompletedProcess(["rustc", "-Vv"], 0, "rustc mock\n", ""), timeout_err]
-
-            def seq_run2(cmd, **_kwargs):
-                item = calls2.pop(0)
-                if isinstance(item, BaseException):
-                    raise item
-                return item
-
-            with patch.object(cv.subprocess, "run", side_effect=seq_run2):
+            run_to, seen_to = make_probe_fail(timeout_err)
+            with patch.object(cv.subprocess, "run", side_effect=run_to):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     cv.main(["--output", str(out)])
+            self.assertEqual(len(seen_to), 4)
             report = json.loads(out.read_text())
             self.assertEqual(report["status"], "failed")
             self.assertIn("partial digest output", report["stdout_tail"])

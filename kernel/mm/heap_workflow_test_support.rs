@@ -68,16 +68,20 @@ pub enum WorkflowError {
     },
 }
 
-fn is_socket_payload_limit_error(err: HeapAdmissionError, allow_overflow: bool) -> bool {
+/// Shared-resource limits that may legitimately refuse a bounded (<= 255 B)
+/// SocketPayload reserve or growth on a fresh owner. Owner-local limits
+/// (`OwnerLimit` / `OwnerClassLimit`) are impossible below the 512 KiB owner
+/// non-exec ceiling and 768 KiB SocketPayload owner-class ceiling, so they are
+/// rejected as regressions for bounded operations (while `usize::MAX` resize
+/// explicitly requires `OwnerLimit`).
+fn is_bounded_shared_limit_error(err: HeapAdmissionError) -> bool {
     matches!(
         err,
         HeapAdmissionError::GlobalLimit
             | HeapAdmissionError::ClassLimit
-            | HeapAdmissionError::OwnerLimit
-            | HeapAdmissionError::OwnerClassLimit
             | HeapAdmissionError::UidLimit
             | HeapAdmissionError::UidClassLimit
-    ) || (allow_overflow && matches!(err, HeapAdmissionError::ArithmeticOverflow))
+    )
 }
 
 /// Validate a resize transition outcome against expected admission semantics.
@@ -189,7 +193,7 @@ pub fn verify_resize_outcome(
             stats.grows_ok += 1;
             Ok(requested)
         }
-        Err(err) if !is_socket_payload_limit_error(err, false) => {
+        Err(err) if !is_bounded_shared_limit_error(err) => {
             Err(WorkflowError::UnexpectedRefusalKind {
                 seed,
                 op_index,
@@ -286,7 +290,7 @@ pub fn heap_owner_sequence_with_seed(
                             pending = Some(value);
                             reserved = size;
                         }
-                        Err(err) if is_socket_payload_limit_error(err, false) => {
+                        Err(err) if is_bounded_shared_limit_error(err) => {
                             stats.reserve_refusals += 1;
                         }
                         Err(err) => {

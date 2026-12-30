@@ -179,16 +179,22 @@ categories, zero-check, wholly unreachable, and undetermined summaries, and
 reconciling `Failed Checks:` line counts against `failed`) and any cover/check
 lines strictly BEFORE a single terminal `VERIFICATION:-` status, followed by a
 finite non-negative `Verification Time` that closes the harness record,
-followed by `Verification failed for - ...` entries reconciled unconditionally
-against raw failed/timed-out harnesses (without erasing unrelated valid
-per-harness verdicts), and an end-of-session `Complete - ...` summary matching
-expected counts. Indented or malformed near-protocol markers, trailing content
-after session completion, duplicate records, unexpected harnesses (even if
-declared), timeouts, and infrastructure/diagnostic errors (`unwinding`,
-`unsupported construct`, `CBMC failed`, `internal error`, `solver error`,
-`missing definition`, `undefined function`, `ignored quantifier`, `unsound`,
-`panicked at`, `error:`) fail closed as `tool error` whether they appear inside
-`Failed Checks:` or as standalone diagnostic lines. Rules listed in
+followed by `Verification failed for - ...` entries (only after all started
+harnesses have completed their terminal protocol, and disallowing any subsequent
+harness records) reconciled unconditionally against raw failed/timed-out
+harnesses (without erasing unrelated valid per-harness verdicts), and an
+end-of-session `Complete - ...` summary reconciled against parsed harness counts
+as well as expected counts. Indented or malformed near-protocol markers
+(including whitespace variants like `VERIFICATION :- FAILED`), trailing content
+after session completion (checked before stripping `Thread N:` prefixes),
+duplicate records, unexpected harnesses (even if declared), timeouts, and
+infrastructure/diagnostic errors (`unwinding`, `unsupported construct`,
+`CBMC failed`, `CBMC timed out`, `out of memory`, `internal error`,
+`solver error`, `missing definition`, `undefined function`, `ignored quantifier`,
+`unsound`, `panicked at`, `error:` / `error[E...]:` without matching Rust `::`
+paths) fail closed as `tool error` (or `timed out` for ordinary standalone
+timeouts) whether they appear inside `Failed Checks:` or as standalone
+diagnostic lines. Rules listed in
 `cover_rules` in `rules.json` (currently the four eBPF helper/map rules with
 explicit `kani::cover!` witnesses) require a well-formed cover summary (parsing
 optional `unreachable`/`undetermined` suffixes and rejecting `undetermined > 0`)
@@ -210,17 +216,20 @@ for - ...` identity, valid required cover evidence, and reconciled property
 `Failed Checks:` without infrastructure diagnostics. Limitations of terse text
 parsing: terse output cannot prove which specific assertion expression failed
 within a multi-assertion harness, nor can it observe a hypothetical
-`CheckStatus::Error` property that emits no error diagnostic text in terse
-output; likewise `undeclared()` is a static Rust source pre-check rather than a
-compiled harness inventory. `scripts/tests/kani_runner_test.py` tests this
+`CheckStatus::Error` or `CheckStatus::Unknown` (undetermined) property that
+emits no diagnostic or undetermined count in terse output; likewise
+`undeclared()` is a static Rust source pre-check rather than a compiled harness
+inventory. `scripts/tests/kani_runner_test.py` tests this
 parser, command construction, lockfile validation, contract validation, and
 control flow; in CI, the `tools` job (selected on kernel, CI, or `tools/`
 changes) runs the default non-slow proof set and all mutations, while `--slow`
 covers the excluded slow seccomp case.
 
-JSON reports (`allow_nan=False`, written atomically on both preflight and
-execution errors, and marked `passed` only after the target lock releases
-cleanly) record `status`, `mode`, `kani_version`, `solver`, `timeout_seconds`,
+JSON reports (`allow_nan=False`, written atomically on argument-validation
+errors when `--output` is unambiguous and not combined with `--watch`, as well
+as on preflight and execution errors, and marked `passed` only after the target
+lock releases cleanly) record `status`, `mode`, `kani_version`, `solver`,
+`timeout_seconds`,
 `requested_slow`, `effective_slow`, `requested_rules`, `skipped_slow`,
 `selected_count`, `executed_count`, `exit_code`, `expected_complete`,
 `actual_complete`, `errors`, `evidence_sha256` (POSIX-relative SHA-256 hashes
