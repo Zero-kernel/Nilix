@@ -498,14 +498,31 @@ class EvidenceControls(unittest.TestCase):
             self.assertIn("symlink", str(sym_log_ctx.exception))
             self.assertEqual(sentinel_file.read_text(), "// untouched\n")
 
-            # Report destination colliding with runner-managed output.log is rejected.
+            # Report destination colliding with runner-managed output.log is rejected
+            # (root, mutations-baseline, and per-mutation directories).
             for bad_log_out in (
                 target / runner.OUTPUT_LOG_FILENAME,
+                target / "mutations-baseline" / runner.OUTPUT_LOG_FILENAME,
                 target / "mutation-0" / runner.OUTPUT_LOG_FILENAME,
             ):
                 safe_log, log_reason = runner._check_output_safety(bad_log_out, target_dir=target)
                 self.assertFalse(safe_log)
                 self.assertIn("output log", log_reason)
+
+            # Symlinked runner lock pointing at an ordinary output.log must cause
+            # _write_output_log() to fail closed without changing the lock target's inode.
+            lock_alias_dir = Path(tmp) / "lock_alias_log"
+            lock_alias_dir.mkdir()
+            target_log = lock_alias_dir / runner.OUTPUT_LOG_FILENAME
+            target_log.write_text("original-lock-inode\n")
+            orig_ino = target_log.stat().st_ino
+            (lock_alias_dir / runner.LOCK_FILENAME).symlink_to(target_log)
+            with patch.object(runner, "_run_command_with_process_group", side_effect=fake_run):
+                with self.assertRaises(runner.KaniLogWriteError) as lock_log_ctx:
+                    runner.kani(["cap::rule"], args, lock_alias_dir, exact=True)
+            self.assertIn("lock file", str(lock_log_ctx.exception))
+            self.assertEqual(target_log.stat().st_ino, orig_ino)
+            self.assertEqual(target_log.read_text(), "original-lock-inode\n")
 
             # prove() derives multi-harness subprocess timeout from selected harness count
             # (even when prefix filters compress wanted) and preserves evidence on log/timeout errors.
@@ -1010,6 +1027,68 @@ class EvidenceControls(unittest.TestCase):
                 self.assertEqual(rc_unlock_term, 0)
                 self.assertIn("PASSED:", unlock_stdout.getvalue())
                 self.assertEqual(json.loads(pub_out.read_text())["status"], "passed")
+                self.assertEqual(runner._DEFER_DEPTH, 0)
+
+                # SIGTERM injected right after _publish_under_lock returns (before unlock)
+                # or during final console print must ALSO remain consistent (0 / PASSED / passed)
+                # with no uncaught RunnerInterruptedError and balanced _DEFER_DEPTH.
+                for post_commit_stage in ("after_publish_return", "final_print"):
+                    with self.subTest(post_commit_stage=post_commit_stage):
+                        pc_fired = {"done": False}
+                        pc_seen_pub = {"done": False}
+                        main_code = runner.main.__code__
+                        pc_stdout = io.StringIO()
+
+                        def pc_write(path, payload):
+                            orig_write_atomic(path, payload)
+                            pc_seen_pub["done"] = True
+
+                        def pc_trace(frame, event, _arg):
+                            if (
+                                not pc_fired["done"]
+                                and pc_seen_pub["done"]
+                                and frame.f_code is main_code
+                                and event == "line"
+                            ):
+                                if (
+                                    post_commit_stage == "after_publish_return"
+                                    and lock_held["value"]
+                                ):
+                                    pc_fired["done"] = True
+                                    signal.raise_signal(signal.SIGTERM)
+                                elif (
+                                    post_commit_stage == "final_print"
+                                    and not lock_held["value"]
+                                ):
+                                    pc_fired["done"] = True
+                                    signal.raise_signal(signal.SIGTERM)
+                            return pc_trace
+
+                        with patch.object(runner, "_publication_lock", tracked_pub_lock), patch.object(
+                            runner, "_target_lock"
+                        ), patch.object(
+                            runner,
+                            "_load_locked_contract",
+                            return_value=(contract_pub, {"a": "1", runner_key: runner_sha}),
+                        ), patch.object(
+                            runner,
+                            "compute_evidence_sha256",
+                            return_value={"a": "1", runner_key: runner_sha},
+                        ), patch.object(runner, "check_cargo_lock"), patch.object(
+                            runner, "_run_command_with_process_group", return_value=good_ver_pub
+                        ), patch.object(
+                            runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+                        ), patch.object(
+                            runner, "_write_json_atomic", side_effect=pc_write
+                        ), redirect_stdout(pc_stdout), _with_trace(pc_trace):
+                            rc_pc = runner.main(
+                                ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                            )
+                        self.assertTrue(pc_fired["done"])
+                        self.assertEqual(rc_pc, 0)
+                        self.assertIn("PASSED:", pc_stdout.getvalue())
+                        self.assertEqual(json.loads(pub_out.read_text())["status"], "passed")
+                        self.assertEqual(runner._DEFER_DEPTH, 0)
 
                 # Abnormal leader exit (non-zero) with a pipe-detached descendant must
                 # still terminate the descendant before returning and deregistering (MAJOR 3).
@@ -2860,6 +2939,21 @@ class EvidenceControls(unittest.TestCase):
                 "}\n"
                 "emit_kw_after_rep!(rule, use, FOO);\n",
                 {"cap::<unsupported_macro_invocation:emit_kw_after_rep>"},
+            ),
+            (
+                "macro_generic_type_and_literal_arg_shift",
+                "macro_rules! prove_case {\n"
+                "    ($ty:ty, $setup:ident, $name:ident, $msg:literal) => {\n"
+                "        #[kani::proof]\n"
+                "        fn $name() {\n"
+                "            $setup();\n"
+                "            let value: Option<$ty> = None;\n"
+                "            assert!(value.is_some(), $msg);\n"
+                "        }\n"
+                "    };\n"
+                "}\n"
+                'prove_case!(core::result::Result<u8, u16>, declared_rule, extra_case, "missing value");\n',
+                {"cap::<unsupported_macro_invocation:prove_case>"},
             ),
             *(
                 (

@@ -1288,7 +1288,7 @@ def _strip_rust_comments_and_strings(source):
         if ch == "'" or (ch == "b" and nxt == "'"):
             end = _consume_char_literal(source, i)
             if end is not None:
-                out.append(" ")
+                out.append("''")
                 i = end
                 continue
         # Raw strings r"...", r#"..."#, br#"..."#
@@ -1303,24 +1303,25 @@ def _strip_rust_comments_and_strings(source):
                 end_pos = source.find(end_seq, j + 1)
                 if end_pos == -1:
                     break
-                out.append("\n" * source[i:end_pos + len(end_seq)].count("\n") + " ")
+                out.append('""' + "\n" * source[i:end_pos + len(end_seq)].count("\n"))
                 i = end_pos + len(end_seq)
                 continue
         if ch == '"' or (ch == "b" and nxt == '"'):
             i += 2 if ch == "b" else 1
+            newlines = 0
             while i < n:
                 if source[i] == "\\" and i + 1 < n:
                     if source[i + 1] == "\n":
-                        out.append("\n")
+                        newlines += 1
                     i += 2
                 elif source[i] == '"':
                     i += 1
                     break
                 else:
                     if source[i] == "\n":
-                        out.append("\n")
+                        newlines += 1
                     i += 1
-            out.append(" ")
+            out.append('""' + "\n" * newlines)
             continue
         out.append(ch)
         i += 1
@@ -1383,6 +1384,43 @@ def _split_top_level_commas(text):
     tail = "".join(buf).strip()
     if tail or parts:
         parts.append(tail)
+    return parts
+
+
+def _has_top_level_angle_brackets(text):
+    """Return True if text contains `<` or `>` at balanced (), {}, [] depth 0."""
+    p_depth = b_depth = k_depth = 0
+    for ch in text:
+        if ch == "(":
+            p_depth += 1
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+        elif ch == "{":
+            b_depth += 1
+        elif ch == "}":
+            b_depth = max(0, b_depth - 1)
+        elif ch == "[":
+            k_depth += 1
+        elif ch == "]":
+            k_depth = max(0, k_depth - 1)
+        elif ch in "<>" and p_depth == 0 and b_depth == 0 and k_depth == 0:
+            return True
+    return False
+
+
+def _split_macro_args_strict(text):
+    """Split comma-separated macro arguments strictly, allowing at most one trailing comma.
+
+    Returns None when arguments contain ambiguous top-level angle brackets (e.g. generics
+    with internal commas) or empty internal argument slots.
+    """
+    if _has_top_level_angle_brackets(text):
+        return None
+    parts = _split_top_level_commas(text)
+    if parts and parts[-1] == "":
+        parts = parts[:-1]
+    if any(not p for p in parts):
+        return None
     return parts
 
 
@@ -1827,10 +1865,10 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
                 "arity": None,
                 "ambiguous": True,
             }
-        raw_params = [p for p in _split_top_level_commas(matcher) if p]
+        raw_params = _split_macro_args_strict(matcher)
         param_map = {}
         simple = bool(raw_params)
-        for idx, token in enumerate(raw_params):
+        for idx, token in enumerate(raw_params or ()):
             bind = re.fullmatch(r"\$(\w+)\s*:\s*([A-Za-z_]\w*)", token)
             if not bind or bind.group(2) not in ALLOWED_SIMPLE_FRAGMENTS:
                 simple = False
@@ -2182,8 +2220,8 @@ def _extract_proof_inventory(source):
             continue
         plain.update(info["literal"])
         if info["param_indices"]:
-            call_args = [a for a in _split_top_level_commas(arg_text) if a]
-            if len(call_args) != info["arity"]:
+            call_args = _split_macro_args_strict(arg_text)
+            if call_args is None or len(call_args) != info["arity"]:
                 diagnostics.add(f"<unsupported_macro_invocation:{macro}>")
                 continue
             for idx in info["param_indices"]:
@@ -2496,15 +2534,21 @@ def _write_json_atomic(path, payload):
 
 
 def _write_output_log(target, text):
-    """Safely and atomically write `<target>/output.log`, refusing evidence/symlink aliases."""
+    """Safely and atomically write `<target>/output.log`, refusing evidence, lock, or symlink aliases."""
     target = Path(target)
     target.mkdir(parents=True, exist_ok=True)
     log_path = target / OUTPUT_LOG_FILENAME
     if log_path.is_symlink():
         raise OSError(f"refusing to write output log through symlink: {log_path}")
-    safe, reason = _check_output_safety(log_path, target_dir=None)
-    if not safe:
-        raise OSError(reason)
+    lock_dirs = [target]
+    if target.name == "mutations-baseline" or target.name.startswith("mutation-"):
+        lock_dirs.append(target.parent)
+    for lock_dir in lock_dirs:
+        safe, reason = _check_output_safety(
+            log_path, target_dir=lock_dir, allow_output_log=True
+        )
+        if not safe:
+            raise OSError(reason)
     _write_text_atomic(log_path, text)
 
 
@@ -2556,8 +2600,8 @@ def _load_locked_contract():
     return contract, hashes
 
 
-def _check_output_safety(output_path, target_dir=None):
-    """Return (safe, reason). Fails closed if output_path aliases any evidence input, lock file, or `src/**/*.rs`."""
+def _check_output_safety(output_path, target_dir=None, *, allow_output_log=False):
+    """Return (safe, reason). Fails closed if output_path aliases any evidence input, lock file, log, or `src/**/*.rs`."""
     try:
         raw_out = Path(output_path)
         resolved_out = raw_out.resolve()
@@ -2577,22 +2621,28 @@ def _check_output_safety(output_path, target_dir=None):
                     (resolved_target / PUBLICATION_LOCK_FILENAME).resolve(),
                 ):
                     return False, f"refusing to overwrite runner lock file: {output_path}"
-                if resolved_out == (resolved_target / OUTPUT_LOG_FILENAME).resolve() or (
-                    raw_out.name == OUTPUT_LOG_FILENAME and raw_out.parent.resolve() == resolved_target
-                ):
-                    return False, f"refusing to overwrite runner output log: {output_path}"
-                if resolved_out.name == OUTPUT_LOG_FILENAME or raw_out.name == OUTPUT_LOG_FILENAME:
-                    try:
-                        rel = resolved_out.relative_to(resolved_target)
-                        if (
-                            len(rel.parts) == 2
-                            and rel.parts[0].startswith("mutation-")
-                            and rel.parts[1] == OUTPUT_LOG_FILENAME
-                        ):
-                            return False, f"refusing to overwrite runner output log: {output_path}"
-                    except ValueError:
-                        pass
-            elif raw_out.name == OUTPUT_LOG_FILENAME or resolved_out.name == OUTPUT_LOG_FILENAME:
+                if not allow_output_log:
+                    if resolved_out == (resolved_target / OUTPUT_LOG_FILENAME).resolve() or (
+                        raw_out.name == OUTPUT_LOG_FILENAME and raw_out.parent.resolve() == resolved_target
+                    ):
+                        return False, f"refusing to overwrite runner output log: {output_path}"
+                    if resolved_out.name == OUTPUT_LOG_FILENAME or raw_out.name == OUTPUT_LOG_FILENAME:
+                        try:
+                            rel = resolved_out.relative_to(resolved_target)
+                            if (
+                                len(rel.parts) == 2
+                                and (
+                                    rel.parts[0] == "mutations-baseline"
+                                    or rel.parts[0].startswith("mutation-")
+                                )
+                                and rel.parts[1] == OUTPUT_LOG_FILENAME
+                            ):
+                                return False, f"refusing to overwrite runner output log: {output_path}"
+                        except ValueError:
+                            pass
+            elif not allow_output_log and (
+                raw_out.name == OUTPUT_LOG_FILENAME or resolved_out.name == OUTPUT_LOG_FILENAME
+            ):
                 return False, f"refusing to overwrite runner output log: {output_path}"
         src_root = (HERE / "src").resolve()
         if resolved_out.suffix == ".rs":
@@ -2909,6 +2959,7 @@ def main(argv=None):
         _publish_report()
 
     interrupted_exit = None
+    post_commit_deferred = False
 
     def _record_interruption(signum, error_text):
         nonlocal ok, interrupted_exit
@@ -2918,12 +2969,30 @@ def main(argv=None):
         print(f"Kani runner error: {error_text}", file=sys.stderr)
         interrupted_exit = 128 + signum
 
+    def _enter_post_commit_deferral():
+        global _DEFER_DEPTH
+        nonlocal post_commit_deferred
+        if threading.current_thread() is threading.main_thread() and not post_commit_deferred:
+            _DEFER_DEPTH += 1
+            post_commit_deferred = True
+
+    def _leave_post_commit_deferral():
+        global _DEFER_DEPTH
+        nonlocal post_commit_deferred
+        if post_commit_deferred:
+            _DEFER_DEPTH -= 1
+            post_commit_deferred = False
+
     def _publish_under_lock():
-        """Publish report while holding _publication_lock; never allow interruption to escape unlocked or return success."""
+        """Publish report while holding _publication_lock; keep deferral active from commit through return."""
         while True:
             try:
                 with _defer_cancellation(raise_on_exit=False):
                     _publish_report()
+                # Enter post-commit deferral BEFORE leaving the lock-protected commit
+                # section, then perform one final cancellation check while still owning
+                # _publication_lock so there is zero gap between commit and unlock/exit.
+                _enter_post_commit_deferral()
                 if (
                     threading.current_thread() is threading.main_thread()
                     and _CANCEL_SIGNAL is not None
@@ -2949,108 +3018,112 @@ def main(argv=None):
                 if interrupted_exit is None:
                     _record_interruption(signum, f"{type(pub_err).__name__}: {pub_err}")
                     continue
+                _enter_post_commit_deferral()
                 break
 
     _UNSET = object()
-    with _install_signal_handlers():
-        try:
-            initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
-            pub_cm = _publication_lock(args.target_dir, on_release_error=_on_pub_release_error)
-            pub_handle = _UNSET
-            pub_exc = (None, None, None)
+    try:
+        with _install_signal_handlers():
             try:
-                pub_handle = pub_cm.__enter__()
+                initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
+                pub_cm = _publication_lock(args.target_dir, on_release_error=_on_pub_release_error)
+                pub_handle = _UNSET
+                pub_exc = (None, None, None)
                 try:
-                    with _target_lock(args.target_dir, reject_same_as=pub_handle):
-                        if args.output is not None:
-                            safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
-                            if not safe:
-                                raise RunnerError(reason)
-                        contract, pre_hashes = _load_locked_contract()
-                        report["evidence_sha256"] = pre_hashes
-                        if pre_hashes.get(runner_key) != initial_runner_hash:
-                            raise RunnerError(
-                                f"runner script {runner_key} changed while waiting for target lock"
-                            )
-                        report["kani_version"] = _check_kani_version(contract["kani"])
-                        check_cargo_lock()
-                        drift = undeclared(contract)
-                        if drift:
-                            raise RunnerError(
-                                f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}"
-                            )
-                        if args.mutations:
-                            ok, results = mutate(contract, args)
-                            report["results"] = results
-                            report["selected_count"] = results.get("selected_mutations", 0)
-                            report["executed_count"] = results.get("executed_mutations", 0)
-                            report["errors"].extend(results.get("errors", []))
-                        else:
-                            prove_meta = {}
-                            ok, results = prove(contract, args, meta_out=prove_meta)
-                            report["results"] = results
-                            report["selected_count"] = prove_meta.get("selected_count", 0)
-                            report["executed_count"] = prove_meta.get("executed_count", 0)
-                            report["exit_code"] = prove_meta.get("exit_code")
-                            report["expected_complete"] = prove_meta.get("expected_complete")
-                            report["actual_complete"] = prove_meta.get("actual_complete")
-                            report["skipped_slow"] = prove_meta.get("skipped_slow", [])
-                            report["errors"].extend(prove_meta.get("errors", []))
-                        post_hashes = compute_evidence_sha256()
-                        if post_hashes != pre_hashes:
-                            ok = False
-                            report["errors"].append("evidence inputs changed during verification")
-                    # Mark passed ONLY after releasing _target_lock cleanly.
-                    if ok:
-                        report["status"] = "passed"
-                except (RunnerInterruptedError, KeyboardInterrupt) as error:
-                    signum = (
-                        error.signum
-                        if isinstance(error, RunnerInterruptedError)
-                        else int(signal.SIGINT)
-                    )
-                    _terminate_active_subprocesses(signum=signum)
+                    pub_handle = pub_cm.__enter__()
+                    try:
+                        with _target_lock(args.target_dir, reject_same_as=pub_handle):
+                            if args.output is not None:
+                                safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
+                                if not safe:
+                                    raise RunnerError(reason)
+                            contract, pre_hashes = _load_locked_contract()
+                            report["evidence_sha256"] = pre_hashes
+                            if pre_hashes.get(runner_key) != initial_runner_hash:
+                                raise RunnerError(
+                                    f"runner script {runner_key} changed while waiting for target lock"
+                                )
+                            report["kani_version"] = _check_kani_version(contract["kani"])
+                            check_cargo_lock()
+                            drift = undeclared(contract)
+                            if drift:
+                                raise RunnerError(
+                                    f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}"
+                                )
+                            if args.mutations:
+                                ok, results = mutate(contract, args)
+                                report["results"] = results
+                                report["selected_count"] = results.get("selected_mutations", 0)
+                                report["executed_count"] = results.get("executed_mutations", 0)
+                                report["errors"].extend(results.get("errors", []))
+                            else:
+                                prove_meta = {}
+                                ok, results = prove(contract, args, meta_out=prove_meta)
+                                report["results"] = results
+                                report["selected_count"] = prove_meta.get("selected_count", 0)
+                                report["executed_count"] = prove_meta.get("executed_count", 0)
+                                report["exit_code"] = prove_meta.get("exit_code")
+                                report["expected_complete"] = prove_meta.get("expected_complete")
+                                report["actual_complete"] = prove_meta.get("actual_complete")
+                                report["skipped_slow"] = prove_meta.get("skipped_slow", [])
+                                report["errors"].extend(prove_meta.get("errors", []))
+                            post_hashes = compute_evidence_sha256()
+                            if post_hashes != pre_hashes:
+                                ok = False
+                                report["errors"].append("evidence inputs changed during verification")
+                        # Mark passed ONLY after releasing _target_lock cleanly.
+                        if ok:
+                            report["status"] = "passed"
+                    except (RunnerInterruptedError, KeyboardInterrupt) as error:
+                        signum = (
+                            error.signum
+                            if isinstance(error, RunnerInterruptedError)
+                            else int(signal.SIGINT)
+                        )
+                        _terminate_active_subprocesses(signum=signum)
+                        _record_interruption(signum, f"{type(error).__name__}: {error}")
+                    except Exception as error:
+                        ok = False
+                        report["status"] = "failed"
+                        report["errors"].append(f"{type(error).__name__}: {error}")
+                        print(f"Kani runner error: {error}", file=sys.stderr)
+                    finally:
+                        _publish_under_lock()
+                except BaseException:
+                    pub_exc = sys.exc_info()
+                    raise
+                finally:
+                    if pub_handle is not _UNSET:
+                        with _defer_cancellation(raise_on_exit=False):
+                            pub_cm.__exit__(*pub_exc)
+            except (RunnerInterruptedError, KeyboardInterrupt) as error:
+                # Interrupted outside _publication_lock (e.g. while waiting to acquire it):
+                # terminate active subprocesses and exit cleanly WITHOUT writing an unlocked report.
+                _enter_post_commit_deferral()
+                signum = (
+                    error.signum
+                    if isinstance(error, RunnerInterruptedError)
+                    else int(signal.SIGINT)
+                )
+                _terminate_active_subprocesses(signum=signum)
+                if interrupted_exit is None:
                     _record_interruption(signum, f"{type(error).__name__}: {error}")
-                except Exception as error:
-                    ok = False
-                    report["status"] = "failed"
+            except Exception as error:
+                _enter_post_commit_deferral()
+                ok = False
+                report["status"] = "failed"
+                if not pub_release_failed["done"]:
                     report["errors"].append(f"{type(error).__name__}: {error}")
                     print(f"Kani runner error: {error}", file=sys.stderr)
-                finally:
-                    _publish_under_lock()
-            except BaseException:
-                pub_exc = sys.exc_info()
-                raise
+                    _publish_report()
             finally:
-                if pub_handle is not _UNSET:
-                    # Commit point: once _publish_under_lock() has atomically written the
-                    # final report under lock, defer signals across unlock so lock release
-                    # completes and exit code / console / JSON status remain consistent.
-                    with _defer_cancellation(raise_on_exit=False):
-                        pub_cm.__exit__(*pub_exc)
-        except (RunnerInterruptedError, KeyboardInterrupt) as error:
-            # Interrupted outside _publication_lock (e.g. while waiting to acquire it or during unlock):
-            # terminate active subprocesses and exit cleanly WITHOUT writing an unlocked report.
-            signum = (
-                error.signum
-                if isinstance(error, RunnerInterruptedError)
-                else int(signal.SIGINT)
-            )
-            _terminate_active_subprocesses(signum=signum)
-            if interrupted_exit is None:
-                _record_interruption(signum, f"{type(error).__name__}: {error}")
-        except Exception as error:
-            ok = False
-            report["status"] = "failed"
-            if not pub_release_failed["done"]:
-                report["errors"].append(f"{type(error).__name__}: {error}")
-                print(f"Kani runner error: {error}", file=sys.stderr)
-                _publish_report()
-        finally:
-            print(
-                f"{'PASSED' if ok else 'FAILED'}: {report['executed_count']}/{report['selected_count']} "
-                f"checks in {time.monotonic() - began:.0f}s"
-            )
+                _enter_post_commit_deferral()
+                print(
+                    f"{'PASSED' if ok else 'FAILED'}: {report['executed_count']}/{report['selected_count']} "
+                    f"checks in {time.monotonic() - began:.0f}s"
+                )
+    finally:
+        _leave_post_commit_deferral()
     if interrupted_exit is not None:
         return interrupted_exit
     return 0 if ok else 1
