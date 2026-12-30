@@ -718,10 +718,10 @@ def run_adapter(
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+            in_critical = False
             if terminated_by_signal or (cancel_state is not None and cancel_state["sigterm"]):
                 terminated_by_signal = True
                 raise _AdapterTerminated()
-            in_critical = False
             returncode = proc.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         timed_out = True
@@ -889,7 +889,6 @@ def main(argv=None):
                     f"gate terminated by signal {int(signal.SIGTERM)} during verification"
                 )
             status = 0
-            print("QEMU-FUZZ-GATE PASS: 4 process launches, 4 authenticated guest completions")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"QEMU-FUZZ-GATE FAIL: {error}")
         finally:
@@ -904,6 +903,13 @@ def main(argv=None):
                 (run_root / "status").write_text(f"{status}\n")
                 hashes["status"] = sha256(run_root / "status")
             (run_root / "artifacts.sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
+            if cancel_state["sigterm"] and status != 128 + int(signal.SIGTERM):
+                status = 128 + int(signal.SIGTERM)
+                (run_root / "status").write_text(f"{status}\n")
+                hashes["status"] = sha256(run_root / "status")
+                (run_root / "artifacts.sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
+            if status == 0 and not cancel_state["sigterm"]:
+                print("QEMU-FUZZ-GATE PASS: 4 process launches, 4 authenticated guest completions")
             print(f"QEMU-FUZZ-GATE ARTIFACTS: {run_root}")
     finally:
         if prev_main_sigterm is not None:

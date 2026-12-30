@@ -1058,6 +1058,21 @@ class EvidenceControls(unittest.TestCase):
                 ),
             ),
             (
+                "cbmc_colon_timed_out_failed_check",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("CBMC: timed out",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
                 "embedded_verification_marker_in_failed_check",
                 session_output(
                     [
@@ -1895,6 +1910,41 @@ class EvidenceControls(unittest.TestCase):
                 "emit_kw_use!(use);\n",
                 {"cap::<unsupported_macro_invocation:emit_kw_use>"},
             ),
+            (
+                "macro_generated_keyword_metavar_colon_path",
+                "macro_rules! emit_kw_colon {\n"
+                "    ($kw:ident) => {\n"
+                "        #[kani::proof] fn first_kw_colon() {}\n"
+                "        $kw ::kani as k;\n"
+                "        #[k::proof] fn hidden_kw_colon() {}\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_colon!(use);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_colon>"},
+            ),
+            (
+                "macro_generated_keyword_metavar_braced_import",
+                "macro_rules! emit_kw_brace {\n"
+                "    ($kw:ident) => {\n"
+                "        #[kani::proof] fn first_kw_brace() {}\n"
+                "        $kw {kani as k};\n"
+                "        #[k::proof] fn hidden_kw_brace() {}\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_brace!(use);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_brace>"},
+            ),
+            (
+                "macro_generated_keyword_metavar_adjacent",
+                "macro_rules! emit_kw_adj {\n"
+                "    ($kw:ident, $n:ident) => {\n"
+                "        #[kani::proof] fn first_kw_adj() {}\n"
+                "        $kw$n;\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_adj!(mod, extra);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_adj>"},
+            ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
         macro_b, _mod_b = runner._collect_bound_names("use crate::shared::{stringify};")
@@ -1943,6 +1993,23 @@ class EvidenceControls(unittest.TestCase):
                 "emit_inert_str!(first);\n"
             ),
             {"first"},
+        )
+        # Ordinary `for $i in ...` loops inside proof macros must NOT be misclassified.
+        self.assertEqual(
+            runner._extract_proof_rules(
+                "macro_rules! emit_for_loop {\n"
+                "    ($i:ident) => {\n"
+                "        #[kani::proof]\n"
+                "        fn known() {\n"
+                "            for $i in 0..2 {\n"
+                "                assert!($i < 2);\n"
+                "            }\n"
+                "        }\n"
+                "    };\n"
+                "}\n"
+                "emit_for_loop!(i);\n"
+            ),
+            {"known"},
         )
         self.assertIn(
             "<unsupported_external_mod:extra>",
@@ -2276,6 +2343,84 @@ class EvidenceControls(unittest.TestCase):
             report = json.loads(out_path.read_text())
             self.assertEqual(report["status"], "failed")
             self.assertTrue(any("lock release failed" in err for err in report["errors"]))
+
+            # Valid argparse target-directory values (`-` and `-1`) must still write argument-error JSON.
+            for td_args in (["--target-dir", "-"], ["--target-dir=-"], ["--target-dir", "-1"]):
+                with self.subTest(target_dir_args=td_args), patch.object(
+                    runner, "_write_json_atomic"
+                ) as mock_write:
+                    with self.assertRaises(SystemExit) as ctx:
+                        runner.main(td_args + ["--output", str(out_path), "--jobs", "0"])
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertTrue(mock_write.called)
+
+            # Publication lock serializes report writes across concurrent runs sharing a target dir.
+            import threading
+            import time
+
+            pub_order = []
+            a_writing = threading.Event()
+            release_a = threading.Event()
+            orig_write = runner._write_json_atomic
+            run_counter = {"n": 0}
+            counter_lock = threading.Lock()
+
+            def fake_prove_seq(_contract, _args, meta_out=None):
+                with counter_lock:
+                    run_counter["n"] += 1
+                    idx = run_counter["n"]
+                if meta_out is not None:
+                    meta_out.update(
+                        {
+                            "selected_count": 1,
+                            "executed_count": 1,
+                            "exit_code": 0 if idx == 1 else 1,
+                            "expected_complete": 1,
+                            "actual_complete": 1,
+                            "skipped_slow": [],
+                            "errors": [] if idx == 1 else ["second run failed"],
+                        }
+                    )
+                return (idx == 1), {"cap::rule": ("proven" if idx == 1 else "failed", 0.1)}
+
+            def recording_write(path, payload):
+                pub_order.append(payload["status"])
+                if payload["status"] == "passed":
+                    a_writing.set()
+                    release_a.wait(timeout=5)
+                orig_write(path, payload)
+
+            results_rc = []
+            with patch.object(
+                runner, "_load_locked_contract", return_value=(contract, {"a": "1", runner_key: runner_sha})
+            ), patch.object(
+                runner, "compute_evidence_sha256", return_value={"a": "1", runner_key: runner_sha}
+            ), patch.object(runner, "check_cargo_lock"), patch.object(
+                runner.subprocess, "run", return_value=good_ver
+            ), patch.object(runner, "prove", side_effect=fake_prove_seq), patch.object(
+                runner, "_write_json_atomic", side_effect=recording_write
+            ):
+                t_a = threading.Thread(
+                    target=lambda: results_rc.append(
+                        runner.main(["--target-dir", str(target_dir), "--output", str(out_path)])
+                    )
+                )
+                t_b = threading.Thread(
+                    target=lambda: results_rc.append(
+                        runner.main(["--target-dir", str(target_dir), "--output", str(out_path)])
+                    )
+                )
+                t_a.start()
+                self.assertTrue(a_writing.wait(timeout=5))
+                t_b.start()
+                time.sleep(0.05)
+                self.assertEqual(pub_order, ["passed"])
+                release_a.set()
+                t_a.join(timeout=5)
+                t_b.join(timeout=5)
+            self.assertEqual(pub_order, ["passed", "failed"])
+            self.assertEqual(json.loads(out_path.read_text())["status"], "failed")
+            self.assertEqual(sorted(results_rc), [0, 1])
 
 
 if __name__ == "__main__":

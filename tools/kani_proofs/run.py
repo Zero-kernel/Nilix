@@ -56,6 +56,7 @@ KANI_VERSION_RE = re.compile(
 )
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
 LOCK_FILENAME = ".kani-runner.lock"
+PUBLICATION_LOCK_FILENAME = ".kani-runner.publish.lock"
 # Unified infrastructure / solver / tool error patterns applied to BOTH
 # `Failed Checks:` lines and standalone diagnostic lines in Kani terse output.
 INFRA_AND_DIAGNOSTIC_PATTERNS = (
@@ -91,6 +92,13 @@ PROPERTY_STATUS_RE = re.compile(
 RUSTC_OR_TOOL_ERROR_RE = re.compile(
     r"(?:^|[\s(\[])error(?:\s*\[e\d+\])?\s*:(?!:)", re.IGNORECASE
 )
+# Match CBMC failure/timeout/OOM diagnostics regardless of separating punctuation (`CBMC: timed out`).
+CBMC_DIAGNOSTIC_RE = re.compile(
+    r"\bcbmc\s*[:\-]?\s*(?:failed|timed\s+out|timeout|error|crashed|"
+    r"appears\s+to\s+have\s+run\s+out\s+of\s+memory|out\s+of\s+memory)\b",
+    re.IGNORECASE,
+)
+_ARGPARSE_NEGATIVE_NUMBER_RE = re.compile(r"^-\d+$|^-\d*\.\d+$")
 
 
 class RunnerError(RuntimeError):
@@ -211,6 +219,8 @@ def _is_infra_or_diagnostic_error(text):
     if any(marker in lowered for marker in INFRA_AND_DIAGNOSTIC_PATTERNS):
         return True
     if PROPERTY_STATUS_RE.search(plain):
+        return True
+    if CBMC_DIAGNOSTIC_RE.search(normalized):
         return True
     return bool(RUSTC_OR_TOOL_ERROR_RE.search(normalized))
 
@@ -1194,6 +1204,19 @@ def _macro_invocations_in_transcriber(transcriber, macro_bound=(), mod_bound=())
     return calls
 
 
+def _has_keyword_metavar(transcriber):
+    """Reject metavariables in item/statement-keyword positions without flagging `for $i in ...`."""
+    return bool(
+        re.search(
+            r"(?:\A|[;{}\]]|\$\s*\(|\b(?:pub(?:\s*\([^)]*\))?|unsafe|async)\s+)"
+            r"\s*\$\s*[A-Za-z_][A-Za-z0-9_]*"
+            r"(?:\s+(?!(?:as|in|is|where|match|if|else|return|break|continue)\b)"
+            r"[A-Za-z_][A-Za-z0-9_]*|\s*(?:\$|::|\{))",
+            transcriber,
+        )
+    )
+
+
 def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
     """Classify a supported proof-generating macro_rules! body; fail closed on all others."""
     arms = _parse_macro_arms(body)
@@ -1246,7 +1269,7 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
 
         # Reject any active `kani` import/alias, external `mod name;` (literal or metavariable),
         # `macro_use` attributes, or metavariables in keyword/item-introducing positions
-        # (e.g. `$kw $n;`, `$kw kani as k;`) after masking genuinely inert `stringify!`.
+        # (e.g. `$kw $n;`, `$kw$n;`, `$kw ::kani as k;`, `$kw {kani as k};`) after masking inert `stringify!`.
         if (
             re.search(r"\buse\b[^;]*\bkani\b", transcriber)
             or re.search(r"\bextern\s+crate\b[^;]*\bkani\b", transcriber)
@@ -1254,10 +1277,7 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
                 r"\bmod(?:\s+[A-Za-z_][A-Za-z0-9_]*|\s*\$\s*[A-Za-z_][A-Za-z0-9_]*)\s*;",
                 transcriber,
             )
-            or re.search(
-                r"\$\s*[A-Za-z_][A-Za-z0-9_]*\s+(?:(?!as\b)[A-Za-z_][A-Za-z0-9_]*|\$)",
-                transcriber,
-            )
+            or _has_keyword_metavar(transcriber)
             or _has_macro_use_attr(transcriber)
         ):
             return {
@@ -1983,9 +2003,9 @@ def mutate(contract, args):
 
 
 @contextmanager
-def _target_lock(target_dir):
+def _acquire_file_lock(target_dir, filename):
     target_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = target_dir / LOCK_FILENAME
+    lock_path = target_dir / filename
     handle = lock_path.open("a+")
     try:
         if fcntl is not None:
@@ -1997,6 +2017,18 @@ def _target_lock(target_dir):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
             handle.close()
+
+
+@contextmanager
+def _target_lock(target_dir):
+    with _acquire_file_lock(target_dir, LOCK_FILENAME):
+        yield
+
+
+@contextmanager
+def _publication_lock(target_dir):
+    with _acquire_file_lock(target_dir, PUBLICATION_LOCK_FILENAME):
+        yield
 
 
 def _write_json_atomic(path, payload):
@@ -2063,9 +2095,15 @@ def _check_output_safety(output_path, target_dir=None):
     try:
         raw_out = Path(output_path)
         resolved_out = raw_out.resolve()
-        if raw_out.name == LOCK_FILENAME or resolved_out.name == LOCK_FILENAME:
+        if raw_out.name in (LOCK_FILENAME, PUBLICATION_LOCK_FILENAME) or resolved_out.name in (
+            LOCK_FILENAME,
+            PUBLICATION_LOCK_FILENAME,
+        ):
             return False, f"refusing to overwrite runner lock file: {output_path}"
-        if target_dir is not None and resolved_out == (Path(target_dir) / LOCK_FILENAME).resolve():
+        if target_dir is not None and resolved_out in (
+            (Path(target_dir) / LOCK_FILENAME).resolve(),
+            (Path(target_dir) / PUBLICATION_LOCK_FILENAME).resolve(),
+        ):
             return False, f"refusing to overwrite runner lock file: {output_path}"
         src_root = (HERE / "src").resolve()
         if resolved_out.suffix == ".rs":
@@ -2118,6 +2156,10 @@ def _extract_unambiguous_output_path(argv):
     return None
 
 
+def _is_argparse_option_value(tok):
+    return not tok.startswith("-") or tok == "-" or bool(_ARGPARSE_NEGATIVE_NUMBER_RE.match(tok))
+
+
 def _extract_unambiguous_target_dir(argv):
     """Best-effort extraction of `--target-dir` (or default `HERE / 'target'`) for error-report safety."""
     tokens = list(sys.argv[1:] if argv is None else argv)
@@ -2128,7 +2170,7 @@ def _extract_unambiguous_target_dir(argv):
         if tok == "--":
             break
         if tok == "--target-dir":
-            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+            if i + 1 < len(tokens) and _is_argparse_option_value(tokens[i + 1]):
                 dirs.append(tokens[i + 1])
                 i += 2
                 continue
@@ -2297,72 +2339,80 @@ def main(argv=None):
     began = time.monotonic()
     try:
         initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
-        with _target_lock(args.target_dir):
-            if args.output is not None:
-                safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
-                if not safe:
-                    raise RunnerError(reason)
-            contract, pre_hashes = _load_locked_contract()
-            report["evidence_sha256"] = pre_hashes
-            if pre_hashes.get(runner_key) != initial_runner_hash:
-                raise RunnerError(
-                    f"runner script {runner_key} changed while waiting for target lock"
-                )
-            report["kani_version"] = _check_kani_version(contract["kani"])
-            check_cargo_lock()
-            drift = undeclared(contract)
-            if drift:
-                raise RunnerError(
-                    f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}"
-                )
-            if args.mutations:
-                ok, results = mutate(contract, args)
-                report["results"] = results
-                report["selected_count"] = results.get("selected_mutations", 0)
-                report["executed_count"] = results.get("executed_mutations", 0)
-                report["errors"].extend(results.get("errors", []))
-            else:
-                prove_meta = {}
-                ok, results = prove(contract, args, meta_out=prove_meta)
-                report["results"] = results
-                report["selected_count"] = prove_meta.get("selected_count", 0)
-                report["executed_count"] = prove_meta.get("executed_count", 0)
-                report["exit_code"] = prove_meta.get("exit_code")
-                report["expected_complete"] = prove_meta.get("expected_complete")
-                report["actual_complete"] = prove_meta.get("actual_complete")
-                report["skipped_slow"] = prove_meta.get("skipped_slow", [])
-                report["errors"].extend(prove_meta.get("errors", []))
-            post_hashes = compute_evidence_sha256()
-            if post_hashes != pre_hashes:
+        with _publication_lock(args.target_dir):
+            try:
+                with _target_lock(args.target_dir):
+                    if args.output is not None:
+                        safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
+                        if not safe:
+                            raise RunnerError(reason)
+                    contract, pre_hashes = _load_locked_contract()
+                    report["evidence_sha256"] = pre_hashes
+                    if pre_hashes.get(runner_key) != initial_runner_hash:
+                        raise RunnerError(
+                            f"runner script {runner_key} changed while waiting for target lock"
+                        )
+                    report["kani_version"] = _check_kani_version(contract["kani"])
+                    check_cargo_lock()
+                    drift = undeclared(contract)
+                    if drift:
+                        raise RunnerError(
+                            f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}"
+                        )
+                    if args.mutations:
+                        ok, results = mutate(contract, args)
+                        report["results"] = results
+                        report["selected_count"] = results.get("selected_mutations", 0)
+                        report["executed_count"] = results.get("executed_mutations", 0)
+                        report["errors"].extend(results.get("errors", []))
+                    else:
+                        prove_meta = {}
+                        ok, results = prove(contract, args, meta_out=prove_meta)
+                        report["results"] = results
+                        report["selected_count"] = prove_meta.get("selected_count", 0)
+                        report["executed_count"] = prove_meta.get("executed_count", 0)
+                        report["exit_code"] = prove_meta.get("exit_code")
+                        report["expected_complete"] = prove_meta.get("expected_complete")
+                        report["actual_complete"] = prove_meta.get("actual_complete")
+                        report["skipped_slow"] = prove_meta.get("skipped_slow", [])
+                        report["errors"].extend(prove_meta.get("errors", []))
+                    post_hashes = compute_evidence_sha256()
+                    if post_hashes != pre_hashes:
+                        ok = False
+                        report["errors"].append("evidence inputs changed during verification")
+                # Mark passed ONLY after releasing _target_lock cleanly.
+                if ok:
+                    report["status"] = "passed"
+            except Exception as error:
                 ok = False
-                report["errors"].append("evidence inputs changed during verification")
-        # Mark passed ONLY after releasing _target_lock cleanly.
-        if ok:
-            report["status"] = "passed"
+                report["status"] = "failed"
+                report["errors"].append(f"{type(error).__name__}: {error}")
+                print(f"Kani runner error: {error}", file=sys.stderr)
+            finally:
+                if args.output:
+                    safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
+                    if not safe:
+                        ok = False
+                        report["status"] = "failed"
+                        report["errors"].append(reason)
+                        print(f"Kani runner error: {reason}", file=sys.stderr)
+                    else:
+                        try:
+                            _write_json_atomic(args.output, report)
+                        except OSError as write_err:
+                            ok = False
+                            report["status"] = "failed"
+                            report["errors"].append(f"{type(write_err).__name__}: {write_err}")
+                            print(
+                                f"Kani runner error: failed to write report {args.output}: {write_err}",
+                                file=sys.stderr,
+                            )
     except Exception as error:
         ok = False
         report["status"] = "failed"
         report["errors"].append(f"{type(error).__name__}: {error}")
         print(f"Kani runner error: {error}", file=sys.stderr)
     finally:
-        if args.output:
-            safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
-            if not safe:
-                ok = False
-                report["status"] = "failed"
-                report["errors"].append(reason)
-                print(f"Kani runner error: {reason}", file=sys.stderr)
-            else:
-                try:
-                    _write_json_atomic(args.output, report)
-                except OSError as write_err:
-                    ok = False
-                    report["status"] = "failed"
-                    report["errors"].append(f"{type(write_err).__name__}: {write_err}")
-                    print(
-                        f"Kani runner error: failed to write report {args.output}: {write_err}",
-                        file=sys.stderr,
-                    )
         print(
             f"{'PASSED' if ok else 'FAILED'}: {report['executed_count']}/{report['selected_count']} "
             f"checks in {time.monotonic() - began:.0f}s"

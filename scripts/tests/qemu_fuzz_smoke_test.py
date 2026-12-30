@@ -688,15 +688,95 @@ class GuestEvidenceTests(unittest.TestCase):
             f"raise SystemExit(mod.main(['--kernel', {str(fake_esp / 'kernel.elf')!r}, '--artifacts', {str(verif_sig_out)!r}, '--timeout', '30']))\n"
         )
         verif_sig_proc = subprocess.Popen(
-            [sys.executable, "-c", verif_sig_driver], stdout=subprocess.PIPE, text=True
+            [sys.executable, "-u", "-c", verif_sig_driver], stdout=subprocess.PIPE, text=True
         )
         verif_stdout, _ = verif_sig_proc.communicate(timeout=10)
         self.assertEqual(verif_sig_proc.returncode, -signal.SIGTERM)
+        self.assertIn("QEMU-FUZZ-GATE FAIL:", verif_stdout)
         self.assertNotIn("QEMU-FUZZ-GATE PASS", verif_stdout)
         vs_dirs = list(verif_sig_out.glob("gate-*"))
         self.assertEqual(len(vs_dirs), 1)
         self.assertEqual((vs_dirs[0] / "status").read_text(), f"{128 + int(signal.SIGTERM)}\n")
         self.assertTrue((vs_dirs[0] / "artifacts.sha256.json").is_file())
+
+        # SIGTERM arriving during finalization (hashing adapter.log or writing artifacts.sha256.json)
+        # must NOT print PASS and must leave status=143 matching its manifest hash.
+        for fin_case in ("hash_adapter_log", "write_manifest"):
+            with self.subTest(finalization_sigterm=fin_case):
+                fin_sig_out = self.root / f"gate-fin-{fin_case}"
+                hook = (
+                    "real_sha = mod.sha256\n"
+                    "sent = [False]\n"
+                    "def trig_sha(path):\n"
+                    "    if not sent[0] and pathlib.Path(path).name == 'adapter.log':\n"
+                    "        sent[0] = True\n"
+                    "        signal.raise_signal(signal.SIGTERM)\n"
+                    "    return real_sha(path)\n"
+                    "mod.sha256 = trig_sha\n"
+                    if fin_case == "hash_adapter_log"
+                    else (
+                        "real_write = pathlib.Path.write_text\n"
+                        "sent = [False]\n"
+                        "def trig_write(self_p, *a, **kw):\n"
+                        "    if not sent[0] and self_p.name == 'artifacts.sha256.json':\n"
+                        "        sent[0] = True\n"
+                        "        signal.raise_signal(signal.SIGTERM)\n"
+                        "    return real_write(self_p, *a, **kw)\n"
+                        "pathlib.Path.write_text = trig_write\n"
+                    )
+                )
+                fin_driver = (
+                    "import pathlib, signal, sys\n"
+                    f"sys.path.insert(0, {repo_root_early!r})\n"
+                    "import scripts.gates.qemu.qemu_fuzz_smoke as mod\n"
+                    "mod.source_identity = lambda *a, **kw: {'revision': 'deadbeef'}\n"
+                    "mod.run_adapter = lambda cmd, cwd, env, log, timeout, **kw: (pathlib.Path(log).write_text(''), 0)[1]\n"
+                    "mod.linux_reference = lambda: {'version': 'test'}\n"
+                    "mod.check_guest_evidence = lambda *a, **kw: None\n"
+                    + hook
+                    + f"raise SystemExit(mod.main(['--kernel', {str(fake_esp / 'kernel.elf')!r}, '--artifacts', {str(fin_sig_out)!r}, '--timeout', '30']))\n"
+                )
+                fin_proc = subprocess.Popen(
+                    [sys.executable, "-u", "-c", fin_driver], stdout=subprocess.PIPE, text=True
+                )
+                fin_stdout, _ = fin_proc.communicate(timeout=10)
+                self.assertEqual(fin_proc.returncode, -signal.SIGTERM)
+                self.assertNotIn("QEMU-FUZZ-GATE PASS", fin_stdout)
+                self.assertIn("QEMU-FUZZ-GATE ARTIFACTS:", fin_stdout)
+                f_dirs = list(fin_sig_out.glob("gate-*"))
+                self.assertEqual(len(f_dirs), 1)
+                expected_status = f"{128 + int(signal.SIGTERM)}\n"
+                self.assertEqual((f_dirs[0] / "status").read_text(), expected_status)
+                manifest = json.loads((f_dirs[0] / "artifacts.sha256.json").read_text())
+                self.assertEqual(
+                    manifest["status"],
+                    hashlib.sha256(expected_status.encode()).hexdigest(),
+                )
+
+        # SIGTERM arriving between post-spawn check and proc.wait() must interrupt promptly,
+        # not block for the full adapter timeout.
+        post_spawn_log = self.root / "post-spawn-sig.log"
+        post_spawn_driver = (
+            "import linecache, pathlib, signal, sys, time\n"
+            f"sys.path.insert(0, {repo_root_early!r})\n"
+            "import scripts.gates.qemu.qemu_fuzz_smoke as mod\n"
+            "fired = [False]\n"
+            "def trace(frame, event, arg):\n"
+            "    if not fired[0] and event == 'line' and frame.f_code is mod.run_adapter.__code__:\n"
+            "        line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()\n"
+            "        if line == 'returncode = proc.wait(timeout=timeout_seconds)':\n"
+            "            fired[0] = True\n"
+            "            signal.raise_signal(signal.SIGTERM)\n"
+            "    return trace\n"
+            "sys.settrace(trace)\n"
+            "t0 = time.monotonic()\n"
+            f"mod.run_adapter([sys.executable, '-c', 'import time; time.sleep(5)'], '.', None, pathlib.Path({str(post_spawn_log)!r}), 2.0, grace_seconds=0.2)\n"
+        )
+        t0 = time.monotonic()
+        ps_proc = subprocess.run([sys.executable, "-u", "-c", post_spawn_driver], timeout=5)
+        elapsed_ps = time.monotonic() - t0
+        self.assertEqual(ps_proc.returncode, -signal.SIGTERM)
+        self.assertLess(elapsed_ps, 1.0)
 
         # Finalization OSError after SIGTERM must STILL propagate SIGTERM (exit -15, not exit 1).
         finerr_sig_out = self.root / "gate-finerr-sigterm"
