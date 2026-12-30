@@ -2514,7 +2514,7 @@ impl BlockDevice for VirtioBlkDevice {
         for (idx, &(sector, buf)) in writes.iter().enumerate() {
             let written = match self.do_request(sector, SyncRequestData::Write(buf)) {
                 Ok(written) => written,
-                Err(BlockError::NoMem) if idx > 0 => return Err(BlockError::Io),
+                Err(BlockError::NoMem | BlockError::Busy) if idx > 0 => return Err(BlockError::Io),
                 Err(e) => return Err(e),
             };
             if written != buf.len() {

@@ -2046,8 +2046,16 @@ impl Ext2Fs {
                             scratch,
                         )?;
                     } else {
-                        self.write_block(phys, &data_buf)?;
-                        self.flush_device()?;
+                        if let Err(error) = self.write_block(phys, &data_buf) {
+                            if !Self::is_clean_presubmit_error(error) {
+                                self.io_faulted.store(true, Ordering::Release);
+                            }
+                            return Err(error);
+                        }
+                        if let Err(error) = self.flush_device() {
+                            self.io_faulted.store(true, Ordering::Release);
+                            return Err(error);
+                        }
                     }
                     let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
                     inode.size.store(logical_size, Ordering::Release);
@@ -3243,6 +3251,7 @@ mod tests {
         data: Mutex<Vec<u8>>,
         before_bitmap: Mutex<Option<Vec<u8>>>,
         coalesce: bool,
+        pressure: Mutex<Option<(usize, usize, BlockError)>>,
         #[cfg(feature = "host_harness")]
         pause_bitmap: AtomicUsize,
     }
@@ -3253,9 +3262,22 @@ mod tests {
                 data: Mutex::new(bytes),
                 before_bitmap: Mutex::new(None),
                 coalesce: false,
+                pressure: Mutex::new(None),
                 #[cfg(feature = "host_harness")]
                 pause_bitmap: AtomicUsize::new(0),
             }
+        }
+
+        fn before_request(&self) -> Result<(), BlockError> {
+            if let Some((skip, remaining, error)) = self.pressure.lock().as_mut() {
+                if *skip > 0 {
+                    *skip -= 1;
+                } else if *remaining > 0 {
+                    *remaining -= 1;
+                    return Err(*error);
+                }
+            }
+            Ok(())
         }
     }
 
@@ -3288,6 +3310,7 @@ mod tests {
             Ok(buf.len())
         }
         fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+            self.before_request()?;
             let off = (sector as usize) * 512;
             let mut guard = self.data.lock();
             if off + buf.len() > guard.len() {
@@ -3322,6 +3345,7 @@ mod tests {
             Ok(buf.len())
         }
         fn flush(&self) -> Result<(), BlockError> {
+            self.before_request()?;
             Ok(())
         }
         fn submit_bio(&self, _bio: Bio) -> Result<(), BlockError> {
@@ -4230,5 +4254,102 @@ mod tests {
             .lookup(&remounted.root_inode(), "punch_depth1.bin")
             .unwrap();
         assert_eq!(rd.seek_data(0), Ok(2 * 4096));
+    }
+
+    #[test]
+    fn extent_checkpoint_pressure_and_standalone_overwrite_fault_semantics() {
+        const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+        const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1) Extent mutation, truncate, and punch_hole encountering a pending
+        //    delayed checkpoint under transient pressure must stay healthy,
+        //    retain the pending epoch, and avoid running the dependent extent
+        //    mutation prematurely.
+        let mut raw_dev = MemBlockDev::new(build_ext4_test_image());
+        raw_dev.coalesce = true;
+        let dev = Arc::try_new(raw_dev).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount coalescing ext4");
+        let root = fs.root_inode();
+        let file = {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            fs.create(&root, "ext_ckpt.bin", FileMode::regular(0o644), &ctx)
+                .expect("create ext_ckpt.bin")
+        };
+        assert_eq!(file.write_at(0, &[0x61u8; 4096]), Ok(4096));
+        assert_eq!(file.write_at(4096, &[0x62u8; 4096]), Ok(4096));
+
+        // Create a fresh pending delayed epoch (FileCreate is delayed on 4 KiB
+        // coalescing devices) before invoking extent operations.
+        let _other = {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            fs.create(&root, "pending_tx.bin", FileMode::regular(0o644), &ctx)
+                .expect("create pending_tx.bin")
+        };
+        let pending = fs.pending_checkpoint_count.load(Ordering::Acquire);
+        assert!(pending > 0);
+
+        // Exhaust checkpoint retries during extent write, truncate, and punch_hole.
+        *dev.pressure.lock() = Some((0, 4, BlockError::Busy));
+        assert_eq!(file.write_at(8192, &[0x63u8; 4096]), Err(FsError::Again));
+        assert_eq!(fs.ensure_io_healthy(), Ok(()));
+        assert!(fs.retry_checkpoint.load(Ordering::Acquire));
+        assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), pending);
+        assert_eq!(file.stat().unwrap().size, 8192);
+
+        *dev.pressure.lock() = Some((0, 4, BlockError::NoMem));
+        assert_eq!(file.truncate(4096), Err(FsError::NoMem));
+        assert_eq!(fs.ensure_io_healthy(), Ok(()));
+        assert_eq!(file.stat().unwrap().size, 8192);
+
+        *dev.pressure.lock() = Some((0, 4, BlockError::Busy));
+        assert_eq!(
+            file.fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096),
+            Err(FsError::Again)
+        );
+        assert_eq!(fs.ensure_io_healthy(), Ok(()));
+        let mut check = [0u8; 16];
+        assert_eq!(file.read_at(0, &mut check), Ok(16));
+        assert_eq!(check, [0x61u8; 16]);
+
+        // Clearing pressure allows extent write to finish the interrupted
+        // checkpoint and proceed cleanly.
+        *dev.pressure.lock() = None;
+        assert_eq!(file.write_at(8192, &[0x63u8; 4096]), Ok(4096));
+        assert_eq!(fs.ensure_io_healthy(), Ok(()));
+        assert!(!fs.retry_checkpoint.load(Ordering::Acquire));
+        assert_eq!(file.stat().unwrap().size, 12288);
+
+        // 2) Standalone unchanged-inode extent overwrite:
+        //    - Pre-submission `Busy` on `write_block` keeps the mount healthy.
+        //    - Failed `flush_device` AFTER `write_block` MUST poison fail-closed.
+        let ext2_inode = file.as_any().downcast_ref::<Ext2Inode>().unwrap();
+        let same_ts = ext2_inode.raw.read().mtime;
+        assert_eq!(file.write_buffered_at(0, &[0x77u8; 4096]), Ok(4096));
+        {
+            let mut dirty = ext2_inode.dirty.write();
+            dirty.ts = same_ts;
+            dirty.ts_dirty = false;
+        }
+        *dev.pressure.lock() = Some((0, 4, BlockError::Busy));
+        assert_eq!(
+            ext2_inode.flush_dirty_to_disk_with_fs(&fs),
+            Err(FsError::Again)
+        );
+        assert_eq!(fs.ensure_io_healthy(), Ok(()));
+        assert!(!ext2_inode.dirty.read().is_empty());
+
+        // Now let `write_block` succeed (skip=1) and exhaust `flush_device` with
+        // `NoMem`: the mount MUST poison fail-closed because storage changed.
+        *dev.pressure.lock() = Some((1, 4, BlockError::NoMem));
+        assert_eq!(
+            ext2_inode.flush_dirty_to_disk_with_fs(&fs),
+            Err(FsError::NoMem)
+        );
+        assert!(fs.io_faulted.load(Ordering::Acquire));
+        assert_eq!(fs.ensure_io_healthy(), Err(FsError::Io));
     }
 }
