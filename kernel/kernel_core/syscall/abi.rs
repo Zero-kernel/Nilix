@@ -344,6 +344,7 @@ pub(super) const SO_BROADCAST: i32 = 6;
 pub(super) const SO_SNDBUF: i32 = 7;
 pub(super) const SO_RCVBUF: i32 = 8;
 pub(super) const SO_KEEPALIVE: i32 = 9;
+pub(super) const SO_LINGER: i32 = 13;
 pub(super) const SO_REUSEPORT: i32 = 15;
 pub(super) const SO_ATTACH_FILTER: i32 = 26;
 pub(super) const SO_DETACH_BPF: i32 = 27;

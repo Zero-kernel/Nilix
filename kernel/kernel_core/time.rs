@@ -806,6 +806,13 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
             max_delta_ns = max_delta_ns.min(dl_replenish_ns.saturating_sub(tick_ns));
         }
 
+        if let Some(rt_until_ns) = crate::sched_policy::rt_bandwidth_throttled_until_ns(c) {
+            if rt_until_ns <= now_ns {
+                return MIN_IDLE_NS;
+            }
+            max_delta_ns = max_delta_ns.min(rt_until_ns.saturating_sub(now_ns));
+        }
+
         let hr_expiry_ns = crate::hrtimer::next_expiry_ns(c);
         if hr_expiry_ns != u64::MAX {
             if hr_expiry_ns <= now_ns {

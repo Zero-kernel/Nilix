@@ -7188,6 +7188,7 @@ struct PiReschedTargets {
     pids: [ProcessId; 32],
     len: usize,
     overflow: bool,
+    kick_mask: u64,
 }
 
 impl PiReschedTargets {
@@ -7196,6 +7197,7 @@ impl PiReschedTargets {
             pids: [0; 32],
             len: 0,
             overflow: false,
+            kick_mask: 0,
         }
     }
 
@@ -7211,9 +7213,18 @@ impl PiReschedTargets {
         }
     }
 
+    fn push_kick_cpu(&mut self, cpu: usize) {
+        if cpu < 64 {
+            self.kick_mask |= 1u64 << cpu;
+        }
+    }
+
     fn flush(&self) {
         for &pid in &self.pids[..self.len] {
             kernel_core::scheduler_hook::notify_sched_param_changed(pid);
+        }
+        if self.kick_mask != 0 {
+            process::notify_cpuset_kick_cpus(self.kick_mask);
         }
         if self.overflow || self.len > 0 {
             request_resched_from_irq();
@@ -7411,8 +7422,16 @@ fn set_pi_boost_locked(
         return PiHop::NeedsRoom(pid);
     }
     // Room was checked above, so this cannot fail or allocate.
-    if proc.try_update_pi_boost(key, donation).unwrap_or(false) {
+    // Propagate remote settlement kick obligations even when effective priority
+    // did not change (A6-MAJOR-06).
+    let (changed, kick_cpu) = proc
+        .try_update_pi_boost_with_kick(key, donation)
+        .unwrap_or((false, None));
+    if changed {
         resched.push(pid);
+    }
+    if let Some(cpu) = kick_cpu {
+        resched.push_kick_cpu(cpu);
     }
     match proc.get_waiting_on_futex() {
         Some(next) if next != key => PiHop::Next {
@@ -7463,12 +7482,19 @@ fn reserve_pi_boost_room(pid: ProcessId, key: FutexKey) -> bool {
 /// Drop `pid`'s donation for `key` once it released that PI futex with
 /// no kernel state left. A removal never allocates.
 fn drop_pi_boost(pid: ProcessId, key: FutexKey) {
-    let changed = process::get_process(pid).is_some_and(|proc_arc| {
-        proc_arc
-            .lock()
-            .try_update_pi_boost(key, None)
-            .unwrap_or(false)
-    });
+    let (changed, kick_cpu) = process::get_process(pid)
+        .and_then(|proc_arc| {
+            proc_arc
+                .lock()
+                .try_update_pi_boost_with_kick(key, None)
+                .ok()
+        })
+        .unwrap_or((false, None));
+    if let Some(cpu) = kick_cpu {
+        if cpu < 64 {
+            process::notify_cpuset_kick_cpus(1u64 << cpu);
+        }
+    }
     if changed {
         kernel_core::scheduler_hook::notify_sched_param_changed(pid);
         request_resched_from_irq();

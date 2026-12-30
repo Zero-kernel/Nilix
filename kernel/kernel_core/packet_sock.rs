@@ -37,6 +37,7 @@ pub struct PacketSocketState {
     rcvbuf_bytes: AtomicU32,
     sndbuf_bytes: AtomicU32,
     rcvtimeo_us: AtomicU64,
+    pub(crate) linger: net::socket::SocketLinger,
     _heap_charge: HeapCharge,
 }
 
@@ -213,6 +214,7 @@ pub fn create_packet_socket_state(
         rcvbuf_bytes: AtomicU32::new(DEFAULT_PACKET_BUF_BYTES),
         sndbuf_bytes: AtomicU32::new(DEFAULT_PACKET_BUF_BYTES),
         rcvtimeo_us: AtomicU64::new(0),
+        linger: net::socket::SocketLinger::default(),
         _heap_charge: heap_charge,
     }) {
         Ok(s) => s,

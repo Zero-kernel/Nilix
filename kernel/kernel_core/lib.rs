@@ -503,10 +503,12 @@ pub use cgroup::{
     acquire_io_lease_current,
     acquire_io_lease_current_for_device,
     cgroup_count,
-    // CPU quota (cpu.max) enforcement
+    // CPU quota (cpu.max) + cpuacct enforcement
+    charge_cgroup_exec,
     charge_cpu_quota,
     charge_io,
     charge_io_for_device,
+    check_cpu_quota_eligibility_for_cpu,
     check_fork_allowed,
     check_memory_allowed,
     cpu_quota_is_throttled,
@@ -546,6 +548,7 @@ pub use cgroup::{
     CgroupStats,
     CgroupStatsSnapshot,
     CgroupWeak,
+    CpuQuotaEligibility,
     CpuQuotaStatus,
     DeferredNestedIoThrottle,
     IoChargeLease,

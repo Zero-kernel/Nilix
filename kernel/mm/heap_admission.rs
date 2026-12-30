@@ -769,6 +769,13 @@ impl HeapOwner {
         self.total.snapshot().used_bytes == 0
     }
 
+    #[cfg(any(test, feature = "host_harness"))]
+    #[inline]
+    pub fn class_used_bytes(&self, class: HeapClass) -> usize {
+        let (committed, reserved) = unpack(self.classes[class.index()].load(Ordering::Acquire));
+        committed as usize + reserved as usize
+    }
+
     /// Move this same owner, including all pending and committed capacity,
     /// into the real host UID's aggregate. No allocation, owner replacement,
     /// class reset, or registry acquisition while holding the write guard.

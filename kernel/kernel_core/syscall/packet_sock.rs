@@ -1218,6 +1218,9 @@ pub(super) fn sys_packet_setsockopt(
     };
 
     match (level, optname) {
+        (PKT_SOL_SOCKET, SO_LINGER) if sock.domain == AF_INET => {
+            socket::set_linger_option(&sock.linger, optlen, |bytes| copy_from_user(bytes, optval))
+        }
         (PKT_SOL_SOCKET, SO_DETACH_BPF) => {
             net::packet_sock::set_packet_socket_bpf_filter(sock.id, None).map_err(
                 |err| match err {
@@ -1314,6 +1317,12 @@ where
                 return Err(SyscallError::EFAULT);
             }
             write_exact(&bytes[..len])
+        }
+        (PKT_SOL_SOCKET, SO_LINGER) if sock.domain == AF_INET => {
+            if optval_is_null && user_len != 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            socket::get_linger_option(&sock.linger, user_len, write_exact)
         }
         (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) => {
             if optval_is_null {
