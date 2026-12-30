@@ -626,13 +626,15 @@ def _validate_guest_target(code_text, target_name):
         raise ValueError(
             f"{target_name} must have exactly 3 top-level statements (init executor, parse input, match execute), got {len(stmts)}"
         )
-    # Statement 0: strict OnceLock::get_or_init -> configured_executor() with NO early return or input inspection.
+    # Statement 0: strict OnceLock::get_or_init -> configured_executor() with NO early return,
+    # NO input inspection, and ONLY literal/format! fail_boot arguments (no conditional exits or calls).
     if re.search(r"\breturn\b", stmts[0]) or re.search(rf"\b{re.escape(param_name)}\b", stmts[0]):
         raise ValueError(f"{target_name} statement 0 must not return early or inspect {param_name!r}")
+    arg_list_ws = r"(?:\s*,\s*[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)*"
     m_exec = re.fullmatch(
         r"let\s+([A-Za-z_]\w*)\s*=\s*EXECUTOR\s*\.\s*get_or_init\s*\(\s*\|\|\s*\{\s*"
-        r"configured_executor\s*\(\s*\)\s*\.\s*unwrap_or_else\s*\(\s*\|[^|]+\|\s*\{\s*"
-        r"fail_boot\s*\([^;]+\)\s*;\s*\}\s*\)\s*\}\s*\)",
+        r"configured_executor\s*\(\s*\)\s*\.\s*unwrap_or_else\s*\(\s*\|\s*[A-Za-z_]\w*\s*\|\s*\{\s*"
+        rf"fail_boot\s*\(\s*(?:&\s*format!\s*\(\s*{arg_list_ws}\s*\))?\s*\)\s*;?\s*\}}\s*\)\s*\}}\s*\)",
         stmts[0],
         re.S,
     )

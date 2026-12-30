@@ -1,7 +1,9 @@
 """Fail-closed controls for proof evidence (does not substitute for real Kani)."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
@@ -995,6 +997,126 @@ class EvidenceControls(unittest.TestCase):
                 + "Verification  failed for - cap::proofs::extra\n"
                 + "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n",
             ),
+            (
+                "spaced_error_colon_diagnostic",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("error : solver crashed",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "spaced_error_code_colon_diagnostic",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("error[E0308] : mismatched types",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "ansi_colon_sgr_error_diagnostic",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("\x1b[38:2:1:2:3merror: compiler failed\x1b[0m",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "cbmc_timeout_failed_check",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("CBMC timeout",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "embedded_verification_marker_in_failed_check",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("VERIFICATION:- SUCCESSFUL",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "embedded_time_marker_in_failed_check",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("Verification Time: 0.4s",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "embedded_failed_checks_marker_in_failed_check",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("Failed Checks:",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "infra_failed_check_records_diagnostics",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("CBMC failed with status 6",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
         ):
             with self.subTest(bad_mut_case=bad_mut_case):
                 with patch.object(
@@ -1007,6 +1129,38 @@ class EvidenceControls(unittest.TestCase):
                     ok, payload = runner.mutate(contract, args)
                 self.assertFalse(ok)
                 self.assertNotEqual(payload["mutations"]["update bug"], "caught")
+                self.assertTrue(payload["mutation_details"]["update bug"]["errors"])
+                self.assertTrue(payload["errors"])
+
+        # Malformed protocol lines and spaced/ANSI diagnostics fail closed during proof sessions too.
+        for bad_proof_case, extra_line in (
+            ("no_space_thread_prefix", "Thread1: VERIFICATION:- FAILED"),
+            ("missing_colon_verification", "VERIFICATION FAILED"),
+            ("missing_colon_failed_checks", "Failed Checks assertion failed"),
+            ("spaced_asterisks_summary", " * * 1 of 4 failed"),
+            ("spaced_error_colon", "error : solver crashed"),
+            ("spaced_error_code_colon", "error[E0308] : mismatched types"),
+            ("ansi_colon_sgr_error", "\x1b[38:2:1:2:3merror: compiler failed\x1b[0m"),
+        ):
+            with self.subTest(bad_proof_case=bad_proof_case):
+                bad_proof_out = session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="SUCCESSFUL",
+                            summary=" ** 0 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                            extra_lines=(extra_line,),
+                        )
+                    ],
+                    1, 0, 1,
+                )
+                verdicts, session = runner.parse_session(bad_proof_out)
+                self.assertTrue(
+                    session["errors"]
+                    or verdicts.get("ebpf::helper_calls_are_safe::map_update", ("missing",))[0]
+                    != "proven"
+                )
 
         # Bounded numeric parsing rejects huge integers cleanly as tool error without raising.
         huge_int_out = (
@@ -1615,6 +1769,29 @@ class EvidenceControls(unittest.TestCase):
                 "emit_multi_lit!(a);\n",
                 {"cap::<unsupported_macro_invocation:emit_multi_lit>"},
             ),
+            (
+                "cfg_attr_macro_use_shadow_import",
+                "macro_rules! emit_cu { ($a:ident, $b:ident) => { #[kani::proof] fn $a() {} }; }\n"
+                "emit_cu!(first_cu, ignored_cu);\n"
+                "#[cfg_attr(all(), macro_use)]\n"
+                "mod imports_cu {\n"
+                "    macro_rules! emit_cu { ($a:ident, $b:ident) => { #[kani::proof] fn $b() {} }; }\n"
+                "}\n"
+                "emit_cu!(first_cu, hidden_cu);\n",
+                {"cap::first_cu", "cap::<unsupported_macro_invocation:macro_use>"},
+            ),
+            (
+                "extern_crate_kani_alias",
+                "extern crate kani as k;\n"
+                "#[k::proof]\n"
+                "fn hidden_ext_kani() {}\n",
+                {"cap::<unsupported_kani_import>"},
+            ),
+            (
+                "external_mod_declaration",
+                "mod extra;\n",
+                {"cap::<unsupported_external_mod:extra>"},
+            ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
         macro_b, _mod_b = runner._collect_bound_names("use crate::shared::{stringify};")
@@ -1622,6 +1799,23 @@ class EvidenceControls(unittest.TestCase):
         self.assertEqual(
             runner._extract_proof_rules("use crate::shared::{stringify};\nstringify!(extra);\n"),
             {"<unsupported_macro_invocation:stringify>"},
+        )
+        # Sibling modules must not leak local macro bindings across one another.
+        self.assertEqual(
+            runner._extract_proof_rules(
+                "mod a { macro_rules! assert { () => {} } }\n"
+                "mod b { fn util() { assert!(true); } }\n"
+            ),
+            set(),
+        )
+        self.assertEqual(
+            runner._extract_proof_rules(
+                "mod outer {\n"
+                "    mod a { macro_rules! assert { () => {} } }\n"
+                "    mod b { fn util() { assert!(true); } }\n"
+                "}\n"
+            ),
+            set(),
         )
         for case_name, source_text, expected_drift in fail_closed_cases:
             with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
@@ -1699,12 +1893,16 @@ class EvidenceControls(unittest.TestCase):
             other_out = Path(tmp) / "other.json"
             target_dir = Path(tmp) / "target"
             # Reject absent --output destination structurally inside tools/kani_proofs/src/**/*.rs
-            # before locking, and revalidate safety again if an output destination becomes unsafe later.
+            # and the runner lock file (.kani-runner.lock).
             absent_proof_rs = runner.HERE / "src/cap/absent_report_target.rs"
             self.assertFalse(absent_proof_rs.exists())
             safe, reason = runner._check_output_safety(absent_proof_rs)
             self.assertFalse(safe)
             self.assertIn("proof source tree", reason)
+            lock_out = target_dir / runner.LOCK_FILENAME
+            safe_lock, lock_reason = runner._check_output_safety(lock_out, target_dir=target_dir)
+            self.assertFalse(safe_lock)
+            self.assertIn("lock file", lock_reason)
 
             # Invalid CLI arguments with an unambiguous --output must overwrite any stale passed report.
             for cli_err_args in (
@@ -1814,8 +2012,47 @@ class EvidenceControls(unittest.TestCase):
                 ["cargo", "kani", "--version"], 0, "Kani Rust Verifier 0.68.0 (cargo plugin)\n", ""
             )
             contract = runner.load_json_strict((runner.HERE / "rules.json").read_text())
-            with patch.object(runner, "_load_locked_contract", return_value=(contract, {"a": "1"})), patch.object(
-                runner, "compute_evidence_sha256", return_value={"a": "2"}
+            runner_path = Path(runner.__file__).resolve()
+            runner_key = runner_path.relative_to(runner.REPO_ROOT).as_posix()
+            runner_sha = hashlib.sha256(runner_path.read_bytes()).hexdigest()
+
+            # Runner script changing while waiting for _target_lock must fail closed.
+            disk_state = {"bytes": b"# original runner\n"}
+            orig_read_bytes = Path.read_bytes
+
+            def fake_read_bytes(self_path):
+                if self_path.resolve() == runner_path:
+                    return disk_state["bytes"]
+                return orig_read_bytes(self_path)
+
+            @contextmanager
+            def mutating_queue_lock(_target_dir):
+                disk_state["bytes"] = b"# updated runner\n"
+                yield
+
+            with patch.object(runner, "_target_lock", side_effect=mutating_queue_lock), patch.object(
+                runner, "evidence_files", return_value=[runner_path, runner.HERE / "rules.json"]
+            ), patch.object(Path, "read_bytes", fake_read_bytes), patch.object(
+                runner, "validate_contract"
+            ), patch.object(
+                runner, "check_cargo_lock"
+            ), patch.object(
+                runner, "undeclared", return_value=set()
+            ), patch.object(
+                runner.subprocess, "run", return_value=good_ver
+            ), patch.object(
+                runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+            ):
+                rc = runner.main(["--target-dir", str(target_dir), "--output", str(out_path)])
+            self.assertEqual(rc, 1)
+            report = json.loads(out_path.read_text())
+            self.assertEqual(report["status"], "failed")
+            self.assertTrue(any("changed while waiting for target lock" in err for err in report["errors"]))
+
+            with patch.object(
+                runner, "_load_locked_contract", return_value=(contract, {"a": "1", runner_key: runner_sha})
+            ), patch.object(
+                runner, "compute_evidence_sha256", return_value={"a": "2", runner_key: runner_sha}
             ), patch.object(runner, "check_cargo_lock"), patch.object(
                 runner.subprocess, "run", return_value=good_ver
             ), patch.object(
@@ -1827,14 +2064,34 @@ class EvidenceControls(unittest.TestCase):
             self.assertEqual(report["status"], "failed")
             self.assertIn("evidence inputs changed during verification", report["errors"])
 
+            # Final report write failure (e.g. PermissionError) returns 1 and prints FAILED (not PASSED).
+            stdout_buf = io.StringIO()
+            with patch.object(
+                runner, "_load_locked_contract", return_value=(contract, {"a": "1", runner_key: runner_sha})
+            ), patch.object(
+                runner, "compute_evidence_sha256", return_value={"a": "1", runner_key: runner_sha}
+            ), patch.object(runner, "check_cargo_lock"), patch.object(
+                runner.subprocess, "run", return_value=good_ver
+            ), patch.object(
+                runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+            ), patch.object(
+                runner, "_write_json_atomic", side_effect=PermissionError("read-only report dir")
+            ), redirect_stdout(stdout_buf):
+                rc = runner.main(["--target-dir", str(target_dir), "--output", str(out_path)])
+            self.assertEqual(rc, 1)
+            self.assertIn("FAILED:", stdout_buf.getvalue())
+            self.assertNotIn("PASSED:", stdout_buf.getvalue())
+
             @contextmanager
             def failing_lock(_target_dir):
                 yield
                 raise OSError("lock release failed")
 
             with patch.object(runner, "_target_lock", side_effect=failing_lock), patch.object(
-                runner, "_load_locked_contract", return_value=(contract, {"a": "1"})
-            ), patch.object(runner, "compute_evidence_sha256", return_value={"a": "1"}), patch.object(
+                runner, "_load_locked_contract", return_value=(contract, {"a": "1", runner_key: runner_sha})
+            ), patch.object(
+                runner, "compute_evidence_sha256", return_value={"a": "1", runner_key: runner_sha}
+            ), patch.object(
                 runner, "check_cargo_lock"
             ), patch.object(runner.subprocess, "run", return_value=good_ver), patch.object(
                 runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})

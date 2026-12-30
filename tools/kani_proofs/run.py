@@ -54,7 +54,8 @@ COMPLETE_RE = re.compile(
 KANI_VERSION_RE = re.compile(
     r"^(?:kani(?:\s+rust\s+verifier)?)\s+([^\s()]+)", re.IGNORECASE
 )
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
+LOCK_FILENAME = ".kani-runner.lock"
 # Unified infrastructure / solver / tool error patterns applied to BOTH
 # `Failed Checks:` lines and standalone diagnostic lines in Kani terse output.
 INFRA_AND_DIAGNOSTIC_PATTERNS = (
@@ -65,7 +66,9 @@ INFRA_AND_DIAGNOSTIC_PATTERNS = (
     "kani currently doesn't support",
     "cbmc failed",
     "cbmc timed out",
+    "cbmc timeout",
     "verification timed out",
+    "verification timeout",
     "run out of memory",
     "out of memory",
     "solver error",
@@ -83,9 +86,11 @@ PROPERTY_STATUS_RE = re.compile(
     r"\b(?:status\s*:\s*|checkstatus\s*::\s*)(?:error|undetermined|unknown)\b",
     re.IGNORECASE,
 )
-# Match compiler/tool error diagnostics (`error:`, `error[E0308]:`) without
+# Match compiler/tool error diagnostics (`error:`, `error :`, `error[E0308] :`) without
 # matching Rust enum/module paths like `HeapAdmissionError::LimitExceeded`.
-RUSTC_OR_TOOL_ERROR_RE = re.compile(r"(?:^|[\s(\[])error(?:\[e\d+\])?:(?!:)", re.IGNORECASE)
+RUSTC_OR_TOOL_ERROR_RE = re.compile(
+    r"(?:^|[\s(\[])error(?:\s*\[e\d+\])?\s*:(?!\s*:)", re.IGNORECASE
+)
 
 
 class RunnerError(RuntimeError):
@@ -211,25 +216,58 @@ def _is_infra_or_diagnostic_error(text):
 
 
 def _looks_like_malformed_protocol_line(line):
-    """Catch near-protocol lines with irregular spacing/punctuation (e.g. tabs, double spaces)."""
+    """Catch near-protocol lines with irregular spacing/punctuation (e.g. tabs, double spaces, missing colons)."""
     stripped = line.lstrip()
-    if re.match(r"^VERIFICATION\s*[:-]", stripped, re.IGNORECASE) and not line.startswith("VERIFICATION:- "):
+    if re.match(
+        r"^VERIFICATION(?:\s*[:-]|\s+(?:SUCCESSFUL|FAILED|INCONCLUSIVE|UNKNOWN|ERROR|TIMED?\s*OUT)\b)",
+        stripped,
+        re.IGNORECASE,
+    ) and not line.startswith("VERIFICATION:- "):
         return True
-    if re.match(r"^Failed\s+Checks\s*:", stripped) and not line.startswith("Failed Checks:"):
+    if re.match(r"^Failed\s+Checks(?:\s*:|\s+\S|\s*$)", stripped) and not line.startswith("Failed Checks:"):
         return True
     if re.match(r"^Checking\s+harness\b", stripped) and not line.startswith("Checking harness "):
         return True
-    if re.match(r"^Verification\s+Time\s*:", stripped) and not line.startswith("Verification Time:"):
+    if re.match(r"^Verification\s+Time(?:\s*:|\s+\d|\s*$)", stripped) and not line.startswith(
+        "Verification Time:"
+    ):
         return True
-    if re.match(r"^Verification\s+failed\s+for\b", stripped) and not line.startswith("Verification failed for - "):
+    if re.match(r"^Verification\s+failed\s+for\b", stripped) and not line.startswith(
+        "Verification failed for - "
+    ):
         return True
     if re.match(r"^Complete\s*-", stripped) and not line.startswith("Complete - "):
         return True
     if re.match(r"^CBMC\s+timed\s+out\b", stripped) and not line.startswith("CBMC timed out"):
         return True
-    if re.match(r"^Thread\s+", stripped) and not THREAD_RE.match(line):
+    if re.match(r"^\*\s*\*\s*\d+\s+of\s+\d+\b", stripped) and not (
+        SUMMARY_RE.match(line) or COVER_RE.match(line)
+    ):
+        return True
+    if re.match(r"^Thread(?:\s+|\d)", stripped) and not THREAD_RE.match(line):
         return True
     return False
+
+
+def _looks_like_protocol_marker(text):
+    """Return True if text begins with any Kani protocol record marker (valid or malformed)."""
+    stripped = _strip_ansi(text).lstrip()
+    if not stripped:
+        return False
+    return (
+        stripped.startswith("VERIFICATION:-")
+        or stripped.startswith("Failed Checks:")
+        or stripped.startswith("Checking harness")
+        or stripped.startswith("Verification Time:")
+        or stripped.startswith("Verification failed for")
+        or stripped.startswith("Complete -")
+        or stripped.startswith("CBMC timed out")
+        or bool(THREAD_RE.match(stripped))
+        or bool(SUMMARY_RE.match(text))
+        or bool(COVER_RE.match(text))
+        or bool(re.match(r"^\*\s*\*\s*\d+\s+of\s+\d+\b", stripped))
+        or _looks_like_malformed_protocol_line(stripped)
+    )
 
 
 def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
@@ -320,14 +358,14 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
             session_errors.append(f"malformed failed-harness summary line: {clean_raw!r}")
             continue
 
-        if re.match(r"^Thread\s+", clean_raw) and not THREAD_RE.match(clean_raw):
+        if re.match(r"^Thread(?:\s+|\d)", clean_raw) and not THREAD_RE.match(clean_raw):
             session_errors.append(f"malformed thread prefix: {raw!r}")
             continue
         prefix = THREAD_RE.match(clean_raw)
         if prefix:
             thread, line = prefix.groups()
             inner_stripped = line.lstrip()
-            if re.match(r"^Thread\s+", inner_stripped):
+            if re.match(r"^Thread(?:\s+|\d)", inner_stripped):
                 session_errors.append(f"nested thread prefix: {raw!r}")
                 continue
             if re.match(r"^(?:Complete\s*-|Verification\s+failed\s+for\b)", inner_stripped):
@@ -378,6 +416,7 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
                     failed_checks=[],
                     infra_failed_checks=0,
                     infra_failure=False,
+                    infra_details=[],
                     summary=None,
                     cover=None,
                     cover_undetermined=0,
@@ -418,9 +457,15 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
                 row["invalid"] = True
             else:
                 detail = line.removeprefix("Failed Checks:").strip()
-                if _is_infra_or_diagnostic_error(detail):
+                if _looks_like_protocol_marker(detail):
+                    row["invalid"] = True
+                    session_errors.append(
+                        f"protocol marker embedded in Failed Checks detail: {line!r}"
+                    )
+                elif _is_infra_or_diagnostic_error(detail):
                     row["infra_failure"] = True
                     row["infra_failed_checks"] += 1
+                    row["infra_details"].append(detail)
                 else:
                     row["failed_checks"].append(detail)
         elif covers := COVER_RE.match(line):
@@ -475,6 +520,7 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
                     row["closed"] = True
         elif stripped and _is_infra_or_diagnostic_error(line):
             row["infra_failure"] = True
+            row["infra_details"].append(stripped)
 
     verdicts = {}
     for name, row in results.items():
@@ -553,10 +599,16 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
             f"failed-harness summary {sorted(failed_for)} disagrees with raw failed harnesses {sorted(raw_failed)}"
         )
 
+    harness_diagnostics = {
+        name: list(row["infra_details"])
+        for name, row in results.items()
+        if row["infra_details"]
+    }
     return verdicts, {
         "complete": complete,
         "failed_for": failed_for,
         "errors": session_errors,
+        "harness_diagnostics": harness_diagnostics,
     }
 
 
@@ -1077,8 +1129,17 @@ def _mask_spans(text, spans):
     return "".join(out)
 
 
+def _has_macro_use_attr(text):
+    """Return True if any `#![...]` or `#[...]` attribute mentions `macro_use` (including inside `cfg_attr`)."""
+    for m in re.finditer(r"#\s*!?\s*\[", text):
+        inner, _ = _scan_delimited(text, m.end() - 1)
+        if inner is None or re.search(r"\bmacro_use\b", inner):
+            return True
+    return False
+
+
 def _collect_bound_names(text, excluded_spans=()):
-    """Collect macro/import names (`macro_rules!`, `use`) separately from `mod` names."""
+    """Collect macro/import names (`macro_rules!`, `use`, `extern crate`) separately from `mod` names."""
     scan_text = _mask_spans(text, excluded_spans)
     macro_bound = set()
     mod_bound = set()
@@ -1086,6 +1147,13 @@ def _collect_bound_names(text, excluded_spans=()):
         macro_bound.add(m.group(1))
     for m in re.finditer(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\b", scan_text):
         mod_bound.add(m.group(1))
+    for m in re.finditer(
+        r"\bextern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;",
+        scan_text,
+    ):
+        bound = m.group(2) or m.group(1)
+        macro_bound.add(bound)
+        mod_bound.add(bound)
     for m in re.finditer(r"\buse\b([^;]+);", scan_text):
         for ident in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", m.group(1)):
             if ident not in RUST_USE_KEYWORDS:
@@ -1155,10 +1223,14 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
                 "arity": None,
                 "ambiguous": True,
             }
-        # Reject metavariable-driven `use` imports (e.g. `use self::make as $alias;`)
-        # and any `use` importing/aliasing `kani` inside a supported proof transcriber.
-        if re.search(r"\buse\b[^;]*\$", raw_transcriber) or re.search(
-            r"\buse\b[^;]*\bkani\b", raw_transcriber
+        # Reject metavariable-driven `use`/`extern crate` imports, any import/alias of `kani`,
+        # `macro_use` attributes, and external `mod name;` declarations inside a proof transcriber.
+        if (
+            re.search(r"\buse\b[^;]*\$", raw_transcriber)
+            or re.search(r"\buse\b[^;]*\bkani\b", raw_transcriber)
+            or re.search(r"\bextern\s+crate\b[^;]*(?:\$|\bkani\b)", raw_transcriber)
+            or re.search(r"\bmod\s+(?:[A-Za-z_][A-Za-z0-9_]*|\$\w+)\s*;", raw_transcriber)
+            or _has_macro_use_attr(raw_transcriber)
         ):
             return {
                 "literal": [],
@@ -1415,10 +1487,13 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound):
 
     Skips inert `stringify!(...)` argument token trees (unless `stringify` is
     bound via `macro_rules!` or `use` outside inert calls) and uninvoked
-    `macro_rules!` definitions. Returns True on any `kani::proof` token
-    (including `#[cfg_attr(..., kani::proof)]`) or any macro invocation that is
-    not an unqualified built-in expression macro or exact `kani::cover!`.
+    `macro_rules!` definitions. Tracks lexical bindings per module so sibling
+    modules never leak bindings across one another. Returns True on any
+    `kani::proof` token, `macro_use` attribute, `kani` import/`extern crate`,
+    external `mod name;`, or any macro invocation that is not an unqualified
+    built-in expression macro or exact `kani::cover!`.
     """
+    depths = _delimiter_depths(body)
     local_macro_spans = []
     local_macro_body_spans = []
     for m in re.finditer(r"\bmacro_rules\s*!\s*[A-Za-z_][A-Za-z0-9_]*\s*([(\[{])", body):
@@ -1431,15 +1506,31 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound):
         # Mask ONLY the interior of the macro body so `macro_rules! NAME {` headers remain visible.
         local_macro_body_spans.append((m.end(), end_pos - 1))
 
+    nested_mod_spans = []
+    nested_mod_body_spans = []
+    nested_mod_bodies = []
+    for m in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", body):
+        if depths[m.start()] != 0 or any(s <= m.start() < e for s, e in local_macro_spans):
+            continue
+        inner_body, end_pos = _scan_delimited(body, m.end() - 1)
+        if inner_body is None:
+            return True
+        nested_mod_spans.append((m.start(), end_pos))
+        nested_mod_body_spans.append((m.end(), end_pos - 1))
+        nested_mod_bodies.append(inner_body)
+
     inert_stringify_spans, macro_bound, mod_bound = _resolve_inert_stringify_and_bindings(
         body,
-        excluded_spans=local_macro_body_spans,
+        excluded_spans=local_macro_body_spans + nested_mod_body_spans,
         inherited_macro_bound=all_macro_bound,
         inherited_mod_bound=all_mod_bound,
     )
-    if re.search(
-        r"\buse\b[^;]*\bkani\b",
-        _mask_spans(body, local_macro_spans + inert_stringify_spans),
+    active_body = _mask_spans(body, local_macro_spans + nested_mod_spans + inert_stringify_spans)
+    if (
+        _has_macro_use_attr(active_body)
+        or re.search(r"\buse\b[^;]*\bkani\b", active_body)
+        or re.search(r"\bextern\s+crate\b[^;]*\bkani\b", active_body)
+        or re.search(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;", active_body)
     ):
         return True
 
@@ -1449,6 +1540,10 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound):
     pos = 0
     n = len(body)
     while pos < n:
+        skipped_mod = next((e for s, e in nested_mod_spans if s == pos), None)
+        if skipped_mod is not None:
+            pos = skipped_mod
+            continue
         ch = body[pos]
         if ch.isalpha() or ch == "_":
             if pos == 0 or not (body[pos - 1].isalnum() or body[pos - 1] == "_"):
@@ -1485,6 +1580,10 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound):
                 pos += 1
             continue
         pos += 1
+
+    for nested_body in nested_mod_bodies:
+        if _module_contains_proof(nested_body, macro_bound, mod_bound):
+            return True
     return False
 
 
@@ -1527,11 +1626,24 @@ def _extract_proof_rules(source):
             continue
         raw_top_macros.append((match.start(), match.group(1), body))
 
-    # Resolve inert `stringify!(...)` spans and active (macro, mod) bound names across the file
-    # (excluding macro bodies and inert `stringify!` token trees, while keeping
-    # `macro_rules! NAME` headers visible so local definitions like `macro_rules! stringify` bind!).
-    stringify_spans, all_macro_bound, all_mod_bound = _resolve_inert_stringify_and_bindings(
-        cleaned, excluded_spans=macro_body_spans
+    # Identify depth-0 inline `mod NAME { ... }` interiors before resolving top-level bindings
+    # so macro/import declarations inside one module never leak into sibling modules or top level.
+    top_mod_entries = []
+    top_mod_body_spans = []
+    for match in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", cleaned):
+        if depths[match.start()] != 0 or _in_span(match.start(), macro_spans):
+            continue
+        body_inner, end_pos = _scan_delimited(cleaned, match.end() - 1)
+        if body_inner is None:
+            continue
+        top_mod_entries.append((match.start(), end_pos, match.group(1), body_inner))
+        top_mod_body_spans.append((match.end(), end_pos - 1))
+
+    # Resolve inert `stringify!(...)` spans and active depth-0 (macro, mod) bound names
+    # (excluding macro bodies and inline module interiors, while keeping `macro_rules! NAME`
+    # and `mod NAME` headers visible so top-level bindings are captured accurately).
+    stringify_spans, top_macro_bound, top_mod_bound = _resolve_inert_stringify_and_bindings(
+        cleaned, excluded_spans=macro_body_spans + top_mod_body_spans
     )
 
     top_def_counts = {}
@@ -1546,7 +1658,7 @@ def _extract_proof_rules(source):
         redefined = top_def_counts[name] > 1
         direct_proof = bool(re.search(ANY_KANI_PROOF_TOKEN_RE, body))
         if direct_proof and name != "macro_rules" and not has_cfg and not redefined:
-            info = _classify_proof_macro(name, body, all_macro_bound, all_mod_bound)
+            info = _classify_proof_macro(name, body, top_macro_bound, top_mod_bound)
         else:
             info = {
                 "literal": [],
@@ -1561,25 +1673,22 @@ def _extract_proof_rules(source):
     split = set()
     plain = set()
     active_top = _mask_spans(cleaned, macro_spans + stringify_spans)
-    if re.search(
-        r"#\s*\[\s*macro_use\s*\](?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?mod\b",
-        active_top,
-    ):
+    if _has_macro_use_attr(active_top):
         plain.add("<unsupported_macro_invocation:macro_use>")
-    if re.search(r"\buse\b[^;]*\bkani\b", active_top):
+    if re.search(r"\buse\b[^;]*\bkani\b", active_top) or re.search(
+        r"\bextern\s+crate\b[^;]*\bkani\b", active_top
+    ):
         plain.add("<unsupported_kani_import>")
+    for ext_mod in re.finditer(
+        r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", active_top
+    ):
+        plain.add(f"<unsupported_external_mod:{ext_mod.group(1)}>")
 
-    for match in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", cleaned):
-        if depths[match.start()] != 0 or _in_span(match.start(), macro_spans) or _in_span(
-            match.start(), stringify_spans
-        ):
+    for start, end_pos, name, body_inner in top_mod_entries:
+        if _in_span(start, stringify_spans):
             continue
-        name = match.group(1)
-        body_inner, end_pos = _scan_delimited(cleaned, match.end() - 1)
-        if body_inner is None:
-            continue
-        mod_spans.append((match.start(), end_pos))
-        if _module_contains_proof(body_inner, all_macro_bound, all_mod_bound):
+        mod_spans.append((start, end_pos))
+        if _module_contains_proof(body_inner, top_macro_bound, top_mod_bound):
             split.add(name)
 
     direct_fn_attr_spans = []
@@ -1779,6 +1888,16 @@ def mutate(contract, args):
             if item_errors and verdict == "failed":
                 verdict = "tool error"
             if verdict != "failed":
+                if not item_errors:
+                    diag = session.get("harness_diagnostics", {}).get(bug["caught_by"], ())
+                    if diag:
+                        item_errors.append(
+                            f"harness {bug['caught_by']} rejected ({verdict}): {'; '.join(diag)}"
+                        )
+                    else:
+                        item_errors.append(
+                            f"harness {bug['caught_by']} did not produce an assertion failure (verdict={verdict!r})"
+                        )
                 print(output[-3000:], file=sys.stderr)
             label = "caught" if verdict == "failed" and not item_errors else f"missed ({verdict})"
             detail["status"] = label
@@ -1830,7 +1949,7 @@ def mutate(contract, args):
 @contextmanager
 def _target_lock(target_dir):
     target_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = target_dir / ".kani-runner.lock"
+    lock_path = target_dir / LOCK_FILENAME
     handle = lock_path.open("a+")
     try:
         if fcntl is not None:
@@ -1903,10 +2022,14 @@ def _load_locked_contract():
     return contract, hashes
 
 
-def _check_output_safety(output_path):
-    """Return (safe, reason). Fails closed if output_path aliases any evidence input or `src/**/*.rs`."""
+def _check_output_safety(output_path, target_dir=None):
+    """Return (safe, reason). Fails closed if output_path aliases any evidence input, lock file, or `src/**/*.rs`."""
     try:
         resolved_out = Path(output_path).resolve()
+        if resolved_out.name == LOCK_FILENAME:
+            return False, f"refusing to overwrite runner lock file: {output_path}"
+        if target_dir is not None and resolved_out == (Path(target_dir).resolve() / LOCK_FILENAME):
+            return False, f"refusing to overwrite runner lock file: {output_path}"
         src_root = (HERE / "src").resolve()
         if resolved_out.suffix == ".rs":
             try:
@@ -2016,10 +2139,6 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.watch and (args.mutations or args.output):
         parser.error("--watch cannot be combined with --mutations or --output")
-    if args.output is not None:
-        safe, reason = _check_output_safety(args.output)
-        if not safe:
-            parser.error(reason)
     raw_rules = args.rule or []
     if "" in raw_rules and any(text for text in raw_rules):
         parser.error("empty --rule cannot be combined with non-empty --rule filters")
@@ -2028,9 +2147,15 @@ def main(argv=None):
         args.target_dir = args.target_dir.resolve()
     except (OSError, ValueError, RuntimeError) as err:
         parser.error(f"invalid --target-dir {args.target_dir}: {err}")
+    if args.output is not None:
+        safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
+        if not safe:
+            parser.error(reason)
+
+    runner_path = Path(__file__).resolve()
+    runner_key = runner_path.relative_to(REPO_ROOT).as_posix()
 
     if args.watch:
-        runner_path = Path(__file__).resolve()
         initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
         seen = None
         while True:
@@ -2044,7 +2169,11 @@ def main(argv=None):
                     return 1
                 try:
                     with _target_lock(args.target_dir):
-                        contract, _ = _load_locked_contract()
+                        contract, locked_hashes = _load_locked_contract()
+                        if locked_hashes.get(runner_key) != initial_runner_hash:
+                            raise RunnerError(
+                                f"runner script {runner_key} changed while waiting for target lock"
+                            )
                         _check_kani_version(contract["kani"])
                         check_cargo_lock()
                         drift = undeclared(contract)
@@ -2091,13 +2220,18 @@ def main(argv=None):
     ok = False
     began = time.monotonic()
     try:
+        initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
         with _target_lock(args.target_dir):
             if args.output is not None:
-                safe, reason = _check_output_safety(args.output)
+                safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
                 if not safe:
                     raise RunnerError(reason)
             contract, pre_hashes = _load_locked_contract()
             report["evidence_sha256"] = pre_hashes
+            if pre_hashes.get(runner_key) != initial_runner_hash:
+                raise RunnerError(
+                    f"runner script {runner_key} changed while waiting for target lock"
+                )
             report["kani_version"] = _check_kani_version(contract["kani"])
             check_cargo_lock()
             drift = undeclared(contract)
@@ -2135,19 +2269,28 @@ def main(argv=None):
         report["errors"].append(f"{type(error).__name__}: {error}")
         print(f"Kani runner error: {error}", file=sys.stderr)
     finally:
-        print(
-            f"{'PASSED' if ok else 'FAILED'}: {report['executed_count']}/{report['selected_count']} "
-            f"checks in {time.monotonic() - began:.0f}s"
-        )
         if args.output:
-            safe, reason = _check_output_safety(args.output)
+            safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
             if not safe:
                 ok = False
                 report["status"] = "failed"
                 report["errors"].append(reason)
                 print(f"Kani runner error: {reason}", file=sys.stderr)
             else:
-                _write_json_atomic(args.output, report)
+                try:
+                    _write_json_atomic(args.output, report)
+                except OSError as write_err:
+                    ok = False
+                    report["status"] = "failed"
+                    report["errors"].append(f"{type(write_err).__name__}: {write_err}")
+                    print(
+                        f"Kani runner error: failed to write report {args.output}: {write_err}",
+                        file=sys.stderr,
+                    )
+        print(
+            f"{'PASSED' if ok else 'FAILED'}: {report['executed_count']}/{report['selected_count']} "
+            f"checks in {time.monotonic() - began:.0f}s"
+        )
     return 0 if ok else 1
 
 

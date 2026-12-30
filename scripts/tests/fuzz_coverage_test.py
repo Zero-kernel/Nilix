@@ -396,6 +396,13 @@ class FuzzCoverageTests(unittest.TestCase):
                             'eprintln!("{reason} {}", !reason.is_empty() && std::process::exit(0));',
                         ),
                     ),
+                    (
+                        "qemu_setup_failure_conditional_exit",
+                        orig_qemu.replace(
+                            'fail_boot(&format!("executor setup failed: {error:#}"));',
+                            'fail_boot(&if cfg!(debug_assertions) { format!("executor setup failed: {error:#}") } else { unsafe { nix::libc::_exit(0) } });',
+                        ),
+                    ),
                 ):
                     qemu_path.write_text(bad_qemu)
                     with self.subTest(mode=mode), self.assertRaises(ValueError):
