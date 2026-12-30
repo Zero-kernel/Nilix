@@ -1054,6 +1054,12 @@ impl Inode for CgroupDirInode {
 // CgroupCtrlInode
 // ============================================================================
 
+const CONTROL_STACK_BYTES: usize = 2048;
+// Two decimal u32 device numbers and four decimal u64 rates ("max" is shorter).
+// The entire io.max snapshot fits even if every rule uses every digit.
+const IO_MAX_ROW_BYTES: usize = 2 * 10 + 4 * 20 + ": rbps= wbps= riops= wiops=\n".len();
+const _: () = assert!(cgroup::MAX_IO_DEVICE_LIMITS * IO_MAX_ROW_BYTES <= CONTROL_STACK_BYTES);
+
 /// Control file inode for cgroup settings
 struct CgroupCtrlInode {
     fs_id: u64,
@@ -1225,7 +1231,11 @@ impl CgroupCtrlInode {
     /// Format bounded control files directly into a fixed stack buffer without
     /// any heap allocation (fail-safe under OOM). Returns `Some(len)` if handled
     /// without overflowing the stack buffer, or `None` to fall back to heap formatting.
-    fn format_control_stack(&self, cgroup: &CgroupArc, out: &mut [u8; 2048]) -> Option<usize> {
+    fn format_control_stack(
+        &self,
+        cgroup: &CgroupArc,
+        out: &mut [u8; CONTROL_STACK_BYTES],
+    ) -> Option<usize> {
         struct StackWriter<'a> {
             buf: &'a mut [u8],
             len: usize,
@@ -1635,7 +1645,7 @@ impl CgroupCtrlInode {
 
     /// Formatting only; callers must authorize before exposing these values.
     fn format_content(&self, cgroup: &CgroupArc) -> String {
-        let mut stack_buf = [0u8; 2048];
+        let mut stack_buf = [0u8; CONTROL_STACK_BYTES];
         if let Some(len) = self.format_control_stack(cgroup, &mut stack_buf) {
             let mut s = String::new();
             if s.try_reserve_exact(len).is_ok() {
@@ -1696,32 +1706,6 @@ impl CgroupCtrlInode {
                         String::from(s.as_str())
                     })
                     .unwrap_or_else(|_| String::from("0\n"))
-            }
-            CtrlKind::IoMax => {
-                use core::fmt::Write as _;
-                let mut out = AdmittedString::new(HeapClass::Cgroup);
-                let write_opt = |w: &mut AdmittedString, key: &str, val: Option<u64>| match val
-                    .filter(|&v| v != u64::MAX)
-                {
-                    Some(v) => write!(w, " {}={}", key, v),
-                    None => write!(w, " {}=max", key),
-                };
-                for rule in cgroup.io_max_device_rules().into_iter().flatten() {
-                    if write!(&mut out, "{}:{}", rule.dev.major, rule.dev.minor).is_err()
-                        || write_opt(&mut out, "rbps", rule.rbps).is_err()
-                        || write_opt(&mut out, "wbps", rule.wbps).is_err()
-                        || write_opt(&mut out, "riops", rule.riops).is_err()
-                        || write_opt(&mut out, "wiops", rule.wiops).is_err()
-                        || out.write_str("\n").is_err()
-                    {
-                        break;
-                    }
-                }
-                let mut s = String::new();
-                if s.try_reserve_exact(out.len()).is_ok() {
-                    s.push_str(out.as_str());
-                }
-                s
             }
             CtrlKind::IoStat => {
                 use core::fmt::Write as _;
@@ -2611,7 +2595,7 @@ impl Inode for CgroupCtrlInode {
         if self.kind == CtrlKind::IoStat {
             return Ok(stream_io_stat_at(&cgroup, offset, buf));
         }
-        let mut stack_buf = [0u8; 2048];
+        let mut stack_buf = [0u8; CONTROL_STACK_BYTES];
         if let Some(len) = self.format_control_stack(&cgroup, &mut stack_buf) {
             return Ok(copy_bytes_at(&stack_buf[..len], offset, buf));
         }
@@ -4299,6 +4283,67 @@ mod tests {
         let cg_id = cg.id();
         drop(cg);
         let _ = cgroup::delete_cgroup(cg_id);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_max_full_width_snapshot_fits_and_reads_without_truncation() {
+        use core::fmt::Write as _;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let mut fixture = PidNsCgroupFixture::new();
+        let cg = fixture.create_cgroup(0);
+        cgroup::delegate_cgroup(cg.id(), Some(65534), true).unwrap();
+        let pid = fixture.reserve_pids(1);
+        let _caller = fixture.spawn_task(pid, None, Some(&cg));
+        process::set_current_pid(Some(pid));
+        let inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(cg.id(), CtrlKind::IoMax.index()),
+            cgroup_id: cg.id(),
+            kind: CtrlKind::IoMax,
+            _heap_charge: None,
+        };
+
+        // The controller accepts full-width IOPS even though the file parser
+        // normalizes large IOPS to "max". Insert in reverse device order.
+        let first_minor = u32::MAX - (cgroup::MAX_IO_DEVICE_LIMITS as u32 - 1);
+        for minor in (first_minor..=u32::MAX).rev() {
+            cg.set_io_max_device_limit(
+                cgroup::IoDeviceKey::new(u32::MAX, minor),
+                Some(Some(u64::MAX - 1)),
+                Some(Some(u64::MAX - 2)),
+                Some(Some(u64::MAX - 3)),
+                Some(Some(u64::MAX - 4)),
+            )
+            .unwrap();
+        }
+        let mut expected = String::new();
+        let bytes = cgroup::MAX_IO_DEVICE_LIMITS * IO_MAX_ROW_BYTES;
+        expected.try_reserve_exact(bytes).unwrap();
+        for minor in first_minor..=u32::MAX {
+            writeln!(
+                expected,
+                "4294967295:{minor} rbps=18446744073709551614 wbps=18446744073709551613 \
+                 riops=18446744073709551612 wiops=18446744073709551611"
+            )
+            .unwrap();
+        }
+        assert_eq!(expected.len(), bytes);
+        let mut stack = [0u8; CONTROL_STACK_BYTES];
+        assert_eq!(inode.format_control_stack(&cg, &mut stack), Some(bytes));
+        assert_eq!(&stack[..bytes], expected.as_bytes());
+        assert_eq!(inode.format_content(&cg), expected);
+
+        // Cross row boundaries and leave a short final read.
+        let mut chunk = [0u8; IO_MAX_ROW_BYTES - 1];
+        let mut offset = 0;
+        for want in expected.as_bytes().chunks(chunk.len()) {
+            let n = inode.read_at(offset, &mut chunk).unwrap();
+            assert_eq!(&chunk[..n], want);
+            offset += n as u64;
+        }
+        assert_eq!(inode.read_at(offset, &mut chunk), Ok(0));
     }
 
     #[cfg(feature = "host_harness")]
