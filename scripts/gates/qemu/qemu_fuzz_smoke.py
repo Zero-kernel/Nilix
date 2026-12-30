@@ -176,6 +176,11 @@ RESULT_MAGIC = b"NLSYZRS\x00"
 PROTOCOL_VERSION = 2
 PROGRAM_HEADER_SIZE = 128
 RESULT_HEADER_SIZE = 128
+CALL_HEADER_SIZE = 16
+ARG_HEADER_SIZE = 24
+MAX_PROGRAM_SYSCALLS = 64
+MAX_SYSCALL_ARGS = 6
+MAX_BUFFER_CAPACITY = 65536
 KCOV_BITMAP_SIZE = 4096
 RESULT_TAG_SIZE = 32
 PROGRAM_DIGEST_OFFSET = 88
@@ -282,11 +287,71 @@ def parse_adapter_stream(output):
     return launched, adapter_occupancy
 
 
-def _validate_program_binary(path, receipt, syscall_count):
-    """Validate retained V2 program binary, verify its SHA-256 digest, and return its 32-byte auth key."""
+def _decode_program_payload(raw, syscall_count, path):
+    """Decode canonical V2 syscall records from `syz-program.host.bin` into JSON-equivalent shape."""
+    cursor = PROGRAM_HEADER_SIZE
+    syscalls = []
+    for _ in range(syscall_count):
+        if cursor + CALL_HEADER_SIZE > len(raw):
+            raise RuntimeError(f"truncated syscall record header in program binary: {path}")
+        number, record_len, arg_count, flags, reserved = struct.unpack_from("<IIHHI", raw, cursor)
+        if (
+            record_len < CALL_HEADER_SIZE
+            or record_len % 8 != 0
+            or arg_count > MAX_SYSCALL_ARGS
+            or flags != 0
+            or reserved != 0
+            or cursor + record_len > len(raw)
+        ):
+            raise RuntimeError(f"non-canonical syscall record header in program binary: {path}")
+        record_end = cursor + record_len
+        local = cursor + CALL_HEADER_SIZE
+        args = []
+        for _ in range(arg_count):
+            if local + ARG_HEADER_SIZE > record_end:
+                raise RuntimeError(f"truncated argument header in program binary: {path}")
+            kind, r_u8, r_u16, data_len, capacity, r_u32, value = struct.unpack_from(
+                "<BBHIIIQ", raw, local
+            )
+            if r_u8 != 0 or r_u16 != 0 or r_u32 != 0 or capacity > MAX_BUFFER_CAPACITY:
+                raise RuntimeError(f"non-canonical argument header in program binary: {path}")
+            data_start = local + ARG_HEADER_SIZE
+            data_end = data_start + data_len
+            if data_end > record_end:
+                raise RuntimeError(f"truncated argument data in program binary: {path}")
+            data = raw[data_start:data_end]
+            if kind == 0 and data_len == 0 and capacity == 0:
+                arg = {"Immediate": value}
+            elif kind == 1 and data_len == 0 and capacity == 0 and value == 0:
+                arg = "Null"
+            elif kind == 2 and data_len > 0 and data_len == capacity and value == 0:
+                arg = {"Buffer": list(data)}
+            elif kind == 3 and data_len == 0 and capacity > 0 and value == 0:
+                arg = {"Output": {"capacity": capacity}}
+            elif kind == 4 and 0 < data_len <= capacity and value == 0:
+                arg = {"InOut": {"data": list(data), "capacity": capacity}}
+            else:
+                raise RuntimeError(f"non-canonical argument encoding in program binary: {path}")
+            aligned_end = (data_end + 7) & ~7
+            if aligned_end > record_end or raw[data_end:aligned_end] != b"\x00" * (aligned_end - data_end):
+                raise RuntimeError(f"non-canonical argument padding in program binary: {path}")
+            args.append(arg)
+            local = aligned_end
+        if local != record_end:
+            raise RuntimeError(f"trailing bytes inside syscall record in program binary: {path}")
+        syscalls.append({"number": number, "args": args})
+        cursor = record_end
+    if cursor != len(raw):
+        raise RuntimeError(f"trailing bytes after syscall records in program binary: {path}")
+    return {"syscalls": syscalls}
+
+
+def _validate_program_binary(path, receipt, expected_program):
+    """Validate retained V2 program binary, payload syscalls, and SHA-256 digest; return 32-byte auth key."""
     if not path.is_file():
         raise RuntimeError(f"missing retained program binary artifact: {path.parent}")
     raw = path.read_bytes()
+    syscall_count = len(expected_program["syscalls"])
     if len(raw) < PROGRAM_HEADER_SIZE:
         raise RuntimeError(f"program binary shorter than V2 header: {path}")
     if raw[:8] != PROGRAM_MAGIC:
@@ -315,6 +380,9 @@ def _validate_program_binary(path, receipt, syscall_count):
         or not hmac.compare_digest(expected_digest, bytes.fromhex(receipt["program"]))
     ):
         raise RuntimeError(f"program binary identity or digest mismatch: {path}")
+    decoded_program = _decode_program_payload(raw, syscall_count, path)
+    if not _strict_json_equal(decoded_program, expected_program):
+        raise RuntimeError(f"program binary syscall payload mismatch: {path}")
     return raw[56:88]
 
 
@@ -497,7 +565,7 @@ def check_guest_evidence(artifact_root, output, reference=None):
         auth_key = _validate_program_binary(
             run / "syz-program.host.bin",
             receipt,
-            len(values),
+            EXPECTED_PROGRAMS[name],
         )
         _validate_result_binary(
             run / "syz-result.host.bin",
@@ -523,7 +591,7 @@ def _pgrp_alive(pgid):
         return True
 
 
-def _terminate_process_group(proc, grace_seconds=5.0):
+def _terminate_process_group(proc, grace_seconds=5.0, kill_grace_seconds=5.0):
     pgid = proc.pid
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -539,15 +607,17 @@ def _terminate_process_group(proc, grace_seconds=5.0):
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        kill_deadline = time.monotonic() + 5.0
+        kill_deadline = time.monotonic() + kill_grace_seconds
         while time.monotonic() < kill_deadline:
             if proc.poll() is not None and not _pgrp_alive(pgid):
                 break
             time.sleep(0.05)
     try:
-        proc.wait(timeout=5)
+        proc.wait(timeout=kill_grace_seconds)
     except subprocess.TimeoutExpired:
         pass
+    if proc.poll() is None or _pgrp_alive(pgid):
+        raise RuntimeError(f"failed to terminate adapter process group {pgid} after SIGKILL")
 
 
 class _AdapterTerminated(BaseException):
@@ -567,6 +637,7 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
     terminated_by_signal = False
     in_critical = False
     timed_out = False
+    cleanup_error = None
     proc = None
     if threading.current_thread() is threading.main_thread():
         def _on_sigterm(_signum, _frame):
@@ -603,6 +674,8 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
         try:
             if proc is not None and (proc.poll() is None or _pgrp_alive(proc.pid)):
                 _terminate_process_group(proc, grace_seconds=grace_seconds)
+        except Exception as err:
+            cleanup_error = err
         finally:
             in_critical = False
             if prev_sigterm is not None:
@@ -614,6 +687,8 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
         elif callable(prev_sigterm):
             prev_sigterm(signal.SIGTERM, None)
         raise SystemExit(128 + signal.SIGTERM)
+    if cleanup_error is not None:
+        raise cleanup_error
     if timed_out:
         raise RuntimeError(f"adapter timed out after {timeout_seconds}s")
     return returncode

@@ -227,6 +227,52 @@ class FuzzCoverageTests(unittest.TestCase):
                 finally:
                     tf.write_text(orig_tf)
 
+            # Disconnected parser and guest-e2e implementations (unused closure, empty input slice,
+            # or unconditional early return before executor.execute) must be rejected.
+            elf_path = temp_root / "fuzz/fuzz_targets/fuzz_elf_loader.rs"
+            orig_elf = elf_path.read_text()
+            try:
+                for mode, bad_elf in (
+                    (
+                        "elf_unused_closure",
+                        "#![no_main]\nuse libfuzzer_sys::fuzz_target;\n"
+                        "fuzz_target!(|data: &[u8]| {\n"
+                        "    let _ = || kernel_core::validate_elf_image(data);\n"
+                        "});\n",
+                    ),
+                    (
+                        "elf_empty_slice",
+                        "#![no_main]\nuse libfuzzer_sys::fuzz_target;\n"
+                        "fuzz_target!(|_data: &[u8]| {\n"
+                        "    let _ = kernel_core::validate_elf_image(&[]);\n"
+                        "});\n",
+                    ),
+                ):
+                    elf_path.write_text(bad_elf)
+                    with self.subTest(mode=mode), self.assertRaises(ValueError):
+                        validate_contract(temp_root, self.contract)
+            finally:
+                elf_path.write_text(orig_elf)
+
+            qemu_path = temp_root / "fuzz/fuzz_targets/fuzz_syscall_qemu.rs"
+            orig_qemu = qemu_path.read_text()
+            try:
+                for mode, bad_qemu in (
+                    (
+                        "qemu_empty_slice",
+                        orig_qemu.replace("parse_fuzzer_input(data)", "parse_fuzzer_input(&[])"),
+                    ),
+                    (
+                        "qemu_early_return_before_execute",
+                        orig_qemu.replace("match executor.execute(&program) {", "return;\n    match executor.execute(&program) {"),
+                    ),
+                ):
+                    qemu_path.write_text(bad_qemu)
+                    with self.subTest(mode=mode), self.assertRaises(ValueError):
+                        validate_contract(temp_root, self.contract)
+            finally:
+                qemu_path.write_text(orig_qemu)
+
             # Swapping Cargo [[bin]] paths between production and model-only targets must be rejected.
             target_file.write_text(original)
             cargo_toml = temp_root / "fuzz/Cargo.toml"

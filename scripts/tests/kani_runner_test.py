@@ -1028,6 +1028,8 @@ class EvidenceControls(unittest.TestCase):
                 "const QUOTE: char = '\"';\n"
                 "const BQUOTE: u8 = b'\"';\n"
                 "const _: &str = stringify!(#[kani::proof] fn ignored_top_stringify() {});\n"
+                "const _: &str = stringify!(use other::emit as stringify;);\n"
+                "const _: &str = stringify!(macro_rules! assert { () => {} });\n"
                 "fn helper_with_stringify() { let _ = stringify!(#[kani::proof] fn ignored_fn_stringify() {}); }\n"
                 "fn helper_fn(_x: u32) {}\n"
                 "mod helper_only {\n"
@@ -1238,25 +1240,76 @@ class EvidenceControls(unittest.TestCase):
             (
                 "mixed_recognized_and_unclassified_transcriber_proofs",
                 "macro_rules! pair_spaced { ($a:ident, $b:ident) => { #[kani::proof] fn $a() {} #[kani::proof] fn $ b() {} }; }\n"
-                "pair_spaced!(first_a, second_b);\n"
-                "macro_rules! pair_raw { ($a:ident) => { #[kani::proof] fn $a() {} #[kani::proof] fn r#extra_raw() {} }; }\n"
-                "pair_raw!(first_raw);\n",
-                {
-                    "cap::<unsupported_macro_invocation:pair_spaced>",
-                    "cap::<unsupported_macro_invocation:pair_raw>",
-                },
+                "pair_spaced!(first_a, second_b);\n",
+                {"cap::<unsupported_macro_invocation:pair_spaced>"},
+            ),
+            (
+                "raw_ident_redefinition",
+                "macro_rules! emit_r { ($a:ident, $b:ident) => { #[kani::proof] fn $a() {} }; }\n"
+                "macro_rules! r#emit_r { ($a:ident, $b:ident) => { #[kani::proof] fn $b() {} }; }\n"
+                "emit_r!(first_r, second_r);\n",
+                {"cap::<unsupported_raw_identifier>", "cap::declared_rule"},
+            ),
+            (
+                "raw_ident_proof_attr",
+                "#[kani::r#proof]\n"
+                "fn hidden_raw_attr() {}\n"
+                "mod hidden_raw_mod { #[r#kani::proof] fn inner() {} }\n",
+                {"cap::<unsupported_raw_identifier>", "cap::declared_rule"},
             ),
             (
                 "unicode_macro_identifier",
                 "macro_rules! émit { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
                 "émit!(hidden_unicode);\n",
-                {"cap::<unsupported_macro_invocation:émit>"},
+                {"cap::<unsupported_non_ascii_source>", "cap::declared_rule"},
+            ),
+            (
+                "unicode_decomposed_macro_identifier",
+                "macro_rules! caf\u00e9 { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "cafe\u0301!(hidden_decomposed);\n",
+                {"cap::<unsupported_non_ascii_source>", "cap::declared_rule"},
             ),
             (
                 "cfg_attr_kani_proof",
                 "#[cfg_attr(kani, kani::proof)]\n"
                 "fn conditional_proof() {}\n",
                 {"cap::<unsupported_proof_location>"},
+            ),
+            (
+                "grouped_use_stringify",
+                "mod shared {\n"
+                "    macro_rules! emit_s { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "    pub(crate) use emit_s as stringify;\n"
+                "}\n"
+                "use self::shared::{stringify};\n"
+                "stringify!(hidden_grouped);\n",
+                {"cap::<unsupported_macro_invocation:stringify>"},
+            ),
+            (
+                "metavar_builtin_callee",
+                "macro_rules! emit_m { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "macro_rules! pair_m { ($a:ident, $assert:ident) => { #[kani::proof] fn $a() {} $assert!(hidden_mv); }; }\n"
+                "pair_m!(first_m, emit_m);\n",
+                {"cap::<unsupported_macro_invocation:pair_m>"},
+            ),
+            (
+                "other_kani_cover_path",
+                "mod other {\n"
+                "    pub(crate) mod kani {\n"
+                "        macro_rules! cover { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "        pub(crate) use cover;\n"
+                "    }\n"
+                "}\n"
+                "mod sneaky_cover {\n"
+                "    super::other::kani::cover!(hidden_cover);\n"
+                "}\n",
+                {"cap::sneaky_cover"},
+            ),
+            (
+                "macro_rules_invocation",
+                "macro_rules! macro_rules { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "macro_rules!(hidden_mr);\n",
+                {"cap::<unsupported_macro_invocation:macro_rules>"},
             ),
         )
         for case_name, source_text, expected_drift in fail_closed_cases:

@@ -37,14 +37,50 @@ from scripts.gates.qemu.qemu_fuzz_smoke import (
 )
 
 
-def _build_program_bin(seq_hex, run_hex, syscall_count, auth_key):
-    buf = bytearray(PROGRAM_HEADER_SIZE)
+def _encode_program_payload(program_obj):
+    payload = bytearray()
+    for sc in program_obj["syscalls"]:
+        start = len(payload)
+        payload.extend(b"\x00" * 16)
+        for arg in sc["args"]:
+            if isinstance(arg, dict) and "Immediate" in arg:
+                payload.extend(struct.pack("<BBHIIIQ", 0, 0, 0, 0, 0, 0, arg["Immediate"]))
+            elif arg == "Null":
+                payload.extend(struct.pack("<BBHIIIQ", 1, 0, 0, 0, 0, 0, 0))
+            elif isinstance(arg, dict) and "Buffer" in arg:
+                data = bytes(arg["Buffer"])
+                payload.extend(struct.pack("<BBHIIIQ", 2, 0, 0, len(data), len(data), 0, 0))
+                payload.extend(data)
+            elif isinstance(arg, dict) and "Output" in arg:
+                cap = arg["Output"]["capacity"]
+                payload.extend(struct.pack("<BBHIIIQ", 3, 0, 0, 0, cap, 0, 0))
+            elif isinstance(arg, dict) and "InOut" in arg:
+                data = bytes(arg["InOut"]["data"])
+                cap = arg["InOut"]["capacity"]
+                payload.extend(struct.pack("<BBHIIIQ", 4, 0, 0, len(data), cap, 0, 0))
+                payload.extend(data)
+            else:
+                raise AssertionError(f"unsupported test arg: {arg!r}")
+            while len(payload) % 8 != 0:
+                payload.append(0)
+        record_len = len(payload) - start
+        struct.pack_into("<IIHHI", payload, start, sc["number"], record_len, len(sc["args"]), 0, 0)
+    return bytes(payload)
+
+
+def _build_program_bin(seq_hex, run_hex, program_obj, auth_key, *, include_payload=True, trailing_bytes=b""):
+    syscall_count = len(program_obj["syscalls"])
+    payload = _encode_program_payload(program_obj) if include_payload else b""
+    payload += trailing_bytes
+    total_len = PROGRAM_HEADER_SIZE + len(payload)
+    buf = bytearray(total_len)
     buf[:8] = PROGRAM_MAGIC
     struct.pack_into("<HH", buf, 8, PROTOCOL_VERSION, PROGRAM_HEADER_SIZE)
-    struct.pack_into("<5I", buf, 12, PROGRAM_HEADER_SIZE, 0, syscall_count, KCOV_BITMAP_SIZE, 0)
+    struct.pack_into("<5I", buf, 12, total_len, 0, syscall_count, KCOV_BITMAP_SIZE, 0)
     struct.pack_into("<Q", buf, 32, int(seq_hex, 16))
     buf[40:56] = bytes.fromhex(run_hex)
     buf[56:88] = auth_key
+    buf[PROGRAM_HEADER_SIZE:] = payload
     digest = hashlib.sha256(
         PROGRAM_DOMAIN + bytes(buf[:PROGRAM_DIGEST_OFFSET]) + (b"\x00" * 32) + bytes(buf[PROGRAM_DIGEST_END:])
     ).digest()
@@ -113,7 +149,7 @@ class GuestEvidenceTests(unittest.TestCase):
             auth_key = bytes([0x10 + index]) * 32
             self.auth_keys[index] = auth_key
             returns = [42, 42] if index == 0 else ([-34, 2, -34, 2] if index == 2 else [0])
-            prog_bytes, prog_id = _build_program_bin(f"{index:016x}", run_id, len(returns), auth_key)
+            prog_bytes, prog_id = _build_program_bin(f"{index:016x}", run_id, EXPECTED_PROGRAMS[name], auth_key)
             self.prog_ids[index] = prog_id
             result_bytes, tag_hex = _build_result_bin(
                 f"{index:016x}", run_id, prog_id, returns, slots, auth_key=auth_key
@@ -151,7 +187,7 @@ class GuestEvidenceTests(unittest.TestCase):
             ("getcwd_recovery", 0, [-34, 2, -34, 2]),
             ("sched_yield", 0, [0]),
         )
-        _, default_slots, default_returns = defaults[index]
+        name, default_slots, default_returns = defaults[index]
         seq_hex = f"{index:016x}" if seq_hex is None else seq_hex
         run_id = f"{'a' * 31}{index:x}" if run_id is None else run_id
         returns = default_returns if returns is None else returns
@@ -159,7 +195,7 @@ class GuestEvidenceTests(unittest.TestCase):
         auth_key = self.auth_keys[index]
         valid_returns = isinstance(returns, list) and all(type(v) is int for v in returns)
         if prog_id is None and valid_returns:
-            prog_bytes, prog_id = _build_program_bin(seq_hex, run_id, len(returns), auth_key)
+            prog_bytes, prog_id = _build_program_bin(seq_hex, run_id, EXPECTED_PROGRAMS[name], auth_key)
             (run / "syz-program.host.bin").write_bytes(prog_bytes)
         elif prog_id is None:
             prog_id = self.prog_ids[index]
@@ -306,6 +342,42 @@ class GuestEvidenceTests(unittest.TestCase):
         finally:
             (run0 / "syz-result.host.bin").write_bytes(orig_r0_bin)
 
+        # Header-only program binary (missing syscall records), wrong syscall arguments,
+        # and trailing payload bytes must all fail even when digest & result HMAC match.
+        orig_r1_prog = (run1 / "syz-program.host.bin").read_bytes()
+        orig_r1_serial = (run1 / "serial.log").read_text()
+        orig_r1_receipt = (run1 / "authenticated-returns.json").read_text()
+        orig_r1_bin = (run1 / "syz-result.host.bin").read_bytes()
+        try:
+            wrong_uname = {"syscalls": [{"number": 63, "args": [{"Output": {"capacity": 391}}]}]}
+            for bad_case, bad_prog_bytes, bad_prog_id in (
+                ("header_only_no_records", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", EXPECTED_PROGRAMS["uname"], self.auth_keys[1], include_payload=False)),
+                ("wrong_syscall_arg", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", wrong_uname, self.auth_keys[1])),
+                ("trailing_payload_bytes", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", EXPECTED_PROGRAMS["uname"], self.auth_keys[1], trailing_bytes=b"\x00" * 8)),
+            ):
+                with self.subTest(bad_program_bin=bad_case):
+                    res_bytes, tag_hex = _build_result_bin(
+                        f"{1:016x}", f"{'a' * 31}1", bad_prog_id, [0], 1, auth_key=self.auth_keys[1]
+                    )
+                    identity = f"seq={1:016x} run={'a' * 31}1 program={bad_prog_id}"
+                    (run1 / "syz-program.host.bin").write_bytes(bad_prog_bytes)
+                    (run1 / "syz-result.host.bin").write_bytes(res_bytes)
+                    (run1 / "authenticated-returns.json").write_text(json.dumps({
+                        "sequence": f"{1:016x}", "run": f"{'a' * 31}1", "program": bad_prog_id, "returns": [0],
+                    }))
+                    (run1 / "serial.log").write_text(
+                        f"NILIX_SYZ_V2_BEGIN {identity}\n"
+                        f"NILIX_SYZ_V2_PASS {identity} slots=1 tag={tag_hex}\n"
+                        "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
+                    )
+                    with self.assertRaises(RuntimeError):
+                        check_guest_evidence(self.root, self.output)
+        finally:
+            (run1 / "syz-program.host.bin").write_bytes(orig_r1_prog)
+            (run1 / "serial.log").write_text(orig_r1_serial)
+            (run1 / "authenticated-returns.json").write_text(orig_r1_receipt)
+            (run1 / "syz-result.host.bin").write_bytes(orig_r1_bin)
+
     def test_complete_fixture(self):
         check_guest_evidence(self.root, self.output)
 
@@ -371,32 +443,67 @@ class GuestEvidenceTests(unittest.TestCase):
             "    time.sleep(0.01)\n"
             "time.sleep(30)\n"
         )
-        with self.assertRaises(RuntimeError):
-            run_adapter(
-                ["python3", "-c", script],
-                self.root,
-                None,
-                log_path,
-                timeout_seconds=1,
-                grace_seconds=0.3,
-            )
+        real_popen = subprocess.Popen
+
+        class ReadyTimedPopen(real_popen):
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    ready_deadline = time.monotonic() + 5.0
+                    while not pid_file.exists() and time.monotonic() < ready_deadline:
+                        time.sleep(0.01)
+                    if not pid_file.exists():
+                        raise AssertionError("child did not publish PID before timeout test started")
+                    return super().wait(timeout=0.1)
+                return super().wait(timeout=None)
+
+        with patch("scripts.gates.qemu.qemu_fuzz_smoke.subprocess.Popen", ReadyTimedPopen):
+            with self.assertRaises(RuntimeError):
+                run_adapter(
+                    ["python3", "-c", script],
+                    self.root,
+                    None,
+                    log_path,
+                    timeout_seconds=10,
+                    grace_seconds=0.3,
+                )
         child_pid = int(pid_file.read_text())
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid, 0)
 
+        # Unkillable/persistent process group must raise an explicit cleanup error instead of returning 0.
+        import scripts.gates.qemu.qemu_fuzz_smoke as smoke_mod
+
+        real_term_pg = smoke_mod._terminate_process_group
+        with patch.object(smoke_mod, "_pgrp_alive", return_value=True), patch.object(
+            smoke_mod,
+            "_terminate_process_group",
+            side_effect=lambda proc, grace_seconds=5.0: real_term_pg(
+                proc, grace_seconds=0.05, kill_grace_seconds=0.05
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "failed to terminate adapter process group"):
+                run_adapter(
+                    [sys.executable, "-c", "pass"],
+                    self.root,
+                    None,
+                    self.root / "persistent-pgrp.log",
+                    timeout_seconds=5,
+                    grace_seconds=0.05,
+                )
+
         # Synchronized external SIGTERM regressions:
         # 1. Ordinary SIGTERM
         # 2. Repeated SIGTERM delivered explicitly during cleanup
-        # 3. SIGTERM delivered explicitly during timeout cleanup
+        # 3. SIGTERM delivered explicitly during timeout cleanup (timeout armed only after child readiness)
         # 4. SIGTERM delivered during initial `finally` liveness inspection (`_pgrp_alive`)
         # 5. SIGTERM delivered during descendant cleanup after leader exits 0
         repo_root = str(Path(__file__).resolve().parents[2])
-        for mode, gate_timeout, send_twice, leader_exits_ok, sig_on_inspect in (
-            ("single_sigterm", 30, False, False, False),
-            ("repeated_sigterm_during_cleanup", 30, True, False, False),
-            ("sigterm_during_timeout_cleanup", 0.6, False, False, False),
-            ("sigterm_during_finally_inspection", 30, False, True, True),
-            ("sigterm_during_successful_leader_cleanup", 30, False, True, False),
+        for mode, gate_timeout, send_twice, leader_exits_ok, sig_on_inspect, sync_timeout in (
+            ("single_sigterm", 30, False, False, False, False),
+            ("repeated_sigterm_during_cleanup", 30, True, False, False, False),
+            ("sigterm_during_timeout_cleanup", 10, False, False, False, True),
+            ("sigterm_during_finally_inspection", 30, False, True, True, False),
+            ("sigterm_during_successful_leader_cleanup", 30, False, True, False, False),
         ):
             with self.subTest(mode=mode):
                 child_pid_file = self.root / f"{mode}-child.pid"
@@ -428,10 +535,24 @@ class GuestEvidenceTests(unittest.TestCase):
                         "time.sleep(30)\n"
                     )
                 gate_script = (
-                    "import os, pathlib, signal, sys\n"
+                    "import os, pathlib, signal, subprocess, sys, time\n"
                     f"sys.path.insert(0, {repo_root!r})\n"
                     "import scripts.gates.qemu.qemu_fuzz_smoke as mod\n"
-                    "real_term = mod._terminate_process_group\n"
+                    + (
+                        "real_popen = mod.subprocess.Popen\n"
+                        "class SyncedTimeoutPopen(real_popen):\n"
+                        "    def wait(self, timeout=None):\n"
+                        "        if timeout is not None:\n"
+                        "            dl = time.monotonic() + 5.0\n"
+                        f"            while not os.path.exists({str(child_pid_file)!r}) and time.monotonic() < dl:\n"
+                        "                time.sleep(0.01)\n"
+                        "            return super().wait(timeout=0.1)\n"
+                        "        return super().wait(timeout=None)\n"
+                        "mod.subprocess.Popen = SyncedTimeoutPopen\n"
+                        if sync_timeout
+                        else ""
+                    )
+                    + "real_term = mod._terminate_process_group\n"
                     "def wrapped_term(proc, grace_seconds=5.0):\n"
                     f"    pathlib.Path({str(cleanup_marker)!r}).write_text('1')\n"
                     "    return real_term(proc, grace_seconds=grace_seconds)\n"

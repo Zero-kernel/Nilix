@@ -399,14 +399,19 @@ MANDATORY_GUEST_CALLS = {
 FORBIDDEN_MODEL_TOKENS = ("MockKernelContext", "BuddyAllocatorHarness", "PageTableHarness")
 
 
-def _extract_unconditional_fuzz_target_body(code_text, target_name):
-    """Ensure a target contains exactly one unconditional `fuzz_target!(|...| { ... });`."""
+def _extract_unconditional_fuzz_target(code_text, target_name):
+    """Ensure a target contains exactly one unconditional `fuzz_target!(|<p>: <ty>| { ... });`."""
     if re.search(r"\bmod\s+(?:stateful|properties|qemu_executor|kernel_core|net)\b", code_text):
         raise ValueError(f"local production module shadow not allowed in {target_name}")
-    matches = list(re.finditer(r"\bfuzz_target\s*!\s*\(\s*\|[^|]+\|\s*\{", code_text))
+    matches = list(
+        re.finditer(
+            r"\bfuzz_target\s*!\s*\(\s*\|\s*(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*([^|]+)\|\s*\{",
+            code_text,
+        )
+    )
     if len(matches) != 1:
         raise ValueError(
-            f"{target_name} must contain exactly one fuzz_target! callback, found {len(matches)}"
+            f"{target_name} must contain exactly one typed fuzz_target! callback, found {len(matches)}"
         )
     match = matches[0]
     prefix = code_text[:match.start()].rstrip()
@@ -415,23 +420,125 @@ def _extract_unconditional_fuzz_target_body(code_text, target_name):
     end_brace = _scan_balanced(code_text, match.end() - 1)
     if end_brace is None:
         raise ValueError(f"unbalanced braces in fuzz_target! block of {target_name}")
-    return code_text[match.end():end_brace - 1]
-
-
-def _validate_required_calls_in_body(body, target_name, required_calls):
-    """Verify every required production call appears outside inert/dead constructs."""
+    body = code_text[match.end():end_brace - 1]
     if re.search(r"\bstringify\s*!", body) or re.search(r"#\s*\[\s*(?:cfg|cfg_attr)\b", body):
         raise ValueError(f"cfg/stringify not allowed inside fuzz_target! body of {target_name}")
     if re.search(r"\bif\s+false\b", body):
         raise ValueError(f"dead `if false` branch not allowed in {target_name}")
-    for call in required_calls:
-        pattern = r"\b" + r"\s*::\s*".join(
-            re.escape(part) for part in call.split("::")
-        ).replace(r"\.", r"\s*\.\s*") + r"\s*\("
-        if not re.search(pattern, body):
+    return match.group(1), _normalize_ws(match.group(2)), body
+
+
+def _validate_parser_target(code_text, target_name):
+    """Enforce target-specific callback structure and fuzz-input flow for production-parser targets."""
+    param_name, norm_type, body = _extract_unconditional_fuzz_target(code_text, target_name)
+    stmts = _split_top_level_statements(body)
+    if not stmts:
+        raise ValueError(f"{target_name} fuzz_target! body must not be empty")
+
+    if target_name == "fuzz_elf_loader":
+        if norm_type != "&[u8]":
+            raise ValueError(f"{target_name} requires callback input type '&[u8]', got {norm_type!r}")
+        expected = f"let_=kernel_core::validate_elf_image({param_name})"
+        if len(stmts) != 1 or _normalize_ws(stmts[0]) != expected:
             raise ValueError(
-                f"target {target_name} missing required production call {call!r}"
+                f"{target_name} must unconditionally call kernel_core::validate_elf_image({param_name}), got {stmts!r}"
             )
+    elif target_name == "fuzz_memory_ops":
+        if norm_type != "(u64,u64,u8)":
+            raise ValueError(f"{target_name} requires callback input type '(u64,u64,u8)', got {norm_type!r}")
+        if len(stmts) == 1:
+            norm0 = _normalize_ws(stmts[0])
+            expected = f"nilix_fuzz::properties::check_physical_range({param_name}.0,{param_name}.1,{param_name}.2)"
+            if norm0 != expected:
+                raise ValueError(f"{target_name} must pass all tuple fields to check_physical_range, got {stmts!r}")
+        elif len(stmts) == 2:
+            m_bind = re.fullmatch(
+                rf"let\(\s*([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*\)={re.escape(param_name)}",
+                _normalize_ws(stmts[0]),
+            )
+            if not m_bind:
+                raise ValueError(f"{target_name} unexpected tuple destructuring: {stmts[0]!r}")
+            a, b, c = m_bind.groups()
+            expected = f"nilix_fuzz::properties::check_physical_range({a},{b},{c})"
+            if _normalize_ws(stmts[1]) != expected:
+                raise ValueError(f"{target_name} must call {expected}, got {stmts[1]!r}")
+        else:
+            raise ValueError(f"{target_name} has unexpected statements: {stmts!r}")
+    elif target_name == "fuzz_vfs_path":
+        if not re.search(
+            rf"#\s*\[\s*derive\s*\([^)]*\bArbitrary\b[^)]*\)\s*\]\s*struct\s+{re.escape(norm_type)}\s*\{{[^}}]*\bpath\s*:\s*String\b[^}}]*\bsecond\s*:\s*String\b",
+            code_text,
+            re.S,
+        ):
+            raise ValueError(f"{target_name} input struct {norm_type!r} missing Arbitrary String fields")
+        expected_stmts = [
+            f"nilix_fuzz::properties::check_path(&{param_name}.path)",
+            f"nilix_fuzz::properties::check_path(&{param_name}.second)",
+        ]
+        if [_normalize_ws(s) for s in stmts] != expected_stmts:
+            raise ValueError(f"{target_name} must call check_path on both input strings, got {stmts!r}")
+    elif target_name == "fuzz_network_packet":
+        if not re.search(
+            rf"#\s*\[\s*derive\s*\([^)]*\bArbitrary\b[^)]*\)\s*\]\s*struct\s+{re.escape(norm_type)}\s*\{{[^}}]*\bprotocol\s*:\s*u8\b[^}}]*\bdata\s*:\s*Vec\s*<\s*u8\s*>",
+            code_text,
+            re.S,
+        ):
+            raise ValueError(f"{target_name} input struct {norm_type!r} missing Arbitrary protocol/data fields")
+        if re.search(r"\breturn\b|\|\|", body):
+            raise ValueError(f"{target_name} must not contain early returns or closures")
+        norm_stmts = [_normalize_ws(s) for s in stmts]
+        if not re.fullmatch(
+            rf"let\s+data\s*=\s*&\s*{re.escape(param_name)}\s*\.\s*data\s*\[\s*\.\.\s*\]",
+            stmts[0],
+        ):
+            raise ValueError(f"{target_name} must bind `let data = &{param_name}.data[..];` first")
+        for required_top in ("let_=net::parse_ethernet(data)", "let_=net::parse_arp(data)"):
+            if required_top not in norm_stmts:
+                raise ValueError(f"{target_name} missing unconditional top-level call {required_top!r}")
+        for call in ("net::parse_ipv4(data)", "net::parse_tcp_header(", "net::parse_udp_header(", "net::parse_icmp("):
+            if call not in _normalize_ws(body):
+                raise ValueError(f"{target_name} missing required parser call {call!r}")
+    else:
+        raise ValueError(f"unregistered production-parser target: {target_name}")
+
+
+def _validate_guest_target(code_text, target_name):
+    """Enforce target-specific callback structure and input flow for guest-e2e targets."""
+    if target_name != "fuzz_syscall_qemu":
+        raise ValueError(f"unregistered guest-e2e target: {target_name}")
+    if not re.search(r"\buse\s+nilix_fuzz\s*::\s*qemu_executor\b", code_text):
+        raise ValueError(f"guest-e2e target {target_name} must import nilix_fuzz::qemu_executor")
+    param_name, norm_type, body = _extract_unconditional_fuzz_target(code_text, target_name)
+    if norm_type != "&[u8]":
+        raise ValueError(f"{target_name} requires callback input type '&[u8]', got {norm_type!r}")
+    stmts = _split_top_level_statements(body)
+    if len(stmts) != 3:
+        raise ValueError(
+            f"{target_name} must have exactly 3 top-level statements (init executor, parse input, match execute), got {len(stmts)}"
+        )
+    # Statement 0: initialize EXECUTOR via configured_executor()
+    if "configured_executor()" not in _normalize_ws(stmts[0]) or not re.match(r"let\s+([A-Za-z_]\w*)\s*=", stmts[0]):
+        raise ValueError(f"{target_name} statement 0 must initialize executor via configured_executor()")
+    exec_var = re.match(r"let\s+([A-Za-z_]\w*)\s*=", stmts[0]).group(1)
+    # Statement 1: decode fuzz input parameter directly (rejecting `&[]` or other constants)
+    m_parse = re.fullmatch(
+        rf"let\s+Ok\(\s*([A-Za-z_]\w*)\s*\)\s*=\s*parse_fuzzer_input\(\s*{re.escape(param_name)}\s*\)\s*else\s*\{{\s*return\s*;\s*\}}",
+        stmts[1],
+        re.S,
+    )
+    if not m_parse:
+        raise ValueError(
+            f"{target_name} statement 1 must decode {param_name!r} via `let Ok(program) = parse_fuzzer_input({param_name}) else {{ return; }};`"
+        )
+    prog_var = m_parse.group(1)
+    # Statement 2: unconditionally invoke executor.execute(&program)
+    if not re.match(
+        rf"match\s+{re.escape(exec_var)}\s*\.\s*execute\s*\(\s*&\s*{re.escape(prog_var)}\s*\)\s*\{{",
+        stmts[2],
+    ):
+        raise ValueError(
+            f"{target_name} statement 2 must match `{exec_var}.execute(&{prog_var})`"
+        )
 
 MANDATORY_TARGET_REGRESSIONS = {
     "fuzz_cgroup_ops": {"stateful::tests::cgroup_state_machine"},
@@ -519,17 +626,9 @@ def validate_contract(root, contract):
                     raise ValueError("component target is disconnected from its regression oracle")
             declared_component_oracles[name] = set(oracles)
         elif entry["level"] == "production-parser":
-            if name not in MANDATORY_PARSER_CALLS:
-                raise ValueError(f"unregistered production-parser target: {name}")
-            body = _extract_unconditional_fuzz_target_body(code_text, name)
-            _validate_required_calls_in_body(body, name, MANDATORY_PARSER_CALLS[name])
+            _validate_parser_target(code_text, name)
         elif entry["level"] == "guest-e2e":
-            if name not in MANDATORY_GUEST_CALLS:
-                raise ValueError(f"unregistered guest-e2e target: {name}")
-            if not re.search(r"\buse\s+nilix_fuzz\s*::\s*qemu_executor\b", code_text):
-                raise ValueError(f"guest-e2e target {name} must import nilix_fuzz::qemu_executor")
-            body = _extract_unconditional_fuzz_target_body(code_text, name)
-            _validate_required_calls_in_body(body, name, MANDATORY_GUEST_CALLS[name])
+            _validate_guest_target(code_text, name)
         required.update(entry["regressions"])
     for target_name in MANDATORY_PARSER_CALLS:
         entry = targets.get(target_name)
