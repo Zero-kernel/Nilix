@@ -4606,15 +4606,8 @@ fn sync_write_barrier(
     data_only: bool,
 ) -> Result<(), FsError> {
     match inode.stat().map_err(|_| FsError::Io)?.mode.file_type {
-        FileType::Regular | FileType::Directory | FileType::Symlink => {
+        FileType::Regular | FileType::Directory | FileType::Symlink | FileType::BlockDevice => {
             sync_open_file_barrier(inode, offset, data_only, true).map_err(|_| FsError::Io)
-        }
-        FileType::BlockDevice => {
-            if let Some(res) = crate::devfs::fsync_block_dev_inode(inode.as_ref()) {
-                res.map_err(|_| FsError::Io)
-            } else {
-                Ok(())
-            }
         }
         _ => Ok(()),
     }
@@ -8101,6 +8094,7 @@ mod durability_tests {
     #[test]
     fn sync_barrier_combines_open_and_rwf_flags_and_fails_closed_on_regular_files() {
         struct RecordingSyncInode {
+            file_type: FileType,
             calls: spin::Mutex<alloc::vec::Vec<bool>>,
             err: spin::Mutex<Option<FsError>>,
         }
@@ -8115,7 +8109,7 @@ mod durability_tests {
             fn stat(&self) -> Result<Stat, FsError> {
                 Ok(Stat {
                     ino: 9001,
-                    mode: FileMode::regular(0o600),
+                    mode: FileMode::new(self.file_type, 0o600),
                     nlink: 1,
                     size: 0,
                     ..Stat::default()
@@ -8163,6 +8157,7 @@ mod durability_tests {
 
         // lint-fallible: BOUNDED(test-only fixture)
         let rec = Arc::new(RecordingSyncInode {
+            file_type: FileType::Regular,
             calls: spin::Mutex::new(alloc::vec::Vec::new()),
             err: spin::Mutex::new(None),
         });
@@ -8230,6 +8225,29 @@ mod durability_tests {
                 );
             assert_eq!(handle(&fd).write(b"y"), Err(FsError::Io));
             let direct = fd.direct_rw_arm().unwrap();
+            assert_eq!(direct.sync_barrier(0), Err(SyscallError::EIO));
+            assert_eq!(direct.sync_barrier(0x04), Err(SyscallError::EIO));
+        }
+
+        // 3) A writable block-device inode without a recognized devfs sync backend
+        //    MUST fail closed with Io/EIO on synchronous-write barriers instead of succeeding.
+        {
+            // lint-fallible: BOUNDED(test-only fixture)
+            let blk_inode: Arc<dyn Inode> = Arc::new(RecordingSyncInode {
+                file_type: FileType::BlockDevice,
+                calls: spin::Mutex::new(alloc::vec::Vec::new()),
+                err: spin::Mutex::new(None),
+            });
+            let blk_fd = PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone())
+                .finalize(
+                    blk_inode,
+                    OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_SYNC),
+                    true,
+                );
+            assert_eq!(handle(&blk_fd).write(b"z"), Err(FsError::Io));
+            let direct = blk_fd.direct_rw_arm().unwrap();
             assert_eq!(direct.sync_barrier(0), Err(SyscallError::EIO));
             assert_eq!(direct.sync_barrier(0x04), Err(SyscallError::EIO));
         }
