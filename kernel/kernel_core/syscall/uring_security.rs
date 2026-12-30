@@ -13960,6 +13960,9 @@ fn execute_iowq_job_body(
             let Some(ref desc) = job.file else {
                 return (SyscallError::EBADF as i32, 0);
             };
+            if (sqe.op_flags & !(0x02u32 | 0x04u32)) != 0 {
+                return (SyscallError::EOPNOTSUPP as i32, 0);
+            }
             let count = sqe.len as usize;
             if count == 0 {
                 return (0, 0);
@@ -13973,9 +13976,6 @@ fn execute_iowq_job_body(
             let Some(direct) = desc.direct_rw_arm() else {
                 return (SyscallError::EOPNOTSUPP as i32, 0);
             };
-            if (sqe.op_flags & !(0x02u32 | 0x04u32)) != 0 {
-                return (SyscallError::EOPNOTSUPP as i32, 0);
-            }
             let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Write);
             if is_throttled && job.io_admitted_len.is_none() {
                 if let Err(e) =
@@ -14457,6 +14457,9 @@ fn execute_iowq_job_body(
             let Some(ref desc) = job.file else {
                 return (SyscallError::EBADF as i32, 0);
             };
+            if (sqe.op_flags & !(0x02u32 | 0x04u32)) != 0 {
+                return (SyscallError::EOPNOTSUPP as i32, 0);
+            }
             let Some(ref iovecs) = job.iovecs else {
                 return (SyscallError::EINVAL as i32, 0);
             };
@@ -14469,9 +14472,6 @@ fn execute_iowq_job_body(
             let Some(direct) = desc.direct_rw_arm() else {
                 return (SyscallError::EOPNOTSUPP as i32, 0);
             };
-            if (sqe.op_flags & !(0x02u32 | 0x04u32)) != 0 {
-                return (SyscallError::EOPNOTSUPP as i32, 0);
-            }
             let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Write);
             let admitted_cap = if is_throttled {
                 if let Some(planned) = job.io_admitted_len {
@@ -17768,6 +17768,7 @@ fn fixed_file_readv_slice(
     Ok(total)
 }
 
+#[cfg(test)]
 fn fixed_file_writev_slice(
     desc: &FileDescriptor,
     iovecs: &[(usize, usize)],
@@ -61830,27 +61831,23 @@ mod uring_wave4_tests {
             .expect("owner pcb");
             owner_proc.lock().cgroup_id = cg.id();
             let prev_pid = crate::process::current_pid();
-            {
-                let mut tbl = crate::process::PROCESS_TABLE.write();
-                tbl.as_mut_slice()[owner_pid] = Some(Arc::clone(&owner_proc));
-            }
+            crate::process::insert_process_for_test(owner_pid, Arc::clone(&owner_proc));
             struct RestorePidGuard {
                 prev: Option<crate::process::ProcessId>,
                 clear_pid: crate::process::ProcessId,
+                proc_arc: ProcessArc,
             }
             impl Drop for RestorePidGuard {
                 fn drop(&mut self) {
                     crate::process::set_current_pid(self.prev);
-                    let mut tbl = crate::process::PROCESS_TABLE.write();
-                    if self.clear_pid < tbl.len() {
-                        tbl.as_mut_slice()[self.clear_pid] = None;
-                    }
+                    crate::process::remove_process_for_test(self.clear_pid, &self.proc_arc);
                 }
             }
             crate::process::set_current_pid(Some(owner_pid));
             let _restore_pid = RestorePidGuard {
                 prev: prev_pid,
                 clear_pid: owner_pid,
+                proc_arc: Arc::clone(&owner_proc),
             };
             let make_ctx = || {
                 let p = owner_proc.lock();
@@ -62153,6 +62150,55 @@ mod uring_wave4_tests {
                 4_000_000_000,
             );
             assert_eq!(bf_res, SyscallError::EOPNOTSUPP as i32);
+
+            // [A-m-new / B-R7-7 / C37] Identical zero-length / empty-iovec SQEs with
+            // unsupported `op_flags = 0x100` MUST return `EOPNOTSUPP` consistently on
+            // BOTH inline `execute_io_uring_sqe` and async `execute_iowq_job_body`.
+            for opcode in [IORING_OP_WRITE, IORING_OP_WRITE_FIXED, IORING_OP_WRITEV] {
+                let empty_sqe = IoUringSqe {
+                    opcode,
+                    flags: IOSQE_FIXED_FILE,
+                    op_flags: 0x100,
+                    fd: 0,
+                    off: 0,
+                    addr: 0,
+                    len: 0,
+                    ..IoUringSqe::default()
+                };
+                let (inline_res, _) = execute_io_uring_sqe(&ring, &empty_sqe, None, false);
+                assert_eq!(
+                    inline_res,
+                    SyscallError::EOPNOTSUPP as i32,
+                    "inline empty opcode={opcode} with unsupported op_flags must return EOPNOTSUPP"
+                );
+                let mut empty_job = IoWqJob {
+                    ring_id: ring.id,
+                    sqe: empty_sqe,
+                    file: Some(fd.clone_box().unwrap()),
+                    iovecs: (opcode == IORING_OP_WRITEV)
+                        .then(|| mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                    picked_buf: None,
+                    owner: Some(make_ctx()),
+                    slot_acquired: false,
+                    subscription: None,
+                    io_throttle: None,
+                    io_admitted_len: None,
+                    io_throttle_parked_at_ns: 0,
+                };
+                let (async_res, _) = execute_iowq_job_body(
+                    &ring,
+                    95_782,
+                    &mut empty_job,
+                    &mut blocked,
+                    &mut until,
+                    4_500_000_000,
+                );
+                assert_eq!(
+                    async_res,
+                    SyscallError::EOPNOTSUPP as i32,
+                    "async iowq empty opcode={opcode} with unsupported op_flags must return EOPNOTSUPP"
+                );
+            }
         }
         barrier_fail.store(false, Ordering::Release);
         sink.lock()[..512].fill(0xAA);

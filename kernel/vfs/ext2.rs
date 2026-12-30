@@ -17225,10 +17225,27 @@ impl Ext2Fs {
                 return Ok(());
             }
             // Eager `nojournal` transactions write metadata homes directly:
-            // enforce a real hardware barrier after any ordered data write so
-            // newly exposed data reaches durable storage BEFORE home metadata
-            // can publish it (even under `async_commit` or `nobarrier`).
-            if ordered_data.is_some() {
+            // enforce a real hardware barrier BEFORE any home metadata write
+            // whenever the transaction carries `ordered_data` or can expose
+            // previously submitted data/tree blocks (e.g. `BatchBlock`,
+            // partial-block indirect/direct allocations, `Extent`, `Tree`,
+            // `FileCreate`, `Rename`, `InodeUpdate`), even under `async_commit`
+            // or `nobarrier`.
+            let exposes_prior_data = ordered_data.is_some()
+                || matches!(plan, JournalMetadataPlan::BatchBlock(p) if !p.is_free)
+                || matches!(plan, JournalMetadataPlan::Tree(t) if t.kind != tree::DETACH)
+                || matches!(
+                    plan,
+                    JournalMetadataPlan::IndirectData { freeing: false, .. }
+                        | JournalMetadataPlan::DirectAllocation(_)
+                        | JournalMetadataPlan::IndirectRootAllocation(_)
+                        | JournalMetadataPlan::Extent(_)
+                        | JournalMetadataPlan::Namespace(_)
+                        | JournalMetadataPlan::FileCreate(_)
+                        | JournalMetadataPlan::Rename(_)
+                        | JournalMetadataPlan::InodeUpdate { .. }
+                );
+            if exposes_prior_data {
                 if let Err(error) = self.flush_device() {
                     return Err(JournalTxFailure {
                         error: if Self::is_clean_presubmit_error(error) {
@@ -22640,7 +22657,9 @@ impl Ext2Inode {
             publication.pending = !sparse_gap.targets.is_empty();
             drop(sparse_gap);
             let next_raw = stamped(&committed_raw, new_size);
-            let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
+            let journal = journal_guard
+                .as_mut()
+                .ok_or_else(|| publication.fail(FsError::ReadOnly))?;
             let result = fs.commit_metadata_transaction(
                 journal,
                 JournalMetadataPlan::InodeUpdate {
@@ -22651,15 +22670,12 @@ impl Ext2Inode {
                 },
                 &mut scratch,
             );
-            let result = self.finish_truncate_step(
-                &fs,
-                &mut raw_guard,
-                next_raw,
-                old_size,
-                new_size,
-                result,
-            );
-            publication.pending = result.is_err() && publication.pending;
+            let result = self
+                .finish_truncate_step(&fs, &mut raw_guard, next_raw, old_size, new_size, result)
+                .map_err(|error| publication.fail(error));
+            if result.is_ok() {
+                publication.pending = false;
+            }
             return result;
         }
 
@@ -34268,6 +34284,78 @@ mod ext2_fastpath_tests {
             assert_eq!(fs.ensure_io_healthy(), Err(FsError::Io));
         }
 
+        // 1b) `tree.rs` `grow_directory` (C39): pre-submit `Busy`/`NoMem` on the
+        //     newly allocated directory block keeps the mount healthy and retryable,
+        //     whereas post-write `flush_device()` exhaustion MUST poison `io_faulted`
+        //     and normalize `Again`/`NoMem` to `FsError::Io`.
+        for err in [BlockError::Busy, BlockError::NoMem] {
+            let expected_presubmit = match err {
+                BlockError::Busy => FsError::Again,
+                BlockError::NoMem => FsError::NoMem,
+                _ => unreachable!(),
+            };
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).expect("mount ext2");
+            let root = fs.root_inode();
+            let dir = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&root, "growdir", FileMode::directory(0o755), &ctx)
+                    .expect("mkdir growdir")
+            };
+            // Fill the initial 4 KiB directory block until the next entry requires
+            // `grow_directory` to allocate logical block 1.
+            // Each 200-byte filename takes 208 bytes; `.` (12) + `..` (12) + 19*208 = 3976 B,
+            // leaving 120 B in block 0 so the 20th 200-byte entry triggers `grow_directory`.
+            let make_name = |idx: usize| -> alloc::string::String {
+                let mut s = alloc::format!("d{:03}_", idx);
+                while s.len() < 200 {
+                    s.push('x');
+                }
+                s
+            };
+            for i in 0..19 {
+                let name = make_name(i);
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&dir, &name, FileMode::regular(0o644), &ctx)
+                    .expect("fill block 0");
+            }
+            assert_eq!(dir.stat().unwrap().size, BLK as u64);
+            assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
+
+            let trigger_name = make_name(19);
+            // Exhaust `err` on op 0 (the new directory block `write_block` in `grow_directory`):
+            // mount MUST remain healthy and return retryable `Again`/`NoMem`.
+            *dev.pressure.lock() = Some((0, 4, err));
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                assert_eq!(
+                    fs.create(&dir, &trigger_name, FileMode::regular(0o644), &ctx)
+                        .err(),
+                    Some(expected_presubmit)
+                );
+            }
+            assert_eq!(fs.ensure_io_healthy(), Ok(()));
+            assert_eq!(dir.stat().unwrap().size, BLK as u64);
+
+            // Let op 0 (`write_block` for new dir block) succeed (skip=1), then exhaust
+            // op 1 (`flush_device()` in `grow_directory`): MUST poison and normalize to `Io`.
+            *dev.pressure.lock() = Some((1, 4, err));
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                assert_eq!(
+                    fs.create(&dir, &trigger_name, FileMode::regular(0o644), &ctx)
+                        .err(),
+                    Some(FsError::Io)
+                );
+            }
+            assert!(fs.io_faulted.load(Ordering::Acquire));
+            assert_eq!(fs.ensure_io_healthy(), Err(FsError::Io));
+        }
+
         // 2) Truncate partial-block tail zeroing followed by clean `Busy` exhaustion
         //    on the subsequent metadata transaction: because the tail was already
         //    destructively zeroed on disk (`publication.pending == true`), the mount
@@ -34297,16 +34385,76 @@ mod ext2_fastpath_tests {
             assert_eq!(fs.ensure_io_healthy(), Err(FsError::Io));
         }
 
-        // 3) `nojournal` delayed checkpoint (including `async_commit`):
-        //    ordered data writes MUST be separated from home metadata writes by a
-        //    real hardware `Flush` barrier before any home block is written.
-        {
+        // 2b) Non-extent sparse-growth truncate (C35 / B-R7-2): growing from 1024
+        //     to 2048 inside an existing mapped block zeroes the sparse gap first
+        //     (`publication.pending = true`). Exhausting `Busy` or `NoMem` at the
+        //     follow-up inode metadata tx MUST poison and normalize to `FsError::Io`
+        //     (never `Again`/`NoMem`), and a durable remount keeps size 1024 with
+        //     zeroed tail bytes.
+        for err in [BlockError::Busy, BlockError::NoMem] {
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).expect("mount ext2");
+            let root = fs.root_inode();
+            let f = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&root, "trunc_grow.bin", FileMode::regular(0o644), &ctx)
+                    .expect("create")
+            };
+            assert_eq!(f.write_at(0, &[0x66u8; BLK]), Ok(BLK));
+            assert_eq!(f.truncate(1024), Ok(()));
+            assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
+            let ext2_ino = f.as_any().downcast_ref::<Ext2Inode>().unwrap();
+            let phys = ext2_ino.raw.read().block[0];
+            assert_ne!(phys, 0);
+            // Plant stale non-zero bytes in [1024..2048) on disk to prove gap zeroing
+            // actually wrote and flushed before the metadata tx failed.
+            {
+                let mut st = dev.state.lock();
+                let off = (phys as usize) * BLK;
+                st.live[off + 1024..off + 2048].fill(0xbb);
+                st.durable[off + 1024..off + 2048].fill(0xbb);
+            }
+
+            // op 0 = sparse gap zero write, op 1 = sparse gap flush, op 2 = metadata tx
+            // first write. Exhaust `err` at op 2!
+            *dev.pressure.lock() = Some((2, 4, err));
+            assert_eq!(
+                f.truncate(2048),
+                Err(FsError::Io),
+                "post-sparse-gap-zero metadata failure must normalize to FsError::Io"
+            );
+            assert!(fs.io_faulted.load(Ordering::Acquire));
+            assert_eq!(fs.ensure_io_healthy(), Err(FsError::Io));
+
+            // Durable remount must observe committed size 1024 and zeroed [1024..2048).
+            let snap = dev.durable_snapshot();
+            let off = (phys as usize) * BLK;
+            assert!(
+                snap[off + 1024..off + 2048].iter().all(|&b| b == 0),
+                "sparse gap bytes must be durably zeroed before inode tx was attempted"
+            );
+            let remount_dev = Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap();
+            let remount_fs = Ext2Fs::mount(remount_dev).expect("remount durable snapshot");
+            let remount_f = remount_fs
+                .lookup(&remount_fs.root_inode(), "trunc_grow.bin")
+                .expect("lookup trunc_grow.bin");
+            assert_eq!(remount_f.stat().unwrap().size, 1024);
+        }
+
+        // 3) `nojournal` ordering (C38 / A-B2 / B-R7-1):
+        //    (a) Delayed `nojournal` checkpoint under BOTH plain `nojournal`
+        //        (`async_commit: false, nobarrier: false`) and `async_commit: true,
+        //        nobarrier: true`: exact data block write MUST precede a real
+        //        hardware `Flush` which MUST precede ALL home writes, followed by
+        //        a final `Flush`.
+        for (async_commit, nobarrier) in [(false, false), (true, true)] {
             let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
             let key = Arc::as_ptr(&dev) as *const () as usize;
             let opts = Ext2MountOptions {
                 nojournal: true,
-                async_commit: true,
-                nobarrier: true,
+                async_commit,
+                nobarrier,
             };
             let fs =
                 Ext2Fs::mount_with_options(dev.clone(), key, 0, opts).expect("mount nojournal");
@@ -34322,20 +34470,34 @@ mod ext2_fastpath_tests {
             *dev.op_log.lock() = Some(Vec::new());
             assert_eq!(f.write_at(0, &[0x99u8; BLK]), Ok(BLK));
             assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
+            let ext2_ino = f.as_any().downcast_ref::<Ext2Inode>().unwrap();
+            let data_phys = ext2_ino.raw.read().block[0];
+            assert_ne!(data_phys, 0);
+            let data_sector = u64::from(data_phys) * (BLK as u64 / 512);
+
             let log = dev.op_log.lock().take().unwrap();
-            let first_data_write = log
+            let data_idx = log
                 .iter()
-                .position(|op| op.ok && op.kind == DeviceOpKind::Write)
-                .expect("data write logged");
-            let flush_after_data = log[first_data_write + 1..]
+                .position(|op| op.ok && op.kind == DeviceOpKind::Write && op.sector0 == data_sector)
+                .expect("exact data block write logged");
+            let flush_after_data = log[data_idx + 1..]
                 .iter()
                 .position(|op| op.ok && op.kind == DeviceOpKind::Flush)
-                .map(|i| first_data_write + 1 + i)
+                .map(|i| data_idx + 1 + i)
                 .expect("hardware flush must separate nojournal data write from home writes");
+            // No metadata home write may occur before the data-ordering flush.
+            assert!(
+                !log[..flush_after_data].iter().any(|op| op.ok
+                    && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                    && op.sector0 != data_sector),
+                "no metadata home write may precede data flush: {log:?}"
+            );
             let home_write = log[flush_after_data + 1..]
                 .iter()
                 .position(|op| {
-                    op.ok && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                    op.ok
+                        && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                        && op.sector0 != data_sector
                 })
                 .map(|i| flush_after_data + 1 + i)
                 .expect("metadata home write after data flush");
@@ -34344,6 +34506,157 @@ mod ext2_fastpath_tests {
                     .iter()
                     .any(|op| op.ok && op.kind == DeviceOpKind::Flush),
                 "final barrier must follow home writes: {log:?}"
+            );
+        }
+
+        //    (b) Eager `nojournal` partial-block indirect allocation (`IndirectData`
+        //        with `ordered_data == None`, initially empty pending checkpoint):
+        //        MUST issue a hardware `Flush` between the indirect data block write
+        //        and ALL metadata home writes, followed by the final `Flush`.
+        {
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            let key = Arc::as_ptr(&dev) as *const () as usize;
+            let opts = Ext2MountOptions {
+                nojournal: true,
+                async_commit: true,
+                nobarrier: true,
+            };
+            let fs =
+                Ext2Fs::mount_with_options(dev.clone(), key, 0, opts).expect("mount nojournal");
+            let root = fs.root_inode();
+            let f = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&root, "nj_ind.bin", FileMode::regular(0o644), &ctx)
+                    .expect("create")
+            };
+            // Pre-allocate the single indirect root via logical block 12, then flush
+            // so pending_txs == 0 before allocating partial logical block 13.
+            assert_eq!(f.write_at((12 * BLK) as u64, &[0x11u8; BLK]), Ok(BLK));
+            assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
+
+            *dev.op_log.lock() = Some(Vec::new());
+            // Partial block (512 B < 4096 B) at logical block 13 forces `ordered_data == None`
+            // on eager `IndirectData { freeing: false }`.
+            assert_eq!(f.write_at((13 * BLK) as u64, &[0x22u8; 512]), Ok(512));
+            let ext2_ino = f.as_any().downcast_ref::<Ext2Inode>().unwrap();
+            let ind_phys = ext2_ino.raw.read().block[EXT2_IND_BLOCK];
+            assert_ne!(ind_phys, 0);
+            let mut ind_blk = [0u8; BLK];
+            fs.read_block(ind_phys, &mut ind_blk).unwrap();
+            let data13_phys = u32::from_le_bytes(ind_blk[4..8].try_into().unwrap());
+            assert_ne!(data13_phys, 0);
+            let data13_sector = u64::from(data13_phys) * (BLK as u64 / 512);
+
+            let log = dev.op_log.lock().take().unwrap();
+            let data_idx = log
+                .iter()
+                .position(|op| {
+                    op.ok && op.kind == DeviceOpKind::Write && op.sector0 == data13_sector
+                })
+                .expect("indirect partial data block write logged");
+            let pre_home_flush = log[data_idx + 1..]
+                .iter()
+                .position(|op| op.ok && op.kind == DeviceOpKind::Flush)
+                .map(|i| data_idx + 1 + i)
+                .expect("pre-home flush must separate indirect data write from home writes");
+            assert!(
+                !log[..pre_home_flush].iter().any(|op| op.ok
+                    && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                    && op.sector0 != data13_sector),
+                "no metadata home write may precede indirect data flush: {log:?}"
+            );
+            let last_home = log
+                .iter()
+                .rposition(|op| {
+                    op.ok
+                        && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                        && op.sector0 != data13_sector
+                })
+                .expect("indirect metadata home writes after pre-home flush");
+            assert!(last_home > pre_home_flush);
+            assert!(
+                log[last_home + 1..]
+                    .iter()
+                    .any(|op| op.ok && op.kind == DeviceOpKind::Flush),
+                "post-home flush must follow all eager indirect home writes: {log:?}"
+            );
+        }
+
+        //    (c) Eager `nojournal` batched allocation (`BatchBlock` with `!is_free`,
+        //        initially empty pending checkpoint): ALL allocated data block writes
+        //        MUST precede a hardware `Flush` which precedes ALL metadata home
+        //        writes, followed by the final `Flush`.
+        {
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            let key = Arc::as_ptr(&dev) as *const () as usize;
+            let opts = Ext2MountOptions {
+                nojournal: true,
+                async_commit: true,
+                nobarrier: true,
+            };
+            let fs =
+                Ext2Fs::mount_with_options(dev.clone(), key, 0, opts).expect("mount nojournal");
+            let root = fs.root_inode();
+            let f = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&root, "nj_batch.bin", FileMode::regular(0o644), &ctx)
+                    .expect("create")
+            };
+            assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
+
+            // Dirty 3 full direct blocks in page cache, then flush via `sync_data`
+            // so `try_flush_alloc_batch_locked` submits all 3 data blocks and commits
+            // an eager `BatchBlock` plan with an initially empty pending checkpoint.
+            let payload = alloc::vec![0x33u8; 3 * BLK];
+            assert_eq!(f.write_buffered_at(0, &payload), Ok(3 * BLK));
+            *dev.op_log.lock() = Some(Vec::new());
+            assert_eq!(FileSystem::sync(&*fs), Ok(()));
+            let ext2_ino = f.as_any().downcast_ref::<Ext2Inode>().unwrap();
+            let raw = *ext2_ino.raw.read();
+            let data_sectors = [
+                u64::from(raw.block[0]) * (BLK as u64 / 512),
+                u64::from(raw.block[1]) * (BLK as u64 / 512),
+                u64::from(raw.block[2]) * (BLK as u64 / 512),
+            ];
+            assert!(raw.block[0] != 0 && raw.block[1] != 0 && raw.block[2] != 0);
+
+            let log = dev.op_log.lock().take().unwrap();
+            let last_data_idx = data_sectors
+                .iter()
+                .map(|&sec| {
+                    log.iter()
+                        .position(|op| op.ok && op.kind == DeviceOpKind::Write && op.sector0 == sec)
+                        .expect("batched data block write logged")
+                })
+                .max()
+                .unwrap();
+            let pre_home_flush = log[last_data_idx + 1..]
+                .iter()
+                .position(|op| op.ok && op.kind == DeviceOpKind::Flush)
+                .map(|i| last_data_idx + 1 + i)
+                .expect("pre-home flush must follow all BatchBlock data writes");
+            assert!(
+                !log[..pre_home_flush].iter().any(|op| op.ok
+                    && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                    && !data_sectors.contains(&op.sector0)),
+                "no BatchBlock metadata home write may precede pre-home flush: {log:?}"
+            );
+            let last_home = log
+                .iter()
+                .rposition(|op| {
+                    op.ok
+                        && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                        && !data_sectors.contains(&op.sector0)
+                })
+                .expect("BatchBlock metadata home writes after pre-home flush");
+            assert!(last_home > pre_home_flush);
+            assert!(
+                log[last_home + 1..]
+                    .iter()
+                    .any(|op| op.ok && op.kind == DeviceOpKind::Flush),
+                "post-home flush must follow all BatchBlock home writes: {log:?}"
             );
         }
     }

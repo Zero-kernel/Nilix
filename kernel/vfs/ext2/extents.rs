@@ -5689,9 +5689,39 @@ mod tests {
                 .expect("fallocate 3-block unwritten extent in 4th root slot");
             assert_eq!(FileSystem::shutdown_sync(&*fs4), Ok(()));
 
+            // Resolve exact physical blocks of the 3-block unwritten extent (logical 6, 7, 8)
+            // directly from the inline extent root (slot 3) and plant stale non-zero bytes
+            // in siblings 6 & 8 on disk before triggering sibling zeroing.
+            let sib6_phys = {
+                let ext2_ino = f4.as_any().downcast_ref::<Ext2Inode>().unwrap();
+                let raw = *ext2_ino.raw.read();
+                let mut raw_bytes = [0u8; 60];
+                for (i, &w) in raw.block.iter().enumerate() {
+                    raw_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                let ext = decode_extent(&raw_bytes, 3).expect("decode unwritten slot 3");
+                assert_eq!(ext.logical, 6);
+                assert!(ext.is_unwritten());
+                assert_eq!(ext.len(), 3);
+                ext.physical().expect("unwritten start physical block")
+            };
+            let sib8_phys = sib6_phys + 2;
+            let sib8_sector = u64::from(sib8_phys) * 8;
+            {
+                let mut data = dev4.data.lock();
+                let mut durable = dev4.durable.lock();
+                let off6 = (sib6_phys as usize) * 4096;
+                let off8 = (sib8_phys as usize) * 4096;
+                data[off6..off6 + 4096].fill(0xde);
+                durable[off6..off6 + 4096].fill(0xde);
+                data[off8..off8 + 4096].fill(0xad);
+                durable[off8..off8 + 4096].fill(0xad);
+            }
+
             // Writing the middle block (logical 7) of a 3-block unwritten extent
             // with full inline root initializes siblings 6 & 8 first:
             // skip=1 lets sibling 6 succeed, then exhausts `Busy` on sibling 8!
+            *dev4.failed_ops.lock() = Some(Vec::new());
             *dev4.pressure.lock() = Some((1, 4, BlockError::Busy));
             assert_eq!(f4.write_at(7 * 4096, &[0x55u8; 4096]), Err(FsError::Again));
             assert_eq!(
@@ -5699,16 +5729,42 @@ mod tests {
                 Ok(()),
                 "transient Busy during unwritten-extent sibling zeroing must NOT poison mount"
             );
+            let failed_sib8 = dev4.failed_ops.lock().take().unwrap();
+            assert_eq!(
+                failed_sib8,
+                alloc::vec![(false, sib8_sector, 4096); 4],
+                "all 4 bounded retry failures must target logical block 8's exact sector"
+            );
             *dev4.pressure.lock() = None;
+
+            // Unwritten semantics before retry: logical 6 & 8 still read as zeroes even
+            // though sibling 8's backing sector on disk still holds stale 0xad.
+            assert!(
+                dev4.data.lock()[(sib8_phys as usize) * 4096..(sib8_phys as usize + 1) * 4096]
+                    .iter()
+                    .all(|&b| b == 0xad)
+            );
+            let mut pre6 = [0xffu8; 4096];
+            let mut pre8 = [0xffu8; 4096];
+            assert_eq!(f4.read_at(6 * 4096, &mut pre6), Ok(4096));
+            assert_eq!(f4.read_at(8 * 4096, &mut pre8), Ok(4096));
+            assert!(pre6.iter().all(|&b| b == 0));
+            assert!(pre8.iter().all(|&b| b == 0));
 
             assert_eq!(f4.write_at(7 * 4096, &[0x55u8; 4096]), Ok(4096));
             assert_eq!(FileSystem::shutdown_sync(&*fs4), Ok(()));
+            // Remount durable snapshot and verify siblings 6 & 8 are durably zeroed.
+            let remount_dev4 = Arc::try_new(MemBlockDev::new(dev4.durable_snapshot())).unwrap();
+            let remount_fs4 = Ext2Fs::mount(remount_dev4).expect("remount durable snapshot");
+            let remount_f4 = remount_fs4
+                .lookup(&remount_fs4.root_inode(), "unwritten_sib.bin")
+                .expect("lookup unwritten_sib.bin");
             let mut b6 = [0xffu8; 4096];
             let mut b7 = [0u8; 4096];
             let mut b8 = [0xffu8; 4096];
-            assert_eq!(f4.read_at(6 * 4096, &mut b6), Ok(4096));
-            assert_eq!(f4.read_at(7 * 4096, &mut b7), Ok(4096));
-            assert_eq!(f4.read_at(8 * 4096, &mut b8), Ok(4096));
+            assert_eq!(remount_f4.read_at(6 * 4096, &mut b6), Ok(4096));
+            assert_eq!(remount_f4.read_at(7 * 4096, &mut b7), Ok(4096));
+            assert_eq!(remount_f4.read_at(8 * 4096, &mut b8), Ok(4096));
             assert!(b6.iter().all(|&b| b == 0));
             assert!(b7.iter().all(|&b| b == 0x55));
             assert!(b8.iter().all(|&b| b == 0));
