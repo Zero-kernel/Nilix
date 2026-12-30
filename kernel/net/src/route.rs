@@ -856,15 +856,6 @@ impl AtomicFibV6Slot {
     }
 }
 
-/// Lockless, zero-allocation, seqlock-stamped FIB lookup table for IPv4 & IPv6.
-///
-/// Writers (serialized by the owning `Mutex<RouteTable>`) call [`Self::publish`]
-/// after mutating the routing table; entries are pre-sorted by
-/// `(prefix_len DESC, metric ASC)` with stable tie-breaking so the reader's
-/// first matching prefix is immediately the LPM winner.
-///
-/// Readers execute [`Self::try_lookup_v4`] / [`Self::try_lookup_v6`] with zero
-/// locks, zero atomic writes, zero heap allocations, and zero `unsafe`.
 /// Writer-side scratch for [`FibRcuTable::publish`] kept inside `publish_lock`
 /// (in `.bss`) so publishing 1,024 IPv4/IPv6 routes puts zero arrays on the
 /// kernel stack.
@@ -882,6 +873,80 @@ impl FibRcuPublishScratch {
     }
 }
 
+/// Collect live routes and sort only their indices in the writer's scratch.
+/// The original index makes the order total, preserving first-inserted ties
+/// even though the in-place heapsort is unstable. Iterative sifting bounds
+/// work to O(n log n) without recursion or a temporary buffer.
+#[inline(always)]
+fn build_fib_order<T, const N: usize>(
+    routes: &[T],
+    order: &mut [u16; N],
+    mut fields: impl FnMut(&T) -> (u16, u8, u32),
+) -> usize {
+    const { assert!(N <= u16::MAX as usize + 1) };
+    let mut len = 0;
+    for (i, route) in routes.iter().take(N).enumerate() {
+        if fields(route).0 & RTF_UP != 0 {
+            order[len] = i as u16;
+            len += 1;
+        }
+    }
+
+    let order = &mut order[..len];
+    let mut key = |i: u16| {
+        let (_, prefix, metric) = fields(&routes[i as usize]);
+        (core::cmp::Reverse(prefix), metric, i)
+    };
+
+    // One forward pass also handles a leading loopback route followed
+    // by longer prefixes in metric order, with at most len - 1 swaps.
+    let mut changed = false;
+    for i in 1..len {
+        if key(order[i - 1]) > key(order[i]) {
+            order.swap(i - 1, i);
+            changed = true;
+        }
+    }
+    if !changed || order.is_sorted_by(|&a, &b| key(a) <= key(b)) {
+        return len;
+    }
+
+    // Heapify from the last parent to the root. Once built, each pass
+    // moves the least preferred route to the end and repairs the root.
+    let mut start = len / 2;
+    let mut end = len;
+    while end > 1 {
+        if start > 0 {
+            start -= 1;
+        } else {
+            end -= 1;
+            order.swap(0, end);
+        }
+        let mut root = start;
+        while root < end / 2 {
+            let mut child = 2 * root + 1;
+            if child + 1 < end && key(order[child]) < key(order[child + 1]) {
+                child += 1;
+            }
+            if key(order[root]) >= key(order[child]) {
+                break;
+            }
+            order.swap(root, child);
+            root = child;
+        }
+    }
+    len
+}
+
+/// Lockless, zero-allocation, seqlock-stamped FIB lookup table for IPv4 & IPv6.
+///
+/// Writers (serialized by the owning `Mutex<RouteTable>`) call [`Self::publish`]
+/// after mutating the routing table; entries are pre-sorted by
+/// `(prefix_len DESC, metric ASC, insertion index ASC)` so the reader's
+/// first matching prefix is immediately the LPM winner.
+///
+/// Readers execute [`Self::try_lookup_v4`] / [`Self::try_lookup_v6`] with zero
+/// locks, zero atomic writes, zero heap allocations, and zero `unsafe`.
 pub struct FibRcuTable {
     /// Generation sequence: `0` = unpublished, odd = writer active,
     /// even `>= 2` = published and consistent.
@@ -918,52 +983,12 @@ impl FibRcuTable {
     /// Serializes concurrent writers via `publish_lock`; readers remain lockless.
     pub fn publish(&self, table: &RouteTable) {
         let mut scratch = self.publish_lock.lock();
-        // Stable insertion sort by `(prefix_len DESC, metric ASC)` into lock-owned
-        // u16 index scratch so equal `(prefix_len, metric)` ties preserve
-        // `RouteTable`'s first-inserted precedence with zero stack arrays.
-        let v4_n = table.v4.len().min(MAX_ROUTES_V4);
-        let mut v4_out = 0usize;
-        for (i, r) in table.v4.iter().take(v4_n).enumerate() {
-            if (r.flags & RTF_UP) == 0 {
-                continue;
-            }
-            let mut pos = v4_out;
-            while pos > 0 {
-                let prev = &table.v4[scratch.v4_order[pos - 1] as usize];
-                let comes_before = r.prefix_len > prev.prefix_len
-                    || (r.prefix_len == prev.prefix_len && r.metric < prev.metric);
-                if comes_before {
-                    scratch.v4_order[pos] = scratch.v4_order[pos - 1];
-                    pos -= 1;
-                } else {
-                    break;
-                }
-            }
-            scratch.v4_order[pos] = i as u16;
-            v4_out += 1;
-        }
-
-        let v6_n = table.v6.len().min(MAX_ROUTES_V6);
-        let mut v6_out = 0usize;
-        for (i, r) in table.v6.iter().take(v6_n).enumerate() {
-            if (r.flags & RTF_UP) == 0 {
-                continue;
-            }
-            let mut pos = v6_out;
-            while pos > 0 {
-                let prev = &table.v6[scratch.v6_order[pos - 1] as usize];
-                let comes_before = r.prefix_len > prev.prefix_len
-                    || (r.prefix_len == prev.prefix_len && r.metric < prev.metric);
-                if comes_before {
-                    scratch.v6_order[pos] = scratch.v6_order[pos - 1];
-                    pos -= 1;
-                } else {
-                    break;
-                }
-            }
-            scratch.v6_order[pos] = i as u16;
-            v6_out += 1;
-        }
+        let v4_out = build_fib_order(&table.v4, &mut scratch.v4_order, |r| {
+            (r.flags, r.prefix_len, r.metric)
+        });
+        let v6_out = build_fib_order(&table.v6, &mut scratch.v6_order, |r| {
+            (r.flags, r.prefix_len, r.metric)
+        });
 
         // Begin seqlock write section (seq becomes odd).
         let cur = self.seq.load(Ordering::Relaxed);
@@ -1351,6 +1376,95 @@ mod tests {
                 ifindex: IFINDEX_ETH0,
             })
         );
+    }
+
+    #[test]
+    fn fib_order_matches_stable_sort_with_bounded_work() {
+        let mut order = [0u16; MAX_ROUTES_V4];
+        let max = order.len();
+        for n in [0, 1, 2, 3, 31, 32, 33, 64, 128, 256, 257, 512, max] {
+            let mut check = |make_key: fn(usize) -> (u8, u32), linear: bool| {
+                let routes: Vec<_> = (0..n).map(make_key).collect();
+                let mut expected: Vec<_> = (0..n as u16).collect();
+                expected.sort_by_key(|&i| {
+                    let (prefix, metric) = routes[i as usize];
+                    (u8::MAX - prefix, metric)
+                });
+
+                let mut reads = 0;
+                let len = build_fib_order(&routes, &mut order, |&(prefix, metric)| {
+                    reads += 1;
+                    (RTF_UP, prefix, metric)
+                });
+                assert_eq!(&order[..len], expected);
+
+                // One filter and two adjacent scans cost at most 5n reads.
+                // At most n/2 + n sifts read up to four keys per level.
+                let height = if linear { 0 } else { n.max(1).ilog2() as usize };
+                assert!(reads <= n * (5 + 6 * height), "n={n}, reads={reads}");
+            };
+            check(|i| (16, i as u32), true);
+            check(|i| (16, u32::MAX - i as u32), false);
+            check(|_| (16, u32::MAX), true);
+            check(|i| (if i == 0 { 8 } else { 16 }, i as u32), true);
+            check(
+                |i| (if i == 0 { 8 } else { 16 }, u32::MAX - i as u32),
+                false,
+            );
+            check(|i| ((i % 5 * 32) as u8, (i % 3) as u32), false);
+        }
+    }
+
+    #[test]
+    fn fib_rcu_publish_matches_route_table_across_mixed_family_updates() {
+        let mut rt = RouteTable::new_loopback_only();
+        let fib = FibRcuTable::new();
+        let v4 = Ipv4Addr([10, 1, 2, 3]);
+        let v6 = Ipv6Addr([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        // Equal-cost routes deliberately have descending interface indices.
+        for (ifindex, prefix_len, metric) in
+            [(9, 16, 0), (8, 24, 50), (7, 24, 5), (6, 24, 5), (5, 24, 1)]
+        {
+            rt.add_v4(Ipv4RouteEntry {
+                dst: v4,
+                prefix_len,
+                gateway: None,
+                ifindex,
+                metric,
+                flags: RTF_UP,
+            })
+            .unwrap();
+            rt.add_v6(Ipv6RouteEntry {
+                dst: v6,
+                prefix_len: prefix_len * 4,
+                gateway: None,
+                ifindex,
+                metric,
+                flags: RTF_UP,
+            })
+            .unwrap();
+        }
+
+        let check = |rt: &RouteTable, v4_if, v6_if| {
+            let generation = fib.generation();
+            fib.publish(rt);
+            assert_eq!(fib.generation(), generation + 2);
+            let slow4 = rt.lookup_v4(v4, None);
+            let slow6 = rt.lookup_v6(v6, None, None);
+            assert_eq!(slow4, RouteLookupV4::OnLink { ifindex: v4_if });
+            assert_eq!(slow6, RouteLookupV6::OnLink { ifindex: v6_if });
+            assert_eq!(fib.try_lookup_v4(v4, None), Some(slow4));
+            assert_eq!(fib.try_lookup_v6(v6, None, None), Some(slow6));
+        };
+        check(&rt, 5, 5);
+        rt.v4.last_mut().unwrap().flags &= !RTF_UP;
+        check(&rt, 7, 5);
+        assert_eq!(fib.v4_len.load(Ordering::Relaxed), rt.v4.len() - 1);
+        rt.v6.last_mut().unwrap().flags &= !RTF_UP;
+        check(&rt, 7, 7);
+        assert_eq!(fib.v6_len.load(Ordering::Relaxed), rt.v6.len() - 1);
+        rt.remove_routes_for_ifindex(7);
+        check(&rt, 6, 6);
     }
 
     #[test]
