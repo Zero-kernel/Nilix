@@ -1649,6 +1649,8 @@ struct XhciRuntime {
 unsafe impl Send for XhciRuntime {}
 
 static XHCI_RUNTIME: Mutex<Option<XhciRuntime>> = Mutex::new(None);
+/// Lock-free fast-path flag set once an xHCI controller is initialized.
+static XHCI_HW_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Active PCI MSI / MSI-X interrupt allocation for the primary xHCI controller.
 static XHCI_MSI_ALLOC: Mutex<Option<block::pcie::MsiAllocation>> = Mutex::new(None);
 /// Set once xHCI PCI MSI/MSI-X has been successfully armed.
@@ -2796,6 +2798,7 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
         }
         bm_guard.disarm();
         *XHCI_RUNTIME.lock() = Some(rt);
+        XHCI_HW_ACTIVE.store(true, Ordering::Release);
 
         // Arm PCI MSI-X / MSI for xHCI Interrupter 0 so USB HID tablet & keyboard
         // reports wake evdev/X11 immediately (< 1 ms) instead of waiting on timer ticks.
@@ -2936,6 +2939,9 @@ fn xhci_msi_irq_handler(_vector: u8) {
 /// with MSI) rather than tick counts so `NO_HZ_IDLE` never degrades pointer
 /// responsiveness to 100 ms (10 Hz).
 pub fn poll_xhci_events_tick() {
+    if !XHCI_HW_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     let forced = XHCI_MSI_PENDING.swap(false, Ordering::AcqRel);
     let now_ns = kernel_core::time::monotonic_ns();
     if !forced {

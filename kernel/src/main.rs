@@ -1233,13 +1233,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
 
-        // BSP-TIMER-1: program BSP timer (LAPIC TSC-deadline when supported, else PIT ch0)
-        // and wire tickless NO_HZ_IDLE hooks into wait_kick.
-        unsafe {
-            arch::apic::init_bsp_tick();
-        }
+        // Wire tickless NO_HZ_IDLE and hrtimer hooks before `start_aps()` so APs
+        // can use them immediately. The BSP tick itself is armed right before `sti`
+        // so BSP never runs boot and self-tests with a latched pending timer IRQ.
         kernel_core::wait_kick::register_tickless_idle_hooks(
             kernel_core::wait_kick::TicklessIdleHooks {
+                can_enter_idle: arch::apic::cpu_supports_tickless_idle,
                 enter_idle: arch::apic::enter_tickless_idle,
                 exit_idle: arch::apic::exit_tickless_idle,
                 is_tickless: arch::apic::is_cpu_in_tickless_idle,
@@ -1601,32 +1600,36 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     kernel_core::register_timer_callback(|| {
         let now_ms = kernel_core::time::current_timestamp_ms();
         let mut prev_ms = WATCHDOG_LAST_MS.load(core::sync::atomic::Ordering::Relaxed);
-        let delta_ms = loop {
-            if prev_ms == 0 {
+        let delta_ms = if now_ms <= prev_ms {
+            0u32
+        } else {
+            loop {
+                if prev_ms == 0 {
+                    match WATCHDOG_LAST_MS.compare_exchange_weak(
+                        0,
+                        now_ms,
+                        core::sync::atomic::Ordering::AcqRel,
+                        core::sync::atomic::Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break 0u32,
+                        Err(actual) => {
+                            prev_ms = actual;
+                            continue;
+                        }
+                    }
+                }
+                if now_ms <= prev_ms {
+                    break 0u32;
+                }
                 match WATCHDOG_LAST_MS.compare_exchange_weak(
-                    0,
+                    prev_ms,
                     now_ms,
                     core::sync::atomic::Ordering::AcqRel,
                     core::sync::atomic::Ordering::Relaxed,
                 ) {
-                    Ok(_) => break 0u32,
-                    Err(actual) => {
-                        prev_ms = actual;
-                        continue;
-                    }
+                    Ok(_) => break (now_ms - prev_ms).min(u32::MAX as u64) as u32,
+                    Err(actual) => prev_ms = actual,
                 }
-            }
-            if now_ms <= prev_ms {
-                break 0u32;
-            }
-            match WATCHDOG_LAST_MS.compare_exchange_weak(
-                prev_ms,
-                now_ms,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => break (now_ms - prev_ms).min(u32::MAX as u64) as u32,
-                Err(actual) => prev_ms = actual,
             }
         };
         if delta_ms > 0
@@ -2387,7 +2390,12 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
     // 启用中断（IDT 已初始化完成）
     // 注意：在启用中断前，确保所有中断处理程序已正确设置
-    // 启用串口接收中断（在 sti 前，最小化中断禁用期间积压数据的窗口）
+    // 解除运行期 PIC IRQ 屏蔽，启动 BSP 定时器（TSC-deadline 或 PIT ch0 + IRQ0），
+    // 并启用串口接收中断（紧邻 sti 前，避免在 IF=0 启动/自测阶段锁存挂起外部中断）
+    unsafe {
+        arch::interrupts::unmask_boot_pic_irqs();
+        arch::apic::init_bsp_tick();
+    }
     arch::interrupts::enable_serial_interrupts();
 
     // Mark boot phase as complete before enabling interrupts.

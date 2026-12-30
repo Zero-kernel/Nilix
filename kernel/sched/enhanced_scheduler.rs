@@ -82,7 +82,7 @@ const SCHED_DEBUG: bool = false;
 ///
 /// LOAD_BALANCE_INTERVAL_TICKS: How often (in timer ticks) to run the load balancer.
 /// LOAD_IMBALANCE_THRESHOLD: Minimum difference in queue lengths before migrating.
-const LOAD_BALANCE_INTERVAL_TICKS: u64 = 64;
+const LOAD_BALANCE_INTERVAL_TICKS: u64 = steal_hint::FULL_PASS_PERIOD_TICKS;
 const LOAD_IMBALANCE_THRESHOLD: usize = 1;
 
 /// Cgroup: Timer tick duration in nanoseconds
@@ -5761,7 +5761,7 @@ impl Scheduler {
             // lock and no allocation.
             let cpu_id = current_cpu_id();
             let tick_delta = kernel_core::current_tick_delta();
-            steal_hint::hint().tick(cpu_id, LOAD_BALANCE_INTERVAL_TICKS);
+            steal_hint::hint().tick_delta(cpu_id, tick_delta, LOAD_BALANCE_INTERVAL_TICKS);
 
             // Cgroup v2 cpu.max and local RT bandwidth replenishment:
             // wake throttled tasks promptly when their period resets.
@@ -5771,8 +5771,17 @@ impl Scheduler {
             // boundary instead of being billed entirely to the new window.
             let now_tick = kernel_core::get_ticks();
             let now_ns = now_tick.saturating_mul(TICK_NS);
-            let tick_mono_ns = kernel_core::time::monotonic_ns();
-            let tick_rt_ns = sched_policy::rt_clock_now_ns(tick_mono_ns, now_ns);
+            let (tick_rt_ns, rt_was_due) =
+                if sched_policy::rt_bandwidth_has_pending_activity(cpu_id) {
+                    let tick_mono_ns = kernel_core::time::monotonic_ns();
+                    let rt_ns = sched_policy::rt_clock_now_ns(tick_mono_ns, now_ns);
+                    (
+                        Some(rt_ns),
+                        sched_policy::rt_bandwidth_replenish_due(cpu_id, rt_ns),
+                    )
+                } else {
+                    (None, false)
+                };
             let cgroup_replenished = cgroup::poll_throttle_replenishment(now_ns);
             if cgroup_replenished {
                 if cpu_id < max_cpus() {
@@ -5786,14 +5795,35 @@ impl Scheduler {
             }
             struct RtReplenishOnExit {
                 cpu_id: usize,
-                now_rt_ns: u64,
+                now_rt_ns: Option<u64>,
+                fallback_now_ns: u64,
                 was_due: bool,
+            }
+            impl RtReplenishOnExit {
+                #[inline]
+                fn update_rt_ns(&mut self, settle_rt_ns: u64) {
+                    self.now_rt_ns = Some(
+                        self.now_rt_ns
+                            .map_or(settle_rt_ns, |cur| cur.max(settle_rt_ns)),
+                    );
+                }
             }
             impl Drop for RtReplenishOnExit {
                 fn drop(&mut self) {
-                    if sched_policy::rt_bandwidth_poll_replenish(self.cpu_id, self.now_rt_ns)
-                        || self.was_due
+                    let replenished = if self.was_due
+                        || sched_policy::rt_bandwidth_has_pending_activity(self.cpu_id)
                     {
+                        let now_rt_ns = self.now_rt_ns.unwrap_or_else(|| {
+                            sched_policy::rt_clock_now_ns(
+                                kernel_core::time::monotonic_ns(),
+                                self.fallback_now_ns,
+                            )
+                        });
+                        sched_policy::rt_bandwidth_poll_replenish(self.cpu_id, now_rt_ns)
+                    } else {
+                        false
+                    };
+                    if replenished || self.was_due {
                         steal_hint::hint().publish_cpu(self.cpu_id);
                         if self.cpu_id < max_cpus() {
                             LOCAL_NO_PEER_SEEN_SEQ[self.cpu_id]
@@ -5811,7 +5841,8 @@ impl Scheduler {
             let mut rt_replenish_guard = RtReplenishOnExit {
                 cpu_id,
                 now_rt_ns: tick_rt_ns,
-                was_due: sched_policy::rt_bandwidth_replenish_due(cpu_id, tick_rt_ns),
+                fallback_now_ns: now_ns,
+                was_due: rt_was_due,
             };
             if process::poll_sleep_wake_tick(cpu_id, now_tick)
                 || process::poll_dl_replenish_ns(cpu_id, now_ns)
@@ -5913,8 +5944,7 @@ impl Scheduler {
                                 debt_user,
                                 sys_total,
                             );
-                        rt_replenish_guard.now_rt_ns =
-                            rt_replenish_guard.now_rt_ns.max(settle_rt_ns);
+                        rt_replenish_guard.update_rt_ns(settle_rt_ns);
                         process::note_cpu_system_ticks(cpu_id, sys_total);
                         proc.thread_group.account_cpu_itimer_tick(
                             proc.tgid,
@@ -5956,7 +5986,7 @@ impl Scheduler {
                     in_user_mode,
                     tick_delta,
                 );
-                rt_replenish_guard.now_rt_ns = rt_replenish_guard.now_rt_ns.max(settle_rt_ns);
+                rt_replenish_guard.update_rt_ns(settle_rt_ns);
                 if unplaced_slice_expired {
                     current_cpu().set_need_resched();
                 }

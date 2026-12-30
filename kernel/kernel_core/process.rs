@@ -20876,6 +20876,15 @@ pub fn cpu_time_stats(cpu: usize) -> CpuTimeStats {
         })
 }
 
+/// Read the same per-CPU interrupt count used for the system-wide total.
+/// The local timer increments this before returning from its handler.
+#[inline]
+pub fn cpu_interrupts(cpu: usize) -> u64 {
+    PER_CPU_TIME_STATS
+        .get(cpu)
+        .map_or(0, |slot| slot.interrupts.load(Ordering::Relaxed))
+}
+
 /// Read system-wide cumulative hardware interrupts across all CPUs.
 #[inline]
 pub fn total_interrupts() -> u64 {
@@ -44676,6 +44685,7 @@ mod process_hotpath_tests {
         let before0 = cpu_time_stats(0);
         let before1 = cpu_time_stats(1);
         let before_intr = total_interrupts();
+        let before_cpu1 = cpu_interrupts(1);
         let before_ctxt = total_context_switches();
 
         note_cpu_user_ticks(0, 30, false);
@@ -44696,6 +44706,8 @@ mod process_hotpath_tests {
         assert_eq!(after1.idle_ticks - before1.idle_ticks, 250);
         assert_eq!(after1.user_ticks, before1.user_ticks);
         assert!(total_interrupts() >= before_intr + 2);
+        assert!(cpu_interrupts(1) > before_cpu1);
+        assert_eq!(cpu_interrupts(usize::MAX), 0);
         assert!(total_context_switches() >= before_ctxt + 1);
         assert!(
             core::mem::size_of::<Process>() <= 3776,

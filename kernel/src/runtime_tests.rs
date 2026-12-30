@@ -2037,6 +2037,13 @@ fn other_online_cpu(this: usize) -> Option<usize> {
     (others != 0).then(|| others.trailing_zeros() as usize)
 }
 
+static WAIT_KICK_IDLE_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WAIT_KICK_NOMINAL_TICK: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static WAIT_KICK_BOUND_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WAIT_KICK_WAKE_CYCLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WAIT_KICK_ATTEMPT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// C3 repair 3 (#90): a wake for a task in a halted CPU's queue kicks that
 /// CPU at this CPU's next safe point, and the kick ends its halt well before
 /// its next tick would have.
@@ -2056,81 +2063,164 @@ impl WaitKickHaltedCpuTest {
     /// slow without saying anything about the kick.
     const ATTEMPTS: usize = 3;
 
-    fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> Result<u64, String> {
-        let start = kernel_core::time::read_tsc();
-        loop {
-            if done() {
-                return Ok(kernel_core::time::read_tsc());
-            }
-            if kernel_core::time::read_tsc().saturating_sub(start) > Self::WAIT_TSC {
-                return Err(alloc::format!("{} within the wait", what));
-            }
-            spin_loop();
+    #[inline]
+    fn timestamp() -> u64 {
+        // The ordered clock fences prior loads in hardware. Keep the compiler
+        // from moving probe loads across its `nomem` assembly as well.
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let at = kernel_core::time::read_tsc_ordered();
+        // SAFETY: LFENCE is available on x86-64. Keep the generation
+        // recheck from executing before the clock read has completed.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("lfence", options(nostack, preserves_flags));
         }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        at
+    }
+
+    fn wait_for_value<T>(sample: impl FnMut() -> Option<T>) -> Option<T> {
+        // Readiness and handler waits are outside the timed comparison.
+        kernel_core::wait_kick::probe::observe(
+            sample,
+            Self::timestamp,
+            || {
+                spin_loop();
+                kernel_core::time::read_tsc()
+            },
+            Self::timestamp(),
+            Self::WAIT_TSC,
+        )
+        .map(|(value, _)| value)
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> Result<(), String> {
+        Self::wait_for_value(|| done().then_some(()))
+            .ok_or_else(|| alloc::format!("{} within the wait", what))
     }
 
     fn probe(this: usize, target: usize) -> Result<(), String> {
-        use kernel_core::wait_kick::{flush_wake_kicks, kicks, note_ready_on, stats};
+        use kernel_core::process::{cpu_interrupts, cpu_ipi_counters};
+        use kernel_core::wait_kick::probe::{
+            armed_halt, exit_observation, idle_tick, measure, observe, Sample, RESCHEDULE_PROBE,
+        };
+        use kernel_core::wait_kick::{flush_wake_kicks, kicks, note_ready_on};
         let kicks = kicks();
         // Kicks this CPU recorded during boot are not part of the probe.
         flush_wake_kicks();
         Self::wait_for("the other CPU did not halt", || kicks.is_halted(target))?;
 
-        // Its idle wake-ups: the longest gap between halt exits is the tick.
-        let mut exits = kicks.halt_exits(target);
-        let mut last = Self::wait_for("the other CPU's halt did not end", || {
-            kicks.halt_exits(target) > exits
+        let tick = idle_tick(
+            || kicks.halt_exits(target),
+            Self::timestamp,
+            kernel_core::time::read_tsc,
+            Self::WAIT_TSC,
+            Self::INTERVALS,
+        )
+        .ok_or_else(|| {
+            String::from("could not observe four clean halt intervals within the wait")
         })?;
-        let mut tick = 0u64;
-        for _ in 0..Self::INTERVALS {
-            exits = kicks.halt_exits(target);
-            let at = Self::wait_for("the other CPU's halt did not end", || {
-                kicks.halt_exits(target) > exits
-            })?;
-            tick = tick.max(at.saturating_sub(last));
-            last = at;
+        // Anchor the half-tick wake-latency check to the calibrated nominal
+        // 1 ms tick whenever tickless NO_HZ_IDLE extends observed `idle_tick`
+        // beyond 1 ms, so enabling NO_HZ_IDLE never relaxes wake strictness.
+        // Fail closed if no independent nominal calibration is available rather
+        // than falling back to half of a stretched tickless idle interval.
+        let nominal_tick = arch::apic::tsc_ticks_per_ms();
+        if nominal_tick == 0 {
+            return Err(String::from(
+                "missing calibrated nominal 1 ms TSC tick for strict wake bound",
+            ));
         }
+        let bound_tick = tick.min(nominal_tick);
 
-        let mut slowest = 0u64;
-        for _ in 0..Self::ATTEMPTS {
-            Self::wait_for("the other CPU did not halt again", || {
-                kicks.is_halted(target)
-            })?;
-            let before = stats();
-            let handled = kernel_core::process::cpu_ipi_counters(target).1;
-            let exits = kicks.halt_exits(target);
+        let mut samples = [Sample::HaltTimeout; Self::ATTEMPTS];
+        let mut attempted = 0;
+        for sample in &mut samples {
+            attempted += 1;
+            // Only retry observations before publishing. Keep the exact exit
+            // generation that surrounded both the arm and the counter reads.
+            // As with calibration, a PAUSE here can yield an entire halt to
+            // the VMM. Poll only up to the original readiness deadline.
+            let Some(((exits, (before, (sent, handled), attempt)), _)) = observe(
+                || {
+                    armed_halt(
+                        || kicks.halt_exits(target),
+                        || kicks.is_halted(target),
+                        || trace::watchdog::observed_idle_sequence(target),
+                        |generation| {
+                            // Reserve before the last idle and generation checks.
+                            // A raced snapshot drops its unarmed reservation.
+                            let timer = cpu_interrupts(target);
+                            (
+                                kicks.flush_kicks_from(this),
+                                cpu_ipi_counters(target),
+                                RESCHEDULE_PROBE.prepare(target, generation, timer),
+                            )
+                        },
+                    )
+                },
+                Self::timestamp,
+                kernel_core::time::read_tsc,
+                Self::timestamp(),
+                Self::WAIT_TSC,
+            ) else {
+                break;
+            };
+            let attempt =
+                attempt.ok_or_else(|| String::from("could not reserve the reschedule probe"))?;
             note_ready_on(target);
-            let start = kernel_core::time::read_tsc();
-            flush_wake_kicks();
-            let kicked = stats().kicks.saturating_sub(before.kicks);
-            if kicked == 0 && kicks.halt_exits(target) != exits {
-                // A tick ended the halt before the wake or the flush.
-                continue;
-            }
-            if kicked != 1 {
-                return Err(alloc::format!(
-                    "{} kicks sent for one wake, expected 1",
-                    kicked
-                ));
-            }
-            let woke = Self::wait_for("the kick did not end the halt", || {
-                kicks.halt_exits(target) > exits
-            })?;
-            Self::wait_for("the other CPU handled no IPI", || {
-                kernel_core::process::cpu_ipi_counters(target).1 > handled
-            })?;
-            let latency = woke.saturating_sub(start);
-            if latency.saturating_mul(2) < tick {
+            *sample = measure(
+                Self::timestamp,
+                || {
+                    attempt.arm();
+                    flush_wake_kicks();
+                },
+                || {
+                    exit_observation(
+                        exits,
+                        || kicks.halt_exits(target),
+                        || attempt.receipt(),
+                        || {
+                            let (s, h) = cpu_ipi_counters(target);
+                            (s.wrapping_sub(sent), h.wrapping_sub(handled))
+                        },
+                    )
+                },
+                kernel_core::time::read_tsc,
+                Self::WAIT_TSC,
+                || kicks.flush_kicks_from(this).wrapping_sub(before),
+                || {
+                    Self::wait_for_value(|| {
+                        (attempt.received() && cpu_ipi_counters(target).1 != handled).then_some(())
+                    })
+                    .is_some()
+                },
+            );
+            if sample.within_half_tick(bound_tick) {
+                if let Sample::Latency(cycles) = *sample {
+                    WAIT_KICK_IDLE_TICK.store(tick, Ordering::Relaxed);
+                    WAIT_KICK_NOMINAL_TICK.store(nominal_tick, Ordering::Relaxed);
+                    WAIT_KICK_BOUND_TICK.store(bound_tick, Ordering::Relaxed);
+                    WAIT_KICK_WAKE_CYCLES.store(cycles, Ordering::Relaxed);
+                    WAIT_KICK_ATTEMPT.store(attempted as u64, Ordering::Relaxed);
+                }
                 return Ok(());
             }
-            slowest = slowest.max(latency);
+            if !matches!(
+                sample,
+                Sample::Latency(_) | Sample::NoKickAfterExit | Sample::RacedExit { .. }
+            ) {
+                break;
+            }
         }
         Err(alloc::format!(
-            "CPU {} woke {} TSC cycles after the kick from CPU {}; its idle interval is {}",
-            target,
-            slowest,
+            "CPU {} -> CPU {}: idle tick {} (nominal {}, bound {}) TSC cycles, wake attempts {:?}",
             this,
-            tick
+            target,
+            tick,
+            nominal_tick,
+            bound_tick,
+            &samples[..attempted]
         ))
     }
 }
@@ -4160,6 +4250,18 @@ pub fn run_all_runtime_tests() -> TestReport {
             name: test.name(),
             result,
         });
+    }
+
+    let wake_attempt = WAIT_KICK_ATTEMPT.swap(0, Ordering::Relaxed);
+    if wake_attempt > 0 {
+        klog_always!(
+            "[SMP] wait_kick_halted_cpu: idle_tick={} nominal_tick={} bound_tick={} wake_cycles={} attempt={}",
+            WAIT_KICK_IDLE_TICK.load(Ordering::Relaxed),
+            WAIT_KICK_NOMINAL_TICK.load(Ordering::Relaxed),
+            WAIT_KICK_BOUND_TICK.load(Ordering::Relaxed),
+            WAIT_KICK_WAKE_CYCLES.load(Ordering::Relaxed),
+            wake_attempt
+        );
     }
 
     klog_always!();

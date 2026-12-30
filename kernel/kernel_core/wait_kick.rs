@@ -48,6 +48,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+/// BSP runtime probe and its hosted timing model.
+pub mod probe;
+
 /// Minimum non-zero adaptive pre-halt poll window in TSC cycles (~8–10 us).
 pub const HALT_POLL_MIN_CYCLES: u64 = 24_000;
 /// Maximum adaptive pre-halt poll window in TSC cycles (~250–300 us, matching
@@ -391,6 +394,15 @@ impl<const CPUS: usize> WaitKicks<CPUS> {
         }
     }
 
+    /// Halted-CPU IPIs sent by this sender's pending flushes. Like `stats`,
+    /// this is a wrapping statistic, never a synchronization primitive.
+    #[inline]
+    pub fn flush_kicks_from(&self, sender: usize) -> u64 {
+        self.counters
+            .get(sender)
+            .map_or(0, |line| line.0.kicks.load(Ordering::Relaxed))
+    }
+
     pub fn stats(&self) -> WaitStats {
         let mut stats = WaitStats::default();
         for counters in &self.counters {
@@ -421,7 +433,17 @@ pub trait HaltOps {
     fn enable_interrupts(&mut self);
     /// Unmask interrupts and halt in one step: an interrupt pending at the
     /// unmask ends the halt at once.
+    ///
+    /// Implementations that immediately re-mask interrupts after `hlt`
+    /// (`sti; hlt; cli`) perform deferred post-halt cleanup and re-enable
+    /// interrupts in [`after_halt_exit`](Self::after_halt_exit), after
+    /// `halted` is cleared and `exits` is published.
     fn enable_interrupts_and_halt(&mut self);
+    /// Post-halt cleanup run right after `clear_halted` and `exits` publication.
+    /// Default is a no-op for hosted mocks whose `enable_interrupts_and_halt`
+    /// already leaves interrupts enabled.
+    #[inline]
+    fn after_halt_exit(&mut self) {}
     /// The caller's own reasons not to halt (a reschedule request, deferred
     /// work), read with interrupts masked.
     fn work_pending(&mut self) -> bool;
@@ -461,6 +483,7 @@ pub fn halt_sequence<const CPUS: usize, H: HaltOps>(
     ops.step();
     // Statistics only; wrap is harmless. lint-fetch-add: allow
     kicks.exits[cpu].0.fetch_add(1, Ordering::SeqCst);
+    ops.after_halt_exit();
     HaltOutcome::Halted
 }
 
@@ -883,12 +906,15 @@ pub enum HaltSite {
     Idle,
 }
 
-/// Architecture hooks for tickless `NO_HZ_IDLE` (LAPIC TSC-deadline timer).
+/// Architecture hooks for tickless `NO_HZ_IDLE` (LAPIC TSC-deadline or LAPIC
+/// one-shot countdown timer).
 ///
 /// Registered once during boot by `kernel/src/main.rs`.
 #[derive(Clone, Copy)]
 pub struct TicklessIdleHooks {
-    /// Arm a multi-millisecond TSC-deadline timer for `cpu` with IRQs masked.
+    /// Lock-free query whether `cpu` supports tickless `NO_HZ_IDLE`.
+    pub can_enter_idle: fn(cpu: usize) -> bool,
+    /// Arm a multi-millisecond tickless timer for `cpu` with IRQs masked.
     /// Returns `true` if the CPU entered tickless idle mode.
     pub enter_idle: fn(cpu: usize, delta_ns: u64) -> bool,
     /// Re-arm the normal 1 ms tick on `cpu` after `hlt` returns with IRQs masked.
@@ -900,14 +926,64 @@ pub struct TicklessIdleHooks {
 
 static TICKLESS_IDLE_HOOKS: spin::Once<TicklessIdleHooks> = spin::Once::new();
 
-/// Register LAPIC TSC-deadline tickless idle hooks from `arch`.
+#[repr(align(64))]
+struct DeferredHeartbeatFlag(AtomicBool);
+
+static DEFERRED_WATCHDOG_HEARTBEAT: [DeferredHeartbeatFlag; cpu_local::MAX_CPUS] =
+    [const { DeferredHeartbeatFlag(AtomicBool::new(false)) }; cpu_local::MAX_CPUS];
+
+/// Mark that `cpu`'s waking probed reschedule IRQ retired `CPU_IDLE_BIT` using
+/// a cached clock sample, so `KernelHalt::after_halt_exit()` should refresh
+/// `cpu_heartbeat` with a live hardware monotonic timestamp outside the timed
+/// wake path.
+#[inline]
+pub fn mark_deferred_watchdog_heartbeat(cpu: usize) {
+    if let Some(flag) = DEFERRED_WATCHDOG_HEARTBEAT.get(cpu) {
+        flag.0.store(true, Ordering::Release);
+    }
+}
+
+#[inline]
+fn take_deferred_watchdog_heartbeat(cpu: usize) -> bool {
+    DEFERRED_WATCHDOG_HEARTBEAT
+        .get(cpu)
+        .is_some_and(|flag| flag.0.swap(false, Ordering::AcqRel))
+}
+
+/// Register LAPIC tickless idle hooks from `arch`.
 pub fn register_tickless_idle_hooks(hooks: TicklessIdleHooks) {
     TICKLESS_IDLE_HOOKS.call_once(|| hooks);
+}
+
+/// Account elapsed milliseconds recovered when exiting tickless `NO_HZ_IDLE`
+/// early on a non-timer wakeup (e.g. reschedule IPI or device IRQ).
+///
+/// Only acts when `catchup_ms > 0` (meaning the timer IRQ did not already
+/// service this sleep), so timer-driven exits are never double-accounted.
+/// Advances global time on BSP, per-CPU idle statistics, and the per-CPU
+/// [`crate::steal_hint`] full-pass cadence so repeated early non-timer wakeups
+/// still trigger periodic full-queue recovery scans.
+#[inline]
+fn account_tickless_idle_catchup(cpu: usize, catchup_ms: u64) {
+    if catchup_ms == 0 {
+        return;
+    }
+    if cpu == 0 {
+        crate::time::on_timer_tick_delta(catchup_ms);
+    }
+    crate::process::note_cpu_idle_ticks(cpu, catchup_ms);
+    crate::steal_hint::hint().tick_delta(
+        cpu,
+        catchup_ms,
+        crate::steal_hint::FULL_PASS_PERIOD_TICKS,
+    );
 }
 
 struct KernelHalt<F: FnMut() -> bool> {
     cpu: usize,
     site: HaltSite,
+    entered_eqs: bool,
+    entered_tickless: bool,
     work_pending: F,
 }
 
@@ -924,80 +1000,94 @@ impl<F: FnMut() -> bool> HaltOps for KernelHalt<F> {
 
     #[inline]
     fn enable_interrupts_and_halt(&mut self) {
-        let entered_eqs = if self.site == HaltSite::Idle {
+        self.entered_eqs = if self.site == HaltSite::Idle {
             crate::rcu::enter_idle_eqs(self.cpu)
         } else {
             false
         };
 
-        let mut entered_tickless = false;
+        self.entered_tickless = false;
         if self.site == HaltSite::Idle {
             if let Some(hooks) = TICKLESS_IDLE_HOOKS.get() {
-                let delta_ns = crate::time::next_idle_wake_delta_ns(self.cpu);
-                if delta_ns >= 2_000_000 && (hooks.enter_idle)(self.cpu, delta_ns) {
-                    // Dekker closure for BSP (cpu == 0): `enter_idle` published
-                    // `PER_CPU_IN_TICKLESS[0] = true` with SeqCst. Re-verify
-                    // every other online CPU is still in idle EQS so an AP
-                    // waking concurrently cannot execute while BSP's tick is
-                    // suppressed.
-                    if self.cpu == 0 && !crate::rcu::all_other_online_cpus_idle(0) {
-                        let catchup_ms = (hooks.exit_idle)(0);
-                        if catchup_ms > 0 {
-                            crate::time::on_timer_tick_delta(catchup_ms);
-                            crate::process::note_cpu_idle_ticks(0, catchup_ms);
+                if (hooks.can_enter_idle)(self.cpu) {
+                    let delta_ns = crate::time::next_idle_wake_delta_ns(self.cpu);
+                    if delta_ns >= 2_000_000 && (hooks.enter_idle)(self.cpu, delta_ns) {
+                        // Dekker closure for BSP (cpu == 0): `enter_idle` published
+                        // `PER_CPU_IN_TICKLESS[0] = true` with SeqCst. Re-verify
+                        // every other online CPU is still in idle EQS so an AP
+                        // waking concurrently cannot execute while BSP's tick is
+                        // suppressed.
+                        if self.cpu == 0 && !crate::rcu::all_other_online_cpus_idle(0) {
+                            let catchup_ms = (hooks.exit_idle)(0);
+                            account_tickless_idle_catchup(0, catchup_ms);
+                            if crate::hrtimer::next_expiry_ns(0) != u64::MAX {
+                                let _ = crate::hrtimer::reprogram_local_cpu(
+                                    0,
+                                    crate::time::monotonic_ns(),
+                                );
+                            }
+                        } else {
+                            self.entered_tickless = true;
                         }
-                        let _ = crate::hrtimer::reprogram_local_cpu(0, crate::time::monotonic_ns());
-                    } else {
-                        entered_tickless = true;
                     }
                 }
             }
         }
 
         // Mark this CPU intentionally halted in `sti; hlt` so tickless idle or
-        // blocked-wait halt never false-trips the neighbour CPU lockup detector,
-        // then clear the idle bit and refresh the heartbeat immediately upon wake.
-        trace::watchdog::cpu_enter_idle(self.cpu, crate::time::monotonic_ns() / 1_000_000);
+        // blocked-wait halt never false-trips the neighbour CPU lockup detector.
+        // The idle entry timestamp is unused while `CPU_IDLE_BIT` is set, so use
+        // the lock-free cached monotonic timestamp without an HPET MMIO read.
+        trace::watchdog::cpu_enter_idle(self.cpu, crate::time::last_monotonic_ns() / 1_000_000);
 
-        // SAFETY: STI takes effect after the next instruction, so an
-        // interrupt that became pending while they were masked ends the HLT
-        // at once. Ring 0 only. Not `nomem`: the compiler must keep the
-        // stores to `halted` on their sides of the halt.
+        // SAFETY: `sti` takes effect after `hlt`, so any interrupt pending while
+        // masked wakes `hlt` at once. The trailing `cli` re-masks interrupts
+        // immediately on wake so `clear_halted` and `exits` publish back-to-back
+        // without an intervening IRQ or HPET MMIO stall; `after_halt_exit` then
+        // finishes post-halt cleanup and re-enables interrupts. Ring 0 only.
+        // Not `nomem`: the compiler must keep `halted`/`exits` stores ordered.
         unsafe {
-            core::arch::asm!("sti", "hlt", options(nostack, preserves_flags));
+            core::arch::asm!("sti", "hlt", "cli", options(nostack, preserves_flags));
+        }
+    }
+
+    #[inline]
+    fn after_halt_exit(&mut self) {
+        // If a probed reschedule IRQ retired `CPU_IDLE_BIT` using a cached
+        // monotonic floor inside the timed wake window, refresh the watchdog
+        // heartbeat with a live hardware clock sample now (outside the timed
+        // interval). Otherwise retire `CPU_IDLE_BIT` only if still set.
+        if take_deferred_watchdog_heartbeat(self.cpu) {
+            trace::watchdog::cpu_heartbeat(self.cpu, crate::time::monotonic_ns() / 1_000_000);
+        } else {
+            trace::watchdog::cpu_exit_idle_on_irq(self.cpu, || {
+                crate::time::monotonic_ns() / 1_000_000
+            });
         }
 
-        trace::watchdog::cpu_heartbeat(self.cpu, crate::time::monotonic_ns() / 1_000_000);
-
-        if entered_eqs || entered_tickless {
-            x86_64::instructions::interrupts::disable();
-            if entered_tickless {
-                if let Some(hooks) = TICKLESS_IDLE_HOOKS.get() {
-                    let catchup_ms = (hooks.exit_idle)(self.cpu);
-                    if catchup_ms > 0 {
-                        if self.cpu == 0 {
-                            crate::time::on_timer_tick_delta(catchup_ms);
-                        }
-                        crate::process::note_cpu_idle_ticks(self.cpu, catchup_ms);
-                    }
-                }
+        if self.entered_tickless {
+            if let Some(hooks) = TICKLESS_IDLE_HOOKS.get() {
+                let catchup_ms = (hooks.exit_idle)(self.cpu);
+                account_tickless_idle_catchup(self.cpu, catchup_ms);
+            }
+            if crate::hrtimer::next_expiry_ns(self.cpu) != u64::MAX {
                 let _ = crate::hrtimer::reprogram_local_cpu(self.cpu, crate::time::monotonic_ns());
             }
-            if entered_eqs {
-                crate::rcu::exit_idle_eqs(self.cpu);
-            }
-            x86_64::instructions::interrupts::enable();
+        }
+        if self.entered_eqs {
+            crate::rcu::exit_idle_eqs(self.cpu);
+        }
+        x86_64::instructions::interrupts::enable();
 
-            // Dekker partner for AP (cpu > 0): after clearing our idle EQS bit
-            // with SeqCst, if BSP is currently parked in tickless idle, kick
-            // CPU 0 so it immediately resumes 1 ms ticks for global TICK_COUNT
-            // and timer servicing while this AP runs.
-            if self.cpu != 0 {
-                if let Some(hooks) = TICKLESS_IDLE_HOOKS.get() {
-                    if (hooks.is_tickless)(0) {
-                        if let Some(kick) = KICK_CPU.get() {
-                            kick(0);
-                        }
+        // Dekker partner for AP (cpu > 0): after clearing our idle EQS bit
+        // with SeqCst, if BSP is currently parked in tickless idle, kick
+        // CPU 0 so it immediately resumes 1 ms ticks for global TICK_COUNT
+        // and timer servicing while this AP runs.
+        if (self.entered_eqs || self.entered_tickless) && self.cpu != 0 {
+            if let Some(hooks) = TICKLESS_IDLE_HOOKS.get() {
+                if (hooks.is_tickless)(0) {
+                    if let Some(kick) = KICK_CPU.get() {
+                        kick(0);
                     }
                 }
             }
@@ -1142,6 +1232,8 @@ fn halt_until_event_inner(
         &mut KernelHalt {
             cpu: snap.cpu,
             site,
+            entered_eqs: false,
+            entered_tickless: false,
             work_pending,
         },
     );
@@ -1483,6 +1575,20 @@ mod tests {
 
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn wait_kick_probe_counts_only_the_senders_halted_flushes() {
+        let kicks = WaitKicks::<4>::new();
+        kicks.count(0, |c| &c.kicks);
+        let before = kicks.flush_kicks_from(0);
+        kicks.count(1, |c| &c.kicks);
+        kicks.count(0, |c| &c.targeted);
+        assert_eq!(kicks.flush_kicks_from(0), before);
+        kicks.count(0, |c| &c.kicks);
+        assert_eq!(kicks.flush_kicks_from(0).wrapping_sub(before), 1);
+        assert_eq!(kicks.stats().kicks, 3);
+        assert_eq!(kicks.flush_kicks_from(4), 0);
+    }
 
     #[test]
     fn wait_kick_publish_moves_sequence_and_records_halted_queues_only() {
@@ -1971,6 +2077,155 @@ mod tests {
         );
         assert!(!kicks.is_halted(0));
         assert_eq!(kicks.halt_exits(0), 1);
+    }
+
+    #[test]
+    fn wait_kick_halt_runs_after_halt_exit_after_publishing_exit() {
+        struct MaskedPostHalt<'a> {
+            kicks: &'a WaitKicks<2>,
+            irq: bool,
+            work: bool,
+            after_exit_calls: usize,
+        }
+        impl HaltOps for MaskedPostHalt<'_> {
+            fn disable_interrupts(&mut self) {
+                self.irq = false;
+            }
+            fn enable_interrupts(&mut self) {
+                self.irq = true;
+            }
+            fn enable_interrupts_and_halt(&mut self) {
+                assert!(!self.irq);
+                assert!(self.kicks.is_halted(0));
+                assert_eq!(self.kicks.halt_exits(0), 0);
+                // Models `sti; hlt; cli`: leaves interrupts masked until after
+                // `clear_halted` and `exits` publication.
+                self.irq = false;
+            }
+            fn after_halt_exit(&mut self) {
+                assert!(!self.irq, "interrupts stay masked through exit publication");
+                assert!(!self.kicks.is_halted(0), "halted cleared before cleanup");
+                assert_eq!(
+                    self.kicks.halt_exits(0),
+                    1,
+                    "exits published before cleanup"
+                );
+                self.after_exit_calls += 1;
+                self.irq = true;
+            }
+            fn work_pending(&mut self) -> bool {
+                self.work
+            }
+        }
+
+        let kicks = WaitKicks::<2>::new();
+        let seq = kicks.ready_seq(0);
+
+        // Aborted halts (`WorkPending` and `SeqMoved`) must not invoke
+        // `after_halt_exit` and must re-enable IRQs.
+        let mut aborted = MaskedPostHalt {
+            kicks: &kicks,
+            irq: true,
+            work: true,
+            after_exit_calls: 0,
+        };
+        assert_eq!(
+            halt_sequence(&kicks, 0, seq, &mut aborted),
+            HaltOutcome::WorkPending
+        );
+        assert!(aborted.irq);
+        assert_eq!(aborted.after_exit_calls, 0);
+
+        let mut seq_moved = MaskedPostHalt {
+            kicks: &kicks,
+            irq: true,
+            work: false,
+            after_exit_calls: 0,
+        };
+        assert_eq!(
+            halt_sequence(&kicks, 0, seq.wrapping_sub(1), &mut seq_moved),
+            HaltOutcome::SeqMoved
+        );
+        assert!(seq_moved.irq);
+        assert_eq!(seq_moved.after_exit_calls, 0);
+
+        // Completed halts publish `clear_halted` + `exits` while masked, then run cleanup.
+        let mut halted = MaskedPostHalt {
+            kicks: &kicks,
+            irq: true,
+            work: false,
+            after_exit_calls: 0,
+        };
+        assert_eq!(
+            halt_sequence(&kicks, 0, seq, &mut halted),
+            HaltOutcome::Halted
+        );
+        assert!(halted.irq);
+        assert_eq!(halted.after_exit_calls, 1);
+
+        // Deferred watchdog heartbeat mark/take is one-shot and bounds-checked.
+        assert!(!take_deferred_watchdog_heartbeat(cpu_local::MAX_CPUS));
+        mark_deferred_watchdog_heartbeat(cpu_local::MAX_CPUS);
+        assert!(!take_deferred_watchdog_heartbeat(cpu_local::MAX_CPUS));
+        let test_cpu = cpu_local::MAX_CPUS - 1;
+        let _ = take_deferred_watchdog_heartbeat(test_cpu);
+        mark_deferred_watchdog_heartbeat(test_cpu);
+        assert!(take_deferred_watchdog_heartbeat(test_cpu));
+        assert!(!take_deferred_watchdog_heartbeat(test_cpu));
+    }
+
+    #[test]
+    fn tickless_early_exit_catchup_advances_steal_hint_without_zero_double_count() {
+        let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let test_cpu = cpu_local::MAX_CPUS - 1;
+        let saved_stats = crate::process::snapshot_cpu_time_stats(test_cpu);
+        let hint = crate::steal_hint::hint();
+        let period = crate::steal_hint::FULL_PASS_PERIOD_TICKS;
+
+        // Align `test_cpu` to an exact period boundary so assertions do not
+        // depend on prior test execution order.
+        if hint.full_pass_due(test_cpu) {
+            hint.complete_full_pass(test_cpu);
+        }
+        for _ in 0..period {
+            hint.tick(test_cpu, period);
+            if hint.full_pass_due(test_cpu) {
+                hint.complete_full_pass(test_cpu);
+                break;
+            }
+        }
+        assert!(!hint.full_pass_due(test_cpu));
+
+        // Timer-driven exits return `catchup_ms == 0` and must never advance
+        // the steal-hint cadence again.
+        for _ in 0..(period * 2) {
+            account_tickless_idle_catchup(test_cpu, 0);
+        }
+        assert!(!hint.full_pass_due(test_cpu));
+        assert_eq!(
+            crate::process::snapshot_cpu_time_stats(test_cpu).idle_ticks,
+            saved_stats.idle_ticks
+        );
+
+        // Repeated early non-timer wakeups (4 x 20 ms = 80 ms) must cross the
+        // 64 ms full-pass period on the fourth wakeup.
+        for i in 1..=3u64 {
+            account_tickless_idle_catchup(test_cpu, 20);
+            assert!(!hint.full_pass_due(test_cpu));
+            assert_eq!(
+                crate::process::snapshot_cpu_time_stats(test_cpu).idle_ticks,
+                saved_stats.idle_ticks + i * 20
+            );
+        }
+        account_tickless_idle_catchup(test_cpu, 20);
+        assert!(hint.full_pass_due(test_cpu));
+        assert_eq!(
+            crate::process::snapshot_cpu_time_stats(test_cpu).idle_ticks,
+            saved_stats.idle_ticks + 80
+        );
+        hint.complete_full_pass(test_cpu);
+        assert!(!hint.full_pass_due(test_cpu));
+        crate::process::restore_cpu_time_stats(test_cpu, saved_stats);
     }
 
     #[test]

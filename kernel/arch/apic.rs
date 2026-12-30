@@ -310,6 +310,27 @@ static PER_CPU_IN_TICKLESS: [AtomicBool; cpu_local::MAX_CPUS] =
 /// LAPIC TSC-deadline mode on that CPU (checked locally via CPUID on each AP).
 static PER_CPU_TSC_DEADLINE_ENABLED: [AtomicBool; cpu_local::MAX_CPUS] =
     [const { AtomicBool::new(false) }; cpu_local::MAX_CPUS];
+/// Per-CPU LAPIC one-shot countdown and sub-millisecond fractional credit.
+///
+/// Cache-line aligned so busy sibling APs never false-share on 1 kHz ticks.
+/// Mutated only by the owning CPU with local IRQs disabled.
+#[repr(align(64))]
+struct PerCpuOneshotState {
+    armed: AtomicU32,
+    frac: AtomicU32,
+}
+
+/// Per-CPU flag recording whether `start_lapic_timer()` enabled LAPIC one-shot
+/// timer mode (used on non-TSC-deadline APs so idle APs enter tickless
+/// `NO_HZ_IDLE` instead of firing 1 kHz periodic interrupts while halted).
+static PER_CPU_LAPIC_ONESHOT_ENABLED: [AtomicBool; cpu_local::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; cpu_local::MAX_CPUS];
+static PER_CPU_ONESHOT_STATE: [PerCpuOneshotState; cpu_local::MAX_CPUS] = [const {
+    PerCpuOneshotState {
+        armed: AtomicU32::new(0),
+        frac: AtomicU32::new(0),
+    }
+}; cpu_local::MAX_CPUS];
 /// Per-CPU armed `IA32_TSC_DEADLINE_MSR` target (`0` when disarmed), used so
 /// nanosecond one-shot hrtimer reprogramming only shortens the hardware deadline
 /// and never delays an earlier pending 1 ms tick or earlier hrtimer.
@@ -418,6 +439,20 @@ pub fn cpu_uses_tsc_deadline(cpu_id: usize) -> bool {
     cpu_id < cpu_local::MAX_CPUS && PER_CPU_TSC_DEADLINE_ENABLED[cpu_id].load(Ordering::Acquire)
 }
 
+/// Return whether `cpu_id` uses LAPIC one-shot mode for timer interrupts and
+/// tickless `NO_HZ_IDLE`.
+#[inline]
+pub fn cpu_uses_lapic_oneshot(cpu_id: usize) -> bool {
+    cpu_id < cpu_local::MAX_CPUS && PER_CPU_LAPIC_ONESHOT_ENABLED[cpu_id].load(Ordering::Acquire)
+}
+
+/// Return whether `cpu_id` supports tickless `NO_HZ_IDLE` (either LAPIC
+/// TSC-deadline mode or LAPIC one-shot countdown mode).
+#[inline]
+pub fn cpu_supports_tickless_idle(cpu_id: usize) -> bool {
+    cpu_uses_tsc_deadline(cpu_id) || cpu_uses_lapic_oneshot(cpu_id)
+}
+
 /// Lock-free `SeqCst` query whether `cpu_id` is currently parked in tickless `NO_HZ_IDLE`.
 #[inline]
 pub fn is_cpu_in_tickless_idle(cpu_id: usize) -> bool {
@@ -458,18 +493,237 @@ pub const fn ns_to_tsc_cycles(delta_ns: u64, tsc_per_ms: u64) -> u64 {
     }
 }
 
+/// Convert `delta_ns` into LAPIC one-shot counts using calibrated
+/// `init_count_per_ms`, saturated to `u32::MAX`.
+#[inline]
+const fn ns_to_lapic_oneshot_counts(delta_ns: u64, init_count_per_ms: u32) -> u32 {
+    if init_count_per_ms == 0 || delta_ns == 0 {
+        return 0;
+    }
+    let counts = ((delta_ns as u128).saturating_mul(init_count_per_ms as u128)) / 1_000_000u128;
+    if counts == 0 {
+        1
+    } else if counts > u32::MAX as u128 {
+        u32::MAX
+    } else {
+        counts as u32
+    }
+}
+
+/// Compute `(whole_ms, new_frac_counts, next_1ms_counts)` from an elapsed
+/// LAPIC one-shot interval while preserving sub-millisecond fractional credit.
+#[inline]
+const fn lapic_oneshot_elapsed(
+    armed: u32,
+    remaining: u32,
+    frac: u32,
+    init_count: u32,
+) -> (u64, u32, u32) {
+    let unit = if init_count == 0 { 1 } else { init_count };
+    let elapsed = armed.saturating_sub(remaining) as u64;
+    let total = (frac as u64).saturating_add(elapsed);
+    let whole_ms = total / (unit as u64);
+    let new_frac = (total % (unit as u64)) as u32;
+    let rem_to_tick = unit.saturating_sub(new_frac);
+    let next_1ms = if rem_to_tick == 0 { 1 } else { rem_to_tick };
+    (whole_ms, new_frac, next_1ms)
+}
+
+/// Outcome of attempting to enter LAPIC one-shot `NO_HZ_IDLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OneshotEnterAction {
+    /// Prior 1 ms countdown already expired into `IRR[0x20]`; do not touch hardware.
+    RefusePendingIrq,
+    /// Active+idle elapsed counts already reached 1 ms; arm immediate 1-count tick.
+    RefuseOverdue { write_init: u32 },
+    /// Requested tickless duration is not longer than a 1 ms tick; keep current timer.
+    RefuseTooShort,
+    /// Enter tickless idle with updated fractional credit and multi-ms `TIMER_INIT`.
+    Enter { new_frac: u32, target: u32 },
+}
+
+/// Outcome of handling a LAPIC one-shot vector `0x20` interrupt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OneshotIrqAction {
+    /// Stale `IRR[0x20]` delivered after `exit_tickless_idle` already accounted
+    /// the expired countdown and armed a fresh countdown (`cur_rem > 0`); leave
+    /// hardware and state untouched and account `0` scheduler ticks.
+    IgnoreStale,
+    /// Account `delta_ticks` (and `skipped_ticks` for `NOHZ_TICKS_SKIPPED`),
+    /// update fractional credit, and re-arm `TIMER_INIT = write_init`.
+    Account {
+        delta_ticks: u64,
+        skipped_ticks: u64,
+        new_frac: u32,
+        write_init: u32,
+    },
+}
+
+/// Pure transition for LAPIC one-shot tickless idle entry (`IF=0`).
+#[inline]
+const fn oneshot_enter_tickless(
+    prev_armed: u32,
+    frac: u32,
+    cur_rem: u32,
+    delta_ns: u64,
+    init_count: u32,
+) -> OneshotEnterAction {
+    if init_count == 0 || delta_ns < 2_000_000 {
+        return OneshotEnterAction::RefuseTooShort;
+    }
+    if cur_rem == 0 {
+        return OneshotEnterAction::RefusePendingIrq;
+    }
+    let pre_elapsed = prev_armed.saturating_sub(cur_rem);
+    let clamped_frac = if frac < init_count {
+        frac
+    } else {
+        init_count - 1
+    };
+    let effective_frac = (clamped_frac as u64).saturating_add(pre_elapsed as u64);
+    if effective_frac >= init_count as u64 {
+        return OneshotEnterAction::RefuseOverdue { write_init: 1 };
+    }
+    let raw_target = ns_to_lapic_oneshot_counts(delta_ns, init_count);
+    let eff_frac_u32 = effective_frac as u32;
+    let target = raw_target.saturating_sub(eff_frac_u32);
+    if target <= init_count {
+        return OneshotEnterAction::RefuseTooShort;
+    }
+    OneshotEnterAction::Enter {
+        new_frac: eff_frac_u32,
+        target,
+    }
+}
+
+/// Pure transition for LAPIC one-shot early non-timer idle exit (`IF=0`).
+/// Returns `(whole_ms, skipped_ticks, new_frac, next_1ms_counts)`.
+#[inline]
+const fn oneshot_exit_tickless(
+    armed: u32,
+    frac: u32,
+    cur_rem: u32,
+    init_count: u32,
+) -> (u64, u64, u32, u32) {
+    let (whole_ms, new_frac, next_1ms) = lapic_oneshot_elapsed(armed, cur_rem, frac, init_count);
+    let skipped = whole_ms.saturating_sub(1);
+    (whole_ms, skipped, new_frac, next_1ms)
+}
+
+/// Pure transition for LAPIC one-shot timer IRQ (`IF=0`).
+///
+/// Uses the LAPIC one-shot hardware invariant (`TIMER_CURRENT` stops at `0` on
+/// expiry and only becomes `> 0` after software writes a fresh `TIMER_INIT`)
+/// to distinguish real expirations from stale `IRR[0x20]` deliveries across
+/// both `exit_tickless_idle` and `enter_tickless_idle` boundaries while
+/// preserving sub-millisecond fractional credit across non-integral deadlines.
+#[inline]
+const fn oneshot_timer_irq(
+    was_tickless: bool,
+    armed: u32,
+    frac: u32,
+    cur_rem: u32,
+    init_count: u32,
+) -> OneshotIrqAction {
+    let unit = if init_count == 0 { 1 } else { init_count };
+    if !was_tickless {
+        if cur_rem > 0 {
+            // `exit_tickless_idle` already accounted the prior countdown and
+            // programmed a new countdown that has not yet expired.
+            return OneshotIrqAction::IgnoreStale;
+        }
+        let (whole_ms, new_frac, next_1ms) = lapic_oneshot_elapsed(armed, 0, frac, unit);
+        if whole_ms >= 1 {
+            return OneshotIrqAction::Account {
+                delta_ticks: whole_ms,
+                skipped_ticks: 0,
+                new_frac,
+                write_init: next_1ms,
+            };
+        }
+        return OneshotIrqAction::Account {
+            delta_ticks: 1,
+            skipped_ticks: 0,
+            new_frac: 0,
+            write_init: unit,
+        };
+    }
+
+    if cur_rem == 0 {
+        // Normal tickless expiration: preserve sub-millisecond fractional credit
+        // and align the next 1 ms countdown (zero drift on non-integral deadlines).
+        let (whole_ms, new_frac, next_1ms) = lapic_oneshot_elapsed(armed, 0, frac, unit);
+        let delta_ticks = if whole_ms == 0 { 1 } else { whole_ms };
+        return OneshotIrqAction::Account {
+            delta_ticks,
+            skipped_ticks: delta_ticks.saturating_sub(1),
+            new_frac,
+            write_init: next_1ms,
+        };
+    }
+
+    // Entry-side stale `IRR[0x20]` race: the prior 1 ms countdown expired into
+    // `IRR[0x20]` between `lapic_read(TIMER_CURRENT)` and `lapic_write(TIMER_INIT)`
+    // in `enter_tickless_idle`. Credit that completed 1 ms tick plus any counts
+    // elapsed on the newly armed countdown and re-arm 1 ms cleanly.
+    let (extra_ms, new_frac, next_1ms) = lapic_oneshot_elapsed(armed, cur_rem, 0, unit);
+    let delta_ticks = 1u64.saturating_add(extra_ms);
+    OneshotIrqAction::Account {
+        delta_ticks,
+        skipped_ticks: delta_ticks.saturating_sub(1),
+        new_frac,
+        write_init: next_1ms,
+    }
+}
+
 /// Enter tickless `NO_HZ_IDLE` on `cpu` with local IRQs disabled right before `sti; hlt`.
 ///
-/// Refuses entry if `now_tsc - PER_CPU_LAST_TICK_TSC[cpu] >= tsc_per_ms` so an
-/// overdue tick fires immediately even under continuous sub-millisecond IPIs.
-/// Otherwise programs `IA32_TSC_DEADLINE` relative to the monotonic anchor and
-/// publishes `PER_CPU_IN_TICKLESS[cpu] = true` with `SeqCst`.
+/// On TSC-deadline CPUs, refuses entry if `now_tsc - PER_CPU_LAST_TICK_TSC[cpu] >= tsc_per_ms`
+/// so an overdue tick fires immediately even under continuous sub-millisecond IPIs,
+/// otherwise programs `IA32_TSC_DEADLINE` relative to the monotonic anchor.
+/// On non-TSC-deadline APs running LAPIC one-shot mode, programs `TIMER_INIT`
+/// for the requested multi-millisecond idle sleep while preserving sub-millisecond
+/// fractional credit across early non-timer wakeups.
+/// Publishes `PER_CPU_IN_TICKLESS[cpu] = true` with `SeqCst`.
 pub fn enter_tickless_idle(cpu: usize, delta_ns: u64) -> bool {
-    if cpu >= cpu_local::MAX_CPUS || !cpu_uses_tsc_deadline(cpu) {
+    if cpu >= cpu_local::MAX_CPUS || delta_ns < 2_000_000 {
+        return false;
+    }
+    if cpu_uses_lapic_oneshot(cpu) {
+        let init_count = LAPIC_TIMER_INIT_COUNT.load(Ordering::Acquire);
+        let state = &PER_CPU_ONESHOT_STATE[cpu];
+        let cur_rem = unsafe { lapic_read(lapic::TIMER_CURRENT) };
+        let prev_armed = state.armed.load(Ordering::Relaxed);
+        let frac = state.frac.load(Ordering::Relaxed);
+        match oneshot_enter_tickless(prev_armed, frac, cur_rem, delta_ns, init_count) {
+            OneshotEnterAction::RefusePendingIrq | OneshotEnterAction::RefuseTooShort => {
+                return false;
+            }
+            OneshotEnterAction::RefuseOverdue { write_init } => {
+                state.armed.store(write_init, Ordering::Relaxed);
+                unsafe {
+                    lapic_write(lapic::TIMER_INIT, write_init);
+                }
+                return false;
+            }
+            OneshotEnterAction::Enter { new_frac, target } => {
+                state.frac.store(new_frac, Ordering::Relaxed);
+                state.armed.store(target, Ordering::Relaxed);
+                PER_CPU_IN_TICKLESS[cpu].store(true, Ordering::SeqCst);
+                unsafe {
+                    lapic_write(lapic::TIMER_INIT, target);
+                }
+                // lint-fetch-add: allow (monotonic telemetry counter)
+                NOHZ_IDLE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+    }
+    if !cpu_uses_tsc_deadline(cpu) {
         return false;
     }
     let tsc_per_ms = TSC_TICKS_PER_MS.load(Ordering::Acquire);
-    if tsc_per_ms == 0 || delta_ns < 2_000_000 {
+    if tsc_per_ms == 0 {
         return false;
     }
     let delta_cycles = ns_to_tsc_cycles(delta_ns, tsc_per_ms);
@@ -505,11 +759,10 @@ pub fn enter_tickless_idle(cpu: usize, delta_ns: u64) -> bool {
 /// Exit tickless `NO_HZ_IDLE` on `cpu` after `hlt` returns (local IRQs masked).
 ///
 /// If a non-timer IRQ (e.g., Reschedule IPI, keyboard) woke this CPU early before
-/// the programmed tickless deadline fired, advances `PER_CPU_LAST_TICK_TSC[cpu]`
-/// by whole elapsed milliseconds (preserving exact fractional remainder), re-arms
-/// the next 1 ms tick relative to `last_tick + tsc_per_ms`, and returns elapsed
-/// milliseconds for BSP `TICK_COUNT` catch-up. Returns `0` if the timer IRQ
-/// already handled wakeup.
+/// the programmed tickless deadline fired, accounts whole elapsed milliseconds
+/// (preserving exact fractional remainder), re-arms the next 1 ms tick, and
+/// returns elapsed milliseconds for BSP `TICK_COUNT` / idle-tick catch-up.
+/// Returns `0` if the timer IRQ already handled wakeup.
 pub fn exit_tickless_idle(cpu: usize) -> u64 {
     if cpu >= cpu_local::MAX_CPUS {
         return 0;
@@ -517,6 +770,25 @@ pub fn exit_tickless_idle(cpu: usize) -> u64 {
     if !PER_CPU_IN_TICKLESS[cpu].swap(false, Ordering::SeqCst) {
         // Timer IRQ already exited tickless idle, advanced anchor, and re-armed 1 ms.
         return 0;
+    }
+    if cpu_uses_lapic_oneshot(cpu) {
+        let init_count = LAPIC_TIMER_INIT_COUNT.load(Ordering::Acquire).max(1);
+        let state = &PER_CPU_ONESHOT_STATE[cpu];
+        let armed = state.armed.load(Ordering::Relaxed);
+        let rem = unsafe { lapic_read(lapic::TIMER_CURRENT) };
+        let frac = state.frac.load(Ordering::Relaxed);
+        let (whole_ms, skipped, new_frac, next_1ms) =
+            oneshot_exit_tickless(armed, frac, rem, init_count);
+        state.frac.store(new_frac, Ordering::Relaxed);
+        state.armed.store(next_1ms, Ordering::Relaxed);
+        unsafe {
+            lapic_write(lapic::TIMER_INIT, next_1ms);
+        }
+        if skipped > 0 {
+            // lint-fetch-add: allow (monotonic telemetry counter)
+            NOHZ_TICKS_SKIPPED.fetch_add(skipped, Ordering::Relaxed);
+        }
+        return whole_ms;
     }
     let tsc_per_ms = TSC_TICKS_PER_MS.load(Ordering::Acquire);
     let now_tsc = read_tsc_serialized().max(1);
@@ -548,6 +820,50 @@ pub fn exit_tickless_idle(cpu: usize) -> u64 {
         }
     }
     elapsed_ms
+}
+
+/// Handle a LAPIC one-shot timer interrupt on `cpu`: exits tickless idle if
+/// active, suppresses stale `IRR[0x20]` deliveries already accounted by
+/// `exit_tickless_idle` (`delta_ticks == 0`), preserves sub-millisecond
+/// fractional credit on non-integral deadlines, and re-arms the next 1 ms tick.
+#[inline]
+pub fn on_lapic_oneshot_timer_irq(cpu: usize) -> u64 {
+    let init_count = LAPIC_TIMER_INIT_COUNT.load(Ordering::Acquire).max(1);
+    if cpu >= cpu_local::MAX_CPUS {
+        unsafe {
+            lapic_write(lapic::TIMER_INIT, init_count);
+        }
+        return 1;
+    }
+    let state = &PER_CPU_ONESHOT_STATE[cpu];
+    let was_tickless = PER_CPU_IN_TICKLESS[cpu].swap(false, Ordering::SeqCst);
+    let armed = state.armed.load(Ordering::Relaxed);
+    let frac = state.frac.load(Ordering::Relaxed);
+    let cur_rem = unsafe { lapic_read(lapic::TIMER_CURRENT) };
+    match oneshot_timer_irq(was_tickless, armed, frac, cur_rem, init_count) {
+        OneshotIrqAction::IgnoreStale => 0,
+        OneshotIrqAction::Account {
+            delta_ticks,
+            skipped_ticks,
+            new_frac,
+            write_init,
+        } => {
+            if skipped_ticks > 0 {
+                // lint-fetch-add: allow (monotonic telemetry counter)
+                NOHZ_TICKS_SKIPPED.fetch_add(skipped_ticks, Ordering::Relaxed);
+            }
+            if frac != new_frac {
+                state.frac.store(new_frac, Ordering::Relaxed);
+            }
+            if armed != write_init {
+                state.armed.store(write_init, Ordering::Relaxed);
+            }
+            unsafe {
+                lapic_write(lapic::TIMER_INIT, write_init);
+            }
+            delta_ticks
+        }
+    }
 }
 
 /// Program the local CPU's LAPIC TSC-deadline one-shot timer to fire no later
@@ -649,7 +965,7 @@ pub fn on_tsc_deadline_timer_irq(cpu: usize) -> u64 {
 /// via IRQ0 -> PIC -> BSP LINT0 (ExtINT) with BSP `LVT_TIMER` masked.
 ///
 /// # Safety
-/// Call once on the BSP during boot, before AP startup and enabling interrupts.
+/// Call once on the BSP during boot, right before enabling interrupts.
 /// The caller must have exclusive access to the PIT command/data ports.
 pub unsafe fn init_bsp_tick() {
     assert!(
@@ -684,6 +1000,10 @@ pub unsafe fn init_bsp_tick() {
     command.write(0x36);
     channel0.write(PIT_TICK_DIVISOR as u8);
     channel0.write((PIT_TICK_DIVISOR >> 8) as u8);
+    // Unmask 8259 PIC IRQ0 now that PIT channel 0 is programmed right before `sti`.
+    let mut pic1_data = Port::<u8>::new(0x21);
+    let mask = pic1_data.read();
+    pic1_data.write(mask & !0x01);
     klog_always!(
         "[BSP-TIMER] PIT channel 0: divisor={}, nominal_hz=1000",
         PIT_TICK_DIVISOR
@@ -1159,7 +1479,7 @@ unsafe fn calibrate_with_hpet() -> Option<u32> {
         return None;
     }
 
-    LAPIC_TIMER_INIT_COUNT.store(calibrated, Ordering::Relaxed);
+    LAPIC_TIMER_INIT_COUNT.store(calibrated, Ordering::Release);
     klog_always!(
         "[APIC] LAPIC timer calibrated via HPET ({} samples): init_count={} tsc_per_ms={} (div=16, ~1kHz)",
         valid,
@@ -1262,7 +1582,7 @@ unsafe fn calibrate_with_pit() -> Result<u32, &'static str> {
         return Err("calibration result zero");
     }
 
-    LAPIC_TIMER_INIT_COUNT.store(calibrated, Ordering::Relaxed);
+    LAPIC_TIMER_INIT_COUNT.store(calibrated, Ordering::Release);
     klog_always!(
         "[APIC] LAPIC timer calibrated via PIT: {} ticks in {} ms -> init_count={} tsc_per_ms={} (div=16, ~1kHz)",
         min_elapsed,
@@ -1273,16 +1593,18 @@ unsafe fn calibrate_with_pit() -> Result<u32, &'static str> {
     Ok(calibrated)
 }
 
-/// Start the LAPIC timer in periodic mode.
+/// Start the LAPIC timer (TSC-deadline mode when supported, otherwise LAPIC
+/// one-shot mode with 1 ms active re-arm and tickless `NO_HZ_IDLE` extension).
 ///
-/// Configures the local APIC timer to fire at approximately 1kHz using
-/// the calibrated initial count. The timer uses vector 32 (same as BSP's
+/// Configures the local APIC timer to fire at approximately 1kHz when active
+/// using the calibrated initial count. The timer uses vector 32 (same as BSP's
 /// PIT IRQ0) for uniform interrupt handling.
 ///
 /// # Safety
 ///
 /// - LAPIC must be enabled and properly mapped
 /// - IDT entry for vector 32 must be configured
+/// - Must be called on the owning CPU with local interrupts disabled (`IF=0`)
 /// - Should be called after LAPIC initialization
 pub unsafe fn start_lapic_timer() {
     let cpu = cpu_local::current_cpu_id();
@@ -1301,6 +1623,9 @@ pub unsafe fn start_lapic_timer() {
             if cpu < cpu_local::MAX_CPUS {
                 PER_CPU_LAST_TICK_TSC[cpu].store(now_tsc, Ordering::Release);
                 PER_CPU_IN_TICKLESS[cpu].store(false, Ordering::SeqCst);
+                PER_CPU_LAPIC_ONESHOT_ENABLED[cpu].store(false, Ordering::Release);
+                PER_CPU_ONESHOT_STATE[cpu].armed.store(0, Ordering::Relaxed);
+                PER_CPU_ONESHOT_STATE[cpu].frac.store(0, Ordering::Relaxed);
                 PER_CPU_TSC_DEADLINE_ENABLED[cpu].store(true, Ordering::Release);
             }
             let target = now_tsc.wrapping_add(tsc_per_ms);
@@ -1309,24 +1634,31 @@ pub unsafe fn start_lapic_timer() {
         }
     }
 
+    let initial_count = LAPIC_TIMER_INIT_COUNT.load(Ordering::Acquire).max(1); // Ensure non-zero to actually start the timer
+
     if cpu < cpu_local::MAX_CPUS {
         PER_CPU_IN_TICKLESS[cpu].store(false, Ordering::SeqCst);
         PER_CPU_TSC_DEADLINE_ENABLED[cpu].store(false, Ordering::Release);
         PER_CPU_NEXT_DEADLINE_TSC[cpu].store(0, Ordering::Release);
+        PER_CPU_ONESHOT_STATE[cpu].frac.store(0, Ordering::Relaxed);
+        PER_CPU_ONESHOT_STATE[cpu]
+            .armed
+            .store(initial_count, Ordering::Relaxed);
+        PER_CPU_LAPIC_ONESHOT_ENABLED[cpu].store(true, Ordering::Release);
     }
-
-    let initial_count = LAPIC_TIMER_INIT_COUNT.load(Ordering::Relaxed).max(1); // Ensure non-zero to actually start the timer
 
     // Set divider to 16 for reasonable count range
     lapic_write(lapic::TIMER_DIVIDE, timer_divide::DIV_16);
 
-    // Configure LVT Timer: vector 32, periodic mode, unmasked
+    // Configure LVT Timer: vector 32, one-shot mode, unmasked. Active CPUs
+    // re-arm 1 ms per tick in `on_lapic_oneshot_timer_irq`; idle CPUs extend
+    // `TIMER_INIT` via `enter_tickless_idle` for `NO_HZ_IDLE`.
     lapic_write(
         lapic::LVT_TIMER,
-        LAPIC_TIMER_VECTOR | lvt_bits::TIMER_PERIODIC,
+        LAPIC_TIMER_VECTOR | lvt_bits::TIMER_ONESHOT,
     );
 
-    // Writing initial count starts the timer
+    // Writing initial count starts the one-shot countdown
     lapic_write(lapic::TIMER_INIT, initial_count);
 }
 
@@ -1336,16 +1668,20 @@ pub unsafe fn start_lapic_timer() {
 ///
 /// # Safety
 ///
-/// LAPIC must be enabled.
+/// LAPIC must be enabled and local interrupts must be disabled (`IF=0`) on the
+/// owning CPU so per-CPU timer state does not race a local timer interrupt.
 pub unsafe fn stop_lapic_timer() {
     let cpu = cpu_local::current_cpu_id();
     if cpu_uses_tsc_deadline(cpu) {
         wrmsr(IA32_TSC_DEADLINE_MSR, 0);
-        if cpu < cpu_local::MAX_CPUS {
-            PER_CPU_IN_TICKLESS[cpu].store(false, Ordering::SeqCst);
-            PER_CPU_TSC_DEADLINE_ENABLED[cpu].store(false, Ordering::Release);
-            PER_CPU_NEXT_DEADLINE_TSC[cpu].store(0, Ordering::Release);
-        }
+    }
+    if cpu < cpu_local::MAX_CPUS {
+        PER_CPU_IN_TICKLESS[cpu].store(false, Ordering::SeqCst);
+        PER_CPU_TSC_DEADLINE_ENABLED[cpu].store(false, Ordering::Release);
+        PER_CPU_LAPIC_ONESHOT_ENABLED[cpu].store(false, Ordering::Release);
+        PER_CPU_ONESHOT_STATE[cpu].armed.store(0, Ordering::Relaxed);
+        PER_CPU_ONESHOT_STATE[cpu].frac.store(0, Ordering::Relaxed);
+        PER_CPU_NEXT_DEADLINE_TSC[cpu].store(0, Ordering::Release);
     }
     // Mask the timer
     lapic_write(lapic::LVT_TIMER, lvt_bits::MASKED);
@@ -2173,5 +2509,96 @@ mod tests {
         assert_eq!(highest_in_service_vector_from_isr(&with_vecs), Some(39));
         with_vecs[6] = 1u32 << 2; // vector 194 (0xC2)
         assert_eq!(highest_in_service_vector_from_isr(&with_vecs), Some(194));
+    }
+
+    #[test]
+    fn lapic_oneshot_state_machine_handles_stale_irqs_and_fractional_credit() {
+        const UNIT: u32 = 62_500; // 1 ms at 62.5 MHz LAPIC bus / 16
+
+        // 1. Conversion bounds and saturation.
+        assert_eq!(ns_to_lapic_oneshot_counts(0, UNIT), 0);
+        assert_eq!(ns_to_lapic_oneshot_counts(1_000_000, 0), 0);
+        assert_eq!(ns_to_lapic_oneshot_counts(1, UNIT), 1);
+        assert_eq!(ns_to_lapic_oneshot_counts(1_000_000, UNIT), UNIT);
+        assert_eq!(ns_to_lapic_oneshot_counts(100_000_000, UNIT), 100 * UNIT);
+        assert_eq!(ns_to_lapic_oneshot_counts(u64::MAX, UNIT), u32::MAX);
+
+        // 2. Entry refusal when prior countdown already expired (`cur_rem == 0`).
+        assert_eq!(
+            oneshot_enter_tickless(UNIT, 0, 0, 100_000_000, UNIT),
+            OneshotEnterAction::RefusePendingIrq
+        );
+
+        // 3. F2 regression: IPI wakes AP, countdown reaches 0 while IF=0,
+        // `exit_tickless_idle` accounts 100 ms and arms `next_1ms = UNIT`, then
+        // stale pending `IRR[0x20]` fires while `cur_rem > 0` -> must return
+        // `IgnoreStale` (0 extra ticks, leaving the new 1 ms countdown intact).
+        let (whole_ms, skipped, new_frac, next_1ms) = oneshot_exit_tickless(100 * UNIT, 0, 0, UNIT);
+        assert_eq!((whole_ms, skipped, new_frac, next_1ms), (100, 99, 0, UNIT));
+        assert_eq!(
+            oneshot_timer_irq(false, next_1ms, new_frac, next_1ms - 10, UNIT),
+            OneshotIrqAction::IgnoreStale
+        );
+        // When the new 1 ms countdown actually expires (`cur_rem == 0`), it accounts 1 ms.
+        assert_eq!(
+            oneshot_timer_irq(false, next_1ms, new_frac, 0, UNIT),
+            OneshotIrqAction::Account {
+                delta_ticks: 1,
+                skipped_ticks: 0,
+                new_frac: 0,
+                write_init: UNIT,
+            }
+        );
+
+        // 4. F3 regression: non-integral 2.75 ms tickless expiration preserves
+        // 0.75 ms fractional credit and aligns the next countdown to 0.25 ms.
+        let armed_275 = ns_to_lapic_oneshot_counts(2_750_000, UNIT);
+        assert_eq!(armed_275, 2 * UNIT + (3 * UNIT) / 4);
+        assert_eq!(
+            oneshot_timer_irq(true, armed_275, 0, 0, UNIT),
+            OneshotIrqAction::Account {
+                delta_ticks: 2,
+                skipped_ticks: 1,
+                new_frac: (3 * UNIT) / 4,
+                write_init: UNIT / 4,
+            }
+        );
+        // 0.25 ms later, active expiration completes the exact 3rd ms with zero drift.
+        assert_eq!(
+            oneshot_timer_irq(false, UNIT / 4, (3 * UNIT) / 4, 0, UNIT),
+            OneshotIrqAction::Account {
+                delta_ticks: 1,
+                skipped_ticks: 0,
+                new_frac: 0,
+                write_init: UNIT,
+            }
+        );
+
+        // 5. Entry-side stale `IRR[0x20]` race (`was_tickless == true`, `cur_rem > 0`):
+        // credits the completed prior 1 ms tick without inflating to 100 ms.
+        assert_eq!(
+            oneshot_timer_irq(true, 100 * UNIT, UNIT / 2, 100 * UNIT - 50, UNIT),
+            OneshotIrqAction::Account {
+                delta_ticks: 1,
+                skipped_ticks: 0,
+                new_frac: 50,
+                write_init: UNIT - 50,
+            }
+        );
+
+        // 6. Mixed active/idle sub-ms bursts fold `pre_elapsed` and never starve ticks.
+        // Active for 0.6 ms (`cur_rem = 0.4 ms`), then enter tickless 100 ms:
+        let active_rem = (2 * UNIT) / 5;
+        let enter = oneshot_enter_tickless(UNIT, 0, active_rem, 100_000_000, UNIT);
+        let (eff_frac, target) = match enter {
+            OneshotEnterAction::Enter { new_frac, target } => (new_frac, target),
+            other => panic!("expected Enter, got {other:?}"),
+        };
+        assert_eq!(eff_frac, (3 * UNIT) / 5);
+        assert_eq!(target, 100 * UNIT - eff_frac);
+        // Woken early after 0.4 ms idle -> total 1.0 ms credited cleanly!
+        let (ms_after, _, frac_after, next_after) =
+            oneshot_exit_tickless(target, eff_frac, target - (2 * UNIT) / 5, UNIT);
+        assert_eq!((ms_after, frac_after, next_after), (1, 0, UNIT));
     }
 }
