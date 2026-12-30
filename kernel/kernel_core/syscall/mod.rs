@@ -818,7 +818,7 @@ pub fn try_dispatch_tier0_leaf(
         return None;
     }
     let tag = TIER0_TAG[syscall_num as usize];
-    if tag == 0 || cpu_local::syscall_fast_blockers() != 0 {
+    if tag == 0 || cpu_local::syscall_fast_blockers() != 0 || trace::TP_SYS_ENTER.is_enabled() {
         return None;
     }
     // SAFETY: `syscall_fast_blockers() == 0` guarantees `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0`
@@ -6022,6 +6022,20 @@ pub fn syscall_dispatcher(
     syscall_dispatcher_tier1_or_full(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
 }
 
+#[inline]
+fn emit_sys_enter_tracepoint(syscall_num: u64, arg0: u64) {
+    if trace::TP_SYS_ENTER.is_enabled() {
+        emit_sys_enter_tracepoint_slow(syscall_num, arg0);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn emit_sys_enter_tracepoint_slow(syscall_num: u64, arg0: u64) {
+    let ts = crate::time::monotonic_ns();
+    let _ = trace::TP_SYS_ENTER.emit(ts, &[syscall_num, arg0]);
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn syscall_dispatcher_tier1_or_full(
@@ -6033,6 +6047,7 @@ pub extern "C" fn syscall_dispatcher_tier1_or_full(
     arg4: u64,
     arg5: u64,
 ) -> i64 {
+    emit_sys_enter_tracepoint(syscall_num, arg0);
     #[cfg(not(feature = "kcov"))]
     if let Some(ret) = try_dispatch_tier1_leaf(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5) {
         return ret;
@@ -9965,5 +9980,56 @@ mod extended_syscall_tests {
         assert_eq!(mask_audited_syscall_args(429, dirty), [1, 2, 3, 4, 5, 0]); // move_mount
         assert_eq!(mask_audited_syscall_args(300, dirty), [1, 2, 0, 0, 0, 0]); // fanotify_init
         assert_eq!(mask_audited_syscall_args(521, dirty), [0, 0, 0, 0, 0, 0]); // kcov_enable
+    }
+
+    /// Regression test for #463 (`trace-klog-coverage-6`): enabling built-in
+    /// `syscall:sys_enter` (`TP_SYS_ENTER`) must bypass Tier-0 and emit real
+    /// `[nr, arg0]` trace records on syscall entry.
+    #[test]
+    fn sys_enter_tracepoint_emits_on_syscall_entry_and_bypasses_tier0() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        static HITS: AtomicU64 = AtomicU64::new(0);
+        static LAST_NR: AtomicU64 = AtomicU64::new(u64::MAX);
+        static LAST_ARG0: AtomicU64 = AtomicU64::new(u64::MAX);
+
+        fn on_sys_enter(rec: &trace::TraceRecord) {
+            LAST_NR.store(rec.args[0], Ordering::Release);
+            LAST_ARG0.store(rec.args[1], Ordering::Release);
+            // lint-fetch-add: allow (test-only hit counter)
+            HITS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        HITS.store(0, Ordering::Release);
+        LAST_NR.store(u64::MAX, Ordering::Release);
+        LAST_ARG0.store(u64::MAX, Ordering::Release);
+
+        struct TpGuard;
+        impl Drop for TpGuard {
+            fn drop(&mut self) {
+                trace::TP_SYS_ENTER.disable();
+                trace::TP_SYS_ENTER.clear_callback();
+            }
+        }
+        trace::TP_SYS_ENTER.clear_callback();
+        trace::TP_SYS_ENTER
+            .install_callback(on_sys_enter)
+            .expect("install sys_enter callback");
+        let _guard = TpGuard;
+
+        // Disabled by default: helper emits nothing.
+        emit_sys_enter_tracepoint(39, 0x1234);
+        assert_eq!(HITS.load(Ordering::Acquire), 0);
+
+        // Once enabled, Tier-0 must bail out and syscall dispatch emits [nr, arg0].
+        trace::TP_SYS_ENTER.enable();
+        #[cfg(not(feature = "kcov"))]
+        assert_eq!(try_dispatch_tier0_leaf(219, 0x55aa, 0, 0, 0, 0), None);
+
+        let _ = syscall_dispatcher(219, 0x55aa, 0, 0, 0, 0, 0);
+        assert_eq!(HITS.load(Ordering::Acquire), 1);
+        assert_eq!(LAST_NR.load(Ordering::Acquire), 219);
+        assert_eq!(LAST_ARG0.load(Ordering::Acquire), 0x55aa);
     }
 }
