@@ -280,9 +280,11 @@ class InventoryTests(unittest.TestCase):
             production = Path(__file__).resolve().parents[1] / 'tools'
             shell = (production / gate.name).read_text()
             header, _ = shell.split('\nrun_suite audit ', 1)
+            marker = '\ninventory baseline || baseline_rc=$?\n'
+            self.assertEqual(header.count(marker), 1)
             header = header.replace(
-                '\ninventory baseline\n',
-                '\nexport PATH="$FIXTURE_BIN:$PATH"\ninventory baseline\n',
+                marker,
+                '\nexport PATH="$FIXTURE_BIN:$PATH"' + marker,
                 1,
             )
             _, footer = shell.rsplit('\ninventory finish\n', 1)
@@ -448,6 +450,19 @@ class InventoryTests(unittest.TestCase):
             inventory.parse_runtime_test_discovery(stdout, unicode_manifest),
             (2, ['beta_test', 'e\u0301_test']),
         )
+        # Descriptor descriptions mentioning reserved constant names are allowed.
+        descriptor_manifest = (
+            manifest +
+            'pub static DISCOVERED_TEST_REGISTRY: &[TestDescriptor] = &[\n'
+            '    TestDescriptor::new("alpha_test", "AlphaTest", TestCategory::Memory, '
+            'TestPriority::P0, TestStatus::Implemented, '
+            '"Checks DISCOVERED_RUNTIME_TEST_COUNT and DISCOVERED_RUNTIME_TEST_NAMES"),\n'
+            '];\n'
+        )
+        self.assertEqual(
+            inventory.parse_runtime_test_discovery(stdout, descriptor_manifest),
+            (2, ['alpha_test', 'beta_test']),
+        )
         bad_cases = [
             ('missing total', '', manifest),
             ('duplicate total', stdout + 'cargo:rustc-env=NILIX_TEST_TOTAL=2\n', manifest),
@@ -466,6 +481,8 @@ class InventoryTests(unittest.TestCase):
             ('json-only unicode escape rejected', stdout, manifest.replace('"alpha_test"', r'"a\u0062"')),
             ('surrogate escape rejected', stdout, manifest.replace('"alpha_test"', r'"a\u{d800}"')),
             ('unicode line separator in manifest', stdout, manifest.replace('\n', '\u2028')),
+            ('standalone cr in manifest', stdout, manifest.replace('\n', '\r')),
+            ('standalone cr in stdout', stdout.replace('\n', '\r'), manifest),
             ('unterminated array', stdout, manifest.replace('];\n', '')),
             ('malformed entry', stdout, manifest.replace('"alpha_test",', '"alpha_test"')),
             ('missing manifest count', stdout,
@@ -669,9 +686,11 @@ class InventoryTests(unittest.TestCase):
             production = Path(__file__).resolve().parents[1] / 'tools'
             shell = (production / gate.name).read_text()
             header, _ = shell.split('\nrun_suite audit ', 1)
+            marker = '\ninventory baseline || baseline_rc=$?\n'
+            self.assertEqual(header.count(marker), 1)
             header = header.replace(
-                '\ninventory baseline\n',
-                '\nexport PATH="$FIXTURE_BIN:$PATH"\ninventory baseline\n',
+                marker,
+                '\nexport PATH="$FIXTURE_BIN:$PATH"' + marker,
                 1,
             )
             _, footer = shell.rsplit('\ninventory finish\n', 1)
