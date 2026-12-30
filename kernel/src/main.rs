@@ -411,7 +411,22 @@ fn test_block_write(device: &alloc::sync::Arc<dyn block::BlockDevice>) -> bool {
 }
 
 /// IRQ-safe polling fallback until a dedicated VT-d fault vector is wired.
+/// Restricted to CPU 0 at 10 Hz (every 100 ticks) so APs do not perform
+/// uncached `FSTS` MMIO reads or contend on `pipeline_claim` every tick (#438).
 fn iommu_fault_capture_tick() {
+    if kernel_core::current_cpu_id() != 0 {
+        return;
+    }
+    static NEXT_POLL_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const IOMMU_POLL_INTERVAL_TICKS: u64 = 100;
+    let now = kernel_core::get_ticks();
+    if now < NEXT_POLL_TICK.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    NEXT_POLL_TICK.store(
+        now.saturating_add(IOMMU_POLL_INTERVAL_TICKS),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     if iommu::capture_dma_faults_irq() {
         kernel_core::request_soft_progress_from_irq();
         kernel_core::request_resched_from_irq();

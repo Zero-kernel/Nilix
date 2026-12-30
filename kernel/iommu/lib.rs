@@ -971,19 +971,9 @@ fn init_attempt(rsdp_phys: u64) -> IommuResult<u32> {
         klog_always!("[IOMMU]   Interrupt remapping required by platform");
     }
 
-    // Fail closed whenever firmware reports RMRR entries (regardless of
-    // DMA_CTRL_PLATFORM_OPT_IN) until RMRR identity mappings are installed
-    // before translation enablement, so active firmware DMA (USB/iGPU) is not
-    // blocked by empty translation tables.
-    if dmar.rmrr_count() > 0 {
-        klog!(
-            Error,
-            "[IOMMU] DMAR reports {} unmapped RMRR(s); refusing to enable empty translation tables",
-            dmar.rmrr_count()
-        );
-        IOMMU_INIT_FAILED.store(true, Ordering::SeqCst);
-        return Err(IommuError::HardwareInitFailed);
-    }
+    // RMRR regions (if any) are validated and identity-mapped into isolated
+    // per-RMRR domains by `setup_rmrr_regions()` strictly before any unit
+    // enables DMA translation (`iommu-8`).
 
     // Initialize each DRHD (DMA Remapping Hardware Unit)
     if dmar.drhd_count() == 0 || dmar.drhd_count() > MAX_IOMMU_UNITS {
