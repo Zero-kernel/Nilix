@@ -515,7 +515,8 @@
       "file": "kernel_core/ebpf.rs",
       "from": "has_tail_call = true;",
       "to": "has_tail_call = false;",
-      "caught_by": "ebpf::helper_calls_are_safe::tail_call"
+      "caught_by": "ebpf::helper_calls_are_safe::tail_call",
+      "allow_unsatisfied_cover": true
     },
     {
       "bug": "a program may update a device map",

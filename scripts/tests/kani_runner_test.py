@@ -3616,6 +3616,181 @@ class EvidenceControls(unittest.TestCase):
         runner.validate_contract(contract, check_mutation_sources=True)
         self.assertEqual(runner.undeclared(contract), set())
 
+    def test_checked_in_tail_call_mutation_allows_unsatisfied_cover(self):
+        contract = runner.load_json_strict((runner.HERE / "rules.json").read_text())
+        tail_bug = next(
+            m
+            for m in contract["mutations"]
+            if m["bug"] == "a program that makes tail calls is not marked"
+        )
+        self.assertEqual(tail_bug["caught_by"], "ebpf::helper_calls_are_safe::tail_call")
+        self.assertTrue(tail_bug.get("allow_unsatisfied_cover"))
+
+        baseline_tail = session_output(
+            [
+                harness_block(
+                    name="ebpf::proofs::helper_calls_are_safe::tail_call",
+                    end="SUCCESSFUL",
+                    summary=" ** 0 of 4612 failed (299 unreachable)",
+                    cover=" ** 1 of 1 cover properties satisfied",
+                )
+            ],
+            1, 0, 1,
+        )
+        real_cbmc_tail_mut = (
+            "Checking harness ebpf::proofs::helper_calls_are_safe::tail_call...\n"
+            "\n"
+            "VERIFICATION RESULT:\n"
+            " ** 1 of 4612 failed (299 unreachable)\n"
+            "\n"
+            " ** 0 of 1 cover properties satisfied (1 unreachable)\n"
+            "\n"
+            "Failed Checks: assertion failed: has_tail_call == (helper == BPF_FUNC_TAIL_CALL)\n"
+            ' File: "src/ebpf/proofs.rs", line 1096, in ebpf::proofs::helper_call_is_safe\n'
+            "\n"
+            "VERIFICATION:- FAILED\n"
+            "Verification Time: 19.063412s\n"
+            "\n"
+            "Manual Harness Summary:\n"
+            "Verification failed for - ebpf::proofs::helper_calls_are_safe::tail_call\n"
+            "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n"
+        )
+
+        satisfied_tail_mut = real_cbmc_tail_mut.replace(
+            " ** 0 of 1 cover properties satisfied (1 unreachable)\n",
+            " ** 1 of 1 cover properties satisfied\n",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(
+                rule=["ebpf::helper_calls_are_safe::tail_call"],
+                slow=False,
+                jobs=1,
+                timeout=60,
+                solver="minisat",
+                target_dir=Path(tmp),
+            )
+
+            def fake_tail_kani(_w, _a, _t, extra_env=None, exact=False):
+                if not extra_env:
+                    return 0, baseline_tail
+                if extra_env.get("KANI_MUTATION_FROM") == "has_tail_call = true;":
+                    return 1, real_cbmc_tail_mut
+                return 1, satisfied_tail_mut
+
+            with patch.object(runner, "kani", side_effect=fake_tail_kani):
+                ok, payload = runner.mutate(contract, args)
+            self.assertTrue(ok)
+            self.assertEqual(
+                payload["mutations"]["a program that makes tail calls is not marked"],
+                "caught",
+            )
+            self.assertEqual(
+                payload["mutations"]["a tail call may leave a reserved record behind"],
+                "caught",
+            )
+
+            # When the sibling tail_call mutation (WITHOUT allow_unsatisfied_cover) emits
+            # `0 of 1 cover properties satisfied (1 unreachable)`, it MUST still fail closed
+            # as `missed (vacuous)` while `has_tail_call` remains `caught`.
+            with patch.object(
+                runner,
+                "kani",
+                side_effect=lambda _w, _a, _t, extra_env=None, exact=False: (
+                    (1, real_cbmc_tail_mut) if extra_env else (0, baseline_tail)
+                ),
+            ):
+                ok_sib, sib_payload = runner.mutate(contract, args)
+            self.assertFalse(ok_sib)
+            self.assertEqual(
+                sib_payload["mutations"]["a program that makes tail calls is not marked"],
+                "caught",
+            )
+            self.assertEqual(
+                sib_payload["mutations"]["a tail call may leave a reserved record behind"],
+                "missed (vacuous)",
+            )
+
+            # Even with allow_unsatisfied_cover=True, missing cover summary and
+            # undetermined cover properties MUST still fail closed.
+            missing_cover_mut = real_cbmc_tail_mut.replace(
+                " ** 0 of 1 cover properties satisfied (1 unreachable)\n", ""
+            )
+            undet_cover_mut = real_cbmc_tail_mut.replace(
+                "(1 unreachable)", "(1 undetermined)"
+            )
+            for label, bad_mut, expected_status in (
+                ("missing_cover", missing_cover_mut, "missed (vacuous)"),
+                ("undetermined_cover", undet_cover_mut, "missed (tool error)"),
+            ):
+                with self.subTest(tail_call_negative=label), patch.object(
+                    runner,
+                    "kani",
+                    side_effect=lambda _w, _a, _t, extra_env=None, exact=False, _m=bad_mut: (
+                        (0, baseline_tail)
+                        if not extra_env
+                        else (
+                            (1, _m)
+                            if extra_env.get("KANI_MUTATION_FROM") == "has_tail_call = true;"
+                            else (1, satisfied_tail_mut)
+                        )
+                    ),
+                ):
+                    ok_bad, bad_payload = runner.mutate(contract, args)
+                self.assertFalse(ok_bad)
+                self.assertEqual(
+                    bad_payload["mutations"]["a program that makes tail calls is not marked"],
+                    expected_status,
+                )
+
+            # A checked-in cover-required mutation WITHOUT allow_unsatisfied_cover
+            # (e.g. map_update) must still reject `0 of 1 cover properties satisfied (1 unreachable)`.
+            map_update_args = argparse.Namespace(
+                rule=["ebpf::helper_calls_are_safe::map_update"],
+                slow=False,
+                jobs=1,
+                timeout=60,
+                solver="minisat",
+                target_dir=Path(tmp),
+            )
+            baseline_map = session_output(
+                [
+                    harness_block(
+                        name="ebpf::proofs::helper_calls_are_safe::map_update",
+                        end="SUCCESSFUL",
+                        summary=" ** 0 of 4 failed",
+                        cover=" ** 1 of 1 cover properties satisfied",
+                    )
+                ],
+                1, 0, 1,
+            )
+            vacuous_map_mut = session_output(
+                [
+                    harness_block(
+                        name="ebpf::proofs::helper_calls_are_safe::map_update",
+                        end="FAILED",
+                        failed_checks=("assertion failed",),
+                        summary=" ** 1 of 4 failed",
+                        cover=" ** 0 of 1 cover properties satisfied (1 unreachable)",
+                    )
+                ],
+                0, 1, 1,
+                failed_for=("ebpf::proofs::helper_calls_are_safe::map_update",),
+            )
+            with patch.object(
+                runner,
+                "kani",
+                side_effect=lambda _w, _a, _t, extra_env=None, exact=False: (
+                    (1, vacuous_map_mut) if extra_env else (0, baseline_map)
+                ),
+            ):
+                ok_map, map_payload = runner.mutate(contract, map_update_args)
+            self.assertFalse(ok_map)
+            self.assertEqual(
+                map_payload["mutations"]["a program may update a device map"],
+                "missed (vacuous)",
+            )
+
     def test_preflight_failure_midrun_tamper_and_lock_release_write_failed_report(self):
         for bad_args in (
             ["--jobs", "0"],
