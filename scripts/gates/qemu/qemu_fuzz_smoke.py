@@ -523,6 +523,7 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
 
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
+    returncode = None
     try:
         with log_path.open("w") as log:
             in_critical = True
@@ -537,18 +538,20 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
             in_critical = False
             if terminated_by_signal:
                 raise _AdapterTerminated()
-            return proc.wait(timeout=timeout_seconds)
+            returncode = proc.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         timed_out = True
     except _AdapterTerminated:
         pass
     finally:
-        if proc is not None and (proc.poll() is None or _pgrp_alive(proc.pid)):
-            in_critical = True
-            _terminate_process_group(proc, grace_seconds=grace_seconds)
+        in_critical = True
+        try:
+            if proc is not None and (proc.poll() is None or _pgrp_alive(proc.pid)):
+                _terminate_process_group(proc, grace_seconds=grace_seconds)
+        finally:
             in_critical = False
-        if prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
     if terminated_by_signal:
         if prev_sigterm == signal.SIG_DFL:
@@ -558,6 +561,7 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
         raise SystemExit(128 + signal.SIGTERM)
     if timed_out:
         raise RuntimeError(f"adapter timed out after {timeout_seconds}s")
+    return returncode
 
 
 def _positive_timeout(value):

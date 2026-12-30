@@ -236,8 +236,22 @@ def _normalize_ws(expr):
     return re.sub(r"\s+", "", expr)
 
 
+PURE_INT_RE = re.compile(r"^\d+(?:_\d+)*(?:u8|u16|u32|u64|usize)?$")
+
+
+def _is_safe_first_byte_expr(norm_expr, param_name, allow_u64_cast=False):
+    if PURE_INT_RE.fullmatch(norm_expr):
+        return True
+    base = rf"{re.escape(param_name)}\.first\(\)\.copied\(\)\.unwrap_or\(\d+(?:_\d+)*\)"
+    if re.fullmatch(base, norm_expr):
+        return True
+    if allow_u64_cast and re.fullmatch(base + r"asu64", norm_expr):
+        return True
+    return False
+
+
 def _validate_oracle_call_args(oracle_name, args_text, param_name):
-    """Enforce per-oracle argument shapes so empty slices or dropped inputs cannot pass."""
+    """Enforce per-oracle argument shapes for EVERY argument so no call can diverge or drop input."""
     args = [a for a in _split_top_level_commas(args_text) if a]
     norm = [_normalize_ws(a) for a in args]
     if oracle_name in ("heap_owner_sequence", "scheduler_sequence", "signal_sequence"):
@@ -246,14 +260,23 @@ def _validate_oracle_call_args(oracle_name, args_text, param_name):
                 f"oracle {oracle_name!r} must pass fuzz input slice {param_name!r} directly, got {args!r}"
             )
     elif oracle_name == "pipe_sequence":
-        if len(norm) != 2 or norm[1] != param_name:
+        if (
+            len(norm) != 2
+            or not _is_safe_first_byte_expr(norm[0], param_name, allow_u64_cast=False)
+            or norm[1] != param_name
+        ):
             raise ValueError(
-                f"oracle 'pipe_sequence' must pass fuzz input slice {param_name!r} as 2nd argument, got {args!r}"
+                f"oracle 'pipe_sequence' must pass pure capacity expr and {param_name!r}, got {args!r}"
             )
     elif oracle_name == "cgroup_sequence":
-        if len(norm) != 3 or norm[2] != param_name:
+        if (
+            len(norm) != 3
+            or not PURE_INT_RE.fullmatch(norm[0])
+            or not _is_safe_first_byte_expr(norm[1], param_name, allow_u64_cast=True)
+            or norm[2] != param_name
+        ):
             raise ValueError(
-                f"oracle 'cgroup_sequence' must pass fuzz input slice {param_name!r} as 3rd argument, got {args!r}"
+                f"oracle 'cgroup_sequence' must pass pure initial/limit exprs and {param_name!r}, got {args!r}"
             )
     elif oracle_name in ("futex_word", "syscall_address"):
         if norm != [f"{param_name}.0", f"{param_name}.1"]:

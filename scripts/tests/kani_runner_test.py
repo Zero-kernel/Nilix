@@ -1062,10 +1062,26 @@ class EvidenceControls(unittest.TestCase):
                 "emit_shadow!(shadow_first_rule, declared_rule);\n"
                 "mod inner_shadow {\n"
                 "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { fn nope() {} } }\n"
+                "    fn helper() { let _ = emit_shadow!(a, b); }\n"
                 "}\n"
+                "fn fn_local_shadow() {\n"
+                "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { 1 } }\n"
+                "    let _ = emit_shadow!(a, b);\n"
+                "}\n"
+                "const _: () = {\n"
+                "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { 2 } }\n"
+                "};\n"
+                "macro_rules! unexpanded_outer { () => { macro_rules! emit_shadow { ($first:ident, $second:ident) => { 3 } } } }\n"
                 "emit_shadow!(shadow_still_first_rule, declared_rule);\n"
                 "macro_rules! emit_shadow { ($first:ident, $second:ident) => { #[kani::proof] fn $second() {} } }\n"
                 "emit_shadow!(unused_arg, shadow_second_rule);\n"
+                "macro_rules! emit_cfg_shadow { ($n:ident) => { #[kani::proof] fn $n() {} } }\n"
+                "#[cfg(any())]\n"
+                "macro_rules! emit_cfg_shadow { ($n:ident) => { 0 } }\n"
+                "emit_cfg_shadow!(cfg_shadowed_rule);\n"
+                "macro_rules! prove_for_free_slots { ($r:ident: $($c:ident = $n:literal),+) => { mod $r { $(#[kani::proof] fn $c() {})+ } } }\n"
+                "macro_rules! prove_for_one { ($r:ident) => { prove_for_free_slots!($r: free0 = 0); } }\n"
+                "prove_for_one!(forwarded_rule);\n"
                 "#[kani::proof]\n"
                 "fn declared_rule() {}\n"
                 "mod split_rule {\n"
@@ -1096,9 +1112,11 @@ class EvidenceControls(unittest.TestCase):
                     "cap::macro_helper_mod_proof",
                     "cap::<unsupported_macro_invocation:emit_mixed_proof_mod>",
                     "cap::<unsupported_macro_invocation:emit_rep>",
+                    "cap::<unsupported_macro_invocation:emit_cfg_shadow>",
                     "cap::shadow_first_rule",
                     "cap::shadow_still_first_rule",
                     "cap::shadow_second_rule",
+                    "cap::forwarded_rule",
                     "newmod::hidden_rule",
                 },
             )
@@ -1226,6 +1244,24 @@ class EvidenceControls(unittest.TestCase):
                             runner.main(ev_err_args)
                         self.assertEqual(ctx.exception.code, 2)
                         self.assertEqual(json.loads(out_path.read_text())["status"], "passed")
+
+            # A looping --target-dir must fail cleanly and overwrite any stale successful JSON report.
+            out_path.write_text('{"status": "passed"}\n')
+            loop_target = Path(tmp) / "loop-target"
+            real_resolve = Path.resolve
+
+            def fail_on_loop_target(self_path, *r_args, **r_kwargs):
+                if self_path == loop_target:
+                    raise RuntimeError("Symlink loop from 'loop-target'")
+                return real_resolve(self_path, *r_args, **r_kwargs)
+
+            with patch.object(Path, "resolve", fail_on_loop_target):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main(["--target-dir", str(loop_target), "--output", str(out_path)])
+            self.assertEqual(ctx.exception.code, 2)
+            loop_report = json.loads(out_path.read_text())
+            self.assertEqual(loop_report["status"], "failed")
+            self.assertTrue(any("Symlink loop" in e for e in loop_report["errors"]))
 
             # Refuses --output colliding with any evidence file (directly or via symlink).
             fake_ev = Path(tmp) / "fake_rules.json"

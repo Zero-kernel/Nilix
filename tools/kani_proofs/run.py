@@ -1110,68 +1110,244 @@ def _classify_proof_macro(body):
     }
 
 
+def _top_level_brace_depths(text):
+    """Return a list mapping each character index to its brace nesting depth before that character."""
+    depths = [0] * len(text)
+    depth = 0
+    for idx, ch in enumerate(text):
+        depths[idx] = depth
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+    return depths
+
+
+def _has_preceding_cfg_attr(cleaned, pos):
+    """Check whether immediately preceding attributes on an item include #[cfg...] / #[cfg_attr...]."""
+    prefix = cleaned[:pos].rstrip()
+    while prefix.endswith("]"):
+        depth = 0
+        start = len(prefix) - 1
+        while start >= 0:
+            if prefix[start] == "]":
+                depth += 1
+            elif prefix[start] == "[":
+                depth -= 1
+                if depth == 0:
+                    break
+            start -= 1
+        if depth != 0:
+            break
+        before = prefix[:start].rstrip()
+        if not before.endswith("#"):
+            break
+        attr_body = prefix[start + 1:-1].lstrip()
+        if re.match(r"^(?:cfg|cfg_attr)\b", attr_body):
+            return True
+        prefix = before[:-1].rstrip()
+    return False
+
+
+def _classify_forwarding_macro(body, known_proof_macros):
+    """Detect macros whose transcriber forwards to a known proof macro or `prove_for_*!`."""
+    arms = _parse_macro_arms(body)
+    if not arms:
+        return None
+    forwarded_targets = []
+    for matcher, transcriber in arms:
+        for inv in re.finditer(r"\b([A-Za-z_]\w*)\s*!\s*([(\[{])", transcriber):
+            callee = inv.group(1)
+            if callee in known_proof_macros or re.match(r"^prove_for_\w+$", callee):
+                arg_text, _ = _scan_delimited(transcriber, inv.end() - 1)
+                forwarded_targets.append((matcher, callee, arg_text or ""))
+    if not forwarded_targets:
+        return None
+    # Support clean single-target mod-forwarding wrappers like:
+    # `macro_rules! prove_for_one { ($r:ident) => { prove_for_free_slots!($r: free0 = 0); } }`
+    if len(arms) == 1 and len(forwarded_targets) == 1:
+        matcher, callee, arg_text = forwarded_targets[0]
+        callee_info = known_proof_macros.get(callee)
+        is_mod_callee = (
+            callee_info is not None and callee_info.get("generates_mod") and not callee_info.get("ambiguous")
+        ) or bool(re.match(r"^prove_for_\w+$", callee))
+        if is_mod_callee:
+            first_bind = re.match(r"\s*\$(\w+)\s*:\s*ident\b", matcher)
+            forwarded_arg = re.match(r"\s*\$(\w+)\b", arg_text)
+            if first_bind and forwarded_arg and first_bind.group(1) == forwarded_arg.group(1):
+                return {
+                    "literal": [],
+                    "generates_mod": True,
+                    "param_indices": [],
+                    "arity": None,
+                    "ambiguous": False,
+                }
+    # Any other macro forwarding to a proof macro fails closed via unsupported-invocation sentinel.
+    return {
+        "literal": [],
+        "generates_mod": False,
+        "param_indices": [],
+        "arity": None,
+        "ambiguous": True,
+    }
+
+
+def _module_contains_proof(body, outer_macro_defs_before_mod):
+    """Determine whether a `mod` body generates any proof under Rust lexical macro scoping."""
+    depths = _top_level_brace_depths(body)
+    local_macros = {}
+    local_macro_spans = []
+    for m in re.finditer(r"\bmacro_rules\s*!\s*(\w+)\s*([(\[{])", body):
+        m_body, end_pos = _scan_delimited(body, m.end() - 1)
+        if m_body is None:
+            continue
+        local_macro_spans.append((m.start(), end_pos))
+        if depths[m.start()] == 0:
+            is_proof = bool(re.search(KANI_PROOF_ATTR_RE, m_body))
+            local_macros.setdefault(m.group(1), []).append((m.start(), is_proof))
+
+    def _in_local_macro(pos):
+        return any(s <= pos < e for s, e in local_macro_spans)
+
+    # Direct #[kani::proof] inside the module (outside macro definitions).
+    for m in re.finditer(KANI_PROOF_ATTR_RE, body):
+        if not _in_local_macro(m.start()):
+            return True
+
+    # Macro invocations inside the module resolved against local shadowing first, then outer defs.
+    for m in re.finditer(r"\b([A-Za-z_]\w*)\s*!\s*[(\[{]", body):
+        if _in_local_macro(m.start()):
+            continue
+        name = m.group(1)
+        if name == "macro_rules":
+            continue
+        local_prec = [is_p for pos, is_p in local_macros.get(name, ()) if pos < m.start()]
+        if local_prec:
+            if local_prec[-1]:
+                return True
+            continue
+        if name in outer_macro_defs_before_mod:
+            if outer_macro_defs_before_mod[name][0]:
+                return True
+            continue
+        if re.match(r"^prove_\w+$", name):
+            return True
+    return False
+
+
 def _extract_proof_rules(source):
     """Extract proof functions and proof-bearing submodules from a proofs.rs file."""
     cleaned = _strip_rust_comments_and_strings(source)
+    depths = _top_level_brace_depths(cleaned)
 
-    # First locate all `macro_rules!` definitions with their spans (needed to ignore items inside macro bodies).
-    raw_macros = []
+    # Only `macro_rules!` at brace depth 0 define top-level textual-scope macros.
+    # Definitions inside fn bodies, const blocks, mod blocks, or other macros never pollute depth 0.
+    top_macro_defs = {}
     macro_spans = []
+    ordered_top_macros = []
     for match in re.finditer(r"\bmacro_rules\s*!\s*(\w+)\s*([(\[{])", cleaned):
         body, end_pos = _scan_delimited(cleaned, match.end() - 1)
         if body is None:
             continue
         macro_spans.append((match.start(), end_pos))
-        is_proof = bool(re.search(KANI_PROOF_ATTR_RE, body))
-        info = _classify_proof_macro(body) if is_proof else None
-        raw_macros.append((match.start(), end_pos, match.group(1), is_proof, info))
+        if depths[match.start()] != 0:
+            continue
+        name = match.group(1)
+        has_cfg = _has_preceding_cfg_attr(cleaned, match.start())
+        direct_proof = bool(re.search(KANI_PROOF_ATTR_RE, body))
+        info = _classify_proof_macro(body) if direct_proof else None
+        if has_cfg and info is not None:
+            info = {**info, "ambiguous": True}
+        entry = {
+            "start": match.start(),
+            "name": name,
+            "body": body,
+            "has_cfg": has_cfg,
+            "is_proof": direct_proof,
+            "info": info,
+        }
+        ordered_top_macros.append(entry)
+
+    # Propagate forwarding dependencies (e.g. `prove_for_one!` calling `prove_for_free_slots!`)
+    # and mark conditional non-proof redefinitions of an active proof macro as ambiguous.
+    changed = True
+    while changed:
+        changed = False
+        active_by_name = {}
+        for entry in ordered_top_macros:
+            name = entry["name"]
+            if not entry["is_proof"]:
+                if entry["has_cfg"] and name in active_by_name and active_by_name[name][0]:
+                    entry["is_proof"] = True
+                    entry["info"] = {
+                        "literal": [],
+                        "generates_mod": False,
+                        "param_indices": [],
+                        "arity": None,
+                        "ambiguous": True,
+                    }
+                    changed = True
+                else:
+                    known_proof = {
+                        k: v[1] for k, v in active_by_name.items() if v[0] and v[1] is not None
+                    }
+                    fwd = _classify_forwarding_macro(entry["body"], known_proof)
+                    if fwd is not None:
+                        entry["is_proof"] = True
+                        entry["info"] = {**fwd, "ambiguous": True} if entry["has_cfg"] else fwd
+                        changed = True
+            active_by_name[name] = (entry["is_proof"], entry["info"])
+
+    for entry in ordered_top_macros:
+        top_macro_defs.setdefault(entry["name"], []).append(
+            (entry["start"], entry["is_proof"], entry["info"])
+        )
 
     def _in_span(pos, spans):
         return any(s <= pos < e for s, e in spans)
 
-    # Locate top-level `mod` blocks (excluding those inside macro_rules! bodies).
     mod_spans = []
-    proof_macro_names = {name for _, _, name, is_proof, _ in raw_macros if is_proof}
     split = set()
     plain = set()
-    if re.search(r"#\s*\[\s*macro_use\s*\](?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?mod\b", cleaned):
+    if re.search(
+        r"#\s*\[\s*macro_use\s*\](?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?mod\b",
+        cleaned,
+    ):
         plain.add("<unsupported_macro_invocation:macro_use>")
 
     for match in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{", cleaned):
-        if _in_span(match.start(), macro_spans):
+        if depths[match.start()] != 0 or _in_span(match.start(), macro_spans):
             continue
         name = match.group(1)
-        body = _scan_braced_body(cleaned, match.end())
-        mod_spans.append((match.start(), match.end() + len(body)))
-        if (
-            re.search(KANI_PROOF_ATTR_RE, body)
-            or re.search(r"\bprove_\w+\s*!", body)
-            or any(re.search(rf"\b{re.escape(macro)}\s*!", body) for macro in proof_macro_names)
-        ):
-            split.add(name)
-
-    # Track top-level macro definitions in lexical declaration order so redefinition/shadowing
-    # resolves each top-level invocation against its latest preceding top-level definition,
-    # and nested-module definitions never overwrite top-level bindings.
-    top_macro_defs = {}
-    for start, _end, name, is_proof, info in raw_macros:
-        if _in_span(start, mod_spans):
+        body_inner, end_pos = _scan_delimited(cleaned, match.end() - 1)
+        if body_inner is None:
             continue
-        top_macro_defs.setdefault(name, []).append((start, is_proof, info))
+        mod_spans.append((match.start(), end_pos))
+        outer_before_mod = {}
+        for mname, defs in top_macro_defs.items():
+            prec = [d for d in defs if d[0] < match.start()]
+            if prec:
+                outer_before_mod[mname] = (prec[-1][1], prec[-1][2])
+        if _module_contains_proof(body_inner, outer_before_mod):
+            split.add(name)
 
     for match in re.finditer(
         rf"{KANI_PROOF_ATTR_RE}(?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
         cleaned,
     ):
-        if not _in_span(match.start(), macro_spans) and not _in_span(match.start(), mod_spans):
+        if depths[match.start()] == 0 and not _in_span(match.start(), macro_spans) and not _in_span(
+            match.start(), mod_spans
+        ):
             plain.add(match.group(1))
 
-    # Top-level invocations of macros defined at top level across all Rust delimiters: (), {}, [].
+    # Top-level invocations (brace depth 0) resolved against their latest preceding depth-0 def.
     for macro, defs in top_macro_defs.items():
         if not any(is_proof for _, is_proof, _ in defs):
             continue
         for match in re.finditer(rf"\b{re.escape(macro)}\s*!\s*([(\[{{])", cleaned):
-            if _in_span(match.start(), macro_spans) or _in_span(match.start(), mod_spans):
+            if depths[match.start()] != 0 or _in_span(match.start(), macro_spans) or _in_span(
+                match.start(), mod_spans
+            ):
                 continue
             preceding = [entry for entry in defs if entry[0] < match.start()]
             if not preceding:
@@ -1204,9 +1380,11 @@ def _extract_proof_rules(source):
                     else:
                         plain.add(f"<unsupported_macro_invocation:{macro}>")
 
-    # Preserve discovery of imported/external `prove_for_*!` invocations if not locally defined.
+    # Preserve discovery of external/imported `prove_for_*!` invocations at depth 0.
     for match in re.finditer(r"\b(prove_for_\w+)\s*!\s*[(\[{]\s*(\w+)", cleaned):
-        if _in_span(match.start(), macro_spans) or _in_span(match.start(), mod_spans):
+        if depths[match.start()] != 0 or _in_span(match.start(), macro_spans) or _in_span(
+            match.start(), mod_spans
+        ):
             continue
         if match.group(1) not in top_macro_defs:
             split.add(match.group(2))
@@ -1570,7 +1748,10 @@ def main(argv=None):
     if "" in raw_rules and any(text for text in raw_rules):
         parser.error("empty --rule cannot be combined with non-empty --rule filters")
     args.rule = [text for text in raw_rules if text]
-    args.target_dir = args.target_dir.resolve()
+    try:
+        args.target_dir = args.target_dir.resolve()
+    except (OSError, ValueError, RuntimeError) as err:
+        parser.error(f"invalid --target-dir {args.target_dir}: {err}")
 
     if args.watch:
         runner_path = Path(__file__).resolve()

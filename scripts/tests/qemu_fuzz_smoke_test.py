@@ -283,47 +283,99 @@ class GuestEvidenceTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid, 0)
 
-        # External SIGTERM (including repeated SIGTERM during cleanup, and SIGTERM during
-        # timeout cleanup) must terminate and reap the SIGTERM-ignoring adapter before exit.
-        for mode, gate_timeout, send_twice in (
-            ("single_sigterm", 30, False),
-            ("repeated_sigterm_during_cleanup", 30, True),
-            ("sigterm_during_timeout_cleanup", 0.3, False),
+        # Synchronized external SIGTERM regressions:
+        # 1. Ordinary SIGTERM
+        # 2. Repeated SIGTERM delivered explicitly during cleanup
+        # 3. SIGTERM delivered explicitly during timeout cleanup
+        # 4. SIGTERM delivered during initial `finally` liveness inspection (`_pgrp_alive`)
+        # 5. SIGTERM delivered during descendant cleanup after leader exits 0
+        repo_root = str(Path(__file__).resolve().parents[2])
+        for mode, gate_timeout, send_twice, leader_exits_ok, sig_on_inspect in (
+            ("single_sigterm", 30, False, False, False),
+            ("repeated_sigterm_during_cleanup", 30, True, False, False),
+            ("sigterm_during_timeout_cleanup", 0.25, False, False, False),
+            ("sigterm_during_finally_inspection", 0.25, False, False, True),
+            ("sigterm_during_successful_leader_cleanup", 30, False, True, False),
         ):
             with self.subTest(mode=mode):
                 child_pid_file = self.root / f"{mode}-child.pid"
-                child_code = (
-                    "import os, signal, time\n"
-                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                    f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid()))\n"
-                    "time.sleep(30)\n"
-                )
+                cleanup_marker = self.root / f"{mode}-cleanup-entered"
+                if leader_exits_ok:
+                    desc_code = (
+                        "import os, signal, time\n"
+                        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                        f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                        "time.sleep(30)\n"
+                    )
+                    child_code = (
+                        "import subprocess, sys, time\n"
+                        f"subprocess.Popen([sys.executable, '-c', {desc_code!r}])\n"
+                        "time.sleep(0.2)\n"
+                        "sys.exit(0)\n"
+                    )
+                else:
+                    child_code = (
+                        "import os, signal, time\n"
+                        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                        f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                        "time.sleep(30)\n"
+                    )
                 gate_script = (
-                    "import pathlib, sys\n"
-                    f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
-                    "from scripts.gates.qemu.qemu_fuzz_smoke import run_adapter\n"
-                    f"child_cmd = [sys.executable, '-c', {child_code!r}]\n"
-                    f"run_adapter(child_cmd, pathlib.Path({str(self.root)!r}), None, pathlib.Path({str(self.root / (mode + '.log'))!r}), timeout_seconds={gate_timeout!r}, grace_seconds=0.4)\n"
+                    "import os, pathlib, signal, sys\n"
+                    f"sys.path.insert(0, {repo_root!r})\n"
+                    "import scripts.gates.qemu.qemu_fuzz_smoke as mod\n"
+                    "real_term = mod._terminate_process_group\n"
+                    "def wrapped_term(proc, grace_seconds=5.0):\n"
+                    f"    pathlib.Path({str(cleanup_marker)!r}).write_text('1')\n"
+                    "    return real_term(proc, grace_seconds=grace_seconds)\n"
+                    "mod._terminate_process_group = wrapped_term\n"
+                    + (
+                        "real_alive = mod._pgrp_alive\n"
+                        "sent = [False]\n"
+                        "def wrapped_alive(pgid):\n"
+                        "    if not sent[0]:\n"
+                        "        sent[0] = True\n"
+                        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                        "    return real_alive(pgid)\n"
+                        "mod._pgrp_alive = wrapped_alive\n"
+                        if sig_on_inspect
+                        else ""
+                    )
+                    + f"child_cmd = [sys.executable, '-c', {child_code!r}]\n"
+                    + f"mod.run_adapter(child_cmd, pathlib.Path({str(self.root)!r}), None, pathlib.Path({str(self.root / (mode + '.log'))!r}), timeout_seconds={gate_timeout!r}, grace_seconds=0.5)\n"
                 )
                 gate_proc = subprocess.Popen([sys.executable, "-c", gate_script])
                 deadline = time.monotonic() + 5.0
                 while not child_pid_file.exists() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertTrue(child_pid_file.exists(), f"{mode}: adapter child did not start in time")
+                    time.sleep(0.02)
+                self.assertTrue(child_pid_file.exists(), f"{mode}: child did not start in time")
                 adapter_pid = int(child_pid_file.read_text())
-                if mode == "sigterm_during_timeout_cleanup":
-                    # Wait until timeout fires and enters the 0.4s grace window, then send SIGTERM.
-                    time.sleep(0.45)
+
+                if mode == "single_sigterm":
+                    self.assertIsNone(gate_proc.poll())
                     gate_proc.send_signal(signal.SIGTERM)
-                else:
+                elif mode == "repeated_sigterm_during_cleanup":
+                    self.assertIsNone(gate_proc.poll())
                     gate_proc.send_signal(signal.SIGTERM)
-                    if send_twice:
-                        time.sleep(0.1)
-                        gate_proc.send_signal(signal.SIGTERM)
+                    cdl = time.monotonic() + 5.0
+                    while not cleanup_marker.exists() and time.monotonic() < cdl:
+                        time.sleep(0.01)
+                    self.assertTrue(cleanup_marker.exists(), f"{mode}: did not enter cleanup")
+                    self.assertIsNone(gate_proc.poll(), f"{mode}: gate exited before second SIGTERM")
+                    gate_proc.send_signal(signal.SIGTERM)
+                elif mode in ("sigterm_during_timeout_cleanup", "sigterm_during_successful_leader_cleanup"):
+                    cdl = time.monotonic() + 5.0
+                    while not cleanup_marker.exists() and time.monotonic() < cdl:
+                        time.sleep(0.01)
+                    self.assertTrue(cleanup_marker.exists(), f"{mode}: did not enter cleanup")
+                    self.assertIsNone(gate_proc.poll(), f"{mode}: gate exited before SIGTERM")
+                    gate_proc.send_signal(signal.SIGTERM)
+                # For sigterm_during_finally_inspection, SIGTERM is self-sent inside wrapped_alive.
+
                 began_wait = time.monotonic()
                 rc = gate_proc.wait(timeout=5)
                 elapsed = time.monotonic() - began_wait
-                self.assertNotEqual(rc, 0)
+                self.assertEqual(rc, -signal.SIGTERM, f"{mode}: expected -SIGTERM, got {rc}")
                 # Fast post-SIGKILL leader reaping must not stall for the full 5s kill window.
                 self.assertLess(elapsed, 3.0)
                 with self.assertRaises(ProcessLookupError):
