@@ -7,7 +7,9 @@
 //!
 //! 这些原语是管道、消息队列阻塞操作的基础
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use kernel_core::process::{self, ProcessId, ProcessState};
 use mm::{
     AdmittedAllocError, AdmittedDeque, HeapAdmissionError, HeapClass,
@@ -79,7 +81,60 @@ pub(crate) enum PrepareWait {
     Armed(WaitTicket),
 }
 
-type WaitQueueEntry = (ProcessId, u64);
+/// Each live entry owns one reference to its PID, across all queues. A zero
+/// count proves absence. Nonzero counts (including stale entries on other
+/// queues) require an exact search of this FIFO. Saturation sticks at MAX
+/// so even overlapping registrations can never wrap to a false negative.
+///
+/// The queue lock orders publication and revalidation of its own entries.
+/// Cross-queue updates need only atomic modification order, since they cannot
+/// remove a reference owned by this queue. No per-queue allocation is needed.
+static QUEUED_PID_REFS: [AtomicU8; process::PID_MAX + 1] =
+    [const { AtomicU8::new(0) }; process::PID_MAX + 1];
+
+struct WaitQueueEntry {
+    pid: ProcessId,
+    generation: u64,
+}
+
+impl WaitQueueEntry {
+    fn new(pid: ProcessId, generation: u64) -> Self {
+        if let Some(slot) = QUEUED_PID_REFS.get(pid) {
+            let _ = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+        }
+        Self { pid, generation }
+    }
+
+    fn position<'a>(mut entries: impl Iterator<Item = &'a Self>, pid: ProcessId) -> Option<usize> {
+        if QUEUED_PID_REFS
+            .get(pid)
+            .is_some_and(|slot| slot.load(Ordering::Relaxed) == 0)
+        {
+            return None;
+        }
+        entries.position(|entry| entry.pid == pid)
+    }
+
+    fn into_parts(self) -> (ProcessId, u64) {
+        (self.pid, self.generation)
+    }
+}
+
+// Moving entries during admitted growth preserves their references. Removal,
+// failed publication, draining and destruction all release them exactly once.
+impl Drop for WaitQueueEntry {
+    fn drop(&mut self) {
+        if let Some(slot) = QUEUED_PID_REFS.get(self.pid) {
+            let _ = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                if n == u8::MAX {
+                    None
+                } else {
+                    n.checked_sub(1)
+                }
+            });
+        }
+    }
+}
 
 /// Backing prepared outside resource locks for one possible WaitQueue enqueue.
 ///
@@ -625,7 +680,7 @@ pub struct WaitQueue {
     /// deque at all (that membership check was the freed-queue deref) — it wakes by
     /// the per-PCB `active_wait_seq`, and the timed-out waiter self-dequeues here in
     /// its own epilogue.
-    waiters: Mutex<AdmittedDeque<(ProcessId, u64)>>,
+    waiters: Mutex<AdmittedDeque<WaitQueueEntry>>,
     /// 当为 true 时不再接受新的等待者（用于端点销毁时取消阻塞）
     closed: AtomicBool,
     // The former `timed_out: Mutex<BTreeMap<ProcessId, u64>>` was removed —
@@ -745,7 +800,10 @@ impl WaitQueue {
                 waiters.class(),
                 waiters.len(),
                 waiters.capacity(),
-                pid.is_some_and(|pid| waiters.iter().any(|&(queued, _)| queued == pid)),
+                // With room for another entry, neither case needs growth.
+                waiters.len() == waiters.capacity()
+                    && pid
+                        .is_some_and(|pid| WaitQueueEntry::position(waiters.iter(), pid).is_some()),
             )
         };
         let prepared = if already_queued {
@@ -796,6 +854,25 @@ impl WaitQueue {
                 .expect("RF180-42 WaitQueue prepared-capacity invariant"),
         );
         true
+    }
+
+    /// The position is always revalidated under the same lock as publication.
+    /// Renewing a wait preserves both its FIFO position and its PID reference.
+    fn publish_waiter_locked(
+        &self,
+        queue: &mut AdmittedDeque<WaitQueueEntry>,
+        position: Option<usize>,
+        pid: ProcessId,
+        generation: u64,
+    ) {
+        if let Some(pos) = position {
+            queue[pos].generation = generation;
+        } else {
+            queue
+                .push_back_reserved(WaitQueueEntry::new(pid, generation))
+                .unwrap_or_else(|_| panic!("RF180-42 queue capacity vanished under lock"));
+            self.queued_len.store(queue.len(), Ordering::Release);
+        }
     }
 
     fn retire_empty_queue_locked(
@@ -1088,7 +1165,7 @@ impl WaitQueue {
                 }
 
                 let mut queue = self.waiters.lock();
-                let queue_pos = queue.iter().position(|&(queued_pid, _)| queued_pid == pid);
+                let queue_pos = WaitQueueEntry::position(queue.iter(), pid);
                 if queue_pos.is_none()
                     && !Self::ensure_queue_capacity_locked(&mut queue, &mut capacity.queue)
                 {
@@ -1148,16 +1225,7 @@ impl WaitQueue {
                         return ArmAttempt::RetryCapacity;
                     }
 
-                    if let Some(pos) = queue_pos {
-                        queue[pos].1 = generation;
-                    } else {
-                        queue
-                            .push_back_reserved((pid, generation))
-                            .unwrap_or_else(|_| {
-                                panic!("RF180-42 queue capacity vanished under lock")
-                            });
-                        self.queued_len.store(queue.len(), Ordering::Release);
-                    }
+                    self.publish_waiter_locked(&mut queue, queue_pos, pid, generation);
                     proc.wq_timeout_marker.store(0, Ordering::Relaxed);
                     proc.active_wait_seq.store(seq, Ordering::Relaxed);
                     proc.waitq_addr = self as *const Self as usize;
@@ -1177,16 +1245,7 @@ impl WaitQueue {
                             WaitOutcome::Interrupted,
                         )));
                     }
-                    if let Some(pos) = queue_pos {
-                        queue[pos].1 = generation;
-                    } else {
-                        queue
-                            .push_back_reserved((pid, generation))
-                            .unwrap_or_else(|_| {
-                                panic!("RF180-42 queue capacity vanished under lock")
-                            });
-                        self.queued_len.store(queue.len(), Ordering::Release);
-                    }
+                    self.publish_waiter_locked(&mut queue, queue_pos, pid, generation);
                     proc.wq_timeout_marker.store(0, Ordering::Relaxed);
                     proc.waitq_addr = self as *const Self as usize;
                     proc.enter_blocked_at(kernel_core::get_ticks());
@@ -1212,9 +1271,7 @@ impl WaitQueue {
 
     fn remove_waiter_exact(&self, pid: ProcessId, generation: u64) {
         let mut waiters = self.waiters.lock();
-        waiters.retain_capacity(|&(queued_pid, queued_gen)| {
-            queued_pid != pid || queued_gen != generation
-        });
+        waiters.retain_capacity(|entry| entry.pid != pid || entry.generation != generation);
         self.queued_len.store(waiters.len(), Ordering::Release);
         if let Some(proc_arc) = process::get_process(pid) {
             let mut proc = proc_arc.lock();
@@ -1365,7 +1422,7 @@ impl WaitQueue {
     pub fn cleanup_for_pid(&self, pid: ProcessId) {
         {
             let mut waiters = self.waiters.lock();
-            waiters.retain_capacity(|&(p, _)| p != pid);
+            waiters.retain_capacity(|entry| entry.pid != pid);
             self.queued_len.store(waiters.len(), Ordering::Release);
             // No `timed_out` map to prune — the per-PCB `wq_timeout_marker`
             // dies with the PCB. The `waiters` membership retain stays (a stale
@@ -1384,10 +1441,11 @@ impl WaitQueue {
         let live_gen = process::get_process(pid).map(|p| p.lock().generation);
         {
             let mut waiters = self.waiters.lock();
-            waiters.retain_capacity(|&(p, entry_gen)| {
-                if p != pid {
+            waiters.retain_capacity(|entry| {
+                if entry.pid != pid {
                     return true;
                 }
+                let entry_gen = entry.generation;
                 if is_process_generation_stamp(entry_gen) {
                     let stamped = unstamp_process_generation(entry_gen);
                     // Keep only if stamp is NOT the reaped generation.
@@ -1488,7 +1546,10 @@ impl WaitQueue {
         F: FnMut(ProcessId, u64, bool),
     {
         let mut waiters = self.waiters.lock();
-        while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
+        while let Some((pid, entry_gen)) = waiters
+            .pop_front_retaining_capacity()
+            .map(WaitQueueEntry::into_parts)
+        {
             let remaining = waiters.len();
             self.queued_len.store(remaining, Ordering::Release);
             #[cfg(test)]
@@ -1555,7 +1616,10 @@ impl WaitQueue {
         let mut waiters = self.waiters.lock();
         let mut woken = 0usize;
 
-        while let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
+        while let Some((pid, entry_gen)) = waiters
+            .pop_front_retaining_capacity()
+            .map(WaitQueueEntry::into_parts)
+        {
             #[cfg(test)]
             if self.test_virtual_waiters.load(Ordering::Acquire) {
                 self.test_woken_pids.lock().push(pid);
@@ -1609,7 +1673,10 @@ impl WaitQueue {
         let mut woken = 0;
 
         while woken < n {
-            if let Some((pid, entry_gen)) = waiters.pop_front_retaining_capacity() {
+            if let Some((pid, entry_gen)) = waiters
+                .pop_front_retaining_capacity()
+                .map(WaitQueueEntry::into_parts)
+            {
                 self.queued_len.store(waiters.len(), Ordering::Release);
                 // No PID-only timer cancel here.
                 // process-generation identity gate.
@@ -1671,8 +1738,8 @@ impl WaitQueue {
         if !still_wanted() {
             return false;
         }
-        if let Some(pos) = waiters.iter().position(|&(p, _)| p == pid) {
-            let entry_gen = waiters[pos].1;
+        if let Some(pos) = waiters.iter().position(|entry| entry.pid == pid) {
+            let entry_gen = waiters[pos].generation;
             waiters.remove_retaining_capacity(pos);
             self.queued_len.store(waiters.len(), Ordering::Release);
             // No PID-only timer cancel here.
@@ -1713,8 +1780,8 @@ impl WaitQueue {
         if !still_wanted() {
             return None;
         }
-        let pos = waiters.iter().position(|&(p, _)| p == pid)?;
-        let entry_gen = waiters[pos].1;
+        let pos = waiters.iter().position(|entry| entry.pid == pid)?;
+        let entry_gen = waiters[pos].generation;
         waiters.remove_retaining_capacity(pos);
         self.queued_len.store(waiters.len(), Ordering::Release);
         let proc_arc = process::get_process(pid)?;
@@ -1817,22 +1884,22 @@ impl WaitQueue {
             return PrepareToWaitCapacityOutcome::Prepared(false);
         }
 
-        if let Some(entry) = waiters.iter_mut().find(|(queued, _)| *queued == pid) {
+        if let Some(pos) = WaitQueueEntry::position(waiters.iter(), pid) {
             if let Some(proc_arc) = proc_arc {
                 let mut proc = proc_arc.lock();
                 if kernel_core::signal::should_abort_pending_block(&proc) {
-                    waiters.retain_capacity(|&(queued, _)| queued != pid);
+                    waiters.retain_capacity(|entry| entry.pid != pid);
                     self.queued_len.store(waiters.len(), Ordering::Release);
                     Self::retire_empty_queue_locked(&mut waiters, capacity);
                     return PrepareToWaitCapacityOutcome::Prepared(false);
                 }
-                entry.1 = stamp_process_generation(proc.generation);
+                waiters[pos].generation = stamp_process_generation(proc.generation);
                 if proc.state != ProcessState::Blocked {
                     proc.enter_blocked_at(kernel_core::get_ticks());
                 }
                 return PrepareToWaitCapacityOutcome::Prepared(true);
             }
-            waiters.retain_capacity(|&(queued, _)| queued != pid);
+            waiters.retain_capacity(|entry| entry.pid != pid);
             self.queued_len.store(waiters.len(), Ordering::Release);
             Self::retire_empty_queue_locked(&mut waiters, capacity);
             return PrepareToWaitCapacityOutcome::Prepared(false);
@@ -1852,10 +1919,7 @@ impl WaitQueue {
             return PrepareToWaitCapacityOutcome::Prepared(false);
         }
         let generation = stamp_process_generation(proc.generation);
-        waiters
-            .push_back_reserved((pid, generation))
-            .unwrap_or_else(|_| panic!("RF180-42 queue capacity vanished under lock"));
-        self.queued_len.store(waiters.len(), Ordering::Release);
+        self.publish_waiter_locked(&mut waiters, None, pid, generation);
         proc.waitq_addr = self as *const Self as usize;
         proc.enter_blocked_at(kernel_core::get_ticks());
         PrepareToWaitCapacityOutcome::Prepared(true)
@@ -1912,7 +1976,7 @@ impl WaitQueue {
             let mut waiters = self.waiters.lock();
 
             // 从队列中移除当前进程
-            if let Some(pos) = waiters.iter().position(|&(p, _)| p == pid) {
+            if let Some(pos) = waiters.iter().position(|entry| entry.pid == pid) {
                 waiters.remove_retaining_capacity(pos);
                 self.queued_len.store(waiters.len(), Ordering::Release);
                 // 取消定时等待
@@ -1988,18 +2052,13 @@ impl WaitQueue {
     /// Hosted unit-test helper: enqueue a virtual waiter PID into this queue.
     #[cfg(test)]
     pub(crate) fn push_virtual_waiter_for_test(&self, pid: ProcessId) {
+        let mut capacity = self.prepare_queue_capacity_for_pid(Some(pid)).unwrap();
         let mut waiters = self.waiters.lock();
-        if waiters.len() == waiters.capacity() {
-            let target = (waiters.capacity() * 2).max(8);
-            let additional = target - waiters.len();
-            waiters
-                .try_reserve_exact(additional)
-                .expect("test virtual waiter capacity");
-        }
-        waiters
-            .push_back_reserved((pid, 1))
-            .expect("reserved virtual waiter slot");
-        self.queued_len.store(waiters.len(), Ordering::Release);
+        let position = WaitQueueEntry::position(waiters.iter(), pid);
+        assert!(
+            position.is_some() || Self::ensure_queue_capacity_locked(&mut waiters, &mut capacity)
+        );
+        self.publish_waiter_locked(&mut waiters, position, pid, 1);
     }
 
     /// Hosted unit-test helper: drain all recorded virtual waiter wakeups.
@@ -3213,6 +3272,103 @@ impl KRwSem {
 impl Default for KRwSem {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod wait_queue_tests {
+    use super::*;
+
+    #[test]
+    fn futex_parity_wait_queue_distinct_pid_probes_and_fifo() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = mm::heap_class_snapshot(HeapClass::Scheduler);
+        let queue = WaitQueue::new(HeapClass::Scheduler);
+        queue.enable_virtual_waiters_for_test();
+
+        // A permutation of 512 PIDs, including PID_MAX. Count actual entries
+        // visited with and without the negative membership check.
+        let pids = (0..512).map(|i| process::PID_MAX - (i * 211 % 512));
+        let mut linear_probes = 0;
+        let mut indexed_probes = 0;
+        for pid in pids.clone() {
+            let mut capacity = queue.prepare_queue_capacity_for_pid(Some(pid)).unwrap();
+            let mut entries = queue.waiters.lock();
+            assert!(!entries.iter().any(|entry| {
+                linear_probes += 1;
+                entry.pid == pid
+            }));
+            let position =
+                WaitQueueEntry::position(entries.iter().inspect(|_| indexed_probes += 1), pid);
+            assert_eq!(position, None);
+            assert!(WaitQueue::ensure_queue_capacity_locked(
+                &mut entries,
+                &mut capacity
+            ));
+            queue.publish_waiter_locked(&mut entries, position, pid, 1);
+        }
+        assert_eq!(linear_probes, 130_816);
+        assert_eq!(indexed_probes, 0);
+        assert_eq!(queue.queued_len_for_test(), 512);
+
+        // A full FIFO can renew an existing registration without growing.
+        let duplicate = process::PID_MAX - 211;
+        let capacity = queue
+            .prepare_queue_capacity_for_pid(Some(duplicate))
+            .unwrap();
+        assert!(capacity.prepared.is_none());
+        queue.push_virtual_waiter_for_test(duplicate);
+        assert_eq!(queue.queued_len_for_test(), 512);
+        assert_eq!(queue.wake_one(), Some(process::PID_MAX));
+        queue.push_virtual_waiter_for_test(process::PID_MAX);
+        queue.close();
+        assert!(queue.is_closed());
+        assert!(queue.is_empty());
+        let mut expected: alloc::vec::Vec<_> = pids.collect();
+        expected.push(process::PID_MAX);
+        assert_eq!(queue.take_virtual_woken_pids_for_test(), expected);
+        queue.reclaim_empty_waiter_capacity();
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Scheduler), before);
+    }
+
+    #[test]
+    fn futex_parity_wait_queue_rechecks_after_prepare_and_cross_queue_cleanup() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let queue = WaitQueue::new(HeapClass::Scheduler);
+        queue.enable_virtual_waiters_for_test();
+        let pid = 30_001;
+        let slot = &QUEUED_PID_REFS[pid];
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        let stale = queue.prepare_queue_capacity_for_pid(Some(pid)).unwrap();
+        {
+            let other = WaitQueue::new(HeapClass::Scheduler);
+            other.push_virtual_waiter_for_test(pid);
+            queue.push_virtual_waiter_for_test(30_002);
+            queue.push_virtual_waiter_for_test(pid);
+            assert_eq!(slot.load(Ordering::Relaxed), 2);
+        }
+        assert_eq!(slot.load(Ordering::Relaxed), 1);
+
+        // The queue changed after detached preparation. The locked search
+        // must renew the generation in place, even after a different queue
+        // dropped its entry for the same PID.
+        {
+            let mut entries = queue.waiters.lock();
+            let position = WaitQueueEntry::position(entries.iter(), stale.pid.unwrap());
+            assert_eq!(position, Some(1));
+            queue.publish_waiter_locked(&mut entries, position, pid, 9);
+            assert_eq!(entries[1].generation, 9);
+        }
+        drop(stale);
+        assert_eq!(slot.load(Ordering::Relaxed), 1);
+        queue.cleanup_for_pid(pid);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        queue.push_virtual_waiter_for_test(pid);
+        assert_eq!(queue.wake_all(), 2);
+        assert_eq!(queue.take_virtual_woken_pids_for_test(), [30_002, pid]);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
     }
 }
 
