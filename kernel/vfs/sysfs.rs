@@ -3650,6 +3650,38 @@ mod tests {
     }
 
     #[test]
+    fn sysfs_numastat_exports_miss_on_allocator_and_foreign_on_preferred() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().expect("create sysfs");
+
+        // Synthetic node directories exercise lookup and read without replacing
+        // the shared topology or touching the host's default node counters.
+        let read = |nid: u16| {
+            let node: Arc<dyn Inode> =
+                alloc_sysfs_inode(fs.fs_id(), u64::from(nid), SysFsKind::NodeUnitDir(nid))
+                    .expect("node directory");
+            let text = read_to_string(&fs.lookup(&node, "numastat").expect("numastat"));
+            let counter = |key: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .expect("counter present")
+                    .parse::<u64>()
+                    .expect("numeric counter")
+            };
+            (counter("numa_miss "), counter("numa_foreign "))
+        };
+
+        const ACTUAL: u16 = 15;
+        const PREFERRED: u16 = 14;
+        let (miss, foreign) = read(ACTUAL);
+        let (pref_miss, pref_foreign) = read(PREFERRED);
+        mm::numa::record_numa_alloc(ACTUAL, PREFERRED, PREFERRED, false);
+        assert_eq!(read(ACTUAL), (miss.wrapping_add(1), foreign));
+        assert_eq!(read(PREFERRED), (pref_miss, pref_foreign.wrapping_add(1)));
+    }
+
+    #[test]
     fn sysfs_exposes_transparent_hugepage_and_khugepaged_controls() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
