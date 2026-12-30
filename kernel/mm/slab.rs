@@ -1254,19 +1254,30 @@ impl<B: PageBackend> SlabHeap<B> {
         }
         impl<B: PageBackend> Drop for UnfreezeCreditsGuard<'_, B> {
             fn drop(&mut self) {
+                #[cfg(feature = "host_harness")]
+                let unwinding = std::thread::panicking();
+                #[cfg(not(feature = "host_harness"))]
+                let unwinding = false;
+
                 if self.reclaimed > 0 {
-                    assert!(
-                        self.state.committed_reserved_bytes >= self.reclaimed,
-                        "N3.1b slab live_bytes frozen credit drain underflow: prev={} sub={}",
-                        self.state.committed_reserved_bytes,
-                        self.reclaimed
-                    );
-                    self.state.committed_reserved_bytes -= self.reclaimed;
+                    if !unwinding {
+                        assert!(
+                            self.state.committed_reserved_bytes >= self.reclaimed,
+                            "N3.1b slab live_bytes frozen credit drain underflow: prev={} sub={}",
+                            self.state.committed_reserved_bytes,
+                            self.reclaimed
+                        );
+                    }
+                    self.state.committed_reserved_bytes = self
+                        .state
+                        .committed_reserved_bytes
+                        .saturating_sub(self.reclaimed);
                     self.heap
                         .committed_reserved_atomic
                         .store(self.state.committed_reserved_bytes, Ordering::Release);
                     self.reclaimed = 0;
                 }
+                let mut mismatch: Option<(usize, usize)> = None;
                 for cpu in 0..self.frozen_count {
                     #[cfg(all(test, feature = "host_harness"))]
                     if cpu != current_slab_cpu() {
@@ -1278,11 +1289,18 @@ impl<B: PageBackend> SlabHeap<B> {
                         .credit_bytes
                         .0
                         .swap(0, Ordering::AcqRel);
-                    debug_assert_eq!(
-                        prev, SLAB_CREDIT_FROZEN_BIT,
-                        "N3.1b slab frozen credit bank mutated while frozen on cpu {}",
-                        cpu
-                    );
+                    if prev != SLAB_CREDIT_FROZEN_BIT && mismatch.is_none() {
+                        mismatch = Some((cpu, prev));
+                    }
+                }
+                if let Some((cpu, prev)) = mismatch {
+                    if !unwinding {
+                        debug_assert_eq!(
+                            prev, SLAB_CREDIT_FROZEN_BIT,
+                            "N3.1b slab frozen credit bank mutated while frozen on cpu {}",
+                            cpu
+                        );
+                    }
                 }
             }
         }
@@ -4464,7 +4482,7 @@ mod tests {
                         assert_eq!(heap_hook.cpu_credit_bytes(1), SLAB_CPU_CREDIT_CHUNK);
                         assert_eq!(
                             heap_hook.live_bytes(),
-                            1408 * 1024,
+                            slab_base + 2 * SLAB_CPU_CREDIT_CHUNK,
                             "live_bytes() must mask SLAB_CREDIT_FROZEN_BIT on frozen CPU 0"
                         );
                         if let Some(tx) = go_tx_slot.take() {
@@ -4508,12 +4526,13 @@ mod tests {
                 0,
                 "frozen-bank free must subtract directly from committed bytes, leaving CPU 0 credit at 0"
             );
+            let expected_post_join = slab_base + 3 * SLAB_CPU_CREDIT_CHUNK;
             assert_eq!(
                 heap.committed_reserved_atomic.load(Ordering::Acquire),
-                1424 * 1024,
-                "post-join committed bytes must reflect direct 16 KiB global subtraction (1,424 KiB, not 1,440 KiB)"
+                expected_post_join,
+                "post-join committed bytes must reflect direct 16 KiB global subtraction"
             );
-            assert_eq!(heap.live_bytes(), 1424 * 1024);
+            assert_eq!(heap.live_bytes(), expected_post_join);
             for cpu in 0..MAX_SLAB_CPUS {
                 assert!(
                     !heap.test_is_credit_frozen(cpu),
@@ -4716,8 +4735,12 @@ mod tests {
                 assert_eq!(heap.cpu_credit_bytes(3), SLAB_CPU_CREDIT_CHUNK);
             }
 
+            struct IntentionalFrozenSweepPanic;
+
             let sweep_idx = std::sync::Arc::new(AtomicUsize::new(0));
             let sweep_idx_hook = std::sync::Arc::clone(&sweep_idx);
+            let reached_intentional_panic = std::sync::Arc::new(AtomicBool::new(false));
+            let reached_hook = std::sync::Arc::clone(&reached_intentional_panic);
             let heap_hook = std::sync::Arc::clone(&heap);
             let mut p_cpu0_slot = Some(p_cpu0);
             let cpu3_alloc = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -4749,16 +4772,28 @@ mod tests {
                             assert!(heap_hook.test_is_credit_frozen(0));
                             assert!(heap_hook.test_is_credit_frozen(1));
                             assert!(!heap_hook.test_is_credit_frozen(2));
-                            panic!("intentional mid-frozen-sweep panic for unwind verification");
+                            reached_hook.store(true, Ordering::Release);
+                            std::panic::panic_any(IntentionalFrozenSweepPanic);
                         }
                     }
                 });
                 let _cpu2 = TestCpuGuard::new(2);
                 let _ = heap.alloc(small, early_j);
             }));
+            match unwind_res {
+                Ok(()) => panic!("mid-frozen-sweep panic must propagate to catch_unwind"),
+                Err(payload) => {
+                    if payload
+                        .downcast_ref::<IntentionalFrozenSweepPanic>()
+                        .is_none()
+                    {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            }
             assert!(
-                unwind_res.is_err(),
-                "mid-frozen-sweep panic must propagate to catch_unwind"
+                reached_intentional_panic.load(Ordering::Acquire),
+                "Scenario J must reach intentional panic after all freeze-state assertions"
             );
 
             for cpu in 0..MAX_SLAB_CPUS {
