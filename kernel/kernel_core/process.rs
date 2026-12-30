@@ -14863,6 +14863,27 @@ impl Process {
             .replace_fd_charged_with_cloexec(fd, desc, cloexec, limit, &self.cap_table)
     }
 
+    /// Descriptor-number span for /proc/<pid>/status (FDSize). The table is
+    /// sparse: its map capacity counts entries, while each allocated bitmap
+    /// word covers 64 descriptor numbers. A plain dup2 can install a higher
+    /// number without growing either bitmap, so include its word as well.
+    pub fn fd_table_size(&self) -> usize {
+        if self.files_released {
+            return 0;
+        }
+        let files = self.files.lock();
+        let bitmap_words = FD_INLINE_WORDS
+            + files
+                .high_reservations_stride()
+                .max(files.cloexec_fds.high_words_len());
+        let installed_words = files
+            .fd_table
+            .keys()
+            .next_back()
+            .map_or(0, |&fd| fd as usize / 64 + 1);
+        bitmap_words.max(installed_words) * 64
+    }
+
     /// Exclusive numeric bound for new descriptors. Existing/inherited entries
     /// above a lowered soft limit remain usable; reserved commit is infallible.
     pub fn effective_fd_limit(&self) -> i32 {
