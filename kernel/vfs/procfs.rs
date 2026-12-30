@@ -1579,7 +1579,20 @@ impl ProcPidIdMapInode {
     }
 }
 
+// These writable controls have no stored file contents to discard. Opt in
+// per inode so read-only entries and controls with their own truncate checks
+// retain those checks. Only write_at parses and applies a new value.
+macro_rules! proc_control_open_truncate {
+    () => {
+        fn truncate_on_open(&self) -> Result<bool, FsError> {
+            Ok(false)
+        }
+    };
+}
+
 impl Inode for ProcPidIdMapInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         let base = match self.kind {
             // Keep the map files in their own inode-number bands.  40000 and
@@ -4617,6 +4630,8 @@ struct ProcPidCommInode {
 }
 
 impl Inode for ProcPidCommInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         150000 + self.identity.display_pid as u64
     }
@@ -4716,6 +4731,8 @@ struct ProcPidSetgroupsInode {
 }
 
 impl Inode for ProcPidSetgroupsInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         160000 + self.identity.display_pid as u64
     }
@@ -4849,6 +4866,8 @@ struct ProcPidOomScoreAdjInode {
 }
 
 impl Inode for ProcPidOomScoreAdjInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         170000 + self.identity.display_pid as u64
     }
@@ -5110,6 +5129,8 @@ fn str_to_uts_field(s: &str) -> Result<[u8; 65], FsError> {
 }
 
 impl Inode for ProcUtsSysctlInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         match self.kind {
             ProcUtsSysctlKind::Ostype => 33,
@@ -5725,6 +5746,8 @@ impl Inode for ProcSysNetDirInode {
     }
 }
 
+const PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO: u64 = 96;
+
 struct ProcSysNetIpv4DirInode {
     fs_id: u64,
     _heap_charge: Option<HeapCharge>,
@@ -5741,6 +5764,11 @@ impl ProcSysNetIpv4DirInode {
                 fs_id: self.fs_id,
                 ino: 56,
                 content: "1024\n",
+                _heap_charge: Some(charge),
+            })?),
+            "ip_local_port_range" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::IpLocalPortRange,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -5809,6 +5837,14 @@ impl Inode for ProcSysNetIpv4DirInode {
                     file_type: FileType::Regular,
                 },
             ))),
+            2 => Ok(Some((
+                3,
+                DirEntry {
+                    name: crate::types::try_dirent_name("ip_local_port_range")?,
+                    ino: PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
             _ => Ok(None),
         }
     }
@@ -5828,6 +5864,8 @@ struct ProcSysNetIpForwardInode {
 }
 
 impl Inode for ProcSysNetIpForwardInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         55
     }
@@ -5989,6 +6027,7 @@ enum ProcNetInfoKind {
     Unix,
     IfInet6,
     Ipv6Route,
+    IpLocalPortRange,
 }
 
 struct ProcNetInfoInode {
@@ -6007,6 +6046,7 @@ impl Inode for ProcNetInfoInode {
             ProcNetInfoKind::Unix => 64,
             ProcNetInfoKind::IfInet6 => 65,
             ProcNetInfoKind::Ipv6Route => 66,
+            ProcNetInfoKind::IpLocalPortRange => PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO,
         }
     }
 
@@ -6037,12 +6077,22 @@ impl Inode for ProcNetInfoInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if matches!(self.kind, ProcNetInfoKind::IpLocalPortRange) && flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         match self.kind {
+            ProcNetInfoKind::IpLocalPortRange => {
+                use kernel_core::net_namespace::{EPHEMERAL_PORT_END, EPHEMERAL_PORT_START};
+                let content = try_format_content(format_args!(
+                    "{EPHEMERAL_PORT_START}\t{EPHEMERAL_PORT_END}\n"
+                ))?;
+                read_from_content(&content, offset, buf)
+            }
             ProcNetInfoKind::Dev => {
                 let s = kernel_core::net_namespace::format_current_net_dev()
                     .map_err(|_| FsError::NoMem)?;
@@ -7322,6 +7372,18 @@ impl ProcSysKernelDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "overflowuid" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
+                fs_id: self.fs_id,
+                ino: PROC_SYS_KERNEL_OVERFLOW_UID_INO,
+                getter: || process::OVERFLOW_UID as usize,
+                _heap_charge: Some(charge),
+            })?),
+            "overflowgid" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
+                fs_id: self.fs_id,
+                ino: PROC_SYS_KERNEL_OVERFLOW_GID_INO,
+                getter: || process::OVERFLOW_GID as usize,
+                _heap_charge: Some(charge),
+            })?),
             "random" => Ok(try_new_procfs_arc(|charge| ProcSysKernelRandomDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
@@ -7528,6 +7590,22 @@ impl Inode for ProcSysKernelDirInode {
                     file_type: FileType::Regular,
                 },
             ))),
+            19 => Ok(Some((
+                20,
+                DirEntry {
+                    name: crate::types::try_dirent_name("overflowuid")?,
+                    ino: PROC_SYS_KERNEL_OVERFLOW_UID_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            20 => Ok(Some((
+                21,
+                DirEntry {
+                    name: crate::types::try_dirent_name("overflowgid")?,
+                    ino: PROC_SYS_KERNEL_OVERFLOW_GID_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
             _ => Ok(None),
         }
     }
@@ -7544,6 +7622,8 @@ impl Inode for ProcSysKernelDirInode {
 /// Unique procfs inode number for `/proc/sys/kernel/perf_event_paranoid`
 /// (distinct from `/proc/sys/user/max_*_namespaces` inodes 85..=92).
 const PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO: u64 = 93;
+const PROC_SYS_KERNEL_OVERFLOW_UID_INO: u64 = 94;
+const PROC_SYS_KERNEL_OVERFLOW_GID_INO: u64 = 95;
 
 /// `/proc/sys/kernel/perf_event_paranoid` sysctl file.
 struct ProcPerfEventParanoidInode {
@@ -7833,15 +7913,15 @@ impl Inode for ProcKexecLoadedInode {
     }
 }
 
-/// Read-only live dynamic `usize` sysctl inode under `/proc/sys/fs/*`.
-struct ProcSysFsDynamicUsizeInode {
+/// Read-only numeric sysctl under `/proc/sys`.
+struct ProcReadOnlyUsizeInode {
     fs_id: u64,
     ino: u64,
     getter: fn() -> usize,
     _heap_charge: Option<HeapCharge>,
 }
 
-impl Inode for ProcSysFsDynamicUsizeInode {
+impl Inode for ProcReadOnlyUsizeInode {
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -7903,7 +7983,7 @@ struct ProcSysFsEpollDirInode {
 impl ProcSysFsEpollDirInode {
     fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
         match name {
-            "max_user_watches" => Ok(try_new_procfs_arc(|charge| ProcSysFsDynamicUsizeInode {
+            "max_user_watches" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
                 fs_id: self.fs_id,
                 ino: 82,
                 getter: kernel_core::epoll::runtime_epoll_max_watches,
@@ -8004,7 +8084,7 @@ impl ProcSysFsDirInode {
                 content: "9223372036854775807\n",
                 _heap_charge: Some(charge),
             })?),
-            "nr_open" => Ok(try_new_procfs_arc(|charge| ProcSysFsDynamicUsizeInode {
+            "nr_open" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
                 fs_id: self.fs_id,
                 ino: 48,
                 getter: proc_fs_nr_open,
@@ -8791,6 +8871,8 @@ struct ProcSysVmOvercommitInode {
 }
 
 impl Inode for ProcSysVmOvercommitInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         45
     }
@@ -8953,6 +9035,8 @@ struct ProcSysVmSwappinessInode {
 }
 
 impl Inode for ProcSysVmSwappinessInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         74
     }
@@ -9068,6 +9152,8 @@ struct ProcSysVmDirtyInode {
 }
 
 impl Inode for ProcSysVmDirtyInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         self.kind.ino()
     }
@@ -9132,6 +9218,8 @@ impl Inode for ProcSysVmDirtyInode {
     }
 }
 
+const PROC_SYS_VM_MMAP_MIN_ADDR_INO: u64 = 97;
+
 /// `/proc/sys/vm` directory inode (inode 27).
 struct ProcSysVmDirInode {
     fs_id: u64,
@@ -9181,6 +9269,12 @@ impl ProcSysVmDirInode {
             "dirty_expire_centisecs" => Ok(try_new_procfs_arc(|charge| ProcSysVmDirtyInode {
                 fs_id: self.fs_id,
                 kind: DirtySysctlKind::ExpireCentisecs,
+                _heap_charge: Some(charge),
+            })?),
+            "mmap_min_addr" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
+                fs_id: self.fs_id,
+                ino: PROC_SYS_VM_MMAP_MIN_ADDR_INO,
+                getter: || kernel_core::usercopy::MMAP_MIN_ADDR,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -9302,6 +9396,14 @@ impl Inode for ProcSysVmDirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("dirty_expire_centisecs")?,
                     ino: 78,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            9 => Ok(Some((
+                10,
+                DirEntry {
+                    name: crate::types::try_dirent_name("mmap_min_addr")?,
+                    ino: PROC_SYS_VM_MMAP_MIN_ADDR_INO,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -9526,6 +9628,8 @@ struct ProcPressureFileInode {
 }
 
 impl Inode for ProcPressureFileInode {
+    proc_control_open_truncate!();
+
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -10748,10 +10852,9 @@ struct ThreadGroupFacts {
 }
 
 fn add_task_cpu_ms((user, sys): (u64, u64), task: &process::Process) -> (u64, u64) {
-    let kernel = u64::from(task.sys_ticks);
     (
-        user.saturating_add(task.cpu_time.saturating_sub(kernel)),
-        sys.saturating_add(kernel),
+        user.saturating_add(task.user_ticks()),
+        sys.saturating_add(task.sys_ticks_u64()),
     )
 }
 
@@ -11111,19 +11214,145 @@ fn next_process_fd_from_locked(
     next
 }
 
-/// Resolve a file descriptor target for /proc/[pid]/fd/<n>
-///
-/// Now returns actual FD type from process
-/// Generate /proc/[pid]/status content
-///
-/// Now uses real process data
+/// A bounded snapshot of the PID columns visible through one procfs mount.
+/// Formatting (and growing the procfs string) happens after releasing PCB locks.
+#[derive(Clone, Copy)]
+struct StatusPidPath {
+    ids: [u32; kernel_core::MAX_PID_NS_LEVEL as usize + 1],
+    len: usize,
+}
+
+impl StatusPidPath {
+    fn capture(
+        task: &process::Process,
+        viewer: Option<&kernel_core::PidNamespaceArc>,
+    ) -> Result<Self, FsError> {
+        let mut path = Self {
+            ids: [0; kernel_core::MAX_PID_NS_LEVEL as usize + 1],
+            len: 0,
+        };
+        // Only an unnamespaced view of an unnamespaced task uses global IDs.
+        if viewer.is_none() && task.pid_ns_chain.is_empty() {
+            path.ids[0] = u32::try_from(task.pid).map_err(|_| FsError::Invalid)?;
+            path.len = 1;
+            return Ok(path);
+        }
+        let first = match viewer {
+            Some(ns) => task
+                .pid_ns_chain
+                .iter()
+                .position(|m| Arc::ptr_eq(&m.ns, ns))
+                .ok_or(FsError::NotFound)?,
+            None => 0,
+        };
+        for member in &task.pid_ns_chain.as_slice()[first..] {
+            let id = path.ids.get_mut(path.len).ok_or(FsError::Invalid)?;
+            *id = u32::try_from(member.pid).map_err(|_| FsError::Invalid)?;
+            path.len += 1;
+        }
+        Ok(path)
+    }
+}
+
+impl core::fmt::Display for StatusPidPath {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for id in &self.ids[..self.len] {
+            write!(out, "\t{id}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Workers share the leader's namespace hierarchy but have their own TIDs.
+/// Read the retained leader chain even for a zombie with surviving workers.
+/// Never follow a reused numeric TGID into a different thread group.
+fn status_pid_paths(
+    identity: &ProcIdentity,
+    bound: &BoundProcess,
+    ns_tgid: usize,
+) -> Result<(StatusPidPath, StatusPidPath), FsError> {
+    let viewer = identity.viewer_ns.as_ref();
+    let task = bound.lock();
+    let tids = StatusPidPath::capture(&task, viewer)?;
+    if tids.ids[0] != identity.display_pid || !proc_task_visible(&task) {
+        return Err(FsError::NotFound);
+    }
+    if task.pid == task.tgid {
+        return Ok((tids, tids));
+    }
+    let tgid = task.tgid;
+    let group = Arc::clone(&task.thread_group);
+    let owner = kernel_core::owning_namespace(&task.pid_ns_chain);
+    let cached = task.ns_tgid;
+    drop(task);
+
+    let table = PROCESS_TABLE.read();
+    let Some(leader) = table.get(tgid).and_then(Option::as_ref) else {
+        // Only the owning namespace has a cached group ID. It cannot supply
+        // the missing ancestor columns of a wider mount.
+        if let (Some(ns), Some(own)) = (viewer, owner.as_ref()) {
+            if Arc::ptr_eq(ns, own) && cached != 0 && cached == ns_tgid {
+                let mut tgids = tids;
+                tgids.ids[0] = u32::try_from(cached).map_err(|_| FsError::Invalid)?;
+                return Ok((tgids, tids));
+            }
+        }
+        return Err(FsError::NotFound);
+    };
+    let leader = leader.lock();
+    if !Arc::ptr_eq(&leader.thread_group, &group)
+        || leader.pid != tgid
+        || leader.tgid != tgid
+        || !proc_task_visible(&leader)
+    {
+        return Err(FsError::NotFound);
+    }
+    match (owner.as_ref(), leader.pid_ns_chain.last()) {
+        (Some(own), Some(last)) if Arc::ptr_eq(own, &last.ns) => {}
+        (None, None) => {}
+        _ => return Err(FsError::NotFound),
+    }
+    let tgids = StatusPidPath::capture(&leader, viewer)?;
+    if tgids.len != tids.len || tgids.ids[0] as usize != ns_tgid {
+        return Err(FsError::NotFound);
+    }
+    Ok((tgids, tids))
+}
+
+/// A ptrace attachment belongs to one task. Resolve its generation and
+/// namespace membership together so a reused tracer PID cannot change the
+/// result. The tracee's PCB lock must already have been released.
+fn status_tracer_pid(identity: &ProcIdentity, tracer: Option<(usize, u64)>) -> usize {
+    let Some((pid, generation)) = tracer else {
+        return 0;
+    };
+    process::with_process_ref(pid, |task| {
+        let task = task.lock();
+        if task.generation != generation || !proc_task_visible(&task) {
+            return 0;
+        }
+        match &identity.viewer_ns {
+            Some(ns) => task
+                .pid_ns_chain
+                .iter()
+                .find(|membership| Arc::ptr_eq(&membership.ns, ns))
+                .map_or(0, |membership| membership.pid),
+            None => pid,
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// Generate /proc/[pid]/status content from the bound task.
 fn generate_status(
     identity: &ProcIdentity,
     bound: &BoundProcess,
 ) -> Result<AdmittedString, FsError> {
     // Snapshot the bound process Arc, never a raw PID relookup.
     struct StatusSnap {
-        name: AdmittedString,
+        name: process::ProcessNameSnapshot,
+        tracer: Option<(usize, u64)>,
+        fd_size: usize,
         umask: u16,
         state_char: char,
         state_name: &'static str,
@@ -11141,7 +11370,11 @@ fn generate_status(
         vm_rss_kb: u64,
     }
 
-    let snap = {
+    // GIDs follow the reader's user namespace independently of the proc
+    // mount's PID namespace. Take this lock before locking the target.
+    let reader_ns = process::current_pid()
+        .and_then(|pid| process::with_process_ref(pid, |p| Arc::clone(&p.lock().user_ns)));
+    let (snap, groups) = {
         let process = bound.lock();
         let (state_char, state_name) = match process.state {
             ProcessState::Zombie => ('Z', "zombie"),
@@ -11162,7 +11395,9 @@ fn generate_status(
                 ('S', "sleeping")
             }
         };
-        let creds = process.try_credentials_read().ok_or(FsError::Busy)?;
+        let target_ns = Arc::clone(&process.user_ns);
+        let credentials = process.shared_credentials();
+        let creds = credentials.try_read().ok_or(FsError::Busy)?;
         let seccomp_mode = if process.seccomp_state.has_filters() {
             2
         } else {
@@ -11172,9 +11407,12 @@ fn generate_status(
             let mm = process.mm.lock();
             mm.elf_charged_bytes.saturating_add(mm.vm_charged_bytes) / 1024
         };
-        StatusSnap {
-            name: AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
-                .map_err(|_| FsError::NoMem)?,
+        let snap = StatusSnap {
+            name: process::ProcessNameSnapshot::from_parts(&process.name, ""),
+            tracer: process
+                .tracer_pid
+                .map(|pid| (pid, process.tracer_generation)),
+            fd_size: process.fd_table_size(),
             umask: process.fs.umask(),
             state_char,
             state_name,
@@ -11190,10 +11428,27 @@ fn generate_status(
             no_new_privs: u8::from(process.seccomp_state.no_new_privs),
             seccomp_mode,
             vm_rss_kb,
+        };
+        drop(process);
+
+        // Preserve inherited groups' original mapping and one output entry
+        // per group, including those unmapped in the reader's namespace.
+        let mut groups = AdmittedVec::try_copy_from_slice(
+            HeapClass::Procfs,
+            creds.supplementary_groups.as_slice(),
+        )
+        .map_err(|_| FsError::NoMem)?;
+        for gid in groups.iter_mut() {
+            *gid = creds
+                .host_group(&target_ns, *gid)
+                .and_then(|host| reader_ns.as_ref()?.map_gid_to_ns(host))
+                .unwrap_or(65534);
         }
+        (snap, groups)
     };
     // G8: Tgid, PPid and Threads describe the task's thread group.
     let group = task_group_fields(identity, bound)?;
+    let (tgids, tids) = status_pid_paths(identity, bound, group.ns_tgid)?;
 
     {
         let s = snap;
@@ -11206,8 +11461,37 @@ fn generate_status(
                  Tgid:\t{}\n\
                  Pid:\t{}\n\
                  PPid:\t{}\n\
+                 TracerPid:\t{}\n\
                  Uid:\t{}\t{}\t{}\t{}\n\
                  Gid:\t{}\t{}\t{}\t{}\n\
+                 FDSize:\t{}\n\
+                 Groups:\t",
+            s.name.as_str(),
+            s.umask,
+            s.state_char,
+            s.state_name,
+            group.ns_tgid,
+            identity.display_pid,
+            group.ns_ppid,
+            status_tracer_pid(identity, s.tracer),
+            s.uid,
+            s.euid,
+            s.uid,
+            s.uid,
+            s.gid,
+            s.egid,
+            s.gid,
+            s.gid,
+            s.fd_size,
+        )
+        .map_err(|_| FsError::NoMem)?;
+        for gid in groups.iter() {
+            write!(&mut output, "{gid} ").map_err(|_| FsError::NoMem)?;
+        }
+        write!(
+            &mut output,
+            "\nNStgid:{tgids}\n\
+                 NSpid:{tids}\n\
                  Threads:\t{}\n\
                  VmRSS:\t{:8} kB\n\
                  CapInh:\t{:016x}\n\
@@ -11217,21 +11501,6 @@ fn generate_status(
                  CapAmb:\t{:016x}\n\
                  NoNewPrivs:\t{}\n\
                  Seccomp:\t{}\n",
-            s.name,
-            s.umask,
-            s.state_char,
-            s.state_name,
-            group.ns_tgid,
-            identity.display_pid,
-            group.ns_ppid,
-            s.uid,
-            s.euid,
-            s.uid,
-            s.uid,
-            s.gid,
-            s.egid,
-            s.gid,
-            s.gid,
             group.threads,
             s.vm_rss_kb,
             s.cap_inh,
@@ -12881,9 +13150,133 @@ mod thread_listing_tests {
         out
     }
 
+    #[cfg(feature = "host_harness")]
     #[test]
-    fn root_lists_leaders_and_task_dir_lists_members() {
+    fn status_pid_columns_start_at_the_procfs_mount() {
+        use kernel_core::pid_namespace::assign_pid_chain_with_requested;
+        use kernel_core::{PidNamespace, ROOT_PID_NAMESPACE};
+
         let _serial = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        process::force_init_current_pid();
+        let outer = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
+        let inner = PidNamespace::new_child(outer.clone()).unwrap();
+        let [parent, pid, tid] = process::reserve_test_pids();
+        struct Restore(Option<usize>, [(usize, ProcessArc); 3]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                process::set_current_pid(self.0);
+                for (id, task) in self.1.iter().rev() {
+                    process::remove_process_for_test(*id, task);
+                    let chain = core::mem::replace(
+                        &mut task.lock().pid_ns_chain,
+                        AdmittedVec::new(HeapClass::CoreProcess),
+                    );
+                    kernel_core::detach_pid_chain(&chain, *id);
+                }
+            }
+        }
+        let fixture = Restore(
+            process::current_pid(),
+            [parent, pid, tid].map(|id| {
+                let name = ProcessNameSnapshot::from_parts("ns-status", "");
+                let task = Process::try_new_pcb(id, 0, name, 120).unwrap();
+                task.lock().state = ProcessState::Ready;
+                process::insert_process_for_test(id, task.clone());
+                (id, task)
+            }),
+        );
+        let [(_, init), (_, leader), (_, worker)] = &fixture.1;
+        init.lock().pid_ns_chain =
+            assign_pid_chain_with_requested(outer.clone(), parent, &[1]).unwrap();
+        leader.lock().pid_ns_chain =
+            assign_pid_chain_with_requested(inner.clone(), pid, &[1, 41]).unwrap();
+        worker.lock().pid_ns_chain =
+            assign_pid_chain_with_requested(inner.clone(), tid, &[7, 52]).unwrap();
+        let group = leader.lock().thread_group.clone();
+        {
+            let mut task = worker.lock();
+            task.tgid = pid;
+            task.ns_tgid = 1;
+            task.thread_group = group;
+            task.is_thread = true;
+        }
+        process::set_current_pid(Some(tid));
+
+        // A reader in the innermost namespace sees the mount's suffix.
+        let check = |ns, tgid: usize, thread: usize, groups: &str, tasks: &str| {
+            let fs = ProcFs::try_new_for_pid_ns(ns).unwrap();
+            let mut buf = [0; 12];
+            let dir = fs
+                .lookup(&fs.root_inode(), format_u32_decimal(tgid as u32, &mut buf))
+                .unwrap();
+            let status = read_all(&fs.lookup(&dir, "status").unwrap());
+            assert!(
+                status.contains(&format!("NStgid:\t{groups}\nNSpid:\t{groups}\n")),
+                "{status}"
+            );
+            let task = fs.lookup(&dir, "task").unwrap();
+            let task = fs
+                .lookup(&task, format_u32_decimal(thread as u32, &mut buf))
+                .unwrap();
+            let file = fs.lookup(&task, "status").unwrap();
+            let status = read_all(&file);
+            assert!(
+                status.contains(&format!("Tgid:\t{tgid}\nPid:\t{thread}\n")),
+                "{status}"
+            );
+            assert!(
+                status.contains(&format!("NStgid:\t{groups}\nNSpid:\t{tasks}\n")),
+                "{status}"
+            );
+            file
+        };
+        check(
+            ROOT_PID_NAMESPACE.clone(),
+            pid,
+            tid,
+            &format!("{pid}\t41\t1"),
+            &format!("{tid}\t52\t7"),
+        );
+        leader.lock().state = ProcessState::Zombie;
+        let ancestor = check(outer, 41, 52, "41\t1", "52\t7");
+        let own = check(inner, 1, 7, "1", "7");
+
+        // A detached leader's cached local TGID cannot fill ancestor columns.
+        process::remove_process_for_test(pid, leader);
+        assert_eq!(ancestor.read_at(0, &mut [0; 128]), Err(FsError::NotFound));
+        assert!(read_all(&own).contains("NStgid:\t1\nNSpid:\t7\n"));
+        process::insert_process_for_test(pid, leader.clone());
+        let unrelated = init.lock().thread_group.clone();
+        leader.lock().thread_group = unrelated;
+        assert_eq!(ancestor.read_at(0, &mut [0; 128]), Err(FsError::NotFound));
+    }
+
+    struct ListingTasks {
+        tasks: [ProcessArc; 4],
+        saved_pid: Option<usize>,
+    }
+
+    impl Drop for ListingTasks {
+        fn drop(&mut self) {
+            process::set_current_pid(self.saved_pid);
+            for task in self.tasks.iter().rev() {
+                let (pid, chain) = {
+                    let mut pcb = task.lock();
+                    let chain = core::mem::replace(
+                        &mut pcb.pid_ns_chain,
+                        AdmittedVec::new(HeapClass::CoreProcess),
+                    );
+                    (pcb.pid, chain)
+                };
+                let removed = PROCESS_TABLE.lock()[pid].take();
+                kernel_core::detach_pid_chain(&chain, pid);
+                drop(removed);
+            }
+        }
+    }
+
+    fn listing_tasks() -> ListingTasks {
         let root_user_ns = user_namespace::root_user_namespace();
 
         // Four free consecutive slots: a leader, two threads of its group, and
@@ -12959,6 +13352,138 @@ mod thread_listing_tests {
             }
         }
 
+        ListingTasks {
+            tasks: [leader, thread, second, impostor],
+            saved_pid: process::current_pid(),
+        }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn status_reports_task_groups_fd_size_and_viewer_tracer_pid() {
+        use kernel_core::pid_namespace::assign_pid_chain_with_requested;
+        use user_namespace::{UidGidMapping, UserNamespace};
+
+        let _serial = TEST_LOCK.lock();
+        let fixture = listing_tasks();
+        let [leader, worker, second, tracer] = &fixture.tasks;
+        let pid_ns = kernel_core::PidNamespace::new_child(kernel_core::ROOT_PID_NAMESPACE.clone())
+            .expect("mounted PID namespace");
+        let attach = |task: &ProcessArc, local_pid| {
+            let pid = task.lock().pid;
+            let chain = assign_pid_chain_with_requested(pid_ns.clone(), pid, &[local_pid])
+                .expect("publish PID mapping");
+            task.lock().pid_ns_chain = chain;
+        };
+        attach(leader, 1);
+        attach(worker, 12);
+        attach(second, 13);
+        let (tracer_pid, tracer_generation) = {
+            let pcb = tracer.lock();
+            (pcb.pid, pcb.generation)
+        };
+        {
+            let mut pcb = worker.lock();
+            pcb.tracer_pid = Some(tracer_pid);
+            pcb.tracer_generation = tracer_generation;
+        }
+        let root_ns = user_namespace::root_user_namespace();
+        let reader_ns = UserNamespace::new_child(root_ns.clone()).unwrap();
+        reader_ns
+            .set_gid_map_from_parent(
+                alloc::vec![UidGidMapping {
+                    ns_id: 41,
+                    host_id: 7000,
+                    count: 2,
+                }],
+                &root_ns,
+                0,
+                true,
+                true,
+            )
+            .unwrap();
+        let creds = worker.lock().shared_credentials();
+        creds.hosted_mutate_credentials(|c| {
+            c.supplementary_groups
+                .try_extend_from_slice(&[7000, 7001, 7002, 7003])
+                .unwrap();
+        });
+        // The worker inherited its groups from the root user namespace.
+        creds
+            .hosted_inherit_dac_ids(&root_ns, creds.generation())
+            .unwrap();
+        let target_ns = UserNamespace::new_child(root_ns).unwrap();
+        worker.lock().user_ns = target_ns;
+        let leader_pid = leader.lock().pid;
+        process::set_current_pid(Some(leader_pid));
+        let fs = ProcFs::try_new_for_pid_ns(pid_ns.clone()).unwrap();
+        let leader_dir = fs.lookup(&fs.root_inode(), "1").unwrap();
+        let task_dir = fs.lookup(&leader_dir, "task").unwrap();
+        let worker_dir = fs.lookup(&task_dir, "12").unwrap();
+        let status = fs.lookup(&worker_dir, "status").unwrap();
+        let leader_status = read_all(&fs.lookup(&leader_dir, "status").unwrap());
+        assert!(
+            leader_status.contains("\nTracerPid:\t0\n"),
+            "{leader_status}"
+        );
+        assert!(
+            leader_status.contains("\nFDSize:\t128\nGroups:\t\n"),
+            "{leader_status}"
+        );
+
+        let hidden = read_all(&status);
+        assert!(hidden.contains("\nTracerPid:\t0\n"), "{hidden}");
+        assert!(
+            hidden.contains("\nGroups:\t7000 7001 7002 7003 \n"),
+            "{hidden}"
+        );
+        attach(tracer, 37);
+        leader.lock().user_ns = reader_ns;
+        // A sparse dup2-style publication does not grow the reservation bitmap.
+        let ramfs = crate::RamFs::try_new().unwrap();
+        let prepared = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(ramfs.clone());
+        let desc = ramfs
+            .root_inode()
+            .open(OpenFlags::new(OpenFlags::O_RDONLY), prepared)
+            .unwrap();
+        let installed = worker.lock().replace_fd_charged(901, desc);
+        assert!(matches!(installed, Ok(None)));
+        let visible = read_all(&status);
+        let direct = fs.lookup(&fs.root_inode(), "12").unwrap();
+        let direct_status = read_all(&fs.lookup(&direct, "status").unwrap());
+        let removed = worker.lock().remove_fd(901);
+        drop(removed);
+        assert_eq!(direct_status, visible);
+        assert!(visible.contains("\nTracerPid:\t37\n"), "{visible}");
+        assert!(
+            visible.contains("\nFDSize:\t960\nGroups:\t41 42 65534 65534 \n"),
+            "{visible}"
+        );
+        assert!(visible.contains("\nThreads:\t3\n"), "{visible}");
+
+        // Keep the expanded bitmap after cancelling the open. The stale
+        // attachment must not be attributed to a recycled tracer slot.
+        let fd = worker
+            .lock()
+            .reserve_fd_from_with_cloexec(160, false)
+            .unwrap();
+        assert!(worker.lock().cancel_fd_reservation(fd));
+        worker.lock().tracer_generation = tracer_generation.wrapping_add(1);
+        let stale = read_all(&status);
+        assert!(stale.contains("\nTracerPid:\t0\n"), "{stale}");
+        assert!(stale.contains("\nFDSize:\t640\n"), "{stale}");
+    }
+
+    #[test]
+    fn root_lists_leaders_and_task_dir_lists_members() {
+        let _serial = TEST_LOCK.lock();
+        let fixture = listing_tasks();
+        let [leader, thread, second, _] = &fixture.tasks;
+        let [leader_pid, thread_pid, second_pid, impostor_pid] =
+            fixture.tasks.each_ref().map(|task| task.lock().pid);
+        let group = Arc::clone(&leader.lock().thread_group);
         process::set_current_pid(Some(leader_pid));
         let fs = ProcFs::try_new().expect("procfs fixture");
         let root = fs.root_inode();
@@ -13030,6 +13555,10 @@ mod thread_listing_tests {
             "{status}"
         );
         assert!(status.contains("PPid:\t1\n"), "{status}");
+        assert!(
+            status.contains(&format!("NStgid:\t{leader_pid}\nNSpid:\t{thread_pid}\n")),
+            "{status}"
+        );
         assert!(status.contains("Threads:\t3\n"), "{status}");
         let stat = read_all(&fs.lookup(&tid_dir, "stat").expect("task stat"));
         let fields: Vec<&str> = stat.trim_end().split(' ').collect();
@@ -13160,17 +13689,6 @@ mod thread_listing_tests {
             p.state = ProcessState::Ready;
             p.stopped = false;
         }
-
-        process::set_current_pid(None);
-        drop((self_link, thread_self, up, tid_dir, via_thread, task_dir));
-        drop((leader_dir, thread_dir, root, fs));
-        let detached = {
-            let mut table = PROCESS_TABLE.lock();
-            [leader_pid, thread_pid, second_pid, impostor_pid].map(|pid| table[pid].take())
-        };
-        drop(detached);
-        drop(group);
-        drop((leader, thread, second, impostor));
     }
 
     #[test]
@@ -13469,6 +13987,187 @@ mod thread_listing_tests {
             proc_fs.lookup(&binfmt_dir, "procfs_demo"),
             Err(FsError::NotFound)
         ));
+    }
+
+    #[test]
+    fn proc_sys_kernel_overflow_ids_have_distinct_directory_entries() {
+        let _serial = TEST_LOCK.lock();
+        let fs = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let kernel = fs.lookup(&sys, "kernel").expect("kernel");
+        let user = fs.lookup(&sys, "user").expect("user");
+
+        // Include the neighboring max_*_namespaces inode range in the collision check.
+        let mut seen = Vec::new();
+        let mut listed = Vec::new();
+        for dir in [&kernel, &user] {
+            let mut off = 0;
+            while let Some((next, entry)) = dir.readdir(off).expect("readdir sysctl") {
+                assert!(next > off);
+                let inode = fs.lookup(dir, &entry.name).expect("lookup listed sysctl");
+                let stat = inode.stat().expect("stat listed sysctl");
+                assert_eq!((stat.dev, stat.ino), (fs.fs_id(), entry.ino));
+                assert_eq!(inode.ino(), entry.ino);
+                assert_eq!(stat.mode.file_type, entry.file_type);
+                assert!(
+                    !seen.contains(&entry.ino),
+                    "duplicate inode for {}",
+                    entry.name
+                );
+                seen.push(entry.ino);
+                if dir.ino() == kernel.ino() {
+                    listed.push(entry.name);
+                }
+                off = next;
+            }
+        }
+        assert_eq!(
+            &listed[17..21],
+            [
+                "tainted",
+                "perf_event_paranoid",
+                "overflowuid",
+                "overflowgid"
+            ]
+        );
+        assert!(kernel.readdir(usize::MAX).unwrap().is_none());
+        assert!(matches!(
+            fs.lookup(&kernel, "overflowid"),
+            Err(FsError::NotFound)
+        ));
+        assert!(matches!(
+            fs.lookup(&user, "overflowuid"),
+            Err(FsError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn proc_sys_kernel_overflow_ids_are_read_only_proc_text() {
+        let _serial = TEST_LOCK.lock();
+        let fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let kernel = fs.lookup(&sys, "kernel").expect("kernel");
+        let prepare = || {
+            PreparedFileHandle::try_new()
+                .expect("prepare sysctl handle")
+                .bind_filesystem(Arc::clone(&fs))
+        };
+        for name in ["overflowuid", "overflowgid"] {
+            let inode = fs.lookup(&kernel, name).expect("lookup overflow ID");
+            let stat = inode.stat().expect("stat overflow ID");
+            assert_eq!(stat.mode, FileMode::regular(0o444));
+            assert_eq!(stat.ino, fs.lookup(&kernel, name).unwrap().ino());
+            for flags in [OpenFlags::O_WRONLY, OpenFlags::O_RDWR] {
+                assert!(matches!(
+                    Arc::clone(&inode).open(OpenFlags(flags), prepare()),
+                    Err(FsError::PermDenied)
+                ));
+            }
+            assert_eq!(inode.write_at(0, b"0\n"), Err(FsError::NotSupported));
+            assert_eq!(inode.truncate(0), Err(FsError::NotSupported));
+            assert_eq!(read_all(&inode), "65534\n");
+            assert_eq!(inode.read_at(0, &mut []), Ok(0));
+            assert_eq!(inode.read_at(u64::MAX, &mut [0; 1]), Ok(0));
+
+            let fd = inode
+                .open(OpenFlags(OpenFlags::O_RDONLY), prepare())
+                .expect("open overflow ID");
+            let file = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .unwrap();
+            let mut buf = [0u8; 8];
+            assert_eq!(file.read(&mut buf[..2]), Ok(2));
+            assert_eq!(file.read(&mut buf[2..]), Ok(4));
+            assert_eq!(&buf, b"65534\n\0\0");
+            assert_eq!(file.read(&mut buf), Ok(0));
+        }
+    }
+
+    #[test]
+    fn proc_sys_vm_mmap_min_addr_lookup_and_readdir() {
+        let _serial = TEST_LOCK.lock();
+        let fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let vm = fs.lookup(&sys, "vm").expect("sys/vm");
+        let inode = fs.lookup(&vm, "mmap_min_addr").expect("mmap_min_addr");
+        let stat = inode.stat().expect("stat mmap_min_addr");
+        assert_eq!(inode.ino(), 97);
+        assert_eq!((stat.dev, stat.ino), (fs.fs_id(), inode.ino()));
+        assert!(stat.mode.is_file());
+        assert_eq!((stat.mode.perm, stat.uid, stat.gid), (0o444, 0, 0));
+
+        // The component cache bypasses dynamic filesystems like procfs.
+        let again = crate::cache::lookup_cached(&fs, &vm, "mmap_min_addr").expect("lookup again");
+        assert_eq!((again.fs_id(), again.ino()), (stat.dev, stat.ino));
+        assert!(matches!(
+            fs.lookup(&vm, "mmap_min_addr_extra"),
+            Err(FsError::NotFound)
+        ));
+
+        let mut offset = 0;
+        let mut found = 0;
+        while let Some((next, entry)) = vm.readdir(offset).expect("readdir sys/vm") {
+            assert_eq!(next, offset + 1);
+            if entry.name == "mmap_min_addr" {
+                assert_eq!(offset, 9);
+                assert_eq!(entry.ino, stat.ino);
+                assert_eq!(entry.file_type, FileType::Regular);
+                found += 1;
+            } else {
+                assert_ne!(entry.ino, stat.ino);
+            }
+            offset = next;
+        }
+        assert_eq!(found, 1);
+    }
+
+    #[test]
+    fn proc_sys_vm_mmap_min_addr_is_read_only_and_tracks_the_mapping_floor() {
+        let _serial = TEST_LOCK.lock();
+        let fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let vm = fs.lookup(&sys, "vm").expect("sys/vm");
+        let inode = fs.lookup(&vm, "mmap_min_addr").expect("mmap_min_addr");
+        let expected = alloc::format!("{}\n", kernel_core::usercopy::MMAP_MIN_ADDR);
+        let prepare = || {
+            PreparedFileHandle::try_new()
+                .expect("prepare file handle")
+                .bind_filesystem(fs.clone())
+        };
+        for flags in [
+            OpenFlags::O_WRONLY,
+            OpenFlags::O_RDWR,
+            OpenFlags::O_WRONLY | OpenFlags::O_TRUNC,
+        ] {
+            assert!(matches!(
+                inode.clone().open(OpenFlags(flags), prepare()),
+                Err(FsError::PermDenied)
+            ));
+        }
+        assert!(inode.write_at(0, b"0\n").is_err());
+        assert!(inode.truncate(0).is_err());
+        assert_eq!(read_all(&inode), expected);
+
+        let fd = inode
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepare())
+            .expect("open mmap_min_addr");
+        let file = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("vfs file handle");
+        assert_eq!(file.write(b"0\n"), Err(FsError::BadFd));
+        let mut buf = [0u8; 2];
+        for chunk in expected.as_bytes().chunks(buf.len()) {
+            assert_eq!(file.read(&mut buf), Ok(chunk.len()));
+            assert_eq!(&buf[..chunk.len()], chunk);
+        }
+        assert_eq!(file.read(&mut buf), Ok(0));
+        assert_eq!(inode.read_at(1, &mut buf[..1]), Ok(1));
+        assert_eq!(buf[0], expected.as_bytes()[1]);
+        assert_eq!(inode.read_at(expected.len() as u64, &mut buf), Ok(0));
+        assert_eq!(inode.read_at(u64::MAX, &mut buf), Ok(0));
     }
 
     #[test]
@@ -14924,6 +15623,67 @@ mod thread_listing_tests {
                 table[pid] = None;
             }
         }
+    }
+
+    #[test]
+    fn proc_sys_ipv4_local_port_range_is_read_only_and_tracks_allocator() {
+        use kernel_core::net_namespace::{EPHEMERAL_PORT_END, EPHEMERAL_PORT_START};
+
+        let _serial = TEST_LOCK.lock();
+        let fs = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let net = fs.lookup(&sys, "net").expect("sys/net");
+        let ipv4 = fs.lookup(&net, "ipv4").expect("sys/net/ipv4");
+        for (offset, name, ino, mode) in [
+            (0, "ip_forward", 55, 0o644),
+            (1, "ip_unprivileged_port_start", 56, 0o444),
+            (2, "ip_local_port_range", 96, 0o444),
+        ] {
+            let (next, entry) = ipv4.readdir(offset).expect("readdir").expect("entry");
+            assert_eq!(next, offset + 1);
+            assert_eq!(entry.name, name);
+            assert_eq!(entry.file_type, FileType::Regular);
+            assert_eq!(entry.ino, ino);
+            let child = fs.lookup(&ipv4, name).expect("lookup ipv4 entry");
+            let stat = child.stat().expect("stat ipv4 entry");
+            assert_eq!(child.ino(), ino);
+            assert_eq!((stat.dev, stat.ino), (ipv4.fs_id(), ino));
+            assert_eq!(stat.mode, FileMode::regular(mode));
+        }
+        assert!(ipv4.readdir(3).expect("directory EOF").is_none());
+
+        let range = fs.lookup(&ipv4, "ip_local_port_range").expect("port range");
+        let text = read_all(&range);
+        let (start, end) = text.strip_suffix('\n').unwrap().split_once('\t').unwrap();
+        assert_eq!(start.parse::<u16>(), Ok(EPHEMERAL_PORT_START));
+        assert_eq!(end.parse::<u16>(), Ok(EPHEMERAL_PORT_END));
+
+        let prepare = || {
+            PreparedFileHandle::try_new()
+                .expect("prepare")
+                .bind_filesystem(fs.clone())
+        };
+        for flags in [OpenFlags::O_WRONLY, OpenFlags::O_RDWR] {
+            assert!(matches!(
+                range.clone().open(OpenFlags(flags), prepare()),
+                Err(FsError::PermDenied)
+            ));
+        }
+        let fd = range
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepare())
+            .expect("open");
+        let file = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("file handle");
+        let mut buf = [0; 4];
+        for chunk in text.as_bytes().chunks(buf.len()) {
+            assert_eq!(file.read(&mut buf), Ok(chunk.len()));
+            assert_eq!(&buf[..chunk.len()], chunk);
+        }
+        assert_eq!(file.read(&mut buf), Ok(0));
+        assert_eq!(range.read_at(u64::MAX, &mut buf), Ok(0));
     }
 
     #[test]

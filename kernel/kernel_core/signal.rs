@@ -2028,13 +2028,10 @@ fn pending_fatal_signal_in_mask(
     None
 }
 
-/// Return the signal number of a pending unblocked fatal signal (`SIGKILL` or
-/// any signal resolving to `Terminate` / `CoreDump`), or `None` if no fatal
-/// signal is pending. Used by blocking `#PF` waits (`userfaultfd`) to terminate
-/// promptly on fatal signals without livelocking on catchable signals.
-pub fn pending_fatal_signal(pid: ProcessId) -> Option<u8> {
-    let arc = process::get_process(pid)?;
-    let proc = arc.lock();
+/// Return the signal number of a pending unblocked fatal signal (`SIGKILL`,
+/// `pending_kill`, or any signal resolving to `Terminate` / `CoreDump`) through
+/// an already-held PCB guard (`Process -> SignalTable` leaf lock order).
+pub fn pending_fatal_signal_locked(proc: &crate::process::Process) -> Option<u8> {
     if proc
         .pending_kill
         .load(core::sync::atomic::Ordering::Acquire)
@@ -2043,6 +2040,16 @@ pub fn pending_fatal_signal(pid: ProcessId) -> Option<u8> {
     }
     let actions = proc.sigactions.lock();
     pending_fatal_signal_in_mask(proc.wait_pending_bits(), proc.blocked, &actions)
+}
+
+/// Return the signal number of a pending unblocked fatal signal (`SIGKILL` or
+/// any signal resolving to `Terminate` / `CoreDump`), or `None` if no fatal
+/// signal is pending. Used by blocking `#PF` waits (`userfaultfd`) to terminate
+/// promptly on fatal signals without livelocking on catchable signals.
+pub fn pending_fatal_signal(pid: ProcessId) -> Option<u8> {
+    let arc = process::get_process(pid)?;
+    let proc = arc.lock();
+    pending_fatal_signal_locked(&proc)
 }
 
 /// Returns `true` iff `SIGKILL` (or `pending_kill` fatal-abort) is pending for
@@ -2754,6 +2761,54 @@ pub fn send_signal_kernel_thread(
         None,
         true,
     )
+}
+
+/// Enforce fatal `SIGSEGV` termination semantics for an invalid/corrupt
+/// `rseq(2)` ABI area observed on IRQ return (R9-03 / R10-01 / R11-01 / R12-01 / R12-02).
+///
+/// Matches Zero-OS's syscall/exception rseq fault sites
+/// (`syscall/modern.rs:484`, `syscall/signal.rs:3617`, `syscall/signal.rs:4756`):
+/// unconditionally resets `SIGSEGV` to `SIG_DFL` via [`SignalTable::replace`]
+/// (keeping `has_custom_handler`, `non_dfl_mask`, `mutated`, `generation`, and
+/// `SYSCALL_SLOW_EVENT_SEQ` coherent across `CLONE_SIGHAND` siblings), unblocks
+/// `SIGSEGV`, marks `group_fatal = true` and `term_sig = SIGSEGV`, publishes
+/// `SIGSEGV` to `thread_group.record_term_sig_if_unset` (so a non-leader fault
+/// still reports `WIFSIGNALED(SIGSEGV)` on the zombie leader), and sets
+/// `pending_kill = true` without queuing a shared signal. The caller immediately
+/// invokes `terminate_self_and_halt(pid, 128 + 11)`.
+pub fn force_rseq_sigsegv_disposition(tid: ProcessId) {
+    if let Some(proc_arc) = process::get_process(tid) {
+        force_rseq_sigsegv_disposition_with_arc(&proc_arc);
+    }
+}
+
+/// Shared process-context termination helper for fatal `rseq(2)` ABI/access
+/// faults across IRQ return, syscall return, and signal delivery (B-05).
+///
+/// Resets `SIGSEGV` to `SIG_DFL`, records `group_fatal` and `term_sig = SIGSEGV`
+/// on both the task and its thread group (ensuring `WIFSIGNALED(SIGSEGV)` wait
+/// status), and immediately terminates the calling thread. Callers must hold
+/// no PCB or table locks.
+#[cold]
+pub fn terminate_rseq_fault_self(tid: ProcessId) -> ! {
+    force_rseq_sigsegv_disposition(tid);
+    process::terminate_self_and_halt(tid, 128 + Signal::SIGSEGV.as_u8() as i32);
+}
+
+pub(crate) fn force_rseq_sigsegv_disposition_with_arc(proc_arc: &process::ProcessArc) {
+    let mut proc = proc_arc.lock();
+    proc.sigactions.replace(
+        (Signal::SIGSEGV.as_u8() - 1) as usize,
+        SigAction::default_action(),
+    );
+    proc.blocked &= !Signal::SIGSEGV.bit();
+    proc.group_fatal = true;
+    if proc.term_sig == 0 {
+        proc.term_sig = Signal::SIGSEGV.as_u8();
+    }
+    proc.thread_group
+        .record_term_sig_if_unset(Signal::SIGSEGV.as_u8() as u32);
+    proc.pending_kill.store(true, Ordering::Release);
 }
 
 /// Kernel-authoritative thread-directed signal with explicit `SigInfo`
@@ -4783,6 +4838,150 @@ fn signalfd_si_timer_si_mesg_wire_layout_and_batch_efault_fifo_charge_rollback()
         assert_eq!(r1.pid, 913);
         assert_eq!(r2.pid, 700);
         assert_eq!(uid_sigpending_count(uid), 0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn force_rseq_sigsegv_disposition_resets_handler_ign_and_blocked_to_fatal_sigsegv() {
+    let segv_idx = (Signal::SIGSEGV.as_u8() - 1) as usize;
+    let pcb = process::Process::try_new_pcb(
+        940_001,
+        0,
+        process::ProcessNameSnapshot::from_parts("rseq_sig", ""),
+        120,
+    )
+    .expect("pcb");
+
+    // 1. Even with an unblocked custom `SIGSEGV` handler installed via
+    //    `SignalTable::replace`, fatal rseq termination resets to `SIG_DFL`,
+    //    updates SignalTable cached metadata (`has_custom_handler`,
+    //    `non_dfl_mask`, `mutated`, `generation`), records `SIGSEGV` on the
+    //    thread group, and never queues a shared SIGSEGV (R11-01 / R12-01 / R12-02).
+    let gen_before_reset = {
+        let mut proc = pcb.lock();
+        let mut custom = SigAction::default_action();
+        custom.handler = 0x401000;
+        proc.sigactions.replace(segv_idx, custom);
+        assert!(proc.sigactions.has_custom_handler());
+        assert_ne!(proc.sigactions.non_dfl_mask() & Signal::SIGSEGV.bit(), 0);
+        assert!(proc.sigactions.was_mutated());
+        proc.blocked &= !Signal::SIGSEGV.bit();
+        proc.sigactions.generation()
+    };
+    force_rseq_sigsegv_disposition_with_arc(&pcb);
+    {
+        let proc = pcb.lock();
+        assert_eq!(
+            proc.sigactions.get(segv_idx),
+            SigAction::default_action(),
+            "rseq force_sigsegv must reset custom handler to SIG_DFL"
+        );
+        assert!(!proc.sigactions.has_custom_handler());
+        assert_eq!(proc.sigactions.non_dfl_mask() & Signal::SIGSEGV.bit(), 0);
+        assert!(!proc.sigactions.was_mutated());
+        assert!(proc.sigactions.generation() > gen_before_reset);
+        assert_eq!(proc.blocked & Signal::SIGSEGV.bit(), 0);
+        assert!(proc.group_fatal);
+        assert_eq!(proc.term_sig, Signal::SIGSEGV.as_u8());
+        assert_eq!(
+            proc.thread_group.coredump_outcome(),
+            (Signal::SIGSEGV.as_u8() as u32, false)
+        );
+        assert!(proc.pending_kill.load(Ordering::Acquire));
+        assert_eq!(
+            proc.thread_group.shared_pending() & Signal::SIGSEGV.bit(),
+            0
+        );
+    }
+
+    // 2. Blocked `SIG_IGN` installed via `SignalTable::replace` is likewise
+    //    reset to unblocked fatal `SIG_DFL` with coherent SignalTable metadata.
+    let gen_before_ign_reset = {
+        let mut proc = pcb.lock();
+        let mut ign = SigAction::default_action();
+        ign.handler = SIG_IGN;
+        proc.sigactions.replace(segv_idx, ign);
+        assert!(!proc.sigactions.has_custom_handler());
+        assert_ne!(proc.sigactions.non_dfl_mask() & Signal::SIGSEGV.bit(), 0);
+        assert!(proc.sigactions.was_mutated());
+        proc.blocked |= Signal::SIGSEGV.bit();
+        proc.group_fatal = false;
+        proc.term_sig = 0;
+        proc.pending_kill.store(false, Ordering::Release);
+        proc.sigactions.generation()
+    };
+    force_rseq_sigsegv_disposition_with_arc(&pcb);
+    {
+        let proc = pcb.lock();
+        assert_eq!(proc.sigactions.get(segv_idx), SigAction::default_action());
+        assert!(!proc.sigactions.has_custom_handler());
+        assert_eq!(proc.sigactions.non_dfl_mask() & Signal::SIGSEGV.bit(), 0);
+        assert!(!proc.sigactions.was_mutated());
+        assert!(proc.sigactions.generation() > gen_before_ign_reset);
+        assert_eq!(proc.blocked & Signal::SIGSEGV.bit(), 0);
+        assert!(proc.group_fatal);
+        assert_eq!(proc.term_sig, Signal::SIGSEGV.as_u8());
+        assert!(proc.pending_kill.load(Ordering::Acquire));
+    }
+
+    // 3. R12-01 + R12-02: Non-leader thread sharing `thread_group` and
+    //    `sigactions` (`CLONE_THREAD | CLONE_SIGHAND`) faults on invalid rseq.
+    //    Even when the leader exited normally (`term_sig == 0`, `exit_code == Some(0)`
+    //    or numeric `Some(139)` from `request_exit_group_atomic`), `thread_group`
+    //    records `SIGSEGV` so the leader's zombie wait event reports
+    //    `WIFSIGNALED(SIGSEGV)` rather than `WIFEXITED`, and the shared
+    //    `SignalTable` metadata clears cleanly.
+    let leader = process::Process::try_new_pcb(
+        940_010,
+        0,
+        process::ProcessNameSnapshot::from_parts("rseq_ldr", ""),
+        120,
+    )
+    .expect("leader pcb");
+    let worker = process::Process::try_new_pcb(
+        940_011,
+        0,
+        process::ProcessNameSnapshot::from_parts("rseq_wrk", ""),
+        120,
+    )
+    .expect("worker pcb");
+    {
+        let mut l = leader.lock();
+        let mut custom = SigAction::default_action();
+        custom.handler = 0x402000;
+        l.sigactions.replace(segv_idx, custom);
+        l.exit_code = Some(139);
+        l.term_sig = 0;
+
+        let shared_tg = Arc::clone(&l.thread_group);
+        let shared_sa = Arc::clone(&l.sigactions);
+        drop(l);
+
+        let mut w = worker.lock();
+        w.tgid = 940_010;
+        w.thread_group = shared_tg;
+        w.sigactions = shared_sa;
+    }
+
+    force_rseq_sigsegv_disposition_with_arc(&worker);
+
+    {
+        let l = leader.lock();
+        assert_eq!(
+            l.thread_group.coredump_outcome(),
+            (Signal::SIGSEGV.as_u8() as u32, false),
+            "non-leader rseq fault must publish SIGSEGV to shared ThreadGroup"
+        );
+        assert_eq!(
+            crate::syscall::zombie_wait_event_wstatus_for_test(&l),
+            Signal::SIGSEGV.as_i32(),
+            "leader wait event must report WIFSIGNALED(SIGSEGV), not WIFEXITED(139)"
+        );
+        assert_eq!(l.sigactions.get(segv_idx), SigAction::default_action());
+        assert!(!l.sigactions.has_custom_handler());
+        assert_eq!(l.sigactions.non_dfl_mask() & Signal::SIGSEGV.bit(), 0);
+        assert!(!l.sigactions.was_mutated());
     }
 }
 

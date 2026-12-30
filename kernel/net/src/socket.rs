@@ -3036,6 +3036,46 @@ impl ZeroCopyErrQueue {
     }
 }
 
+/// Linux SO_LINGER option state shared by all descriptors for one socket.
+/// The high bit is the enable flag, the remaining bits are signed-long-range
+/// ticks. A single atomic keeps concurrent reads, disables and inheritance
+/// coherent. Close still uses the existing nonblocking, deferred finalizer.
+#[derive(Default)]
+pub struct SocketLinger(AtomicU64);
+
+impl SocketLinger {
+    const ENABLED: u64 = 1 << 63;
+    // Nilix advances its nominal scheduler tick once per millisecond.
+    const HZ: u64 = 1_000;
+
+    pub fn get(&self) -> (bool, i32) {
+        let state = self.0.load(Ordering::Relaxed);
+        (
+            state & Self::ENABLED != 0,
+            ((state & !Self::ENABLED) / Self::HZ) as i32,
+        )
+    }
+
+    pub fn set(&self, enabled: bool, seconds: i32) {
+        if enabled {
+            // Linux converts l_linger to unsigned long before limiting the
+            // tick count to MAX_SCHEDULE_TIMEOUT, including negative inputs.
+            let ticks = (seconds as u64)
+                .saturating_mul(Self::HZ)
+                .min(i64::MAX as u64);
+            self.0.store(Self::ENABLED | ticks, Ordering::Relaxed);
+        } else {
+            // Disabling only clears the flag, leaving the last timeout readable.
+            self.0.fetch_and(!Self::ENABLED, Ordering::Relaxed);
+        }
+    }
+
+    fn inherit_from(&self, listener: &Self) {
+        self.0
+            .store(listener.0.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
 /// Per-socket state backing a capability handle.
 ///
 /// This structure is wrapped in `Arc` and stored in the capability table.
@@ -3129,12 +3169,15 @@ pub struct SocketState {
     active_tcp_conn_gen: AtomicU64,
     /// Listen state (only for listening TCP sockets)
     listen: Mutex<Option<TcpListenState>>,
+    /// SO_BROADCAST is shared by all descriptors for this socket.
+    opt_broadcast: AtomicBool,
     /// Socket option: SO_REUSEADDR
     opt_reuseaddr: AtomicBool,
     /// Socket option: SO_REUSEPORT
     opt_reuseport: AtomicBool,
     /// Socket option: SO_KEEPALIVE
     opt_keepalive: AtomicBool,
+    opt_linger: SocketLinger,
     /// Socket option: TCP_NODELAY
     opt_nodelay: AtomicBool,
     /// Socket option: SO_RCVBUF (bounded)
@@ -3340,9 +3383,11 @@ impl SocketState {
             tcp: Mutex::new(None),
             active_tcp_conn_gen: AtomicU64::new(0),
             listen: Mutex::new(None),
+            opt_broadcast: AtomicBool::new(false),
             opt_reuseaddr: AtomicBool::new(false),
             opt_reuseport: AtomicBool::new(false),
             opt_keepalive: AtomicBool::new(false),
+            opt_linger: SocketLinger::default(),
             opt_nodelay: AtomicBool::new(false),
             opt_rcvbuf: AtomicU32::new(SOCK_BUF_DEFAULT),
             opt_sndbuf: AtomicU32::new(SOCK_BUF_DEFAULT),
@@ -3997,6 +4042,16 @@ impl SocketState {
         }
     }
 
+    #[inline]
+    pub fn broadcast(&self) -> bool {
+        self.opt_broadcast.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_broadcast(&self, enabled: bool) {
+        self.opt_broadcast.store(enabled, Ordering::Relaxed);
+    }
+
     /// SO_REUSEADDR option.
     #[inline]
     pub fn reuseaddr(&self) -> bool {
@@ -4019,6 +4074,12 @@ impl SocketState {
     #[inline]
     pub fn set_reuseport(&self, enabled: bool) {
         self.opt_reuseport.store(enabled, Ordering::Relaxed);
+    }
+
+    /// SO_LINGER is independent of the TCP_LINGER2 transport option.
+    #[inline]
+    pub fn linger(&self) -> &SocketLinger {
+        &self.opt_linger
     }
 
     /// SO_KEEPALIVE option.
@@ -17049,6 +17110,7 @@ impl SocketTable {
                 let inherited_cc = listener.tcp_congestion();
                 child.set_tcp_congestion(inherited_cc);
                 child.inherit_keepalive_from(&listener);
+                child.opt_linger.inherit_from(&listener.opt_linger);
                 child.set_timestamp_mode(listener.timestamp_mode());
                 child.set_owner_host_uid(listener.owner_host_uid());
 
@@ -17498,6 +17560,7 @@ impl SocketTable {
                 let inherited_cc = listener.tcp_congestion();
                 child.set_tcp_congestion(inherited_cc);
                 child.inherit_keepalive_from(&listener);
+                child.opt_linger.inherit_from(&listener.opt_linger);
                 child.set_timestamp_mode(listener.timestamp_mode());
                 child.set_owner_host_uid(listener.owner_host_uid());
                 child.bind_local(dst_ip, header.dst_port);
@@ -25386,6 +25449,7 @@ impl SocketTable {
         let cc = listener.tcp_congestion();
         child.set_tcp_congestion(cc);
         child.inherit_keepalive_from(listener);
+        child.opt_linger.inherit_from(&listener.opt_linger);
         child.set_timestamp_mode(listener.timestamp_mode());
         child.set_owner_host_uid(listener.owner_host_uid());
         child.bind_local_v6(local, lport, false);
@@ -26192,6 +26256,7 @@ impl SocketTable {
                             let inherited_cc = listener.tcp_congestion();
                             child.set_tcp_congestion(inherited_cc);
                             child.inherit_keepalive_from(&listener);
+                            child.opt_linger.inherit_from(&listener.opt_linger);
                             child.set_timestamp_mode(listener.timestamp_mode());
                             child.set_owner_host_uid(listener.owner_host_uid());
                             let folded_local = fold_ipv6_for_isn(dst_ip6);
@@ -34177,6 +34242,7 @@ mod tests {
         v4_listener.set_tcp_keepintvl(10);
         v4_listener.set_tcp_keepcnt(5);
         v4_listener.set_so_timestampns(true);
+        v4_listener.linger().set(true, 23);
         table
             .bind_tcp(
                 &v4_listener,
@@ -34256,6 +34322,9 @@ mod tests {
         let v4_child = v4_listener.pop_accept_ready().expect("accepted v4 child");
         assert!(v4_child.keepalive());
         assert!(v4_child.so_timestampns());
+        assert_eq!(v4_child.linger().get(), (true, 23));
+        v4_child.linger().set(false, 0);
+        assert_eq!(v4_listener.linger().get(), (true, 23));
         assert_eq!(v4_child.tcp_keepidle(), 60);
         assert_eq!(v4_child.tcp_keepintvl(), 10);
         assert_eq!(v4_child.tcp_keepcnt(), 5);
@@ -34328,6 +34397,7 @@ mod tests {
             .expect("accepted SYN-cookie child");
         assert!(cookie_child.keepalive());
         assert!(cookie_child.so_timestampns());
+        assert_eq!(cookie_child.linger().get(), (true, 23));
         assert_eq!(cookie_child.tcp_keepidle(), 60);
         assert_eq!(cookie_child.tcp_keepintvl(), 10);
         assert_eq!(cookie_child.tcp_keepcnt(), 5);
@@ -34351,6 +34421,8 @@ mod tests {
         v6_listener.set_tcp_keepintvl(15);
         v6_listener.set_tcp_keepcnt(4);
         v6_listener.set_so_timestamp(true);
+        v6_listener.linger().set(true, 41);
+        v6_listener.linger().set(false, 0);
         table
             .bind_tcp_v6(
                 &v6_listener,
@@ -34397,6 +34469,7 @@ mod tests {
         let v6_child = v6_listener.pop_accept_ready().expect("accepted v6 child");
         assert!(v6_child.keepalive());
         assert!(v6_child.so_timestamp());
+        assert_eq!(v6_child.linger().get(), (false, 41));
         assert_eq!(v6_child.tcp_keepidle(), 90);
         assert_eq!(v6_child.tcp_keepintvl(), 15);
         assert_eq!(v6_child.tcp_keepcnt(), 4);
