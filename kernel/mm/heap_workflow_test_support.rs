@@ -8,6 +8,7 @@ use mm::heap_admission::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WorkflowStats {
     pub reserves_ok: usize,
+    pub reserve_refusals: usize,
     pub grows_ok: usize,
     pub shrinks_ok: usize,
     pub equal_resizes_ok: usize,
@@ -21,6 +22,12 @@ pub struct WorkflowStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowError {
     OwnerCreateFailed(HeapAdmissionError),
+    ReserveFailed {
+        seed: u64,
+        op_index: usize,
+        requested: usize,
+        err: HeapAdmissionError,
+    },
     CommitFailed {
         seed: u64,
         op_index: usize,
@@ -61,6 +68,18 @@ pub enum WorkflowError {
     },
 }
 
+fn is_socket_payload_limit_error(err: HeapAdmissionError, allow_overflow: bool) -> bool {
+    matches!(
+        err,
+        HeapAdmissionError::GlobalLimit
+            | HeapAdmissionError::ClassLimit
+            | HeapAdmissionError::OwnerLimit
+            | HeapAdmissionError::OwnerClassLimit
+            | HeapAdmissionError::UidLimit
+            | HeapAdmissionError::UidClassLimit
+    ) || (allow_overflow && matches!(err, HeapAdmissionError::ArithmeticOverflow))
+}
+
 /// Validate a resize transition outcome against expected admission semantics.
 /// Shrinking or keeping the same size on an armed reservation must succeed;
 /// `usize::MAX` must be refused without mutating owner accounting.
@@ -84,11 +103,11 @@ pub fn verify_resize_outcome(
                     requested,
                 });
             }
-            Err(HeapAdmissionError::CorruptState | HeapAdmissionError::NotPublished) => {
+            Err(err) if !is_socket_payload_limit_error(err, true) => {
                 return Err(WorkflowError::UnexpectedRefusalKind {
                     seed,
                     op_index,
-                    err: outcome.unwrap_err(),
+                    err,
                 });
             }
             Err(_) => {
@@ -157,11 +176,11 @@ pub fn verify_resize_outcome(
             stats.grows_ok += 1;
             Ok(requested)
         }
-        Err(HeapAdmissionError::CorruptState | HeapAdmissionError::NotPublished) => {
+        Err(err) if !is_socket_payload_limit_error(err, false) => {
             Err(WorkflowError::UnexpectedRefusalKind {
                 seed,
                 op_index,
-                err: outcome.unwrap_err(),
+                err,
             })
         }
         Err(_) => {
@@ -248,12 +267,23 @@ pub fn heap_owner_sequence_with_seed(
         match op[0] % 6 {
             0 => {
                 if pending.is_none() {
-                    if let Ok(value) =
-                        try_reserve_owned(HeapClass::SocketPayload, size, Some(owner.clone()))
-                    {
-                        stats.reserves_ok += 1;
-                        pending = Some(value);
-                        reserved = size;
+                    match try_reserve_owned(HeapClass::SocketPayload, size, Some(owner.clone())) {
+                        Ok(value) => {
+                            stats.reserves_ok += 1;
+                            pending = Some(value);
+                            reserved = size;
+                        }
+                        Err(err) if is_socket_payload_limit_error(err, false) => {
+                            stats.reserve_refusals += 1;
+                        }
+                        Err(err) => {
+                            return Err(WorkflowError::ReserveFailed {
+                                seed,
+                                op_index,
+                                requested: size,
+                                err,
+                            });
+                        }
                     }
                 }
             }
@@ -366,9 +396,10 @@ fn reverse_teardown_regression() -> Result<(), WorkflowError> {
         HeapOwner::try_new_for_uid(0xffff_ff00).map_err(WorkflowError::OwnerCreateFailed)?;
     let first =
         try_reserve_owned(HeapClass::SocketPayload, 64, Some(owner.clone())).map_err(|err| {
-            WorkflowError::CommitFailed {
+            WorkflowError::ReserveFailed {
                 seed: 0xfe00,
                 op_index: 0,
+                requested: 64,
                 err,
             }
         })?;
@@ -379,16 +410,27 @@ fn reverse_teardown_regression() -> Result<(), WorkflowError> {
     })?;
     let pending =
         try_reserve_owned(HeapClass::SocketPayload, 24, Some(owner.clone())).map_err(|err| {
-            WorkflowError::CommitFailed {
+            WorkflowError::ReserveFailed {
                 seed: 0xfe00,
                 op_index: 2,
+                requested: 24,
                 err,
             }
         })?;
     check_invariants(0xfe00, 2, &owner, Some(&pending), Some(&live), 24, 64)?;
     drop(live);
+    let pending_bytes = pending.bytes();
+    if pending_bytes != 24 {
+        return Err(WorkflowError::AccountingMismatch {
+            seed: 0xfe00,
+            op_index: 3,
+            phase: "reverse_teardown_pending_bytes",
+            expected: 24,
+            observed: pending_bytes,
+        });
+    }
     let after_live = owner.snapshot().used_bytes;
-    if after_live != 24 || pending.bytes() != 24 {
+    if after_live != 24 {
         return Err(WorkflowError::AccountingMismatch {
             seed: 0xfe00,
             op_index: 3,
@@ -423,6 +465,7 @@ pub fn run_regressions() -> Result<(), WorkflowError> {
     if seq1
         != (WorkflowStats {
             reserves_ok: 2,
+            reserve_refusals: 0,
             grows_ok: 1,
             shrinks_ok: 1,
             equal_resizes_ok: 1,
@@ -444,6 +487,7 @@ pub fn run_regressions() -> Result<(), WorkflowError> {
     if seq2
         != (WorkflowStats {
             reserves_ok: 2,
+            reserve_refusals: 0,
             grows_ok: 0,
             shrinks_ok: 1,
             equal_resizes_ok: 0,
@@ -475,6 +519,7 @@ pub fn run_regressions() -> Result<(), WorkflowError> {
             }
             let stats = heap_owner_sequence_with_seed((seed << 8) ^ round, &data)?;
             aggregate.reserves_ok += stats.reserves_ok;
+            aggregate.reserve_refusals += stats.reserve_refusals;
             aggregate.grows_ok += stats.grows_ok;
             aggregate.shrinks_ok += stats.shrinks_ok;
             aggregate.equal_resizes_ok += stats.equal_resizes_ok;
@@ -488,6 +533,7 @@ pub fn run_regressions() -> Result<(), WorkflowError> {
     if aggregate.reserves_ok == 0
         || aggregate.grows_ok == 0
         || aggregate.shrinks_ok == 0
+        || aggregate.equal_resizes_ok == 0
         || aggregate.commits_ok == 0
         || aggregate.absorbs_ok == 0
         || aggregate.aborts_ok == 0

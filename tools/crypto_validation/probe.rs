@@ -92,7 +92,10 @@ fn check_hmac(key: &[u8], data: &[u8]) -> ([u8; 32], bool) {
 }
 
 fn check_hmac_batch(items: &[(Vec<u8>, Vec<u8>)]) -> (Vec<[u8; 32]>, usize) {
-    assert!(!items.is_empty());
+    assert!(
+        items.len() >= 2,
+        "hmac_batch requires at least two messages to exercise scratch reuse"
+    );
     let prepared: Vec<_> = items
         .iter()
         .map(|(k, d)| {
@@ -118,16 +121,18 @@ fn check_hmac_batch(items: &[(Vec<u8>, Vec<u8>)]) -> (Vec<[u8; 32]>, usize) {
         assert_eq!(fallback, *expected);
     }
 
-    // Reuse one ShaNiScratch and one SwHmacBatchScratch across a single batch session.
+    // Preallocate outputs and evaluate CPU feature expectations before entering
+    // the nonblocking unsafe batch scope so no heap allocation occurs inside it.
+    let expect_hw = expected_sha_ni();
+    let mut outputs = vec![[0u8; 32]; prepared.len()];
+    let mut used_flags = vec![false; prepared.len()];
     let mut scratch = ShaNiScratch::uninit();
     let mut sw = SwHmacBatchScratch::new();
-    let mut hw_count = 0usize;
-    // SAFETY: Hosted callback only invokes in-memory HMAC, matching the production
-    // crypto unit-test contract. No interrupt/scheduler/CR0 operations occur here.
-    let outputs: Vec<[u8; 32]> = unsafe {
+    // SAFETY: Hosted callback performs only prepared in-memory HMAC operations
+    // and bounded writes into preallocated slices (no allocation/blocking/CR0 ops).
+    unsafe {
         with_sha_ni_batch_irqs_disabled(|token| {
-            let mut results = Vec::with_capacity(prepared.len());
-            for (inner, outer, padded, expected) in &prepared {
+            for (index, (inner, outer, padded, _)) in prepared.iter().enumerate() {
                 let (digest, used) = Sha256::hmac_from_midstates_padded_with_session_sw_batch(
                     inner,
                     outer,
@@ -136,16 +141,18 @@ fn check_hmac_batch(items: &[(Vec<u8>, Vec<u8>)]) -> (Vec<[u8; 32]>, usize) {
                     &mut scratch,
                     &mut sw,
                 );
-                assert_eq!(used, expected_sha_ni());
-                assert_eq!(digest, *expected);
-                hw_count += usize::from(used);
-                results.push(digest);
+                outputs[index] = digest;
+                used_flags[index] = used;
             }
-            results
-        })
-    };
+        });
+    }
+    let hw_count: usize = used_flags.iter().map(|&u| usize::from(u)).sum();
     if hw_count > 0 {
         ShaNiScratch::scrub(&mut scratch);
+    }
+    for (index, (_, _, _, expected)) in prepared.iter().enumerate() {
+        assert_eq!(used_flags[index], expect_hw);
+        assert_eq!(outputs[index], *expected);
     }
     (outputs, hw_count)
 }
@@ -186,6 +193,7 @@ fn main() {
     let mut sha_hw_eligible_cases = 0usize;
     let mut hmac_cases = 0usize;
     let mut hmac_hw_cases = 0usize;
+    let mut batch_sessions = 0usize;
     let mut batch_hmac_cases = 0usize;
     let mut batch_hmac_hw_cases = 0usize;
 
@@ -216,6 +224,7 @@ fn main() {
                 })
                 .collect();
             let (digests, hw) = check_hmac_batch(&items);
+            batch_sessions += 1;
             batch_hmac_cases += digests.len();
             batch_hmac_hw_cases += hw;
             for digest in digests {
@@ -243,7 +252,9 @@ fn main() {
         print_digest(h.finalize());
     }
     eprintln!("SHA256 {sha_cases} {sha_hw_cases} {sha_hw_eligible_cases}");
-    eprintln!("HMAC {hmac_cases} {hmac_hw_cases} {batch_hmac_cases} {batch_hmac_hw_cases}");
+    eprintln!(
+        "HMAC {hmac_cases} {hmac_hw_cases} {batch_sessions} {batch_hmac_cases} {batch_hmac_hw_cases}"
+    );
     if std::env::var_os("NILIX_CRYPTO_BENCH").is_some() {
         for size in [0, 16, 55, 56, 64, 128, 1024, 16384] {
             let data = vec![0x5a; size];

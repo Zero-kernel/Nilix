@@ -63,8 +63,42 @@ class FuzzCoverageTests(unittest.TestCase):
                     line for line in original.splitlines() if call not in line
                 ) + "\n"
                 target_file.write_text(stripped)
-                with self.subTest(removed=call), self.assertRaises(ValueError):
+                with self.subTest(mode="removed", call=call), self.assertRaises(ValueError):
                     validate_contract(temp_root, self.contract)
+
+                line_commented = "\n".join(
+                    f"// {line}" if call in line else line
+                    for line in original.splitlines()
+                ) + "\n"
+                target_file.write_text(line_commented)
+                with self.subTest(mode="line_comment", call=call), self.assertRaises(ValueError):
+                    validate_contract(temp_root, self.contract)
+
+                block_commented = "\n".join(
+                    f"/* {line} */" if call in line else line
+                    for line in original.splitlines()
+                ) + "\n"
+                target_file.write_text(block_commented)
+                with self.subTest(mode="block_comment", call=call), self.assertRaises(ValueError):
+                    validate_contract(temp_root, self.contract)
+
+                in_string = "\n".join(
+                    f'let _ = "{line.strip()}";' if call in line else line
+                    for line in original.splitlines()
+                ) + "\n"
+                target_file.write_text(in_string)
+                with self.subTest(mode="string_literal", call=call), self.assertRaises(ValueError):
+                    validate_contract(temp_root, self.contract)
+
+        for bad_oracle in (
+            ["real:pipe_sequence", "real:pipe_sequence"],
+            {"real:pipe_sequence": True, "real:heap_owner_sequence": True},
+            [],
+        ):
+            mutated = copy.deepcopy(self.contract)
+            mutated["targets"]["fuzz_ipc_message"]["oracle"] = bad_oracle
+            with self.subTest(bad_oracle=bad_oracle), self.assertRaises(ValueError):
+                validate_contract(ROOT, mutated)
 
     def test_real_pass_required(self):
         events = [{"type": "test", "event": "ok", "name": "required"},

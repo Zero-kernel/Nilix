@@ -1,6 +1,6 @@
 #![no_main]
 
-//! cargo fuzz run fuzz_syscall_qemu --features qemu-executor -- -timeout=120
+//! cargo fuzz run fuzz_syscall_qemu --features qemu-executor -- -timeout=1200
 //! Requires `make build-syz-kcov`, QEMU, OVMF, and e2fsprogs.
 
 use libfuzzer_sys::fuzz_target;

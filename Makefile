@@ -1710,7 +1710,7 @@ kani-watch:
 	python3 tools/kani_proofs/run.py --watch --rule "$(KANI_RULE)"
 
 kani-mutations:
-	python3 tools/kani_proofs/run.py --mutations
+	python3 tools/kani_proofs/run.py --mutations --rule "$(KANI_RULE)"
 
 # List all available cargo-fuzz targets
 fuzz-list:

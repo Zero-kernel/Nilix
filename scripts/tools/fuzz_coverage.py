@@ -15,6 +15,70 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def strip_rust_comments_and_strings(source):
+    """Strip Rust comments and string/raw-string literals so disabled calls cannot match."""
+    out = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        if ch == "r" or (ch == "b" and nxt == "r"):
+            start = i + (2 if ch == "b" else 1)
+            j = start
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                hashes = j - start
+                end_seq = '"' + "#" * hashes
+                end_pos = source.find(end_seq, j + 1)
+                if end_pos == -1:
+                    break
+                out.append("\n" * source[i:end_pos + len(end_seq)].count("\n") + " ")
+                i = end_pos + len(end_seq)
+                continue
+        if ch == '"' or (ch == "b" and nxt == '"'):
+            i += 2 if ch == "b" else 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    if source[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                else:
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def validate_contract(root, contract):
     if contract.get("version") != 1:
         raise ValueError("unknown coverage contract version")
@@ -37,19 +101,26 @@ def validate_contract(root, contract):
             raise ValueError("target source mismatch")
         if entry["level"] not in {"production-component", "production-parser", "guest-e2e", "model-only"}:
             raise ValueError("unknown coverage level")
-        if entry["campaign"] and (entry["level"] == "model-only" or "MockKernelContext" in source.read_text()):
+        code_text = strip_rust_comments_and_strings(source.read_text())
+        if entry["campaign"] and (entry["level"] == "model-only" or "MockKernelContext" in code_text):
             raise ValueError("model-only target must not count as a production campaign")
         if entry["level"] == "production-component":
             raw_oracles = entry["oracle"]
-            oracles = [raw_oracles] if isinstance(raw_oracles, str) else list(raw_oracles)
-            source_text = source.read_text()
-            if not oracles or not entry["regressions"]:
+            if isinstance(raw_oracles, str):
+                oracles = [raw_oracles]
+            elif isinstance(raw_oracles, list):
+                oracles = raw_oracles
+            else:
+                raise ValueError("component target oracle must be a string or list of strings")
+            if not oracles or len(oracles) != len(set(oracles)) or not entry["regressions"]:
                 raise ValueError("component target is disconnected from its regression oracle")
             for raw_oracle in oracles:
                 if not isinstance(raw_oracle, str) or not raw_oracle.startswith("real:"):
                     raise ValueError("component target oracle must start with real:")
                 oracle = raw_oracle.removeprefix("real:")
-                if not oracle or f"stateful::{oracle}(" not in source_text:
+                if not re.fullmatch(r"[A-Za-z_]\w*", oracle):
+                    raise ValueError(f"invalid oracle identifier: {oracle!r}")
+                if not re.search(rf"\bstateful::{re.escape(oracle)}\s*\(", code_text):
                     raise ValueError("component target is disconnected from its regression oracle")
         required.update(entry["regressions"])
     if not required or any(name.startswith("mock_kernel::") for name in required):

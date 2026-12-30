@@ -31,7 +31,29 @@ BENCH_SAMPLES = 9
 BENCH_ITERATIONS = 1000
 MIN_SHA256_CASES = 486
 MIN_HMAC_SINGLE_CASES = 623
+MIN_HMAC_BATCH_SESSIONS = 2
+MIN_HMAC_BATCH_ITEMS_PER_SESSION = 12
 MIN_HMAC_BATCH_CASES = 24
+
+
+def streaming_hw_eligible(total_len, chunk):
+    """Independently compute whether Sha256::update_report_hw hits the 128B SHA-NI path."""
+    remaining = total_len
+    buf_len = 0
+    while remaining > 0:
+        part = min(remaining, chunk)
+        remaining -= part
+        if buf_len != 0:
+            take = min(64 - buf_len, part)
+            buf_len += take
+            part -= take
+            if buf_len == 64:
+                buf_len = 0
+        full_len = part & ~63
+        if full_len >= 128:
+            return True
+        buf_len += part - full_len
+    return False
 
 
 def build_cases():
@@ -67,7 +89,8 @@ def build_cases():
     ]
     for batch_idx in range(2):
         entries = []
-        for offset, (key_size, size) in enumerate(batch_specs[:12] if batch_idx == 0 else batch_specs[4:]):
+        slice_specs = batch_specs[:12] if batch_idx == 0 else batch_specs[4:]
+        for offset, (key_size, size) in enumerate(slice_specs):
             key = bytes(rng.randrange(256) for _ in range(key_size))
             data = bytes(rng.randrange(256) for _ in range(size))
             entries.append(f"{key.hex() or '-'} {data.hex() or '-'}")
@@ -85,11 +108,13 @@ def build_cases():
 
 
 def validate_corpus(meta):
-    """Enforce the independent corpus coverage contract before/during validation."""
+    """Enforce the independent corpus coverage contract (counts, pairs, and multi-message batches)."""
     sha = [m for m in meta if m["kind"] == "sha256"]
     single_hmac = [m for m in meta if m["kind"] == "hmac"]
     batch_hmac = [m for m in meta if m["kind"] == "hmac_batch"]
 
+    if len(sha) + len(single_hmac) + len(batch_hmac) != len(meta):
+        raise ValueError("unknown case kind in crypto corpus")
     if len(sha) < MIN_SHA256_CASES:
         raise ValueError(f"insufficient SHA-256 corpus: {len(sha)} < {MIN_SHA256_CASES}")
     if len(single_hmac) < MIN_HMAC_SINGLE_CASES:
@@ -101,32 +126,72 @@ def validate_corpus(meta):
             f"insufficient reused-scratch HMAC batch corpus: {len(batch_hmac)} < {MIN_HMAC_BATCH_CASES}"
         )
 
-    sha_sizes = {m["size"] for m in sha}
-    missing_sha = set(REQUIRED_SHA_BOUNDARIES) - sha_sizes
-    if missing_sha:
-        raise ValueError(f"missing required SHA-256 message boundaries: {sorted(missing_sha)}")
+    # Require every (message_boundary, chunk_size) combination for streaming SHA-256.
+    sha_pairs = {(m["size"], m["chunk"]) for m in sha}
+    missing_sha_pairs = [
+        (size, chunk)
+        for size in REQUIRED_SHA_BOUNDARIES
+        for chunk in REQUIRED_CHUNK_SIZES
+        if (size, chunk) not in sha_pairs
+    ]
+    if missing_sha_pairs:
+        raise ValueError(f"missing required SHA-256 (size, chunk) pairs: {missing_sha_pairs[:5]}")
 
-    sha_chunks = {m["chunk"] for m in sha}
-    missing_chunks = set(REQUIRED_CHUNK_SIZES) - sha_chunks
-    if missing_chunks:
-        raise ValueError(f"missing required SHA-256 chunk sizes: {sorted(missing_chunks)}")
+    # Require every (key_size, message_boundary) combination for single HMAC.
+    hmac_pairs = {(m["key_size"], m["size"]) for m in single_hmac}
+    missing_hmac_pairs = [
+        (key_size, size)
+        for key_size in REQUIRED_HMAC_KEY_SIZES
+        for size in REQUIRED_HMAC_BOUNDARIES
+        if (key_size, size) not in hmac_pairs
+    ]
+    if missing_hmac_pairs:
+        raise ValueError(f"missing required HMAC (key_size, size) pairs: {missing_hmac_pairs[:5]}")
 
-    hmac_keys = {m["key_size"] for m in single_hmac}
-    missing_keys = set(REQUIRED_HMAC_KEY_SIZES) - hmac_keys
-    if missing_keys:
-        raise ValueError(f"missing required HMAC key sizes: {sorted(missing_keys)}")
+    # Require multiple genuine multi-message batch sessions with contiguous offsets
+    # and distinct key/message classes (reject singleton batches).
+    batches = {}
+    for item in batch_hmac:
+        batches.setdefault(item["batch"], []).append(item)
+    if len(batches) < MIN_HMAC_BATCH_SESSIONS:
+        raise ValueError(
+            f"insufficient HMAC batch sessions: {len(batches)} < {MIN_HMAC_BATCH_SESSIONS}"
+        )
+    for batch_id, items in batches.items():
+        if len(items) < MIN_HMAC_BATCH_ITEMS_PER_SESSION:
+            raise ValueError(
+                f"HMAC batch session {batch_id} has too few messages ({len(items)} < {MIN_HMAC_BATCH_ITEMS_PER_SESSION})"
+            )
+        offsets = [item["offset"] for item in items]
+        if offsets != list(range(len(items))):
+            raise ValueError(f"HMAC batch session {batch_id} offsets are not contiguous 0..n-1")
+        if len({item["key_size"] for item in items}) < 2 or len({item["size"] for item in items}) < 2:
+            raise ValueError(f"HMAC batch session {batch_id} lacks distinct key/message sizes")
+    batch_sizes = {item["size"] for item in batch_hmac}
+    if not {247, 248} <= batch_sizes:
+        raise ValueError("HMAC batch sessions must cover the 247/248-byte fast-path cutoff")
 
-    hmac_sizes = {m["size"] for m in single_hmac}
-    missing_hmac = set(REQUIRED_HMAC_BOUNDARIES) - hmac_sizes
-    if missing_hmac:
-        raise ValueError(f"missing required HMAC message boundaries: {sorted(missing_hmac)}")
-
-    return len(sha), len(single_hmac), len(batch_hmac)
+    expected_sha_eligible = sum(
+        1 for m in sha if streaming_hw_eligible(m["size"], m["chunk"])
+    )
+    if expected_sha_eligible <= 0 or expected_sha_eligible > len(sha):
+        raise ValueError(f"invalid derived SHA-256 hardware eligibility: {expected_sha_eligible}")
+    return len(sha), expected_sha_eligible, len(single_hmac), len(batches), len(batch_hmac)
 
 
 def parse_and_verify(expected, meta, stdout, stderr):
     """Compare probe digests and validate SHA-256, HMAC, and timing evidence."""
-    sha_expected, hmac_expected, batch_expected = validate_corpus(meta)
+    (
+        sha_expected,
+        sha_eligible_expected,
+        hmac_expected,
+        batch_sessions_expected,
+        batch_expected,
+    ) = validate_corpus(meta)
+    if len(expected) != len(meta):
+        raise ValueError(
+            f"expected/meta cardinality mismatch: expected={len(expected)}, meta={len(meta)}"
+        )
     observed = stdout.splitlines()
     if len(observed) != len(expected):
         raise ValueError(
@@ -148,7 +213,12 @@ def parse_and_verify(expected, meta, stdout, stderr):
             if len(parts) != 4 or sha_evidence is not None:
                 raise ValueError(f"invalid SHA256 execution evidence: {line!r}")
             total, hw, eligible = map(int, parts[1:])
-            if total != sha_expected or eligible <= 0 or hw not in (0, eligible):
+            if (
+                total != sha_expected
+                or eligible != sha_eligible_expected
+                or not 0 <= hw <= eligible <= total
+                or hw not in (0, eligible)
+            ):
                 raise ValueError(f"inconsistent SHA256 execution evidence: {line!r}")
             sha_evidence = {
                 "cases": total,
@@ -157,11 +227,15 @@ def parse_and_verify(expected, meta, stdout, stderr):
             }
         elif line.startswith("HMAC "):
             parts = line.split()
-            if len(parts) != 5 or hmac_evidence is not None:
+            if len(parts) != 6 or hmac_evidence is not None:
                 raise ValueError(f"invalid HMAC execution evidence: {line!r}")
-            total, hw, batch_total, batch_hw = map(int, parts[1:])
-            if total != hmac_expected or batch_total != batch_expected:
-                raise ValueError(f"HMAC case count mismatch: {line!r}")
+            total, hw, sessions, batch_total, batch_hw = map(int, parts[1:])
+            if (
+                total != hmac_expected
+                or sessions != batch_sessions_expected
+                or batch_total != batch_expected
+            ):
+                raise ValueError(f"HMAC case/session count mismatch: {line!r}")
             if hw not in (0, total) or batch_hw not in (0, batch_total):
                 raise ValueError(f"inconsistent HMAC hardware execution: {line!r}")
             if (hw > 0) != (batch_hw > 0):
@@ -170,6 +244,7 @@ def parse_and_verify(expected, meta, stdout, stderr):
                 "cases": total,
                 "software_fallback_cases": total,
                 "hardware_batch_cases": hw,
+                "reused_scratch_batch_sessions": sessions,
                 "reused_scratch_batch_cases": batch_total,
                 "reused_scratch_hardware_cases": batch_hw,
             }
@@ -205,6 +280,14 @@ def parse_and_verify(expected, meta, stdout, stderr):
     if set(timings) != set(map(str, REQUIRED_BENCH_SIZES)):
         raise ValueError("missing timing evidence")
     return sha_evidence, hmac_evidence, timings
+
+
+def _tail(stream, limit=2000):
+    if not stream:
+        return ""
+    if isinstance(stream, bytes):
+        return stream.decode(errors="replace")[-limit:]
+    return stream[-limit:]
 
 
 def _write_json_atomic(path, payload):
@@ -246,7 +329,7 @@ def main(argv=None):
                 "scripts/tools/crypto_validation.py",
             ]
         }
-        report["rustc"] = subprocess.check_output(["rustc", "-Vv"], text=True)
+        report["rustc"] = subprocess.check_output(["rustc", "-Vv"], text=True, timeout=30)
         cpu = Path("/proc/cpuinfo")
         report["cpuinfo"] = (
             cpu.read_text().split("\n\n")[0] if cpu.exists() else platform.processor()
@@ -296,8 +379,8 @@ def main(argv=None):
             timings=timings,
         )
     except subprocess.CalledProcessError as error:
-        stderr_tail = (error.stderr or "")[-2000:]
-        stdout_tail = (error.stdout or "")[-2000:]
+        stderr_tail = _tail(error.stderr)
+        stdout_tail = _tail(error.stdout)
         report["error"] = f"subprocess failed (exit {error.returncode}): {error.cmd}"
         if stderr_tail:
             report["stderr_tail"] = stderr_tail
@@ -306,15 +389,14 @@ def main(argv=None):
             report["stdout_tail"] = stdout_tail
         raise
     except subprocess.TimeoutExpired as error:
+        stderr_tail = _tail(error.stderr)
+        stdout_tail = _tail(error.stdout)
         report["error"] = f"subprocess timed out after {error.timeout}s: {error.cmd}"
-        if error.stderr:
-            stderr_tail = (
-                error.stderr.decode(errors="replace")
-                if isinstance(error.stderr, bytes)
-                else error.stderr
-            )[-2000:]
+        if stderr_tail:
             report["stderr_tail"] = stderr_tail
             print(stderr_tail, file=sys.stderr)
+        if stdout_tail:
+            report["stdout_tail"] = stdout_tail
         raise
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"

@@ -39,11 +39,17 @@ SOURCES = [*KERNEL_SOURCES, *sorted(HERE.glob("src/**/*.rs"))]
 
 THREAD_RE = re.compile(r"^Thread (\d+): ?(.*)$")
 HARNESS_RE = re.compile(r"^Checking harness ([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)\.\.\.$")
-SUMMARY_RE = re.compile(r"^\s*\*\* (\d+) of (\d+) failed(?: \(([^)]+)\))?$")
-COVER_RE = re.compile(r"^\s*\*\* (\d+) of (\d+) cover properties satisfied$")
+SUMMARY_RE = re.compile(r"^ \*\* (\d+) of (\d+) failed(?: \(([^)]+)\))?$")
+COVER_RE = re.compile(r"^ \*\* (\d+) of (\d+) cover properties satisfied$")
 TIME_RE = re.compile(r"^Verification Time:\s+(\d+(?:\.\d+)?)s$")
+VERIF_FAILED_FOR_RE = re.compile(
+    r"^Verification failed for - ([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)$"
+)
 COMPLETE_RE = re.compile(
     r"^Complete - (\d+) successfully verified harnesses, (\d+) failures, (\d+) total\.$"
+)
+KANI_VERSION_RE = re.compile(
+    r"^(?:kani(?:\s+rust\s+verifier)?)\s+([^\s()]+)", re.IGNORECASE
 )
 INFRA_FAILURE_PATTERNS = (
     "unwinding assertion",
@@ -53,7 +59,28 @@ INFRA_FAILURE_PATTERNS = (
     "cbmc failed",
     "solver error",
     "internal error",
+    "missing definition",
+    "undefined function",
+    "ignored quantifier",
+    "unsound",
+    "reached unreachable code during symbolic execution",
 )
+DIAGNOSTIC_ERROR_PATTERNS = (
+    "cbmc failed",
+    "internal error",
+    "solver error",
+    "missing definition",
+    "undefined function",
+    "ignored quantifier",
+    "unsound",
+    "panicked at",
+    "error: ",
+    "kani has detected",
+)
+
+
+class RunnerError(RuntimeError):
+    """Controlled runner error captured into structured failure reports."""
 
 
 def evidence_files():
@@ -71,11 +98,26 @@ def evidence_files():
     return sorted(unique, key=lambda p: p.relative_to(REPO_ROOT).as_posix())
 
 
-def compute_evidence_sha256():
-    return {
-        p.relative_to(REPO_ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in evidence_files()
-    }
+def compute_evidence_sha256(overrides=None):
+    overrides = {Path(k).resolve(): v for k, v in (overrides or {}).items()}
+    hashes = {}
+    for path in evidence_files():
+        raw = overrides[path] if path in overrides else path.read_bytes()
+        hashes[path.relative_to(REPO_ROOT).as_posix()] = hashlib.sha256(raw).hexdigest()
+    return hashes
+
+
+def load_json_strict(text):
+    """Parse JSON while rejecting duplicate keys at every object nesting level."""
+    def reject_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key!r}")
+            obj[key] = value
+        return obj
+
+    return json.loads(text, object_pairs_hook=reject_duplicates)
 
 
 def harnesses(rules, only=()):
@@ -88,7 +130,12 @@ def harnesses(rules, only=()):
 
 def cover_required_harnesses(contract):
     required = set()
-    for rule_name in contract.get("cover_rules", ()):
+    cover_rules = contract.get("cover_rules", ())
+    if not isinstance(cover_rules, list):
+        raise ValueError("rules.json 'cover_rules' must be a list")
+    for rule_name in cover_rules:
+        if not isinstance(rule_name, str):
+            raise ValueError(f"invalid cover_rules entry: {rule_name!r}")
         parts = rule_name.split("::")
         if len(parts) != 2:
             raise ValueError(f"invalid cover_rules entry: {rule_name!r}")
@@ -117,6 +164,7 @@ def _parse_summary_details(detail_text, total):
     undetermined = 0
     if not detail_text:
         return unreachable, undetermined, True
+    seen_kinds = set()
     for part in detail_text.split(","):
         token = part.strip()
         match = re.fullmatch(r"(\d+) (unreachable|undetermined)", token)
@@ -124,10 +172,13 @@ def _parse_summary_details(detail_text, total):
             return 0, 0, False
         count = int(match.group(1))
         kind = match.group(2)
+        if kind in seen_kinds:
+            return 0, 0, False
+        seen_kinds.add(kind)
         if kind == "unreachable":
-            unreachable += count
+            unreachable = count
         else:
-            undetermined += count
+            undetermined = count
     if unreachable > total or undetermined > total or unreachable + undetermined > total:
         return 0, 0, False
     return unreachable, undetermined, True
@@ -140,13 +191,22 @@ def _is_infra_failure(detail):
     return any(marker in lowered for marker in INFRA_FAILURE_PATTERNS)
 
 
-def parse_session(output, cover_required=()):
+def _is_diagnostic_error_line(line):
+    lowered = line.strip().lower()
+    if not lowered:
+        return False
+    return any(marker in lowered for marker in DIAGNOSTIC_ERROR_PATTERNS)
+
+
+def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
     """Parse Kani terse output fail-closed, returning (verdicts, session_info)."""
     results, current = {}, {}
     thread = "0"
     session_errors = []
     complete = None
+    failed_for = []
     cover_required = set(cover_required)
+    allow_unsatisfied_cover = set(allow_unsatisfied_cover)
 
     for raw in output.splitlines():
         prefix = THREAD_RE.match(raw)
@@ -155,21 +215,51 @@ def parse_session(output, cover_required=()):
         else:
             line = raw
 
+        stripped = line.lstrip()
+        if complete is not None:
+            if stripped:
+                session_errors.append(f"trailing content after session completion: {line!r}")
+            continue
+
+        # Detect indented/malformed protocol markers before normal dispatch.
+        if line != stripped and (
+            stripped.startswith("Checking harness")
+            or stripped.startswith("VERIFICATION:-")
+            or stripped.startswith("Failed Checks:")
+            or stripped.startswith("Verification Time:")
+            or stripped.startswith("Complete -")
+            or stripped.startswith("Verification failed for")
+            or stripped.startswith("CBMC timed out")
+        ):
+            session_errors.append(f"malformed indented protocol line: {line!r}")
+            continue
+
         complete_match = COMPLETE_RE.match(line)
         if complete_match:
-            if complete is not None:
-                session_errors.append("duplicate session completion summary")
-            else:
-                passed, failed, total = map(int, complete_match.groups())
-                if passed + failed != total:
-                    session_errors.append("inconsistent session completion counts")
-                complete = {"passed": passed, "failed": failed, "total": total}
+            if not results and int(complete_match.group(3)) > 0:
+                session_errors.append("session completion preceded harness output")
+            passed, failed, total = map(int, complete_match.groups())
+            if passed + failed != total:
+                session_errors.append("inconsistent session completion counts")
+            complete = {"passed": passed, "failed": failed, "total": total}
             continue
-        if line.startswith("Complete - "):
+        if line.startswith("Complete -"):
             session_errors.append(f"malformed session completion line: {line!r}")
             continue
 
-        if line.startswith("Checking harness "):
+        failed_for_match = VERIF_FAILED_FOR_RE.match(line)
+        if failed_for_match:
+            norm = _normalize_kani_path(failed_for_match.group(1))
+            if norm is None:
+                session_errors.append(f"malformed failed-harness summary path: {line!r}")
+            else:
+                failed_for.append(norm)
+            continue
+        if line.startswith("Verification failed for"):
+            session_errors.append(f"malformed failed-harness summary line: {line!r}")
+            continue
+
+        if line.startswith("Checking harness"):
             started = HARNESS_RE.match(line)
             if not started:
                 session_errors.append(f"malformed harness header: {line!r}")
@@ -187,6 +277,7 @@ def parse_session(output, cover_required=()):
                 results[name] = dict(
                     terminal=None,
                     failed_checks=[],
+                    infra_failed_checks=0,
                     infra_failure=False,
                     summary=None,
                     cover=None,
@@ -194,6 +285,7 @@ def parse_session(output, cover_required=()):
                     invalid=False,
                     timeout=False,
                     seconds=None,
+                    closed=False,
                 )
             continue
 
@@ -202,17 +294,19 @@ def parse_session(output, cover_required=()):
             or line.startswith("Failed Checks:")
             or line.startswith("Verification Time:")
             or line.startswith("CBMC timed out")
-            or bool(SUMMARY_RE.match(line))
-            or bool(COVER_RE.match(line))
-            or line.lstrip().startswith("** ")
+            or stripped.startswith("**")
         )
         name = current.get(thread)
         if name is None:
-            if is_protocol_line:
-                session_errors.append(f"orphaned verification record: {line!r}")
+            if is_protocol_line or _is_diagnostic_error_line(line):
+                session_errors.append(f"orphaned verification/diagnostic record: {line!r}")
             continue
 
         row = results[name]
+        if row["closed"] and (is_protocol_line or _is_diagnostic_error_line(line)):
+            row["invalid"] = True
+            continue
+
         if line.startswith("VERIFICATION:-"):
             if not line.startswith("VERIFICATION:- ") or row["terminal"] is not None:
                 row["invalid"] = True
@@ -222,6 +316,7 @@ def parse_session(output, cover_required=()):
             detail = line.removeprefix("Failed Checks:").strip()
             if _is_infra_failure(detail):
                 row["infra_failure"] = True
+                row["infra_failed_checks"] += 1
             else:
                 row["failed_checks"].append(detail)
         elif covers := COVER_RE.match(line):
@@ -240,18 +335,19 @@ def parse_session(output, cover_required=()):
             if (
                 row["summary"] is not None
                 or not ok_detail
-                or failed_count > total
+                or failed_count + unreachable + undetermined > total
             ):
                 row["invalid"] = True
             else:
                 row["summary"] = (failed_count, total, unreachable, undetermined)
-        elif line.lstrip().startswith("** "):
+        elif stripped.startswith("**"):
+            # Any malformed/unrecognized `**...` summary line (e.g. `**0 of 1 cover...`)
             row["invalid"] = True
         elif line.startswith("CBMC timed out"):
             row["timeout"] = True
         elif line.startswith("Verification Time:"):
             time_match = TIME_RE.match(line)
-            if not time_match or row["seconds"] is not None:
+            if not time_match or row["seconds"] is not None or row["terminal"] is None:
                 row["invalid"] = True
             else:
                 value = float(time_match.group(1))
@@ -259,6 +355,9 @@ def parse_session(output, cover_required=()):
                     row["invalid"] = True
                 else:
                     row["seconds"] = round(value, 1)
+                    row["closed"] = True
+        elif _is_diagnostic_error_line(line):
+            row["infra_failure"] = True
 
     verdicts = {}
     for name, row in results.items():
@@ -272,7 +371,12 @@ def parse_session(output, cover_required=()):
                 verdict = "tool error"
             else:
                 failed_count, total, unreachable, undetermined = row["summary"]
-                if undetermined > 0 or row["infra_failure"]:
+                raw_failed_lines = len(row["failed_checks"]) + row["infra_failed_checks"]
+                if (
+                    undetermined > 0
+                    or row["infra_failure"]
+                    or raw_failed_lines != failed_count
+                ):
                     verdict = "tool error"
                 elif row["terminal"] == "SUCCESSFUL":
                     if failed_count != 0 or row["failed_checks"]:
@@ -287,18 +391,45 @@ def parse_session(output, cover_required=()):
                     else:
                         verdict = "proven"
                 elif row["terminal"] == "FAILED":
-                    if failed_count > 0 and row["failed_checks"]:
+                    cover_ok = (
+                        name not in cover_required
+                        or name in allow_unsatisfied_cover
+                        or (row["cover"] is not None and not row["empty"])
+                    )
+                    if failed_count > 0 and row["failed_checks"] and cover_ok:
                         verdict = "failed"
+                    elif failed_count > 0 and row["failed_checks"] and not cover_ok:
+                        verdict = "vacuous"
                     else:
                         verdict = "tool error"
         verdicts[name] = (verdict, row["seconds"])
 
-    return verdicts, {"complete": complete, "errors": session_errors}
+    # Reconcile `Verification failed for - ...` lines against parsed failed verdicts.
+    if failed_for:
+        if len(failed_for) != len(set(failed_for)):
+            session_errors.append("duplicate Verification failed for entries")
+        parsed_failed = {n for n, (v, _) in verdicts.items() if v == "failed"}
+        if set(failed_for) != parsed_failed:
+            session_errors.append(
+                f"failed-harness summary {sorted(failed_for)} disagrees with verdicts {sorted(parsed_failed)}"
+            )
+            for name in list(verdicts):
+                verdicts[name] = ("tool error", verdicts[name][1])
+
+    return verdicts, {
+        "complete": complete,
+        "failed_for": failed_for,
+        "errors": session_errors,
+    }
 
 
-def parse(output, cover_required=()):
-    """Require one complete terminal verdict; incomplete/duplicate output fails closed."""
-    verdicts, _ = parse_session(output, cover_required=cover_required)
+def parse(output, cover_required=(), allow_unsatisfied_cover=()):
+    """Block-level parser mapping each harness to (verdict, seconds); fails closed."""
+    verdicts, _ = parse_session(
+        output,
+        cover_required=cover_required,
+        allow_unsatisfied_cover=allow_unsatisfied_cover,
+    )
     return verdicts
 
 
@@ -313,7 +444,7 @@ def filters(contract, names):
         for rule, cases in group.items():
             full = harnesses({module: {rule: cases}})
             if len(full) > 1 and set(full) & set(contract["slow"]):
-                sys.exit(f"{module}::{rule}: make the slow case a rule of its own")
+                raise RunnerError(f"{module}::{rule}: make the slow case a rule of its own")
             if set(full) <= set(names):
                 wanted.append(f"{module}::{rule}" + ("::" if cases else ""))
             else:
@@ -326,23 +457,50 @@ def _canonical_kernel_files():
 
 
 def validate_contract(contract, check_mutation_sources=True):
-    """Validate rules, slow list, cover rules, and mutation uniqueness/targets."""
+    """Validate contract schema, rules, slow list, cover rules, and mutations."""
+    if not isinstance(contract, dict):
+        raise ValueError("rules.json root must be a JSON object")
+    for required_key, expected_type in (
+        ("kani", str),
+        ("rules", dict),
+        ("slow", list),
+        ("mutations", list),
+    ):
+        if required_key not in contract or not isinstance(contract[required_key], expected_type):
+            raise ValueError(f"rules.json missing valid {required_key!r}")
+    for module, group in contract["rules"].items():
+        if not isinstance(module, str) or not isinstance(group, dict):
+            raise ValueError(f"invalid rules module entry: {module!r}")
+        for rule, cases in group.items():
+            if not isinstance(rule, str) or not isinstance(cases, list) or not all(
+                isinstance(c, str) and c for c in cases
+            ):
+                raise ValueError(f"invalid rule cases for {module}::{rule}")
+
     all_names = harnesses(contract["rules"])
     if len(all_names) != len(set(all_names)):
         raise ValueError("rules.json contains duplicate harness declarations")
     declared = set(all_names)
-    unknown_slow = set(contract.get("slow", ())) - declared
+    unknown_slow = set(contract["slow"]) - declared
     if unknown_slow:
         raise ValueError(f"rules.json lists unknown slow cases: {sorted(unknown_slow)}")
     cover_required_harnesses(contract)
 
     seen_bugs = set()
     kernel_files = _canonical_kernel_files()
-    for index, bug in enumerate(contract.get("mutations", ())):
+    for index, bug in enumerate(contract["mutations"]):
+        if not isinstance(bug, dict):
+            raise ValueError(f"mutation {index} must be an object")
         for field in ("bug", "file", "from", "to", "caught_by"):
             value = bug.get(field)
             if not isinstance(value, str) or not value:
                 raise ValueError(f"mutation {index} missing non-empty {field!r}")
+        if "allow_unsatisfied_cover" in bug and not isinstance(
+            bug["allow_unsatisfied_cover"], bool
+        ):
+            raise ValueError(
+                f"mutation {bug['bug']!r} allow_unsatisfied_cover must be a boolean"
+            )
         if bug["bug"] in seen_bugs:
             raise ValueError(f"duplicate mutation description: {bug['bug']!r}")
         seen_bugs.add(bug["bug"])
@@ -366,11 +524,32 @@ def validate_contract(contract, check_mutation_sources=True):
                 )
 
 
+def check_cargo_lock():
+    """Verify Cargo.lock consistency without passing unsupported flags to cargo kani."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KANI_MUTATION_")}
+    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
+    proc = subprocess.run(
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"],
+        cwd=HERE,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise RunnerError(
+            f"cargo metadata --locked failed (exit {proc.returncode}): "
+            f"{(proc.stderr or proc.stdout).strip()[-500:]}"
+        )
+
+
 def kani(wanted, args, target, extra_env=None, exact=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KANI_MUTATION_")}
     env.update(extra_env or {})
+    # Kani 0.68.0 does not accept `--locked`; lockfile consistency is checked
+    # separately via `cargo metadata --locked` and pre/post Cargo.lock hashing.
     command = [
-        "cargo", "kani", "--locked", "--target-dir", str(target),
+        "cargo", "kani", "--target-dir", str(target),
         "-Z", "unstable-options", "--harness-timeout", f"{args.timeout}s",
         "--output-format", "terse",
     ]
@@ -396,33 +575,41 @@ def kani(wanted, args, target, extra_env=None, exact=False):
     return done.returncode, done.stdout
 
 
-def prove(contract, args, exact_names=None, target_dir=None):
+def prove(contract, args, exact_names=None, target_dir=None, meta_out=None):
     all_names = harnesses(contract["rules"])
     declared = set(all_names)
     unknown = set(contract.get("slow", ())) - declared
     if unknown:
-        sys.exit(f"rules.json lists unknown slow cases: {sorted(unknown)}")
+        raise RunnerError(f"rules.json lists unknown slow cases: {sorted(unknown)}")
     cover_required = cover_required_harnesses(contract)
+    skipped_slow = []
 
     if exact_names is not None:
         names = list(dict.fromkeys(exact_names))
         missing_decl = [n for n in names if n not in declared]
         if missing_decl:
-            raise ValueError(f"unknown exact harness targets: {missing_decl}")
+            raise RunnerError(f"unknown exact harness targets: {missing_decl}")
         wanted = names
         use_exact = True
     else:
-        for text in getattr(args, "rule", ()):
-            if not harnesses(contract["rules"], [text]):
-                sys.exit(f"no rule matches {text!r}")
-        names = harnesses(contract["rules"], getattr(args, "rule", ()))
+        rule_filters = list(getattr(args, "rule", ()))
+        slow_set = set(contract.get("slow", ()))
+        for text in rule_filters:
+            matched = harnesses(contract["rules"], [text])
+            if not matched:
+                raise RunnerError(f"no rule matches {text!r}")
+            if not getattr(args, "slow", False) and all(m in slow_set for m in matched):
+                raise RunnerError(
+                    f"rule filter {text!r} matches only slow case(s) {matched}; pass --slow"
+                )
+        names = harnesses(contract["rules"], rule_filters)
         if not getattr(args, "slow", False):
-            skipped = [name for name in names if name in contract.get("slow", ())]
-            names = [name for name in names if name not in skipped]
-            for name in skipped:
+            skipped_slow = [name for name in names if name in slow_set]
+            names = [name for name in names if name not in skipped_slow]
+            for name in skipped_slow:
                 print(f"{'skipped':>10}       -  {name} (slow; use --slow)")
         if not names:
-            sys.exit(f"no rule matches {getattr(args, 'rule', [])!r}")
+            raise RunnerError(f"no rule matches {rule_filters!r}")
         wanted = filters(contract, names)
         use_exact = False
 
@@ -437,21 +624,102 @@ def prove(contract, args, exact_names=None, target_dir=None):
         label = "unlisted" if name not in declared else "unexpected"
         print(f"{label:>10}       -  {name}")
 
+    expected_complete = {"passed": len(names), "failed": 0, "total": len(names)}
     complete = session["complete"]
-    complete_ok = (
-        complete is not None
-        and complete["passed"] == len(names)
-        and complete["failed"] == 0
-        and complete["total"] == len(names)
-    )
+    complete_ok = complete == expected_complete
+    errors = list(session["errors"])
+    if code != 0:
+        errors.append(f"cargo kani exited with code {code}")
+    if not complete_ok:
+        errors.append(
+            f"session completion mismatch: expected {expected_complete}, got {complete}"
+        )
+    if unexpected:
+        errors.append(f"unexpected harness records: {unexpected}")
+
     bad = [n for n in names if results.get(n, ("missing",))[0] != "proven"] + unexpected
-    ok = not bad and not session["errors"] and complete_ok and code == 0
+    ok = not bad and not errors
     if not ok:
         print(output[-6000:], file=sys.stderr)
     report_results = {n: results.get(n, ("missing", None)) for n in names}
     for name in unexpected:
         report_results[name] = ("unexpected", results[name][1])
+    if meta_out is not None:
+        meta_out.update(
+            selected_count=len(names),
+            executed_count=sum(1 for n in names if n in results),
+            exit_code=code,
+            expected_complete=expected_complete,
+            actual_complete=complete,
+            skipped_slow=skipped_slow,
+            errors=errors,
+        )
     return ok, report_results
+
+
+def _strip_rust_comments_and_strings(source):
+    """Strip Rust comments and string/raw-string literals while preserving newlines."""
+    out = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        # Raw strings r"...", r#"..."#, br#"..."#
+        if ch == "r" or (ch == "b" and nxt == "r"):
+            start = i + (2 if ch == "b" else 1)
+            j = start
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                hashes = j - start
+                end_seq = '"' + "#" * hashes
+                end_pos = source.find(end_seq, j + 1)
+                if end_pos == -1:
+                    break
+                out.append("\n" * source[i:end_pos + len(end_seq)].count("\n") + " ")
+                i = end_pos + len(end_seq)
+                continue
+        if ch == '"' or (ch == "b" and nxt == '"'):
+            i += 2 if ch == "b" else 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    if source[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                else:
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _scan_braced_body(source, open_brace_end):
@@ -469,29 +737,61 @@ def _scan_braced_body(source, open_brace_end):
 
 def _extract_proof_rules(source):
     """Extract proof functions and proof-bearing submodules from a proofs.rs file."""
-    plain = set(
-        re.findall(
-            r"^#\[kani::proof\]\n(?:#\[[^\n]*\n)*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
-            source,
-            re.M,
-        )
-    )
-    split = set(re.findall(r"^prove_for_\w+!\(\s*(\w+)", source, re.M))
-    proof_macros = set()
-    for match in re.finditer(r"^\s*macro_rules!\s+(\w+)\s*\{", source, re.M):
-        body = _scan_braced_body(source, match.end())
+    cleaned = _strip_rust_comments_and_strings(source)
+
+    # First locate macro_rules! definitions so we do not confuse macro templates
+    # with top-level proof functions, while capturing proof-generating macros.
+    proof_macros = {}
+    macro_spans = []
+    for match in re.finditer(r"\bmacro_rules!\s+(\w+)\s*\{", cleaned):
+        body = _scan_braced_body(cleaned, match.end())
+        macro_spans.append((match.start(), match.end() + len(body)))
         if "#[kani::proof]" in body:
-            proof_macros.add(match.group(1))
-    # Only count `mod <name> { ... }` blocks that actually declare Kani proofs.
-    for match in re.finditer(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{", source, re.M):
+            literal_fns = re.findall(
+                r"#\[kani::proof\](?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
+                body,
+            )
+            proof_macros[match.group(1)] = [
+                fn for fn in literal_fns if not fn.startswith("$")
+            ]
+
+    def _in_span(pos, spans):
+        return any(s <= pos < e for s, e in spans)
+
+    # Find mod blocks and classify those that contain proofs or proof macros.
+    split = set(re.findall(r"\bprove_for_\w+!\(\s*(\w+)", cleaned))
+    mod_spans = []
+    for match in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{", cleaned):
+        if _in_span(match.start(), macro_spans):
+            continue
         name = match.group(1)
-        body = _scan_braced_body(source, match.end())
+        body = _scan_braced_body(cleaned, match.end())
+        mod_spans.append((match.start(), match.end() + len(body)))
         if (
             "#[kani::proof]" in body
             or re.search(r"\bprove_\w+!", body)
             or any(re.search(rf"\b{re.escape(macro)}!", body) for macro in proof_macros)
         ):
             split.add(name)
+
+    # Top-level #[kani::proof] functions (outside macro_rules! and mod blocks),
+    # allowing comments, blank lines, extra attributes, or single-line formatting.
+    plain = set()
+    for match in re.finditer(
+        r"#\[kani::proof\](?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
+        cleaned,
+    ):
+        if not _in_span(match.start(), macro_spans) and not _in_span(match.start(), mod_spans):
+            plain.add(match.group(1))
+
+    # Top-level invocations of zero-arg / literal-fn proof-generating macros.
+    for macro, literal_fns in proof_macros.items():
+        if not literal_fns:
+            continue
+        for match in re.finditer(rf"\b{re.escape(macro)}!\s*[\(\{{\[]", cleaned):
+            if not _in_span(match.start(), macro_spans) and not _in_span(match.start(), mod_spans):
+                plain.update(literal_fns)
+
     return plain | split
 
 
@@ -514,7 +814,6 @@ def undeclared(contract, src_root=None):
 
 
 def mutate(contract, args):
-    # Validate mutation metadata (uniqueness, declared targets, canonical files) up front.
     try:
         validate_contract(contract, check_mutation_sources=False)
     except ValueError as error:
@@ -556,20 +855,26 @@ def mutate(contract, args):
             "errors": [msg],
         }
 
+    cover_required = cover_required_harnesses(contract)
     # Exact deduplicated baseline: never widen via substring matching.
     baseline_names = list(dict.fromkeys(bug["caught_by"] for _, bug in chosen))
     baseline_args = argparse.Namespace(**vars(args))
     baseline_args.rule = []
     baseline_args.slow = True
+    baseline_meta = {}
     baseline_ok, baseline = prove(
         contract,
         baseline_args,
         exact_names=baseline_names,
         target_dir=args.target_dir / "mutations-baseline",
+        meta_out=baseline_meta,
     )
     baseline_record = {
         "status": "passed" if baseline_ok else "failed",
         "selected_harnesses": len(baseline_names),
+        "executed_harnesses": baseline_meta.get("executed_count", len(baseline)),
+        "exit_code": baseline_meta.get("exit_code"),
+        "errors": baseline_meta.get("errors", []),
         "results": baseline,
     }
     if not baseline_ok:
@@ -578,28 +883,34 @@ def mutate(contract, args):
             "executed_mutations": 0,
             "baseline": baseline_record,
             "mutations": {},
-            "errors": ["baseline positive control failed"],
+            "errors": ["baseline positive control failed", *baseline_record["errors"]],
         }
 
     def one(item):
         index, bug = item
         env = {f"KANI_MUTATION_{k.upper()}": bug[k] for k in ("file", "from", "to")}
-        code, output = kani(
-            [bug["caught_by"]],
-            args,
-            args.target_dir / f"mutation-{index}",
-            env,
-            exact=True,
+        try:
+            code, output = kani(
+                [bug["caught_by"]],
+                args,
+                args.target_dir / f"mutation-{index}",
+                env,
+                exact=True,
+            )
+        except Exception as error:
+            return bug["bug"], "missed (worker error)", f"{bug['bug']}: {type(error).__name__}: {error}"
+
+        allow_unsat = (
+            {bug["caught_by"]} if bug.get("allow_unsatisfied_cover", False) else ()
         )
-        parsed, session = parse_session(output)
+        parsed, session = parse_session(
+            output,
+            cover_required=cover_required,
+            allow_unsatisfied_cover=allow_unsat,
+        )
         verdict = parsed.get(bug["caught_by"], ("missing",))[0]
         complete = session["complete"]
-        complete_ok = (
-            complete is not None
-            and complete["passed"] == 0
-            and complete["failed"] == 1
-            and complete["total"] == 1
-        )
+        complete_ok = complete == {"passed": 0, "failed": 1, "total": 1}
         if (
             code != 1
             or set(parsed) != {bug["caught_by"]}
@@ -607,17 +918,21 @@ def mutate(contract, args):
             or not complete_ok
         ):
             verdict = "tool error"
-        # "failed" means a valid property counterexample, never an unwind/tool error.
         if verdict != "failed":
             print(output[-3000:], file=sys.stderr)
-        return bug["bug"], "caught" if verdict == "failed" else f"missed ({verdict})"
+        return bug["bug"], ("caught" if verdict == "failed" else f"missed ({verdict})"), None
 
     with ThreadPoolExecutor(args.jobs) as pool:
-        pairs = list(pool.map(one, chosen))
-    results = dict(pairs)
+        outcomes = list(pool.map(one, chosen))
+
+    results = {}
+    errors = []
+    for bug_name, status_label, worker_err in outcomes:
+        results[bug_name] = status_label
+        if worker_err:
+            errors.append(worker_err)
     for bug, verdict in results.items():
         print(f"{verdict:>10}  {bug}")
-    errors = []
     if len(results) != len(chosen):
         errors.append("mutation result count mismatch")
     ok = (
@@ -627,7 +942,7 @@ def mutate(contract, args):
     )
     return ok, {
         "selected_mutations": len(chosen),
-        "executed_mutations": len(pairs),
+        "executed_mutations": sum(1 for _, _, err in outcomes if err is None),
         "baseline": baseline_record,
         "mutations": results,
         "errors": errors,
@@ -644,9 +959,11 @@ def _target_lock(target_dir):
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         yield
     finally:
-        if fcntl is not None:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
 
 
 def _write_json_atomic(path, payload):
@@ -672,6 +989,14 @@ def _positive_int(value):
     return parsed
 
 
+def _parse_kani_version(output):
+    for line in output.splitlines():
+        match = KANI_VERSION_RE.match(line.strip())
+        if match:
+            return match.group(1)
+    return None
+
+
 def _check_kani_version(required_version):
     proc = subprocess.run(
         ["cargo", "kani", "--version"],
@@ -681,12 +1006,23 @@ def _check_kani_version(required_version):
         env={"RUSTUP_TOOLCHAIN": "stable", **os.environ},
     )
     observed = proc.stdout.strip()
-    if proc.returncode != 0 or not re.search(rf"\b{re.escape(required_version)}\b", observed):
-        sys.exit(
+    parsed = _parse_kani_version(observed)
+    if proc.returncode != 0 or parsed != required_version:
+        raise RunnerError(
             f"Kani {required_version} is required (see README.md); "
-            f"found: {observed or 'none'} (exit {proc.returncode})"
+            f"found: {observed or 'none'} (parsed={parsed!r}, exit={proc.returncode})"
         )
     return observed
+
+
+def _load_locked_contract():
+    """Read rules.json bytes once, hash against that snapshot, and parse strictly."""
+    rules_path = (HERE / "rules.json").resolve()
+    rules_bytes = rules_path.read_bytes()
+    hashes = compute_evidence_sha256(overrides={rules_path: rules_bytes})
+    contract = load_json_strict(rules_bytes.decode("utf-8"))
+    validate_contract(contract, check_mutation_sources=True)
+    return contract, hashes
 
 
 def main(argv=None):
@@ -712,14 +1048,9 @@ def main(argv=None):
     args.rule = [text for text in raw_rules if text]
     args.target_dir = args.target_dir.resolve()
 
-    contract = json.loads((HERE / "rules.json").read_text())
-    kani_version = _check_kani_version(contract["kani"])
-    validate_contract(contract, check_mutation_sources=True)
-    drift = undeclared(contract)
-    if drift:
-        sys.exit(f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}")
-
     if args.watch:
+        runner_path = Path(__file__).resolve()
+        initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
         seen = None
         while True:
             watched = evidence_files()
@@ -727,49 +1058,93 @@ def main(argv=None):
             if now != seen:
                 seen = now
                 print(f"\n{time.strftime('%H:%M:%S')} checking", flush=True)
-                contract = json.loads((HERE / "rules.json").read_text())
-                validate_contract(contract, check_mutation_sources=True)
-                prove(contract, args)
+                if hashlib.sha256(runner_path.read_bytes()).hexdigest() != initial_runner_hash:
+                    print("run.py changed on disk; restart --watch to use the updated runner", file=sys.stderr)
+                    return 1
+                try:
+                    with _target_lock(args.target_dir):
+                        contract, _ = _load_locked_contract()
+                        _check_kani_version(contract["kani"])
+                        check_cargo_lock()
+                        drift = undeclared(contract)
+                        if drift:
+                            raise RunnerError(
+                                f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}"
+                            )
+                        prove(contract, args)
+                except Exception as error:
+                    print(f"Kani watch error: {error}", file=sys.stderr)
             time.sleep(1)
 
     report = {
         "status": "failed",
         "mode": "mutations" if args.mutations else "proofs",
-        "kani_version": kani_version,
+        "kani_version": None,
         "solver": args.solver,
         "timeout_seconds": args.timeout,
-        "slow": bool(args.slow),
+        "requested_slow": bool(args.slow),
+        "effective_slow": True if args.mutations else bool(args.slow),
+        "requested_rules": list(args.rule),
+        "skipped_slow": [],
         "selected_count": 0,
         "executed_count": 0,
+        "exit_code": None,
+        "expected_complete": None,
+        "actual_complete": None,
         "evidence_sha256": {},
         "errors": [],
-        "results": {},
+        "results": (
+            {
+                "selected_mutations": 0,
+                "executed_mutations": 0,
+                "baseline": None,
+                "mutations": {},
+                "errors": [],
+            }
+            if args.mutations
+            else {}
+        ),
     }
     ok = False
     began = time.monotonic()
     try:
         with _target_lock(args.target_dir):
-            pre_hashes = compute_evidence_sha256()
+            contract, pre_hashes = _load_locked_contract()
             report["evidence_sha256"] = pre_hashes
-            ok, results = (mutate if args.mutations else prove)(contract, args)
-            report["results"] = results
+            report["kani_version"] = _check_kani_version(contract["kani"])
+            check_cargo_lock()
+            drift = undeclared(contract)
+            if drift:
+                raise RunnerError(
+                    f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}"
+                )
             if args.mutations:
+                ok, results = mutate(contract, args)
+                report["results"] = results
                 report["selected_count"] = results.get("selected_mutations", 0)
                 report["executed_count"] = results.get("executed_mutations", 0)
                 report["errors"].extend(results.get("errors", []))
             else:
-                report["selected_count"] = len(results)
-                report["executed_count"] = sum(
-                    1 for verdict, _ in results.values() if verdict != "missing"
-                )
+                prove_meta = {}
+                ok, results = prove(contract, args, meta_out=prove_meta)
+                report["results"] = results
+                report["selected_count"] = prove_meta.get("selected_count", 0)
+                report["executed_count"] = prove_meta.get("executed_count", 0)
+                report["exit_code"] = prove_meta.get("exit_code")
+                report["expected_complete"] = prove_meta.get("expected_complete")
+                report["actual_complete"] = prove_meta.get("actual_complete")
+                report["skipped_slow"] = prove_meta.get("skipped_slow", [])
+                report["errors"].extend(prove_meta.get("errors", []))
             post_hashes = compute_evidence_sha256()
             if post_hashes != pre_hashes:
                 ok = False
                 report["errors"].append("evidence inputs changed during verification")
-            if ok:
-                report["status"] = "passed"
+        # Mark passed ONLY after releasing _target_lock cleanly.
+        if ok:
+            report["status"] = "passed"
     except Exception as error:
         ok = False
+        report["status"] = "failed"
         report["errors"].append(f"{type(error).__name__}: {error}")
         print(f"Kani runner error: {error}", file=sys.stderr)
     finally:

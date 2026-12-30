@@ -272,8 +272,10 @@ PY
         check kcov-host -- cargo test --locked --manifest-path kernel/coverage/Cargo.toml --features kcov
         check_guest kcov-guest -- env KERNEL_TEST_TIMEOUT=900 KCOV_KEEP_LOGS=1 make test-kcov
         gate executor-build -- make build-fuzz-qemu-deps
-        check_guest executor-guest -- python3 scripts/gates/qemu/qemu_fuzz_smoke.py --kernel esp-syz/kernel.elf \
-            --artifacts "$out/executor-evidence"
+        # Four sequential guests already carry a 3600s outer deadline; run without
+        # automatic full-suite retry so kcov (with retry) + executor fit inside the 105m CI job.
+        check executor-guest -- python3 scripts/gates/qemu/qemu_fuzz_smoke.py --kernel esp-syz/kernel.elf \
+            --timeout 3600 --artifacts "$out/executor-evidence"
         ;;
     extended)
         # Every extended gate in series, for local use. The workflow runs the

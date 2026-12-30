@@ -85,12 +85,16 @@ def linux_reference():
     PIDs differ between kernels; compare stability/success, not numeric identity.
     uname field contents and general syscall behavior are outside this contract.
     """
-    if os.uname().sysname != "Linux":
+    uname = os.uname()
+    if uname.sysname != "Linux" or not uname.release:
         raise RuntimeError("syscall reference requires a Linux host")
     first, second = os.getpid(), os.getpid()
     if first <= 0 or first != second:
         raise RuntimeError("Linux getpid reference failed")
-    os.sched_yield()  # raises on failure
+    # Run uname in the same position as the guest sequence and verify non-empty release.
+    uname_check = os.uname()
+    if uname_check.sysname != "Linux" or not uname_check.release:
+        raise RuntimeError("Linux uname reference failed")
     # libc getcwd wraps the host syscall; record ERANGE and returned byte length.
     # Host and guest CWD differ, so validate exact host CWD length on Linux and
     # retain raw lengths alongside the normalized recovery contract.
@@ -105,6 +109,7 @@ def linux_reference():
         result = libc.getcwd(buf, capacity)
         values.append(len(buf.value) + 1 if result else -ctypes.get_errno())
     recovery = normalize_getcwd(values, expected_len=expected_host_len)
+    os.sched_yield()  # raises on failure
     return {
         "getpid": [1, 1],
         "uname": [0],
@@ -133,25 +138,43 @@ EXPECTED_SEEDS = (
 )
 
 
-def parse_adapter_markers(output):
-    smoke_lines = re.findall(r"^QEMU-FUZZ-SMOKE\b.*$", output, re.M)
-    if len(smoke_lines) != 1 or smoke_lines[0] != f"QEMU-FUZZ-SMOKE PASS seeds={len(EXPECTED_SEEDS)}":
-        raise RuntimeError("missing, malformed, or conflicting adapter completion")
+MAX_KCOV_SLOTS = 4096 * 8  # 4 KiB KCOV bitmap = 32,768 distinct slot bits
 
-    marker_lines = re.findall(r"^QEMU-FUZZ-(?:SEED|WORKFLOW|ZERO-SMOKE)\b.*$", output, re.M)
+
+def parse_adapter_markers(output):
+    # Scan every reserved QEMU-FUZZ-* line so truncated/unknown markers cannot slip by.
+    reserved = list(re.finditer(r"^QEMU-FUZZ-\S*.*$", output, re.M))
+    smoke_matches = []
     parsed = {}
-    for line in marker_lines:
-        match = re.fullmatch(
+    last_marker_end = -1
+    for match in reserved:
+        line = match.group(0)
+        if line.startswith("QEMU-FUZZ-SMOKE"):
+            if line != f"QEMU-FUZZ-SMOKE PASS seeds={len(EXPECTED_SEEDS)}":
+                raise RuntimeError(f"malformed or conflicting adapter completion: {line}")
+            smoke_matches.append(match)
+            continue
+        parsed_match = re.fullmatch(
             r"QEMU-FUZZ-(SEED|WORKFLOW|ZERO-SMOKE) PASS name=([A-Za-z0-9_]+) occupied=([0-9]+)",
             line,
         )
-        if not match:
-            raise RuntimeError(f"malformed adapter coverage marker: {line}")
-        kind, name, occupied_text = match.groups()
+        if not parsed_match:
+            raise RuntimeError(f"malformed or unknown adapter marker: {line}")
+        kind, name, occupied_text = parsed_match.groups()
         occupied = int(occupied_text)
+        if occupied > MAX_KCOV_SLOTS:
+            raise RuntimeError(
+                f"adapter occupancy {occupied} exceeds KCOV bitmap capacity {MAX_KCOV_SLOTS} for {name}"
+            )
         if name in parsed:
             raise RuntimeError(f"duplicate adapter coverage marker for {name}")
         parsed[name] = (kind, occupied)
+        last_marker_end = match.end()
+
+    if len(smoke_matches) != 1:
+        raise RuntimeError("missing or duplicate adapter completion")
+    if smoke_matches[0].start() < last_marker_end:
+        raise RuntimeError("adapter completion preceded seed coverage markers")
 
     expected_map = dict(EXPECTED_SEEDS)
     if set(parsed) != set(expected_map):
@@ -182,15 +205,26 @@ def check_guest_evidence(artifact_root, output, reference=None):
         run = Path(run_path)
         name, expected_kind = EXPECTED_SEEDS[index]
         serial = (run / "serial.log").read_text(errors="replace")
-        begins = re.findall(r"^NILIX_SYZ_V2_BEGIN (seq=\w+ run=\w+ program=\w+)\r?$", serial, re.M)
+        begin_matches = list(re.finditer(
+            r"^NILIX_SYZ_V2_BEGIN (seq=\w+ run=\w+ program=\w+)\r?\n",
+            serial,
+            re.M,
+        ))
         pass_matches = list(re.finditer(
             r"^NILIX_SYZ_V2_PASS (seq=\w+ run=\w+ program=\w+) slots=([0-9]+) tag=[0-9a-f]{64}\r?\n",
             serial,
             re.M,
         ))
-        passes = [match.groups() for match in pass_matches]
-        if len(begins) != 1 or len(passes) != 1 or passes[0][0] != begins[0]:
-            raise RuntimeError(f"missing/mismatched guest completion: {run}")
+        if (
+            serial.count("NILIX_SYZ_V2_BEGIN") != 1
+            or serial.count("NILIX_SYZ_V2_PASS") != 1
+            or len(begin_matches) != 1
+            or len(pass_matches) != 1
+            or pass_matches[0].group(1) != begin_matches[0].group(1)
+        ):
+            raise RuntimeError(f"missing/mismatched/truncated guest completion: {run}")
+        if pass_matches[0].start() < begin_matches[0].end():
+            raise RuntimeError(f"guest PASS preceded BEGIN: {run}")
         clean_ci_exits = list(re.finditer(
             r"^CI-EXIT pid=1 code=0 stage=teardown-complete\r?\n",
             serial,
@@ -201,8 +235,13 @@ def check_guest_evidence(artifact_root, output, reference=None):
         if clean_ci_exits[0].start() < pass_matches[0].end():
             raise RuntimeError(f"PID 1 CI-EXIT teardown preceded PASS: {run}")
         receipt = json.loads((run / "authenticated-returns.json").read_text())
-        identity = f"seq={receipt.get('sequence')} run={receipt.get('run')} program={receipt.get('program')}"
-        if identity != begins[0]:
+        if not isinstance(receipt, dict):
+            raise RuntimeError(f"semantic receipt must be a JSON object: {run}")
+        for field in ("sequence", "run", "program"):
+            if not isinstance(receipt.get(field), str) or not receipt[field]:
+                raise RuntimeError(f"semantic receipt missing valid {field}: {run}")
+        identity = f"seq={receipt['sequence']} run={receipt['run']} program={receipt['program']}"
+        if identity != begin_matches[0].group(1):
             raise RuntimeError(f"semantic receipt identity mismatch: {run}")
         values = receipt.get("returns")
         if not isinstance(values, list) or any(type(v) is not int for v in values):
@@ -220,7 +259,11 @@ def check_guest_evidence(artifact_root, output, reference=None):
             normalized = values
         if normalized != reference[name]:
             raise RuntimeError(f"Nilix/Linux semantic mismatch: {name}")
-        serial_slots = int(passes[0][1])
+        serial_slots = int(pass_matches[0].group(2))
+        if serial_slots > MAX_KCOV_SLOTS:
+            raise RuntimeError(
+                f"{name} serial slots={serial_slots} exceeds KCOV bitmap capacity {MAX_KCOV_SLOTS}"
+            )
         expected_slots = adapter_occupancy[name]
         if serial_slots != expected_slots:
             raise RuntimeError(
@@ -240,7 +283,42 @@ def check_guest_evidence(artifact_root, output, reference=None):
             raise RuntimeError(f"guest disk changed during or after extraction: {run}")
 
 
-def run_adapter(command, cwd, env, log_path, timeout_seconds):
+def _pgrp_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_process_group(proc, grace_seconds=5.0):
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not _pgrp_alive(pgid):
+            break
+        time.sleep(0.05)
+    if _pgrp_alive(pgid) or proc.poll() is None:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        kill_deadline = time.monotonic() + 5.0
+        while time.monotonic() < kill_deadline and _pgrp_alive(pgid):
+            time.sleep(0.05)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0):
     with log_path.open("w") as log:
         proc = subprocess.Popen(
             command,
@@ -253,18 +331,7 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds):
         try:
             return proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait()
+            _terminate_process_group(proc, grace_seconds=grace_seconds)
             raise RuntimeError(f"adapter timed out after {timeout_seconds}s")
 
 

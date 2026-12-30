@@ -165,36 +165,53 @@ mutation reveals that.
 
 ## Evidence controls
 
-The runner parses Kani terse output fail-closed: every harness must emit a valid
-`module::proofs::...` header, a complete ordinary property summary (`** X of Y
-failed`, rejecting zero-check, wholly unreachable, and undetermined summaries),
-a single terminal `VERIFICATION:-` status, a finite non-negative `Verification
-Time`, and a matching session `Complete - ...` summary. Rules listed in
+The runner acquires an advisory lock on `--target-dir`, reads `rules.json` once
+with duplicate-key rejection, hashes the exact contract bytes alongside all
+evidence inputs, verifies the exact pinned Kani version token and
+`cargo metadata --locked`, and checks `undeclared()` static source drift before
+running `cargo kani` (whose 0.68.0 CLI does not accept `--locked` directly).
+`parse_session()` parses Kani terse output fail-closed: every harness must emit
+a valid `module::proofs::...` header, a complete ordinary property summary
+(` ** X of Y failed`, requiring `failed + unreachable + undetermined <= total`,
+rejecting duplicate detail categories, zero-check, wholly unreachable, and
+undetermined summaries, and reconciling `Failed Checks:` line counts against
+`failed`), a single terminal `VERIFICATION:-` status followed by a finite
+non-negative `Verification Time`, and an end-of-session `Complete - ...`
+summary matching expected counts and any `Verification failed for - ...`
+records. Indented/malformed protocol markers, trailing content after session
+completion, duplicate records, unexpected harnesses (even if declared),
+timeouts, and separate diagnostic errors (`CBMC failed`, `internal error`,
+`solver error`, `missing definition`, `undefined function`, `ignored
+quantifier`, `unsound`) fail closed as `tool error`. Rules listed in
 `cover_rules` in `rules.json` (currently the four eBPF helper/map rules with
-explicit `kani::cover!` witnesses) also require a satisfied cover summary;
-capability and seccomp harnesses rely on ordinary property checks rather than
-blanket cover properties. Duplicate records, orphaned or malformed protocol
-lines, unexpected harnesses (even if declared), timeouts, and truncated outputs
-all fail closed.
+explicit `kani::cover!` witnesses) require satisfied cover summaries in both
+proof and mutation runs (unless a mutation explicitly sets
+`allow_unsatisfied_cover: true`); capability and seccomp harnesses rely on
+ordinary property checks rather than blanket cover properties.
 
 Mutation mode validates mutation metadata (unique `bug` names, declared
 `caught_by` targets, canonical production source paths, unequal replacements,
-and single-site `build.rs` application), first proves the exact deduplicated
-baseline harness set (`--exact`, including slow cases when targeted) in
-`mutations-baseline`, and then runs each mutation individually. A planted bug
-counts as `caught` only with exit code `1`, exact harness equality, a matching
-`Complete - 0 ... 1 failures, 1 total.` summary, and a genuine property
-counterexample (unwinding assertions, unsupported Kani constructs, empty `Failed
-Checks:`, and solver/CBMC errors are rejected as `tool error`).
-`scripts/tests/kani_runner_test.py` tests this parser, contract validation, and
-control flow; in CI, the `tools` job (selected on kernel, CI, or `tools/`
-changes) runs the default non-slow proof set and all mutations, while
-`--slow` covers the excluded slow seccomp case.
+and single-site `build.rs` application), proves the exact deduplicated baseline
+harness set (`--exact`, including slow cases when targeted) in
+`mutations-baseline`, and then runs each mutation individually, preserving
+baseline and sibling results even if a worker raises an exception. A planted
+bug counts as `caught` only with exit code `1`, exact harness equality, a
+matching `Complete - 0 ... 1 failures, 1 total.` summary, satisfied required
+covers, and reconciled property `Failed Checks:` without infrastructure errors
+(text-level terse output cannot prove which specific assertion expression
+failed inside a multi-assertion harness). `scripts/tests/kani_runner_test.py`
+tests this parser, command construction, contract validation, and control flow;
+in CI, the `tools` job (selected on kernel, CI, or `tools/` changes) runs the
+default non-slow proof set and all mutations, while `--slow` covers the
+excluded slow seccomp case.
 
-JSON reports (`allow_nan=False`, written atomically) record `status`, `mode`,
-`kani_version`, `solver`, `timeout_seconds`, `slow`, `selected_count`,
-`executed_count`, `errors`, `evidence_sha256` (POSIX-relative SHA-256 hashes of
-the four production inputs, `src/**/*.rs`, `Cargo.toml`, `Cargo.lock`,
+JSON reports (`allow_nan=False`, written atomically on both preflight and
+execution errors, and marked `passed` only after the target lock releases
+cleanly) record `status`, `mode`, `kani_version`, `solver`, `timeout_seconds`,
+`requested_slow`, `effective_slow`, `requested_rules`, `skipped_slow`,
+`selected_count`, `executed_count`, `exit_code`, `expected_complete`,
+`actual_complete`, `errors`, `evidence_sha256` (POSIX-relative SHA-256 hashes
+of the four production inputs, `src/**/*.rs`, `Cargo.toml`, `Cargo.lock`,
 `rules.json`, `build.rs`, and `run.py`, verified unchanged before and after the
 run), and `results` (in mutation mode: `{selected_mutations, executed_mutations,
 baseline, mutations, errors}`). These hashes identify the inputs behind a run;

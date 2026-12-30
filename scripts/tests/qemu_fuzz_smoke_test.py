@@ -134,10 +134,81 @@ class GuestEvidenceTests(unittest.TestCase):
         finally:
             getpid_log.write_text(getpid_orig)
 
-    def test_run_adapter_enforces_outer_timeout(self):
+    def test_run_adapter_enforces_outer_timeout_and_kills_surviving_descendants(self):
         log_path = self.root / "timeout.log"
+        pid_file = self.root / "child.pid"
+        # Leader exits cleanly on SIGTERM while child ignores SIGTERM; process-group
+        # escalation must still kill the surviving descendant before returning.
+        script = (
+            "import os, signal, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', "
+            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+            "time.sleep(30)\n"
+        )
         with self.assertRaises(RuntimeError):
-            run_adapter(["python3", "-c", "import time; time.sleep(5)"], self.root, None, log_path, 1)
+            run_adapter(
+                ["python3", "-c", script],
+                self.root,
+                None,
+                log_path,
+                timeout_seconds=1,
+                grace_seconds=0.3,
+            )
+        child_pid = int(pid_file.read_text())
+        with self.assertRaises(ProcessLookupError):
+            import os as _os
+            _os.kill(child_pid, 0)
+
+    def test_rejects_malformed_markers_impossible_counts_ordering_and_receipt_shapes(self):
+        # Unknown/truncated adapter markers and out-of-order completion must fail.
+        for bad_output in (
+            self.output + "QEMU-FUZZ-UNKNOWN PASS name=foo occupied=0\n",
+            self.output + "QEMU-FUZZ-WORKFLO PASS name=getcwd_recovery occupied=0\n",
+            "QEMU-FUZZ-SMOKE PASS seeds=4\n" + self.output.replace("QEMU-FUZZ-SMOKE PASS seeds=4\n", ""),
+        ):
+            with self.subTest(bad_output=bad_output[:80]), self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, bad_output)
+
+        # Matching occupancy > 32768 (4 KiB bitmap cap) must fail.
+        wf_marker = "QEMU-FUZZ-WORKFLOW PASS name=getcwd_recovery occupied=0\n"
+        wf_log = self.root / "nilix-syz-v2-2/serial.log"
+        wf_orig = wf_log.read_text()
+        try:
+            wf_log.write_text(wf_orig.replace("slots=0", "slots=32769"))
+            with self.assertRaises(RuntimeError):
+                check_guest_evidence(
+                    self.root,
+                    self.output.replace(wf_marker, wf_marker.replace("occupied=0", "occupied=32769")),
+                )
+        finally:
+            wf_log.write_text(wf_orig)
+
+        # Serial PASS preceding BEGIN or truncated duplicate PASS must fail.
+        log0 = self.root / "nilix-syz-v2-0/serial.log"
+        orig0 = log0.read_text()
+        lines = orig0.splitlines(keepends=True)
+        try:
+            log0.write_text(lines[1] + lines[0] + lines[2])
+            with self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, self.output)
+            log0.write_text(orig0 + "NILIX_SYZ_V2_PASS truncated\n")
+            with self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, self.output)
+        finally:
+            log0.write_text(orig0)
+
+        # Non-object or missing-field JSON receipts must raise controlled RuntimeError.
+        receipt_path = self.root / "nilix-syz-v2-0/authenticated-returns.json"
+        orig_receipt = receipt_path.read_text()
+        try:
+            for bad_json in ("[]", "null", '"scalar"', '{"returns": [42, 42]}'):
+                receipt_path.write_text(bad_json)
+                with self.subTest(bad_json=bad_json), self.assertRaises(RuntimeError):
+                    check_guest_evidence(self.root, self.output)
+        finally:
+            receipt_path.write_text(orig_receipt)
 
     def test_zero_coverage_distribution_cannot_pass_when_mismatched(self):
         missing = self.output.replace(

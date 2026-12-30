@@ -263,10 +263,10 @@ mod tests {
     #[test]
     fn heap_owner_state_machine() {
         heap_workflow::run_regressions().unwrap();
-        // Negative oracle check: an implementation that refuses shrink/equal
-        // resizes must be rejected rather than silently accepted.
+        // Negative oracle checks: refused shrink, refused equal-size resize, and
+        // unrelated admission error categories must all be rejected.
         let mut stats = heap_workflow::WorkflowStats::default();
-        let rejected = heap_workflow::verify_resize_outcome(
+        let rejected_shrink = heap_workflow::verify_resize_outcome(
             0,
             0,
             128,
@@ -278,8 +278,38 @@ mod tests {
             &mut stats,
         );
         assert!(matches!(
-            rejected,
+            rejected_shrink,
             Err(heap_workflow::WorkflowError::UnexpectedResizeError { .. })
+        ));
+        let rejected_equal = heap_workflow::verify_resize_outcome(
+            0,
+            1,
+            128,
+            128,
+            Err(mm::heap_admission::HeapAdmissionError::OwnerLimit),
+            128,
+            128,
+            128,
+            &mut stats,
+        );
+        assert!(matches!(
+            rejected_equal,
+            Err(heap_workflow::WorkflowError::UnexpectedResizeError { .. })
+        ));
+        let rejected_unrelated = heap_workflow::verify_resize_outcome(
+            0,
+            2,
+            128,
+            usize::MAX,
+            Err(mm::heap_admission::HeapAdmissionError::BlockingIoOwnerLimit),
+            128,
+            128,
+            128,
+            &mut stats,
+        );
+        assert!(matches!(
+            rejected_unrelated,
+            Err(heap_workflow::WorkflowError::UnexpectedRefusalKind { .. })
         ));
         inputs(heap_owner_sequence);
     }

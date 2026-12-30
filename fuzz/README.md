@@ -269,11 +269,12 @@ returns and per-seed coverage: two `getpid` calls must return the same positive
 PID with nonzero coverage, `uname` must succeed with nonzero coverage,
 `getcwd_recovery` must return `[-ERANGE, 2, -ERANGE, 2]` (matching root CWD `/`
 recovery twice) with occupancy matching serial slots, and `sched_yield` must
-succeed with zero coverage. The gate executes the same sequence on Linux too,
-checks exact Linux `getcwd` length, retains raw and normalized values in
-`linux-reference.json`, and enforces an outer adapter deadline. It does not
-compare kernel-specific uname strings or claim general syscall compatibility.
-The host receipt is emitted only after authenticated decoding and serial/binary
+succeed with zero coverage. The gate executes the corresponding host reference
+calls on Linux (`getpid` twice, `uname`, four `getcwd` calls validating the
+actual host CWD byte length, and `sched_yield`), retains raw and normalized
+values in `linux-reference.json`, and enforces an outer adapter deadline with
+process-group termination. It does not compare kernel-specific uname strings or
+claim general syscall compatibility. The host receipt is emitted only after authenticated decoding and serial/binary
 identity matching. Negative fixture tests ensure coverage cannot hide an errno,
 unstable PID, wrong length, swapped per-seed slots, malformed completion marker,
 or mismatched receipt. Scheduled `fuzz_syscall_qemu` campaigns also install these

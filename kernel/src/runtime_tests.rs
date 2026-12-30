@@ -496,7 +496,17 @@ impl RuntimeTest for HeapOwnerWorkflowTest {
         }
         match heap_workflow::run_regressions() {
             Ok(()) => TestResult::Pass,
-            Err(err) => TestResult::Fail(alloc::format!("heap_owner_workflow failed: {:?}", err)),
+            Err(err) => {
+                // Avoid a secondary infallible allocation panic under allocator exhaustion.
+                let mut msg = String::new();
+                if msg.try_reserve(160).is_ok() {
+                    let _ = core::fmt::write(
+                        &mut msg,
+                        format_args!("heap_owner_workflow failed: {:?}", err),
+                    );
+                }
+                TestResult::Fail(msg)
+            }
         }
     }
 }

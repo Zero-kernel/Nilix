@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -83,6 +84,8 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
         )
         self.assertEqual(status, 1)
         self.assertEqual(events[0], 'crypto-reference')
+        self.assertEqual(events.count('crypto-reference'), 1)
+        self.assertEqual(events[-1], 'report')
         self.assertIn('executor', events)
         recorded = {
             item['name']: item['argv']
@@ -90,8 +93,32 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
         }
         argv = recorded['crypto-reference']
         cmd = argv[argv.index('--') + 1:]
+        self.assertEqual(len(cmd), 4)
         self.assertEqual(cmd[:3], ['python3', 'scripts/tools/crypto_validation.py', '--output'])
-        self.assertTrue(cmd[3].endswith('/crypto-reference.json'))
+        self.assertRegex(cmd[3], r'^target/ci/tools/run\.[^/]+/crypto-reference\.json$')
+
+    def test_qemu_fuzz_group_disables_executor_retry_and_fits_workflow_budget(self):
+        invocations = self.root / 'invocations.jsonl'
+        status, events = self.run_group(
+            'qemu-fuzz',
+            INVOCATIONS=str(invocations),
+            FAIL_GATE='executor-guest',
+        )
+        self.assertEqual(status, 1)
+        # executor-guest runs four sequential guests with its own 3600s deadline;
+        # it must not be retried so kcov (900s * 2) + executor (3600s) fit inside 105m.
+        self.assertEqual(events.count('executor-guest'), 1)
+        self.assertEqual(events[-1], 'report')
+        recorded = {
+            item['name']: item['argv']
+            for item in map(json.loads, invocations.read_text().splitlines())
+        }
+        cmd = recorded['executor-guest'][recorded['executor-guest'].index('--') + 1:]
+        self.assertIn('--timeout', cmd)
+        timeout_sec = int(cmd[cmd.index('--timeout') + 1])
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml').read_text()
+        self.assertIn('{group: qemu-fuzz, timeout: 105}', workflow)
+        self.assertLessEqual(2 * 900 + timeout_sec + 900, 105 * 60)
 
     def test_failed_proof_fails_the_group_but_still_checks_planted_bugs(self):
         status, events = self.run_group('proofs', FAIL_GATE='kani-proofs')
