@@ -614,11 +614,11 @@ def _validate_guest_target(code_text, target_name):
         raise ValueError(f"{target_name} has unexpected trailing items after fail_boot")
     fail_body = _normalize_ws(after_ft[m_fail.end():fail_end - 1])
     if not re.fullmatch(
-        r"(?:eprintln!\([^;{}|]*\);)?unsafe\{nix::libc::_exit\(2\)\}",
+        r"(?:eprintln!\(\);)?unsafe\{nix::libc::_exit\(2\)\}",
         fail_body,
     ):
         raise ValueError(
-            f"{target_name} fail_boot must unconditionally terminate via unsafe {{ nix::libc::_exit(2) }}, got {fail_body!r}"
+            f"{target_name} fail_boot must unconditionally log a literal message and terminate via unsafe {{ nix::libc::_exit(2) }}, got {fail_body!r}"
         )
 
     stmts = _split_top_level_statements(body)
@@ -664,14 +664,16 @@ def _validate_guest_target(code_text, target_name):
         raise ValueError(f"{target_name} statement 2 has trailing tokens after match block")
     match_body = _normalize_ws(stmts[2][m_match.end():match_end - 1])
     # Enforce an exhaustive six-arm grammar with unconditional panic!/fail_boot actions
-    # (no extra arms, no match guards, no closures, no cfg!/if branches).
+    # and pure field-access logging arguments only (no extra arms, no match guards,
+    # no closures, no function calls in arguments, no cfg!/if branches).
+    arg_list = r"(?:,[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)*"
     expected_match_re = re.compile(
         r"Ok\(ExecutionResult::Success\([A-Za-z_]\w*\)\)=>\{\},?"
-        r"Ok\(ExecutionResult::Crash\(([A-Za-z_]\w*)\)\)=>\{(?:eprintln!\([^;{}|]*\);)?panic!\([^;{}|]*\);?\},?"
-        r"Ok\(ExecutionResult::BootFailure\(([A-Za-z_]\w*)\)\)=>\{(?:eprintln!\([^;{}|]*\);)?fail_boot\(&\2\.classification\);?\},?"
-        r"Ok\(ExecutionResult::Timeout\)=>fail_boot\([^;{}|]*\),?"
-        r"Ok\(ExecutionResult::Hang\)=>panic!\([^;{}|]*\),?"
-        r"Err\([A-Za-z_]\w*\)=>panic!\([^;{}|]*\),?"
+        rf"Ok\(ExecutionResult::Crash\(([A-Za-z_]\w*)\)\)=>\{{(?:eprintln!\({arg_list}\);)?panic!\({arg_list}\);?\}},?"
+        rf"Ok\(ExecutionResult::BootFailure\(([A-Za-z_]\w*)\)\)=>\{{(?:eprintln!\({arg_list}\);)?fail_boot\(&\2\.classification\);?\}},?"
+        r"Ok\(ExecutionResult::Timeout\)=>fail_boot\(\),?"
+        r"Ok\(ExecutionResult::Hang\)=>panic!\(\),?"
+        rf"Err\([A-Za-z_]\w*\)=>panic!\({arg_list}\),?"
     )
     if not expected_match_re.fullmatch(match_body):
         raise ValueError(

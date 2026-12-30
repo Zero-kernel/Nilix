@@ -199,26 +199,35 @@ def _strip_ansi(text):
 
 def _is_infra_or_diagnostic_error(text):
     plain = _strip_ansi(text)
-    lowered = plain.strip().lower()
+    normalized = re.sub(r"\s+", " ", plain).strip()
+    lowered = normalized.lower()
     if not lowered:
         return True
     if any(marker in lowered for marker in INFRA_AND_DIAGNOSTIC_PATTERNS):
         return True
     if PROPERTY_STATUS_RE.search(plain):
         return True
-    return bool(RUSTC_OR_TOOL_ERROR_RE.search(plain))
+    return bool(RUSTC_OR_TOOL_ERROR_RE.search(normalized))
 
 
 def _looks_like_malformed_protocol_line(line):
-    """Catch near-protocol lines like `VERIFICATION: FAILED`, `VERIFICATION :- FAILED`, `Failed Checks :`, `Thread foo:`."""
+    """Catch near-protocol lines with irregular spacing/punctuation (e.g. tabs, double spaces)."""
     stripped = line.lstrip()
     if re.match(r"^VERIFICATION\s*[:-]", stripped, re.IGNORECASE) and not line.startswith("VERIFICATION:- "):
         return True
-    if re.match(r"^Failed Checks\s+:", stripped):
+    if re.match(r"^Failed\s+Checks\s*:", stripped) and not line.startswith("Failed Checks:"):
         return True
-    if re.match(r"^Verification Time\s+:", stripped):
+    if re.match(r"^Checking\s+harness\b", stripped) and not line.startswith("Checking harness "):
         return True
-    if stripped.startswith("Thread ") and not THREAD_RE.match(line):
+    if re.match(r"^Verification\s+Time\s*:", stripped) and not line.startswith("Verification Time:"):
+        return True
+    if re.match(r"^Verification\s+failed\s+for\b", stripped) and not line.startswith("Verification failed for - "):
+        return True
+    if re.match(r"^Complete\s*-", stripped) and not line.startswith("Complete - "):
+        return True
+    if re.match(r"^CBMC\s+timed\s+out\b", stripped) and not line.startswith("CBMC timed out"):
+        return True
+    if re.match(r"^Thread\s+", stripped) and not THREAD_RE.match(line):
         return True
     return False
 
@@ -311,19 +320,17 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
             session_errors.append(f"malformed failed-harness summary line: {clean_raw!r}")
             continue
 
-        if clean_raw.startswith("Thread ") and not THREAD_RE.match(clean_raw):
+        if re.match(r"^Thread\s+", clean_raw) and not THREAD_RE.match(clean_raw):
             session_errors.append(f"malformed thread prefix: {raw!r}")
             continue
         prefix = THREAD_RE.match(clean_raw)
         if prefix:
             thread, line = prefix.groups()
             inner_stripped = line.lstrip()
-            if inner_stripped.startswith("Thread "):
+            if re.match(r"^Thread\s+", inner_stripped):
                 session_errors.append(f"nested thread prefix: {raw!r}")
                 continue
-            if inner_stripped.startswith("Complete -") or inner_stripped.startswith(
-                "Verification failed for"
-            ):
+            if re.match(r"^(?:Complete\s*-|Verification\s+failed\s+for\b)", inner_stripped):
                 session_errors.append(f"worker-prefixed session summary: {raw!r}")
                 continue
         else:
@@ -1148,6 +1155,18 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
                 "arity": None,
                 "ambiguous": True,
             }
+        # Reject metavariable-driven `use` imports (e.g. `use self::make as $alias;`)
+        # and any `use` importing/aliasing `kani` inside a supported proof transcriber.
+        if re.search(r"\buse\b[^;]*\$", raw_transcriber) or re.search(
+            r"\buse\b[^;]*\bkani\b", raw_transcriber
+        ):
+            return {
+                "literal": [],
+                "generates_mod": False,
+                "param_indices": [],
+                "arity": None,
+                "ambiguous": True,
+            }
         # Resolve transcriber-local bindings (`use ... as ...`, nested `macro_rules!`, `mod`)
         # and mask genuinely inert `stringify!(...)` spans before scanning attributes or calls.
         t_stringify_spans, t_macro_bound, t_mod_bound = _resolve_inert_stringify_and_bindings(
@@ -1348,7 +1367,7 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
         "generates_mod": False,
         "param_indices": [],
         "arity": None,
-        "ambiguous": not top_literal_fns,
+        "ambiguous": not top_literal_fns or len(arms) != 1,
     }
 
 
@@ -1418,6 +1437,11 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound):
         inherited_macro_bound=all_macro_bound,
         inherited_mod_bound=all_mod_bound,
     )
+    if re.search(
+        r"\buse\b[^;]*\bkani\b",
+        _mask_spans(body, local_macro_spans + inert_stringify_spans),
+    ):
+        return True
 
     proof_tok_re = re.compile(ANY_KANI_PROOF_TOKEN_RE)
     macro_def_re = re.compile(r"macro_rules\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*([(\[{])")
@@ -1536,11 +1560,14 @@ def _extract_proof_rules(source):
     mod_spans = []
     split = set()
     plain = set()
+    active_top = _mask_spans(cleaned, macro_spans + stringify_spans)
     if re.search(
         r"#\s*\[\s*macro_use\s*\](?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?mod\b",
-        _mask_spans(cleaned, macro_spans + stringify_spans),
+        active_top,
     ):
         plain.add("<unsupported_macro_invocation:macro_use>")
+    if re.search(r"\buse\b[^;]*\bkani\b", active_top):
+        plain.add("<unsupported_kani_import>")
 
     for match in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", cleaned):
         if depths[match.start()] != 0 or _in_span(match.start(), macro_spans) or _in_span(
@@ -1877,10 +1904,25 @@ def _load_locked_contract():
 
 
 def _check_output_safety(output_path):
-    """Return (safe, reason). Fails closed if output_path aliases any evidence input or safety cannot be verified."""
+    """Return (safe, reason). Fails closed if output_path aliases any evidence input or `src/**/*.rs`."""
     try:
         resolved_out = Path(output_path).resolve()
-        for path in evidence_files():
+        src_root = (HERE / "src").resolve()
+        if resolved_out.suffix == ".rs":
+            try:
+                resolved_out.relative_to(src_root)
+                return False, f"refusing to write report inside proof source tree: {output_path}"
+            except ValueError:
+                pass
+        fixed_evidence = list(evidence_files()) + [
+            HERE / "Cargo.toml",
+            HERE / "Cargo.lock",
+            HERE / "rules.json",
+            HERE / "build.rs",
+            HERE / "run.py",
+            *KERNEL_SOURCES,
+        ]
+        for path in fixed_evidence:
             if resolved_out == path.resolve():
                 return False, f"refusing to overwrite proof evidence input: {output_path}"
         return True, None
@@ -2050,6 +2092,10 @@ def main(argv=None):
     began = time.monotonic()
     try:
         with _target_lock(args.target_dir):
+            if args.output is not None:
+                safe, reason = _check_output_safety(args.output)
+                if not safe:
+                    raise RunnerError(reason)
             contract, pre_hashes = _load_locked_contract()
             report["evidence_sha256"] = pre_hashes
             report["kani_version"] = _check_kani_version(contract["kani"])
@@ -2094,7 +2140,14 @@ def main(argv=None):
             f"checks in {time.monotonic() - began:.0f}s"
         )
         if args.output:
-            _write_json_atomic(args.output, report)
+            safe, reason = _check_output_safety(args.output)
+            if not safe:
+                ok = False
+                report["status"] = "failed"
+                report["errors"].append(reason)
+                print(f"Kani runner error: {reason}", file=sys.stderr)
+            else:
+                _write_json_atomic(args.output, report)
     return 0 if ok else 1
 
 

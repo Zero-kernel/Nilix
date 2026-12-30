@@ -918,6 +918,83 @@ class EvidenceControls(unittest.TestCase):
                 + "Thread 2:\n"
                 + "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n",
             ),
+            (
+                "tab_thread_prefix_hidden_verdict",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("assertion failed",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                            extra_lines=("Thread\t1: VERIFICATION:- SUCCESSFUL",),
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "double_space_failed_checks",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("assertion failed",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                            extra_lines=("Failed  Checks: extra",),
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "double_space_checking_harness",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("assertion failed",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                            extra_lines=("Checking  harness cap::proofs::extra...",),
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "double_space_cbmc_failed_diagnostic",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("assertion failed",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                            extra_lines=("CBMC  failed with status 6",),
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "double_space_verification_failed_for",
+                harness_block(
+                    name="ebpf::proofs::helper_calls_are_safe::map_update",
+                    end="FAILED",
+                    failed_checks=("assertion failed",),
+                    summary=" ** 1 of 4 failed",
+                    cover=" ** 1 of 1 cover properties satisfied",
+                )
+                + "Verification failed for - ebpf::proofs::helper_calls_are_safe::map_update\n"
+                + "Verification  failed for - cap::proofs::extra\n"
+                + "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n",
+            ),
         ):
             with self.subTest(bad_mut_case=bad_mut_case):
                 with patch.object(
@@ -1009,6 +1086,107 @@ class EvidenceControls(unittest.TestCase):
         self.assertEqual(payload["mutation_details"]["update bug"]["exit_code"], 1)
         self.assertFalse(payload["mutation_details"]["update bug"]["harness_executed"])
         self.assertIn("ValueError: parse", payload["mutation_details"]["update bug"]["errors"])
+
+        # Exact baseline deduplication and targeted slow-harness inclusion regression:
+        # 3 mutations (2 sharing a fast target, 1 targeting a slow case) must prove exactly
+        # the 2 deduplicated targets with `--exact` even when `--slow` is False.
+        dedup_contract = {
+            "kani": "0.68.0",
+            "rules": {
+                "ebpf": {"helper_calls_are_safe": ["map_update"]},
+                "seccomp": {"native_fast_allow": ["len5"]},
+            },
+            "slow": ["seccomp::native_fast_allow::len5"],
+            "cover_rules": ["ebpf::helper_calls_are_safe"],
+            "mutations": [
+                {
+                    "bug": "shared fast bug 1",
+                    "file": "kernel_core/ebpf.rs",
+                    "from": "old1",
+                    "to": "new1",
+                    "caught_by": "ebpf::helper_calls_are_safe::map_update",
+                },
+                {
+                    "bug": "shared fast bug 2",
+                    "file": "kernel_core/ebpf.rs",
+                    "from": "old2",
+                    "to": "new2",
+                    "caught_by": "ebpf::helper_calls_are_safe::map_update",
+                },
+                {
+                    "bug": "targeted slow bug",
+                    "file": "seccomp/types.rs",
+                    "from": "old3",
+                    "to": "new3",
+                    "caught_by": "seccomp::native_fast_allow::len5",
+                },
+            ],
+        }
+        baseline_calls = []
+        dedup_baseline_out = session_output(
+            [
+                harness_block(
+                    name="ebpf::proofs::helper_calls_are_safe::map_update",
+                    end="SUCCESSFUL",
+                    summary=" ** 0 of 4 failed",
+                    cover=" ** 1 of 1 cover properties satisfied",
+                ),
+                harness_block(
+                    name="seccomp::proofs::native_fast_allow::len5",
+                    end="SUCCESSFUL",
+                    summary=" ** 0 of 3 failed",
+                ),
+            ],
+            2, 0, 2,
+        )
+        slow_mut_out = session_output(
+            [
+                harness_block(
+                    name="seccomp::proofs::native_fast_allow::len5",
+                    end="FAILED",
+                    failed_checks=("assertion failed",),
+                    summary=" ** 1 of 3 failed",
+                )
+            ],
+            0, 1, 1, ("seccomp::proofs::native_fast_allow::len5",),
+        )
+
+        def dedup_kani(wanted, _args, target, extra_env=None, exact=False):
+            if extra_env is None:
+                baseline_calls.append((list(wanted), exact))
+                return (0, dedup_baseline_out)
+            if wanted == ["seccomp::native_fast_allow::len5"]:
+                return (1, slow_mut_out)
+            return (1, mut_out)
+
+        dedup_args = argparse.Namespace(**vars(args))
+        dedup_args.slow = False
+        dedup_args.jobs = 1
+        with patch.object(runner, "kani", side_effect=dedup_kani):
+            ok, payload = runner.mutate(dedup_contract, dedup_args)
+        self.assertTrue(ok)
+        self.assertEqual(
+            baseline_calls,
+            [
+                (
+                    [
+                        "ebpf::helper_calls_are_safe::map_update",
+                        "seccomp::native_fast_allow::len5",
+                    ],
+                    True,
+                )
+            ],
+        )
+        self.assertEqual(payload["selected_mutations"], 3)
+        self.assertEqual(payload["executed_mutations"], 3)
+        self.assertEqual(
+            payload["mutations"],
+            {
+                "shared fast bug 1": "caught",
+                "shared fast bug 2": "caught",
+                "targeted slow bug": "caught",
+            },
+        )
 
         # Duplicate mutation descriptions rejected before running Kani.
         dup_contract = json.loads(json.dumps(contract))
@@ -1400,6 +1578,43 @@ class EvidenceControls(unittest.TestCase):
                 "pair_rep_attr!(proof);\n",
                 {"cap::<unsupported_macro_invocation:pair_rep_attr>"},
             ),
+            (
+                "aliased_kani_attr_import",
+                "use kani as k;\n"
+                "#[k::proof]\n"
+                "fn hidden_k_alias() {}\n",
+                {"cap::<unsupported_kani_import>"},
+            ),
+            (
+                "aliased_kani_proof_attr_import",
+                "use kani::{proof as check};\n"
+                "#[check]\n"
+                "fn hidden_check_alias() {}\n",
+                {"cap::<unsupported_kani_import>"},
+            ),
+            (
+                "metavar_import_impersonates_stringify_in_macro",
+                "macro_rules! make_m { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "pub(crate) use make_m;\n"
+                "macro_rules! pair_meta_use {\n"
+                "    ($a:ident, $alias:ident) => {\n"
+                "        #[kani::proof] fn $a() {}\n"
+                "        use self::make_m as $alias;\n"
+                "        stringify!(hidden_meta_use);\n"
+                "    };\n"
+                "}\n"
+                "pair_meta_use!(first_meta_use, stringify);\n",
+                {"cap::<unsupported_macro_invocation:pair_meta_use>"},
+            ),
+            (
+                "multi_arm_literal_proof_macro",
+                "macro_rules! emit_multi_lit {\n"
+                "    (a) => { #[kani::proof] fn one_lit() {} };\n"
+                "    (b) => { #[kani::proof] fn two_lit() {} };\n"
+                "}\n"
+                "emit_multi_lit!(a);\n",
+                {"cap::<unsupported_macro_invocation:emit_multi_lit>"},
+            ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
         macro_b, _mod_b = runner._collect_bound_names("use crate::shared::{stringify};")
@@ -1483,6 +1698,14 @@ class EvidenceControls(unittest.TestCase):
             out_path = Path(tmp) / "report.json"
             other_out = Path(tmp) / "other.json"
             target_dir = Path(tmp) / "target"
+            # Reject absent --output destination structurally inside tools/kani_proofs/src/**/*.rs
+            # before locking, and revalidate safety again if an output destination becomes unsafe later.
+            absent_proof_rs = runner.HERE / "src/cap/absent_report_target.rs"
+            self.assertFalse(absent_proof_rs.exists())
+            safe, reason = runner._check_output_safety(absent_proof_rs)
+            self.assertFalse(safe)
+            self.assertIn("proof source tree", reason)
+
             # Invalid CLI arguments with an unambiguous --output must overwrite any stale passed report.
             for cli_err_args in (
                 ["--output", str(out_path), "--jobs", "0"],

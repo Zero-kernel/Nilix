@@ -375,6 +375,27 @@ class FuzzCoverageTests(unittest.TestCase):
                             "if cfg!(debug_assertions) { unsafe { nix::libc::_exit(2) } } else { unsafe { nix::libc::_exit(0) } }",
                         ),
                     ),
+                    (
+                        "qemu_guarded_arm_after_timeout",
+                        orig_qemu.replace(
+                            "Ok(ExecutionResult::Hang) =>",
+                            "_ if !data.is_empty() => (),\n        Ok(ExecutionResult::Hang) =>",
+                        ),
+                    ),
+                    (
+                        "qemu_guarded_arm_after_hang",
+                        orig_qemu.replace(
+                            "Err(error) =>",
+                            'Err(error) if !data.is_empty() => eprintln!("{error:#}"),\n        Err(error) =>',
+                        ),
+                    ),
+                    (
+                        "qemu_side_effect_in_fail_boot_logging",
+                        orig_qemu.replace(
+                            'eprintln!("QEMU boot failure; campaign incomplete: {reason}");',
+                            'eprintln!("{reason} {}", !reason.is_empty() && std::process::exit(0));',
+                        ),
+                    ),
                 ):
                     qemu_path.write_text(bad_qemu)
                     with self.subTest(mode=mode), self.assertRaises(ValueError):
