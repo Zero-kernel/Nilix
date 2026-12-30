@@ -320,22 +320,30 @@ def evaluate(
         incomplete.append("runtime Test Summary contains no tests")
     if any(suite["failed"] for suite in details["suites"].values()):
         failures.append("structured suite reports failed tests")
-    qualified_counts = any(
-        suite[key] for suite in details["suites"].values()
-        for key in qualifying_keys(strict)
-    )
+    qualifications = [
+        f"{name} {key}={suite[key]}"
+        for name, suite in details["suites"].items()
+        for key in qualifying_keys(strict) if suite[key]
+    ]
+    # Structured runtime counts already include the legacy summary's deferrals.
+    if runtime_counts is None and counts and counts[1]:
+        qualifications.append(f"RUNTIME deferred={counts[1]}")
+    if warning_markers:
+        qualifications.append(f"warning_markers={warning_markers}")
+    if skipped_markers:
+        qualifications.append(f"skipped_markers={skipped_markers}")
 
     if failures:
         status = 1
     elif incomplete:
         status = 2
-    elif counts[1] or warning_markers or skipped_markers or qualified_counts:
+    elif qualifications:
         status = 3
     else:
         status = 0
     reasons = failures + incomplete
     if status == 3:
-        reasons.append("warnings/deferred/skipped checks remain; no strict qualification")
+        reasons.extend(qualifications)
         if strict:
             status = 1
             reasons.append("strict mode rejects warnings, deferred tests and skips")
