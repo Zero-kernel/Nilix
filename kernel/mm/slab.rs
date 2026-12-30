@@ -1009,6 +1009,25 @@ impl<B: PageBackend> SlabHeap<B> {
         &self.per_cpu[cpu].credit_bytes.0
     }
 
+    /// Disable interrupts (on bare-metal) around CPU-ID lookup and the
+    /// corresponding local credit bank operation so task migration cannot
+    /// split CPU selection from credit access.
+    #[inline]
+    fn with_local_credit_bank<R>(&self, f: impl FnOnce(usize, &AtomicUsize) -> R) -> R {
+        #[cfg(feature = "host_harness")]
+        {
+            let cpu = current_slab_cpu();
+            f(cpu, self.local_credit(cpu))
+        }
+        #[cfg(not(feature = "host_harness"))]
+        {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let cpu = current_slab_cpu();
+                f(cpu, self.local_credit(cpu))
+            })
+        }
+    }
+
     #[inline]
     fn read_credit_bank(&self, cpu: usize) -> usize {
         #[cfg(all(test, feature = "host_harness"))]
@@ -1174,7 +1193,7 @@ impl<B: PageBackend> SlabHeap<B> {
         bytes: usize,
         early_used: &AtomicUsize,
         cap: usize,
-        cap_drain_sweeps: &mut usize,
+        drain_sweeps: &mut usize,
     ) -> Option<(usize, usize)> {
         let drain_watermark = (cap / 2).min(SLAB_PROACTIVE_DRAIN_WATERMARK);
         let drain_hysteresis = (cap / 4).min(SLAB_PROACTIVE_DRAIN_HYSTERESIS);
@@ -1202,11 +1221,16 @@ impl<B: PageBackend> SlabHeap<B> {
                     || projected_peak.saturating_sub(state.last_proactive_drain_baseline)
                         >= drain_hysteresis)
             {
-                self.drain_all_cpu_credits_locked(state);
-                early_now = early_used.load(Ordering::Acquire);
-                let next_after_drain = checked(state, early_now)?;
-                state.last_proactive_drain_baseline = next_after_drain.saturating_add(early_now);
-                return Some((next_after_drain, early_now));
+                if *drain_sweeps == 0 {
+                    self.drain_all_cpu_credits_locked(state);
+                    *drain_sweeps += 1;
+                    early_now = early_used.load(Ordering::Acquire);
+                    let next_after_drain = checked(state, early_now)?;
+                    state.last_proactive_drain_baseline =
+                        next_after_drain.saturating_add(early_now);
+                    return Some((next_after_drain, early_now));
+                }
+                state.last_proactive_drain_baseline = projected_peak;
             }
             return Some((next_committed, early_now));
         }
@@ -1214,9 +1238,9 @@ impl<B: PageBackend> SlabHeap<B> {
         // Near capacity: perform up to `SLAB_MAX_CAP_DRAIN_SWEEPS` bounded
         // sweeps so lock-free credit transfers that moved behind the first
         // scan cursor are still reclaimed.
-        while *cap_drain_sweeps < SLAB_MAX_CAP_DRAIN_SWEEPS {
+        while *drain_sweeps < SLAB_MAX_CAP_DRAIN_SWEEPS {
             self.drain_all_cpu_credits_locked(state);
-            *cap_drain_sweeps += 1;
+            *drain_sweeps += 1;
             early_now = early_used.load(Ordering::Acquire);
             if let Some(next_committed) = checked(state, early_now) {
                 return Some((next_committed, early_now));
@@ -1235,20 +1259,23 @@ impl<B: PageBackend> SlabHeap<B> {
     /// bank and BEFORE `committed_reserved_atomic` is raised.
     fn try_reserve_small_or_chunk(&self, bytes: usize, early_used: &AtomicUsize) -> bool {
         debug_assert!(bytes <= SLAB_CPU_CREDIT_CHUNK);
-        let cpu = current_slab_cpu();
-        let credit = self.local_credit(cpu);
-
-        let mut cur = credit.load(Ordering::Acquire);
-        while cur >= bytes {
-            match credit.compare_exchange_weak(
-                cur,
-                cur - bytes,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => cur = observed,
+        let hit_local = self.with_local_credit_bank(|_cpu, credit| {
+            let mut cur = credit.load(Ordering::Acquire);
+            while cur >= bytes {
+                match credit.compare_exchange_weak(
+                    cur,
+                    cur - bytes,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(observed) => cur = observed,
+                }
             }
+            false
+        });
+        if hit_local {
+            return true;
         }
 
         with_accounting_lock(&self.accounting, |state| {
@@ -1257,50 +1284,66 @@ impl<B: PageBackend> SlabHeap<B> {
                 .fetch_add(1, Ordering::Relaxed);
 
             let cap = self.config.capacity_bytes.load(Ordering::Acquire);
-            let mut cap_drain_sweeps = 0usize;
+            let mut drain_sweeps = 0usize;
 
             // Refill a batch credit chunk from global committed bytes when possible.
+            // If a post-drain 16 KiB batch refill would cross
+            // `BOOT_PEAK_USED_MAX_BYTES` while exact `bytes` stays under it,
+            // fall through to the exact-reservation path so unspent batch
+            // credit cannot independently breach the boot checkpoint ceiling.
             if bytes < SLAB_CPU_CREDIT_CHUNK {
                 if let Some((next_committed, early_now)) = self.try_admit_committed_locked(
                     state,
                     SLAB_CPU_CREDIT_CHUNK,
                     early_used,
                     cap,
-                    &mut cap_drain_sweeps,
+                    &mut drain_sweeps,
                 ) {
-                    state.committed_reserved_bytes = next_committed;
                     let peak_total = next_committed.saturating_add(early_now).min(cap);
-                    self.record_peak_total(peak_total);
-                    let surplus = SLAB_CPU_CREDIT_CHUNK - bytes;
-                    #[cfg(all(test, feature = "host_harness"))]
-                    notify_publish_point(PublishPoint::BeforeSurplusCreditPublish {
-                        total: peak_total,
-                        surplus,
-                    });
-                    let prev = credit.fetch_add(surplus, Ordering::AcqRel);
-                    if prev.saturating_add(surplus) > SLAB_CPU_CREDIT_MAX {
-                        self.flush_excess_cpu_credit_locked(cpu, state);
+                    let batch_crosses_boot = peak_total
+                        > crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+                        && self.load_peak_reserved_bytes()
+                            <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+                        && state
+                            .committed_reserved_bytes
+                            .saturating_add(bytes)
+                            .saturating_add(early_now)
+                            <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES;
+                    if !batch_crosses_boot {
+                        state.committed_reserved_bytes = next_committed;
+                        self.record_peak_total(peak_total);
+                        let surplus = SLAB_CPU_CREDIT_CHUNK - bytes;
+                        #[cfg(all(test, feature = "host_harness"))]
+                        notify_publish_point(PublishPoint::BeforeSurplusCreditPublish {
+                            total: peak_total,
+                            surplus,
+                        });
+                        // Re-read local CPU ID under IRQ-disabled `accounting`
+                        // so migration prior to lock acquisition cannot publish
+                        // surplus credit into another CPU's bank.
+                        let cpu = current_slab_cpu();
+                        let credit = self.local_credit(cpu);
+                        let prev = credit.fetch_add(surplus, Ordering::AcqRel);
+                        if prev.saturating_add(surplus) > SLAB_CPU_CREDIT_MAX {
+                            self.flush_excess_cpu_credit_locked(cpu, state);
+                        }
+                        #[cfg(all(test, feature = "host_harness"))]
+                        notify_publish_point(PublishPoint::BeforeCommittedStore {
+                            total: peak_total,
+                            next_committed: state.committed_reserved_bytes,
+                        });
+                        self.committed_reserved_atomic
+                            .store(state.committed_reserved_bytes, Ordering::Release);
+                        return true;
                     }
-                    #[cfg(all(test, feature = "host_harness"))]
-                    notify_publish_point(PublishPoint::BeforeCommittedStore {
-                        total: peak_total,
-                        next_committed: state.committed_reserved_bytes,
-                    });
-                    self.committed_reserved_atomic
-                        .store(state.committed_reserved_bytes, Ordering::Release);
-                    return true;
                 }
             }
 
-            // Exact fallback (`bytes == SLAB_CPU_CREDIT_CHUNK`, or near cap where
-            // a full 16 KiB batch chunk did not fit).
-            let Some((next_committed, early_now)) = self.try_admit_committed_locked(
-                state,
-                bytes,
-                early_used,
-                cap,
-                &mut cap_drain_sweeps,
-            ) else {
+            // Exact fallback (`bytes == SLAB_CPU_CREDIT_CHUNK`, near cap, or
+            // immediately below `BOOT_PEAK_USED_MAX_BYTES`).
+            let Some((next_committed, early_now)) =
+                self.try_admit_committed_locked(state, bytes, early_used, cap, &mut drain_sweeps)
+            else {
                 return false;
             };
             state.committed_reserved_bytes = next_committed;
@@ -1414,9 +1457,15 @@ impl<B: PageBackend> SlabHeap<B> {
 
     fn release_live(&self, bytes: usize) {
         if bytes <= SLAB_CPU_CREDIT_CHUNK {
-            let cpu = current_slab_cpu();
-            let prev = self.local_credit(cpu).fetch_add(bytes, Ordering::AcqRel);
-            if prev.saturating_add(bytes) > SLAB_CPU_CREDIT_MAX {
+            let flush_cpu = self.with_local_credit_bank(|cpu, credit| {
+                let prev = credit.fetch_add(bytes, Ordering::AcqRel);
+                if prev.saturating_add(bytes) > SLAB_CPU_CREDIT_MAX {
+                    Some(cpu)
+                } else {
+                    None
+                }
+            });
+            if let Some(cpu) = flush_cpu {
                 with_accounting_lock(&self.accounting, |state| {
                     self.flush_excess_cpu_credit_locked(cpu, state);
                 });
@@ -3344,6 +3393,38 @@ mod tests {
             heap.reclaim_empty_slabs();
             assert_eq!(heap.backing_pages(), 0);
         }
+
+        // Subcase 3: Near-cap exact fallback must NOT perform a redundant 3rd
+        // credit-bank sweep after the 16 KiB batch attempt already exhausted
+        // `SLAB_MAX_CAP_DRAIN_SWEEPS` (2).
+        {
+            let _cpu0 = TestCpuGuard::new(0);
+            let heap = SlabHeap::new(HostPageBackend::new());
+            heap.activate(64 * 1024);
+            let large56k = Layout::from_size_align(56 * 1024, 4096).unwrap();
+            let p56 = heap.alloc(large56k, 0).unwrap();
+            assert_eq!(heap.live_bytes(), 56 * 1024);
+
+            let small = Layout::from_size_align(64, 64).unwrap();
+            let (_, _, drains_before, _, _) = heap.diagnostic_counters();
+            let p64 = heap
+                .alloc(small, 0)
+                .expect("exact 64 B fallback fits in 8 KiB headroom");
+            let (_, _, drains_after, _, _) = heap.diagnostic_counters();
+            assert_eq!(
+                drains_after - drains_before,
+                SLAB_MAX_CAP_DRAIN_SWEEPS,
+                "exact fallback after batch capacity sweeps must not trigger a 3rd sweep"
+            );
+            assert_eq!(heap.test_peek_peak_reserved_bytes(), 56 * 1024 + 64);
+
+            unsafe {
+                heap.dealloc(p64.as_ptr(), small);
+                heap.dealloc(p56.as_ptr(), large56k);
+            }
+            heap.reclaim_empty_slabs();
+            assert_eq!(heap.backing_pages(), 0);
+        }
     }
 
     #[test]
@@ -3499,33 +3580,27 @@ mod tests {
         }
 
         // Scenario C (fresh 1x heap): 4-CPU sequential 32 KiB churn starting
-        // from 1,440 KiB genuine live usage (96 KiB below BOOT_PEAK_USED_MAX_BYTES).
-        // Crossing `BOOT_PEAK_USED_MAX_BYTES` must bypass hysteresis and reclaim
-        // idle credits so peak never falsely breaches 1,536 KiB.
+        // from 1,440 KiB genuine live usage constructed exclusively from early
+        // usage (96 KiB) + large 64 KiB allocations (so `last_proactive_drain_baseline`
+        // starts at 0 and CPU 0's first 16 KiB alloc sets it to 1,456 KiB;
+        // CPU 3's crossing at 1,552 KiB is only +96 KiB < 128 KiB hysteresis,
+        // making `crossing_boot_ceiling` strictly decisive).
         {
             let heap = SlabHeap::new(HostPageBackend::new());
             heap.activate(crate::memory::NORMAL_HEAP_SIZE_BYTES);
             let high_base_live = crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES - 96 * 1024;
-            let early_high = 64 * 1024usize;
+            let early_high = 96 * 1024usize;
             let slab_live_target = high_base_live - early_high;
+            assert_eq!(slab_live_target % (64 * 1024), 0);
             let mut base_ptrs = Vec::new();
             {
                 let _cpu0 = TestCpuGuard::new(0);
-                let mut rem = slab_live_target;
-                while rem >= 64 * 1024 {
-                    base_ptrs.push((
-                        heap.alloc(baseline_chunk, early_high).unwrap(),
-                        baseline_chunk,
-                    ));
-                    rem -= 64 * 1024;
+                for _ in 0..(slab_live_target / (64 * 1024)) {
+                    base_ptrs.push(heap.alloc(baseline_chunk, early_high).unwrap());
                 }
-                while rem >= SLAB_CPU_CREDIT_CHUNK {
-                    base_ptrs.push((heap.alloc(chunk16k, early_high).unwrap(), chunk16k));
-                    rem -= SLAB_CPU_CREDIT_CHUNK;
-                }
-                assert_eq!(rem, 0);
             }
             assert_eq!(early_high + heap.live_bytes(), high_base_live);
+            assert_eq!(heap.test_peek_peak_reserved_bytes(), high_base_live);
 
             for cpu in 0..4 {
                 let _guard = TestCpuGuard::new(cpu);
@@ -3535,16 +3610,67 @@ mod tests {
                     heap.dealloc(a.as_ptr(), chunk16k);
                     heap.dealloc(b.as_ptr(), chunk16k);
                 }
+                if cpu < 3 {
+                    assert_eq!(
+                        heap.test_peek_peak_reserved_bytes(),
+                        high_base_live + (cpu + 1) * SLAB_CPU_CREDIT_MAX
+                    );
+                }
             }
-            assert!(
-                heap.test_peek_peak_reserved_bytes()
-                    <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES,
-                "boot-ceiling crossing must bypass drain hysteresis ({} <= {})",
+            assert_eq!(
                 heap.test_peek_peak_reserved_bytes(),
-                crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+                crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES,
+                "boot-ceiling crossing must bypass drain hysteresis and stay at BOOT_PEAK_USED_MAX_BYTES"
             );
 
             unsafe {
+                for p in base_ptrs {
+                    heap.dealloc(p.as_ptr(), baseline_chunk);
+                }
+            }
+            assert_eq!(heap.live_bytes(), 0);
+            heap.reclaim_empty_slabs();
+            assert_eq!(heap.backing_pages(), 0);
+            assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
+        }
+
+        // Scenario D (fresh 1x heap): at 1,528 KiB genuine live usage (8 KiB
+        // below BOOT_PEAK_USED_MAX_BYTES) with zero idle credits, a 64 B
+        // allocation must fall back from a 16 KiB batch refill (which would
+        // jump to 1,544 KiB) to an exact 64 B reservation (1,528 KiB + 64 B).
+        {
+            let heap = SlabHeap::new(HostPageBackend::new());
+            heap.activate(crate::memory::NORMAL_HEAP_SIZE_BYTES);
+            let early_d = 96 * 1024usize;
+            let live_target = crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES - 8 * 1024;
+            let slab_target = live_target - early_d;
+            let mut base_ptrs = Vec::new();
+            let large24k = Layout::from_size_align(24 * 1024, 4096).unwrap();
+            {
+                let _cpu0 = TestCpuGuard::new(0);
+                let mut rem = slab_target;
+                while rem >= 64 * 1024 {
+                    base_ptrs.push((heap.alloc(baseline_chunk, early_d).unwrap(), baseline_chunk));
+                    rem -= 64 * 1024;
+                }
+                assert_eq!(rem, 24 * 1024);
+                base_ptrs.push((heap.alloc(large24k, early_d).unwrap(), large24k));
+            }
+            assert_eq!(early_d + heap.live_bytes(), live_target);
+            assert_eq!(heap.test_peek_peak_reserved_bytes(), live_target);
+
+            let p_small = {
+                let _cpu0 = TestCpuGuard::new(0);
+                heap.alloc(small, early_d).unwrap()
+            };
+            assert_eq!(heap.test_peek_peak_reserved_bytes(), live_target + 64);
+            assert!(
+                heap.test_peek_peak_reserved_bytes()
+                    <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+            );
+
+            unsafe {
+                heap.dealloc(p_small.as_ptr(), small);
                 for (p, l) in base_ptrs {
                     heap.dealloc(p.as_ptr(), l);
                 }
