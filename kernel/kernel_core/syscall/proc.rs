@@ -4532,6 +4532,7 @@ mod selective_wait_tests {
         // and the production kernel never acquire a test callback or barrier.
         static GROUP_WAIT_HOOK: std::cell::RefCell<Option<std::boxed::Box<dyn FnMut(GroupWaitPhase)>>> =
             const { std::cell::RefCell::new(None) };
+        pub(super) static MEMBER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     pub(super) fn group_wait_phase(phase: GroupWaitPhase) {
@@ -4742,6 +4743,93 @@ mod selective_wait_tests {
             }
             // Fixture fields retain the PCBs until after the table is unlocked.
         }
+    }
+
+    #[test]
+    fn group_member_lookup_matches_linear_scan_with_logarithmic_probes() {
+        assert_eq!(wait_member_generation(&[], 0), None);
+        let members: Vec<_> = (0..1024).map(|i| (3 * i + 1, (i as u64) ^ 127)).collect();
+        let queries = 3 * members.len() + 1;
+        let mut linear_probes = 0;
+        MEMBER_PROBES.set(0);
+        for pid in 0..queries {
+            let expected = members
+                .iter()
+                .find(|&&(member, _)| {
+                    linear_probes += 1;
+                    member == pid
+                })
+                .map(|&(_, generation)| generation);
+            assert_eq!(wait_member_generation(&members, pid), expected);
+        }
+        let probes = MEMBER_PROBES.get();
+        assert!(probes > 0 && probes <= queries * (members.len().ilog2() as usize + 2));
+        assert!(probes < linear_probes);
+    }
+
+    #[test]
+    fn group_wait_preserves_table_order_and_tracer_generations() {
+        let fx = GroupFixture::new();
+        let poll = |target| {
+            wait_reap_group(
+                target,
+                true,
+                true,
+                |_| Ok(()),
+                fx.base + 1,
+                &fx.caller,
+                &fx.group,
+            )
+        };
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        fx.caller.lock().ppid = fx.base;
+        fx.target.lock().ppid = fx.base + 1;
+        fx.target.lock().thread_group.set_pgid(fx.base + 3);
+        fx.exit(&fx.target, 22);
+        fx.exit(&fx.sibling, 11);
+        // A member is excluded even when its parent is also in the group.
+        assert_eq!(poll(WaitTarget::Pid(2)).err(), Some(SyscallError::ECHILD));
+        assert_eq!(poll(WaitTarget::Any).unwrap().unwrap().view_pid, 3);
+        for target in [WaitTarget::Pid(4), WaitTarget::GlobalPgid(fx.base + 3)] {
+            assert_eq!(poll(target).unwrap().unwrap().view_pid, 4);
+        }
+
+        struct ActiveTracer;
+        impl Drop for ActiveTracer {
+            fn drop(&mut self) {
+                crate::process::dec_active_ptrace_count();
+            }
+        }
+        crate::process::inc_active_ptrace_count();
+        let _tracer = ActiveTracer;
+        let generation = fx.owner.lock().generation;
+        let stale = fx.caller.lock().generation;
+        let tracee = WaitTarget::Pid(5);
+        {
+            let mut proc = fx.outsider.lock();
+            proc.state = ProcessState::Stopped;
+            proc.tracer_pid = Some(fx.base);
+            proc.tracer_generation = stale;
+            proc.ptrace_stopped = true;
+            proc.ptrace_stop_pending = true;
+        }
+        assert_eq!(poll(tracee).err(), Some(SyscallError::ECHILD));
+        fx.outsider.lock().tracer_generation = generation;
+        assert!(matches!(
+            poll(tracee).unwrap().unwrap().event,
+            WaitEventKind::PtraceEvent { .. }
+        ));
+        {
+            let mut proc = fx.outsider.lock();
+            proc.state = ProcessState::Zombie;
+            proc.tracer_pid = None;
+            proc.ptrace_exit_tracer = Some((fx.base, core::num::NonZeroU64::new(stale).unwrap()));
+        }
+        assert_eq!(poll(tracee).err(), Some(SyscallError::ECHILD));
+        fx.outsider.lock().ptrace_exit_tracer =
+            Some((fx.base, core::num::NonZeroU64::new(generation).unwrap()));
+        // A matching exit owner keeps a pending report waitable under WNOHANG.
+        assert!(poll(tracee).unwrap().is_none());
     }
 
     #[test]
@@ -6144,6 +6232,19 @@ where
     )
 }
 
+/// The first table pass emits unique slots in ascending PID order. Parents
+/// need only a slot match, while tracer identities also pin its generation.
+fn wait_member_generation(members: &[(ProcessId, u64)], pid: ProcessId) -> Option<u64> {
+    let index = members
+        .binary_search_by_key(&pid, |&(member, _)| {
+            #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+            selective_wait_tests::MEMBER_PROBES.with(|n| n.set(n.get() + 1));
+            member
+        })
+        .ok()?;
+    Some(members[index].1)
+}
+
 pub(super) fn wait_reap_group_opts<W>(
     target: WaitTarget,
     opts: WaitOptions,
@@ -6262,21 +6363,21 @@ where
                     members.push((slot_pid, p.generation));
                 }
             }
+            // Both passes walk the same locked table in slot order. Skip
+            // members with a single forward cursor. Parent and tracer PIDs
+            // are unordered, so look them up in the full snapshot.
+            let mut remaining = members.iter().peekable();
             for (child_pid, slot) in table.iter().enumerate() {
                 let Some(arc) = slot else { continue };
-                let mut child = arc.lock();
-                let is_group_member = members.iter().any(|&(m, _)| m == child_pid);
-                if is_group_member {
+                if remaining.next_if(|&&(pid, _)| pid == child_pid).is_some() {
                     continue;
                 }
-                let is_natural_child = members.iter().any(|&(m, _)| m == child.ppid);
+                let mut child = arc.lock();
+                let is_natural_child = wait_member_generation(&members, child.ppid).is_some();
                 let ptrace_live_owner = if ptrace_active {
                     child.tracer_pid.and_then(|tp| {
                         let tg = child.tracer_generation;
-                        members
-                            .iter()
-                            .any(|&(m, g)| m == tp && g == tg)
-                            .then_some((tp, tg))
+                        (wait_member_generation(&members, tp) == Some(tg)).then_some((tp, tg))
                     })
                 } else {
                     None
@@ -6284,7 +6385,7 @@ where
                 let ptrace_exit_owner = if ptrace_active {
                     child
                         .ptrace_exit_tracer
-                        .filter(|&(tp, tg)| members.iter().any(|&(m, g)| m == tp && g == tg.get()))
+                        .filter(|&(tp, tg)| wait_member_generation(&members, tp) == Some(tg.get()))
                 } else {
                     None
                 };
