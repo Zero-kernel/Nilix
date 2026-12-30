@@ -104,12 +104,14 @@ fn parse_memory_reclaim_bytes(input: &str) -> Result<u64, FsError> {
 }
 
 fn format_cpulist(mask: u64) -> Result<AdmittedString, FsError> {
-    use core::fmt::Write;
     let mut out = AdmittedString::new(HeapClass::Cgroup);
-    if mask == 0 {
-        out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
-        return Ok(out);
-    }
+    write_cpulist(&mut out, mask)?;
+    Ok(out)
+}
+
+/// Append a Linux CPU list and its newline to the caller's admitted buffer.
+pub(crate) fn write_cpulist(out: &mut AdmittedString, mask: u64) -> Result<(), FsError> {
+    use core::fmt::Write;
     let mut first = true;
     let mut bit = 0u32;
     while bit < 64 {
@@ -127,14 +129,14 @@ fn format_cpulist(mask: u64) -> Result<AdmittedString, FsError> {
         }
         first = false;
         if start == end {
-            write!(&mut out, "{}", start).map_err(|_| FsError::NoMem)?;
+            write!(out, "{}", start).map_err(|_| FsError::NoMem)?;
         } else {
-            write!(&mut out, "{}-{}", start, end).map_err(|_| FsError::NoMem)?;
+            write!(out, "{}-{}", start, end).map_err(|_| FsError::NoMem)?;
         }
         bit += 1;
     }
     out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
-    Ok(out)
+    Ok(())
 }
 
 fn register_cgroup_name(

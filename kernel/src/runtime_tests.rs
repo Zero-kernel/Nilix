@@ -3604,6 +3604,41 @@ impl RuntimeTest for CpusetIsolationTest {
                 ));
             }
 
+            // Exercise the registered status lookup on a detached PCB. A
+            // disjoint request falls back to the child cpuset for a normal
+            // task, whereas a pinned kernel thread has no eligible CPU.
+            {
+                use kernel_core::process::{try_task_cpu_mask, Process, ProcessNameSnapshot};
+
+                let pcb = Process::try_new_pcb(
+                    0x0470_0001,
+                    1,
+                    ProcessNameSnapshot::from_parts("cpuset-status", ""),
+                    120,
+                )
+                .map_err(|_| String::from("Failed to allocate cpuset status fixture"))?;
+                let mut task = pcb.lock();
+                task.cpuset_id = child_id.0;
+                task.allowed_cpus = affinity_mismatch;
+                let fallback = try_task_cpu_mask(&task);
+                task.is_kthread = true;
+                let pinned = try_task_cpu_mask(&task);
+                task.allowed_cpus = 0;
+                let inherited = try_task_cpu_mask(&task);
+                drop(task);
+                if fallback != Some(first_mask)
+                    || pinned != Some(0)
+                    || inherited != Some(first_mask)
+                {
+                    return Err(alloc::format!(
+                        "Unexpected status masks for child cpuset: {:?}, {:?}, {:?}",
+                        fallback,
+                        pinned,
+                        inherited
+                    ));
+                }
+            }
+
             // Test is_cpu_allowed with matching CPU
             if !cpuset::is_cpu_allowed(first_cpu, child_id, first_mask) {
                 return Err(alloc::format!(
