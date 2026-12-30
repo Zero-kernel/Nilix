@@ -711,6 +711,33 @@ pub fn take_current_syscall_iretq() -> Option<(u64, u64, u64)> {
     taken
 }
 
+/// Non-blocking variant of [`take_current_syscall_iretq`] safe to call with
+/// interrupts disabled (`IF=0`) at the final syscall-return boundary.
+///
+/// Returns `Ok(Some(...))` if an overlay was taken, `Ok(None)` if this task
+/// has no pending syscall IRETQ overlay, or `Err(())` if `PROCESS_TABLE` or
+/// the PCB lock was transiently contended (caller must briefly unmask IRQs and
+/// retry).
+pub fn try_take_current_syscall_iretq() -> Result<Option<(u64, u64, u64)>, ()> {
+    let Some(pid) = current_pid() else {
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        return Ok(None);
+    };
+    match crate::process::try_with_process_ref(pid, |proc_arc| {
+        let mut proc = proc_arc.try_lock().ok_or(())?;
+        let taken = proc.ptrace_irq_rip_rflags.take_syscall();
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        Ok(taken)
+    }) {
+        Some(Some(res)) => res,
+        Some(None) => {
+            cpu_local::current_cpu().set_syscall_iretq_pending(false);
+            Ok(None)
+        }
+        None => Err(()),
+    }
+}
+
 /// Translate a sender's global PID (`sender_global_tgid`) into the tracee's
 /// owning PID namespace, matching Linux `send_signal_locked` (`task_tgid_nr_ns`).
 ///
@@ -9166,6 +9193,109 @@ mod ptrace_tests {
         assert_eq!(
             classify_elf_demand_write(&mm, bss_base + 0x2000, false),
             None
+        );
+    }
+
+    #[test]
+    fn try_take_current_syscall_iretq_clears_or_preserves_pending_flag() {
+        use crate::process::{
+            current_pid, force_init_current_pid, set_current_pid, Process, ProcessNameSnapshot,
+            PtraceRipRflags, PROCESS_TABLE,
+        };
+
+        struct IretqFixture {
+            pid: Option<ProcessId>,
+            saved_pid: Option<ProcessId>,
+            saved_iretq: bool,
+        }
+        impl Drop for IretqFixture {
+            fn drop(&mut self) {
+                let removed = self.pid.and_then(|pid| {
+                    let mut table = PROCESS_TABLE.lock();
+                    if pid < table.len() {
+                        table[pid].take()
+                    } else {
+                        None
+                    }
+                });
+                drop(removed);
+                set_current_pid(self.saved_pid);
+                cpu_local::current_cpu().set_syscall_iretq_pending(self.saved_iretq);
+            }
+        }
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        force_init_current_pid();
+        let saved_pid = current_pid();
+        let saved_iretq = cpu_local::current_cpu().has_syscall_iretq_pending();
+        let mut fixture = IretqFixture {
+            pid: None,
+            saved_pid,
+            saved_iretq,
+        };
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        fixture.pid = Some(pid);
+        let pcb = Process::try_new_pcb(
+            pid,
+            0,
+            ProcessNameSnapshot::from_parts("iretq_try", ""),
+            120,
+        )
+        .expect("iretq test pcb");
+        pcb.lock().ptrace_irq_rip_rflags = PtraceRipRflags::Syscall {
+            rip: 0x401000,
+            rflags: 0x202,
+            frame_ptr: 0x7fff_0000,
+        };
+        let prev_placeholder = {
+            let mut table = PROCESS_TABLE.lock();
+            table[pid].replace(pcb)
+        };
+        drop(prev_placeholder);
+
+        set_current_pid(Some(pid));
+        cpu_local::current_cpu().set_syscall_iretq_pending(true);
+
+        // 1. PCB contention returns Err(()) and preserves `syscall_iretq_pending`.
+        {
+            let pcb = crate::process::get_process(pid).expect("pcb present");
+            let _held = pcb.lock();
+            assert_eq!(try_take_current_syscall_iretq(), Err(()));
+            assert!(
+                cpu_local::current_cpu().has_syscall_iretq_pending(),
+                "contention must preserve syscall_iretq_pending for retry"
+            );
+        }
+
+        // 2. Uncontended consumption returns Ok(Some(...)) and clears `syscall_iretq_pending`.
+        let taken = crate::retry_hosted_contention(|| match try_take_current_syscall_iretq() {
+            Err(()) => {
+                assert!(cpu_local::current_cpu().has_syscall_iretq_pending());
+                None
+            }
+            Ok(val) => Some(val),
+        });
+        assert_eq!(taken, Some((0x401000, 0x202, 0x7fff_0000)));
+        assert!(
+            !cpu_local::current_cpu().has_syscall_iretq_pending(),
+            "Ok(Some) must clear per-CPU syscall_iretq_pending"
+        );
+
+        // 3. Repeated call with flag re-armed returns Ok(None) and clears `syscall_iretq_pending`.
+        cpu_local::current_cpu().set_syscall_iretq_pending(true);
+        let second = crate::retry_hosted_contention(|| match try_take_current_syscall_iretq() {
+            Err(()) => {
+                assert!(cpu_local::current_cpu().has_syscall_iretq_pending());
+                None
+            }
+            Ok(val) => Some(val),
+        });
+        assert_eq!(second, None);
+        assert!(
+            !cpu_local::current_cpu().has_syscall_iretq_pending(),
+            "Ok(None) must clear per-CPU syscall_iretq_pending"
         );
     }
 

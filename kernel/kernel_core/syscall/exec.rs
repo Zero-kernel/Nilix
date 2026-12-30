@@ -610,7 +610,9 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
 pub(super) fn yield_and_halt() {
     yield_with_deferred_work();
     if x86_64::instructions::interrupts::are_enabled() {
-        x86_64::instructions::hlt();
+        crate::process::halt_in_place_parked_process_ctx(|| {
+            x86_64::instructions::hlt();
+        });
     } else {
         core::hint::spin_loop();
     }
@@ -2107,6 +2109,8 @@ pub(super) fn exec_from_bytes(
         proc.rseq_len = 0;
         proc.rseq_sig = 0;
         proc.rseq_last_cpu = u32::MAX;
+        proc.rseq_preempt_seq = 0;
+        proc.rseq_handled_preempt_seq = 0;
         // The set_tid_address word is address-space-local too (Linux clears
         // it in exec_mm_release). Without this, an exit after an exec that did
         // not re-register zeroes and futex-wakes an address in the new image.

@@ -5021,7 +5021,9 @@ extern "C" fn timer_irq_exit_user(
         }
     }
 
-    let mut rseq_update = Ok(None);
+    let mut early_rseq_fault: Option<kernel_core::syscall::IrqRseqFault> = None;
+    let mut signal_rseq_residency_retry = false;
+    let mut initial_pending_rseq_commit: Option<(kernel_core::process::ProcessId, u32, u16)> = None;
     let mut irq_signal_post: Option<(
         kernel_core::process::ProcessId,
         bool,
@@ -5083,6 +5085,48 @@ extern "C" fn timer_irq_exit_user(
                     r15,
                 )) = extract_irq_user_context(gpr, stack_frame)
                 {
+                    // Helper to run the detailed IRQ-return rseq check when no
+                    // signal handler redirected execution (preserving any
+                    // `CommitPending` bookkeeping and thread-directed SIGSEGV).
+                    fn apply_detailed_irq_rseq(
+                        pid: kernel_core::process::ProcessId,
+                        stack_frame: &mut x86_64::structures::idt::InterruptStackFrameValue,
+                        initial_pending_rseq_commit: &mut Option<(
+                            kernel_core::process::ProcessId,
+                            u32,
+                            u16,
+                        )>,
+                        early_rseq_fault: &mut Option<kernel_core::syscall::IrqRseqFault>,
+                    ) {
+                        match kernel_core::syscall::try_rseq_on_irq_return_detailed(
+                            pid,
+                            stack_frame.instruction_pointer.as_u64(),
+                        ) {
+                            kernel_core::syscall::IrqRseqOutcome::Aborted(new_rip) => {
+                                stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
+                            }
+                            kernel_core::syscall::IrqRseqOutcome::CommitPending {
+                                pid: commit_pid,
+                                committed_cpu,
+                                preempt_seq,
+                                aborted_rip,
+                            } => {
+                                if let Some(new_rip) = aborted_rip {
+                                    stack_frame.instruction_pointer =
+                                        x86_64::VirtAddr::new(new_rip);
+                                }
+                                *initial_pending_rseq_commit =
+                                    Some((commit_pid, committed_cpu, preempt_seq));
+                            }
+                            kernel_core::syscall::IrqRseqOutcome::Fault(fault) => {
+                                *early_rseq_fault = Some(fault);
+                            }
+                            kernel_core::syscall::IrqRseqOutcome::NoAction
+                            | kernel_core::syscall::IrqRseqOutcome::Contended
+                            | kernel_core::syscall::IrqRseqOutcome::ResidencyRetry => {}
+                        }
+                    }
+
                     // arch-3: Check whether this task actually has a deliverable
                     // signal before capturing FPU state (avoids an XSAVE on every
                     // user-mode tick), and if FPU capture contends on a parked
@@ -5094,17 +5138,26 @@ extern "C" fn timer_irq_exit_user(
                             // (normal tick, pending_kill, SIGKILL/SIGSTOP, or traced
                             // task), we must still request reschedule so preemptive
                             // scheduling and deferred fatal/stop/ptrace handling run.
-                            rseq_update = kernel_core::syscall::try_rseq_on_irq_return(pid, rip);
+                            apply_detailed_irq_rseq(
+                                pid,
+                                stack_frame,
+                                &mut initial_pending_rseq_commit,
+                                &mut early_rseq_fault,
+                            );
                             kernel_core::request_resched_from_irq();
                         }
                         Some(true) => {
                             let mut fpu_state = AlignedFpuBuf::zeroed();
                             if unsafe { try_capture_irq_sigframe_fpu(pid, &mut fpu_state) } {
                                 // Try to deliver (all-try_lock call graph, FIX A).
+                                // Pass `&mut rip` and `&mut initial_pending_rseq_commit` so any
+                                // rseq abort RIP or pending `rseq_last_cpu` commit survives even
+                                // if signal-frame commit encounters contention and defers (R10-02/R10-03).
+                                let mut rip = rip;
                                 let delivery =
                                     kernel_core::syscall::try_deliver_signal_on_irq_return(
                                         pid as u64,
-                                        rip,
+                                        &mut rip,
                                         rsp,
                                         rflags,
                                         rax,
@@ -5123,6 +5176,7 @@ extern "C" fn timer_irq_exit_user(
                                         r14,
                                         r15,
                                         &fpu_state.0,
+                                        &mut initial_pending_rseq_commit,
                                     );
                                 if let Ok(Some(redir)) = delivery {
                                     // Delivery succeeded — redirect the interrupted context and
@@ -5157,18 +5211,48 @@ extern "C" fn timer_irq_exit_user(
                                     // Do NOT call request_resched_from_irq — we just redirected the return.
                                     // Fall through to irq_restore_fpu and IRETQ.
                                 } else {
-                                    // Only deferred delivery needs a migration check. A
-                                    // failed signal-time fixup already owes one SIGSEGV.
-                                    rseq_update = delivery.and_then(|_| {
-                                        kernel_core::syscall::try_rseq_on_irq_return(pid, rip)
-                                    });
+                                    // Preserve any signal-time rseq abort RIP even when signal-frame
+                                    // commit deferred on contention (R10-02).
+                                    if rip != stack_frame.instruction_pointer.as_u64() {
+                                        stack_frame.instruction_pointer =
+                                            x86_64::VirtAddr::new(rip);
+                                    }
+                                    match delivery {
+                                        Err(kernel_core::syscall::IrqSignalDeliveryError::RseqFault(
+                                            fault,
+                                        )) => {
+                                            early_rseq_fault = Some(fault);
+                                        }
+                                        Err(
+                                            kernel_core::syscall::IrqSignalDeliveryError::RseqResidencyRetry,
+                                        ) => {
+                                            // Signal-time rseq usercopy hit a recoverable IF=0
+                                            // residency fault: force IF=1 process-context rseq
+                                            // reconciliation regardless of CPU/seq equality and
+                                            // retry signal delivery (B2-02 / C-M6).
+                                            signal_rseq_residency_retry = true;
+                                        }
+                                        Ok(None) => {
+                                            apply_detailed_irq_rseq(
+                                                pid,
+                                                stack_frame,
+                                                &mut initial_pending_rseq_commit,
+                                                &mut early_rseq_fault,
+                                            );
+                                        }
+                                        Ok(Some(_)) => {}
+                                    }
                                     kernel_core::request_resched_from_irq();
                                 }
                             } else {
                                 // FPU state parked in PCB and lock contended — defer
                                 // delivery rather than corrupting user FP/SIMD state.
-                                rseq_update =
-                                    kernel_core::syscall::try_rseq_on_irq_return(pid, rip);
+                                apply_detailed_irq_rseq(
+                                    pid,
+                                    stack_frame,
+                                    &mut initial_pending_rseq_commit,
+                                    &mut early_rseq_fault,
+                                );
                                 kernel_core::request_resched_from_irq();
                             }
                         }
@@ -5182,22 +5266,45 @@ extern "C" fn timer_irq_exit_user(
             }
         } else {
             // If no signal redirected the Ring-3 return, refresh rseq CPU-ID
-            // and abort any active rseq critical section on cross-CPU migration.
+            // and abort any active rseq critical section on cross-CPU migration,
+            // preserving any `CommitPending` bookkeeping for the final gate (R10-03).
             if !retry_pending_exit {
                 if let Some(pid) = kernel_core::process::current_pid() {
-                    rseq_update = kernel_core::syscall::try_rseq_on_irq_return(
+                    match kernel_core::syscall::try_rseq_on_irq_return_detailed(
                         pid,
                         stack_frame.instruction_pointer.as_u64(),
-                    );
+                    ) {
+                        kernel_core::syscall::IrqRseqOutcome::Aborted(new_rip) => {
+                            stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
+                        }
+                        kernel_core::syscall::IrqRseqOutcome::CommitPending {
+                            pid: commit_pid,
+                            committed_cpu,
+                            preempt_seq,
+                            aborted_rip,
+                        } => {
+                            if let Some(new_rip) = aborted_rip {
+                                stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
+                            }
+                            initial_pending_rseq_commit =
+                                Some((commit_pid, committed_cpu, preempt_seq));
+                        }
+                        kernel_core::syscall::IrqRseqOutcome::Fault(fault) => {
+                            early_rseq_fault = Some(fault);
+                        }
+                        kernel_core::syscall::IrqRseqOutcome::NoAction
+                        | kernel_core::syscall::IrqRseqOutcome::Contended
+                        | kernel_core::syscall::IrqRseqOutcome::ResidencyRetry => {}
+                    }
                 }
             }
             kernel_core::request_resched_from_irq();
         }
     }
 
-    if let Ok(Some(new_rip)) = rseq_update {
-        stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
-    }
+    let mut rseq_fault_already_delivered = early_rseq_fault.is_some();
+    let mut retry_signal_after_rseq_residency = false;
+    let mut final_force_rseq_residency_retry = false;
 
     // VT-d fault progress: a syscall-free Ring-3 workload must not starve
     // blocking fault containment forever. EOI is complete, the interrupted
@@ -5212,14 +5319,33 @@ extern "C" fn timer_irq_exit_user(
         x86_interrupts::enable();
         debug_assert!(x86_interrupts::are_enabled());
         // Back on the task stack with kernel GS/CR3. The IRQ hooks have
-        // dropped all PCB and MM references. Send before any callback or
-        // schedule, as a fatal default action may never return.
-        if let Err(fault) = rseq_update {
-            if let Some(pid) = fault.into_current_target(current_pid()) {
-                let _ = kernel_core::signal::send_signal_kernel(
+        // dropped all PCB and MM references. Send thread-directed SIGSEGV
+        // before any callback or schedule (never routing to a sibling — R9-03/R10-01),
+        // as a fatal default/blocked/ignored action terminates immediately.
+        if let Some(fault) = early_rseq_fault {
+            deliver_irq_rseq_fault_thread_directed(fault);
+        } else if signal_rseq_residency_retry {
+            // Forced IF=1 process-context rseq recovery for a signal-time
+            // residency fault on the same CPU with unchanged preemption seq
+            // (B2-02 / C-M6). Preserves any abort RIP on `stack_frame`.
+            if let Some(pid) = kernel_core::process::current_pid() {
+                match kernel_core::syscall::try_rseq_fixup_process_ctx_forced(
                     pid,
-                    kernel_core::signal::Signal::SIGSEGV,
-                );
+                    stack_frame.instruction_pointer.as_u64(),
+                    true,
+                ) {
+                    Ok(Some(new_rip)) => {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
+                        retry_signal_after_rseq_residency = true;
+                    }
+                    Ok(None) => {
+                        retry_signal_after_rseq_residency = true;
+                    }
+                    Err(fault) => {
+                        rseq_fault_already_delivered = true;
+                        deliver_irq_rseq_fault_thread_directed(fault);
+                    }
+                }
             }
         }
         kernel_core::drain_requested_soft_progress();
@@ -5297,6 +5423,117 @@ extern "C" fn timer_irq_exit_user(
         // build the user signal frame immediately via the stack-growing task-context
         // path (matching `#DB`/`#BP` stops) so a CPU-bound tracee whose frame
         // extends below the committed stack floor never loops deferring delivery.
+        // If signal-time rseq residency recovery just succeeded with IF=1 and
+        // no ptrace stop already delivered a handler, immediately retry IRQ
+        // signal delivery using the updated `stack_frame.instruction_pointer`
+        // (which preserves any abort RIP from process-context rseq fixup).
+        if retry_signal_after_rseq_residency
+            && !ptrace_deliver_handler
+            && !rseq_fault_already_delivered
+        {
+            if let Some(pid) = kernel_core::process::current_pid() {
+                if let Some((
+                    mut rip,
+                    rsp,
+                    rflags,
+                    rax,
+                    rbx,
+                    rcx,
+                    rdx,
+                    rsi,
+                    rdi,
+                    rbp,
+                    r8,
+                    r9,
+                    r10,
+                    r11,
+                    r12,
+                    r13,
+                    r14,
+                    r15,
+                )) = extract_irq_user_context(gpr, stack_frame)
+                {
+                    let mut fpu_state = AlignedFpuBuf::zeroed();
+                    if unsafe { try_capture_irq_sigframe_fpu(pid, &mut fpu_state) } {
+                        match kernel_core::syscall::try_deliver_signal_on_irq_return(
+                            pid as u64,
+                            &mut rip,
+                            rsp,
+                            rflags,
+                            rax,
+                            rbx,
+                            rcx,
+                            rdx,
+                            rsi,
+                            rdi,
+                            rbp,
+                            r8,
+                            r9,
+                            r10,
+                            r11,
+                            r12,
+                            r13,
+                            r14,
+                            r15,
+                            &fpu_state.0,
+                            &mut initial_pending_rseq_commit,
+                        ) {
+                            Ok(Some(redir)) => {
+                                gpr.rax = 0;
+                                gpr.rbx = rbx;
+                                gpr.rcx = rcx;
+                                gpr.rdx = redir.rdx;
+                                gpr.rsi = redir.rsi;
+                                gpr.rdi = redir.rdi;
+                                gpr.rbp = rbp;
+                                gpr.r8 = r8;
+                                gpr.r9 = r9;
+                                gpr.r10 = r10;
+                                gpr.r11 = r11;
+                                gpr.r12 = r12;
+                                gpr.r13 = r13;
+                                gpr.r14 = r14;
+                                gpr.r15 = r15;
+                                stack_frame.instruction_pointer =
+                                    x86_64::VirtAddr::new(redir.handler_rip);
+                                stack_frame.stack_pointer =
+                                    x86_64::VirtAddr::new(redir.handler_rsp);
+                                stack_frame.cpu_flags =
+                                    x86_64::registers::rflags::RFlags::from_bits_truncate(
+                                        redir.new_rflags,
+                                    );
+                                if redir.retarget_shared || redir.promote_frame.is_some() {
+                                    x86_interrupts::enable();
+                                    kernel_core::syscall::finish_irq_signal_delivery(
+                                        pid,
+                                        redir.retarget_shared,
+                                        redir.promote_frame,
+                                    );
+                                    x86_interrupts::disable();
+                                }
+                            }
+                            Ok(None) => {
+                                if rip != stack_frame.instruction_pointer.as_u64() {
+                                    stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                                }
+                            }
+                            Err(kernel_core::syscall::IrqSignalDeliveryError::RseqFault(fault)) => {
+                                rseq_fault_already_delivered = true;
+                                x86_interrupts::enable();
+                                deliver_irq_rseq_fault_thread_directed(fault);
+                                x86_interrupts::disable();
+                            }
+                            Err(
+                                kernel_core::syscall::IrqSignalDeliveryError::RseqResidencyRetry,
+                            ) => {
+                                final_force_rseq_residency_retry = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if ptrace_deliver_handler {
             if let Some(pid) = kernel_core::process::current_pid() {
                 if let Some((
@@ -5398,10 +5635,290 @@ extern "C" fn timer_irq_exit_user(
     // The scheduler must not re-enable interrupts, or we reintroduce the race. We use
     // x86_interrupts::without_interrupts() which is a no-op when IRQs are already disabled,
     // ensuring the scheduler runs with IRQs off.
-    if current_cpu().need_resched.load(Ordering::Acquire) {
-        x86_interrupts::without_interrupts(|| {
-            kernel_core::scheduler_hook::force_reschedule_from_irq();
-        });
+    // Unconditional registration-aware final rseq check (R9-02): even if
+    // `handle_ptrace_irq_stop()` or another CPL3 progress hook switched this
+    // task out and resumed it on another CPU with both scheduling flags now
+    // clear, reconcile `rseq(2)` under `IF=0` before `iretq`. When no thread
+    // has registered `rseq`, `any_rseq_registered_fast()` is a single relaxed
+    // load returning `false`.
+    let need_final_rseq =
+        !rseq_fault_already_delivered && kernel_core::syscall::any_rseq_registered_fast();
+    if current_cpu().need_resched.load(Ordering::Acquire)
+        || kernel_core::scheduler_hook::is_mandatory_desched_pending()
+        || need_final_rseq
+        || initial_pending_rseq_commit.is_some()
+        || final_force_rseq_residency_retry
+    {
+        let mut user_rip = stack_frame.instruction_pointer.as_u64();
+        finalize_irq_exit_user_resched_and_rseq(
+            &mut user_rip,
+            need_final_rseq,
+            rseq_fault_already_delivered,
+            initial_pending_rseq_commit,
+            final_force_rseq_residency_retry,
+            || current_cpu().need_resched.load(Ordering::Acquire),
+            kernel_core::scheduler_hook::is_mandatory_desched_pending,
+            || {
+                x86_interrupts::without_interrupts(|| {
+                    kernel_core::scheduler_hook::force_reschedule_from_irq();
+                });
+            },
+            || {
+                x86_interrupts::enable();
+                core::hint::spin_loop();
+                x86_interrupts::disable();
+            },
+            |rip| {
+                let Some(pid) = kernel_core::process::current_pid() else {
+                    return IrqExitRseqStep::NoAction;
+                };
+                match kernel_core::syscall::try_rseq_on_irq_return_detailed(pid, rip) {
+                    kernel_core::syscall::IrqRseqOutcome::NoAction => IrqExitRseqStep::NoAction,
+                    kernel_core::syscall::IrqRseqOutcome::Aborted(new_rip) => {
+                        IrqExitRseqStep::Aborted(new_rip)
+                    }
+                    kernel_core::syscall::IrqRseqOutcome::Contended => IrqExitRseqStep::Contended,
+                    kernel_core::syscall::IrqRseqOutcome::CommitPending {
+                        pid,
+                        committed_cpu,
+                        preempt_seq,
+                        aborted_rip,
+                    } => IrqExitRseqStep::CommitPending {
+                        pid,
+                        committed_cpu,
+                        preempt_seq,
+                        aborted_rip,
+                    },
+                    kernel_core::syscall::IrqRseqOutcome::ResidencyRetry => {
+                        IrqExitRseqStep::ResidencyRetry
+                    }
+                    kernel_core::syscall::IrqRseqOutcome::Fault(fault) => {
+                        IrqExitRseqStep::Fault(fault)
+                    }
+                }
+            },
+            |rip, force_reconcile| {
+                // Recoverable usercopy residency retry with IF=1 so demand-paging /
+                // swap-in can bring in a valid nonresident `rseq` page (B-06 / B2-02).
+                x86_interrupts::enable();
+                let res = match kernel_core::process::current_pid() {
+                    Some(pid) => kernel_core::syscall::try_rseq_fixup_process_ctx_forced(
+                        pid,
+                        rip,
+                        force_reconcile,
+                    ),
+                    None => Ok(None),
+                };
+                x86_interrupts::disable();
+                res
+            },
+            kernel_core::syscall::try_commit_rseq_last_cpu,
+            |fault| {
+                // Safe CPL3 point: EOI complete, irq_count == 0, kernel GS/CR3
+                // active, no locks held. Briefly unmask IRQs to deliver
+                // thread-directed SIGSEGV (terminating if default/blocked/ignored),
+                // then re-disable IRQs before the loop rechecks mandatory
+                // scheduling obligations.
+                x86_interrupts::enable();
+                deliver_irq_rseq_fault_thread_directed(fault);
+                x86_interrupts::disable();
+            },
+        );
+        stack_frame.instruction_pointer = x86_64::VirtAddr::new(user_rip);
+    }
+}
+
+/// Enforce Linux `force_sigsegv(SIGSEGV)` termination for an invalid/corrupt
+/// `rseq(2)` ABI area observed on IRQ return (R9-03 / R10-01 / R11-01 / B-05).
+///
+/// Uses the shared [`kernel_core::signal::terminate_rseq_fault_self`] helper so
+/// IRQ return, syscall return, and signal delivery record identical
+/// `WIFSIGNALED(SIGSEGV)` wait-status metadata.
+#[cold]
+fn deliver_irq_rseq_fault_thread_directed(fault: kernel_core::syscall::IrqRseqFault) {
+    if let Some(pid) = fault.into_current_target(current_pid()) {
+        kernel_core::signal::terminate_rseq_fault_self(pid);
+    }
+}
+
+/// Final Ring-3 IRQ-return scheduling + post-migration `rseq(2)`
+/// reconciliation loop (R5-1 / R8-02 / R9-01 / R9-02 / R9-03).
+///
+/// Entry and exit invariant: `IF=0` (interrupts disabled).
+/// - Runs `force_resched_irq_off` whenever `need_resched` or
+///   `is_mandatory_pending` is armed.
+/// - Preserves any unsatisfied mandatory descheduling obligation across
+///   transient lock contention via `brief_unmask_and_relock`.
+/// - Reconciles `rseq(2)` under `IF=0` whenever `initial_need_rseq_reconcile`
+///   is set (covering ptrace-stop/soft-progress migrations even when no further
+///   reschedule is pending) OR after any scheduling attempt:
+///   - `Aborted(new_rip)`: redirects `*user_rip` and completes.
+///   - `Contended`: briefly unmasks and retries from the top (rechecking
+///     mandatory desched).
+///   - `CommitPending { pid, committed_cpu, aborted_rip }`: IMMEDIATELY preserves
+///     `aborted_rip` in `*user_rip`, unmasks, commits `proc.rseq_last_cpu` via
+///     `try_commit_last_cpu`, and re-verifies `rseq` + mandatory desched under
+///     `IF=0` so `rseq_last_cpu` is never silently lost and any further migration
+///     during the retry window is caught.
+///   - `Fault(fault)`: delivers thread-directed `SIGSEGV` at most once across
+///     the entire IRQ exit (honoring `initial_rseq_fault_delivered`), then
+///     rechecks mandatory desched under `IF=0`.
+enum IrqExitRseqStep<F> {
+    NoAction,
+    Aborted(u64),
+    Contended,
+    CommitPending {
+        pid: usize,
+        committed_cpu: u32,
+        preempt_seq: u16,
+        aborted_rip: Option<u64>,
+    },
+    ResidencyRetry,
+    Fault(F),
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn finalize_irq_exit_user_resched_and_rseq<
+    F,
+    NeedResched,
+    IsMandatory,
+    ForceResched,
+    BriefUnmask,
+    TryRseq,
+    RetryRseqProcessCtx,
+    TryCommitLastCpu,
+    DeliverFault,
+>(
+    user_rip: &mut u64,
+    initial_need_rseq_reconcile: bool,
+    initial_rseq_fault_delivered: bool,
+    initial_pending_commit: Option<(usize, u32, u16)>,
+    initial_force_residency_retry: bool,
+    mut need_resched: NeedResched,
+    mut is_mandatory_pending: IsMandatory,
+    mut force_resched_irq_off: ForceResched,
+    mut brief_unmask_and_relock: BriefUnmask,
+    mut try_rseq: TryRseq,
+    mut retry_rseq_process_ctx: RetryRseqProcessCtx,
+    mut try_commit_last_cpu: TryCommitLastCpu,
+    mut deliver_fault: DeliverFault,
+) where
+    NeedResched: FnMut() -> bool,
+    IsMandatory: FnMut() -> bool,
+    ForceResched: FnMut(),
+    BriefUnmask: FnMut(),
+    TryRseq: FnMut(u64) -> IrqExitRseqStep<F>,
+    RetryRseqProcessCtx: FnMut(u64, bool) -> Result<Option<u64>, F>,
+    TryCommitLastCpu: FnMut(usize, u32, u16) -> Result<(), ()>,
+    DeliverFault: FnMut(F),
+{
+    let mut rseq_fault_delivered = initial_rseq_fault_delivered;
+    let mut need_rseq_reconcile = initial_need_rseq_reconcile && !rseq_fault_delivered;
+    let mut pending_commit = initial_pending_commit;
+    let mut force_residency_retry = initial_force_residency_retry && !rseq_fault_delivered;
+    loop {
+        if need_resched() || is_mandatory_pending() {
+            force_resched_irq_off();
+            if !rseq_fault_delivered {
+                need_rseq_reconcile = true;
+            }
+            if is_mandatory_pending() {
+                brief_unmask_and_relock();
+                continue;
+            }
+        }
+        if force_residency_retry && !rseq_fault_delivered {
+            force_residency_retry = false;
+            match retry_rseq_process_ctx(*user_rip, true) {
+                Ok(aborted_rip) => {
+                    if let Some(new_rip) = aborted_rip {
+                        *user_rip = new_rip;
+                    }
+                    need_rseq_reconcile = true;
+                    continue;
+                }
+                Err(fault) => {
+                    rseq_fault_delivered = true;
+                    need_rseq_reconcile = false;
+                    deliver_fault(fault);
+                    continue;
+                }
+            }
+        }
+        if let Some((pid, committed_cpu, preempt_seq)) = pending_commit {
+            if try_commit_last_cpu(pid, committed_cpu, preempt_seq).is_ok() {
+                pending_commit = None;
+                // Re-check `try_rseq` once after committing `rseq_last_cpu` in
+                // case the task migrated or was preempted again while unmasked.
+                if !rseq_fault_delivered {
+                    need_rseq_reconcile = true;
+                }
+            } else {
+                brief_unmask_and_relock();
+                continue;
+            }
+        }
+        if need_rseq_reconcile && !rseq_fault_delivered {
+            match try_rseq(*user_rip) {
+                IrqExitRseqStep::NoAction => {
+                    need_rseq_reconcile = false;
+                }
+                IrqExitRseqStep::Aborted(new_rip) => {
+                    *user_rip = new_rip;
+                    need_rseq_reconcile = false;
+                }
+                IrqExitRseqStep::Contended => {
+                    brief_unmask_and_relock();
+                    continue;
+                }
+                IrqExitRseqStep::CommitPending {
+                    pid,
+                    committed_cpu,
+                    preempt_seq,
+                    aborted_rip,
+                } => {
+                    if let Some(new_rip) = aborted_rip {
+                        *user_rip = new_rip;
+                    }
+                    pending_commit = Some((pid, committed_cpu, preempt_seq));
+                    brief_unmask_and_relock();
+                    continue;
+                }
+                IrqExitRseqStep::ResidencyRetry => {
+                    match retry_rseq_process_ctx(*user_rip, false) {
+                        Ok(aborted_rip) => {
+                            if let Some(new_rip) = aborted_rip {
+                                *user_rip = new_rip;
+                            }
+                            // Re-verify under IF=0 in case another migration or
+                            // preemption occurred while IRQs were enabled.
+                            need_rseq_reconcile = true;
+                            continue;
+                        }
+                        Err(fault) => {
+                            rseq_fault_delivered = true;
+                            need_rseq_reconcile = false;
+                            deliver_fault(fault);
+                            continue;
+                        }
+                    }
+                }
+                IrqExitRseqStep::Fault(fault) => {
+                    rseq_fault_delivered = true;
+                    need_rseq_reconcile = false;
+                    deliver_fault(fault);
+                    continue;
+                }
+            }
+        }
+        if !is_mandatory_pending()
+            && pending_commit.is_none()
+            && !need_rseq_reconcile
+            && !force_residency_retry
+        {
+            break;
+        }
     }
 }
 
@@ -6396,6 +6913,319 @@ mod spurious_idt_tests {
                 eoi_slave: true,
             }
         );
+    }
+
+    #[test]
+    fn irq_exit_boundary_reconciles_rseq_after_mandatory_resched_migration() {
+        use core::cell::Cell;
+
+        // 1. Task interrupted inside an rseq critical section on CPU A hits
+        //    mandatory budget exhaustion, switches out, and resumes on CPU B.
+        //    - First rseq check contends before user fixup (`Contended`) ->
+        //      briefly unmasks (late timer IRQ re-arms mandatory desched) ->
+        //      reschedules again.
+        //    - Next rseq check updates userspace to CPU B & computes abort RIP
+        //      0x401900 (clearing userspace `rseq_cs`), but post-fixup PCB lock
+        //      contends (`CommitPending`, R9-01).
+        //    - First `try_commit_last_cpu` also contends; second succeeds and
+        //      writes `rseq_last_cpu = 1`. Abort RIP 0x401900 is preserved even
+        //      though `rseq_cs` was already cleared!
+        let mut user_rip = 0x401200u64;
+        let irqs_enabled = Cell::new(false);
+        let need_resched = Cell::new(true);
+        let mandatory_pending = Cell::new(true);
+        let current_cpu_sim = Cell::new(0u32);
+        let rseq_last_cpu = Cell::new(0u32);
+        let userspace_cs_active = Cell::new(true);
+        let rseq_contend_once = Cell::new(true);
+        let commit_contend_once = Cell::new(true);
+        let resched_calls = Cell::new(0usize);
+
+        finalize_irq_exit_user_resched_and_rseq(
+            &mut user_rip,
+            true,
+            false,
+            None,
+            false,
+            || need_resched.get(),
+            || mandatory_pending.get(),
+            || {
+                assert!(!irqs_enabled.get(), "force_resched must run with IF=0");
+                let call = resched_calls.get() + 1;
+                resched_calls.set(call);
+                need_resched.set(false);
+                if call == 1 {
+                    // Migrate task from CPU 0 -> CPU 1 during mandatory switch.
+                    current_cpu_sim.set(1);
+                }
+                mandatory_pending.set(false);
+            },
+            || {
+                irqs_enabled.set(true);
+                // Late timer IRQ re-arms mandatory desched during unmask window.
+                if resched_calls.get() == 1 {
+                    mandatory_pending.set(true);
+                }
+                irqs_enabled.set(false);
+            },
+            |rip| -> IrqExitRseqStep<usize> {
+                assert!(!irqs_enabled.get(), "rseq check must run with IF=0");
+                if rseq_contend_once.get() {
+                    rseq_contend_once.set(false);
+                    return IrqExitRseqStep::Contended;
+                }
+                if rseq_last_cpu.get() != current_cpu_sim.get() {
+                    let abort = if userspace_cs_active.get() {
+                        assert_eq!(rip, 0x401200);
+                        userspace_cs_active.set(false);
+                        Some(0x401900)
+                    } else {
+                        None
+                    };
+                    // Simulate post-fixup PCB lock contention (`CommitPending`).
+                    return IrqExitRseqStep::CommitPending {
+                        pid: 77,
+                        committed_cpu: current_cpu_sim.get(),
+                        preempt_seq: 1,
+                        aborted_rip: abort,
+                    };
+                }
+                IrqExitRseqStep::NoAction
+            },
+            |_, _| panic!("unexpected residency retry"),
+            |pid, cpu, _seq| {
+                assert!(!irqs_enabled.get(), "commit must run with IF=0");
+                assert_eq!(pid, 77);
+                if commit_contend_once.get() {
+                    commit_contend_once.set(false);
+                    return Err(());
+                }
+                rseq_last_cpu.set(cpu);
+                Ok(())
+            },
+            |_| panic!("unexpected rseq fault"),
+        );
+        assert!(!irqs_enabled.get(), "must return to IRETQ with IF=0");
+        assert!(!mandatory_pending.get());
+        assert_eq!(resched_calls.get(), 2);
+        assert_eq!(
+            rseq_last_cpu.get(),
+            1,
+            "rseq_last_cpu MUST be committed even after post-fixup PCB contention (R9-01)"
+        );
+        assert_eq!(
+            user_rip, 0x401900,
+            "abort RIP MUST be preserved across CommitPending retries (R9-01)"
+        );
+
+        // 2. Ptrace-stop migration (R9-02): task migrated during
+        //    `handle_ptrace_irq_stop()` so BOTH `need_resched` and
+        //    `mandatory_pending` are ALREADY false at the final gate, yet
+        //    `initial_need_rseq_reconcile == true` still reconciles rseq and
+        //    aborts the critical section under IF=0!
+        let mut ptrace_rip = 0x403000u64;
+        let irqs_p = Cell::new(false);
+        let ptrace_last_cpu = Cell::new(0u32);
+        let ptrace_resched_calls = Cell::new(0usize);
+        finalize_irq_exit_user_resched_and_rseq(
+            &mut ptrace_rip,
+            true,
+            false,
+            None,
+            false,
+            || false,
+            || false,
+            || ptrace_resched_calls.set(ptrace_resched_calls.get() + 1),
+            || {
+                irqs_p.set(true);
+                irqs_p.set(false);
+            },
+            |rip| -> IrqExitRseqStep<usize> {
+                assert!(!irqs_p.get());
+                assert_eq!(rip, 0x403000);
+                ptrace_last_cpu.set(2);
+                IrqExitRseqStep::Aborted(0x403500)
+            },
+            |_, _| panic!("unexpected residency retry"),
+            |_, _, _| Ok(()),
+            |_| panic!("unexpected fault"),
+        );
+        assert_eq!(ptrace_resched_calls.get(), 0);
+        assert_eq!(ptrace_last_cpu.get(), 2);
+        assert_eq!(ptrace_rip, 0x403500);
+
+        // 3. Corrupt rseq user area after migration queues thread-directed
+        //    SIGSEGV at most once with IRQs unmasked and re-verifies mandatory
+        //    desched with IF=0 (and respects `initial_rseq_fault_delivered`
+        //    from an earlier IRQ-exit fault — R9-03).
+        let mut fault_rip = 0x402000u64;
+        let irqs_enabled2 = Cell::new(false);
+        let need_resched2 = Cell::new(true);
+        let mandatory2 = Cell::new(false);
+        let faults_delivered = Cell::new(0usize);
+        let resched2 = Cell::new(0usize);
+        finalize_irq_exit_user_resched_and_rseq(
+            &mut fault_rip,
+            true,
+            false,
+            None,
+            false,
+            || need_resched2.get(),
+            || mandatory2.get(),
+            || {
+                assert!(!irqs_enabled2.get());
+                resched2.set(resched2.get() + 1);
+                need_resched2.set(false);
+                mandatory2.set(false);
+            },
+            || {
+                irqs_enabled2.set(true);
+                irqs_enabled2.set(false);
+            },
+            |_| -> IrqExitRseqStep<usize> {
+                assert!(!irqs_enabled2.get());
+                IrqExitRseqStep::Fault(42)
+            },
+            |_, _| panic!("unexpected residency retry"),
+            |_, _, _| Ok(()),
+            |pid| {
+                assert_eq!(pid, 42);
+                irqs_enabled2.set(true);
+                faults_delivered.set(faults_delivered.get() + 1);
+                // Simulate timer IRQ firing during SIGSEGV delivery.
+                mandatory2.set(true);
+                irqs_enabled2.set(false);
+            },
+        );
+        assert!(!irqs_enabled2.get());
+        assert!(!mandatory2.get());
+        assert_eq!(faults_delivered.get(), 1);
+        assert_eq!(resched2.get(), 2);
+        assert_eq!(fault_rip, 0x402000);
+
+        // 4. Carried `initial_pending_commit` from early/signal reconciliation
+        //    (R10-03): early path wrote CPU 1 to userspace while PCB kept CPU 0
+        //    due to contention, then task migrated BACK to CPU 0 before final gate.
+        //    Final gate MUST commit CPU 1 first and then re-run `try_rseq` which
+        //    detects `cur_cpu (0) != rseq_last_cpu (1)` and updates userspace to 0!
+        let mut carried_rip = 0x404000u64;
+        let irqs_c = Cell::new(false);
+        let carried_pcb_last_cpu = Cell::new(0u32);
+        let carried_user_cpu = Cell::new(1u32);
+        finalize_irq_exit_user_resched_and_rseq(
+            &mut carried_rip,
+            true,
+            false,
+            Some((88, 1, 0)),
+            false,
+            || false,
+            || false,
+            || panic!("no reschedule expected"),
+            || {
+                irqs_c.set(true);
+                irqs_c.set(false);
+            },
+            |_rip| -> IrqExitRseqStep<usize> {
+                assert!(!irqs_c.get());
+                let cur_cpu = 0u32;
+                if carried_pcb_last_cpu.get() != cur_cpu {
+                    carried_user_cpu.set(cur_cpu);
+                    carried_pcb_last_cpu.set(cur_cpu);
+                }
+                IrqExitRseqStep::NoAction
+            },
+            |_, _| panic!("unexpected residency retry"),
+            |pid, cpu, _seq| {
+                assert_eq!(pid, 88);
+                carried_pcb_last_cpu.set(cpu);
+                Ok(())
+            },
+            |_| panic!("unexpected fault"),
+        );
+        assert_eq!(carried_pcb_last_cpu.get(), 0);
+        assert_eq!(
+            carried_user_cpu.get(),
+            0,
+            "userspace CPU-ID MUST be reconciled back to CPU 0 after committing carried CPU 1"
+        );
+
+        // 5. Recoverable residency fault under IF=0 (B-06): nonresident rseq
+        //    page triggers `ResidencyRetry`, process-context retry with IF=1
+        //    faults the page in and aborts the critical section cleanly with
+        //    zero fatal SIGSEGV, then re-verifies under IF=0!
+        let mut res_rip = 0x405000u64;
+        let irqs_r = Cell::new(false);
+        let page_resident = Cell::new(false);
+        let residency_retries = Cell::new(0usize);
+        finalize_irq_exit_user_resched_and_rseq(
+            &mut res_rip,
+            true,
+            false,
+            None,
+            false,
+            || false,
+            || false,
+            || panic!("no reschedule expected"),
+            || {
+                irqs_r.set(true);
+                irqs_r.set(false);
+            },
+            |_rip| -> IrqExitRseqStep<usize> {
+                assert!(!irqs_r.get());
+                if !page_resident.get() {
+                    IrqExitRseqStep::ResidencyRetry
+                } else {
+                    IrqExitRseqStep::NoAction
+                }
+            },
+            |rip, forced| {
+                assert!(!forced);
+                assert_eq!(rip, 0x405000);
+                residency_retries.set(residency_retries.get() + 1);
+                page_resident.set(true);
+                Ok(Some(0x405900))
+            },
+            |_, _, _| Ok(()),
+            |_| panic!("recoverable residency fault must not deliver SIGSEGV"),
+        );
+        assert_eq!(residency_retries.get(), 1);
+        assert_eq!(res_rip, 0x405900);
+
+        // 6. Signal-time rseq residency fault on the SAME CPU with unchanged
+        //    preemption sequence (B2-02 / C-M6): ordinary `try_rseq` returns
+        //    `NoAction`, yet `initial_force_residency_retry == true` MUST force
+        //    process-context reconciliation (`forced == true`) and preserve the
+        //    resulting abort RIP.
+        let mut sig_res_rip = 0x406000u64;
+        let forced_calls = Cell::new(0usize);
+        finalize_irq_exit_user_resched_and_rseq(
+            &mut sig_res_rip,
+            true,
+            false,
+            None,
+            true,
+            || false,
+            || false,
+            || panic!("no reschedule expected"),
+            || {},
+            |_rip| -> IrqExitRseqStep<usize> {
+                // Same CPU, unchanged preempt_seq -> ordinary check is NoAction.
+                IrqExitRseqStep::NoAction
+            },
+            |rip, forced| {
+                assert!(
+                    forced,
+                    "signal residency retry must force process-context fixup"
+                );
+                assert_eq!(rip, 0x406000);
+                forced_calls.set(forced_calls.get() + 1);
+                Ok(Some(0x406800))
+            },
+            |_, _, _| Ok(()),
+            |_| panic!("recoverable signal residency fault must not deliver SIGSEGV"),
+        );
+        assert_eq!(forced_calls.get(), 1);
+        assert_eq!(sig_res_rip, 0x406800);
     }
 
     #[test]

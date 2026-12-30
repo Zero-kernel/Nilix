@@ -100,6 +100,72 @@ static SCHED_PARAM_CHANGED_CB: Once<fn(usize)> = Once::new();
 /// resumed-task and first-user-task switch tails).
 static KTHREAD_ENTRY_TAIL_CB: Once<fn()> = Once::new();
 
+/// IRQ-safe lock-free callback registered by `sched` to take matching per-CPU
+/// deferred tick samples `(user_ticks, sys_ticks)` for `(pid, generation)` on
+/// the current CPU before pre-park / local execution settlement.
+static TAKE_CURRENT_TICK_DEBT_CB: Once<fn(usize, u64) -> (u64, u64)> = Once::new();
+
+/// Lock-free callback registered by `sched` to peek matching per-CPU deferred
+/// tick samples `(user_ticks, sys_ticks)` for `(pid, generation)` on a remote
+/// owning CPU during pre-migration/remote settlement so hierarchical cgroup
+/// `cpu.stat` attributes pending kernel-mode samples to the originating cgroup
+/// before membership changes (B4-04 / C4-M4).
+static PEEK_REMOTE_TICK_DEBT_CB: Once<fn(usize, usize, u64) -> (u64, u64)> = Once::new();
+
+/// Callback registered by `sched` to query a coherent snapshot of the target
+/// task's current runqueue runnable fair/idle load (`Some(0)` ONLY when confirmed
+/// empty with zero contended PCBs, `Some(load > 0)` when any Fair/Idle task is
+/// runnable, or `None` when contended/unavailable) for Linux-parity
+/// `sched_rr_get_interval(2)`.
+static RQ_FAIR_LOAD_CB: Once<fn(usize, usize) -> Option<u64>> = Once::new();
+
+/// Register the IRQ-safe per-CPU deferred tick-debt drain callback (call once from sched init).
+pub fn register_take_current_tick_debt_callback(cb: fn(usize, u64) -> (u64, u64)) {
+    let _ = TAKE_CURRENT_TICK_DEBT_CB.call_once(|| cb);
+}
+
+/// Consume any deferred tick samples `(user_ticks, sys_ticks)` recorded for
+/// `(pid, generation)` on the current CPU. Caller MUST have local IRQs masked.
+#[inline]
+pub fn take_current_tick_debt_for_self(pid: usize, generation: u64) -> (u64, u64) {
+    TAKE_CURRENT_TICK_DEBT_CB
+        .get()
+        .copied()
+        .map_or((0, 0), |cb| cb(pid, generation))
+}
+
+/// Register the lock-free remote per-CPU deferred tick-debt peek callback (call once from sched init).
+pub fn register_peek_remote_tick_debt_callback(cb: fn(usize, usize, u64) -> (u64, u64)) {
+    let _ = PEEK_REMOTE_TICK_DEBT_CB.call_once(|| cb);
+}
+
+/// Lock-free peek of any deferred tick samples `(user_ticks, sys_ticks)` queued
+/// on `cpu_id` for `(pid, generation)` without consuming them.
+#[inline]
+pub fn peek_remote_tick_debt_samples(cpu_id: usize, pid: usize, generation: u64) -> (u64, u64) {
+    PEEK_REMOTE_TICK_DEBT_CB
+        .get()
+        .copied()
+        .map_or((0, 0), |cb| cb(cpu_id, pid, generation))
+}
+
+/// Register the target-task runqueue fair-load snapshot callback (call once from sched init).
+pub fn register_rq_fair_load_callback(cb: fn(usize, usize) -> Option<u64>) {
+    let _ = RQ_FAIR_LOAD_CB.call_once(|| cb);
+}
+
+/// Query a coherent snapshot of runnable fair/idle load on the runqueue
+/// currently owning `pid` (falling back to `fallback_cpu` when off-queue),
+/// returning `None` if the scheduler callback is unregistered or sampling
+/// encountered transient contention.
+#[inline]
+pub fn query_task_rq_fair_load(pid: usize, fallback_cpu: usize) -> Option<u64> {
+    RQ_FAIR_LOAD_CB
+        .get()
+        .copied()
+        .and_then(|cb| cb(pid, fallback_cpu))
+}
+
 /// Register the post-switch tail invoked by `kthread_entry_trampoline`.
 pub fn register_kthread_entry_tail_callback(cb: fn()) {
     let _ = KTHREAD_ENTRY_TAIL_CB.call_once(|| cb);
@@ -147,6 +213,7 @@ pub fn syscall_return_is_idle() -> bool {
     cpu_local::deferred_work_bits_raw() == 0
         && !per_cpu.has_periodic_tick_pending()
         && !per_cpu.need_resched.load(Ordering::Acquire)
+        && !is_mandatory_desched_pending()
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
 }
@@ -161,6 +228,7 @@ pub fn syscall_return_is_idle_gs_fast() -> bool {
     cpu_local::deferred_work_bits_raw() == 0
         && !per_cpu.has_periodic_tick_pending()
         && !per_cpu.need_resched.load(Ordering::Acquire)
+        && !is_mandatory_desched_pending()
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
 }
@@ -584,6 +652,7 @@ pub fn reschedule_if_needed_syscall_return() {
     if cpu_local::deferred_work_bits_raw() == 0
         && !per_cpu.has_periodic_tick_pending()
         && !per_cpu.need_resched.load(Ordering::Acquire)
+        && !is_mandatory_desched_pending()
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
     {
@@ -966,6 +1035,119 @@ pub(crate) const fn should_cond_resched(
 ///   leaving `need_resched` armed for the next safe boundary.
 /// - **Slow path** (reschedule pending and safe): drains process-context deferred
 ///   work and invokes the scheduler via [`reschedule_if_needed`].
+/// Per-CPU persistent mandatory descheduling obligation set when an active
+/// task commits budget exhaustion (CBS/quota/RT), deferred quota contention,
+/// voluntary DL surrender, affinity disallow, or terminal exit.
+///
+/// Cleared ONLY when `prepare_switch` commits a context switch / idle handoff
+/// OR re-locks `old` and verifies it is genuinely eligible to continue (or
+/// when idle has no current task). Preserved across ANY number of consecutive
+/// lock-contention failures so an exhausted task cannot slip back to Ring 3.
+static MANDATORY_DESCHED_RETRY: [AtomicBool; MAX_CPUS] =
+    [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// Result of one non-blocking scheduling attempt under `IF=0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReschedAttemptResult {
+    /// Context switch (or idle handoff) completed.
+    Switched,
+    /// Outgoing task was locked and verified eligible to continue (or CPU idle).
+    VerifiedContinue,
+    /// Inconclusive transient lock contention (`CURRENT_PROCESS`, `READY_QUEUE`,
+    /// `PROCESS_TABLE`, `PCB`, tick debt, or `finish_pending_prev`).
+    Contended,
+}
+
+/// Follow-up action for `reschedule_now()` / IRQ-return after one attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MandatoryDeschedNext {
+    /// Obligation satisfied (or non-preemptible caller must defer to safe exit).
+    Done,
+    /// Process-context caller (`IF=1` on entry) must drop locks, spin briefly
+    /// with IRQs unmasked, and retry immediately (converting `VoluntaryYield`
+    /// to `Process`).
+    RetryInProcessCtx,
+    /// `IF=0` IRQ-return caller must return to the Ring-3 `iretq` boundary with
+    /// the persistent obligation still armed so it can briefly unmask IRQs and
+    /// retry.
+    ReturnForIrqBoundaryRetry,
+}
+
+/// Pure decision helper governing persistence of mandatory descheduling across
+/// consecutive lock-contention attempts AND newly arriving timer-IRQ
+/// obligations.
+///
+/// Successful switching (`Switched`) and locked eligibility verification
+/// (`VerifiedContinue`) already clear the obligation under `IF=0`. Therefore,
+/// if `mandatory_pending` is observed `true` after restoring interrupts, a
+/// live unsatisfied obligation exists (either preserved across contention or
+/// freshly published by an intervening timer IRQ) and takes precedence.
+#[inline]
+pub const fn mandatory_desched_next_action(
+    mandatory_pending: bool,
+    _attempt: ReschedAttemptResult,
+    preemptible: bool,
+    entry_if_enabled: bool,
+) -> MandatoryDeschedNext {
+    if !mandatory_pending || !preemptible {
+        return MandatoryDeschedNext::Done;
+    }
+    if entry_if_enabled {
+        MandatoryDeschedNext::RetryInProcessCtx
+    } else {
+        MandatoryDeschedNext::ReturnForIrqBoundaryRetry
+    }
+}
+
+/// Request immediate rescheduling on the current CPU at the next safe point.
+#[inline]
+pub fn set_need_resched() {
+    current_cpu().set_need_resched();
+}
+
+/// Query whether `need_resched` is currently armed on this CPU.
+#[inline]
+pub fn is_need_resched_pending() -> bool {
+    current_cpu().need_resched.load(Ordering::Acquire)
+}
+
+/// Restore `need_resched` on this CPU (used by hosted test fixtures to avoid
+/// leaking scheduling flags across tests).
+#[inline]
+pub fn restore_need_resched(pending: bool) {
+    current_cpu().need_resched.store(pending, Ordering::Release);
+}
+
+/// Assert the persistent mandatory-descheduling obligation on the current CPU
+/// along with `need_resched`.
+#[inline]
+pub fn mark_mandatory_desched_retry() {
+    let cpu = current_cpu_id();
+    if cpu < MAX_CPUS {
+        MANDATORY_DESCHED_RETRY[cpu].store(true, Ordering::Release);
+    }
+    current_cpu().set_need_resched();
+}
+
+/// Return whether the current CPU still has an unsatisfied mandatory
+/// descheduling obligation (does NOT consume the obligation).
+#[inline]
+pub fn is_mandatory_desched_pending() -> bool {
+    let cpu = current_cpu_id();
+    cpu < MAX_CPUS && MANDATORY_DESCHED_RETRY[cpu].load(Ordering::Acquire)
+}
+
+/// Clear the current CPU's mandatory descheduling obligation after either a
+/// committed switch/idle-handoff or locked revalidation proving continuation
+/// eligibility.
+#[inline]
+pub fn clear_mandatory_desched_retry() {
+    let cpu = current_cpu_id();
+    if cpu < MAX_CPUS {
+        MANDATORY_DESCHED_RETRY[cpu].store(false, Ordering::Release);
+    }
+}
+
 /// Arm `PREEMPT_LAZY` on the current CPU (consumed by [`cond_resched`] and
 /// syscall returns, matching Linux 6.12 `TIF_NEED_RESCHED_LAZY`).
 #[inline]

@@ -130,6 +130,7 @@ fn fault_memory_charge_aggregate_avoids_kernel_stack_overflow_and_batches_chunks
 
 #[test]
 fn injected_unmap_failure_rolls_back_chunk_and_refunds_memlock_charge() {
+    let _cg_guard = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
     let _guard = SECRETMEM_TEST_LOCK.lock();
     ensure_hosted_secretmem_env();
 
