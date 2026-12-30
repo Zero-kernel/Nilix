@@ -969,13 +969,18 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
                 .ok_or(SyscallError::EFAULT)? as *const u8;
             if let Err(e) = copy_from_user(&mut tmp.as_mut_slice()[..chunk], src) {
                 if total_written > 0 {
+                    if let PositionedFd::Direct(direct) = &target {
+                        direct.sync_barrier(0)?;
+                    }
                     crate::bdi_flush::balance_dirty_pages();
                     return Ok(total_written);
                 }
                 return Err(e);
             }
             let res = match &target {
-                PositionedFd::Direct(direct) => direct.pwrite(cur_off, &tmp.as_slice()[..chunk]),
+                PositionedFd::Direct(direct) => {
+                    direct.pwrite_flags(cur_off, &tmp.as_slice()[..chunk], 0)
+                }
                 PositionedFd::Fallback(file) => {
                     fallback_pwrite_pinned(file, &tmp.as_slice()[..chunk], cur_off)
                 }
@@ -997,6 +1002,9 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
                 }
                 Err(e) => {
                     if total_written > 0 {
+                        if let PositionedFd::Direct(direct) = &target {
+                            direct.sync_barrier(0)?;
+                        }
                         crate::bdi_flush::balance_dirty_pages();
                         return Ok(total_written);
                     }
@@ -1005,6 +1013,9 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
             }
         }
         if total_written > 0 {
+            if let PositionedFd::Direct(direct) = &target {
+                direct.sync_barrier(0)?;
+            }
             crate::bdi_flush::balance_dirty_pages();
         }
         return Ok(total_written);
@@ -1574,7 +1585,9 @@ fn read_slow_buffered(
 
 #[inline]
 fn write_direct_checked(direct: &crate::poll::OwnedDirectRw, slice: &[u8]) -> SyscallResult {
-    write_direct_flags_checked(direct, slice, 0)
+    direct.write(slice).inspect_err(|&e| {
+        deliver_sigpipe_if_epipe(e);
+    })
 }
 
 fn write_direct_flags_checked(
@@ -1867,9 +1880,10 @@ fn write_pinned_buffers(
         // O_NONBLOCK at each write. Never synthesize offsets between chunks.
         let (n, buffered) = match target {
             PinnedWrite::Console(console) => return write_console_chunk(console, data),
-            PinnedWrite::Direct { rw: direct, .. } => {
-                (direct.write(data)?, direct.is_buffered_file())
-            }
+            PinnedWrite::Direct { rw: direct, .. } => (
+                direct.write_flags(data, rwf_flags)?,
+                direct.is_buffered_file(),
+            ),
             PinnedWrite::File(file) => {
                 if file.is_vfs_dir() == Some(true) {
                     return Err(SyscallError::EISDIR);
@@ -1889,8 +1903,10 @@ fn write_pinned_buffers(
         Ok(n)
     })?;
     if written > 0 {
-        if let PinnedWrite::File(file) = target {
-            fallback_fsync_pinned(file, rwf_flags)?;
+        match target {
+            PinnedWrite::Direct { rw: direct, .. } => direct.sync_barrier(rwf_flags)?,
+            PinnedWrite::File(file) => fallback_fsync_pinned(file, rwf_flags)?,
+            PinnedWrite::Console(_) => {}
         }
     }
     Ok(written)

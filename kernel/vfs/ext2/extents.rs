@@ -606,6 +606,11 @@ pub(super) struct ExtentWrite<'a> {
     pub(super) expected_dirty_gen: Option<u64>,
 }
 
+pub(super) struct ExtentMutateOutcome {
+    pub(super) next_block: u64,
+    pub(super) post_commit_err: Option<FsError>,
+}
+
 /// Lower bound for sequential allocation in an empty tree. A right-edge
 /// split leaves half the full leaf behind. Fragmentation may need more.
 fn preallocation_leaves(blocks: u64, block_size: usize) -> Result<usize, FsError> {
@@ -675,7 +680,7 @@ impl Ext2Inode {
             let target = fs.inode_write_target(self.ino)?;
             let mut guard = fs.journal.lock();
             let journal = guard.as_mut().ok_or(FsError::ReadOnly)?;
-            logical = fs.extent_mutate_block_locked(
+            let outcome = fs.extent_mutate_block_locked(
                 self,
                 &mut raw,
                 journal,
@@ -685,6 +690,10 @@ impl Ext2Inode {
                 ts,
                 None,
             )?;
+            if let Some(error) = outcome.post_commit_err {
+                return Err(error);
+            }
+            logical = outcome.next_block;
         }
         if !keep_size && end > old_size {
             let _meta = fs.meta_lock.lock();
@@ -1412,9 +1421,11 @@ impl ExtentTxBuilder {
         Ok(())
     }
 
-    /// Commit a previously staged inode transaction with zero heap allocation.
+    /// Commit a previously staged inode transaction with zero heap allocation,
+    /// returning the full [`super::JournalTxFailure`] so callers can preserve
+    /// committed progress on post-commit checkpoint errors.
     #[allow(clippy::too_many_arguments)]
-    fn commit_staged_inode(
+    fn commit_staged_inode_outcome(
         self,
         fs: &Ext2Fs,
         journal: &mut Ext2Journal,
@@ -1423,7 +1434,7 @@ impl ExtentTxBuilder {
         new_raw: &Ext2InodeRaw,
         ordered_data: Option<(u32, &[u8])>,
         scratch: &mut Ext2MutationScratch,
-    ) -> Result<(), FsError> {
+    ) -> Result<(), super::JournalTxFailure> {
         let used_bytes = self.count * self.block_size;
         let plan = ExtentJournalPlan {
             inode_number: inode_no,
@@ -1452,7 +1463,7 @@ impl ExtentTxBuilder {
                 *raw_guard = *new_raw;
                 Ok(())
             }
-            Err(failure) => {
+            Err(mut failure) => {
                 if failure.committed {
                     if let Some(sb_free) = self.sb_free_blocks {
                         fs.superblock.write().free_blocks_count = sb_free;
@@ -1461,13 +1472,70 @@ impl ExtentTxBuilder {
                         fs.group_descs.write()[group] = new_gd;
                     }
                     *raw_guard = *new_raw;
+                    failure.error = FsError::Io;
                 }
                 if failure.poison {
                     fs.io_faulted.store(true, Ordering::Release);
                 }
-                Err(failure.error)
+                Err(failure)
             }
         }
+    }
+
+    /// Commit a previously staged inode transaction with zero heap allocation.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_staged_inode(
+        self,
+        fs: &Ext2Fs,
+        journal: &mut Ext2Journal,
+        inode_no: u32,
+        raw_guard: &mut Ext2InodeRaw,
+        new_raw: &Ext2InodeRaw,
+        ordered_data: Option<(u32, &[u8])>,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        self.commit_staged_inode_outcome(
+            fs,
+            journal,
+            inode_no,
+            raw_guard,
+            new_raw,
+            ordered_data,
+            scratch,
+        )
+        .map_err(|failure| failure.error)
+    }
+
+    /// Stage the inode table block as the final home (`index == count - 1`) and
+    /// commit atomically through JBD2 (`commit_metadata_transaction_with_data`),
+    /// preserving whether the transaction committed before a post-commit error.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_with_inode_outcome(
+        mut self,
+        fs: &Ext2Fs,
+        journal: &mut Ext2Journal,
+        inode_no: u32,
+        inode_target: InodeWriteTarget,
+        raw_guard: &mut Ext2InodeRaw,
+        new_raw: &Ext2InodeRaw,
+        ordered_data: Option<(u32, &[u8])>,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), super::JournalTxFailure> {
+        self.stage_inode_preflight(fs, journal, inode_target, new_raw, scratch)
+            .map_err(|error| super::JournalTxFailure {
+                error,
+                committed: false,
+                poison: false,
+            })?;
+        self.commit_staged_inode_outcome(
+            fs,
+            journal,
+            inode_no,
+            raw_guard,
+            new_raw,
+            ordered_data,
+            scratch,
+        )
     }
 
     /// Stage the inode table block as the final home (`index == count - 1`) and
@@ -1953,7 +2021,7 @@ impl Ext2Fs {
         file_block: u32,
         ts: u32,
         write: Option<ExtentWrite<'_>>,
-    ) -> Result<u64, FsError> {
+    ) -> Result<ExtentMutateOutcome, FsError> {
         let next_block = u64::from(file_block) + 1;
         let block_size = self.block_size as usize;
 
@@ -1998,7 +2066,10 @@ impl Ext2Fs {
 
             let (tx, mut next_raw, phys) = if let Some((slot, ext)) = existing_slot {
                 if write.is_none() {
-                    return ext.logical_end();
+                    return Ok(ExtentMutateOutcome {
+                        next_block: ext.logical_end()?,
+                        post_commit_err: None,
+                    });
                 }
                 let phys = ext
                     .physical()?
@@ -2029,30 +2100,36 @@ impl Ext2Fs {
                     next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
                     next_raw.mtime = ts;
                     next_raw.ctime = ts;
-                    if Self::inode_bytes(&next_raw) != Self::inode_bytes(raw_guard) {
-                        let tx = ExtentTxBuilder::try_new(block_size)?;
-                        tx.commit_with_inode(
-                            self,
-                            journal,
-                            inode.ino,
-                            inode_target,
-                            raw_guard,
-                            &next_raw,
-                            Some((phys, &data_buf)),
-                            scratch,
-                        )?;
-                    } else {
-                        if let Err(error) = self.write_block(phys, &data_buf) {
-                            if !Self::is_clean_presubmit_error(error) {
-                                self.io_faulted.store(true, Ordering::Release);
+                    let post_commit_err =
+                        if Self::inode_bytes(&next_raw) != Self::inode_bytes(raw_guard) {
+                            let tx = ExtentTxBuilder::try_new(block_size)?;
+                            match tx.commit_with_inode_outcome(
+                                self,
+                                journal,
+                                inode.ino,
+                                inode_target,
+                                raw_guard,
+                                &next_raw,
+                                Some((phys, &data_buf)),
+                                scratch,
+                            ) {
+                                Ok(()) => None,
+                                Err(failure) if failure.committed => Some(failure.error),
+                                Err(failure) => return Err(failure.error),
                             }
-                            return Err(error);
-                        }
-                        if let Err(error) = self.flush_device() {
-                            self.io_faulted.store(true, Ordering::Release);
-                            return Err(error);
-                        }
-                    }
+                        } else {
+                            if let Err(error) = self.write_block(phys, &data_buf) {
+                                if !Self::is_clean_presubmit_error(error) {
+                                    self.io_faulted.store(true, Ordering::Release);
+                                }
+                                return Err(error);
+                            }
+                            if let Err(error) = self.flush_device() {
+                                self.io_faulted.store(true, Ordering::Release);
+                                return Err(error);
+                            }
+                            None
+                        };
                     let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
                     inode.size.store(logical_size, Ordering::Release);
                     let _ = inode.publish_cached_write_inner(
@@ -2061,7 +2138,10 @@ impl Ext2Fs {
                         super::DirtyPublishMode::ClearIfGen(expected_dirty_gen),
                         !preserve_mapped_cache,
                     );
-                    return Ok(next_block);
+                    return Ok(ExtentMutateOutcome {
+                        next_block,
+                        post_commit_err,
+                    });
                 }
 
                 // Existing unwritten extent: check if leaf has space to split before writing.
@@ -2080,17 +2160,31 @@ impl Ext2Fs {
                     needs_split && write.is_some() && ext.len() <= PREALLOC_RUN_BLOCKS;
                 if initialize_run {
                     // No spare leaf slots are required to change the whole
-                    // run to written. Make every other block durably zero
+                    // run to written. Complete any interrupted checkpoint
+                    // before writing, then make every other block durably zero
                     // before the transaction publishes the caller's data.
+                    self.finish_retry_checkpoint_if_needed(journal, scratch)?;
                     let base = ext.physical()?;
                     scratch.block_mut().fill(0);
+                    let mut wrote_any = false;
                     for offset in 0..u32::from(ext.len()) {
                         let block = base.checked_add(offset).ok_or(FsError::Invalid)?;
                         if block != phys {
-                            self.write_block(block, scratch.block())?;
+                            if let Err(error) = self.write_block(block, scratch.block()) {
+                                if !Self::is_clean_presubmit_error(error) {
+                                    self.io_faulted.store(true, Ordering::Release);
+                                }
+                                return Err(error);
+                            }
+                            wrote_any = true;
                         }
                     }
-                    self.flush_device()?;
+                    if wrote_any {
+                        if let Err(error) = self.flush_device() {
+                            self.io_faulted.store(true, Ordering::Release);
+                            return Err(error);
+                        }
+                    }
                 } else if needs_split {
                     self.extent_split_node(
                         inode.ino,
@@ -2228,7 +2322,7 @@ impl Ext2Fs {
             };
             next_raw.mtime = ts;
             next_raw.ctime = ts;
-            tx.commit_with_inode(
+            let post_commit_err = match tx.commit_with_inode_outcome(
                 self,
                 journal,
                 inode.ino,
@@ -2237,7 +2331,11 @@ impl Ext2Fs {
                 &next_raw,
                 data_buf.as_ref().map(|buf| (phys, &buf[..])),
                 scratch,
-            )?;
+            ) {
+                Ok(()) => None,
+                Err(failure) if failure.committed => Some(failure.error),
+                Err(failure) => return Err(failure.error),
+            };
             if let Some(w) = write {
                 let logical_size = inode.size.load(Ordering::Acquire).max(w.published_size);
                 inode.size.store(logical_size, Ordering::Release);
@@ -2248,7 +2346,10 @@ impl Ext2Fs {
                     !w.preserve_mapped_cache,
                 );
             }
-            return Ok(next_block);
+            return Ok(ExtentMutateOutcome {
+                next_block,
+                post_commit_err,
+            });
         }
 
         Err(FsError::NoSpace)
@@ -2280,13 +2381,19 @@ impl Ext2Fs {
         }
 
         if new_size > old_size {
+            if journal.pending_txs > 0 {
+                self.checkpoint_pending_journal(journal, scratch)?;
+            }
             // Sparse grow: seek directly across written extents covering `[old_size, new_size)`
             // in O(depth + written extents) time so reads never expose stale disk data
             // beyond prior EOF and large sparse holes never scan block-by-block.
+            let mut publication = super::Ext2DataPublication {
+                faulted: &self.io_faulted,
+                pending: false,
+            };
             let start_blk = old_size / block_size;
             let end_blk = new_size.div_ceil(block_size);
             let mut cur_blk = start_blk;
-            let mut zeroed_any = false;
             while cur_blk < end_blk {
                 let Ok(cur_u32) = u32::try_from(cur_blk) else {
                     break;
@@ -2318,13 +2425,18 @@ impl Ext2Fs {
                             self.read_block(phys, scratch.block_mut())?;
                             scratch.block_mut()[z_start..z_end].fill(0);
                         }
-                        self.write_block(phys, scratch.block())?;
-                        zeroed_any = true;
+                        if let Err(error) = self.write_block(phys, scratch.block()) {
+                            if publication.pending || !Self::is_clean_presubmit_error(error) {
+                                self.io_faulted.store(true, Ordering::Release);
+                            }
+                            return Err(error);
+                        }
+                        publication.pending = true;
                     }
                 }
                 cur_blk = last;
             }
-            if zeroed_any {
+            if publication.pending {
                 self.flush_device()?;
             }
             let mut next_raw = *raw_guard;
@@ -2343,6 +2455,7 @@ impl Ext2Fs {
                 None,
                 scratch,
             )?;
+            publication.pending = false;
             inode.discard_dirty_from_locked(self, new_size);
             inode.size.store(new_size, Ordering::Release);
             inode.zero_cached_range(old_size, new_size, false);
@@ -2737,7 +2850,12 @@ impl Ext2Fs {
         // 1. Ordered-data zeroing of partial head/tail blocks in place,
         //    updating `PAGE_CACHE` incrementally per exact mutated sub-range so
         //    mid-operation errors never corrupt un-punched cached blocks.
-        let mut zeroed_any = false;
+        //    Once the first partial block is mutated, `zeroed_guard` poisons
+        //    fail-closed if any intervening lookup, read, write, or barrier fails.
+        let mut zeroed_guard = super::Ext2DataPublication {
+            faulted: &self.io_faulted,
+            pending: false,
+        };
         let head_off = (offset % block_size) as usize;
         if head_off != 0 {
             let head_blk = u32::try_from(offset / block_size).map_err(|_| FsError::Invalid)?;
@@ -2761,7 +2879,7 @@ impl Ext2Fs {
                         .saturating_add(head_end as u64),
                     false,
                 );
-                zeroed_any = true;
+                zeroed_guard.pending = true;
             }
         }
         let tail_off = (punch_end % block_size) as usize;
@@ -2771,7 +2889,7 @@ impl Ext2Fs {
                 self.read_block(phys, scratch.block_mut())?;
                 scratch.block_mut()[..tail_off].fill(0);
                 if let Err(error) = self.write_block(phys, scratch.block()) {
-                    if zeroed_any || !Self::is_clean_presubmit_error(error) {
+                    if zeroed_guard.pending || !Self::is_clean_presubmit_error(error) {
                         self.io_faulted.store(true, Ordering::Release);
                     }
                     return Err(error);
@@ -2781,14 +2899,13 @@ impl Ext2Fs {
                     punch_end,
                     false,
                 );
-                zeroed_any = true;
+                zeroed_guard.pending = true;
             }
         }
-        if zeroed_any {
-            if let Err(error) = self.flush_device() {
-                self.io_faulted.store(true, Ordering::Release);
-                return Err(error);
-            }
+        let zeroed_any = zeroed_guard.pending;
+        if zeroed_guard.pending {
+            self.flush_device()?;
+            zeroed_guard.pending = false;
         }
 
         // 2. Reclaim every fully aligned block in `[full_start, full_end)`.
@@ -4340,5 +4457,74 @@ mod tests {
         );
         assert!(fs.io_faulted.load(Ordering::Acquire));
         assert_eq!(fs.ensure_io_healthy(), Err(FsError::Io));
+
+        // 3) Committed extent append whose eager home-block installation hits
+        //    exhausted `Busy`: must preserve committed progress (size/offset),
+        //    poison fail-closed, surface `FsError::Io` (NEVER `FsError::Again`)
+        //    on `O_APPEND | O_SYNC`, and replay the committed append on remount.
+        {
+            let mut raw_dev2 = MemBlockDev::new(build_ext4_test_image());
+            raw_dev2.coalesce = true;
+            let dev2 = Arc::try_new(raw_dev2).unwrap();
+            let fs2 = Ext2Fs::mount(dev2.clone()).expect("mount ext4 for committed append test");
+            let root2 = fs2.root_inode();
+            let f2 = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs2.create(
+                    &root2,
+                    "ext_commit_busy.bin",
+                    FileMode::regular(0o644),
+                    &ctx,
+                )
+                .expect("create ext_commit_busy.bin")
+            };
+            assert_eq!(FileSystem::shutdown_sync(&*fs2), Ok(()));
+            let fd = crate::traits::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs2.clone())
+                .finalize(
+                    f2.clone(),
+                    OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_APPEND | OpenFlags::O_SYNC),
+                    true,
+                );
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .unwrap();
+
+            // Coalesced eager extent allocation via default `write_batch_sync`:
+            // op 0 = data write, op 1 = journal precommit, op 2 = precommit flush,
+            // op 3 = commit block, op 4 = commit flush (now committed!),
+            // op 5 = first home-block write. Exhaust `Busy` at op 5!
+            *dev2.pressure.lock() = Some((5, 4, BlockError::Busy));
+            assert_eq!(handle.write(&[0x88u8; 4096]), Err(FsError::Io));
+            assert_eq!(
+                handle.current_offset(),
+                4096,
+                "shared offset must advance past committed extent append"
+            );
+            assert!(fs2.io_faulted.load(Ordering::Acquire));
+            assert_eq!(f2.stat().err(), Some(FsError::Io));
+            assert_eq!(
+                f2.as_any()
+                    .downcast_ref::<Ext2Inode>()
+                    .unwrap()
+                    .size
+                    .load(Ordering::Acquire),
+                4096
+            );
+
+            *dev2.pressure.lock() = None;
+            drop((fd, f2, root2, fs2));
+            let rec_fs = Ext2Fs::mount(dev2).expect("remount replays committed extent append");
+            let rec_file = rec_fs
+                .lookup(&rec_fs.root_inode(), "ext_commit_busy.bin")
+                .expect("lookup ext_commit_busy.bin");
+            assert_eq!(rec_file.stat().unwrap().size, 4096);
+            let mut verify = [0u8; 4096];
+            assert_eq!(rec_file.read_at(0, &mut verify), Ok(4096));
+            assert!(verify.iter().all(|&b| b == 0x88));
+        }
     }
 }
