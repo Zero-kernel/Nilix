@@ -28968,7 +28968,7 @@ impl Credentials {
         )
     }
 
-    pub(crate) fn host_saved_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
+    pub fn host_saved_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
         let (uid, gid, _) = self.dac_origins.unpack();
         (
             id_source(ns, uid.saved).and_then(|s| s.map_uid_from_ns(self.suid)),
