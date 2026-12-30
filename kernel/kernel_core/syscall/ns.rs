@@ -178,6 +178,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         fs_context,
         fs_umask,
         fs_shared,
+        initial_live_threads,
     ) = {
         let proc = proc_arc.lock();
         let (fs_state, umask) = proc.fs.snapshot();
@@ -195,6 +196,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             fs_state,
             umask,
             Arc::strong_count(&proc.fs) > 1,
+            proc.thread_group.live(),
         )
     };
 
@@ -206,13 +208,14 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     // Single-threaded contract for CLONE_NEWNS and CLONE_NEWUSER.
     let requires_single_thread = (flags & (CLONE_NEWNS | CLONE_NEWUSER)) != 0;
     if requires_single_thread {
-        let thread_count = crate::thread_group_size(tgid);
-        if thread_count > 1 {
-            kprintln!(
-                "[sys_unshare] CLONE_NEWNS/CLONE_NEWUSER denied: thread group has {} threads (must be 1)",
-                thread_count
-            );
-            return Err(SyscallError::EINVAL);
+        if let Err(err) = ensure_single_live_thread(initial_live_threads) {
+            if err == SyscallError::EINVAL {
+                kprintln!(
+                    "[sys_unshare] CLONE_NEWNS/CLONE_NEWUSER denied: thread group has {} threads (must be 1)",
+                    initial_live_threads
+                );
+            }
+            return Err(err);
         }
     }
 
@@ -501,9 +504,13 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         fs: Option<Arc<crate::fs_context::FsContextHandle>>,
     }
 
-    // COMMIT: PID lifecycle source -> PROCESS_TABLE -> PCB canonical lock order.
+    // COMMIT: PID lifecycle source -> PROCESS_TABLE (read) -> PCB canonical lock order.
+    // Holding `PROCESS_TABLE.read()` serializes against concurrent
+    // `clone(CLONE_THREAD)` publication (`PROCESS_TABLE.lock()` +
+    // `ThreadGroup::join_locked()`) without taking the exclusive global write
+    // lock or scanning/locking unrelated processes.
     let mut publish = || -> Result<DisplacedUnshare, SyscallError> {
-        let table = crate::process::PROCESS_TABLE.lock();
+        let table = crate::process::PROCESS_TABLE.read();
         let live_slot = table
             .get(pid)
             .and_then(Option::as_ref)
@@ -511,28 +518,10 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         if !live_slot {
             return Err(SyscallError::ESRCH);
         }
-        if requires_single_thread {
-            let mut thread_count = 0usize;
-            for entry in table.iter().flatten() {
-                let sibling = entry.lock();
-                if sibling.tgid == tgid
-                    && !matches!(
-                        sibling.state,
-                        crate::process::ProcessState::Zombie
-                            | crate::process::ProcessState::Terminated
-                    )
-                {
-                    thread_count = thread_count.saturating_add(1);
-                    if thread_count > 1 {
-                        return Err(SyscallError::EINVAL);
-                    }
-                }
-            }
-            if thread_count != 1 {
-                return Err(SyscallError::ESRCH);
-            }
-        }
         let mut proc = proc_arc.lock();
+        if requires_single_thread {
+            ensure_single_live_thread(proc.thread_group.live())?;
+        }
         let pid_source_changed = prepared_pid_ns.is_some()
             && !Arc::ptr_eq(&proc.pid_ns_for_children, &current_pid_children_ns);
         let mount_source_changed = prepared_mount_ns.is_some()
@@ -908,18 +897,15 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     //   `unshare(CLONE_FS)` to join a mount namespace.
     let requires_single_thread = matches!(target, SetnsTarget::User(_));
     let requires_unshared_fs = matches!(target, SetnsTarget::Mount(_) | SetnsTarget::User(_));
-    if requires_single_thread {
-        let thread_count = crate::thread_group_size(tgid);
-        if thread_count > 1 {
-            return Err(SyscallError::EINVAL);
-        }
-    }
-    if requires_unshared_fs {
-        let fs_shared = {
+    if requires_single_thread || requires_unshared_fs {
+        let (live_threads, fs_shared) = {
             let proc = proc_arc.lock();
-            Arc::strong_count(&proc.fs) > 1
+            (proc.thread_group.live(), Arc::strong_count(&proc.fs) > 1)
         };
-        if fs_shared {
+        if requires_single_thread {
+            ensure_single_live_thread(live_threads)?;
+        }
+        if requires_unshared_fs && fs_shared {
             return Err(SyscallError::EINVAL);
         }
     }
@@ -1052,20 +1038,8 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
                 let mut proc = txn.try_lock_process(pid)?;
 
                 if requires_single_thread {
-                    let mut live_threads = 1usize;
-                    txn.try_visit_all_except(None, |_pid, sibling| {
-                        if sibling.tgid == tgid
-                            && !matches!(
-                                sibling.state,
-                                crate::process::ProcessState::Zombie
-                                    | crate::process::ProcessState::Terminated
-                            )
-                        {
-                            live_threads = live_threads.saturating_add(1);
-                        }
-                    })?;
-                    if live_threads > 1 {
-                        return Ok(Err(SyscallError::EINVAL));
+                    if let Err(err) = ensure_single_live_thread(proc.thread_group.live()) {
+                        return Ok(Err(err));
                     }
                 }
                 if Arc::strong_count(&proc.fs) > 1 {
@@ -1163,7 +1137,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
         }
     } else {
         let mut publish_direct = || -> Result<DisplacedSetns, SyscallError> {
-            let table = crate::process::PROCESS_TABLE.lock();
+            let table = crate::process::PROCESS_TABLE.read();
             let live_slot = table
                 .get(pid)
                 .and_then(Option::as_ref)
@@ -1311,30 +1285,21 @@ pub(super) fn sys_move_net_device(device_idx: u32, target_netns_fd: i32) -> Sysc
 
     // Network namespace operations require single-threaded process
     // (same constraint as setns - prevents thread-local divergence)
-    let tgid = {
+    let (source_ns, target_ns) = {
         let proc = proc_arc.lock();
-        proc.tgid
-    };
-    let thread_count = crate::thread_group_size(tgid);
-    if thread_count > 1 {
-        kprintln!(
-            "[sys_move_net_device] Denied: thread group has {} threads (must be 1)",
-            thread_count
-        );
-        return Err(SyscallError::EINVAL);
-    }
-
-    // Get current (source) network namespace
-    let source_ns = {
-        let proc = proc_arc.lock();
-        proc.net_ns.clone()
-    };
-
-    // Resolve target namespace from fd
-    let target_ns = {
-        let proc = proc_arc.lock();
+        let thread_count = proc.thread_group.live();
+        if let Err(err) = ensure_single_live_thread(thread_count) {
+            if err == SyscallError::EINVAL {
+                kprintln!(
+                    "[sys_move_net_device] Denied: thread group has {} threads (must be 1)",
+                    thread_count
+                );
+            }
+            return Err(err);
+        }
+        let source_ns = proc.net_ns.clone();
         let fd_entry = proc.get_fd(target_netns_fd).ok_or(SyscallError::EBADF)?;
-        if let Some(ns_fd) = fd_entry
+        let target_ns = if let Some(ns_fd) = fd_entry
             .as_any()
             .downcast_ref::<crate::net_namespace::NetNamespaceFd>()
         {
@@ -1345,7 +1310,8 @@ pub(super) fn sys_move_net_device(device_idx: u32, target_netns_fd: i32) -> Sysc
                 target_netns_fd
             );
             return Err(SyscallError::EBADF);
-        }
+        };
+        (source_ns, target_ns)
     };
 
     // Reject no-op moves
@@ -1567,6 +1533,19 @@ pub(super) fn sys_umount2(target_ptr: *const u8, flags: u32) -> SyscallResult {
     Ok(0)
 }
 
+/// Validate that a thread group has exactly one live member (`ThreadGroup::live()`)
+/// in O(1) without scanning `PROCESS_TABLE` or locking sibling PCBs (`kc-cgroup-ns-8`).
+#[inline]
+fn ensure_single_live_thread(live_threads: usize) -> Result<(), SyscallError> {
+    if live_threads > 1 {
+        Err(SyscallError::EINVAL)
+    } else if live_threads == 0 {
+        Err(SyscallError::ESRCH)
+    } else {
+        Ok(())
+    }
+}
+
 /// Last fallible credential-inheritance gate for `sys_unshare(CLONE_NEWUSER)`
 /// under the held PCB lock, strictly BEFORE mutating `proc.user_ns` or
 /// committing `prepared_nproc_plan`.
@@ -1738,5 +1717,128 @@ mod unshare_nproc_rollback_tests {
         assert!(!crate::process::nproc_key_present((b_id, CREATOR_RUID)));
         assert!(!crate::process::nproc_key_present((a_id, CREATOR_RUID)));
         assert!(!crate::process::nproc_key_present((root_id, CREATOR_RUID)));
+    }
+
+    /// Regression test for #440 (`kc-cgroup-ns-8`): single-thread validation in
+    /// `sys_unshare`, `sys_setns`, and `sys_move_net_device` must check O(1)
+    /// `ThreadGroup::live()` instead of locking unrelated PCBs across `PROCESS_TABLE`.
+    #[test]
+    fn unshare_single_thread_check_uses_thread_group_live_without_scanning_unrelated_pcbs() {
+        assert_eq!(ensure_single_live_thread(0), Err(SyscallError::ESRCH));
+        assert_eq!(ensure_single_live_thread(1), Ok(()));
+        assert_eq!(ensure_single_live_thread(2), Err(SyscallError::EINVAL));
+
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        const TEST_UID: u32 = 459_002;
+        let caller = crate::process::Process::try_new_pcb(
+            9979,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("unshare-live", ""),
+            120,
+        )
+        .expect("caller pcb");
+        let bystander = crate::process::Process::try_new_pcb(
+            9980,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("bystander", ""),
+            120,
+        )
+        .expect("bystander pcb");
+
+        let r_live = crate::process::NprocReservation::try_acquire_standalone(
+            crate::process::NprocIdentity::new(Arc::clone(&root_ns), TEST_UID),
+            10,
+            false,
+        )
+        .expect("live nproc");
+
+        let (caller_pid, bystander_pid, group, caller_creds) = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).expect("reserve pid 0 slot");
+            }
+            let c_pid = table.len();
+            table
+                .try_push(Some(Arc::clone(&caller)))
+                .expect("push caller");
+            let b_pid = table.len();
+            table
+                .try_push(Some(Arc::clone(&bystander)))
+                .expect("push bystander");
+            let (group, creds_arc) = {
+                let mut p = caller.lock();
+                p.pid = c_pid;
+                p.tgid = c_pid;
+                let disarmed = r_live.attach_to_pcb_locked(&mut p, 0);
+                drop(disarmed);
+                p.commit_pending_nproc_locked();
+                (Arc::clone(&p.thread_group), p.shared_credentials())
+            };
+            {
+                let mut bp = bystander.lock();
+                bp.pid = b_pid;
+                bp.tgid = b_pid;
+            }
+            (c_pid, b_pid, group, creds_arc)
+        };
+        caller_creds
+            .mutate(|c| {
+                c.uid = TEST_UID;
+                c.euid = TEST_UID;
+                c.suid = TEST_UID;
+                c.fsuid = TEST_UID;
+                c.gid = TEST_UID;
+                c.egid = TEST_UID;
+                c.sgid = TEST_UID;
+                c.fsgid = TEST_UID;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("set caller credentials");
+
+        struct Cleanup {
+            caller_pid: usize,
+            bystander_pid: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(None);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.caller_pid) {
+                    *slot = None;
+                }
+                if let Some(slot) = table.get_mut(self.bystander_pid) {
+                    *slot = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            caller_pid,
+            bystander_pid,
+        };
+        crate::process::set_current_pid(Some(caller_pid));
+
+        // Hold an unrelated bystander PCB lock across real `sys_unshare`,
+        // `sys_setns`, and `sys_move_net_device` calls: any full-table PCB
+        // scan would deadlock or fail contention.
+        {
+            let _bystander_guard = bystander.lock();
+
+            // Joining a second thread makes `sys_unshare(CLONE_NEWUSER)` and
+            // `sys_move_net_device` fail with EINVAL in O(1) without scanning PCBs.
+            group.join_locked();
+            assert_eq!(group.live(), 2);
+            assert_eq!(sys_unshare(CLONE_NEWUSER), Err(SyscallError::EINVAL));
+            assert_eq!(sys_move_net_device(0, 0), Err(SyscallError::EINVAL));
+
+            // Leaving restores single-threaded eligibility; `sys_unshare`
+            // commits without taking `PROCESS_TABLE.lock()` or locking bystander.
+            assert!(!group.leave_live());
+            assert_eq!(group.live(), 1);
+            assert_eq!(sys_unshare(CLONE_NEWUSER), Ok(0));
+            assert!(!caller.lock().user_ns.is_root());
+        }
     }
 }
