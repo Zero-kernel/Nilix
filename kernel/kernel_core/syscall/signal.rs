@@ -6432,15 +6432,29 @@ mod signal_tests {
 
         let (foreign_pid, caller_pid, peer_pid) = {
             let mut table = crate::process::PROCESS_TABLE.lock();
-            if table.is_empty() {
-                table.try_push(None).expect("reserve pid 0 slot");
+            while table.len() < 3 {
+                table.try_push(None).expect("reserve low pid slots");
             }
-            let f_pid = table.len();
-            table.try_push(Some(Arc::clone(&foreign))).expect("foreign");
-            let c_pid = table.len();
-            table.try_push(Some(Arc::clone(&caller))).expect("caller");
-            let p_pid = table.len();
-            table.try_push(Some(Arc::clone(&peer))).expect("peer");
+            let mut claim_slot = |pcb: &crate::process::ProcessArc| -> usize {
+                if let Some((idx, slot)) = table
+                    .iter_mut()
+                    .enumerate()
+                    .skip(3)
+                    .find(|(_, slot)| slot.is_none())
+                {
+                    *slot = Some(Arc::clone(pcb));
+                    idx
+                } else {
+                    let idx = table.len();
+                    table
+                        .try_push(Some(Arc::clone(pcb)))
+                        .expect("push test pcb");
+                    idx
+                }
+            };
+            let f_pid = claim_slot(&foreign);
+            let c_pid = claim_slot(&caller);
+            let p_pid = claim_slot(&peer);
 
             {
                 let mut f = foreign.lock();
@@ -6466,22 +6480,32 @@ mod signal_tests {
 
         // Attach caller as ns_pid=2 and peer with colliding ns_pid=caller_pid
         // inside `child_pid_ns`; foreign stays strictly outside `child_pid_ns`.
-        let _init_ns_pid = child_pid_ns.alloc_pid(90_000).expect("alloc init ns_pid");
+        let dummy_init_global = usize::MAX - 1;
+        let init_ns_pid = child_pid_ns
+            .alloc_pid(dummy_init_global)
+            .expect("alloc init ns_pid");
+        assert_eq!(init_ns_pid, 1);
+        child_pid_ns
+            .set_init(dummy_init_global)
+            .expect("set child init");
         let caller_ns_pid = child_pid_ns
             .alloc_pid(caller_pid)
             .expect("alloc caller ns_pid");
         assert_eq!(caller_ns_pid, 2);
-        let mut dummy = 90_001usize;
-        while dummy - 90_001 + 3 < caller_pid {
-            let _ = child_pid_ns.alloc_pid(dummy).expect("pad ns_pid");
-            dummy += 1;
+        // Advance `next_pid` to `caller_pid` without retaining dummy map entries
+        // so `CoreProcess` heap admission never grows with `PROCESS_TABLE.len()`.
+        let mut next_ns = 3usize;
+        let mut dummy = usize::MAX - 2;
+        while next_ns < caller_pid {
+            let allocated = child_pid_ns.alloc_pid(dummy).expect("pad ns_pid");
+            child_pid_ns.remove_pid(dummy);
+            next_ns = allocated + 1;
+            dummy -= 1;
         }
         let peer_ns_pid = child_pid_ns
             .alloc_pid(peer_pid)
             .expect("alloc colliding peer ns_pid");
-        if caller_pid >= 3 {
-            assert_eq!(peer_ns_pid, caller_pid);
-        }
+        assert_eq!(peer_ns_pid, caller_pid);
         {
             let mut c = caller.lock();
             c.pid_ns_chain.clear();
