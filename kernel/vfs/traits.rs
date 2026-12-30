@@ -1206,6 +1206,14 @@ pub trait Inode: Send + Sync {
         self.truncate(len)
     }
 
+    /// Apply an authorized O_TRUNC after open preparation. Return false for
+    /// controls that accept redirection without changing their backing state.
+    /// Explicit truncate and ftruncate still use their own inode operations.
+    fn truncate_on_open(&self) -> Result<bool, FsError> {
+        self.truncate_unlocked(0)?;
+        Ok(true)
+    }
+
     /// Linux `fallocate(2)` inode-level serialized allocation / hole-punch / zero-range.
     ///
     /// Implementations must serialize size checks against concurrent writers so

@@ -2187,6 +2187,30 @@ impl Ext2Fs {
         Ok(())
     }
 
+    /// Reject publishing a durable orphan whose extent-tree reclamation cannot
+    /// fit inside the mounted journal's single-transaction metadata capacity.
+    pub(super) fn check_reclaim_journal_capacity(
+        &self,
+        raw: &Ext2InodeRaw,
+        journal: &Ext2Journal,
+    ) -> Result<(), FsError> {
+        if self.nojournal {
+            return Ok(());
+        }
+        let homes = extents::extent_reclaim_min_homes(raw)?;
+        if homes == 0 {
+            return Ok(());
+        }
+        let needed = u32::try_from(homes)
+            .ok()
+            .and_then(|count| count.checked_add(2))
+            .and_then(|blocks| journal.first.checked_add(blocks));
+        if needed.is_none_or(|end| end > journal.max_len) {
+            return Err(FsError::NotSupported);
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_namespace_grammar(
         &self,
         intent: &JournalCommitIntent,
@@ -2912,6 +2936,7 @@ impl Ext2Fs {
             },
         };
         let orphan_reservation = if !use_unlink_free && next_child.links_count == 0 {
+            self.check_reclaim_journal_capacity(&child_raw, journal)?;
             Some(orphans.reserve_head(ino, old_head)?)
         } else {
             None
@@ -3132,6 +3157,7 @@ impl Ext2Fs {
         };
         next_dest.ctime = now;
         let orphan_reservation = if next_dest.links_count == 0 {
+            self.check_reclaim_journal_capacity(&dest_raw, journal)?;
             Some(orphans.reserve_head(dest_ino, old_head)?)
         } else {
             None
@@ -3839,6 +3865,7 @@ impl Ext2Fs {
         next_dest.links_count = 0;
         next_dest.dtime = old_head;
         next_dest.ctime = now;
+        self.check_reclaim_journal_capacity(&dest_raw, journal)?;
         let orphan_reservation = orphans.reserve_head(dest_ino, old_head)?;
 
         let mut next_old_parent = *old_p_raw;

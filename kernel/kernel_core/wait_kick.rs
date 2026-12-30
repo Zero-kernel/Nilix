@@ -1125,6 +1125,15 @@ fn halt_until_event_inner(
         guard.enter_before_halt(snap);
     }
 
+    // Settle and park the current task's execution clock AFTER adaptive polling
+    // (which is real CPU execution) and strictly BEFORE `halt_sequence()` masks
+    // interrupts, keeping `halt_sequence()` lock-free (W7) while guaranteeing
+    // halted wait intervals are never billed even if `force_reschedule()` hit
+    // transient lock contention or a remote wake clears sleep flags before IRQ.
+    if site == HaltSite::Wait {
+        crate::process::settle_current_exec_for_park_process_ctx();
+    }
+
     let before_hlt = if smp { crate::time::read_tsc() } else { 0 };
     let outcome = halt_sequence(
         &KICKS,
@@ -1136,6 +1145,12 @@ fn halt_until_event_inner(
             work_pending,
         },
     );
+    // Balance the park above for ALL outcomes (`Halted`, `SeqMoved`,
+    // `WorkPending`) so aborted halts and in-place wakes immediately resume
+    // exact execution accounting without stranding the clock in `Parked`.
+    if site == HaltSite::Wait {
+        crate::process::resume_current_exec_after_halt_process_ctx();
+    }
     if smp && outcome == HaltOutcome::Halted {
         let halt_cycles = crate::time::read_tsc().saturating_sub(before_hlt);
         KICKS.record_halt_duration(snap.cpu, polled_budget.saturating_add(halt_cycles));
