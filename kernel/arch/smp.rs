@@ -1337,14 +1337,7 @@ pub extern "C" fn ap_rust_entry(
         stack_top as usize, // IRQ stack (same for now)
         stack_top as usize, // Syscall stack (same for now)
     );
-    // Force-initialize IRQ-path CpuLocal statics before interrupts
-    // are enabled on this AP. Prevents deadlock on first IRQ if heap lock is held.
-    interrupts::force_init_irq_cpu_locals();
     kernel_core::force_init_resched_locals();
-    // Force-init usercopy CpuLocal statics (SMAP_GUARD_DEPTH +
-    // USER_COPY_STATE) on this AP before interrupts are enabled — same lazy-alloc
-    // deadlock hazard as the IRQ/resched locals (R163-6 was never wired in).
-    kernel_core::force_init_usercopy_locals();
 
     // Real-hardware / KVM parity: the 32-bit protected-mode trampoline masks
     // CR4.PCIDE because Intel SDM Vol. 3A §4.10.1 forbids setting PCIDE while

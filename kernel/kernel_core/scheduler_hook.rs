@@ -386,11 +386,8 @@ pub fn notify_deferred_work(bits: u32) {
 const PORT_CHARGE_SWEEP_INTERVAL: u32 = 2048;
 static PORT_CHARGE_SWEEP_TICK: CpuLocal<AtomicU32> = CpuLocal::new(|| AtomicU32::new(0));
 
-/// Force-initialize the per-CPU resched flag before IRQs are enabled.
-///
-/// `IRQ_RESCHED_PENDING` is accessed from `request_resched_from_irq()` in timer
-/// and keyboard interrupt handlers. Without pre-initialization, the first IRQ on
-/// a CPU can deadlock inside `Once::call_once()` heap allocation.
+/// Initialize the scheduler's per-CPU port charge sweep counters during boot.
+/// The IRQ reschedule flags already have static storage.
 pub fn force_init_resched_locals() {
     PORT_CHARGE_SWEEP_TICK.force_init();
 }

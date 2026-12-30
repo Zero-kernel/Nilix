@@ -198,9 +198,7 @@ static PER_CPU_COUNTERS: [PerCpuCounters; cpu_local::MAX_CPUS] =
 static RESET_BASELINES: Mutex<[[u64; TRACE_COUNTER_COUNT]; cpu_local::MAX_CPUS]> =
     Mutex::new([[0u64; TRACE_COUNTER_COUNT]; cpu_local::MAX_CPUS]);
 
-/// (force-init): retained as a no-op hook for BSP init compatibility.
-/// `PER_CPU_COUNTERS` now lives in static `.bss`, so IRQ-context counter
-/// increments can never trigger lazy heap allocation.
+/// Compatibility no-op. `PER_CPU_COUNTERS` has static storage for every CPU.
 #[inline]
 pub fn force_init_per_cpu_counters() {}
 
