@@ -2160,10 +2160,10 @@ impl WaitKickHaltedCpuTest {
                     exit_observation(
                         exits,
                         || kicks.halt_exits(target),
-                        || attempt.matched(),
+                        || attempt.receipt(),
                         || {
                             let (s, h) = cpu_ipi_counters(target);
-                            s.wrapping_sub(sent) == 1 && h.wrapping_sub(handled) == 1
+                            (s.wrapping_sub(sent), h.wrapping_sub(handled))
                         },
                     )
                 },
@@ -2182,7 +2182,7 @@ impl WaitKickHaltedCpuTest {
             }
             if !matches!(
                 sample,
-                Sample::Latency(_) | Sample::NoKickAfterExit | Sample::RacedExit
+                Sample::Latency(_) | Sample::NoKickAfterExit | Sample::RacedExit { .. }
             ) {
                 break;
             }

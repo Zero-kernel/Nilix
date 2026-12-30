@@ -17,7 +17,9 @@ pub struct RescheduleProbe {
 const PREPARED: u64 = 1;
 const ARMED: u64 = 2;
 const MATCHED: u64 = 3;
-const RACED: u64 = 4;
+const NOT_HALTED: u64 = 4;
+const WRONG_GENERATION: u64 = 5;
+const TIMER_ADVANCED: u64 = 6;
 const STRIDE: u64 = 8;
 pub static RESCHEDULE_PROBE: RescheduleProbe = RescheduleProbe::new();
 
@@ -60,14 +62,16 @@ impl RescheduleProbe {
         if armed & (STRIDE - 1) != ARMED || self.target.load(Ordering::Relaxed) != cpu {
             return None;
         }
-        Some(move |halted, generation, timer| {
-            let phase = if halted
-                && self.generation.load(Ordering::Relaxed) == generation
-                && self.timer.load(Ordering::Relaxed) == timer
-            {
-                MATCHED
+        Some(move |halted: bool, generation, timer| {
+            // Encode only the first failing predicate in the existing phase bits.
+            let phase = if !halted {
+                NOT_HALTED
+            } else if self.generation.load(Ordering::Relaxed) != generation {
+                WRONG_GENERATION
+            } else if self.timer.load(Ordering::Relaxed) != timer {
+                TIMER_ADVANCED
             } else {
-                RACED
+                MATCHED
             };
             // Even a mismatch consumes the first reschedule on this CPU.
             let result = (armed & !(STRIDE - 1)) | phase;
@@ -89,13 +93,28 @@ impl Attempt<'_> {
         );
     }
 
-    pub fn matched(&self) -> bool {
-        self.probe.state.load(Ordering::Acquire) == (self.epoch | MATCHED)
+    #[inline]
+    pub fn receipt(&self) -> Result<(), Race> {
+        match self
+            .probe
+            .state
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.epoch)
+        {
+            MATCHED => Ok(()),
+            NOT_HALTED => Err(Race::NotHalted),
+            WRONG_GENERATION => Err(Race::WrongGeneration),
+            TIMER_ADVANCED => Err(Race::TimerAdvanced),
+            _ => Err(Race::NoReceipt),
+        }
     }
 
     pub fn received(&self) -> bool {
         let state = self.probe.state.load(Ordering::Acquire);
-        state == (self.epoch | MATCHED) || state == (self.epoch | RACED)
+        matches!(
+            state.wrapping_sub(self.epoch),
+            MATCHED | NOT_HALTED | WRONG_GENERATION | TIMER_ADVANCED
+        )
     }
 }
 
@@ -194,12 +213,25 @@ pub fn idle_tick(
     Some(longest)
 }
 
+/// First failed check. Keep the original short-circuit order and read
+/// each source only where the gate already did, including on the AP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Race {
+    Jump(u64),
+    NotHalted,
+    WrongGeneration,
+    TimerAdvanced,
+    NoReceipt,
+    Counters { sent: u64, handled: u64 },
+    Recheck(u64),
+}
+
 /// One attempt, recorded without formatting or allocating during the probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
     HaltTimeout,
     NoKickAfterExit,
-    RacedExit,
+    RacedExit { latency: u64, reason: Race },
     WrongKickCount(u64),
     ExitTimeout,
     HandlerTimeout { latency: u64 },
@@ -222,12 +254,25 @@ impl Sample {
 pub fn exit_observation(
     generation: u64,
     exits: impl Fn() -> u64,
-    matched: impl FnOnce() -> bool,
-    acknowledged: impl FnOnce() -> bool,
-) -> Option<impl FnOnce() -> bool> {
+    receipt: impl FnOnce() -> Result<(), Race>,
+    deltas: impl FnOnce() -> (u64, u64),
+) -> Option<impl FnOnce() -> Result<(), Race>> {
     let seen = exits();
     (seen != generation).then_some(move || {
-        seen.wrapping_sub(generation) == 1 && matched() && acknowledged() && exits() == seen
+        let jump = seen.wrapping_sub(generation);
+        if jump != 1 {
+            return Err(Race::Jump(jump));
+        }
+        receipt()?;
+        let (sent, handled) = deltas();
+        if sent != 1 || handled != 1 {
+            return Err(Race::Counters { sent, handled });
+        }
+        let after = exits();
+        if after != seen {
+            return Err(Race::Recheck(after.wrapping_sub(seen)));
+        }
+        Ok(())
     })
 }
 
@@ -235,7 +280,7 @@ pub fn exit_observation(
 /// clock. Only an exit already observed at the flush can excuse a missing
 /// kick. A later tick while waiting must never turn a missing send into a retry.
 #[inline]
-pub fn measure<Validate: FnOnce() -> bool>(
+pub fn measure<Validate: FnOnce() -> Result<(), Race>>(
     now: impl Fn() -> u64,
     flush: impl FnOnce(),
     mut exit: impl FnMut() -> Option<Validate>,
@@ -273,8 +318,8 @@ pub fn measure<Validate: FnOnce() -> bool>(
     if !wait_for_handler() {
         return Sample::HandlerTimeout { latency };
     }
-    if !valid {
-        return Sample::RacedExit;
+    if let Err(reason) = valid {
+        return Sample::RacedExit { latency, reason };
     }
     Sample::Latency(latency)
 }
@@ -283,6 +328,10 @@ pub fn measure<Validate: FnOnce() -> bool>(
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    fn raced(latency: u64, reason: Race) -> Sample {
+        Sample::RacedExit { latency, reason }
+    }
 
     // Each row contains the generation before the ordered timestamp, its
     // value afterwards and the BSP timestamp. No guest clock is involved.
@@ -417,7 +466,7 @@ mod tests {
         let current = probe.prepare(1, 8, 21).unwrap();
         current.arm();
         probe.reschedule_entry(1).unwrap()(true, 8, 21);
-        assert!(current.matched());
+        assert_eq!(current.receipt(), Ok(()));
     }
 
     #[test]
@@ -427,10 +476,22 @@ mod tests {
         // before the tick and before cleanup may validate that exit.
         for (halted, generation, timer, ack, expected) in [
             (true, 7, 11, true, Sample::Latency(51)),
-            (true, 7, 12, true, Sample::RacedExit),
-            (true, 8, 11, true, Sample::RacedExit),
-            (false, 7, 11, true, Sample::RacedExit),
-            (true, 7, 11, false, Sample::RacedExit),
+            (true, 7, 12, true, raced(51, Race::TimerAdvanced)),
+            (true, 8, 11, true, raced(51, Race::WrongGeneration)),
+            (false, 7, 11, true, raced(51, Race::NotHalted)),
+            (
+                true,
+                7,
+                11,
+                false,
+                raced(
+                    51,
+                    Race::Counters {
+                        sent: 1,
+                        handled: 0,
+                    },
+                ),
+            ),
         ] {
             let attempt = probe.prepare(1, 7, 11).unwrap();
             let at = Cell::new(0);
@@ -444,7 +505,7 @@ mod tests {
                     ticks.set(12);
                     at.set(51);
                 },
-                || exit_observation(7, || 8, || attempt.matched(), || ack),
+                || exit_observation(7, || 8, || attempt.receipt(), || (1, u64::from(ack))),
                 || unreachable!(),
                 100,
                 || 1,
@@ -454,8 +515,8 @@ mod tests {
             assert_eq!(sample, expected);
             assert!(!sample.within_half_tick(100));
             assert_eq!(
-                exit_observation(7, || 9, || attempt.matched(), || true).map(|check| check()),
-                Some(false)
+                exit_observation(7, || 9, || attempt.receipt(), || (1, 1)).map(|check| check()),
+                Some(Err(Race::Jump(2)))
             );
         }
     }
@@ -474,7 +535,7 @@ mod tests {
         attempt.arm();
         assert!(probe.reschedule_entry(1).is_none());
         assert!(attempt.received());
-        assert!(!attempt.matched());
+        assert_eq!(attempt.receipt(), Err(Race::TimerAdvanced));
     }
 
     #[test]
@@ -489,7 +550,7 @@ mod tests {
         delayed(true, 7, 11);
         assert!(!next.received());
         probe.reschedule_entry(1).unwrap()(true, 7, 11);
-        assert!(next.matched());
+        assert_eq!(next.receipt(), Ok(()));
         drop(next);
         probe
             .state
@@ -504,9 +565,33 @@ mod tests {
         // A reschedule after the first observed exit cannot backdate it.
         for (immediate, late, sent, handled, expected) in [
             (false, false, 1, 1, Sample::HandlerTimeout { latency: 5 }),
-            (false, true, 1, 1, Sample::RacedExit),
-            (true, false, 2, 1, Sample::RacedExit),
-            (true, false, 1, 2, Sample::RacedExit),
+            (false, true, 1, 1, raced(5, Race::NoReceipt)),
+            (
+                true,
+                false,
+                2,
+                1,
+                raced(
+                    5,
+                    Race::Counters {
+                        sent: 2,
+                        handled: 1,
+                    },
+                ),
+            ),
+            (
+                true,
+                false,
+                1,
+                2,
+                raced(
+                    5,
+                    Race::Counters {
+                        sent: 1,
+                        handled: 2,
+                    },
+                ),
+            ),
             (true, false, 1, 1, Sample::Latency(5)),
         ] {
             let attempt = probe.prepare(1, u64::MAX, u64::MAX).unwrap();
@@ -520,14 +605,7 @@ mod tests {
                     }
                     at.set(25);
                 },
-                || {
-                    exit_observation(
-                        u64::MAX,
-                        || 0,
-                        || attempt.matched(),
-                        || sent == 1 && handled == 1,
-                    )
-                },
+                || exit_observation(u64::MAX, || 0, || attempt.receipt(), || (sent, handled)),
                 || unreachable!(),
                 100,
                 || 1,
@@ -552,7 +630,14 @@ mod tests {
         let result = measure(
             || time.get(),
             || time.set(5),
-            || exit_observation(7, || generation.get(), || false, || false),
+            || {
+                exit_observation(
+                    7,
+                    || generation.get(),
+                    || Err(Race::NoReceipt),
+                    || unreachable!(),
+                )
+            },
             || unreachable!(),
             1000,
             || 1,
@@ -562,11 +647,23 @@ mod tests {
                 true
             },
         );
-        assert_eq!(result, Sample::RacedExit);
+        assert_eq!(result, raced(5, Race::NoReceipt));
         assert!(!result.within_half_tick(100));
         assert_eq!(generation.get(), 9);
         let classify = |seen, timer: bool, ack| {
-            exit_observation(7, || seen, || !timer, || ack).map(|check| check())
+            exit_observation(
+                7,
+                || seen,
+                || {
+                    if timer {
+                        Err(Race::TimerAdvanced)
+                    } else {
+                        Ok(())
+                    }
+                },
+                || (1, u64::from(ack)),
+            )
+            .map(|check| check().is_ok())
         };
         assert_eq!(classify(7, false, false), None);
         assert_eq!(classify(8, false, false), Some(false));
@@ -574,7 +671,7 @@ mod tests {
         assert_eq!(classify(9, false, true), Some(false));
         assert_eq!(classify(8, false, true), Some(true));
         assert_eq!(
-            exit_observation(u64::MAX, || 0, || true, || true).map(|check| check()),
+            exit_observation(u64::MAX, || 0, || Ok(()), || (1, 1)).map(|check| check().is_ok()),
             Some(true)
         );
         generation.set(8);
@@ -582,14 +679,14 @@ mod tests {
             exit_observation(
                 7,
                 || generation.get(),
-                || true,
+                || Ok(()),
                 || {
                     generation.set(9);
-                    true
+                    (1, 1)
                 }
             )
             .map(|check| check()),
-            Some(false)
+            Some(Err(Race::Recheck(1)))
         );
     }
 
@@ -627,14 +724,14 @@ mod tests {
                         || generation.get(),
                         || {
                             assert!(stamped.get());
-                            attempt.matched()
+                            attempt.receipt()
                         },
                         || {
                             if change_at == "ack" {
                                 generation.set(9);
                             }
                             time.set(180);
-                            true
+                            (1, 1)
                         },
                     )
                 },
@@ -652,7 +749,7 @@ mod tests {
             let expected = if change_at == "never" {
                 Sample::Latency(5)
             } else {
-                Sample::RacedExit
+                raced(5, Race::Recheck(1))
             };
             assert_eq!(result, expected, "{change_at}");
         }
@@ -684,7 +781,7 @@ mod tests {
                     attempt.arm();
                     at.set(105);
                 },
-                || exit_observation(7, || 8, || attempt.matched(), || true),
+                || exit_observation(7, || 8, || attempt.receipt(), || (1, 1)),
                 || unreachable!(),
                 100,
                 || 1,
@@ -693,7 +790,7 @@ mod tests {
             assert_eq!(
                 sample,
                 if late {
-                    Sample::RacedExit
+                    raced(5, Race::WrongGeneration)
                 } else {
                     Sample::HandlerTimeout { latency: 5 }
                 }
@@ -721,13 +818,13 @@ mod tests {
                 attempt.arm();
                 probe.reschedule_entry(1).unwrap()(true, 7, 11);
             },
-            || exit_observation(7, || 7, || attempt.matched(), || true),
+            || exit_observation(7, || 7, || attempt.receipt(), || (1, 1)),
             || limit + 1,
             limit,
             || 1,
             || unreachable!(),
         );
-        assert!(attempt.matched());
+        assert_eq!(attempt.receipt(), Ok(()));
         assert_eq!(sample, Sample::ExitTimeout);
         assert!(!Sample::HaltTimeout.within_half_tick(100));
     }
@@ -740,7 +837,7 @@ mod tests {
             let sample = measure(
                 || now.get(),
                 || now.set(latency),
-                || Some(|| true),
+                || Some(|| Ok(())),
                 || unreachable!(),
                 10_000_000_000,
                 || 1,
@@ -758,7 +855,7 @@ mod tests {
             let sample = measure(
                 || clock.get(),
                 || clock.set(107),
-                || (immediate || clock.get() == 111).then_some(|| true),
+                || (immediate || clock.get() == 111).then_some(|| Ok(())),
                 || {
                     assert!(!immediate);
                     clock.set(111);
@@ -786,7 +883,7 @@ mod tests {
             measure(
                 || clock.get(),
                 || clock.set(if immediate { at } else { 41 }),
-                || (immediate || clock.get() == at).then_some(|| true),
+                || (immediate || clock.get() == at).then_some(|| Ok(())),
                 || {
                     clock.set(at);
                     41
@@ -806,7 +903,7 @@ mod tests {
         let stalled = measure(
             || 40,
             || {},
-            || None::<fn() -> bool>,
+            || None::<fn() -> Result<(), Race>>,
             || 51,
             10,
             || 1,

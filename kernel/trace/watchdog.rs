@@ -1029,13 +1029,15 @@ pub fn observed_idle_sequence(cpu_id: usize) -> Option<u64> {
 /// IRQs masked), so no concurrent local writer can race on `slot.state`.
 #[inline]
 pub fn cpu_exit_idle_on_tick(cpu_id: usize, now_ms: u64) {
-    cpu_exit_idle_on_timer(cpu_id, || now_ms);
+    cpu_exit_idle_on_irq(cpu_id, || now_ms);
 }
 
-/// A timer IRQ ends idle even if no full millisecond elapsed. Only read
-/// the clock for an actual idle exit, never refresh an active kernel loop.
+/// Retire the interrupted idle episode once, on its own CPU with IRQs
+/// masked. Publish before irq_exit so a drained probe cannot reuse a
+/// completed halt. This also covers timer IRQs shorter than a tick.
+/// Read the clock only on an idle exit, never refresh a busy loop.
 #[inline]
-pub fn cpu_exit_idle_on_timer(cpu_id: usize, now_ms: impl FnOnce() -> u64) {
+pub fn cpu_exit_idle_on_irq(cpu_id: usize, now_ms: impl FnOnce() -> u64) {
     let st = state();
     let Some(slot) = st.cpu_slots.get(cpu_id) else {
         return;
@@ -1561,14 +1563,39 @@ mod tests {
         cpu_enter_idle(cpu, 42);
         assert!(observed_idle_sequence(cpu).is_some());
         cpu_local::current_cpu().irq_enter();
-        cpu_exit_idle_on_timer(cpu, || 42);
+        cpu_exit_idle_on_irq(cpu, || 42);
         cpu_local::current_cpu().irq_exit();
         // Still the same millisecond and HLT has not published its exit.
         assert_eq!(observed_idle_sequence(cpu), None);
         let slot = &state().cpu_slots[cpu];
         let seq = slot.idle_seq.load(Ordering::Acquire);
-        cpu_exit_idle_on_timer(cpu, || panic!("busy CPU must not refresh"));
+        cpu_exit_idle_on_irq(cpu, || panic!("busy CPU must not refresh"));
         assert_eq!(slot.idle_seq.load(Ordering::Acquire), seq);
+        reset_watchdog_state_for_test();
+    }
+
+    #[test]
+    fn probe_reschedule_cannot_rearm_a_consumed_halt_before_its_heartbeat() {
+        let _lock = WATCHDOG_TEST_LOCK.lock();
+        reset_watchdog_state_for_test();
+        let cpu = cpu_local::current_cpu_id();
+        // A timer won the original halt. Its late reschedule IPI interrupts
+        // a new halt before the BSP has finished draining that attempt.
+        cpu_enter_idle(cpu, 42);
+        cpu_exit_idle_on_tick(cpu, 42);
+        cpu_heartbeat(cpu, 42);
+        cpu_enter_idle(cpu, 42);
+        let interrupted = observed_idle_sequence(cpu).unwrap();
+        cpu_local::current_cpu().irq_enter();
+        cpu_exit_idle_on_irq(cpu, || 42);
+        cpu_local::current_cpu().irq_exit();
+        // The CPU has left the IRQ but has not yet run its HLT cleanup.
+        assert_eq!(observed_idle_sequence(cpu), None);
+        cpu_exit_idle_on_irq(cpu, || panic!("busy CPU must not refresh"));
+        cpu_heartbeat(cpu, 42);
+        assert_eq!(observed_idle_sequence(cpu), None);
+        cpu_enter_idle(cpu, 42);
+        assert_ne!(observed_idle_sequence(cpu).unwrap(), interrupted);
         reset_watchdog_state_for_test();
     }
 

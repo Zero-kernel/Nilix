@@ -4958,7 +4958,7 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
     } else if stack_frame.code_segment.0 & 3 == 0 {
         // A sub-ms deadline can wake HLT without advancing a scheduler tick.
         // Retire that idle announcement before irq_exit makes it visible again.
-        trace::watchdog::cpu_exit_idle_on_timer(cpu_id, || {
+        trace::watchdog::cpu_exit_idle_on_irq(cpu_id, || {
             kernel_core::time::monotonic_ns() / 1_000_000
         });
     }
@@ -6504,6 +6504,7 @@ extern "C" fn reschedule_ipi_handler(_stack_frame: &mut InterruptStackFrameValue
     // Only this vector can acknowledge a boot-time wake attempt. No clock
     // reads or counter snapshots on behalf of the probe when disarmed.
     let receipt = kernel_core::wait_kick::probe::RESCHEDULE_PROBE.reschedule_entry(cpu_id);
+    let probed = receipt.is_some();
     // C3 E1 (#90): per-CPU handled count for /proc/schedstat.
     kernel_core::process::note_ipi_handled(cpu_id);
     if let Some(record) = receipt {
@@ -6517,7 +6518,14 @@ extern "C" fn reschedule_ipi_handler(_stack_frame: &mut InterruptStackFrameValue
 
     // Reprogram local LAPIC TSC-deadline if a remote CPU armed an earlier
     // nanosecond hrtimer targeting this CPU and kicked us via Reschedule IPI.
-    let _ = kernel_core::hrtimer::reprogram_local_cpu(cpu_id, kernel_core::time::monotonic_ns());
+    let now_ns = kernel_core::time::monotonic_ns();
+    let _ = kernel_core::hrtimer::reprogram_local_cpu(cpu_id, now_ns);
+    if probed {
+        // A late kick can wake the *next* halt. Retire that announcement
+        // before irq_exit so the BSP cannot arm it again while HLT cleanup
+        // is still pending. Reuse the hrtimer clock sample.
+        trace::watchdog::cpu_exit_idle_on_irq(cpu_id, || now_ns / 1_000_000);
+    }
 
     // Mark this CPU as needing a reschedule
     current_cpu().set_need_resched();
