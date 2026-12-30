@@ -197,13 +197,78 @@ DIRECT_ORACLE_CALL_RE = re.compile(
 FORBIDDEN_ARG_TOKENS_RE = re.compile(r"\b(?:return|if|else|match|loop|while|for)\b|[|!]")
 
 
+def _split_top_level_commas(text):
+    """Split comma-separated Rust call arguments at balanced delimiter depth 0."""
+    parts = []
+    buf = []
+    p_depth = b_depth = k_depth = 0
+    for ch in text:
+        if ch == "(":
+            p_depth += 1
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+        elif ch == "{":
+            b_depth += 1
+        elif ch == "}":
+            b_depth = max(0, b_depth - 1)
+        elif ch == "[":
+            k_depth += 1
+        elif ch == "]":
+            k_depth = max(0, k_depth - 1)
+        if ch == "," and p_depth == 0 and b_depth == 0 and k_depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail or parts:
+        parts.append(tail)
+    return parts
+
+
+def _normalize_ws(expr):
+    return re.sub(r"\s+", "", expr)
+
+
+def _validate_oracle_call_args(oracle_name, args_text, param_name):
+    """Enforce per-oracle argument shapes so empty slices or dropped inputs cannot pass."""
+    args = [a for a in _split_top_level_commas(args_text) if a]
+    norm = [_normalize_ws(a) for a in args]
+    if oracle_name in ("heap_owner_sequence", "scheduler_sequence", "signal_sequence"):
+        if norm != [param_name]:
+            raise ValueError(
+                f"oracle {oracle_name!r} must pass fuzz input slice {param_name!r} directly, got {args!r}"
+            )
+    elif oracle_name == "pipe_sequence":
+        if len(norm) != 2 or norm[1] != param_name:
+            raise ValueError(
+                f"oracle 'pipe_sequence' must pass fuzz input slice {param_name!r} as 2nd argument, got {args!r}"
+            )
+    elif oracle_name == "cgroup_sequence":
+        if len(norm) != 3 or norm[2] != param_name:
+            raise ValueError(
+                f"oracle 'cgroup_sequence' must pass fuzz input slice {param_name!r} as 3rd argument, got {args!r}"
+            )
+    elif oracle_name in ("futex_word", "syscall_address"):
+        if norm != [f"{param_name}.0", f"{param_name}.1"]:
+            raise ValueError(
+                f"oracle {oracle_name!r} must pass ({param_name}.0, {param_name}.1), got {args!r}"
+            )
+    else:
+        if not any(re.search(rf"\b{re.escape(param_name)}\b", a) for a in args):
+            raise ValueError(
+                f"oracle call {oracle_name!r} does not consume fuzz input parameter {param_name!r}"
+            )
+
+
 def _extract_direct_oracle_calls(code_text):
     """Return the set of `stateful::<oracle>(...)` names invoked unconditionally at top level.
 
     Enforces a strict callback structure for `production-component` targets:
     every top-level statement inside `fuzz_target!(|<param>: ...| { ... })`
     must be a direct, unconditional `stateful::<oracle>(...)` call passing the
-    fuzz input parameter without control flow, closures, attributes, or macros.
+    fuzz input parameter in the expected argument position without control
+    flow, closures, attributes, or macros.
     """
     matches = list(
         re.finditer(
@@ -214,7 +279,6 @@ def _extract_direct_oracle_calls(code_text):
     if len(matches) != 1:
         raise ValueError("fuzz target must contain exactly one fuzz_target!(|param| { ... }) block")
     param_name = matches[0].group(1)
-    param_re = re.compile(rf"\b{re.escape(param_name)}\b")
     end_brace = _scan_balanced(code_text, matches[0].end() - 1)
     if end_brace is None:
         raise ValueError("unbalanced braces in fuzz_target! block")
@@ -233,14 +297,11 @@ def _extract_direct_oracle_calls(code_text):
         if close_end != len(core):
             raise ValueError(f"non-direct call statement in production-component target: {core!r}")
         args_text = core[open_paren + 1:close_end - 1]
-        if not param_re.search(args_text):
-            raise ValueError(
-                f"oracle call {match.group(1)!r} does not consume fuzz input parameter {param_name!r}"
-            )
         if FORBIDDEN_ARG_TOKENS_RE.search(args_text):
             raise ValueError(
                 f"oracle call {match.group(1)!r} contains forbidden control-flow/closure/macro token"
             )
+        _validate_oracle_call_args(match.group(1), args_text, param_name)
         called.add(match.group(1))
     return called
 

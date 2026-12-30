@@ -13,6 +13,7 @@ import signal
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -137,6 +138,34 @@ EXPECTED_SEEDS = (
     ("getcwd_recovery", "WORKFLOW"),
     ("sched_yield", "ZERO-SMOKE"),
 )
+
+EXPECTED_PROGRAMS = {
+    "getpid": {
+        "syscalls": [
+            {"number": 39, "args": []},
+            {"number": 39, "args": []},
+        ]
+    },
+    "uname": {
+        "syscalls": [
+            {"number": 63, "args": [{"Output": {"capacity": 390}}]},
+        ]
+    },
+    "getcwd_recovery": {
+        "syscalls": [
+            {
+                "number": 79,
+                "args": [{"Output": {"capacity": cap}}, {"Immediate": cap}],
+            }
+            for cap in (1, 4096, 1, 4096)
+        ]
+    },
+    "sched_yield": {
+        "syscalls": [
+            {"number": 24, "args": []},
+        ]
+    },
+}
 
 
 MAX_KCOV_SLOTS = 4096 * 8  # 4 KiB KCOV bitmap = 32,768 distinct slot bits
@@ -395,6 +424,14 @@ def check_guest_evidence(artifact_root, output, reference=None):
             raise RuntimeError(f"{name} reported nonzero authenticated slots")
         if "KERNEL PANIC" in serial or "NILIX_SYZ_V2_FAIL" in serial:
             raise RuntimeError(f"guest failure: {run}")
+        program_path = run / "program.json"
+        if not program_path.is_file():
+            raise RuntimeError(f"missing retained syscall program artifact: {run}")
+        submitted_program = load_json_strict(program_path.read_text())
+        if submitted_program != EXPECTED_PROGRAMS[name]:
+            raise RuntimeError(
+                f"retained syscall program mismatch for {name}: {run}"
+            )
         _validate_result_binary(
             run / "syz-result.host.bin",
             receipt,
@@ -443,6 +480,10 @@ def _terminate_process_group(proc, grace_seconds=5.0):
         pass
 
 
+class _AdapterTerminated(BaseException):
+    """Internal control-flow signal raised by scoped SIGTERM cleanup handler."""
+
+
 def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0):
     if (
         isinstance(timeout_seconds, bool)
@@ -452,23 +493,46 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
         raise ValueError(
             f"adapter timeout must be between 1 and {MAX_ADAPTER_TIMEOUT}s, got {timeout_seconds!r}"
         )
-    with log_path.open("w") as log:
-        proc = subprocess.Popen(
-            command,
-            cwd=cwd,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        try:
-            return proc.wait(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            _terminate_process_group(proc, grace_seconds=grace_seconds)
-            raise RuntimeError(f"adapter timed out after {timeout_seconds}s")
-        except BaseException:
-            _terminate_process_group(proc, grace_seconds=grace_seconds)
-            raise
+    prev_sigterm = None
+    terminated_by_signal = False
+    if threading.current_thread() is threading.main_thread():
+        def _on_sigterm(_signum, _frame):
+            nonlocal terminated_by_signal
+            terminated_by_signal = True
+            raise _AdapterTerminated()
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
+    try:
+        with log_path.open("w") as log:
+            proc = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                return proc.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                _terminate_process_group(proc, grace_seconds=grace_seconds)
+                raise RuntimeError(f"adapter timed out after {timeout_seconds}s")
+            except BaseException:
+                _terminate_process_group(proc, grace_seconds=grace_seconds)
+                raise
+    except _AdapterTerminated:
+        pass
+    finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+    if terminated_by_signal:
+        if prev_sigterm == signal.SIG_DFL:
+            os.kill(os.getpid(), signal.SIGTERM)
+        elif callable(prev_sigterm):
+            prev_sigterm(signal.SIGTERM, None)
+        raise SystemExit(128 + signal.SIGTERM)
 
 
 def _positive_timeout(value):

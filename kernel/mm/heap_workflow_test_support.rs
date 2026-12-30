@@ -303,7 +303,7 @@ pub fn heap_owner_sequence_with_seed(
                             pending = Some(value);
                             reserved = size;
                         }
-                        Err(err) if is_bounded_shared_limit_error(err) => {
+                        Err(err) if size > 0 && is_bounded_shared_limit_error(err) => {
                             stats.reserve_refusals += 1;
                         }
                         Err(err) => {
@@ -585,6 +585,28 @@ pub fn run_regressions() -> Result<(), WorkflowError> {
         return Err(WorkflowError::TransitionExpectationFailed {
             case: "shrink_to_zero_and_abort",
             stats: seq2,
+        });
+    }
+
+    // Sequence 3: initial zero-byte reserve(0) -> grow(32) -> commit -> drop.
+    let seq3 = heap_owner_sequence_with_seed(0x1003, &[0, 0, 1, 32, 2, 0, 4, 0])?;
+    if seq3
+        != (WorkflowStats {
+            reserves_ok: 1,
+            reserve_refusals: 0,
+            grows_ok: 1,
+            shrinks_ok: 0,
+            equal_resizes_ok: 0,
+            resize_refusals: 0,
+            commits_ok: 1,
+            absorbs_ok: 0,
+            aborts_ok: 0,
+            drops_ok: 1,
+        })
+    {
+        return Err(WorkflowError::TransitionExpectationFailed {
+            case: "zero_byte_reserve_grow_commit",
+            stats: seq3,
         });
     }
 

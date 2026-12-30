@@ -2,7 +2,7 @@
 # Run all fuzz targets in parallel
 # Usage: ./run_all_fuzz.sh [timeout_seconds] [jobs]
 
-set -e
+set -euo pipefail
 
 TIMEOUT=${1:-300}  # Default 5 minutes per target
 JOBS=${2:-4}       # Default 4 parallel jobs
@@ -24,36 +24,38 @@ echo "Running ${#TARGETS[@]} fuzz targets with ${JOBS} parallel jobs"
 echo "Timeout: ${TIMEOUT}s per target"
 echo "=========================================="
 
-# Create invocation-scoped artifacts directory and snapshot pre-existing crashes
+# Create invocation-scoped artifacts directory so concurrent/historical runs stay isolated
 mkdir -p artifacts
 RUN_DIR=$(mktemp -d "artifacts/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")
-PRE_CRASHES="${RUN_DIR}/preexisting-crashes.txt"
-: > "${PRE_CRASHES}"
-for target in "${TARGETS[@]}"; do
-    if [ -d "artifacts/${target}" ]; then
-        find "artifacts/${target}" -type f -name 'crash-*' 2>/dev/null | LC_ALL=C sort >> "${PRE_CRASHES}"
-    fi
-done
-LC_ALL=C sort -u -o "${PRE_CRASHES}" "${PRE_CRASHES}"
 
 # Function to run a single fuzz target
 run_fuzz() {
+    set -euo pipefail
     local target=$1
+    local crash_dir="${RUN_DIR}/crashes/${target}"
+    mkdir -p "${crash_dir}"
     echo "[$(date +%H:%M:%S)] Starting ${target}..."
 
+    local rc=0
     if cargo +nightly fuzz run "${target}" -- \
+        -artifact_prefix="${crash_dir}/" \
         -max_total_time="${TIMEOUT}" \
         -rss_limit_mb=4096 \
         -print_final_stats=1 \
         > "${RUN_DIR}/${target}.log" 2>&1; then
-        echo "0" > "${RUN_DIR}/${target}.status"
-        touch "${RUN_DIR}/${target}.done"
+        rc=0
+    else
+        rc=$?
+    fi
+
+    printf '%s\n' "${rc}" > "${RUN_DIR}/${target}.status.tmp"
+    mv "${RUN_DIR}/${target}.status.tmp" "${RUN_DIR}/${target}.status"
+    touch "${RUN_DIR}/${target}.done"
+
+    if [ "${rc}" -eq 0 ]; then
         echo "[$(date +%H:%M:%S)] ✓ ${target} completed"
         return 0
     else
-        local rc=$?
-        echo "${rc}" > "${RUN_DIR}/${target}.status"
-        touch "${RUN_DIR}/${target}.done"
         echo "[$(date +%H:%M:%S)] ✗ ${target} failed (exit ${rc}; check ${RUN_DIR}/${target}.log)"
         # Return 1 (never 255) so GNU xargs does not abort scheduling remaining targets.
         return 1
@@ -71,39 +73,52 @@ printf '%s\n' "${TARGETS[@]}" | xargs -P "${JOBS}" -I {} bash -c 'run_fuzz "$@"'
 echo "=========================================="
 echo "Run artifacts: fuzz/${RUN_DIR}"
 echo "Logs: fuzz/${RUN_DIR}/*.log"
-echo "Crashes: fuzz/artifacts/*/crash-*"
+echo "Crashes: fuzz/${RUN_DIR}/crashes/*/crash-*"
 
-# Check completion, per-target exit status, and newly created crashes for this invocation
+# Check completion, valid numeric status, and crashes created inside this invocation's private dirs
 FAILED_TARGETS=0
 MISSING_TARGETS=0
 NEW_CRASH_COUNT=0
+INVENTORY_ERRORS=0
 for target in "${TARGETS[@]}"; do
     if [ ! -f "${RUN_DIR}/${target}.done" ] || [ ! -f "${RUN_DIR}/${target}.status" ]; then
         echo "✗ ${target}: did not complete"
         MISSING_TARGETS=$((MISSING_TARGETS + 1))
     else
-        rc=$(cat "${RUN_DIR}/${target}.status")
-        if [ "${rc}" -ne 0 ]; then
+        rc=$(cat "${RUN_DIR}/${target}.status" 2>/dev/null || true)
+        if [[ ! "${rc}" =~ ^[0-9]+$ ]]; then
+            echo "✗ ${target}: malformed status file (${rc:-empty})"
+            FAILED_TARGETS=$((FAILED_TARGETS + 1))
+        elif [ "${rc}" -ne 0 ]; then
             echo "✗ ${target}: exited with status ${rc}"
             FAILED_TARGETS=$((FAILED_TARGETS + 1))
         fi
     fi
-    if [ -d "artifacts/${target}" ]; then
-        new_crashes=$(find "artifacts/${target}" -type f -name 'crash-*' 2>/dev/null | LC_ALL=C sort | comm -23 - "${PRE_CRASHES}" | wc -l || echo 0)
-        if [ "$new_crashes" -gt 0 ]; then
-            echo "⚠️  ${target}: ${new_crashes} new crash(es) found"
+
+    crash_dir="${RUN_DIR}/crashes/${target}"
+    if [ ! -d "${crash_dir}" ]; then
+        echo "✗ ${target}: missing private crash directory ${crash_dir}"
+        INVENTORY_ERRORS=$((INVENTORY_ERRORS + 1))
+    else
+        crash_list=""
+        if ! crash_list=$(find "${crash_dir}" -type f -name 'crash-*'); then
+            echo "✗ ${target}: failed to scan ${crash_dir}"
+            INVENTORY_ERRORS=$((INVENTORY_ERRORS + 1))
+        elif [ -n "${crash_list}" ]; then
+            new_crashes=$(printf '%s\n' "${crash_list}" | wc -l)
+            echo "⚠️  ${target}: ${new_crashes} crash(es) found in ${crash_dir}"
             NEW_CRASH_COUNT=$((NEW_CRASH_COUNT + new_crashes))
         fi
     fi
 done
 
-if [ "$FAILED_TARGETS" -gt 0 ] || [ "$MISSING_TARGETS" -gt 0 ] || [ "$NEW_CRASH_COUNT" -gt 0 ] || [ "$XARGS_STATUS" -ne 0 ]; then
+if [ "$FAILED_TARGETS" -gt 0 ] || [ "$MISSING_TARGETS" -gt 0 ] || [ "$INVENTORY_ERRORS" -gt 0 ] || [ "$NEW_CRASH_COUNT" -gt 0 ] || [ "$XARGS_STATUS" -ne 0 ]; then
     echo ""
-    echo "❌ Fuzz campaign failed (failed: ${FAILED_TARGETS}, incomplete: ${MISSING_TARGETS}, new crashes: ${NEW_CRASH_COUNT}, xargs: ${XARGS_STATUS})"
+    echo "❌ Fuzz campaign failed (failed: ${FAILED_TARGETS}, incomplete: ${MISSING_TARGETS}, inventory_errors: ${INVENTORY_ERRORS}, new crashes: ${NEW_CRASH_COUNT}, xargs: ${XARGS_STATUS})"
     echo "Inspect ${RUN_DIR}/*.log or run 'cargo +nightly fuzz run <target> <crash-file>' to reproduce"
     exit 1
 else
     echo ""
-    echo "✅ All ${#TARGETS[@]} targets completed with no new crashes"
+    echo "✅ All ${#TARGETS[@]} targets completed with no crashes"
     exit 0
 fi

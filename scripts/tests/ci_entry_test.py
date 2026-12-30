@@ -153,9 +153,25 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
                 workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml').read_text()
                 qemu_job = re.search(r'(?ms)^  qemu:\n(.*?)(?=^  \S|\Z)', workflow)
                 self.assertIsNotNone(qemu_job)
-                qemu_config = qemu_job.group(1)
-                self.assertIn('timeout-minutes: ${{ matrix.gate.timeout }}', qemu_config)
-                self.assertIn('{group: qemu-fuzz, timeout: 110}', qemu_config)
+                # Strip YAML comments so commented-out configuration lines can never satisfy checks.
+                active_qemu_lines = [
+                    re.sub(r'(?:^|\s)#.*$', '', line).rstrip()
+                    for line in qemu_job.group(1).splitlines()
+                ]
+                active_qemu = '\n'.join(line for line in active_qemu_lines if line.strip())
+                timeout_exprs = re.findall(r'^    timeout-minutes:\s*(.+)$', active_qemu, re.M)
+                self.assertEqual(timeout_exprs, ['${{ matrix.gate.timeout }}'])
+                matrix_gates = []
+                for body in re.findall(r'^          -\s*\{([^}]+)\}$', active_qemu, re.M):
+                    entry = {}
+                    for pair in body.split(','):
+                        key, val = pair.split(':', 1)
+                        entry[key.strip()] = val.strip()
+                    matrix_gates.append(entry)
+                qemu_fuzz_timeouts = [
+                    int(entry['timeout']) for entry in matrix_gates if entry.get('group') == 'qemu-fuzz'
+                ]
+                self.assertEqual(qemu_fuzz_timeouts, [110])
                 # Four sequential guests (900s each) + 300s adapter/disk overhead minimum,
                 # while keeping kcov (2 attempts) + executor + 900s build/upload within 110m.
                 self.assertGreaterEqual(exec_timeout, 4 * 900 + 300)

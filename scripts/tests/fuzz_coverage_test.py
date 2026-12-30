@@ -104,6 +104,7 @@ class FuzzCoverageTests(unittest.TestCase):
                     ("guarded_early_return", f"if !data.is_empty() {{ return; }}\n{original_line}"),
                     ("cfg_not_test_return", f"#[cfg(not(test))]\nreturn;\n{original_line}"),
                     ("empty_slice_arg", "nilix_fuzz::stateful::heap_owner_sequence(&[]);" if call == "heap_owner_sequence" else "nilix_fuzz::stateful::pipe_sequence(0, &[]);"),
+                    ("empty_op_stream_with_data_ref", "nilix_fuzz::stateful::heap_owner_sequence(&data[..0]);" if call == "heap_owner_sequence" else "nilix_fuzz::stateful::pipe_sequence(data.first().copied().unwrap_or(0), &[]);"),
                     ("byte_quote_desync", f'let _ = b\'"\'; let _ = "{original_line.strip()}";'),
                 ):
                     mutated_src = "\n".join(

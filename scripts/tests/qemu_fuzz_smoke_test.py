@@ -3,14 +3,18 @@
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from scripts.gates.qemu.qemu_fuzz_smoke import (
+    EXPECTED_PROGRAMS,
     KCOV_BITMAP_SIZE,
     PROTOCOL_VERSION,
     RESULT_HEADER_SIZE,
@@ -91,6 +95,7 @@ class GuestEvidenceTests(unittest.TestCase):
             (run / "syz-result.host.bin").write_bytes(
                 _build_result_bin(f"{index:016x}", run_id, prog_id, returns, slots, tag_hex)
             )
+            (run / "program.json").write_text(json.dumps(EXPECTED_PROGRAMS[name]))
             (run / "syz-disk.img").write_bytes(b"synthetic disk fixture")
             disk_hash = sha256(run / "syz-disk.img")
             (run / "extraction-disk.sha256").write_text(f"before={disk_hash}\nafter={disk_hash}\n")
@@ -103,20 +108,56 @@ class GuestEvidenceTests(unittest.TestCase):
                 self.output += f"QEMU-FUZZ-ZERO-SMOKE PASS name={name} occupied=0\n"
         self.output += "QEMU-FUZZ-SMOKE PASS seeds=4\n"
 
+    def _rewrite_run_evidence(self, index, *, seq_hex=None, run_id=None, prog_id=None, returns=None, slots=None, tag_hex="c" * 64):
+        run = self.root / f"nilix-syz-v2-{index}"
+        defaults = (
+            ("getpid", 1, [42, 42]),
+            ("uname", 1, [0]),
+            ("getcwd_recovery", 0, [-34, 2, -34, 2]),
+            ("sched_yield", 0, [0]),
+        )
+        _, default_slots, default_returns = defaults[index]
+        seq_hex = f"{index:016x}" if seq_hex is None else seq_hex
+        run_id = f"{'a' * 31}{index:x}" if run_id is None else run_id
+        prog_id = f"{'b' * 63}{index:x}" if prog_id is None else prog_id
+        returns = default_returns if returns is None else returns
+        slots = default_slots if slots is None else slots
+        identity = f"seq={seq_hex} run={run_id} program={prog_id}"
+        (run / "serial.log").write_text(
+            f"NILIX_SYZ_V2_BEGIN {identity}\n"
+            f"NILIX_SYZ_V2_PASS {identity} slots={slots} tag={tag_hex}\n"
+            "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
+        )
+        (run / "authenticated-returns.json").write_text(
+            json.dumps({"sequence": seq_hex, "run": run_id, "program": prog_id, "returns": returns})
+        )
+        if isinstance(returns, list) and all(type(v) is int for v in returns):
+            (run / "syz-result.host.bin").write_bytes(
+                _build_result_bin(seq_hex, run_id, prog_id, returns, slots, tag_hex)
+            )
+
     def test_coverage_success_does_not_hide_wrong_syscall_results(self):
-        for index, values in [(0, [42, 43]), (0, [0, 0]), (0, [42]),
-                              (0, [True, True]), (1, [-14]), (3, [1]), (2, [0, 2, -34, 2]), (2, [-34, 2, -34, 3]),
-                              (2, [-34, 0, -34, 0]), (2, [-34, 4096, -34, 4096]), (2, [-34, 4097, -34, 4097])]:
-            path = self.root / f"nilix-syz-v2-{index}/authenticated-returns.json"
-            original = path.read_text()
-            receipt = json.loads(original)
-            receipt["returns"] = values
-            path.write_text(json.dumps(receipt))
+        # Keep serial, receipt, and binary internally consistent so semantic checks are genuinely tested.
+        cases = [
+            (0, [42, 43], "same positive PID"),
+            (0, [0, 0], "same positive PID"),
+            (0, [42], "same positive PID"),
+            (0, [True, True], "invalid syscall return values"),
+            (1, [-14], "uname/sched_yield returned an error"),
+            (3, [1], "uname/sched_yield returned an error"),
+            (2, [0, 2, -34, 2], "recover twice after ERANGE"),
+            (2, [-34, 2, -34, 3], "recover twice after ERANGE"),
+            (2, [-34, 0, -34, 0], "recover twice after ERANGE"),
+            (2, [-34, 4096, -34, 4096], "unexpected byte length 4096"),
+            (2, [-34, 4097, -34, 4097], "recover twice after ERANGE"),
+        ]
+        for index, values, pattern in cases:
+            self._rewrite_run_evidence(index, returns=values)
             try:
-                with self.subTest(index=index, values=values), self.assertRaises(RuntimeError):
+                with self.subTest(index=index, values=values), self.assertRaisesRegex(RuntimeError, pattern):
                     check_guest_evidence(self.root, self.output)
             finally:
-                path.write_text(original)
+                self._rewrite_run_evidence(index)
 
     def test_workflow_completion_and_coverage_must_match(self):
         marker = "QEMU-FUZZ-WORKFLOW PASS name=getcwd_recovery occupied=0\n"
@@ -227,8 +268,33 @@ class GuestEvidenceTests(unittest.TestCase):
             )
         child_pid = int(pid_file.read_text())
         with self.assertRaises(ProcessLookupError):
-            import os as _os
-            _os.kill(child_pid, 0)
+            os.kill(child_pid, 0)
+
+        # External SIGTERM to the gate must clean up its separate-session adapter before exiting.
+        child_pid_file = self.root / "sigterm-child.pid"
+        child_code = (
+            "import os, time\n"
+            f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+            "time.sleep(30)\n"
+        )
+        gate_script = (
+            "import pathlib, sys\n"
+            f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+            "from scripts.gates.qemu.qemu_fuzz_smoke import run_adapter\n"
+            f"child_cmd = [sys.executable, '-c', {child_code!r}]\n"
+            f"run_adapter(child_cmd, pathlib.Path({str(self.root)!r}), None, pathlib.Path({str(self.root / 'sigterm.log')!r}), timeout_seconds=30, grace_seconds=0.3)\n"
+        )
+        gate_proc = subprocess.Popen([sys.executable, "-c", gate_script])
+        deadline = time.monotonic() + 5.0
+        while not child_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(child_pid_file.exists(), "adapter child did not start in time")
+        adapter_pid = int(child_pid_file.read_text())
+        gate_proc.send_signal(signal.SIGTERM)
+        rc = gate_proc.wait(timeout=5)
+        self.assertNotEqual(rc, 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(adapter_pid, 0)
 
     def test_rejects_malformed_markers_impossible_counts_ordering_and_receipt_shapes(self):
         # Unknown/truncated adapter markers, malformed launch records, and out-of-order streams must fail.
@@ -272,25 +338,36 @@ class GuestEvidenceTests(unittest.TestCase):
         finally:
             bin2.write_bytes(orig_bin2)
 
-        # Duplicate cross-run identities or non-increasing sequences must be rejected.
-        log1 = self.root / "nilix-syz-v2-1/serial.log"
-        orig1 = log1.read_text()
-        rcpt1 = self.root / "nilix-syz-v2-1/authenticated-returns.json"
-        orig_rcpt1 = rcpt1.read_text()
+        # Missing or wrong retained program.json must fail closed with explicit reason.
+        prog2 = self.root / "nilix-syz-v2-2/program.json"
+        orig_prog2 = prog2.read_text()
         try:
-            # Duplicate run ID matching run 0
-            log1.write_text(orig1.replace(f"{'a' * 31}1", f"{'a' * 31}0"))
-            rcpt1.write_text(orig_rcpt1.replace(f"{'a' * 31}1", f"{'a' * 31}0"))
-            with self.assertRaises(RuntimeError):
+            prog2.unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing retained syscall program artifact"):
                 check_guest_evidence(self.root, self.output)
-            # Non-increasing sequence matching run 0
-            log1.write_text(orig1.replace("seq=0000000000000001", "seq=0000000000000000"))
-            rcpt1.write_text(orig_rcpt1.replace("0000000000000001", "0000000000000000"))
-            with self.assertRaises(RuntimeError):
+            wrong_caps = {
+                "syscalls": [
+                    {"number": 79, "args": [{"Output": {"capacity": cap}}, {"Immediate": cap}]}
+                    for cap in (1, 2, 1, 2)
+                ]
+            }
+            prog2.write_text(json.dumps(wrong_caps))
+            with self.assertRaisesRegex(RuntimeError, "retained syscall program mismatch"):
                 check_guest_evidence(self.root, self.output)
         finally:
-            log1.write_text(orig1)
-            rcpt1.write_text(orig_rcpt1)
+            prog2.write_text(orig_prog2)
+
+        # Duplicate cross-run identities or non-increasing sequences (with fully consistent binaries)
+        # must be rejected for the exact cross-run invariant reason.
+        try:
+            self._rewrite_run_evidence(1, run_id=f"{'a' * 31}0")
+            with self.assertRaisesRegex(RuntimeError, "duplicate run identity across runs"):
+                check_guest_evidence(self.root, self.output)
+            self._rewrite_run_evidence(1, seq_hex="0000000000000000")
+            with self.assertRaisesRegex(RuntimeError, "non-increasing sequence number across runs"):
+                check_guest_evidence(self.root, self.output)
+        finally:
+            self._rewrite_run_evidence(1)
 
         # Malformed or oversized QEMU_FUZZ_ADAPTER_TIMEOUT must not break --timeout override
         # or --help, and must fail cleanly via argparse / run_adapter bounds checks.

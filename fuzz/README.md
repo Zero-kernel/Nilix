@@ -157,13 +157,14 @@ cargo +nightly fuzz run fuzz_syscall_qemu --features qemu-executor -- -timeout=1
 # Run with specific timeout and iterations
 cargo +nightly fuzz run fuzz_syscall -- -max_total_time=300 -runs=1000000
 
-# Run with custom dictionary
-cargo +nightly fuzz run fuzz_syscall -- -dict=dictionaries/syscall.dict
+# Run with an optional user-supplied libFuzzer dictionary
+cargo +nightly fuzz run fuzz_syscall -- -dict=/path/to/custom.dict
 ```
 
-### QEMU Fuzzer Quick Start
+### QEMU Fuzzer Quick Start (from the repository root)
 
 ```bash
+# Run from the repository root:
 # Prerequisites: Build KCOV kernel and executor
 make build-fuzz-qemu-deps
 
@@ -177,24 +178,28 @@ make fuzz-qemu-campaign
 make fuzz-qemu-overnight
 ```
 
-### Run the ten hosted fuzz targets (parallel)
+### Run the ten hosted fuzz targets (parallel, from `fuzz/`)
 
 ```bash
+cd fuzz
 ./run_all_fuzz.sh
 # or: bash run_all_fuzz.sh
 ```
 
-### Check coverage
+### Check coverage (from `fuzz/`)
 
 ```bash
-# Generate coverage report
+cd fuzz
+
+# Collect coverage profile data for a target
 cargo +nightly fuzz coverage fuzz_syscall
 
-# View coverage in HTML
-cargo +nightly fuzz cov fuzz_syscall -- --html
-
-# Open coverage report
-open fuzz/coverage/fuzz_syscall/index.html
+# Render an HTML report using llvm-cov from the generated profdata and instrumented binary
+TARGET_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}')
+llvm-cov show \
+  "target/${TARGET_TRIPLE}/coverage/${TARGET_TRIPLE}/release/fuzz_syscall" \
+  --instr-profile=coverage/fuzz_syscall/coverage.profdata \
+  --format=html --output-dir=coverage/fuzz_syscall/html
 ```
 
 ### Minimize corpus
