@@ -1330,10 +1330,12 @@ fn poke_tracee_word(
                             let mut frame_out = leaf.frame();
                             let mut dirty_leaf = None;
 
-                            // Protect globally shared read-only `[vvar, vdso]` frames
-                            // and direct-map-unmapped `memfd_secret(447)` pages.
+                            // Protect globally shared read-only `[vvar, vdso]` frames,
+                            // the internal `EXEC_STUB_VA` trampoline page, and
+                            // direct-map-unmapped `memfd_secret(447)` pages.
                             if (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
                                 || (mm_guard.vdso_va != 0 && page_base == mm_guard.vdso_va)
+                                || page_base == super::exec::EXEC_STUB_VA as usize
                                 || crate::vdso::is_shared_frame(frame_out)
                                 || mm_guard.is_secret_page(page_base)
                             {
@@ -6237,8 +6239,14 @@ pub(super) fn validate_remote_user_span(addr: usize, len: usize) -> Result<(), S
     if end > USER_SPACE_TOP {
         return Err(SyscallError::EFAULT);
     }
-    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
-    if addr < win_end && end > win_start {
+    // Allow live user-stack and vDSO addresses (unmapped guard pages and
+    // read-only vDSO writes are rejected per-page by the PTE walk), while
+    // keeping the internal `EXEC_STUB_VA` trampoline page above
+    // `USER_STACK_TOP` unreachable via `process_vm_*` and `/proc/<pid>/mem`
+    // (#469).
+    let exec_stub_start = super::exec::EXEC_STUB_VA as usize;
+    let exec_stub_end = exec_stub_start.saturating_add(4096);
+    if addr < exec_stub_end && end > exec_stub_start {
         return Err(SyscallError::EFAULT);
     }
     Ok(())
@@ -6941,6 +6949,7 @@ fn write_remote_vm_chunk(
                         let mut dirty_leaf = None;
                         if (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
                             || (mm_guard.vdso_va != 0 && page_base == mm_guard.vdso_va)
+                            || page_base == super::exec::EXEC_STUB_VA as usize
                             || crate::vdso::is_shared_frame(frame_out)
                             || mm_guard.is_secret_page(page_base)
                         {
