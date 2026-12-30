@@ -328,15 +328,30 @@ unsafe impl GlobalAlloc for InstrumentedKernelHeap {
         if crate::slab::is_active() {
             alloc_from_active_slab(crate::slab::kernel_slab(), layout, &EARLY_USED_BYTES)
         } else {
-            with_early_allocator_lock(|heap| match heap.allocate_first_fit(layout) {
-                Ok(ptr) => {
-                    let used = NORMAL_HEAP_SIZE_BYTES.saturating_sub(heap.free());
-                    EARLY_USED_BYTES.store(used, Ordering::Release);
-                    EARLY_PEAK_USED_BYTES.fetch_max(used, Ordering::Release);
-                    ptr.as_ptr()
+            // Re-check `slab::is_active()` inside `with_early_allocator_lock`
+            // (which also serializes `activate_scaled_slab_heap`) so an
+            // in-flight early allocation cannot mutate `EARLY_USED_BYTES` after
+            // slab activation.
+            let early_result = with_early_allocator_lock(|heap| {
+                if crate::slab::is_active() {
+                    return None;
                 }
-                Err(_) => core::ptr::null_mut(),
-            })
+                Some(match heap.allocate_first_fit(layout) {
+                    Ok(ptr) => {
+                        let used = NORMAL_HEAP_SIZE_BYTES.saturating_sub(heap.free());
+                        EARLY_USED_BYTES.store(used, Ordering::Release);
+                        EARLY_PEAK_USED_BYTES.fetch_max(used, Ordering::Release);
+                        ptr.as_ptr()
+                    }
+                    Err(_) => core::ptr::null_mut(),
+                })
+            });
+            match early_result {
+                Some(ptr) => ptr,
+                None => {
+                    alloc_from_active_slab(crate::slab::kernel_slab(), layout, &EARLY_USED_BYTES)
+                }
+            }
         }
     }
 
@@ -912,7 +927,11 @@ fn activate_scaled_slab_heap(total_managed_bytes: u64) {
     let runtime_total = runtime_heap_size_bytes();
     let runtime_normal = runtime_normal_heap_size_bytes();
     let runtime_admitted = crate::heap_admission::runtime_admitted_heap_bytes();
-    crate::slab::activate(runtime_normal);
+    // Serialize activation against the early boot allocator lock so no
+    // in-flight early allocation can race past the slab handoff.
+    with_early_allocator_lock(|_heap| {
+        crate::slab::activate(runtime_normal);
+    });
     let pc_max_pages = crate::page_cache::configure_for_ram(total_managed_bytes, scale);
     crate::buddy_allocator::register_low_watermark_reclaim_hook(buddy_low_watermark_reclaim);
     let low_wm = crate::buddy_allocator::low_watermark_pages();
@@ -2701,10 +2720,11 @@ pub fn reclaim_slab_caches_budgeted(max_pages: usize) -> usize {
 ///
 /// Before slab activation this tracks the early boot allocator peak. After slab
 /// activation it tracks the monotone maximum of the early peak and the slab
-/// reservation high-water mark (including outstanding per-CPU credits and
-/// concurrent global reservations, with idle credits drained before
-/// peak-raising large allocations so transient large probes stay tight under
-/// `BOOT_PEAK_USED_MAX_BYTES`).
+/// committed-reservation high-water mark (including outstanding per-CPU
+/// credits, excluding uncommitted failed large allocations, and reclaiming idle
+/// per-CPU credits under the slow-path accounting lock before peak-raising
+/// large commits or high-utilization refills so the boot checkpoint stays tight
+/// under `BOOT_PEAK_USED_MAX_BYTES`).
 ///
 /// For quiescent checkpoints and observers synchronized with completed
 /// allocations, `heap_peak_used_bytes() >= heap_used_bytes()` holds. Use
@@ -3307,26 +3327,54 @@ mod tests {
         let mut ptrs = alloc::vec![first];
 
         // 62 local fast-path hits through `alloc_from_active_slab`: must perform
-        // zero credit-bank scans, drains, peak atomic ops, or global reserves.
-        let (reads_before, drains_before, peak_ops_before, global_before) =
+        // zero credit-bank scans, remote credit ops, drains, peak atomic ops,
+        // global reserves, backend calls, or global `KERNEL_SLAB` scans.
+        let (reads_before, remote_before, drains_before, peak_ops_before, global_before) =
             heap.diagnostic_counters();
+        let global_scans_before = crate::slab::test_kernel_slab_live_scans();
+        let hits_before = heap.per_cpu_stats().alloc_hits;
+        let no_oom_before = heap.backend().no_oom_calls.load(Ordering::Relaxed);
+        let oom_before = heap.backend().oom_calls.load(Ordering::Relaxed);
         let credit_before = heap.cpu_credit_bytes(0);
         for _ in 0..62 {
             let p = alloc_from_active_slab(&heap, small, &early_used);
             assert!(!p.is_null());
             ptrs.push(p);
         }
-        let (reads_after, drains_after, peak_ops_after, global_after) = heap.diagnostic_counters();
+        let (reads_after, remote_after, drains_after, peak_ops_after, global_after) =
+            heap.diagnostic_counters();
         assert_eq!(reads_after - reads_before, 0);
+        assert_eq!(remote_after - remote_before, 0);
         assert_eq!(drains_after - drains_before, 0);
         assert_eq!(peak_ops_after - peak_ops_before, 0);
         assert_eq!(global_after - global_before, 0);
+        assert_eq!(
+            crate::slab::test_kernel_slab_live_scans() - global_scans_before,
+            0
+        );
+        assert_eq!(heap.per_cpu_stats().alloc_hits - hits_before, 62);
+        assert_eq!(
+            heap.backend().no_oom_calls.load(Ordering::Relaxed) - no_oom_before,
+            0
+        );
+        assert_eq!(
+            heap.backend().oom_calls.load(Ordering::Relaxed) - oom_before,
+            0
+        );
         assert_eq!(credit_before - heap.cpu_credit_bytes(0), 62 * small.size());
 
-        // Early peak (64 KiB) exceeds slab peak (32 KiB early + 16 KiB refill = 48 KiB).
-        assert_eq!(heap.peak_reserved_bytes(), 32 * 1024 + 16 * 1024);
+        // Positive control: explicit `crate::slab::live_bytes()` increments the
+        // thread-local `KERNEL_SLAB` scan observer.
+        let _ = crate::slab::live_bytes();
         assert_eq!(
-            combine_heap_peak_used_bytes(early_peak, heap.peak_reserved_bytes()),
+            crate::slab::test_kernel_slab_live_scans() - global_scans_before,
+            1
+        );
+
+        // Early peak (64 KiB) exceeds slab peak (32 KiB early + 16 KiB refill = 48 KiB).
+        assert_eq!(heap.test_peek_peak_reserved_bytes(), 32 * 1024 + 16 * 1024);
+        assert_eq!(
+            combine_heap_peak_used_bytes(early_peak, heap.test_peek_peak_reserved_bytes()),
             early_peak
         );
 
@@ -3337,9 +3385,9 @@ mod tests {
         assert!(!p64.is_null());
         let small_live = ptrs.len() * small.size();
         let expected_slab_peak = 32 * 1024 + small_live + 64 * 1024;
-        assert_eq!(heap.peak_reserved_bytes(), expected_slab_peak);
+        assert_eq!(heap.test_peek_peak_reserved_bytes(), expected_slab_peak);
         assert_eq!(
-            combine_heap_peak_used_bytes(early_peak, heap.peak_reserved_bytes()),
+            combine_heap_peak_used_bytes(early_peak, heap.test_peek_peak_reserved_bytes()),
             expected_slab_peak
         );
 
@@ -3347,16 +3395,16 @@ mod tests {
         // and subsequent slab reservations incorporate the new `early_used` once.
         early_used.store(8 * 1024, Ordering::Release);
         assert_eq!(
-            combine_heap_peak_used_bytes(early_peak, heap.peak_reserved_bytes()),
+            combine_heap_peak_used_bytes(early_peak, heap.test_peek_peak_reserved_bytes()),
             expected_slab_peak
         );
         let large128k = Layout::from_size_align(128 * 1024, 4096).unwrap();
         let p128 = alloc_from_active_slab(&heap, large128k, &early_used);
         assert!(!p128.is_null());
         let expected_high = 8 * 1024 + small_live + 64 * 1024 + 128 * 1024;
-        assert_eq!(heap.peak_reserved_bytes(), expected_high);
+        assert_eq!(heap.test_peek_peak_reserved_bytes(), expected_high);
         assert_eq!(
-            combine_heap_peak_used_bytes(early_peak, heap.peak_reserved_bytes()),
+            combine_heap_peak_used_bytes(early_peak, heap.test_peek_peak_reserved_bytes()),
             expected_high
         );
 
@@ -3371,7 +3419,7 @@ mod tests {
         }
         assert_eq!(heap.live_bytes(), 0);
         assert_eq!(
-            combine_heap_peak_used_bytes(early_peak, heap.peak_reserved_bytes()),
+            combine_heap_peak_used_bytes(early_peak, heap.test_peek_peak_reserved_bytes()),
             expected_high
         );
         heap.reclaim_empty_slabs();
