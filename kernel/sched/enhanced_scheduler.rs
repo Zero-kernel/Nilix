@@ -1939,7 +1939,7 @@ fn settle_blocked_active_tick_debt_locked_at(
         if budget.preempted_by_quota
             || budget.rt_throttled
             || budget.dl_throttled
-            || (budget.quota_contention_deferred && !proc.needs_exit_progress())
+            || (budget.quota_contention_deferred && !proc.is_cgroup_throttle_exempt())
         {
             mandatory_desched = true;
             kernel_core::scheduler_hook::mark_mandatory_desched_retry();
@@ -1947,7 +1947,7 @@ fn settle_blocked_active_tick_debt_locked_at(
             resched_requested = true;
             current_cpu().set_need_resched();
         }
-        if budget.quota_contention_deferred && !proc.needs_exit_progress() {
+        if budget.quota_contention_deferred && !proc.is_cgroup_throttle_exempt() {
             cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(TICK_NS));
         }
         if budget.dl_replenish_ns > 0 {
@@ -2010,7 +2010,7 @@ fn settle_blocked_active_clock_tick_locked_at(
         if outcome.preempted_by_quota
             || outcome.rt_throttled
             || outcome.dl_throttled
-            || (outcome.quota_contention_deferred && !proc.needs_exit_progress())
+            || (outcome.quota_contention_deferred && !proc.is_cgroup_throttle_exempt())
         {
             mandatory_desched = true;
             kernel_core::scheduler_hook::mark_mandatory_desched_retry();
@@ -2018,7 +2018,7 @@ fn settle_blocked_active_clock_tick_locked_at(
             resched_requested = true;
             current_cpu().set_need_resched();
         }
-        if outcome.quota_contention_deferred && !proc.needs_exit_progress() {
+        if outcome.quota_contention_deferred && !proc.is_cgroup_throttle_exempt() {
             cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(TICK_NS));
         }
         if outcome.dl_replenish_ns > 0 {
@@ -2161,7 +2161,7 @@ fn drain_tick_debt_before_switch() -> DrainTickDebtOutcome {
         kernel_core::scheduler_hook::mark_mandatory_desched_retry();
     }
     if budget.quota_contention_deferred {
-        if !proc.needs_exit_progress() {
+        if !proc.is_cgroup_throttle_exempt() {
             cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(TICK_NS));
             kernel_core::scheduler_hook::mark_mandatory_desched_retry();
         } else {
@@ -2562,7 +2562,7 @@ impl Scheduler {
                                     now_ns.saturating_add(TICK_NS),
                                 );
                             }
-                            if !proc.needs_exit_progress() {
+                            if !proc.is_cgroup_throttle_exempt() {
                                 return true;
                             }
                         }
@@ -2605,10 +2605,10 @@ impl Scheduler {
                 if !Self::cpu_allowed(target_cpu, effective_mask) {
                     return true;
                 }
-                if debt_throttled && !proc.needs_exit_progress() {
+                if debt_throttled && !proc.is_cgroup_throttle_exempt() {
                     return true;
                 }
-                if !proc.needs_exit_progress() {
+                if !proc.is_cgroup_throttle_exempt() {
                     match cgroup::check_cpu_quota_eligibility_for_cpu(
                         proc.cgroup_id,
                         now_ns,
@@ -2771,7 +2771,7 @@ impl Scheduler {
                                     now_ns.saturating_add(TICK_NS),
                                 );
                             }
-                            if !proc.needs_exit_progress() {
+                            if !proc.is_cgroup_throttle_exempt() {
                                 return Err(SelectReject::CpusetUnavailable);
                             }
                         }
@@ -2814,10 +2814,10 @@ impl Scheduler {
                 if !Self::cpu_allowed(target_cpu, effective_mask) {
                     return Err(SelectReject::NotAllowed);
                 }
-                if debt_throttled && !proc.needs_exit_progress() {
+                if debt_throttled && !proc.is_cgroup_throttle_exempt() {
                     return Err(SelectReject::Throttled);
                 }
-                if !proc.needs_exit_progress() {
+                if !proc.is_cgroup_throttle_exempt() {
                     match cgroup::check_cpu_quota_eligibility_for_cpu(
                         proc.cgroup_id,
                         now_ns,
@@ -3890,7 +3890,7 @@ impl Scheduler {
                 let now_ns = now_tick.saturating_mul(TICK_NS);
                 let debt_state =
                     sched_policy::settle_or_capture_migration_debt_locked(&mut proc, now_ns);
-                let existing_throttle_until = if proc.needs_exit_progress() {
+                let existing_throttle_until = if proc.is_cgroup_throttle_exempt() {
                     None
                 } else {
                     cgroup::cpu_quota_is_throttled_for_cpu(proc.cgroup_id, now_ns, None)
@@ -4915,7 +4915,8 @@ impl Scheduler {
             let now_ns = now_tick.saturating_mul(TICK_NS);
             let debt_state =
                 sched_policy::settle_or_capture_migration_debt_locked(&mut pcb, now_ns);
-            let newly_throttled = !pcb.needs_exit_progress() && debt_state.throttle_until.is_some();
+            let newly_throttled =
+                !pcb.is_cgroup_throttle_exempt() && debt_state.throttle_until.is_some();
             if pcb.state != ProcessState::Ready
                 || pcb.on_cpu.load(Ordering::Acquire) // Outgoing save not yet durable
                 || pcb.is_sched_stopped() // Also skip job-control/ptrace stopped processes
@@ -4923,7 +4924,7 @@ impl Scheduler {
                 || !Self::cpu_allowed(local_cpu, effective_mask)
                 || pcb.is_sleeping_at(now_tick)
                 || newly_throttled
-                || (!pcb.needs_exit_progress()
+                || (!pcb.is_cgroup_throttle_exempt()
                     && cgroup::cpu_quota_is_throttled_for_cpu(pcb.cgroup_id, now_ns, queue_cpu)
                         .is_some())
                 || (pcb.sched_policy == sched_policy::SCHED_DEADLINE
@@ -5217,7 +5218,7 @@ impl Scheduler {
             let debt_state =
                 sched_policy::settle_or_capture_migration_debt_locked(&mut proc, now_ns);
             let newly_throttled =
-                !proc.needs_exit_progress() && debt_state.throttle_until.is_some();
+                !proc.is_cgroup_throttle_exempt() && debt_state.throttle_until.is_some();
             let eff_prio = proc.sched_queue_bucket();
             let still_ready = proc.state == ProcessState::Ready
                 && !proc.is_sched_stopped()
@@ -5997,7 +5998,7 @@ impl Scheduler {
                     kernel_core::scheduler_hook::mark_mandatory_desched_retry();
                 }
                 if budget.quota_contention_deferred {
-                    if !proc.needs_exit_progress() {
+                    if !proc.is_cgroup_throttle_exempt() {
                         cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(TICK_NS));
                         kernel_core::scheduler_hook::mark_mandatory_desched_retry();
                     } else {
@@ -6100,7 +6101,7 @@ impl Scheduler {
                                                 .is_some_and(|mask| {
                                                     Self::cpu_allowed(cpu_id, mask)
                                                 })
-                                            && (dl_proc.needs_exit_progress()
+                                            && (dl_proc.is_cgroup_throttle_exempt()
                                                 || cgroup::cpu_quota_is_throttled_for_cpu(
                                                     dl_proc.cgroup_id,
                                                     now_ns,
@@ -6158,7 +6159,7 @@ impl Scheduler {
                                                 .is_some_and(|mask| {
                                                     Self::cpu_allowed(cpu_id, mask)
                                                 })
-                                            && (rt_proc.needs_exit_progress()
+                                            && (rt_proc.is_cgroup_throttle_exempt()
                                                 || cgroup::cpu_quota_is_throttled_for_cpu(
                                                     rt_proc.cgroup_id,
                                                     now_ns,
@@ -6362,7 +6363,7 @@ impl Scheduler {
                 if outcome.dl_replenish_ns > 0 {
                     process::note_dl_replenish_ns(local_cpu, outcome.dl_replenish_ns);
                 }
-                if outcome.quota_contention_deferred && !old.needs_exit_progress() {
+                if outcome.quota_contention_deferred && !old.is_cgroup_throttle_exempt() {
                     old_quota_deferred = true;
                     old_quota_deferred_cgid = outcome.charged_cgid;
                     cgroup::note_throttle_expiry_on_cpu(
@@ -6418,7 +6419,7 @@ impl Scheduler {
                     }
                 };
                 let old_quota_throttled_phase1 = old_quota_deferred
-                    || (!old.needs_exit_progress()
+                    || (!old.is_cgroup_throttle_exempt()
                         && !matches!(
                             cgroup::check_cpu_quota_eligibility_for_cpu(
                                 old.cgroup_id,
@@ -6541,7 +6542,7 @@ impl Scheduler {
                     match sched_policy::retry_cgroup_exec_debt_locked(&mut next, now_ns) {
                         cgroup::CpuQuotaStatus::Throttled(until) => {
                             cgroup::note_throttle_expiry_on_cpu(local_cpu, until);
-                            if !next.needs_exit_progress() {
+                            if !next.is_cgroup_throttle_exempt() {
                                 valid = false;
                             }
                         }
@@ -6550,7 +6551,7 @@ impl Scheduler {
                                 local_cpu,
                                 now_ns.saturating_add(TICK_NS),
                             );
-                            if !next.needs_exit_progress() {
+                            if !next.is_cgroup_throttle_exempt() {
                                 valid = false;
                             }
                         }
@@ -6561,7 +6562,7 @@ impl Scheduler {
                     }
                 }
                 if valid {
-                    let next_quota_blocked = if next.needs_exit_progress() {
+                    let next_quota_blocked = if next.is_cgroup_throttle_exempt() {
                         false
                     } else {
                         match cgroup::check_cpu_quota_eligibility_for_cpu(
@@ -6638,7 +6639,7 @@ impl Scheduler {
                             .expect("terminal idle handoff lacks a saved kernel context");
                         let old_pid = old.pid;
                         let old_generation = old.generation;
-                        let old_space = old.memory_space;
+                        let old_space = old.active_switch_memory_spaces().0;
                         let old_spec_ib = (old.spec_ctrl_flags.load(Ordering::Acquire)
                             & process::SPEC_FLAG_IB)
                             != 0;
@@ -6696,7 +6697,7 @@ impl Scheduler {
                         sched_policy::rt_clock_now_ns(kernel_core::time::monotonic_ns(), now_ns);
                     let old_class = dispatch_class(&old, local_cpu, rt_now_ns);
                     let old_still_quota_deferred = old_quota_deferred
-                        && !old.needs_exit_progress()
+                        && !old.is_cgroup_throttle_exempt()
                         && old.cgroup_id == old_quota_deferred_cgid
                         && old.cpu_quota_debt_ns > 0;
                     let mut old_affinity_contended = false;
@@ -6735,7 +6736,7 @@ impl Scheduler {
                             process::note_dl_replenish_ns(local_cpu, old.dl.replenish_ns);
                         }
                         let old_rt_throttled = old_class.is_none();
-                        let old_cgroup_elig = if old.needs_exit_progress() {
+                        let old_cgroup_elig = if old.is_cgroup_throttle_exempt() {
                             cgroup::CpuQuotaEligibility::Eligible
                         } else {
                             cgroup::check_cpu_quota_eligibility_for_cpu(
@@ -6763,7 +6764,7 @@ impl Scheduler {
                             if let Some(bootstrap) = bootstrap_context().target() {
                                 let old_pid = old.pid;
                                 let old_generation = old.generation;
-                                let old_space = old.memory_space;
+                                let old_space = old.active_switch_memory_spaces().0;
                                 let old_spec_ib = (old.spec_ctrl_flags.load(Ordering::Acquire)
                                     & process::SPEC_FLAG_IB)
                                     != 0;
@@ -6984,11 +6985,11 @@ impl Scheduler {
                 old_ref.dl.replenish(now_ns, dl_rt, dl_dl);
             }
             let old_still_quota_deferred = old_quota_deferred
-                && !old_ref.needs_exit_progress()
+                && !old_ref.is_cgroup_throttle_exempt()
                 && old_ref.cgroup_id == old_quota_deferred_cgid
                 && old_ref.cpu_quota_debt_ns > 0;
             let old_quota_blocked = old_still_quota_deferred
-                || if old_ref.needs_exit_progress() {
+                || if old_ref.is_cgroup_throttle_exempt() {
                     false
                 } else {
                     match cgroup::check_cpu_quota_eligibility_for_cpu(
@@ -7129,7 +7130,7 @@ impl Scheduler {
             (
                 &mut old.context as *mut _ as *mut ArchContext,
                 old.generation,
-                old.memory_space,
+                old.active_switch_memory_spaces().0,
             )
         } else {
             use x86_64::registers::model_specific::Msr;
@@ -7170,9 +7171,7 @@ impl Scheduler {
         }
 
         let next_ctx_ptr = next_context_shadow().store(&next.context);
-        let next_space = next.memory_space;
-        let next_user_space = next.user_memory_space;
-        let next_single_mm = next_space != 0 && Arc::strong_count(&next.mm) == 1;
+        let (next_space, next_user_space, next_single_mm) = next.active_switch_memory_spaces();
         let next_kstack_top = next.kernel_stack_top.as_u64();
         let next_cs = next.context.cs;
         let next_ptrace_first_stop = (next_cs & 0x3) == 0x3
@@ -7234,11 +7233,11 @@ impl Scheduler {
             }
             let class = old_class.unwrap_or(SchedClass::RealTime);
             let old_still_quota_deferred = old_quota_deferred
-                && !old.needs_exit_progress()
+                && !old.is_cgroup_throttle_exempt()
                 && old.cgroup_id == old_quota_deferred_cgid
                 && old.cpu_quota_debt_ns > 0;
             let old_quota_throttled = old_still_quota_deferred
-                || (!old.needs_exit_progress()
+                || (!old.is_cgroup_throttle_exempt()
                     && !matches!(
                         cgroup::check_cpu_quota_eligibility_for_cpu(
                             old.cgroup_id,

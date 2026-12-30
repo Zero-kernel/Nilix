@@ -285,11 +285,62 @@ pub(super) fn ensure_exec_stub() -> Result<(), SyscallError> {
     mapped.map(|_| ())
 }
 
+/// RAII lease tying a host-wide `mm::TransientPeakGuard` to its owning
+/// `Process`'s `exec_peak_held` flag so cgroup `cpu.max` throttling and
+/// `cgroup.freeze` cannot park the holder mid-exec and starve unrelated
+/// `execve` callers across the host.
+pub(super) struct ExecPeakLease {
+    guard: Option<mm::TransientPeakGuard>,
+    owner: crate::process::ProcessArc,
+}
+
+impl ExecPeakLease {
+    fn new(owner: crate::process::ProcessArc, guard: mm::TransientPeakGuard) -> Self {
+        owner
+            .lock()
+            .exec_peak_held
+            .store(true, core::sync::atomic::Ordering::Release);
+        Self {
+            guard: Some(guard),
+            owner,
+        }
+    }
+
+    fn as_guard_mut(&mut self) -> &mut mm::TransientPeakGuard {
+        self.guard.as_mut().expect("ExecPeakLease guard live")
+    }
+
+    fn ensure_at_least(&mut self, bytes: usize) -> Result<(), mm::HeapAdmissionError> {
+        self.as_guard_mut().ensure_at_least(bytes)
+    }
+
+    fn into_raw(mut self) -> mm::TransientPeakGuard {
+        let guard = self.guard.take().expect("ExecPeakLease guard live");
+        self.owner
+            .lock()
+            .exec_peak_held
+            .store(false, core::sync::atomic::Ordering::Release);
+        guard
+    }
+}
+
+impl Drop for ExecPeakLease {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+            self.owner
+                .lock()
+                .exec_peak_held
+                .store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// How `exec_from_bytes` was entered.
 pub(super) enum ExecEntry {
     /// `execve`/`spawn_image` by the calling task, with the front-end's staging
     /// admission (held until the exec returns, or handed to the leader).
-    Caller(mm::TransientPeakGuard),
+    Caller(ExecPeakLease),
     /// The group leader running an exec a non-leader handed it.
     Handoff {
         interp_data: Option<crate::elf_loader::ExecImage>,
@@ -316,7 +367,7 @@ pub(super) fn begin_exec_handoff(
     execfn: Vec<u8>,
     exe_path: Option<crate::process::PreparedExePath>,
     pending_scripts: Vec<crate::process::PendingAppraisedScript>,
-    peak: mm::TransientPeakGuard,
+    peak: ExecPeakLease,
 ) -> SyscallResult {
     use crate::process::{
         address_space_foreign_sharers, discard_exec_handoff, poll_exec_handoff,
@@ -465,6 +516,7 @@ pub(super) fn begin_exec_handoff(
     }
     let owned_files = thread.files.clone();
     let rollback_transfer = thread.ptrace_transfer;
+    let raw_peak = peak.into_raw();
     let mut handoff = match ExecHandoff::try_new(
         elf_data,
         interp_data,
@@ -474,7 +526,7 @@ pub(super) fn begin_exec_handoff(
         exe_path,
         pending_scripts,
         thread,
-        Some(peak),
+        Some(raw_peak),
         EXEC_STUB_VA,
     ) {
         Ok(handoff) => handoff,
@@ -567,7 +619,9 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
         return Err(SyscallError::EINTR);
     };
     let invoking_subject = get_audit_subject();
-    let peak = taken.peak;
+    let peak = taken
+        .peak
+        .map(|guard| ExecPeakLease::new(Arc::clone(&process), guard));
     let result = exec_from_bytes(
         process,
         taken.elf_data,
@@ -665,19 +719,14 @@ fn appraise_exec_image_ima(
     if lsm::ima_mode() == lsm::ImaMode::Disabled {
         return Ok(());
     }
-    let mut hasher = audit::crypto::StreamingSha256::new();
-    let mut chunk = [0u8; 4096];
-    let total_len = image.len();
-    let mut off = 0usize;
-    while off < total_len {
-        let n = (total_len - off).min(chunk.len());
-        image
-            .read_at(off, &mut chunk[..n])
-            .map_err(|_| SyscallError::EIO)?;
-        hasher.update(&chunk[..n]);
-        off += n;
-    }
-    let full_digest = hasher.finalize();
+    let pid = crate::process::current_pid();
+    let full_digest = image.ima_sha256_with_yield(|| {
+        crate::scheduler_hook::cond_resched();
+        if pid.is_some_and(crate::signal::has_pending_sigkill) {
+            return Err(SyscallError::EINTR);
+        }
+        Ok(())
+    })?;
     let ima_id = lsm::hash_ima_path(canonical_path);
     if lsm::ima_measure_and_appraise_digest(ima_id, full_digest, None).is_err() {
         return Err(SyscallError::EACCES);
@@ -1335,16 +1384,17 @@ pub(super) fn exec_from_bytes(
                 // charged exec_cgroup_id, the charge was transferred by the
                 // Process-locked cgroup migration transaction. We must uncharge
                 // the current (post-migration) cgroup_id, not the stale one.
-                if self.charged_bytes > 0 {
-                    let rollback_cgroup_id = {
-                        let proc = self.process.lock();
+                // Clear exec_loading_space BEFORE restoring the old CR3 so any
+                // subsequent reschedule resumes on `self.old_space`.
+                {
+                    let proc = self.process.lock();
+                    proc.clear_exec_loading_space();
+                    if self.charged_bytes > 0 {
                         if self.pending_in_mm {
                             proc.mm.lock().exec_pending_bytes = 0;
                         }
-                        proc.cgroup_id
-                    };
-                    // Use fresh cgroup_id from process (post-migration safe).
-                    self.cgroup_id = rollback_cgroup_id;
+                        self.cgroup_id = proc.cgroup_id;
+                    }
                 }
 
                 // Rollback: restore old address space and free new one
@@ -1371,6 +1421,12 @@ pub(super) fn exec_from_bytes(
         new_memory_space,
         !detaching_vfork_vm,
     );
+
+    // Record the in-flight loading root BEFORE switching CR3 so any
+    // reschedule during ELF load / tmpfs swap-in resumes on `new_memory_space`
+    // rather than the pre-exec `old_memory_space`. Cleared atomically in
+    // `commit_exec_memory_space_swap` or in `ExecSpaceGuard::drop` on rollback.
+    process.lock().set_exec_loading_space(new_memory_space);
 
     // 切换到新地址空间 (KPTI user PML4 not yet created — pass 0; private new AS is single_mm)
     crate::process::activate_memory_space_exclusive(new_memory_space, Some(0), true);
@@ -2756,7 +2812,7 @@ pub(super) fn sys_spawn_image(
     }
     // single-holder transient-peak admission — serialize concurrent
     // exec transactions cooperatively instead of failing pipelines with ENOMEM.
-    let mut peak = acquire_exec_peak_blocking(pid)?;
+    let mut peak = ExecPeakLease::new(Arc::clone(&process), acquire_exec_peak_blocking(pid)?);
     // Stage directly into frame-backed ExecImage above 64 KiB so images
     // up to 16 MiB never exhaust the 2 MiB kernel heap.
     let elf_data = crate::elf_loader::ExecImage::try_from_reader(
@@ -2774,10 +2830,18 @@ pub(super) fn sys_spawn_image(
 
     let mut arg_env_bytes = 0usize;
     let mut arg_env_entries = 0usize;
-    let argv_vec =
-        copy_user_str_array_budgeted(argv, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
-    let envp_vec =
-        copy_user_str_array_budgeted(envp, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
+    let argv_vec = copy_user_str_array_budgeted(
+        argv,
+        &mut arg_env_bytes,
+        &mut arg_env_entries,
+        peak.as_guard_mut(),
+    )?;
+    let envp_vec = copy_user_str_array_budgeted(
+        envp,
+        &mut arg_env_bytes,
+        &mut arg_env_entries,
+        peak.as_guard_mut(),
+    )?;
 
     // execfn = argv[0] when present, else "/exec" (no pathname for a raw image).
     // Fallibly cloned (no infallible `cloned()`/`to_vec()`).
@@ -2830,7 +2894,7 @@ pub(super) fn sys_execve(
         return Err(SyscallError::EFAULT);
     }
     validate_user_ptr(pathname, 1)?;
-    let mut peak = acquire_exec_peak_blocking(pid)?;
+    let mut peak = ExecPeakLease::new(Arc::clone(&process), acquire_exec_peak_blocking(pid)?);
 
     // FRONT-HALF user copy — runs EXACTLY ONCE; after this, kernel buffers only.
     // Acquire and validate pathname BEFORE checking `PF_NPROC_EXCEEDED` so
@@ -2849,10 +2913,18 @@ pub(super) fn sys_execve(
     // cwd/root handles, and exec retains those bindings after image replacement.
     let mut arg_env_bytes = 0usize;
     let mut arg_env_entries = 0usize;
-    let argv_vec =
-        copy_user_str_array_budgeted(argv, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
-    let envp_vec =
-        copy_user_str_array_budgeted(envp, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
+    let argv_vec = copy_user_str_array_budgeted(
+        argv,
+        &mut arg_env_bytes,
+        &mut arg_env_entries,
+        peak.as_guard_mut(),
+    )?;
+    let envp_vec = copy_user_str_array_budgeted(
+        envp,
+        &mut arg_env_bytes,
+        &mut arg_env_entries,
+        peak.as_guard_mut(),
+    )?;
     // AT_EXECFN = the ORIGINAL pathname, threaded UNCHANGED through any shebang.
     let execfn: Vec<u8> = path_bytes;
 
@@ -2931,7 +3003,7 @@ pub(super) fn sys_execveat(
         return Err(SyscallError::EFAULT);
     }
     validate_user_ptr(pathname, 1)?;
-    let mut peak = acquire_exec_peak_blocking(pid)?;
+    let mut peak = ExecPeakLease::new(Arc::clone(&process), acquire_exec_peak_blocking(pid)?);
 
     // Acquire and validate pathname BEFORE checking `PF_NPROC_EXCEEDED` so
     // Linux pathname-error precedence (`EFAULT`/`ENOENT`/`EINVAL` before
@@ -2948,10 +3020,18 @@ pub(super) fn sys_execveat(
 
     let mut arg_env_bytes = 0usize;
     let mut arg_env_entries = 0usize;
-    let argv_vec =
-        copy_user_str_array_budgeted(argv, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
-    let envp_vec =
-        copy_user_str_array_budgeted(envp, &mut arg_env_bytes, &mut arg_env_entries, &mut peak)?;
+    let argv_vec = copy_user_str_array_budgeted(
+        argv,
+        &mut arg_env_bytes,
+        &mut arg_env_entries,
+        peak.as_guard_mut(),
+    )?;
+    let envp_vec = copy_user_str_array_budgeted(
+        envp,
+        &mut arg_env_bytes,
+        &mut arg_env_entries,
+        peak.as_guard_mut(),
+    )?;
 
     let execfn: Vec<u8> = if !path_bytes.is_empty() {
         path_bytes

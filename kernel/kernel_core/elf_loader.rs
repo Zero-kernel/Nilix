@@ -177,6 +177,22 @@ pub struct SharedExecFrames {
     frames: Vec<PhysFrame<Size4KiB>>,
     len: usize,
     prefix_hash: u64,
+    /// Cached full-image SHA-256 digest for IMA appraisal. Since the shared
+    /// frames are immutable for the lifetime of the `Arc`, the digest is
+    /// computed at most once across all `execve` calls reusing this cache entry.
+    ima_sha256: spin::Once<[u8; 32]>,
+    #[cfg(any(test, feature = "host_harness"))]
+    hosted_bytes: Vec<u8>,
+}
+
+/// Cumulative count of full-image SHA-256 computations performed by
+/// `ExecImage::ima_sha256_with_yield` (cache hits do not increment this).
+static IMA_FULL_HASH_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Return the number of full-image IMA SHA-256 computations performed so far.
+#[inline]
+pub fn ima_full_hash_count() -> u64 {
+    IMA_FULL_HASH_COUNT.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 impl Drop for SharedExecFrames {
@@ -561,6 +577,7 @@ impl ExecImage {
                 frames,
                 len,
                 prefix_hash,
+                ima_sha256: spin::Once::new(),
             }) {
                 Ok(arc) => Ok(Self {
                     storage: ExecImageStorage::SharedPaged(arc),
@@ -577,6 +594,158 @@ impl ExecImage {
         {
             Err(Some(self))
         }
+    }
+
+    /// Hosted-test helper to construct an immutable `SharedPaged` image backed
+    /// by `bytes` so IMA digest caching and yield points can be verified under
+    /// `cargo test --features host_harness`.
+    #[cfg(any(test, feature = "host_harness"))]
+    pub fn from_shared_bytes_for_test(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
+        let prefix_hash = audit::hash_binary_prefix(&bytes[..cmp::min(len, PAGE_SIZE)], PAGE_SIZE);
+        let shared = Arc::new(SharedExecFrames {
+            frames: Vec::new(),
+            len,
+            prefix_hash,
+            ima_sha256: spin::Once::new(),
+            hosted_bytes: bytes,
+        });
+        Self {
+            storage: ExecImageStorage::SharedPaged(shared),
+            setid: ExecSetid::default(),
+        }
+    }
+
+    /// Compute or return the cached full-image SHA-256 digest for IMA appraisal.
+    ///
+    /// - Reuses `SharedExecFrames::ima_sha256` with zero hashing on subsequent
+    ///   execs of an immutable cached shared image.
+    /// - Hashes `SharedPaged` / `Paged` / `Heap` backing directly without copying
+    ///   through an intermediate 4 KiB stack buffer.
+    /// - Invokes `on_yield_point()` every 64 chunks (256 KiB) so callers can
+    ///   run `cond_resched()` and abort on pending fatal signals without caching
+    ///   an incomplete digest.
+    pub fn ima_sha256_with_yield<F>(&self, mut on_yield_point: F) -> Result<[u8; 32], SyscallError>
+    where
+        F: FnMut() -> Result<(), SyscallError>,
+    {
+        const YIELD_CHUNK_STRIDE: usize = 64;
+
+        if let ExecImageStorage::SharedPaged(shared) = &self.storage {
+            if let Some(&cached) = shared.ima_sha256.get() {
+                return Ok(cached);
+            }
+        }
+
+        // lint-fetch-add: allow (monotonic diagnostic counter of full IMA hashes)
+        IMA_FULL_HASH_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let mut hasher = audit::crypto::StreamingSha256::new();
+        let mut chunks_since_yield = 0usize;
+
+        match &self.storage {
+            ExecImageStorage::Heap(v) => {
+                let mut off = 0usize;
+                while off < v.len() {
+                    let n = (v.len() - off).min(PAGE_SIZE);
+                    hasher.update(&v[off..off + n]);
+                    off += n;
+                    chunks_since_yield += 1;
+                    if chunks_since_yield >= YIELD_CHUNK_STRIDE && off < v.len() {
+                        chunks_since_yield = 0;
+                        on_yield_point()?;
+                    }
+                }
+            }
+            ExecImageStorage::Paged { frames, len } => {
+                let total = *len;
+                let mut off = 0usize;
+                for &frame in frames.iter() {
+                    if off >= total {
+                        break;
+                    }
+                    let n = (total - off).min(PAGE_SIZE);
+                    // SAFETY: `frame` is owned by `self` and mapped in the direct map.
+                    let slice = unsafe {
+                        core::slice::from_raw_parts(
+                            phys_to_virt(frame.start_address()).as_ptr::<u8>(),
+                            n,
+                        )
+                    };
+                    hasher.update(slice);
+                    off += n;
+                    chunks_since_yield += 1;
+                    if chunks_since_yield >= YIELD_CHUNK_STRIDE && off < total {
+                        chunks_since_yield = 0;
+                        on_yield_point()?;
+                    }
+                }
+            }
+            ExecImageStorage::SharedPaged(shared) => {
+                #[cfg(any(test, feature = "host_harness"))]
+                {
+                    let v = &shared.hosted_bytes;
+                    let mut off = 0usize;
+                    while off < v.len() {
+                        let n = (v.len() - off).min(PAGE_SIZE);
+                        hasher.update(&v[off..off + n]);
+                        off += n;
+                        chunks_since_yield += 1;
+                        if chunks_since_yield >= YIELD_CHUNK_STRIDE && off < v.len() {
+                            chunks_since_yield = 0;
+                            on_yield_point()?;
+                        }
+                    }
+                }
+                #[cfg(not(any(test, feature = "host_harness")))]
+                {
+                    let total = shared.len;
+                    let mut off = 0usize;
+                    for &frame in shared.frames.iter() {
+                        if off >= total {
+                            break;
+                        }
+                        let n = (total - off).min(PAGE_SIZE);
+                        // SAFETY: `frame` is pinned by `Arc<SharedExecFrames>` for `&self`.
+                        let slice = unsafe {
+                            core::slice::from_raw_parts(
+                                phys_to_virt(frame.start_address()).as_ptr::<u8>(),
+                                n,
+                            )
+                        };
+                        hasher.update(slice);
+                        off += n;
+                        chunks_since_yield += 1;
+                        if chunks_since_yield >= YIELD_CHUNK_STRIDE && off < total {
+                            chunks_since_yield = 0;
+                            on_yield_point()?;
+                        }
+                    }
+                }
+            }
+            ExecImageStorage::FileBacked { .. } => {
+                let mut chunk = [0u8; PAGE_SIZE];
+                let total_len = self.len();
+                let mut off = 0usize;
+                while off < total_len {
+                    let n = (total_len - off).min(chunk.len());
+                    self.read_at(off, &mut chunk[..n])
+                        .map_err(|_| SyscallError::EIO)?;
+                    hasher.update(&chunk[..n]);
+                    off += n;
+                    chunks_since_yield += 1;
+                    if chunks_since_yield >= YIELD_CHUNK_STRIDE && off < total_len {
+                        chunks_since_yield = 0;
+                        on_yield_point()?;
+                    }
+                }
+            }
+        }
+
+        let digest = hasher.finalize();
+        if let ExecImageStorage::SharedPaged(shared) = &self.storage {
+            let _ = shared.ima_sha256.call_once(|| digest);
+        }
+        Ok(digest)
     }
 
     /// Cheaply clone an immutable `SharedPaged` image with a fresh `setid`
@@ -3751,5 +3920,66 @@ mod tests {
             compute_phdr_va_from_phdrs(&phdrs, &hdr, 0),
             USER_BASE as u64 + PAGE_SIZE as u64
         );
+    }
+
+    #[test]
+    fn shared_exec_frames_caches_ima_sha256_and_yields_every_256k() {
+        // 600 KiB = 150 pages -> yields after page 64 and page 128 (2 yield points).
+        let payload = alloc::vec![0xA5u8; 150 * PAGE_SIZE];
+        let expected = audit::crypto::sha256_digest(&payload);
+        let img1 = ExecImage::from_shared_bytes_for_test(payload);
+        let img2 = img1
+            .try_clone_shared_with_setid(ExecSetid::default())
+            .expect("clone shared image");
+
+        let before = ima_full_hash_count();
+        let mut yields_first = 0usize;
+        let d1 = img1
+            .ima_sha256_with_yield(|| {
+                yields_first += 1;
+                Ok(())
+            })
+            .expect("first IMA hash");
+        assert_eq!(d1, expected);
+        assert_eq!(yields_first, 2, "150 pages must yield at 64 and 128 chunks");
+        assert_eq!(ima_full_hash_count(), before + 1);
+
+        // Second exec sharing the exact same SharedExecFrames must hit the cached
+        // digest with zero hashing and zero yield calls.
+        let mut yields_second = 0usize;
+        let d2 = img2
+            .ima_sha256_with_yield(|| {
+                yields_second += 1;
+                Ok(())
+            })
+            .expect("cached IMA hash");
+        assert_eq!(d2, expected);
+        assert_eq!(yields_second, 0);
+        assert_eq!(
+            ima_full_hash_count(),
+            before + 1,
+            "second exec on cached SharedExecFrames must not re-hash"
+        );
+
+        // Aborting on a fatal signal at a yield point must NOT poison the cache.
+        let img_abort = ExecImage::from_shared_bytes_for_test(alloc::vec![0x3Cu8; 100 * PAGE_SIZE]);
+        assert_eq!(
+            img_abort.ima_sha256_with_yield(|| Err(SyscallError::EINTR)),
+            Err(SyscallError::EINTR)
+        );
+        let after_abort = ima_full_hash_count();
+        let mut yields_retry = 0usize;
+        let d_retry = img_abort
+            .ima_sha256_with_yield(|| {
+                yields_retry += 1;
+                Ok(())
+            })
+            .expect("retry after abort");
+        assert_eq!(
+            d_retry,
+            audit::crypto::sha256_digest(&alloc::vec![0x3Cu8; 100 * PAGE_SIZE])
+        );
+        assert_eq!(yields_retry, 1);
+        assert_eq!(ima_full_hash_count(), after_abort + 1);
     }
 }

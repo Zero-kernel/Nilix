@@ -7421,13 +7421,16 @@ unsafe fn handle_shared_page_fault_locked(
     let page_base = fault_addr & !0xfff;
     let (region_base, region) = match mm_state
         .shared_regions
-        .iter()
-        .find(|(&base, region)| {
-            page_base >= base
-                && page_base < base.saturating_add(region.page_count.saturating_mul(0x1000))
-        })
-        .map(|(&base, region)| (base, Arc::clone(region)))
-    {
+        .range(..=page_base)
+        .next_back()
+        .and_then(|(&base, region)| {
+            let end = base.saturating_add(region.page_count.saturating_mul(0x1000));
+            if page_base < end {
+                Some((base, Arc::clone(region)))
+            } else {
+                None
+            }
+        }) {
         Some(found) => found,
         None => return SharedFaultResult::NotShared,
     };
@@ -8579,18 +8582,69 @@ fn alloc_shared_anon_futex_id() -> usize {
     NEXT_SHARED_ANON_FUTEX_ID.fetch_add(4, Ordering::Relaxed)
 }
 
-static SHARED_ANON_CGROUP_REGISTRY: Mutex<mm::AdmittedVec<alloc::sync::Weak<SharedAnonPages>>> =
-    Mutex::new(mm::AdmittedVec::new(HeapClass::CoreProcess));
+enum SharedAnonRegistryEntry {
+    Live(alloc::sync::Weak<SharedAnonPages>),
+    Free { next_free: Option<usize> },
+}
 
-fn register_shared_anon_for_cgroup_reparent(weak: alloc::sync::Weak<SharedAnonPages>) -> bool {
-    let mut reg = SHARED_ANON_CGROUP_REGISTRY.lock();
-    for slot in reg.as_mut_slice() {
-        if slot.strong_count() == 0 {
-            *slot = weak;
-            return true;
+struct SharedAnonCgroupRegistry {
+    slots: mm::AdmittedVec<SharedAnonRegistryEntry>,
+    free_head: Option<usize>,
+}
+
+impl SharedAnonCgroupRegistry {
+    const fn new() -> Self {
+        Self {
+            slots: mm::AdmittedVec::new(HeapClass::CoreProcess),
+            free_head: None,
         }
     }
-    reg.try_push(weak).is_ok()
+
+    fn insert(&mut self, weak: alloc::sync::Weak<SharedAnonPages>) -> Option<usize> {
+        if let Some(idx) = self.free_head {
+            let next_free = match self.slots.as_slice()[idx] {
+                SharedAnonRegistryEntry::Free { next_free } => next_free,
+                SharedAnonRegistryEntry::Live(_) => unreachable!("free list pointed at live slot"),
+            };
+            self.free_head = next_free;
+            self.slots.as_mut_slice()[idx] = SharedAnonRegistryEntry::Live(weak);
+            return Some(idx);
+        }
+        let idx = self.slots.len();
+        self.slots
+            .try_push(SharedAnonRegistryEntry::Live(weak))
+            .ok()?;
+        Some(idx)
+    }
+
+    fn remove(&mut self, idx: usize) {
+        if idx < self.slots.len() {
+            let next_free = self.free_head;
+            self.slots.as_mut_slice()[idx] = SharedAnonRegistryEntry::Free { next_free };
+            self.free_head = Some(idx);
+        }
+    }
+}
+
+static SHARED_ANON_CGROUP_REGISTRY: Mutex<SharedAnonCgroupRegistry> =
+    Mutex::new(SharedAnonCgroupRegistry::new());
+
+const UNREGISTERED_SHARED_ANON_SLOT: usize = usize::MAX;
+
+fn register_shared_anon_for_cgroup_reparent(arc: &Arc<SharedAnonPages>) -> bool {
+    let mut reg = SHARED_ANON_CGROUP_REGISTRY.lock();
+    if let Some(idx) = reg.insert(Arc::downgrade(arc)) {
+        arc.registry_slot.store(idx, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+fn unregister_shared_anon_for_cgroup_reparent(slot: usize) {
+    if slot != UNREGISTERED_SHARED_ANON_SLOT {
+        SHARED_ANON_CGROUP_REGISTRY.lock().remove(slot);
+    }
 }
 
 /// Reparent every materialized `SharedAnonPages` frame currently owned by
@@ -8611,22 +8665,16 @@ pub(crate) fn reparent_shared_anon_cgroup_pages(
         let mut batch: [Option<Arc<SharedAnonPages>>; BATCH] = [const { None }; BATCH];
         let mut batch_len = 0usize;
         {
-            let mut reg = SHARED_ANON_CGROUP_REGISTRY.lock();
-            while cursor < reg.len() && batch_len < BATCH {
-                if let Some(shared) = reg.as_slice()[cursor].upgrade() {
-                    batch[batch_len] = Some(shared);
-                    batch_len += 1;
+            let reg = SHARED_ANON_CGROUP_REGISTRY.lock();
+            let slots = reg.slots.as_slice();
+            while cursor < slots.len() && batch_len < BATCH {
+                if let SharedAnonRegistryEntry::Live(ref weak) = slots[cursor] {
+                    if let Some(shared) = weak.upgrade() {
+                        batch[batch_len] = Some(shared);
+                        batch_len += 1;
+                    }
                 }
                 cursor += 1;
-            }
-            if cursor >= reg.len() {
-                while reg
-                    .as_slice()
-                    .last()
-                    .is_some_and(|weak| weak.strong_count() == 0)
-                {
-                    let _ = reg.pop();
-                }
             }
         }
         if batch_len == 0 {
@@ -8713,6 +8761,9 @@ pub struct SharedAnonPages {
     /// Atomic O(1) count of materialized (`Some`) slots in `pages` so `SHM_INFO`
     /// and stats never walk all page slots under `SHM_TABLE.read()`.
     resident_count: core::sync::atomic::AtomicUsize,
+    /// Slot index in `SHARED_ANON_CGROUP_REGISTRY` (`UNREGISTERED_SHARED_ANON_SLOT`
+    /// before registration) so `Drop` returns the slot to the O(1) free list.
+    registry_slot: core::sync::atomic::AtomicUsize,
     pages: Mutex<Vec<Option<SharedPage>>>,
     #[cfg(feature = "host_harness")]
     hosted_buf: Option<Mutex<Vec<u8>>>,
@@ -8740,13 +8791,14 @@ impl SharedAnonPages {
             page_count,
             is_secret: false,
             resident_count: core::sync::atomic::AtomicUsize::new(0),
+            registry_slot: core::sync::atomic::AtomicUsize::new(UNREGISTERED_SHARED_ANON_SLOT),
             pages: Mutex::new(Vec::new()),
             hosted_buf: Some(Mutex::new(alloc::vec![0u8; page_count * 0x1000])),
             memlock_charge: None,
             _metadata_charge: charge,
         })
         .map_err(|_| ())?;
-        if !register_shared_anon_for_cgroup_reparent(Arc::downgrade(&arc)) {
+        if !register_shared_anon_for_cgroup_reparent(&arc) {
             return Err(());
         }
         Ok(arc)
@@ -8805,6 +8857,7 @@ impl SharedAnonPages {
             page_count,
             is_secret,
             resident_count: core::sync::atomic::AtomicUsize::new(0),
+            registry_slot: core::sync::atomic::AtomicUsize::new(UNREGISTERED_SHARED_ANON_SLOT),
             pages: Mutex::new(pages),
             #[cfg(feature = "host_harness")]
             hosted_buf: None,
@@ -8812,7 +8865,7 @@ impl SharedAnonPages {
             _metadata_charge: charge,
         })
         .map_err(|_| ())?;
-        if !register_shared_anon_for_cgroup_reparent(Arc::downgrade(&arc)) {
+        if !register_shared_anon_for_cgroup_reparent(&arc) {
             return Err(());
         }
         Ok(arc)
@@ -9347,6 +9400,7 @@ impl SharedAnonPages {
 
 impl Drop for SharedAnonPages {
     fn drop(&mut self) {
+        unregister_shared_anon_for_cgroup_reparent(self.registry_slot.load(Ordering::Acquire));
         if self.is_secret {
             ACTIVE_SECRETMEM_COUNT.fetch_sub(1, Ordering::AcqRel);
         }
@@ -13418,5 +13472,77 @@ mod tests {
         parent_region.with_slot_mut(1, |slot| {
             *slot = None;
         });
+    }
+
+    #[test]
+    fn shared_anon_cgroup_registry_reuses_freed_slots_o1_and_btree_lookup_matches_bounds() {
+        // 1. O(1) free-list reuse in SHARED_ANON_CGROUP_REGISTRY: allocate a batch,
+        //    drop half, and assert new registrations reuse freed slots without growing
+        //    the registry's slot vector.
+        let mut kept: alloc::vec::Vec<Arc<SharedAnonPages>> = alloc::vec::Vec::new();
+        let mut dropped: alloc::vec::Vec<Arc<SharedAnonPages>> = alloc::vec::Vec::new();
+        for i in 0..64 {
+            let pages = SharedAnonPages::try_new(0x1000).expect("shared anon pages");
+            assert_ne!(
+                pages.registry_slot.load(Ordering::Acquire),
+                UNREGISTERED_SHARED_ANON_SLOT
+            );
+            if i % 2 == 0 {
+                kept.push(pages);
+            } else {
+                dropped.push(pages);
+            }
+        }
+        let peak_slots = SHARED_ANON_CGROUP_REGISTRY.lock().slots.len();
+        let freed_slots: alloc::vec::Vec<usize> = dropped
+            .iter()
+            .map(|p| p.registry_slot.load(Ordering::Acquire))
+            .collect();
+        drop(dropped);
+
+        let mut reused: alloc::vec::Vec<Arc<SharedAnonPages>> = alloc::vec::Vec::new();
+        for _ in 0..32 {
+            let pages = SharedAnonPages::try_new(0x1000).expect("reused shared anon pages");
+            let slot = pages.registry_slot.load(Ordering::Acquire);
+            assert!(
+                freed_slots.contains(&slot),
+                "new registration must pop from O(1) free list (got slot {slot})"
+            );
+            reused.push(pages);
+        }
+        assert_eq!(
+            SHARED_ANON_CGROUP_REGISTRY.lock().slots.len(),
+            peak_slots,
+            "reusing freed slots must not grow SHARED_ANON_CGROUP_REGISTRY"
+        );
+        drop(reused);
+        drop(kept);
+
+        // 2. BTreeMap range(..=page_base).next_back() shared-region lookup semantics
+        //    across boundary pages and gaps.
+        let mut mm = crate::process::MmState::new(0x4000_0000);
+        let r1 = SharedAnonRegion::try_new(0x1000_0000, 0x2000, 3).unwrap();
+        let r2 = SharedAnonRegion::try_new(0x1000_5000, 0x3000, 3).unwrap();
+        mm.shared_regions.try_insert(0x1000_0000, r1).unwrap();
+        mm.shared_regions.try_insert(0x1000_5000, r2).unwrap();
+
+        let lookup = |addr: usize| -> Option<usize> {
+            let page_base = addr & !0xfff;
+            mm.shared_regions
+                .range(..=page_base)
+                .next_back()
+                .and_then(|(&base, region)| {
+                    let end = base.saturating_add(region.page_count.saturating_mul(0x1000));
+                    (page_base < end).then_some(base)
+                })
+        };
+        assert_eq!(lookup(0x0fff_f000), None);
+        assert_eq!(lookup(0x1000_0000), Some(0x1000_0000));
+        assert_eq!(lookup(0x1000_1fff), Some(0x1000_0000));
+        assert_eq!(lookup(0x1000_2000), None);
+        assert_eq!(lookup(0x1000_4fff), None);
+        assert_eq!(lookup(0x1000_5000), Some(0x1000_5000));
+        assert_eq!(lookup(0x1000_7abc), Some(0x1000_5000));
+        assert_eq!(lookup(0x1000_8000), None);
     }
 }
