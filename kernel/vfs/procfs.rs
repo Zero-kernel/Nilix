@@ -11483,8 +11483,12 @@ fn generate_status(
         state_name: &'static str,
         uid: u32,
         euid: u32,
+        suid: u32,
+        fsuid: u32,
         gid: u32,
         egid: u32,
+        sgid: u32,
+        fsgid: u32,
         cap_inh: u64,
         cap_prm: u64,
         cap_eff: u64,
@@ -11497,7 +11501,7 @@ fn generate_status(
         signals: StatusSignals,
     }
 
-    // GIDs follow the reader's user namespace independently of the proc
+    // UIDs/GIDs follow the reader's user namespace independently of the proc
     // mount's PID namespace. Take this lock before locking the target.
     let reader_ns = process::current_pid()
         .and_then(|pid| process::with_process_ref(pid, |p| Arc::clone(&p.lock().user_ns)));
@@ -11533,7 +11537,7 @@ fn generate_status(
             0
         };
         let memory = task_memory(&process);
-        let snap = StatusSnap {
+        let mut snap = StatusSnap {
             name: process::ProcessNameSnapshot::from_parts(&process.name, ""),
             tracer: process
                 .tracer_pid
@@ -11543,10 +11547,14 @@ fn generate_status(
             umask: process.fs.umask(),
             state_char,
             state_name,
-            uid: creds.uid,
-            euid: creds.euid,
-            gid: creds.gid,
-            egid: creds.egid,
+            uid: process::OVERFLOW_UID,
+            euid: process::OVERFLOW_UID,
+            suid: process::OVERFLOW_UID,
+            fsuid: process::OVERFLOW_UID,
+            gid: process::OVERFLOW_UID,
+            egid: process::OVERFLOW_UID,
+            sgid: process::OVERFLOW_UID,
+            fsgid: process::OVERFLOW_UID,
             cap_inh: creds.cap_inheritable,
             cap_prm: creds.cap_permitted,
             cap_eff: creds.cap_effective,
@@ -11560,6 +11568,29 @@ fn generate_status(
         };
         drop(process);
 
+        // Translate real/effective/saved/fs UIDs and GIDs into the reader's
+        // user namespace after releasing the target PCB lock (#468).
+        let map_uid = |host: Option<u32>| -> u32 {
+            host.and_then(|h| reader_ns.as_ref()?.map_uid_to_ns(h))
+                .unwrap_or(process::OVERFLOW_UID)
+        };
+        let map_gid = |host: Option<u32>| -> u32 {
+            host.and_then(|h| reader_ns.as_ref()?.map_gid_to_ns(h))
+                .unwrap_or(process::OVERFLOW_UID)
+        };
+        let (real_host_uid, real_host_gid) = creds.host_real_ids(&target_ns);
+        let (eff_host_uid, eff_host_gid) = creds.host_effective_ids(&target_ns);
+        let (saved_host_uid, saved_host_gid) = creds.host_saved_ids(&target_ns);
+        let (fs_host_uid, fs_host_gid) = creds.host_fs_ids(&target_ns);
+        snap.uid = map_uid(real_host_uid);
+        snap.euid = map_uid(eff_host_uid);
+        snap.suid = map_uid(saved_host_uid);
+        snap.fsuid = map_uid(fs_host_uid);
+        snap.gid = map_gid(real_host_gid);
+        snap.egid = map_gid(eff_host_gid);
+        snap.sgid = map_gid(saved_host_gid);
+        snap.fsgid = map_gid(fs_host_gid);
+
         // Preserve inherited groups' original mapping and one output entry
         // per group, including those unmapped in the reader's namespace.
         let mut groups = AdmittedVec::try_copy_from_slice(
@@ -11571,7 +11602,7 @@ fn generate_status(
             *gid = creds
                 .host_group(&target_ns, *gid)
                 .and_then(|host| reader_ns.as_ref()?.map_gid_to_ns(host))
-                .unwrap_or(65534);
+                .unwrap_or(process::OVERFLOW_UID);
         }
         (snap, groups)
     };
@@ -11614,12 +11645,12 @@ fn generate_status(
             status_tracer_pid(identity, s.tracer),
             s.uid,
             s.euid,
-            s.uid,
-            s.uid,
+            s.suid,
+            s.fsuid,
             s.gid,
             s.egid,
-            s.gid,
-            s.gid,
+            s.sgid,
+            s.fsgid,
             s.fd_size,
         )
         .map_err(|_| FsError::NoMem)?;
@@ -16478,5 +16509,168 @@ mod thread_listing_tests {
             found_dirent_ino,
             Some(PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO)
         );
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn proc_status_uid_gid_respects_reader_user_ns_and_saved_fs_ids() {
+        use user_namespace::{UidGidMapping, UserNamespace};
+
+        let _serial = TEST_LOCK.lock();
+        let root_ns = user_namespace::root_user_namespace();
+        let child_ns = UserNamespace::new_child_with_owner(root_ns.clone(), Some((1000, 2000)))
+            .expect("child user_ns");
+
+        let (child_pid, host_reader_pid) = {
+            let table = PROCESS_TABLE.read();
+            let mut found = [0usize; 2];
+            let mut count = 0usize;
+            for pid in 320..512 {
+                if table.get(pid).is_none_or(Option::is_none) {
+                    found[count] = pid;
+                    count += 1;
+                    if count == 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(count, 2, "two free pid slots");
+            (found[0], found[1])
+        };
+
+        let child_arc = Process::try_new_pcb(
+            child_pid,
+            1,
+            ProcessNameSnapshot::from_parts("status-userns", ""),
+            120,
+        )
+        .expect("child pcb");
+        {
+            let mut p = child_arc.lock();
+            p.state = ProcessState::Ready;
+            p.user_ns = child_ns.clone();
+            p.user_ns_for_children = child_ns.clone();
+            let creds = p.shared_credentials();
+            creds.hosted_mutate_credentials(|c| {
+                c.uid = 1000;
+                c.euid = 1001;
+                c.suid = 1002;
+                c.fsuid = 1003;
+                c.gid = 2000;
+                c.egid = 2001;
+                c.sgid = 2002;
+                c.fsgid = 2003;
+            });
+            creds
+                .hosted_inherit_dac_ids(&root_ns, creds.generation())
+                .expect("inherit dac ids from root");
+        }
+        let host_reader_arc = Process::try_new_pcb(
+            host_reader_pid,
+            1,
+            ProcessNameSnapshot::from_parts("status-host", ""),
+            120,
+        )
+        .expect("host reader pcb");
+        {
+            let mut p = host_reader_arc.lock();
+            p.state = ProcessState::Ready;
+            p.user_ns = root_ns.clone();
+            p.shared_credentials().hosted_mutate_credentials(|c| {
+                c.cap_effective |= 1u64 << process::CAP_SYS_PTRACE;
+            });
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            let max_pid = child_pid.max(host_reader_pid);
+            if table.len() <= max_pid {
+                let missing = max_pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= max_pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[child_pid] = Some(child_arc.clone());
+            table[host_reader_pid] = Some(host_reader_arc.clone());
+        }
+
+        let prev_pid = process::current_pid();
+        process::set_current_pid(Some(child_pid));
+
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let pid_str = alloc::format!("{}", child_pid);
+        let child_dir = fs.lookup(&root, &pid_str).expect("lookup /proc/<child>");
+        let status = fs.lookup(&child_dir, "status").expect("lookup status");
+
+        // 1) Before uid_map/gid_map is written, self sees overflow IDs (65534).
+        let unmapped = read_all(&status);
+        assert!(
+            unmapped.contains("\nUid:\t65534\t65534\t65534\t65534\n"),
+            "expected unmapped overflow Uid, got:\n{unmapped}"
+        );
+        assert!(
+            unmapped.contains("\nGid:\t65534\t65534\t65534\t65534\n"),
+            "expected unmapped overflow Gid, got:\n{unmapped}"
+        );
+
+        // 2) Install partial maps: UIDs 1000..1003 -> 0..3 (1003 unmapped),
+        //    GIDs 2000..2002 -> 10..12 (2002..2004 unmapped).
+        child_ns
+            .set_uid_map_from_parent(
+                // lint-fallible: INFALLIBLE-OK(hosted unit test)
+                alloc::vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 3,
+                }],
+                &root_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("uid_map");
+        child_ns
+            .set_gid_map_from_parent(
+                // lint-fallible: INFALLIBLE-OK(hosted unit test)
+                alloc::vec![UidGidMapping {
+                    ns_id: 10,
+                    host_id: 2000,
+                    count: 2,
+                }],
+                &root_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("gid_map");
+
+        let mapped = read_all(&status);
+        assert!(
+            mapped.contains("\nUid:\t0\t1\t2\t65534\n"),
+            "expected mapped real/eff/saved/fs Uid, got:\n{mapped}"
+        );
+        assert!(
+            mapped.contains("\nGid:\t10\t11\t65534\t65534\n"),
+            "expected mapped real/eff/saved/fs Gid, got:\n{mapped}"
+        );
+
+        // 3) Reader in the root user namespace sees the full host IDs.
+        process::set_current_pid(Some(host_reader_pid));
+        let host_view = read_all(&status);
+        assert!(
+            host_view.contains("\nUid:\t1000\t1001\t1002\t1003\n"),
+            "expected host Uid view, got:\n{host_view}"
+        );
+        assert!(
+            host_view.contains("\nGid:\t2000\t2001\t2002\t2003\n"),
+            "expected host Gid view, got:\n{host_view}"
+        );
+
+        process::set_current_pid(prev_pid);
+        let mut table = PROCESS_TABLE.lock();
+        table[child_pid] = None;
+        table[host_reader_pid] = None;
     }
 }
