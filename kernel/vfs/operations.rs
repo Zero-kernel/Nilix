@@ -46475,6 +46475,74 @@ mod tests {
     }
 
     #[test]
+    fn hugetlbfs_syncfs_sync_and_umount_succeed() {
+        use kernel_core::process::{
+            insert_process_for_test, remove_process_for_test, reserve_test_pids, set_current_pid,
+            Process, ProcessArc, ProcessNameSnapshot,
+        };
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        let ns = &ROOT_MNT_NAMESPACE;
+        vfs.create_trusted("/huge", FileMode::directory(0o755))
+            .unwrap();
+        let huge_fs =
+            crate::hugetlbfs::HugeTlbFs::try_new(mm::hugetlb::HugePageSize::Size2M).unwrap();
+        vfs.mount_in_namespace(ns, "/huge", huge_fs).unwrap();
+        vfs.create_trusted("/huge/file", FileMode::regular(0o644))
+            .unwrap();
+
+        struct Caller {
+            pid: usize,
+            previous: Option<usize>,
+            process: ProcessArc,
+        }
+        impl Drop for Caller {
+            fn drop(&mut self) {
+                set_current_pid(self.previous);
+                remove_process_for_test(self.pid, &self.process);
+            }
+        }
+        let [pid] = reserve_test_pids();
+        let caller = Caller {
+            pid,
+            previous: kernel_core::current_pid(),
+            process: Process::try_new_pcb(
+                pid,
+                0,
+                ProcessNameSnapshot::from_parts("hugetlb-syncfs", ""),
+                10,
+            )
+            .unwrap(),
+        };
+        insert_process_for_test(pid, Arc::clone(&caller.process));
+        set_current_pid(Some(pid));
+
+        let file_desc = vfs
+            .open_trusted("/huge/file", OpenFlags::new(OpenFlags::O_RDWR), 0)
+            .unwrap();
+        let file_fd = caller.process.lock().allocate_fd(file_desc).unwrap();
+        let dir_desc = vfs
+            .open_trusted("/huge", OpenFlags::new(OpenFlags::O_RDONLY), 0)
+            .unwrap();
+        let dir_fd = caller.process.lock().allocate_fd(dir_desc).unwrap();
+
+        assert_eq!(vfs_syncfs_callback(file_fd), Ok(()));
+        assert_eq!(vfs_syncfs_callback(dir_fd), Ok(()));
+        assert_eq!(vfs_fsync_callback(file_fd), Ok(()));
+        assert_eq!(vfs_fdatasync_callback(file_fd), Ok(()));
+        assert_eq!(sync_visible_filesystems(&vfs, ns), Ok(()));
+
+        for fd in [file_fd, dir_fd] {
+            let closed = caller.process.lock().remove_fd(fd).unwrap();
+            drop(closed);
+        }
+        vfs.umount2_syscall_with_context("/huge", 0, true, Some(context_at(&vfs, "/", "/", 0)))
+            .unwrap();
+    }
+
+    #[test]
     fn umount_last_mount_with_transient_snapshots_still_runs_shutdown_sync_and_propagates_eio() {
         use kernel_core::SyscallError;
 

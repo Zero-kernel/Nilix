@@ -148,9 +148,44 @@ class OutcomePolicyTests(unittest.TestCase):
                         self.assertIn("structured counts must precede PID 1 completion", result.reasons)
 
     def test_prompt_does_not_excuse_malformed_or_duplicate_pid1(self):
-        for marker in (PID1 + "0", PID1 + " trailing", PID1 + "\n" + PID1, "Process 1 exited\n" + PID1):
+        for marker in (
+            PID1 + "0",
+            PID1 + " trailing",
+            PID1 + "\n" + PID1,
+            "Process 1 exited\n" + PID1,
+            PID1 + " " + PID1,
+            PID1 + PID1,
+            "Process 1 exited bogus " + PID1,
+        ):
             with self.subTest(marker=marker):
                 self.assertEqual(check(serial().replace(PID1, "nilix# " + marker)).status, 2)
+
+    def test_same_line_duplicate_pid1_cannot_mask_nonzero_exit(self):
+        for marker in (
+            "Process 1 exited with code 7 " + PID1,
+            "Process 1 exited with code 7" + PID1,
+            "nilix# Process 1 exited with code 7 " + PID1,
+            "nilix# " + PID1 + " Process 1 exited with code 7",
+        ):
+            with self.subTest(marker=marker):
+                result = check(serial().replace(PID1, marker))
+                self.assertEqual(result.status, 1, result.reasons)
+                self.assertIn("PID 1 exited with code 7", result.reasons)
+
+        huge_code = "9" * 5000
+        huge = check(serial().replace(PID1, f"Process 1 exited with code {huge_code} {PID1}"))
+        self.assertEqual(huge.status, 1, huge.reasons)
+        self.assertIn(f"PID 1 exited with code {huge_code}", huge.reasons)
+
+    def test_stress_rejects_counts_after_same_line_duplicate_pid1(self):
+        from scripts.gates.stress.stress_protocol import StressProtocolError, validate_runtime_evidence
+        original = serial().replace(PID1, "nilix# Process 1 exited with code 7 " + PID1)
+        counts = next(line for line in original.splitlines() if line.startswith("RUNTIME-COUNTS "))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "serial.log"
+            path.write_text(original.replace(counts + "\n", "") + counts + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(StressProtocolError, "structured counts must precede PID 1 completion"):
+                validate_runtime_evidence(path)
 
     def test_stress_rejects_counts_after_prompt_prefixed_pid1(self):
         from scripts.gates.stress.stress_protocol import StressProtocolError, validate_runtime_evidence

@@ -29,6 +29,7 @@ SUMMARY = re.compile(
 # same serial line. Accept that prefix, but require the exit record to end the
 # line so appended garbage cannot satisfy completion.
 PID1_EXIT = re.compile(r"Process 1 exited with code (-?[1-9][0-9]*|0)\s*$")
+PID1_EXIT_EMBEDDED = re.compile(r"Process 1 exited with code (-?[1-9][0-9]*|0)(?=\s|$)")
 SERIAL_FATAL = re.compile(
     r"\bKERNEL PANIC\b|\bpanicked at\b|\bPANIC:|"
     r"\[(?:PF ENTRY|PAGE FAULT|DOUBLE FAULT|GPF|#UD|FATAL)\]|\btriple fault\b",
@@ -115,9 +116,24 @@ def qualifying_keys(strict: bool) -> tuple[str, ...]:
 
 
 def _pid1_exit_candidates(lines):
-    """Keep malformed candidates for uniqueness checks, even when the suffix does not match."""
-    return [(position, PID1_EXIT.search(line)) for position, line in enumerate(lines)
-            if "Process 1 exited" in line]
+    """Keep every candidate occurrence on each line for uniqueness and non-zero checks."""
+    candidates = []
+    for position, line in enumerate(lines):
+        count = line.count("Process 1 exited")
+        if count == 0:
+            continue
+        if count == 1:
+            candidates.append((position, PID1_EXIT.search(line)))
+            continue
+        # Multiple occurrences on one line can never satisfy uniqueness; still
+        # inspect each fragment so a masked non-zero exit fails closed (status 1)
+        # instead of being hidden by a trailing `code 0`.
+        parts = line.split("Process 1 exited")[1:]
+        for idx, suffix in enumerate(parts):
+            fragment = "Process 1 exited" + suffix
+            pattern = PID1_EXIT if idx == len(parts) - 1 else PID1_EXIT_EMBEDDED
+            candidates.append((position, pattern.search(fragment)))
+    return candidates
 
 
 def outcome_evidence(lines, legacy_counts, strict, strict_scope=None, *, exit_candidates=None):
@@ -296,9 +312,11 @@ def evaluate(
     exit_candidates = _pid1_exit_candidates(lines)
     for line_number, match in exit_candidates:
         if match:
-            exit_status = int(match[1])
+            # Canonical regex captures `(-?[1-9][0-9]*|0)`; compare as text so
+            # oversized digit sequences fail cleanly without hitting int() limits.
+            exit_status = match[1]
             exits.append((line_number, exit_status))
-            if exit_status != 0:
+            if exit_status != "0":
                 failures.append(f"PID 1 exited with code {exit_status}")
     if len(exits) != 1 or len(exit_candidates) != 1:
         incomplete.append("expected exactly one 'Process 1 exited with code 0' completion")
