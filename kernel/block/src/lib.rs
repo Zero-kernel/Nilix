@@ -1148,9 +1148,10 @@ pub trait BlockDevice: Send + Sync {
     /// Synchronously submit multiple independent write requests that may
     /// complete in any order before a subsequent flush barrier.
     ///
-    /// Returning `Err(BlockError::NoMem)` guarantees that ZERO requests in the
-    /// batch were submitted to the device; if a later request hits `NoMem`
-    /// after an earlier request already ran, it is converted to `BlockError::Io`.
+    /// Returning `Err(BlockError::NoMem)` or `Err(BlockError::Busy)` guarantees
+    /// that ZERO requests in the batch were submitted to the device; if a later
+    /// request hits `NoMem` or `Busy` after an earlier request already ran, it
+    /// is converted to `BlockError::Io`.
     ///
     /// Defaults to sequential `write_sync` calls so devices without batch
     /// pipelining preserve exact semantics.
@@ -1158,7 +1159,7 @@ pub trait BlockDevice: Send + Sync {
         for (idx, &(sector, buf)) in writes.iter().enumerate() {
             let written = match self.write_sync(sector, buf) {
                 Ok(written) => written,
-                Err(BlockError::NoMem) if idx > 0 => return Err(BlockError::Io),
+                Err(BlockError::NoMem | BlockError::Busy) if idx > 0 => return Err(BlockError::Io),
                 Err(e) => return Err(e),
             };
             if written != buf.len() {

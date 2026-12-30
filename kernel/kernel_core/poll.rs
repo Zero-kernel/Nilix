@@ -843,7 +843,11 @@ impl OwnedDirectRw {
 
     #[inline]
     pub fn write(&self, buf: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
-        self.write_flags(buf, 0)
+        let written = self.write_flags(buf, 0)?;
+        if written > 0 {
+            self.sync_barrier(0)?;
+        }
+        Ok(written)
     }
 
     #[inline]
@@ -918,7 +922,11 @@ impl OwnedDirectRw {
 
     #[inline]
     pub fn pwrite(&self, offset: u64, data: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
-        self.pwrite_flags(offset, data, 0)
+        let written = self.pwrite_flags(offset, data, 0)?;
+        if written > 0 {
+            self.sync_barrier(0)?;
+        }
+        Ok(written)
     }
 
     #[inline]

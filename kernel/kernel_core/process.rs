@@ -1355,11 +1355,32 @@ pub trait FileOps: Send + Sync {
         self.fsync_file()
     }
 
+    /// Execute the combined post-publication synchronous-write barrier for this
+    /// descriptor (`O_SYNC`/`O_DSYNC` combined with per-call `RWF_SYNC`/`RWF_DSYNC`).
+    fn sync_write_barrier(&self, rwf_flags: u32) -> Result<(), SyscallError> {
+        const RWF_DSYNC: u32 = 0x0000_0002;
+        const RWF_SYNC: u32 = 0x0000_0004;
+        if rwf_flags & (RWF_DSYNC | RWF_SYNC) == 0 {
+            return Ok(());
+        }
+        let data_only = (rwf_flags & RWF_SYNC) == 0;
+        match self.fsync_file_mode(data_only) {
+            Ok(()) | Err(SyscallError::EINVAL | SyscallError::EOPNOTSUPP) => Ok(()),
+            Err(_) => Err(SyscallError::EIO),
+        }
+    }
+
     /// Positioned write on this pinned open file description outside `Process` lock.
     /// Returns `Some(res)` when handled directly by this descriptor (e.g. VFS/FUSE
     /// `FileHandle`), or `None` to fall back to the legacy fd-indexed callback.
     fn pwrite_file(&self, _offset: u64, _data: &[u8]) -> Option<Result<usize, SyscallError>> {
         None
+    }
+
+    /// Chunk-oriented positioned write deferring any post-publication
+    /// `O_SYNC`/`O_DSYNC` barrier to a single trailing [`Self::sync_write_barrier`].
+    fn pwrite_file_chunk(&self, offset: u64, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        self.pwrite_file(offset, data)
     }
 
     /// Nonzero for fallback descriptors that need a single `write_file` call
@@ -1373,6 +1394,12 @@ pub trait FileOps: Send + Sync {
     /// semantics instead of re-applying `PIPE_BUF` atomicity per iovec.
     fn write_file_nonatomic(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
         self.write_file(data)
+    }
+
+    /// Chunk-oriented non-atomic write deferring any post-publication
+    /// `O_SYNC`/`O_DSYNC` barrier to a single trailing [`Self::sync_write_barrier`].
+    fn write_file_nonatomic_chunk(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        self.write_file_nonatomic(data)
     }
 
     /// Return `true` when this descriptor implements [`Self::write_file`].
@@ -1389,6 +1416,12 @@ pub trait FileOps: Send + Sync {
     /// VFS/FUSE `FileHandle`), or `None` for non-VFS descriptors.
     fn write_file(&self, _data: &[u8]) -> Option<Result<usize, SyscallError>> {
         None
+    }
+
+    /// Chunk-oriented current-offset write deferring any post-publication
+    /// `O_SYNC`/`O_DSYNC` barrier to a single trailing [`Self::sync_write_barrier`].
+    fn write_file_chunk(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        self.write_file(data)
     }
 
     /// Acquire a regular-file backing handle for `mmap(2)`.

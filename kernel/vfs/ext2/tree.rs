@@ -678,9 +678,22 @@ impl Ext2Fs {
             } else {
                 JournalMetadataPlan::Tree(&plan)
             };
+            self.finish_retry_checkpoint_if_needed(journal, scratch)?;
             scratch.block_mut().fill(0);
-            self.write_block(block.phys_block, scratch.block())?;
-            self.flush_device()?;
+            if let Err(error) = self.write_block(block.phys_block, scratch.block()) {
+                if !Self::is_clean_presubmit_error(error) {
+                    self.io_faulted.store(true, Ordering::Release);
+                }
+                return Err(error);
+            }
+            if let Err(error) = self.flush_device() {
+                self.io_faulted.store(true, Ordering::Release);
+                return Err(if Self::is_clean_presubmit_error(error) {
+                    FsError::Io
+                } else {
+                    error
+                });
+            }
             let result = self.commit_metadata_transaction(journal, metadata, scratch);
             self.publish_tree_step(raw, &block, result)?;
         }
@@ -737,7 +750,7 @@ impl Ext2Fs {
             let ts = super::ext2_now_timestamp();
             let inode_target = self.inode_write_target(parent.ino)?;
             let cursor = u64::from(raw.size_lo);
-            self.extent_mutate_block_locked(
+            let outcome = self.extent_mutate_block_locked(
                 parent,
                 raw,
                 journal,
@@ -754,6 +767,9 @@ impl Ext2Fs {
                     expected_dirty_gen: None,
                 }),
             )?;
+            if let Some(error) = outcome.post_commit_err {
+                return Err(error);
+            }
             return Ok(());
         }
         self.ensure_tree_path(parent, raw, logical, journal, scratch, None)?;
@@ -776,10 +792,23 @@ impl Ext2Fs {
             scratch,
         )?;
         let plan = self.tree_metadata_plan(&block, edge, DIR_GROW, journal)?;
+        self.finish_retry_checkpoint_if_needed(journal, scratch)?;
         scratch.block_mut().fill(0);
         scratch.block_mut()[4..6].copy_from_slice(&(self.block_size as u16).to_le_bytes());
-        self.write_block(block.phys_block, scratch.block())?;
-        self.flush_device()?;
+        if let Err(error) = self.write_block(block.phys_block, scratch.block()) {
+            if !Self::is_clean_presubmit_error(error) {
+                self.io_faulted.store(true, Ordering::Release);
+            }
+            return Err(error);
+        }
+        if let Err(error) = self.flush_device() {
+            self.io_faulted.store(true, Ordering::Release);
+            return Err(if Self::is_clean_presubmit_error(error) {
+                FsError::Io
+            } else {
+                error
+            });
+        }
         let result =
             self.commit_metadata_transaction(journal, JournalMetadataPlan::Tree(&plan), scratch);
         let result = self.publish_tree_step(raw, &block, result);
