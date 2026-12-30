@@ -54,6 +54,7 @@ COMPLETE_RE = re.compile(
 KANI_VERSION_RE = re.compile(
     r"^(?:kani(?:\s+rust\s+verifier)?)\s+([^\s()]+)", re.IGNORECASE
 )
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # Unified infrastructure / solver / tool error patterns applied to BOTH
 # `Failed Checks:` lines and standalone diagnostic lines in Kani terse output.
 INFRA_AND_DIAGNOSTIC_PATTERNS = (
@@ -77,7 +78,11 @@ INFRA_AND_DIAGNOSTIC_PATTERNS = (
     "panicked at",
     "kani has detected",
     "status: error",
+    "status: undetermined",
+    "status: unknown",
     "checkstatus::error",
+    "checkstatus::unknown",
+    "checkstatus::undetermined",
 )
 # Match compiler/tool error diagnostics (`error:`, `error[E0308]:`) without
 # matching Rust enum/module paths like `HeapAdmissionError::LimitExceeded`.
@@ -189,13 +194,18 @@ def _parse_summary_details(detail_text, total):
     return unreachable, undetermined, True
 
 
+def _strip_ansi(text):
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
 def _is_infra_or_diagnostic_error(text):
-    lowered = text.strip().lower()
+    plain = _strip_ansi(text)
+    lowered = plain.strip().lower()
     if not lowered:
         return True
     if any(marker in lowered for marker in INFRA_AND_DIAGNOSTIC_PATTERNS):
         return True
-    return bool(RUSTC_OR_TOOL_ERROR_RE.search(text))
+    return bool(RUSTC_OR_TOOL_ERROR_RE.search(plain))
 
 
 def _looks_like_malformed_protocol_line(line):
@@ -238,14 +248,40 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
                 session_errors.append(f"trailing content after session completion: {raw!r}")
             continue
 
-        if raw.startswith("Thread ") and not THREAD_RE.match(raw):
+        clean_raw = _strip_ansi(raw)
+        if in_failed_for_phase:
+            if not raw.strip():
+                continue
+            complete_match = COMPLETE_RE.match(clean_raw)
+            if complete_match:
+                if not results and int(complete_match.group(3)) > 0:
+                    session_errors.append("session completion preceded harness output")
+                passed, failed, total = map(int, complete_match.groups())
+                if passed + failed != total:
+                    session_errors.append("inconsistent session completion counts")
+                complete = {"passed": passed, "failed": failed, "total": total}
+                continue
+            failed_for_match = VERIF_FAILED_FOR_RE.match(clean_raw)
+            if failed_for_match:
+                norm = _normalize_kani_path(failed_for_match.group(1))
+                if norm is None:
+                    session_errors.append(f"malformed failed-harness summary path: {clean_raw!r}")
+                else:
+                    failed_for.append(norm)
+                continue
+            session_errors.append(
+                f"unexpected record during failed-harness summary phase: {raw!r}"
+            )
+            continue
+
+        if clean_raw.startswith("Thread ") and not THREAD_RE.match(clean_raw):
             session_errors.append(f"malformed thread prefix: {raw!r}")
             continue
-        prefix = THREAD_RE.match(raw)
+        prefix = THREAD_RE.match(clean_raw)
         if prefix:
             thread, line = prefix.groups()
         else:
-            line = raw
+            line = clean_raw
 
         stripped = line.lstrip()
 
@@ -299,13 +335,6 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
             continue
         if line.startswith("Verification failed for"):
             session_errors.append(f"malformed failed-harness summary line: {line!r}")
-            continue
-
-        if in_failed_for_phase:
-            if stripped:
-                session_errors.append(
-                    f"unexpected record during failed-harness summary phase: {line!r}"
-                )
             continue
 
         if line.startswith("Checking harness"):
@@ -619,6 +648,7 @@ def validate_contract(contract, check_mutation_sources=True):
 def check_cargo_lock(cwd=None):
     """Verify full Cargo.lock dependency resolution without passing unsupported flags to cargo kani."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("KANI_MUTATION_")}
+    env["CARGO_TERM_COLOR"] = "never"
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     proc = subprocess.run(
         ["cargo", "metadata", "--locked", "--format-version", "1"],
@@ -638,6 +668,7 @@ def check_cargo_lock(cwd=None):
 def kani(wanted, args, target, extra_env=None, exact=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KANI_MUTATION_")}
     env.update(extra_env or {})
+    env["CARGO_TERM_COLOR"] = "never"
     # Kani 0.68.0 does not accept `--locked`; lockfile consistency is checked
     # separately via `cargo metadata --locked` and pre/post Cargo.lock hashing.
     command = [
@@ -874,38 +905,175 @@ def _scan_braced_body(source, open_brace_end):
 KANI_PROOF_ATTR_RE = r"#\[\s*kani\s*::\s*proof\s*\]"
 
 
+def _split_top_level_commas(text):
+    """Split comma-separated macro arguments at balanced delimiter depth 0."""
+    parts = []
+    buf = []
+    p_depth = b_depth = k_depth = 0
+    for ch in text:
+        if ch == "(":
+            p_depth += 1
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+        elif ch == "{":
+            b_depth += 1
+        elif ch == "}":
+            b_depth = max(0, b_depth - 1)
+        elif ch == "[":
+            k_depth += 1
+        elif ch == "]":
+            k_depth = max(0, k_depth - 1)
+        if ch == "," and p_depth == 0 and b_depth == 0 and k_depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail or parts:
+        parts.append(tail)
+    return parts
+
+
+def _parse_macro_arms(body):
+    """Extract top-level `(matcher) => {transcriber}` arms from a macro_rules! body."""
+    arms = []
+    pos = 0
+    n = len(body)
+    while pos < n:
+        while pos < n and body[pos] in " \t\r\n;":
+            pos += 1
+        if pos >= n:
+            break
+        if body[pos] not in "([{":
+            return None
+        matcher, next_pos = _scan_delimited(body, pos)
+        if matcher is None:
+            return None
+        pos = next_pos
+        while pos < n and body[pos].isspace():
+            pos += 1
+        if body[pos:pos + 2] != "=>":
+            return None
+        pos += 2
+        while pos < n and body[pos].isspace():
+            pos += 1
+        if pos >= n or body[pos] not in "([{":
+            return None
+        transcriber, next_pos = _scan_delimited(body, pos)
+        if transcriber is None:
+            return None
+        arms.append((matcher, transcriber))
+        pos = next_pos
+    return arms
+
+
+def _classify_proof_macro(body):
+    """Classify a proof-generating macro_rules! body with metavariable binding resolution."""
+    literal_fns = [
+        fn
+        for fn in re.findall(
+            rf"{KANI_PROOF_ATTR_RE}(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
+            body,
+        )
+        if not fn.startswith("$")
+    ]
+    param_vars = re.findall(
+        rf"{KANI_PROOF_ATTR_RE}(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+\$(\w+)\s*\(",
+        body,
+    )
+    mod_vars = re.findall(r"\bmod\s+\$(\w+)\s*\{", body)
+    arms = _parse_macro_arms(body)
+
+    if mod_vars:
+        # Module-generating proof macros (e.g. prove_for_free_slots!($rule:ident: ...)):
+        # verify the module metavariable is the leading matcher ident in every arm.
+        mod_ok = bool(arms) and len(set(mod_vars)) == 1
+        if mod_ok:
+            target_var = mod_vars[0]
+            for matcher, _ in arms:
+                first_bind = re.match(r"\s*\$(\w+)\s*:\s*ident\b", matcher)
+                if not first_bind or first_bind.group(1) != target_var:
+                    mod_ok = False
+                    break
+        return {
+            "literal": [],
+            "generates_mod": mod_ok,
+            "param_indices": [],
+            "arity": None,
+            "ambiguous": not mod_ok,
+        }
+
+    if param_vars:
+        # Parameterized fn-generating proof macro: resolve exact positional index of each $var.
+        if not arms or len(arms) != 1:
+            return {
+                "literal": literal_fns,
+                "generates_mod": False,
+                "param_indices": [],
+                "arity": None,
+                "ambiguous": True,
+            }
+        matcher, _ = arms[0]
+        if "$(" in matcher:
+            return {
+                "literal": literal_fns,
+                "generates_mod": False,
+                "param_indices": [],
+                "arity": None,
+                "ambiguous": True,
+            }
+        raw_params = [p for p in _split_top_level_commas(matcher) if p]
+        param_map = {}
+        simple = bool(raw_params)
+        for idx, token in enumerate(raw_params):
+            bind = re.fullmatch(r"\$(\w+)\s*:\s*([A-Za-z_]\w*)", token)
+            if not bind:
+                simple = False
+                break
+            param_map[bind.group(1)] = (idx, bind.group(2))
+        indices = []
+        if simple:
+            for var in param_vars:
+                if var not in param_map or param_map[var][1] != "ident":
+                    simple = False
+                    break
+                indices.append(param_map[var][0])
+        return {
+            "literal": literal_fns,
+            "generates_mod": False,
+            "param_indices": indices if simple else [],
+            "arity": len(raw_params) if simple else None,
+            "ambiguous": not simple,
+        }
+
+    return {
+        "literal": literal_fns,
+        "generates_mod": False,
+        "param_indices": [],
+        "arity": None,
+        "ambiguous": not literal_fns,
+    }
+
+
 def _extract_proof_rules(source):
     """Extract proof functions and proof-bearing submodules from a proofs.rs file."""
     cleaned = _strip_rust_comments_and_strings(source)
 
-    # Locate macro_rules! definitions (any Rust delimiter) and classify proof macros.
+    # Locate macro_rules! definitions (any Rust delimiter, optional whitespace before !) and classify proof macros.
     proof_macros = {}
     macro_spans = []
-    for match in re.finditer(r"\bmacro_rules!\s+(\w+)\s*([(\[{])", cleaned):
+    for match in re.finditer(r"\bmacro_rules\s*!\s+(\w+)\s*([(\[{])", cleaned):
         body, end_pos = _scan_delimited(cleaned, match.end() - 1)
         if body is None:
             continue
         macro_spans.append((match.start(), end_pos))
         if re.search(KANI_PROOF_ATTR_RE, body):
-            literal_fns = re.findall(
-                rf"{KANI_PROOF_ATTR_RE}(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
-                body,
-            )
-            param_fns = re.findall(
-                rf"{KANI_PROOF_ATTR_RE}(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+\$(\w+)\s*\(",
-                body,
-            )
-            generates_mod = bool(re.search(r"\bmod\s+\$\w+\s*\{", body))
-            proof_macros[match.group(1)] = {
-                "literal": [fn for fn in literal_fns if not fn.startswith("$")],
-                "param_ident": bool(param_fns),
-                "generates_mod": generates_mod,
-            }
+            proof_macros[match.group(1)] = _classify_proof_macro(body)
 
     def _in_span(pos, spans):
         return any(s <= pos < e for s, e in spans)
 
-    split = set(re.findall(r"\bprove_for_\w+!\s*[(\[{]\s*(\w+)", cleaned))
+    split = set(re.findall(r"\bprove_for_\w+\s*!\s*[(\[{]\s*(\w+)", cleaned))
     mod_spans = []
     for match in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{", cleaned):
         if _in_span(match.start(), macro_spans):
@@ -915,8 +1083,8 @@ def _extract_proof_rules(source):
         mod_spans.append((match.start(), match.end() + len(body)))
         if (
             re.search(KANI_PROOF_ATTR_RE, body)
-            or re.search(r"\bprove_\w+!", body)
-            or any(re.search(rf"\b{re.escape(macro)}!", body) for macro in proof_macros)
+            or re.search(r"\bprove_\w+\s*!", body)
+            or any(re.search(rf"\b{re.escape(macro)}\s*!", body) for macro in proof_macros)
         ):
             split.add(name)
 
@@ -930,11 +1098,11 @@ def _extract_proof_rules(source):
 
     # Top-level invocations of proof macros across all Rust delimiters: (), {}, [].
     for macro, info in proof_macros.items():
-        for match in re.finditer(rf"\b{re.escape(macro)}!\s*([(\[{{])", cleaned):
+        for match in re.finditer(rf"\b{re.escape(macro)}\s*!\s*([(\[{{])", cleaned):
             if _in_span(match.start(), macro_spans) or _in_span(match.start(), mod_spans):
                 continue
             arg_text, _ = _scan_delimited(cleaned, match.end() - 1)
-            if arg_text is None:
+            if arg_text is None or info["ambiguous"]:
                 plain.add(f"<unsupported_macro_invocation:{macro}>")
                 continue
             if info["generates_mod"]:
@@ -945,14 +1113,17 @@ def _extract_proof_rules(source):
                     plain.add(f"<unsupported_macro_invocation:{macro}>")
                 continue
             plain.update(info["literal"])
-            if info["param_ident"]:
-                first_arg = arg_text.split(",", 1)[0].strip()
-                if re.fullmatch(r"[A-Za-z_]\w*", first_arg):
-                    plain.add(first_arg)
-                else:
+            if info["param_indices"]:
+                call_args = [a for a in _split_top_level_commas(arg_text) if a]
+                if len(call_args) != info["arity"]:
                     plain.add(f"<unsupported_macro_invocation:{macro}>")
-            elif not info["literal"]:
-                plain.add(f"<unsupported_macro_invocation:{macro}>")
+                    continue
+                for idx in info["param_indices"]:
+                    candidate = call_args[idx]
+                    if re.fullmatch(r"[A-Za-z_]\w*", candidate):
+                        plain.add(candidate)
+                    else:
+                        plain.add(f"<unsupported_macro_invocation:{macro}>")
 
     return plain | split
 
@@ -1207,6 +1378,12 @@ def _load_locked_contract():
     return contract, hashes
 
 
+def _output_collides_with_evidence(output_path):
+    """Return True if output_path (resolving symlinks) aliases any proof evidence input."""
+    resolved_out = Path(output_path).resolve()
+    return any(resolved_out == path.resolve() for path in evidence_files())
+
+
 def _extract_unambiguous_output_path(argv):
     """Best-effort extraction of `--output` when unambiguous and not paired with `--watch`."""
     tokens = list(sys.argv[1:] if argv is None else argv)
@@ -1237,31 +1414,43 @@ def _extract_unambiguous_output_path(argv):
 
 class _ReportingArgumentParser(argparse.ArgumentParser):
     def __init__(self, *args, output_hint=None, **kwargs):
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, allow_abbrev=False, **kwargs)
         self._output_hint = output_hint
 
     def error(self, message):
         if self._output_hint is not None:
-            payload = {
-                "status": "failed",
-                "mode": "unknown",
-                "kani_version": None,
-                "solver": None,
-                "timeout_seconds": None,
-                "requested_slow": False,
-                "effective_slow": False,
-                "requested_rules": [],
-                "skipped_slow": [],
-                "selected_count": 0,
-                "executed_count": 0,
-                "exit_code": 2,
-                "expected_complete": None,
-                "actual_complete": None,
-                "evidence_sha256": {},
-                "errors": [f"argument error: {message}"],
-                "results": {},
-            }
-            _write_json_atomic(self._output_hint, payload)
+            if _output_collides_with_evidence(self._output_hint):
+                print(
+                    f"Kani runner error: refusing to overwrite evidence input {self._output_hint}",
+                    file=sys.stderr,
+                )
+            else:
+                payload = {
+                    "status": "failed",
+                    "mode": "unknown",
+                    "kani_version": None,
+                    "solver": None,
+                    "timeout_seconds": None,
+                    "requested_slow": False,
+                    "effective_slow": False,
+                    "requested_rules": [],
+                    "skipped_slow": [],
+                    "selected_count": 0,
+                    "executed_count": 0,
+                    "exit_code": 2,
+                    "expected_complete": None,
+                    "actual_complete": None,
+                    "evidence_sha256": {},
+                    "errors": [f"argument error: {message}"],
+                    "results": {},
+                }
+                try:
+                    _write_json_atomic(self._output_hint, payload)
+                except OSError as write_err:
+                    print(
+                        f"Kani runner warning: failed to write error report {self._output_hint}: {write_err}",
+                        file=sys.stderr,
+                    )
         super().error(message)
 
 
@@ -1283,6 +1472,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.watch and (args.mutations or args.output):
         parser.error("--watch cannot be combined with --mutations or --output")
+    if args.output is not None and _output_collides_with_evidence(args.output):
+        parser.error(f"--output cannot overwrite proof evidence input: {args.output}")
     raw_rules = args.rule or []
     if "" in raw_rules and any(text for text in raw_rules):
         parser.error("empty --rule cannot be combined with non-empty --rule filters")

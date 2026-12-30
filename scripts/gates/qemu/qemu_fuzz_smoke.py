@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import struct
 import subprocess
 import tempfile
 import time
@@ -139,6 +140,12 @@ EXPECTED_SEEDS = (
 
 
 MAX_KCOV_SLOTS = 4096 * 8  # 4 KiB KCOV bitmap = 32,768 distinct slot bits
+MAX_ADAPTER_TIMEOUT = 86400  # 24 hours practical upper bound
+RESULT_MAGIC = b"NLSYZRS\x00"
+PROTOCOL_VERSION = 2
+RESULT_HEADER_SIZE = 128
+KCOV_BITMAP_SIZE = 4096
+RESULT_TAG_SIZE = 32
 CANONICAL_UINT = r"(?:0|[1-9][0-9]*)"
 IDENTITY_RE = r"seq=[0-9a-f]{16} run=[0-9a-f]{32} program=[0-9a-f]{64}"
 
@@ -163,7 +170,7 @@ def parse_adapter_stream(output):
     immediately before its corresponding `QEMU-FUZZ-{SEED,WORKFLOW,ZERO-SMOKE}`
     marker in EXPECTED_SEEDS order, followed by a single `QEMU-FUZZ-SMOKE PASS`.
     """
-    stream_re = re.compile(r"^(?:NILIX_SYZ_QEMU_STARTED\b.*|QEMU-FUZZ-\S*.*)$", re.M)
+    stream_re = re.compile(r"^(?:NILIX_SYZ_QEMU_\S*.*|QEMU-FUZZ-\S*.*)$", re.M)
     launched = []
     adapter_occupancy = {}
     pair_index = 0
@@ -175,7 +182,7 @@ def parse_adapter_stream(output):
         if smoke_seen:
             raise RuntimeError(f"unexpected adapter event after completion: {line}")
 
-        if line.startswith("NILIX_SYZ_QEMU_STARTED"):
+        if line.startswith("NILIX_SYZ_QEMU_"):
             launch_match = re.fullmatch(r"NILIX_SYZ_QEMU_STARTED pid=([1-9][0-9]*) artifacts=(.+)", line)
             if not launch_match:
                 raise RuntimeError(f"malformed QEMU launch record: {line}")
@@ -226,6 +233,70 @@ def parse_adapter_stream(output):
     return launched, adapter_occupancy
 
 
+def _validate_result_binary(path, receipt, values, serial_slots, serial_tag_hex):
+    if not path.is_file():
+        raise RuntimeError(f"missing authenticated result artifact: {path.parent}")
+    raw = path.read_bytes()
+    syscall_count = len(values)
+    expected_bitmap_offset = RESULT_HEADER_SIZE + syscall_count * 8
+    expected_tag_offset = expected_bitmap_offset + KCOV_BITMAP_SIZE
+    expected_total = expected_tag_offset + RESULT_TAG_SIZE
+    if len(raw) != expected_total:
+        raise RuntimeError(
+            f"result binary length {len(raw)} != canonical {expected_total}: {path}"
+        )
+    if raw[:8] != RESULT_MAGIC:
+        raise RuntimeError(f"invalid result binary magic: {path}")
+    version, header_len = struct.unpack_from("<HH", raw, 8)
+    (
+        total_len,
+        flags,
+        status,
+        bin_syscalls,
+        bin_executed,
+        kcov_len,
+        occupied_slots,
+        returns_offset,
+        bitmap_offset,
+        tag_offset,
+        reserved0,
+    ) = struct.unpack_from("<11I", raw, 12)
+    if (
+        version != PROTOCOL_VERSION
+        or header_len != RESULT_HEADER_SIZE
+        or total_len != expected_total
+        or flags != 0
+        or status != 0
+        or reserved0 != 0
+        or raw[112:128] != b"\x00" * 16
+        or bin_syscalls != syscall_count
+        or bin_executed != syscall_count
+        or kcov_len != KCOV_BITMAP_SIZE
+        or occupied_slots != serial_slots
+        or returns_offset != RESULT_HEADER_SIZE
+        or bitmap_offset != expected_bitmap_offset
+        or tag_offset != expected_tag_offset
+    ):
+        raise RuntimeError(f"non-canonical result binary header: {path}")
+    bin_seq = struct.unpack_from("<Q", raw, 56)[0]
+    if (
+        bin_seq != int(receipt["sequence"], 16)
+        or raw[64:80] != bytes.fromhex(receipt["run"])
+        or raw[80:112] != bytes.fromhex(receipt["program"])
+        or raw[tag_offset:expected_total] != bytes.fromhex(serial_tag_hex)
+    ):
+        raise RuntimeError(f"result binary identity or tag mismatch: {path}")
+    bin_returns = list(struct.unpack_from(f"<{syscall_count}q", raw, returns_offset))
+    if bin_returns != values:
+        raise RuntimeError(f"result binary returns disagree with semantic receipt: {path}")
+    bitmap = raw[bitmap_offset:tag_offset]
+    popcount = sum(byte.bit_count() for byte in bitmap)
+    if popcount != serial_slots:
+        raise RuntimeError(
+            f"result binary bitmap popcount {popcount} != serial slots {serial_slots}: {path}"
+        )
+
+
 def check_guest_evidence(artifact_root, output, reference=None):
     reference = linux_reference() if reference is None else reference
     runs = sorted(artifact_root.glob("nilix-syz-v2-*"))
@@ -252,7 +323,7 @@ def check_guest_evidence(artifact_root, output, reference=None):
             re.M,
         ))
         pass_matches = list(re.finditer(
-            rf"^NILIX_SYZ_V2_PASS ({IDENTITY_RE}) slots=({CANONICAL_UINT}) tag=[0-9a-f]{{64}}\r?\n",
+            rf"^NILIX_SYZ_V2_PASS ({IDENTITY_RE}) slots=({CANONICAL_UINT}) tag=([0-9a-f]{{64}})\r?\n",
             serial,
             re.M,
         ))
@@ -324,8 +395,13 @@ def check_guest_evidence(artifact_root, output, reference=None):
             raise RuntimeError(f"{name} reported nonzero authenticated slots")
         if "KERNEL PANIC" in serial or "NILIX_SYZ_V2_FAIL" in serial:
             raise RuntimeError(f"guest failure: {run}")
-        if not (run / "syz-result.host.bin").is_file():
-            raise RuntimeError(f"missing authenticated result artifact: {run}")
+        _validate_result_binary(
+            run / "syz-result.host.bin",
+            receipt,
+            values,
+            serial_slots,
+            pass_matches[0].group(3),
+        )
         disk_evidence = (run / "extraction-disk.sha256").read_text()
         hashes = re.fullmatch(r"before=([0-9a-f]{64})\nafter=([0-9a-f]{64})\n", disk_evidence)
         if not hashes or hashes[1] != hashes[2] or hashes[2] != sha256(run / "syz-disk.img"):
@@ -368,6 +444,14 @@ def _terminate_process_group(proc, grace_seconds=5.0):
 
 
 def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0):
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not (0 < timeout_seconds <= MAX_ADAPTER_TIMEOUT)
+    ):
+        raise ValueError(
+            f"adapter timeout must be between 1 and {MAX_ADAPTER_TIMEOUT}s, got {timeout_seconds!r}"
+        )
     with log_path.open("w") as log:
         proc = subprocess.Popen(
             command,
@@ -382,6 +466,9 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
         except subprocess.TimeoutExpired:
             _terminate_process_group(proc, grace_seconds=grace_seconds)
             raise RuntimeError(f"adapter timed out after {timeout_seconds}s")
+        except BaseException:
+            _terminate_process_group(proc, grace_seconds=grace_seconds)
+            raise
 
 
 def _positive_timeout(value):
@@ -389,9 +476,20 @@ def _positive_timeout(value):
         parsed = int(value)
     except ValueError as err:
         raise argparse.ArgumentTypeError(f"invalid positive integer timeout: {value!r}") from err
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError("--timeout must be positive")
+    if parsed <= 0 or parsed > MAX_ADAPTER_TIMEOUT:
+        raise argparse.ArgumentTypeError(
+            f"--timeout must be between 1 and {MAX_ADAPTER_TIMEOUT}"
+        )
     return parsed
+
+
+def build_adapter_env(kernel, artifacts_dir, base_env=None):
+    """Build subprocess environment for smoke execution without conflicting campaign settings."""
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop("NILIX_FUZZ_FAILURE_ARTIFACTS", None)
+    env["NILIX_FUZZ_KERNEL"] = str(kernel)
+    env["NILIX_FUZZ_ARTIFACTS"] = str(artifacts_dir)
+    return env
 
 
 def parse_args(argv=None):
@@ -433,9 +531,7 @@ def main(argv=None):
         identity["kernel_sha256"] = sha256(kernel)
         identity["bootloader_sha256"] = sha256(bootloader)
         (run_root / "inputs.json").write_text(json.dumps(identity, indent=2) + "\n")
-        env = os.environ.copy()
-        env["NILIX_FUZZ_KERNEL"] = str(kernel)
-        env["NILIX_FUZZ_ARTIFACTS"] = str(run_root / "guests")
+        env = build_adapter_env(kernel, run_root / "guests")
         command = ["cargo", "+nightly-2025-12-08", "run", "--manifest-path", str(root / "fuzz/Cargo.toml"),
                    "--target", "x86_64-unknown-linux-gnu", "--locked", "--features", "qemu-executor", "--example", "qemu_smoke"]
         if args.timeout <= 0:

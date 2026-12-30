@@ -194,18 +194,27 @@ DIRECT_ORACLE_CALL_RE = re.compile(
 )
 
 
+FORBIDDEN_ARG_TOKENS_RE = re.compile(r"\b(?:return|if|else|match|loop|while|for)\b|[|!]")
+
+
 def _extract_direct_oracle_calls(code_text):
     """Return the set of `stateful::<oracle>(...)` names invoked unconditionally at top level.
 
-    Enforces a strict callback structure inside `fuzz_target!(|...| { ... })`:
-    only direct, unconditional top-level call statements before any top-level
-    `return` count as active oracle invocations. Rejects `#[cfg(...)]`,
-    `if false { ... }`, unused closures, attributed/local `fn`/`mod`, and
-    macro invocations (`stringify! { ... }`, `stringify!(...)`, etc.).
+    Enforces a strict callback structure for `production-component` targets:
+    every top-level statement inside `fuzz_target!(|<param>: ...| { ... })`
+    must be a direct, unconditional `stateful::<oracle>(...)` call passing the
+    fuzz input parameter without control flow, closures, attributes, or macros.
     """
-    matches = list(re.finditer(r"\bfuzz_target!\s*\(\s*\|[^|]*\|\s*\{", code_text))
+    matches = list(
+        re.finditer(
+            r"\bfuzz_target!\s*\(\s*\|\s*(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:[^|]*)?\|\s*\{",
+            code_text,
+        )
+    )
     if len(matches) != 1:
-        raise ValueError("fuzz target must contain exactly one fuzz_target!(|...| { ... }) block")
+        raise ValueError("fuzz target must contain exactly one fuzz_target!(|param| { ... }) block")
+    param_name = matches[0].group(1)
+    param_re = re.compile(rf"\b{re.escape(param_name)}\b")
     end_brace = _scan_balanced(code_text, matches[0].end() - 1)
     if end_brace is None:
         raise ValueError("unbalanced braces in fuzz_target! block")
@@ -214,18 +223,25 @@ def _extract_direct_oracle_calls(code_text):
     called = set()
     for stmt in _split_top_level_statements(body):
         core, has_cfg = _strip_leading_attrs(stmt)
-        if has_cfg or not core:
-            continue
-        # Stop at any unconditional top-level return; later statements are dead code.
-        if re.match(r"^return\b", core):
-            break
+        if has_cfg or core != stmt.strip():
+            raise ValueError(f"attributed statement not allowed in production-component target: {stmt!r}")
         match = DIRECT_ORACLE_CALL_RE.match(core)
         if not match:
-            continue
+            raise ValueError(f"unsupported statement in production-component target: {core!r}")
         open_paren = match.end() - 1
         close_end = _scan_balanced(core, open_paren)
-        if close_end == len(core):
-            called.add(match.group(1))
+        if close_end != len(core):
+            raise ValueError(f"non-direct call statement in production-component target: {core!r}")
+        args_text = core[open_paren + 1:close_end - 1]
+        if not param_re.search(args_text):
+            raise ValueError(
+                f"oracle call {match.group(1)!r} does not consume fuzz input parameter {param_name!r}"
+            )
+        if FORBIDDEN_ARG_TOKENS_RE.search(args_text):
+            raise ValueError(
+                f"oracle call {match.group(1)!r} contains forbidden control-flow/closure/macro token"
+            )
+        called.add(match.group(1))
     return called
 
 
@@ -259,7 +275,17 @@ def validate_contract(root, contract):
     if contract.get("version") != 1:
         raise ValueError("unknown coverage contract version")
     targets = contract["targets"]
-    registered = {b["name"] for b in tomllib.loads((root / "fuzz/Cargo.toml").read_text())["bin"]}
+    cargo_bins = tomllib.loads((root / "fuzz/Cargo.toml").read_text())["bin"]
+    registered_paths = {}
+    for entry in cargo_bins:
+        bin_name = entry.get("name")
+        bin_path = entry.get("path")
+        if not isinstance(bin_name, str) or not bin_name or not isinstance(bin_path, str) or not bin_path:
+            raise ValueError("Cargo [[bin]] entry missing valid name or path")
+        if bin_name in registered_paths:
+            raise ValueError(f"duplicate Cargo [[bin]] entry: {bin_name}")
+        registered_paths[bin_name] = bin_path
+    registered = set(registered_paths)
     sources = {p.stem for p in (root / "fuzz/fuzz_targets").glob("*.rs")}
     if set(targets) != registered or registered != sources:
         raise ValueError("every Cargo target and target source needs a coverage classification")
@@ -273,8 +299,10 @@ def validate_contract(root, contract):
     required = set(contract["additional_required_tests"])
     declared_component_oracles = {}
     for name, entry in targets.items():
-        source = root / entry["source"]
-        if source != root / "fuzz/fuzz_targets" / (name + ".rs") or not source.is_file():
+        source = (root / entry["source"]).resolve()
+        expected_source = (root / "fuzz/fuzz_targets" / (name + ".rs")).resolve()
+        cargo_source = (root / "fuzz" / registered_paths[name]).resolve()
+        if source != expected_source or cargo_source != expected_source or not source.is_file():
             raise ValueError("target source mismatch")
         if entry["level"] not in {"production-component", "production-parser", "guest-e2e", "model-only"}:
             raise ValueError("unknown coverage level")

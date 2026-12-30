@@ -265,6 +265,19 @@ fn check_invariants(
             observed: owner_used,
         });
     }
+    #[cfg(not(target_os = "none"))]
+    {
+        let class_used = owner.class_used_bytes(HeapClass::SocketPayload);
+        if class_used != expected_total {
+            return Err(WorkflowError::AccountingMismatch {
+                seed,
+                op_index,
+                phase: "owner_class_used",
+                expected: expected_total,
+                observed: class_used,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -391,6 +404,19 @@ pub fn heap_owner_sequence_with_seed(
             observed: after_pending_drop,
         });
     }
+    #[cfg(not(target_os = "none"))]
+    {
+        let class_after_pending = owner.class_used_bytes(HeapClass::SocketPayload);
+        if class_after_pending != committed {
+            return Err(WorkflowError::AccountingMismatch {
+                seed,
+                op_index: usize::MAX - 1,
+                phase: "teardown_class_after_pending_drop",
+                expected: committed,
+                observed: class_after_pending,
+            });
+        }
+    }
     drop(live);
     let after_live_drop = owner.snapshot().used_bytes;
     if after_live_drop != 0 || !owner.is_empty() {
@@ -401,6 +427,19 @@ pub fn heap_owner_sequence_with_seed(
             expected: 0,
             observed: after_live_drop,
         });
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let class_after_live = owner.class_used_bytes(HeapClass::SocketPayload);
+        if class_after_live != 0 {
+            return Err(WorkflowError::AccountingMismatch {
+                seed,
+                op_index: usize::MAX,
+                phase: "teardown_class_empty",
+                expected: 0,
+                observed: class_after_live,
+            });
+        }
     }
     Ok(stats)
 }
@@ -458,6 +497,19 @@ fn reverse_teardown_regression() -> Result<(), WorkflowError> {
             observed: after_live,
         });
     }
+    #[cfg(not(target_os = "none"))]
+    {
+        let class_after_live = owner.class_used_bytes(HeapClass::SocketPayload);
+        if class_after_live != 24 {
+            return Err(WorkflowError::AccountingMismatch {
+                seed: 0xfe00,
+                op_index: 3,
+                phase: "reverse_teardown_class_after_live_drop",
+                expected: 24,
+                observed: class_after_live,
+            });
+        }
+    }
     drop(pending);
     let after_pending = owner.snapshot().used_bytes;
     if after_pending != 0 || !owner.is_empty() {
@@ -468,6 +520,19 @@ fn reverse_teardown_regression() -> Result<(), WorkflowError> {
             expected: 0,
             observed: after_pending,
         });
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let class_after_pending = owner.class_used_bytes(HeapClass::SocketPayload);
+        if class_after_pending != 0 {
+            return Err(WorkflowError::AccountingMismatch {
+                seed: 0xfe00,
+                op_index: 4,
+                phase: "reverse_teardown_class_empty",
+                expected: 0,
+                observed: class_after_pending,
+            });
+        }
     }
     Ok(())
 }

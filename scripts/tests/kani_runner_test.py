@@ -79,6 +79,11 @@ class EvidenceControls(unittest.TestCase):
             "undefined function foo",
             "error: verification aborted",
             "error[E0308]: mismatched types",
+            "\x1b[1m\x1b[91merror[E0308]\x1b[0m\x1b[1m: mismatched types\x1b[0m",
+            "Status: UNDETERMINED",
+            "Status: UNKNOWN",
+            "CheckStatus::Unknown",
+            "CheckStatus::Undetermined",
             "panicked at fake.rs:10",
         ):
             text = harness_block(
@@ -97,6 +102,11 @@ class EvidenceControls(unittest.TestCase):
             "warning: ignored quantifier may produce unsound results",
             "error: verification aborted",
             "error[E0308]: mismatched types",
+            "\x1b[1m\x1b[91merror[E0308]\x1b[0m\x1b[1m: mismatched types\x1b[0m",
+            "    - Status: UNDETERMINED",
+            "    - Status: UNKNOWN",
+            "CheckStatus::Unknown",
+            "CheckStatus::Undetermined",
             "note: unsupported construct encountered",
             "warning: unwinding bound exceeded",
         ):
@@ -182,8 +192,18 @@ class EvidenceControls(unittest.TestCase):
             harness_block() + "Failed Checks : unwinding assertion\n",
             harness_block() + "Verification Time : nan\n",
             "Thread bad: VERIFICATION:- FAILED\n" + harness_block(),
-            # Trailing thread prefix after Complete
+            # Trailing thread prefix after Complete or during failed-harness summary phase
             session_output([harness_block()], 1, 0, 1) + "Thread 1:\n",
+            (
+                harness_block(
+                    end="FAILED",
+                    failed_checks=("assertion failed",),
+                    summary=" ** 1 of 4 failed",
+                )
+                + "Verification failed for - cap::proofs::rule\n"
+                + "Thread 2:\n"
+                + "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n"
+            ),
             # Complete total count disagrees with parsed harnesses (independent of prove/mutate)
             session_output([harness_block()], 2, 0, 2),
             # Contradictory property counts and detail categories
@@ -379,6 +399,7 @@ class EvidenceControls(unittest.TestCase):
             self.assertIn("--harness", captured["cmd"])
             self.assertIn("cap::proofs::rule", captured["cmd"])
             self.assertNotIn("KANI_MUTATION_FILE", captured["env"])
+            self.assertEqual(captured["env"].get("CARGO_TERM_COLOR"), "never")
             self.assertEqual((target / "output.log").read_text(), "ok\n")
 
         # Real Cargo lockfile validation on a temporary crate without Cargo.lock must fail
@@ -726,6 +747,82 @@ class EvidenceControls(unittest.TestCase):
                     0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
                 ),
             ),
+            (
+                "ansi_color_rustc_standalone",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("assertion failed",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                            extra_lines=("\x1b[1m\x1b[91merror[E0308]\x1b[0m\x1b[1m: mismatched types\x1b[0m",),
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "ansi_color_rustc_failed_check",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("\x1b[1m\x1b[91merror[E0308]\x1b[0m\x1b[1m: mismatched types\x1b[0m",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "standalone_status_undetermined",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("assertion failed",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                            extra_lines=("    - Status: UNDETERMINED",),
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "standalone_checkstatus_unknown",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("assertion failed",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                            extra_lines=("CheckStatus::Unknown",),
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "thread_prefix_in_failed_for_phase",
+                harness_block(
+                    name="ebpf::proofs::helper_calls_are_safe::map_update",
+                    end="FAILED",
+                    failed_checks=("assertion failed",),
+                    summary=" ** 1 of 4 failed",
+                    cover=" ** 1 of 1 cover properties satisfied",
+                )
+                + "Verification failed for - ebpf::proofs::helper_calls_are_safe::map_update\n"
+                + "Thread 2:\n"
+                + "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n",
+            ),
         ):
             with self.subTest(bad_mut_case=bad_mut_case):
                 with patch.object(
@@ -854,6 +951,11 @@ class EvidenceControls(unittest.TestCase):
                 "emit_param!(macro_param_paren);\n"
                 "emit_param! { macro_param_brace }\n"
                 "emit_param![macro_param_bracket];\n"
+                "emit_param /* comment */ ! { macro_param_spaced_bang }\n"
+                "macro_rules! emit_second { ($rule:ident, $name:ident) => { #[kani::proof] fn $name() { $rule(0); } } }\n"
+                "emit_second!(declared_rule, macro_second_arg_rule);\n"
+                "macro_rules! emit_rep { ($($name:ident),+) => { $(#[kani::proof] fn $name() {})+ } }\n"
+                "emit_rep!(rep_a, rep_b);\n"
                 "#[kani::proof]\n"
                 "fn declared_rule() {}\n"
                 "mod split_rule {\n"
@@ -877,6 +979,9 @@ class EvidenceControls(unittest.TestCase):
                     "cap::macro_param_paren",
                     "cap::macro_param_brace",
                     "cap::macro_param_bracket",
+                    "cap::macro_param_spaced_bang",
+                    "cap::macro_second_arg_rule",
+                    "cap::<unsupported_macro_invocation:emit_rep>",
                     "newmod::hidden_rule",
                 },
             )
@@ -926,6 +1031,7 @@ class EvidenceControls(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "report.json"
+            other_out = Path(tmp) / "other.json"
             target_dir = Path(tmp) / "target"
             # Invalid CLI arguments with an unambiguous --output must overwrite any stale passed report.
             for cli_err_args in (
@@ -939,6 +1045,42 @@ class EvidenceControls(unittest.TestCase):
                 report = json.loads(out_path.read_text())
                 self.assertEqual(report["status"], "failed")
                 self.assertTrue(report["errors"])
+
+            # Abbreviations are disabled (allow_abbrev=False), and ambiguous repeated --output
+            # must not overwrite an arbitrary destination on argument error.
+            out_path.write_text('{"status": "passed"}\n')
+            other_out.write_text('{"status": "passed"}\n')
+            for bad_abbrev in (
+                ["--out", str(out_path), "--jobs", "0"],
+                ["--output", str(out_path), "--wat"],
+                ["--output", str(out_path), "--output", str(other_out), "--jobs", "0"],
+            ):
+                with self.subTest(bad_abbrev=bad_abbrev), self.assertRaises(SystemExit) as ctx:
+                    runner.main(bad_abbrev)
+                self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(json.loads(other_out.read_text())["status"], "passed")
+
+            # Report-write failure during argument error must NOT mask exit code 2.
+            with patch.object(runner, "_write_json_atomic", side_effect=PermissionError("ro")):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main(["--output", str(out_path), "--jobs", "0"])
+                self.assertEqual(ctx.exception.code, 2)
+
+            # Refuses --output colliding with any evidence file (directly or via symlink).
+            fake_ev = Path(tmp) / "fake_rules.json"
+            fake_ev.write_text('{"sentinel": true}\n')
+            fake_link = Path(tmp) / "rules_link.json"
+            fake_link.symlink_to(fake_ev)
+            with patch.object(runner, "evidence_files", return_value=[fake_ev]):
+                for target_ev in (fake_ev, fake_link):
+                    for ev_args in (
+                        ["--output", str(target_ev), "--jobs", "0"],
+                        ["--output", str(target_ev)],
+                    ):
+                        with self.subTest(ev_args=ev_args), self.assertRaises(SystemExit) as ctx:
+                            runner.main(ev_args)
+                        self.assertEqual(ctx.exception.code, 2)
+                        self.assertEqual(fake_ev.read_text(), '{"sentinel": true}\n')
 
             out_path.write_text('{"status": "passed"}\n')
             bad_ver = subprocess.CompletedProcess(

@@ -151,8 +151,11 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
                 self.assertIn('--timeout', exec_cmd)
                 exec_timeout = int(exec_cmd[exec_cmd.index('--timeout') + 1])
                 workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml').read_text()
-                self.assertIn('timeout-minutes: ${{ matrix.gate.timeout }}', workflow)
-                self.assertIn('{group: qemu-fuzz, timeout: 110}', workflow)
+                qemu_job = re.search(r'(?ms)^  qemu:\n(.*?)(?=^  \S|\Z)', workflow)
+                self.assertIsNotNone(qemu_job)
+                qemu_config = qemu_job.group(1)
+                self.assertIn('timeout-minutes: ${{ matrix.gate.timeout }}', qemu_config)
+                self.assertIn('{group: qemu-fuzz, timeout: 110}', qemu_config)
                 # Four sequential guests (900s each) + 300s adapter/disk overhead minimum,
                 # while keeping kcov (2 attempts) + executor + 900s build/upload within 110m.
                 self.assertGreaterEqual(exec_timeout, 4 * 900 + 300)

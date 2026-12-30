@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -10,12 +11,58 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.gates.qemu.qemu_fuzz_smoke import (
+    KCOV_BITMAP_SIZE,
+    PROTOCOL_VERSION,
+    RESULT_HEADER_SIZE,
+    RESULT_MAGIC,
+    RESULT_TAG_SIZE,
+    build_adapter_env,
     check_guest_evidence,
     parse_args,
     run_adapter,
     sha256,
     source_identity,
 )
+
+
+def _build_result_bin(seq_hex, run_hex, prog_hex, returns, slots, tag_hex):
+    syscall_count = len(returns)
+    returns_offset = RESULT_HEADER_SIZE
+    bitmap_offset = returns_offset + syscall_count * 8
+    tag_offset = bitmap_offset + KCOV_BITMAP_SIZE
+    total_len = tag_offset + RESULT_TAG_SIZE
+    buf = bytearray(total_len)
+    buf[:8] = RESULT_MAGIC
+    struct.pack_into("<HH", buf, 8, PROTOCOL_VERSION, RESULT_HEADER_SIZE)
+    struct.pack_into(
+        "<11I",
+        buf,
+        12,
+        total_len,
+        0,
+        0,
+        syscall_count,
+        syscall_count,
+        KCOV_BITMAP_SIZE,
+        slots,
+        returns_offset,
+        bitmap_offset,
+        tag_offset,
+        0,
+    )
+    struct.pack_into("<Q", buf, 56, int(seq_hex, 16))
+    buf[64:80] = bytes.fromhex(run_hex)
+    buf[80:112] = bytes.fromhex(prog_hex)
+    struct.pack_into(f"<{syscall_count}q", buf, returns_offset, *returns)
+    rem = slots
+    pos = bitmap_offset
+    while rem > 0:
+        bits = min(8, rem)
+        buf[pos] = (1 << bits) - 1
+        rem -= bits
+        pos += 1
+    buf[tag_offset:total_len] = bytes.fromhex(tag_hex)
+    return bytes(buf)
 
 
 class GuestEvidenceTests(unittest.TestCase):
@@ -30,16 +77,20 @@ class GuestEvidenceTests(unittest.TestCase):
             run_id = f"{'a' * 31}{index:x}"
             prog_id = f"{'b' * 63}{index:x}"
             identity = f"seq={index:016x} run={run_id} program={prog_id}"
+            returns = [42, 42] if index == 0 else ([-34, 2, -34, 2] if index == 2 else [0])
+            tag_hex = "c" * 64
             (run / "serial.log").write_text(
                 f"NILIX_SYZ_V2_BEGIN {identity}\n"
-                f"NILIX_SYZ_V2_PASS {identity} slots={slots} tag={'c' * 64}\n"
+                f"NILIX_SYZ_V2_PASS {identity} slots={slots} tag={tag_hex}\n"
                 "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
             )
             (run / "authenticated-returns.json").write_text(json.dumps({
                 "sequence": f"{index:016x}", "run": run_id, "program": prog_id,
-                "returns": [42, 42] if index == 0 else ([-34, 2, -34, 2] if index == 2 else [0]),
+                "returns": returns,
             }))
-            (run / "syz-result.host.bin").write_bytes(b"synthetic fixture")
+            (run / "syz-result.host.bin").write_bytes(
+                _build_result_bin(f"{index:016x}", run_id, prog_id, returns, slots, tag_hex)
+            )
             (run / "syz-disk.img").write_bytes(b"synthetic disk fixture")
             disk_hash = sha256(run / "syz-disk.img")
             (run / "extraction-disk.sha256").write_text(f"before={disk_hash}\nafter={disk_hash}\n")
@@ -78,15 +129,28 @@ class GuestEvidenceTests(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, output)
 
-        # Positive nonzero workflow coverage passes when adapter and serial match.
+        # Positive nonzero workflow coverage passes when adapter, serial, and binary result match.
         path = self.root / "nilix-syz-v2-2/serial.log"
+        bin_path = self.root / "nilix-syz-v2-2/syz-result.host.bin"
         original = path.read_text()
+        orig_bin = bin_path.read_bytes()
         try:
             path.write_text(original.replace("slots=0", "slots=3"))
+            bin_path.write_bytes(
+                _build_result_bin(
+                    f"{2:016x}",
+                    f"{'a' * 31}2",
+                    f"{'b' * 63}2",
+                    [-34, 2, -34, 2],
+                    3,
+                    "c" * 64,
+                )
+            )
             positive_out = self.output.replace(marker, marker.replace("occupied=0", "occupied=3"))
             check_guest_evidence(self.root, positive_out)
         finally:
             path.write_text(original)
+            bin_path.write_bytes(orig_bin)
 
     def test_semantic_receipt_must_match_authenticated_run(self):
         path = self.root / "nilix-syz-v2-0/authenticated-returns.json"
@@ -183,12 +247,30 @@ class GuestEvidenceTests(unittest.TestCase):
             self.output + "QEMU-FUZZ-UNKNOWN PASS name=foo occupied=0\n",
             self.output + "QEMU-FUZZ-WORKFLO PASS name=getcwd_recovery occupied=0\n",
             self.output + "NILIX_SYZ_QEMU_STARTED pid=bad artifacts=/tmp/x\n",
+            self.output + "NILIX_SYZ_QEMU_STARTE pid=2 artifacts=/tmp/x\n",
+            self.output + "NILIX_SYZ_QEMU_STARTEDX pid=2 artifacts=/tmp/x\n",
             "QEMU-FUZZ-SMOKE PASS seeds=4\n" + self.output.replace("QEMU-FUZZ-SMOKE PASS seeds=4\n", ""),
             "".join(markers_only) + "".join(launches_only),
             swapped_markers,
         ):
             with self.subTest(bad_output=bad_output[:80]), self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, bad_output)
+
+        # Empty, truncated, wrong-magic, or tag-mismatched result binary must fail.
+        bin2 = self.root / "nilix-syz-v2-2/syz-result.host.bin"
+        orig_bin2 = bin2.read_bytes()
+        try:
+            for bad_bin in (
+                b"",
+                orig_bin2[:-1],
+                b"BADMAGIC" + orig_bin2[8:],
+                orig_bin2[:-32] + b"\x00" * 32,
+            ):
+                bin2.write_bytes(bad_bin)
+                with self.subTest(bad_bin_len=len(bad_bin)), self.assertRaises(RuntimeError):
+                    check_guest_evidence(self.root, self.output)
+        finally:
+            bin2.write_bytes(orig_bin2)
 
         # Duplicate cross-run identities or non-increasing sequences must be rejected.
         log1 = self.root / "nilix-syz-v2-1/serial.log"
@@ -210,8 +292,8 @@ class GuestEvidenceTests(unittest.TestCase):
             log1.write_text(orig1)
             rcpt1.write_text(orig_rcpt1)
 
-        # Malformed QEMU_FUZZ_ADAPTER_TIMEOUT must not break --timeout override or --help,
-        # and must fail cleanly via argparse when --timeout is omitted.
+        # Malformed or oversized QEMU_FUZZ_ADAPTER_TIMEOUT must not break --timeout override
+        # or --help, and must fail cleanly via argparse / run_adapter bounds checks.
         with patch.dict(os.environ, {"QEMU_FUZZ_ADAPTER_TIMEOUT": "bad"}, clear=False):
             parsed = parse_args(["--timeout", "3900"])
             self.assertEqual(parsed.timeout, 3900)
@@ -221,6 +303,21 @@ class GuestEvidenceTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as bad_ctx:
                 parse_args([])
             self.assertEqual(bad_ctx.exception.code, 2)
+        with self.assertRaises(SystemExit) as huge_ctx:
+            parse_args(["--timeout", "9" * 310])
+        self.assertEqual(huge_ctx.exception.code, 2)
+        with self.assertRaises(ValueError):
+            run_adapter(["true"], self.root, None, self.root / "bad-timeout.log", int("9" * 310))
+
+        # Smoke subprocess environment must strip conflicting campaign retention variable.
+        env = build_adapter_env(
+            Path("/tmp/k.elf"),
+            Path("/tmp/guests"),
+            base_env={"PATH": "/usr/bin", "NILIX_FUZZ_FAILURE_ARTIFACTS": "/tmp/campaign"},
+        )
+        self.assertNotIn("NILIX_FUZZ_FAILURE_ARTIFACTS", env)
+        self.assertEqual(env["NILIX_FUZZ_ARTIFACTS"], "/tmp/guests")
+        self.assertEqual(env["NILIX_FUZZ_KERNEL"], "/tmp/k.elf")
 
         # Matching occupancy > 32768 (4 KiB bitmap cap) or zero-padded decimals must fail.
         wf_marker = "QEMU-FUZZ-WORKFLOW PASS name=getcwd_recovery occupied=0\n"

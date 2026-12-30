@@ -100,6 +100,10 @@ class FuzzCoverageTests(unittest.TestCase):
                     ("stringify_paren", f"let _ = stringify!({original_line.strip()});"),
                     ("stringify_brace", f"let _ = stringify! {{\n    {original_line.strip()}\n}};"),
                     ("early_return", f"return;\n{original_line}"),
+                    ("block_early_return", f"{{ return; }}\n{original_line}"),
+                    ("guarded_early_return", f"if !data.is_empty() {{ return; }}\n{original_line}"),
+                    ("cfg_not_test_return", f"#[cfg(not(test))]\nreturn;\n{original_line}"),
+                    ("empty_slice_arg", "nilix_fuzz::stateful::heap_owner_sequence(&[]);" if call == "heap_owner_sequence" else "nilix_fuzz::stateful::pipe_sequence(0, &[]);"),
                     ("byte_quote_desync", f'let _ = b\'"\'; let _ = "{original_line.strip()}";'),
                 ):
                     mutated_src = "\n".join(
@@ -109,6 +113,31 @@ class FuzzCoverageTests(unittest.TestCase):
                     target_file.write_text(mutated_src)
                     with self.subTest(mode=mode, call=call), self.assertRaises(ValueError):
                         validate_contract(temp_root, self.contract)
+
+            # Swapping Cargo [[bin]] paths between production and model-only targets must be rejected.
+            target_file.write_text(original)
+            cargo_toml = temp_root / "fuzz/Cargo.toml"
+            orig_cargo = cargo_toml.read_text()
+            swapped_cargo = orig_cargo.replace(
+                'path = "fuzz_targets/fuzz_ipc_message.rs"',
+                'path = "__SWAP_IPC__"',
+            ).replace(
+                'path = "fuzz_targets/fuzz_page_table_ops.rs"',
+                'path = "fuzz_targets/fuzz_ipc_message.rs"',
+            ).replace(
+                'path = "__SWAP_IPC__"',
+                'path = "fuzz_targets/fuzz_page_table_ops.rs"',
+            )
+            cargo_toml.write_text(swapped_cargo)
+            with self.assertRaises(ValueError):
+                validate_contract(temp_root, self.contract)
+            # Duplicate [[bin]] entry must also be rejected.
+            cargo_toml.write_text(
+                orig_cargo + '\n[[bin]]\nname = "fuzz_ipc_message"\npath = "fuzz_targets/fuzz_ipc_message.rs"\n'
+            )
+            with self.assertRaises(ValueError):
+                validate_contract(temp_root, self.contract)
+            cargo_toml.write_text(orig_cargo)
 
             # Simultaneous removal from BOTH target source and coverage.json must still be rejected.
             stripped_heap = "\n".join(
