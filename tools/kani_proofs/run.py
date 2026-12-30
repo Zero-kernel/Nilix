@@ -59,6 +59,7 @@ KANI_VERSION_RE = re.compile(
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
 LOCK_FILENAME = ".kani-runner.lock"
 PUBLICATION_LOCK_FILENAME = ".kani-runner.publish.lock"
+OUTPUT_LOG_FILENAME = "output.log"
 SUBPROCESS_PROBE_TIMEOUT_SECONDS = 60
 DEFAULT_SUBPROCESS_OVERHEAD_SECONDS = 600
 _PROCESS_GROUP_DRAIN_GRACE_SECONDS = 5.0
@@ -956,6 +957,10 @@ def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=
                 _raise_pending_cancel()
             raise RunnerError("subprocess cancelled after start")
         stdout, stderr = proc.communicate(timeout=timeout)
+        if proc.returncode != 0:
+            with _defer_cancellation(raise_on_exit=False):
+                _kill_process_group(proc)
+                _wait_process_group_gone(pgid)
         completed = True
     except subprocess.TimeoutExpired as exc:
         with _defer_cancellation(raise_on_exit=False):
@@ -1100,11 +1105,10 @@ def kani(wanted, args, target, extra_env=None, exact=False):
         )
         log_error = None
         try:
-            target.mkdir(parents=True, exist_ok=True)
-            (target / "output.log").write_text(partial)
+            _write_output_log(target, partial)
         except OSError as err:
             log_error = (
-                f"failed to write output log {target / 'output.log'}: "
+                f"failed to write output log {target / OUTPUT_LOG_FILENAME}: "
                 f"{type(err).__name__}: {err}"
             )
         msg = f"cargo kani subprocess timed out after {subprocess_timeout}s"
@@ -1115,11 +1119,10 @@ def kani(wanted, args, target, extra_env=None, exact=False):
         ) from exc
     output = _decode_subprocess_output(done.stdout)
     try:
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "output.log").write_text(output)
+        _write_output_log(target, output)
     except OSError as err:
         raise KaniLogWriteError(
-            f"failed to write output log {target / 'output.log'}: {type(err).__name__}: {err}",
+            f"failed to write output log {target / OUTPUT_LOG_FILENAME}: {type(err).__name__}: {err}",
             returncode=done.returncode,
             output=output,
             cause=err,
@@ -1198,6 +1201,15 @@ def prove(contract, args, exact_names=None, target_dir=None, meta_out=None):
         )
     if unexpected:
         errors.append(f"unexpected harness records: {unexpected}")
+    harness_diags = session.get("harness_diagnostics", {})
+    for name in names:
+        verdict = results.get(name, ("missing",))[0]
+        if verdict != "proven":
+            diag = harness_diags.get(name, ())
+            if diag:
+                errors.append(f"harness {name} rejected ({verdict}): {'; '.join(diag)}")
+            else:
+                errors.append(f"harness {name} did not prove (verdict={verdict!r})")
 
     bad = [n for n in names if results.get(n, ("missing",))[0] != "proven"] + unexpected
     ok = not bad and not errors
@@ -2007,21 +2019,20 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound, unsupported_out
     return has_proof
 
 
-def _extract_proof_rules(source):
-    """Extract proof functions and proof-bearing submodules from a proofs.rs file.
+def _extract_proof_inventory(source):
+    """Extract (plain_fns, split_mods, diagnostics) from a proofs.rs file.
 
     Restricts static discovery to pure ASCII source without raw (`r#`)
     identifiers and to single-definition, unconditional, unqualified local
-    proof macros whose expansion shape is statically verified. Every other
-    depth-0 macro invocation (including item-forwarding wrappers, redefined or
-    #[cfg]-gated macros, macro-to-macro forwarders, qualified calls, imported
-    aliases, and `macro_rules!(...)` invocations) fails closed.
+    proof macros whose expansion shape is statically verified. Preserves
+    standalone proof functions and proof-bearing modules separately and fails
+    closed on name collisions or unsupported constructs.
     """
     cleaned = _strip_rust_comments_and_strings(source)
     if any(ord(ch) > 127 for ch in cleaned):
-        return {"<unsupported_non_ascii_source>"}
+        return set(), set(), {"<unsupported_non_ascii_source>"}
     if re.search(r"\br#", cleaned):
-        return {"<unsupported_raw_identifier>"}
+        return set(), set(), {"<unsupported_raw_identifier>"}
 
     depths = _delimiter_depths(cleaned)
 
@@ -2092,24 +2103,25 @@ def _extract_proof_rules(source):
     mod_spans = []
     split = set()
     plain = set()
+    diagnostics = set()
     active_top = _mask_spans(cleaned, macro_spans + top_mod_body_spans + stringify_spans)
     if _has_macro_use_attr(active_top):
-        plain.add("<unsupported_macro_invocation:macro_use>")
+        diagnostics.add("<unsupported_macro_invocation:macro_use>")
     if re.search(r"\buse\b[^;]*\bkani\b", active_top) or re.search(
         r"\bextern\s+crate\b[^;]*\bkani\b", active_top
     ):
-        plain.add("<unsupported_kani_import>")
+        diagnostics.add("<unsupported_kani_import>")
     for ext_mod in re.finditer(
         r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", active_top
     ):
-        plain.add(f"<unsupported_external_mod:{ext_mod.group(1)}>")
+        diagnostics.add(f"<unsupported_external_mod:{ext_mod.group(1)}>")
 
     for start, end_pos, name, body_inner in top_mod_entries:
         if _in_span(start, stringify_spans):
             continue
         mod_spans.append((start, end_pos))
         if _module_contains_proof(
-            body_inner, top_macro_bound, top_mod_bound, unsupported_out=plain
+            body_inner, top_macro_bound, top_mod_bound, unsupported_out=diagnostics
         ):
             split.add(name)
 
@@ -2136,7 +2148,7 @@ def _extract_proof_rules(source):
             and not _in_span(match.start(), mod_spans)
             and not _in_span(match.start(), stringify_spans)
         ):
-            plain.add("<unsupported_proof_location>")
+            diagnostics.add("<unsupported_proof_location>")
 
     # Every depth-0 macro invocation (including `macro_rules!(...)` invocations outside
     # `macro_spans`) must match a single unambiguous preceding local proof macro.
@@ -2150,42 +2162,51 @@ def _extract_proof_rules(source):
             continue
         macro = match.group(1)
         if _is_qualified_macro_call(cleaned, match.start()):
-            plain.add(f"<unsupported_macro_invocation:{macro}>")
+            diagnostics.add(f"<unsupported_macro_invocation:{macro}>")
             continue
         arg_text, _ = _scan_delimited(cleaned, match.end() - 1)
         defs = top_macro_defs.get(macro)
         if defs is None or len(defs) != 1 or defs[0][0] >= match.start():
-            plain.add(f"<unsupported_macro_invocation:{macro}>")
+            diagnostics.add(f"<unsupported_macro_invocation:{macro}>")
             continue
         _, info = defs[0]
         if arg_text is None or info["ambiguous"]:
-            plain.add(f"<unsupported_macro_invocation:{macro}>")
+            diagnostics.add(f"<unsupported_macro_invocation:{macro}>")
             continue
         if info["generates_mod"]:
             mod_match = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\b", arg_text)
             if mod_match:
                 split.add(mod_match.group(1))
             else:
-                plain.add(f"<unsupported_macro_invocation:{macro}>")
+                diagnostics.add(f"<unsupported_macro_invocation:{macro}>")
             continue
         plain.update(info["literal"])
         if info["param_indices"]:
             call_args = [a for a in _split_top_level_commas(arg_text) if a]
             if len(call_args) != info["arity"]:
-                plain.add(f"<unsupported_macro_invocation:{macro}>")
+                diagnostics.add(f"<unsupported_macro_invocation:{macro}>")
                 continue
             for idx in info["param_indices"]:
                 candidate = call_args[idx]
                 if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", candidate):
                     plain.add(candidate)
                 else:
-                    plain.add(f"<unsupported_macro_invocation:{macro}>")
+                    diagnostics.add(f"<unsupported_macro_invocation:{macro}>")
 
-    return plain | split
+    for colliding in sorted(plain & split):
+        diagnostics.add(f"<colliding_proof_and_module:{colliding}>")
+
+    return plain, split, diagnostics
+
+
+def _extract_proof_rules(source):
+    """Return combined rule names and diagnostics discovered in a proofs.rs file."""
+    plain, split, diagnostics = _extract_proof_inventory(source)
+    return plain | split | diagnostics
 
 
 def undeclared(contract, src_root=None):
-    """Static source-drift check comparing src/*/proofs.rs against rules.json."""
+    """Static source-drift check comparing src/*/proofs.rs against rules.json (including standalone vs split shape)."""
     src_root = HERE / "src" if src_root is None else Path(src_root)
     disk_modules = {p.parent.name: p for p in sorted(src_root.glob("*/proofs.rs"))}
     all_modules = sorted(set(contract["rules"]) | set(disk_modules))
@@ -2197,8 +2218,11 @@ def undeclared(contract, src_root=None):
             drift |= {f"{module}::{rule}" for rule in group}
             continue
         source = proof_file.read_text().replace("\r\n", "\n")
-        discovered = _extract_proof_rules(source)
-        drift |= {f"{module}::{rule}" for rule in discovered ^ set(group)}
+        plain, split, diagnostics = _extract_proof_inventory(source)
+        declared_plain = {rule for rule, cases in group.items() if not cases}
+        declared_split = {rule for rule, cases in group.items() if cases}
+        mismatched = (plain ^ declared_plain) | (split ^ declared_split) | diagnostics
+        drift |= {f"{module}::{rule}" for rule in mismatched}
     return drift
 
 
@@ -2425,15 +2449,16 @@ def _acquire_file_lock(target_dir, filename, *, reject_same_as=None, on_release_
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         yield handle
     finally:
-        try:
-            if fcntl is not None:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except Exception as release_err:
-            if on_release_error is not None:
-                on_release_error(release_err)
-            raise
-        finally:
-            handle.close()
+        with _defer_cancellation(raise_on_exit=False):
+            try:
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except Exception as release_err:
+                if on_release_error is not None:
+                    on_release_error(release_err)
+                raise
+            finally:
+                handle.close()
 
 
 @contextmanager
@@ -2450,13 +2475,12 @@ def _publication_lock(target_dir, *, on_release_error=None):
         yield handle
 
 
-def _write_json_atomic(path, payload):
+def _write_text_atomic(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(serialized)
+            handle.write(text)
         os.replace(tmp_name, path)
     except BaseException:
         try:
@@ -2464,6 +2488,24 @@ def _write_json_atomic(path, payload):
         except OSError:
             pass
         raise
+
+
+def _write_json_atomic(path, payload):
+    serialized = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    _write_text_atomic(path, serialized)
+
+
+def _write_output_log(target, text):
+    """Safely and atomically write `<target>/output.log`, refusing evidence/symlink aliases."""
+    target = Path(target)
+    target.mkdir(parents=True, exist_ok=True)
+    log_path = target / OUTPUT_LOG_FILENAME
+    if log_path.is_symlink():
+        raise OSError(f"refusing to write output log through symlink: {log_path}")
+    safe, reason = _check_output_safety(log_path, target_dir=None)
+    if not safe:
+        raise OSError(reason)
+    _write_text_atomic(log_path, text)
 
 
 def _positive_int(value):
@@ -2524,11 +2566,34 @@ def _check_output_safety(output_path, target_dir=None):
             PUBLICATION_LOCK_FILENAME,
         ):
             return False, f"refusing to overwrite runner lock file: {output_path}"
-        if target_dir is not None and resolved_out in (
-            (Path(target_dir) / LOCK_FILENAME).resolve(),
-            (Path(target_dir) / PUBLICATION_LOCK_FILENAME).resolve(),
-        ):
-            return False, f"refusing to overwrite runner lock file: {output_path}"
+        if target_dir is not None:
+            try:
+                resolved_target = Path(target_dir).resolve()
+            except (OSError, ValueError, RuntimeError):
+                resolved_target = None
+            if resolved_target is not None:
+                if resolved_out in (
+                    (resolved_target / LOCK_FILENAME).resolve(),
+                    (resolved_target / PUBLICATION_LOCK_FILENAME).resolve(),
+                ):
+                    return False, f"refusing to overwrite runner lock file: {output_path}"
+                if resolved_out == (resolved_target / OUTPUT_LOG_FILENAME).resolve() or (
+                    raw_out.name == OUTPUT_LOG_FILENAME and raw_out.parent.resolve() == resolved_target
+                ):
+                    return False, f"refusing to overwrite runner output log: {output_path}"
+                if resolved_out.name == OUTPUT_LOG_FILENAME or raw_out.name == OUTPUT_LOG_FILENAME:
+                    try:
+                        rel = resolved_out.relative_to(resolved_target)
+                        if (
+                            len(rel.parts) == 2
+                            and rel.parts[0].startswith("mutation-")
+                            and rel.parts[1] == OUTPUT_LOG_FILENAME
+                        ):
+                            return False, f"refusing to overwrite runner output log: {output_path}"
+                    except ValueError:
+                        pass
+            elif raw_out.name == OUTPUT_LOG_FILENAME or resolved_out.name == OUTPUT_LOG_FILENAME:
+                return False, f"refusing to overwrite runner output log: {output_path}"
         src_root = (HERE / "src").resolve()
         if resolved_out.suffix == ".rs":
             try:
@@ -2886,10 +2951,15 @@ def main(argv=None):
                     continue
                 break
 
+    _UNSET = object()
     with _install_signal_handlers():
         try:
             initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
-            with _publication_lock(args.target_dir, on_release_error=_on_pub_release_error) as pub_handle:
+            pub_cm = _publication_lock(args.target_dir, on_release_error=_on_pub_release_error)
+            pub_handle = _UNSET
+            pub_exc = (None, None, None)
+            try:
+                pub_handle = pub_cm.__enter__()
                 try:
                     with _target_lock(args.target_dir, reject_same_as=pub_handle):
                         if args.output is not None:
@@ -2948,6 +3018,16 @@ def main(argv=None):
                     print(f"Kani runner error: {error}", file=sys.stderr)
                 finally:
                     _publish_under_lock()
+            except BaseException:
+                pub_exc = sys.exc_info()
+                raise
+            finally:
+                if pub_handle is not _UNSET:
+                    # Commit point: once _publish_under_lock() has atomically written the
+                    # final report under lock, defer signals across unlock so lock release
+                    # completes and exit code / console / JSON status remain consistent.
+                    with _defer_cancellation(raise_on_exit=False):
+                        pub_cm.__exit__(*pub_exc)
         except (RunnerInterruptedError, KeyboardInterrupt) as error:
             # Interrupted outside _publication_lock (e.g. while waiting to acquire it or during unlock):
             # terminate active subprocesses and exit cleanly WITHOUT writing an unlocked report.

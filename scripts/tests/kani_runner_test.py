@@ -478,13 +478,34 @@ class EvidenceControls(unittest.TestCase):
             with patch.object(
                 runner, "_run_command_with_process_group", side_effect=fake_run
             ), patch.object(
-                Path, "write_text", side_effect=OSError("disk full")
+                runner, "_write_text_atomic", side_effect=OSError("disk full")
             ):
                 with self.assertRaises(runner.KaniLogWriteError) as log_ctx:
                     runner.kani(["cap::rule"], args, target, exact=True)
             self.assertEqual(log_ctx.exception.returncode, 0)
             self.assertEqual(log_ctx.exception.output, "ok\n")
             self.assertIn("disk full", str(log_ctx.exception))
+
+            # Symlinked output.log pointing at an evidence file fails closed without truncating it.
+            sym_log_dir = Path(tmp) / "sym_log_target"
+            sym_log_dir.mkdir()
+            sentinel_file = Path(tmp) / "evidence_sentinel.rs"
+            sentinel_file.write_text("// untouched\n")
+            (sym_log_dir / runner.OUTPUT_LOG_FILENAME).symlink_to(sentinel_file)
+            with patch.object(runner, "_run_command_with_process_group", side_effect=fake_run):
+                with self.assertRaises(runner.KaniLogWriteError) as sym_log_ctx:
+                    runner.kani(["cap::rule"], args, sym_log_dir, exact=True)
+            self.assertIn("symlink", str(sym_log_ctx.exception))
+            self.assertEqual(sentinel_file.read_text(), "// untouched\n")
+
+            # Report destination colliding with runner-managed output.log is rejected.
+            for bad_log_out in (
+                target / runner.OUTPUT_LOG_FILENAME,
+                target / "mutation-0" / runner.OUTPUT_LOG_FILENAME,
+            ):
+                safe_log, log_reason = runner._check_output_safety(bad_log_out, target_dir=target)
+                self.assertFalse(safe_log)
+                self.assertIn("output log", log_reason)
 
             # prove() derives multi-harness subprocess timeout from selected harness count
             # (even when prefix filters compress wanted) and preserves evidence on log/timeout errors.
@@ -541,13 +562,37 @@ class EvidenceControls(unittest.TestCase):
                 runner,
                 "_run_command_with_process_group",
                 return_value=subprocess.CompletedProcess(["cargo", "kani"], 0, single_ok_out, ""),
-            ), patch.object(Path, "write_text", side_effect=OSError("disk full")):
+            ), patch.object(runner, "_write_text_atomic", side_effect=OSError("disk full")):
                 ok_log, res_log = runner.prove(single_contract, multi_args, meta_out=meta_log_err)
             self.assertFalse(ok_log)
             self.assertEqual(res_log["cap::r1"], ("proven", 0.1))
             self.assertEqual(meta_log_err["exit_code"], 0)
             self.assertEqual(meta_log_err["executed_count"], 1)
             self.assertTrue(any("disk full" in e for e in meta_log_err["errors"]))
+
+            # Proof harness diagnostics (e.g. solver error) must appear in meta_out["errors"]
+            # even when exit code is 0 and session summary matches.
+            solver_diag_out = session_output(
+                [
+                    harness_block(
+                        name="cap::proofs::r1",
+                        end="SUCCESSFUL",
+                        summary=" ** 0 of 1 failed",
+                        extra_lines=("solver error: sat backend aborted",),
+                    )
+                ],
+                1, 0, 1,
+            )
+            meta_diag = {}
+            with patch.object(
+                runner,
+                "_run_command_with_process_group",
+                return_value=subprocess.CompletedProcess(["cargo", "kani"], 0, solver_diag_out, ""),
+            ):
+                ok_diag, res_diag = runner.prove(single_contract, multi_args, meta_out=meta_diag)
+            self.assertFalse(ok_diag)
+            self.assertEqual(res_diag["cap::r1"][0], "tool error")
+            self.assertTrue(any("solver error" in e for e in meta_diag["errors"]))
 
             meta_timeout = {}
             with patch.object(
@@ -802,26 +847,31 @@ class EvidenceControls(unittest.TestCase):
                         signal.raise_signal(signal.SIGTERM)
                     return startup_trace
 
-                with runner._install_signal_handlers():
-                    sys.settrace(startup_trace)
+                @contextmanager
+                def _with_trace(trace_fn):
+                    prev_trace = sys.gettrace()
+                    sys.settrace(trace_fn)
                     try:
-                        with self.assertRaises(runner.RunnerInterruptedError):
-                            runner._run_command_with_process_group(
-                                [
-                                    sys.executable,
-                                    "-c",
-                                    (
-                                        "import pathlib, time; time.sleep(0.6); "
-                                        f"pathlib.Path({str(startup_marker)!r}).write_text('alive\\n')"
-                                    ),
-                                ],
-                                cwd=runner.HERE,
-                                env=runner._subprocess_env(),
-                                timeout=5,
-                                merge_stderr=True,
-                            )
+                        yield
                     finally:
-                        sys.settrace(None)
+                        sys.settrace(prev_trace)
+
+                with runner._install_signal_handlers(), _with_trace(startup_trace):
+                    with self.assertRaises(runner.RunnerInterruptedError):
+                        runner._run_command_with_process_group(
+                            [
+                                sys.executable,
+                                "-c",
+                                (
+                                    "import pathlib, time; time.sleep(0.6); "
+                                    f"pathlib.Path({str(startup_marker)!r}).write_text('alive\\n')"
+                                ),
+                            ],
+                            cwd=runner.HERE,
+                            env=runner._subprocess_env(),
+                            timeout=5,
+                            merge_stderr=True,
+                        )
                 self.assertEqual(len(launched), 1)
                 self.assertIsNotNone(launched[0].poll())
                 self.assertEqual(len(runner._ACTIVE_PROCS), 0)
@@ -832,8 +882,11 @@ class EvidenceControls(unittest.TestCase):
                 )
 
                 # Nested cancellation signal regression: SIGINT delivered inside the
-                # SIGTERM handler must never deadlock (signal handlers take no locks).
+                # SIGTERM handler must never deadlock and must restore any outer tracer.
                 nested_fired = {"done": False}
+
+                def outer_sentinel_trace(frame, event, _arg):
+                    return outer_sentinel_trace
 
                 def nested_trace(frame, event, _arg):
                     if (
@@ -845,13 +898,11 @@ class EvidenceControls(unittest.TestCase):
                         signal.raise_signal(signal.SIGINT)
                     return nested_trace
 
-                with runner._install_signal_handlers():
-                    sys.settrace(nested_trace)
-                    try:
+                with _with_trace(outer_sentinel_trace):
+                    with runner._install_signal_handlers(), _with_trace(nested_trace):
                         with self.assertRaises((KeyboardInterrupt, runner.RunnerInterruptedError)):
                             signal.raise_signal(signal.SIGTERM)
-                    finally:
-                        sys.settrace(None)
+                    self.assertIs(sys.gettrace(), outer_sentinel_trace)
                 self.assertTrue(nested_fired["done"])
 
                 # Interrupted report publication regression: SIGINT during a locked
@@ -930,6 +981,73 @@ class EvidenceControls(unittest.TestCase):
                 self.assertEqual(rc_wait_int, 128 + int(signal.SIGINT))
                 self.assertEqual(unlocked_writes, [])
 
+                # SIGTERM during publication-lock release after successful commit must
+                # keep exit code, console status, and published JSON consistent (MAJOR 2).
+                @contextmanager
+                def sigterm_on_unlock(_td, *, on_release_error=None):
+                    yield None
+                    signal.raise_signal(signal.SIGTERM)
+
+                unlock_stdout = io.StringIO()
+                with patch.object(runner, "_publication_lock", sigterm_on_unlock), patch.object(
+                    runner, "_target_lock"
+                ), patch.object(
+                    runner,
+                    "_load_locked_contract",
+                    return_value=(contract_pub, {"a": "1", runner_key: runner_sha}),
+                ), patch.object(
+                    runner,
+                    "compute_evidence_sha256",
+                    return_value={"a": "1", runner_key: runner_sha},
+                ), patch.object(runner, "check_cargo_lock"), patch.object(
+                    runner, "_run_command_with_process_group", return_value=good_ver_pub
+                ), patch.object(
+                    runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+                ), redirect_stdout(unlock_stdout):
+                    rc_unlock_term = runner.main(
+                        ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                    )
+                self.assertEqual(rc_unlock_term, 0)
+                self.assertIn("PASSED:", unlock_stdout.getvalue())
+                self.assertEqual(json.loads(pub_out.read_text())["status"], "passed")
+
+                # Abnormal leader exit (non-zero) with a pipe-detached descendant must
+                # still terminate the descendant before returning and deregistering (MAJOR 3).
+                early_ready = Path(tmp) / "early_ready.marker"
+                early_survived = Path(tmp) / "early_survived.marker"
+                early_worker = (
+                    "import pathlib, signal, time; "
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    f"pathlib.Path({str(early_ready)!r}).write_text('ready\\n'); "
+                    "time.sleep(0.8); "
+                    f"pathlib.Path({str(early_survived)!r}).write_text('survived\\n')"
+                )
+                early_wrapper = (
+                    "import pathlib, subprocess, sys, time\n"
+                    f"subprocess.Popen([sys.executable, '-c', {early_worker!r}], "
+                    "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                    "deadline = time.monotonic() + 3.0\n"
+                    f"p = pathlib.Path({str(early_ready)!r})\n"
+                    "while not p.exists() and time.monotonic() < deadline:\n"
+                    "    time.sleep(0.01)\n"
+                    "sys.exit(1)\n"
+                )
+                early_res = runner._run_command_with_process_group(
+                    [sys.executable, "-c", early_wrapper],
+                    cwd=runner.HERE,
+                    env=runner._subprocess_env(),
+                    timeout=5,
+                    merge_stderr=True,
+                )
+                self.assertEqual(early_res.returncode, 1)
+                self.assertTrue(early_ready.exists())
+                self.assertEqual(len(runner._ACTIVE_PROCS), 0)
+                time.sleep(1.0)
+                self.assertFalse(
+                    early_survived.exists(),
+                    "pipe-detached descendant survived abnormal leader exit",
+                )
+
                 # Exception-handler entry interruption regressions (MAJOR 1):
                 # SIGINT arriving right at `except subprocess.TimeoutExpired:` OR
                 # right at `except BaseException:` (after SIGTERM) must STILL kill &
@@ -971,26 +1089,22 @@ class EvidenceControls(unittest.TestCase):
                                     signal.raise_signal(signal.SIGINT)
                             return win_trace
 
-                        with runner._install_signal_handlers():
-                            sys.settrace(win_trace)
-                            try:
-                                with self.assertRaises(KeyboardInterrupt):
-                                    runner._run_command_with_process_group(
-                                        [
-                                            sys.executable,
-                                            "-c",
-                                            (
-                                                "import pathlib, time; time.sleep(0.6); "
-                                                f"pathlib.Path({str(win_marker)!r}).write_text('alive\\n')"
-                                            ),
-                                        ],
-                                        cwd=runner.HERE,
-                                        env=runner._subprocess_env(),
-                                        timeout=0.12 if window_kind == "timeout_entry" else 5,
-                                        merge_stderr=True,
-                                    )
-                            finally:
-                                sys.settrace(None)
+                        with runner._install_signal_handlers(), _with_trace(win_trace):
+                            with self.assertRaises(KeyboardInterrupt):
+                                runner._run_command_with_process_group(
+                                    [
+                                        sys.executable,
+                                        "-c",
+                                        (
+                                            "import pathlib, time; time.sleep(0.6); "
+                                            f"pathlib.Path({str(win_marker)!r}).write_text('alive\\n')"
+                                        ),
+                                    ],
+                                    cwd=runner.HERE,
+                                    env=runner._subprocess_env(),
+                                    timeout=0.12 if window_kind == "timeout_entry" else 5,
+                                    merge_stderr=True,
+                                )
                         self.assertTrue(win_state["injected"])
                         self.assertEqual(len(win_launched), 1)
                         self.assertIsNotNone(win_launched[0].poll())
@@ -1039,14 +1153,10 @@ class EvidenceControls(unittest.TestCase):
                     runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
                 ), patch.object(
                     runner, "_write_json_atomic", side_effect=late_write
-                ):
-                    sys.settrace(late_trace)
-                    try:
-                        rc_late = runner.main(
-                            ["--target-dir", str(pub_target), "--output", str(pub_out)]
-                        )
-                    finally:
-                        sys.settrace(None)
+                ), _with_trace(late_trace):
+                    rc_late = runner.main(
+                        ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                    )
                 self.assertTrue(late_fired["done"])
                 self.assertEqual(rc_late, 128 + int(signal.SIGTERM))
                 self.assertEqual(late_events, [("passed", True), ("failed", True)])
@@ -1068,19 +1178,15 @@ class EvidenceControls(unittest.TestCase):
                         signal.raise_signal(signal.SIGTERM)
                     return fail_start_trace
 
-                with runner._install_signal_handlers():
-                    sys.settrace(fail_start_trace)
-                    try:
-                        with self.assertRaises(runner.RunnerInterruptedError):
-                            runner._run_command_with_process_group(
-                                [str(Path(tmp) / "no_such_binary_kani")],
-                                cwd=runner.HERE,
-                                env=runner._subprocess_env(),
-                                timeout=5,
-                                merge_stderr=True,
-                            )
-                    finally:
-                        sys.settrace(None)
+                with runner._install_signal_handlers(), _with_trace(fail_start_trace):
+                    with self.assertRaises(runner.RunnerInterruptedError):
+                        runner._run_command_with_process_group(
+                            [str(Path(tmp) / "no_such_binary_kani")],
+                            cwd=runner.HERE,
+                            env=runner._subprocess_env(),
+                            timeout=5,
+                            merge_stderr=True,
+                        )
                 self.assertTrue(fail_start_fired["done"])
 
         # Real Cargo lockfile validation on a temporary crate without Cargo.lock must fail
@@ -1959,12 +2065,12 @@ class EvidenceControls(unittest.TestCase):
 
         # Log-write failure after a completed mutation subprocess must preserve exit_code,
         # harness_executed, and complete while still failing closed.
-        real_write_text = Path.write_text
+        real_write_atomic = runner._write_text_atomic
 
-        def fail_mutation_log_write(self_path, text, *w_args, **w_kwargs):
-            if self_path.name == "output.log" and "mutation-" in str(self_path.parent):
+        def fail_mutation_log_write(self_path, text):
+            if self_path.name == runner.OUTPUT_LOG_FILENAME and "mutation-" in str(self_path.parent):
                 raise OSError("disk full")
-            return real_write_text(self_path, text, *w_args, **w_kwargs)
+            return real_write_atomic(self_path, text)
 
         def fake_subproc_for_log_err(cmd, env=None, **_kwargs):
             if env and "KANI_MUTATION_FILE" in env:
@@ -1976,7 +2082,7 @@ class EvidenceControls(unittest.TestCase):
             log_args.target_dir = Path(tmp)
             with patch.object(
                 runner, "_run_command_with_process_group", side_effect=fake_subproc_for_log_err
-            ), patch.object(Path, "write_text", fail_mutation_log_write):
+            ), patch.object(runner, "_write_text_atomic", fail_mutation_log_write):
                 ok_log, log_payload = runner.mutate(contract, log_args)
         self.assertFalse(ok_log)
         self.assertEqual(log_payload["executed_mutations"], 1)
@@ -2898,6 +3004,43 @@ class EvidenceControls(unittest.TestCase):
                 )
                 contract = {"rules": {"cap": {"declared_rule": []}}}
                 self.assertEqual(runner.undeclared(contract, src_root=src), expected_drift)
+
+        # Standalone proof fn sharing a name with a proof-bearing module must NOT be
+        # silently masked by `plain | split`, and declaration shape must match rules.json.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            (src / "ebpf").mkdir()
+            (src / "ebpf/proofs.rs").write_text(
+                "mod loads_stay_inside_the_object {\n"
+                "    #[kani::proof]\n"
+                "    fn a() {}\n"
+                "}\n"
+                "#[kani::proof]\n"
+                "fn loads_stay_inside_the_object() {}\n"
+            )
+            collide_contract = {
+                "rules": {"ebpf": {"loads_stay_inside_the_object": ["a"]}}
+            }
+            collide_drift = runner.undeclared(collide_contract, src_root=src)
+            self.assertIn(
+                "ebpf::<colliding_proof_and_module:loads_stay_inside_the_object>",
+                collide_drift,
+            )
+            self.assertIn("ebpf::loads_stay_inside_the_object", collide_drift)
+
+            # Shape mismatch: standalone proof fn declared as split rule (non-empty case list),
+            # or proof module declared as standalone rule (empty case list).
+            (src / "ebpf/proofs.rs").write_text(
+                "#[kani::proof]\nfn solo_fn() {}\n"
+                "mod split_mod { #[kani::proof] fn case1() {} }\n"
+            )
+            shape_contract = {
+                "rules": {"ebpf": {"solo_fn": ["case1"], "split_mod": []}}
+            }
+            self.assertEqual(
+                runner.undeclared(shape_contract, src_root=src),
+                {"ebpf::solo_fn", "ebpf::split_mod"},
+            )
 
     def test_evidence_manifest_strict_json_and_version_parsing(self):
         hashes = runner.compute_evidence_sha256()
