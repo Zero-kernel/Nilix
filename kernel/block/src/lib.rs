@@ -1833,23 +1833,11 @@ pub fn set_device_scheduler(name: &str, sched_str: &str) -> Result<BlockSchedule
     if kind != BlockSchedulerKind::None {
         return Err(BlockError::NotSupported);
     }
+    // An absent policy already means `none`. Preserve any independent queue tunables.
     let mut policies = BLOCK_QUEUE_POLICIES.lock();
     if let Some(p) = policies.iter_mut().find(|p| p.name == name) {
         p.scheduler = kind;
-        return Ok(kind);
     }
-    let mut owned = String::new();
-    owned
-        .try_reserve_exact(name.len())
-        .map_err(|_| BlockError::NoMem)?;
-    owned.push_str(name);
-    policies.try_reserve(1).map_err(|_| BlockError::NoMem)?;
-    policies.push(DeviceQueuePolicy {
-        name: owned,
-        scheduler: kind,
-        config: mq_deadline::MqDeadlineConfig::default(),
-        nr_requests: 128,
-    });
     Ok(kind)
 }
 
@@ -2563,6 +2551,64 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn scheduler_none_preserves_sparse_queue_policies() {
+        let device: Arc<dyn BlockDevice> = Arc::new(RollbackTestDevice {
+            rollbacks: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::new(AtomicUsize::new(0)),
+            fail_rollback: false,
+        });
+        let name = device.name();
+        let assert_defaults = || {
+            assert!(!BLOCK_QUEUE_POLICIES.lock().iter().any(|p| p.name == name));
+            assert_eq!(get_device_scheduler_sysfs(name), "[none]\n");
+            assert_eq!(get_device_nr_requests(name), 128);
+            assert_eq!(get_device_mq_deadline_config(name), Default::default());
+        };
+
+        assert_eq!(set_device_scheduler(name, "bad"), Err(BlockError::NotFound));
+        BLOCK_REGISTRY.register(Arc::clone(&device)).unwrap();
+        assert_eq!(set_device_scheduler(name, "bad"), Err(BlockError::Invalid));
+        assert_eq!(
+            set_device_scheduler(name, "mq-deadline"),
+            Err(BlockError::NotSupported)
+        );
+        assert_defaults();
+        for input in ["none", " none\n"] {
+            assert_eq!(
+                set_device_scheduler(name, input),
+                Ok(BlockSchedulerKind::None)
+            );
+            assert_defaults();
+        }
+
+        // A policy with independent tunables must survive a scheduler reset.
+        let config = mq_deadline::MqDeadlineConfig {
+            fifo_batch: 8,
+            ..Default::default()
+        };
+        BLOCK_QUEUE_POLICIES.lock().push(DeviceQueuePolicy {
+            name: String::from(name),
+            scheduler: BlockSchedulerKind::MqDeadline,
+            config,
+            nr_requests: 64,
+        });
+        assert_eq!(
+            set_device_scheduler(name, "none"),
+            Ok(BlockSchedulerKind::None)
+        );
+        assert_eq!(get_device_scheduler_sysfs(name), "[none]\n");
+        assert_eq!(get_device_nr_requests(name), 64);
+        assert_eq!(get_device_mq_deadline_config(name), config);
+
+        unregister_device(name).unwrap();
+        assert_eq!(
+            set_device_scheduler(name, "none"),
+            Err(BlockError::NotFound)
+        );
+        assert_defaults();
     }
 
     #[test]
