@@ -1,4 +1,5 @@
 """Fail-closed checks for hosted libtest inventory and regression policy."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -190,7 +191,7 @@ class InventoryTests(unittest.TestCase):
             logs.mkdir()
             with patch.object(inventory, 'collect_suite',
                               return_value=record(['old_a'])) as collect:
-                observed = inventory.baseline(root, target, logs, 'release', base)
+                observed, digest = inventory.baseline(root, target, logs, 'release', base)
             args = collect.call_args.args
             self.assertEqual(args[-2][-1], 'old_')
             self.assertFalse(args[-1])  # never execute the baseline.
@@ -200,7 +201,9 @@ class InventoryTests(unittest.TestCase):
             self.assertNotIn(root.resolve(), args[0].resolve().parents)
             self.assertEqual(observed['revision'], base)
             self.assertEqual(observed['profile'], 'release')
-            self.assertEqual(json.loads((logs / 'hosted-baseline.json').read_text()), observed)
+            raw = (logs / 'hosted-baseline.json').read_bytes()
+            self.assertEqual(json.loads(raw.decode('utf-8')), observed)
+            self.assertEqual(digest, hashlib.sha256(raw).hexdigest())
 
     def test_declared_executed_and_reported_suite_sets_must_match(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -277,8 +280,13 @@ class InventoryTests(unittest.TestCase):
             production = Path(__file__).resolve().parents[1] / 'tools'
             shell = (production / gate.name).read_text()
             header, _ = shell.split('\nrun_suite audit ', 1)
+            header = header.replace(
+                '\ninventory baseline\n',
+                '\nexport PATH="$FIXTURE_BIN:$PATH"\ninventory baseline\n',
+                1,
+            )
             _, footer = shell.rsplit('\ninventory finish\n', 1)
-            gate.write_text(header + '\nexport PATH="$FIXTURE_BIN:$PATH"\nrun_suite fixture --manifest-path Cargo.toml --lib --locked\n'
+            gate.write_text(header + '\nrun_suite fixture --manifest-path Cargo.toml --lib --locked\n'
                             'run_check fixture-check --manifest-path Cargo.toml --tests --locked\n'
                             'inventory finish\n' + footer)
             shutil.copyfile(production / 'hosted_test_inventory.py',
@@ -380,9 +388,12 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(inventory.InventoryError):
                 inventory.verify_baseline_status(logs, 'debug', ref)
             status_file = logs / inventory.BASELINE_STATUS
-            valid = dict(status='complete', profile='debug', requested_ref=ref, revision=ref)
+            valid = dict(status='complete', profile='debug', requested_ref=ref, revision=ref,
+                         baseline_sha256='0' * 64)
             for invalid in (dict(valid, status='failed'), dict(valid, status='not_requested'),
-                            dict(valid, profile='release'), dict(valid, requested_ref='b' * 40)):
+                            dict(valid, profile='release'), dict(valid, requested_ref='b' * 40),
+                            dict(valid, baseline_sha256='not-a-digest'),
+                            {k: v for k, v in valid.items() if k != 'baseline_sha256'}):
                 status_file.write_text(json.dumps(invalid))
                 with self.assertRaises(inventory.InventoryError):
                     inventory.verify_baseline_status(logs, 'debug', ref)
@@ -441,6 +452,8 @@ class InventoryTests(unittest.TestCase):
             ('missing total', '', manifest),
             ('duplicate total', stdout + 'cargo:rustc-env=NILIX_TEST_TOTAL=2\n', manifest),
             ('duplicate modern cargo:: total', stdout + 'cargo::rustc-env=NILIX_TEST_TOTAL=2\n', manifest),
+            ('fullwidth digit total', 'cargo:rustc-env=NILIX_TEST_TOTAL=1\uff12\n', manifest),
+            ('fullwidth digit manifest count', stdout, manifest.replace('= 2;', '= 1\uff12;')),
             ('zero total', 'cargo:rustc-env=NILIX_TEST_TOTAL=0\n',
              manifest.replace('= 2;', '= 0;')),
             ('count mismatch', 'cargo:rustc-env=NILIX_TEST_TOTAL=3\n', manifest),
@@ -448,9 +461,11 @@ class InventoryTests(unittest.TestCase):
             ('duplicate name', stdout, manifest.replace('"alpha_test"', '"beta_test"')),
             ('empty name', stdout, manifest.replace('"alpha_test"', '""')),
             ('control char name', stdout, manifest.replace('"alpha_test"', r'"alpha\ntest"')),
+            ('c1 control char name', stdout, manifest.replace('"alpha_test"', r'"a\u{85}b"')),
             ('nul escape name', stdout, manifest.replace('"alpha_test"', r'"alpha\0test"')),
             ('json-only unicode escape rejected', stdout, manifest.replace('"alpha_test"', r'"a\u0062"')),
             ('surrogate escape rejected', stdout, manifest.replace('"alpha_test"', r'"a\u{d800}"')),
+            ('unicode line separator in manifest', stdout, manifest.replace('\n', '\u2028')),
             ('unterminated array', stdout, manifest.replace('];\n', '')),
             ('malformed entry', stdout, manifest.replace('"alpha_test",', '"alpha_test"')),
             ('missing manifest count', stdout,
@@ -459,6 +474,8 @@ class InventoryTests(unittest.TestCase):
              '/*\n' + manifest + '*/\n' + manifest),
             ('duplicate declaration after count', stdout,
              manifest + 'pub const DISCOVERED_RUNTIME_TEST_COUNT: usize = 2;\n'),
+            ('alternate-formatted trailing names declaration', stdout,
+             manifest + 'const DISCOVERED_RUNTIME_TEST_NAMES: &\'_ [&\'_ str] = &["new"];\n'),
         ]
         for label, bad_stdout, bad_manifest in bad_cases:
             with self.subTest(case=label), self.assertRaises(inventory.InventoryError):
@@ -519,6 +536,18 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(inventory.InventoryError):
             inventory.compare(
                 colliding_base, colliding_cand,
+                {'kernel-coverage::runtime::beta_test': 'cannot retire both'})
+        # Inconsistent baseline `selected` (not a subset of `all`) fails closed too.
+        malformed_sel_base = {
+            'kernel-coverage': {
+                'all': ['enforce_p0'],
+                'selected': ['enforce_p0', 'runtime::beta_test'],
+                'runtime_tests': ['alpha_test', 'beta_test'],
+            }
+        }
+        with self.assertRaises(inventory.InventoryError):
+            inventory.compare(
+                malformed_sel_base, colliding_cand,
                 {'kernel-coverage::runtime::beta_test': 'cannot retire both'})
         # Explicit retirement key allows an intentional RuntimeTest retirement.
         removed = {'kernel-coverage': {**record(['enforce_p0']), 'runtime_tests': ['alpha_test']}}
@@ -640,10 +669,14 @@ class InventoryTests(unittest.TestCase):
             production = Path(__file__).resolve().parents[1] / 'tools'
             shell = (production / gate.name).read_text()
             header, _ = shell.split('\nrun_suite audit ', 1)
+            header = header.replace(
+                '\ninventory baseline\n',
+                '\nexport PATH="$FIXTURE_BIN:$PATH"\ninventory baseline\n',
+                1,
+            )
             _, footer = shell.rsplit('\ninventory finish\n', 1)
             gate.write_text(
-                header + '\nexport PATH="$FIXTURE_BIN:$PATH"\n'
-                'run_standalone_rust_suite kernel-coverage kernel tests/test_coverage.rs\n'
+                header + '\nrun_standalone_rust_suite kernel-coverage kernel tests/test_coverage.rs\n'
                 'inventory finish\n' + footer
             )
             shutil.copyfile(production / 'hosted_test_inventory.py',
@@ -795,16 +828,13 @@ class InventoryTests(unittest.TestCase):
                     self.assertNotEqual(res_rep.returncode, 0)
                     self.assertIn('kernel-coverage::runtime::beta_test', res_rep.stderr)
 
-                    # 4. Deleting baseline runtime_tests field from hosted-baseline.json fails finish closed.
-                    corrupted = json.loads((logs_rep / 'hosted-baseline.json').read_text())
-                    del corrupted['suites']['kernel-coverage']['runtime_tests']
-                    (logs_rep / 'hosted-baseline.json').write_text(json.dumps(corrupted))
+                    # 4. Tampered baseline evidence (missing runtime_tests, truncated runtime_tests,
+                    #    or deleted entire kernel-coverage suite) fails finish closed (even if status
+                    #    digest is forged for missing field/suite).
+                    original_base_bytes = (logs_rep / 'hosted-baseline.json').read_bytes()
+                    original_status_bytes = (logs_rep / inventory.BASELINE_STATUS).read_bytes()
                     state_dir = top / f'state-corrupt-{profile}'
                     state_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(
-                        logs_rep / 'hosted-inventory.json',
-                        logs_rep / 'hosted-inventory.prev.json',
-                    )
                     (state_dir / 'kernel-coverage.inventory.json').write_text(json.dumps({
                         **record(['test_coverage_tests::enforce_minimum_p0_coverage']),
                         'passed': ['test_coverage_tests::enforce_minimum_p0_coverage'],
@@ -812,15 +842,53 @@ class InventoryTests(unittest.TestCase):
                         'kind': 'run_standalone_rust_suite',
                         'args': ['kernel', 'tests/test_coverage.rs'],
                     }))
-                    res_corrupt = subprocess.run(
+                    # 4a. Truncating hosted-baseline.json without updating status digest fails on digest mismatch.
+                    truncated = json.loads(original_base_bytes.decode('utf-8'))
+                    truncated['suites']['kernel-coverage']['runtime_tests'] = ['alpha_test']
+                    (logs_rep / 'hosted-baseline.json').write_text(json.dumps(truncated))
+                    res_trunc = subprocess.run(
                         [sys.executable, str(gate.parent / 'hosted_test_inventory.py'), 'finish',
                          '--root', str(root), '--target', str(top / f'target-rep-{profile}'),
                          '--logs', str(logs_rep), '--state', str(state_dir),
                          '--profile', profile],
                         cwd=root, env=env_rep, capture_output=True, text=True,
                     )
-                    self.assertNotEqual(res_corrupt.returncode, 0)
-                    self.assertIn('baseline missing runtime_tests inventory', res_corrupt.stderr)
+                    self.assertNotEqual(res_trunc.returncode, 0)
+                    self.assertIn('baseline inventory digest mismatch', res_trunc.stderr)
+                    # 4b. Even with a re-signed status digest, omitting runtime_tests fails closed.
+                    missing_field = json.loads(original_base_bytes.decode('utf-8'))
+                    del missing_field['suites']['kernel-coverage']['runtime_tests']
+                    mf_bytes = json.dumps(missing_field).encode('utf-8')
+                    (logs_rep / 'hosted-baseline.json').write_bytes(mf_bytes)
+                    mf_status = json.loads(original_status_bytes.decode('utf-8'))
+                    mf_status['baseline_sha256'] = hashlib.sha256(mf_bytes).hexdigest()
+                    (logs_rep / inventory.BASELINE_STATUS).write_text(json.dumps(mf_status))
+                    res_mf = subprocess.run(
+                        [sys.executable, str(gate.parent / 'hosted_test_inventory.py'), 'finish',
+                         '--root', str(root), '--target', str(top / f'target-rep-{profile}'),
+                         '--logs', str(logs_rep), '--state', str(state_dir),
+                         '--profile', profile],
+                        cwd=root, env=env_rep, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(res_mf.returncode, 0)
+                    self.assertIn('baseline missing runtime_tests inventory', res_mf.stderr)
+                    # 4c. Even with a re-signed status digest, deleting the entire suite fails closed.
+                    deleted_suite = json.loads(original_base_bytes.decode('utf-8'))
+                    del deleted_suite['suites']['kernel-coverage']
+                    ds_bytes = json.dumps(deleted_suite).encode('utf-8')
+                    (logs_rep / 'hosted-baseline.json').write_bytes(ds_bytes)
+                    ds_status = json.loads(original_status_bytes.decode('utf-8'))
+                    ds_status['baseline_sha256'] = hashlib.sha256(ds_bytes).hexdigest()
+                    (logs_rep / inventory.BASELINE_STATUS).write_text(json.dumps(ds_status))
+                    res_ds = subprocess.run(
+                        [sys.executable, str(gate.parent / 'hosted_test_inventory.py'), 'finish',
+                         '--root', str(root), '--target', str(top / f'target-rep-{profile}'),
+                         '--logs', str(logs_rep), '--state', str(state_dir),
+                         '--profile', profile],
+                        cwd=root, env=env_rep, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(res_ds.returncode, 0)
+                    self.assertIn('baseline suite set differs from baseline declarations', res_ds.stderr)
                 finally:
                     git('checkout', '-q', added_sha)
 
