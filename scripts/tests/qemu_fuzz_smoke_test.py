@@ -28,6 +28,7 @@ from scripts.gates.qemu.qemu_fuzz_smoke import (
     RESULT_HEADER_SIZE,
     RESULT_MAGIC,
     RESULT_TAG_SIZE,
+    _decode_program_payload,
     build_adapter_env,
     check_guest_evidence,
     parse_args,
@@ -342,6 +343,15 @@ class GuestEvidenceTests(unittest.TestCase):
         finally:
             (run0 / "syz-result.host.bin").write_bytes(orig_r0_bin)
 
+        # Direct V2 payload decoder boundary checks: capacity 4096 passes, 4097 fails on header bound.
+        max_ok_prog = {"syscalls": [{"number": 63, "args": [{"Output": {"capacity": 4096}}]}]}
+        max_ok_bytes, _ = _build_program_bin(f"{1:016x}", f"{'a' * 31}1", max_ok_prog, self.auth_keys[1])
+        self.assertEqual(_decode_program_payload(max_ok_bytes, 1, Path("ok.bin")), max_ok_prog)
+        over_cap_prog = {"syscalls": [{"number": 63, "args": [{"Output": {"capacity": 4097}}]}]}
+        over_cap_bytes, _ = _build_program_bin(f"{1:016x}", f"{'a' * 31}1", over_cap_prog, self.auth_keys[1])
+        with self.assertRaisesRegex(RuntimeError, "non-canonical argument header"):
+            _decode_program_payload(over_cap_bytes, 1, Path("over.bin"))
+
         # Header-only program binary (missing syscall records), wrong syscall arguments,
         # and trailing payload bytes must all fail even when digest & result HMAC match.
         orig_r1_prog = (run1 / "syz-program.host.bin").read_bytes()
@@ -351,11 +361,11 @@ class GuestEvidenceTests(unittest.TestCase):
         try:
             wrong_uname = {"syscalls": [{"number": 63, "args": [{"Output": {"capacity": 391}}]}]}
             oversized_cap = {"syscalls": [{"number": 63, "args": [{"Output": {"capacity": 4097}}]}]}
-            for bad_case, bad_prog_bytes, bad_prog_id in (
-                ("header_only_no_records", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", EXPECTED_PROGRAMS["uname"], self.auth_keys[1], include_payload=False)),
-                ("wrong_syscall_arg", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", wrong_uname, self.auth_keys[1])),
-                ("oversized_buffer_capacity_4097", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", oversized_cap, self.auth_keys[1])),
-                ("trailing_payload_bytes", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", EXPECTED_PROGRAMS["uname"], self.auth_keys[1], trailing_bytes=b"\x00" * 8)),
+            for bad_case, expected_re, bad_prog_bytes, bad_prog_id in (
+                ("header_only_no_records", "truncated syscall record header", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", EXPECTED_PROGRAMS["uname"], self.auth_keys[1], include_payload=False)),
+                ("wrong_syscall_arg", "program binary syscall payload mismatch", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", wrong_uname, self.auth_keys[1])),
+                ("oversized_buffer_capacity_4097", "non-canonical argument header", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", oversized_cap, self.auth_keys[1])),
+                ("trailing_payload_bytes", "trailing bytes after syscall records", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", EXPECTED_PROGRAMS["uname"], self.auth_keys[1], trailing_bytes=b"\x00" * 8)),
             ):
                 with self.subTest(bad_program_bin=bad_case):
                     res_bytes, tag_hex = _build_result_bin(
@@ -372,7 +382,7 @@ class GuestEvidenceTests(unittest.TestCase):
                         f"NILIX_SYZ_V2_PASS {identity} slots=1 tag={tag_hex}\n"
                         "CI-EXIT pid=1 code=0 stage=teardown-complete\n"
                     )
-                    with self.assertRaises(RuntimeError):
+                    with self.assertRaisesRegex(RuntimeError, expected_re):
                         check_guest_evidence(self.root, self.output)
         finally:
             (run1 / "syz-program.host.bin").write_bytes(orig_r1_prog)

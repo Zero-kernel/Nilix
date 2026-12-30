@@ -578,20 +578,44 @@ def _validate_parser_target(code_text, target_name):
 
 
 def _validate_guest_target(code_text, target_name):
-    """Enforce whole-file callback structure and input flow for guest-e2e targets."""
+    """Enforce whole-file callback structure, imports, failure handling, and input flow for guest-e2e targets."""
     if target_name != "fuzz_syscall_qemu":
         raise ValueError(f"unregistered guest-e2e target: {target_name}")
     prefix, param_name, norm_type, body, after_ft = _extract_unconditional_fuzz_target(
         code_text, target_name
     )
-    if not re.search(r"\buse\s+nilix_fuzz\s*::\s*qemu_executor\b", prefix):
-        raise ValueError(f"guest-e2e target {target_name} must import nilix_fuzz::qemu_executor")
-    if not re.search(r"\bstatic\s+EXECUTOR\s*:\s*OnceLock\s*<\s*QemuExecutor\s*>", prefix):
-        raise ValueError(f"guest-e2e target {target_name} missing OnceLock<QemuExecutor> static")
+    # Validate complete prefix: #![no_main], exact imports (including production parse_fuzzer_input),
+    # and static EXECUTOR: OnceLock<QemuExecutor> = OnceLock::new(); with NO extra items.
+    m_prefix = re.fullmatch(
+        r"#\s*!\s*\[\s*no_main\s*\]\s*"
+        r"use\s+libfuzzer_sys\s*::\s*fuzz_target\s*;\s*"
+        r"use\s+nilix_fuzz\s*::\s*qemu_executor\s*::\s*\{([^}]+)\}\s*;\s*"
+        r"use\s+std\s*::\s*sync\s*::\s*OnceLock\s*;\s*"
+        r"static\s+EXECUTOR\s*:\s*OnceLock\s*<\s*QemuExecutor\s*>\s*=\s*OnceLock\s*::\s*new\s*\(\s*\)\s*;",
+        prefix,
+        re.S,
+    )
+    if not m_prefix:
+        raise ValueError(f"{target_name} prefix items drifted from strict whole-file contract")
+    imported = [item.strip() for item in m_prefix.group(1).split(",") if item.strip()]
+    expected_imports = {"configured_executor", "parse_fuzzer_input", "ExecutionResult", "QemuExecutor"}
+    if set(imported) != expected_imports or len(imported) != len(expected_imports):
+        raise ValueError(
+            f"{target_name} must import exact qemu_executor symbols {sorted(expected_imports)}, got {imported!r}"
+        )
     if norm_type != "&[u8]":
         raise ValueError(f"{target_name} requires callback input type '&[u8]', got {norm_type!r}")
-    if after_ft and not re.match(r"^fn\s+fail_boot\s*\(", after_ft):
-        raise ValueError(f"{target_name} has unexpected trailing items after fuzz_target!")
+    # Validate complete trailing helper: ONLY `fn fail_boot(...) -> ! { ... }` with no extra items after it.
+    m_fail = re.match(r"^fn\s+fail_boot\s*\(\s*[A-Za-z_]\w*\s*:\s*&\s*str\s*\)\s*->\s*!\s*\{", after_ft)
+    if not m_fail:
+        raise ValueError(f"{target_name} must define only `fn fail_boot(reason: &str) -> !` after fuzz_target!")
+    fail_end = _scan_balanced(after_ft, m_fail.end() - 1)
+    if fail_end is None or after_ft[fail_end:].strip():
+        raise ValueError(f"{target_name} has unexpected trailing items after fail_boot")
+    fail_body = _normalize_ws(after_ft[m_fail.end():fail_end - 1])
+    if "nix::libc::_exit(2)" not in fail_body:
+        raise ValueError(f"{target_name} fail_boot must terminate via nix::libc::_exit(2)")
+
     stmts = _split_top_level_statements(body)
     if len(stmts) != 3:
         raise ValueError(
@@ -621,14 +645,34 @@ def _validate_guest_target(code_text, target_name):
             f"{target_name} statement 1 must decode {param_name!r} via `let Ok(program) = parse_fuzzer_input({param_name}) else {{ return; }};`"
         )
     prog_var = m_parse.group(1)
-    # Statement 2: unconditionally invoke executor.execute(&program)
-    if not re.match(
+    # Statement 2: match executor.execute(&program) and fail on Crash, BootFailure, Timeout, Hang, and Err.
+    m_match = re.match(
         rf"match\s+{re.escape(exec_var)}\s*\.\s*execute\s*\(\s*&\s*{re.escape(prog_var)}\s*\)\s*\{{",
         stmts[2],
-    ):
+    )
+    if not m_match:
         raise ValueError(
             f"{target_name} statement 2 must match `{exec_var}.execute(&{prog_var})`"
         )
+    match_end = _scan_balanced(stmts[2], m_match.end() - 1)
+    if match_end != len(stmts[2]):
+        raise ValueError(f"{target_name} statement 2 has trailing tokens after match block")
+    match_body = _normalize_ws(stmts[2][m_match.end():match_end - 1])
+    if re.search(r"(?:^|[,}])_=>", match_body):
+        raise ValueError(f"{target_name} match must handle every ExecutionResult variant explicitly without wildcard `_ =>`")
+    required_arm_patterns = (
+        r"Ok\(ExecutionResult::Success\([^)]*\)\)=>\{\}",
+        r"Ok\(ExecutionResult::Crash\([^)]*\)\)=>\{[^}]*panic!\([^}]*\}",
+        r"Ok\(ExecutionResult::BootFailure\([^)]*\)\)=>\{[^}]*fail_boot\([^}]*\}",
+        r"Ok\(ExecutionResult::Timeout\)=>fail_boot\([^)]*\),",
+        r"Ok\(ExecutionResult::Hang\)=>panic!\([^)]*\),",
+        r"Err\([^)]*\)=>panic!\([^)]*\),?",
+    )
+    for arm_pat in required_arm_patterns:
+        if not re.search(arm_pat, match_body):
+            raise ValueError(
+                f"{target_name} match missing required non-discarding execution result arm matching {arm_pat!r}"
+            )
 
 MANDATORY_TARGET_REGRESSIONS = {
     "fuzz_cgroup_ops": {"stateful::tests::cgroup_state_machine"},

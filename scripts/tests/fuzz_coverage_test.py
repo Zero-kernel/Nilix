@@ -333,6 +333,20 @@ class FuzzCoverageTests(unittest.TestCase):
                             1,
                         ),
                     ),
+                    (
+                        "qemu_local_decoder_after_fail_boot",
+                        orig_qemu.replace("parse_fuzzer_input, ", "")
+                        + "\nfn parse_fuzzer_input(_data: &[u8]) -> Result<(), ()> { Err(()) }\n",
+                    ),
+                    (
+                        "qemu_discarded_execution_failures",
+                        orig_qemu[:orig_qemu.index("match executor.execute(&program) {")]
+                        + "match executor.execute(&program) {\n"
+                        + "        Ok(ExecutionResult::Success(_)) => {}\n"
+                        + "        _ => {}\n"
+                        + "    }\n});\n"
+                        + orig_qemu[orig_qemu.index("fn fail_boot"):],
+                    ),
                 ):
                     qemu_path.write_text(bad_qemu)
                     with self.subTest(mode=mode), self.assertRaises(ValueError):
