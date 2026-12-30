@@ -13428,10 +13428,16 @@ mod thread_listing_tests {
 
         let status = |ns, tgid: usize, thread: Option<usize>| {
             let fs = ProcFs::try_new_for_pid_ns(ns).unwrap();
-            let dir = fs.lookup(&fs.root_inode(), &tgid.to_string()).unwrap();
+            let mut buf = [0; 12];
+            let tgid = u32::try_from(tgid).unwrap();
+            let dir = fs
+                .lookup(&fs.root_inode(), format_u32_decimal(tgid, &mut buf))
+                .unwrap();
             let entry = if let Some(thread) = thread {
                 let task = fs.lookup(&dir, "task").unwrap();
-                fs.lookup(&task, &thread.to_string()).unwrap()
+                let thread = u32::try_from(thread).unwrap();
+                fs.lookup(&task, format_u32_decimal(thread, &mut buf))
+                    .unwrap()
             } else {
                 dir
             };
