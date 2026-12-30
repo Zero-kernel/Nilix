@@ -7799,6 +7799,27 @@ fn finish_syscall(
     )
 }
 
+/// Exercise the actual fork and job-control paths from hosted procfs tests
+/// without constructing a CPU syscall frame.
+#[cfg(feature = "host_harness")]
+pub mod hosted_job_control {
+    use crate::process::ProcessArc;
+
+    pub fn inherit(child: &ProcessArc, parent: &ProcessArc) {
+        let parent = parent.lock().thread_group.clone();
+        let child = child.lock().thread_group.clone();
+        child.inherit_job_control(&parent);
+    }
+
+    pub fn setsid() -> super::SyscallResult {
+        super::sys_setsid()
+    }
+
+    pub fn setpgid(pid: i32, pgid: i32) -> super::SyscallResult {
+        super::sys_setpgid(pid, pgid)
+    }
+}
+
 /// Hosted integration-test entrypoint invoking the production `audit_syscall_exit`
 /// dispatch boundary from an isolated integration binary that owns `AUDIT_RING`.
 #[cfg(feature = "host_harness")]

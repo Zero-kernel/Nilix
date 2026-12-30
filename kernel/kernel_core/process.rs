@@ -1,5 +1,6 @@
 use crate::fork::PAGE_REF_COUNT;
 use crate::owner_lock::{OwnerCpuMutex, OwnerCpuRwLock};
+use crate::pid_namespace::PgidNsIdentity;
 use crate::signal::PendingSignals;
 use crate::signal::{SigAction, NSIG};
 use crate::syscall::{SyscallError, VfsStat};
@@ -9944,14 +9945,51 @@ impl Drop for ExecAcctSlot {
     }
 }
 
-/// Per-thread-group preserved namespace-local PGID identities stored out-of-line
-/// in `.bss` indexed by the group's unique `JobSlot(u16)` so `ThreadGroup` stays
-/// within the 168-byte 1x boot `CoreProcess` PCB budget. Leaf lock ordered
-/// strictly before `JOB_BANKS` so `(JobGroup, PgidNsIdentity)` snapshots and
-/// updates remain coherent across concurrent `setpgid`/`setsid`.
-static PGID_NS_GROUP_SLOTS: [Mutex<crate::pid_namespace::PgidNsIdentity>;
-    PROCESS_ARC_CHARGE_SLOTS] =
-    [const { Mutex::new(crate::pid_namespace::PgidNsIdentity::empty()) }; PROCESS_ARC_CHARGE_SLOTS];
+/// Numeric paths are independent of the leaders' PCB and namespace-map
+/// lifetimes. Both paths belong to the same job generation as the global IDs.
+#[derive(Clone)]
+struct JobNamespaceIds {
+    pgid: PgidNsIdentity,
+    sid: PgidNsIdentity,
+}
+
+impl JobNamespaceIds {
+    const EMPTY: Self = Self {
+        pgid: PgidNsIdentity::empty(),
+        sid: PgidNsIdentity::empty(),
+    };
+}
+
+/// One coherent job-control snapshot for a complete procfs status read.
+pub struct JobPidSnapshot {
+    job: JobGroup,
+    ids: JobNamespaceIds,
+}
+
+impl JobPidSnapshot {
+    /// Root uses global job IDs. An ancestor's job can have no name in
+    /// a descendant, even when the task itself is a member there.
+    pub fn ids_in(
+        &self,
+        namespace: Option<&crate::pid_namespace::PidNamespaceArc>,
+    ) -> (ProcessId, ProcessId) {
+        let Some(ns) = namespace.filter(|ns| !ns.is_root()) else {
+            return (self.job.pgid, self.job.sid);
+        };
+        let id = ns.id().raw();
+        (
+            self.ids.pgid.pid_in(id).unwrap_or(0),
+            self.ids.sid.pid_in(id).unwrap_or(0),
+        )
+    }
+}
+
+/// Lock before JOB_BANKS. The unique JobSlot keeps ThreadGroup at its boot
+/// budget. Compared with the former 24-byte PGID, the pair adds at most
+/// 8 bytes per slot (256 KiB total), with no heap allocation at depth 0 or 1.
+const _: () = assert!(core::mem::size_of::<JobNamespaceIds>() <= 32);
+static JOB_NS_GROUP_SLOTS: [Mutex<JobNamespaceIds>; PROCESS_ARC_CHARGE_SLOTS] =
+    [const { Mutex::new(JobNamespaceIds::EMPTY) }; PROCESS_ARC_CHARGE_SLOTS];
 
 #[derive(Debug)]
 struct JobSlot(u16);
@@ -9973,11 +10011,7 @@ impl JobSlot {
             });
             if let Some(slot) = slot {
                 slot.acct().reset(time::current_timestamp_ms());
-                let old_pgid_ns = core::mem::replace(
-                    &mut *slot.pgid_ns().lock(),
-                    crate::pid_namespace::PgidNsIdentity::empty(),
-                );
-                drop(old_pgid_ns);
+                slot.clear_namespace_ids();
                 let fresh = GroupNprocState::default_new();
                 let old = with_nproc_irq_disabled(|| {
                     core::mem::replace(&mut *slot.nproc().lock(), fresh)
@@ -10000,8 +10034,13 @@ impl JobSlot {
     }
 
     #[inline]
-    fn pgid_ns(&self) -> &Mutex<crate::pid_namespace::PgidNsIdentity> {
-        &PGID_NS_GROUP_SLOTS[self.0 as usize]
+    fn namespace_ids(&self) -> &Mutex<JobNamespaceIds> {
+        &JOB_NS_GROUP_SLOTS[self.0 as usize]
+    }
+
+    fn clear_namespace_ids(&self) {
+        let old = core::mem::replace(&mut *self.namespace_ids().lock(), JobNamespaceIds::EMPTY);
+        drop(old);
     }
 
     #[inline]
@@ -10017,11 +10056,7 @@ impl Drop for JobSlot {
     fn drop(&mut self) {
         let index = self.0 as usize;
         ACCT_GROUP_SLOTS[index].reset(0);
-        let old_pgid_ns = core::mem::replace(
-            &mut *PGID_NS_GROUP_SLOTS[index].lock(),
-            crate::pid_namespace::PgidNsIdentity::empty(),
-        );
-        drop(old_pgid_ns);
+        self.clear_namespace_ids();
         let old = with_nproc_irq_disabled(|| {
             core::mem::replace(
                 &mut *NPROC_GROUP_SLOTS[index].lock(),
@@ -10394,12 +10429,7 @@ impl ThreadGroup {
         self.live.store(1, Ordering::Release);
         self.child_events.store(0, Ordering::Release);
         self.child_waiters.store(0, Ordering::Release);
-        let old_pgid_ns = {
-            let mut id = self.job.pgid_ns().lock();
-            self.job.with_job(|job| *job = JobGroup::NONE);
-            core::mem::replace(&mut *id, crate::pid_namespace::PgidNsIdentity::empty())
-        };
-        drop(old_pgid_ns);
+        self.replace_job(JobGroup::NONE, JobNamespaceIds::EMPTY);
         self.has_execed.store(false, Ordering::Release);
         self.reset_perf_exec_revocation();
         self.ctty.store(0, Ordering::Release);
@@ -10926,14 +10956,11 @@ impl ThreadGroup {
     #[inline]
     pub(crate) fn init_job_control(&self, tgid: ProcessId) {
         let old = {
-            let mut id = self.job.pgid_ns().lock();
+            let mut ids = self.job.namespace_ids().lock();
             self.job.with_job(|job| {
                 if job.pgid == 0 {
                     *job = JobGroup::new_session(tgid);
-                    Some(core::mem::replace(
-                        &mut *id,
-                        crate::pid_namespace::PgidNsIdentity::empty(),
-                    ))
+                    Some(core::mem::replace(&mut *ids, JobNamespaceIds::EMPTY))
                 } else {
                     None
                 }
@@ -10944,13 +10971,8 @@ impl ThreadGroup {
 
     /// Snapshot the parent before locking the child, even on a shared TG.
     pub(crate) fn inherit_job_control(&self, parent: &ThreadGroup) {
-        let (inherited, inherited_pgid_ns) = parent.job_and_pgid_ns_identity();
-        let old = {
-            let mut id = self.job.pgid_ns().lock();
-            self.job.with_job(|job| *job = inherited);
-            core::mem::replace(&mut *id, inherited_pgid_ns)
-        };
-        drop(old);
+        let inherited = parent.job_pid_snapshot();
+        self.replace_job(inherited.job, inherited.ids);
         self.ctty.store(parent.ctty_raw(), Ordering::Release);
         if !core::ptr::eq(self, parent) {
             self.has_execed.store(false, Ordering::Release);
@@ -10969,16 +10991,19 @@ impl ThreadGroup {
         self.job.with_job(|job| *job)
     }
 
-    /// Coherently snapshot `(JobGroup, PgidNsIdentity)` under `pgid_ns`
-    /// so concurrent `setsid`/`setpgid` transitions can never split the global
-    /// PGID from its preserved namespace-local PGID chain.
+    pub fn job_pid_snapshot(&self) -> JobPidSnapshot {
+        let ids = self.job.namespace_ids().lock();
+        JobPidSnapshot {
+            job: self.job(),
+            ids: ids.clone(),
+        }
+    }
+
+    /// Wait and setpgid only need the group path.
     #[inline]
-    pub(crate) fn job_and_pgid_ns_identity(
-        &self,
-    ) -> (JobGroup, crate::pid_namespace::PgidNsIdentity) {
-        let id = self.job.pgid_ns().lock();
-        let job = self.job.with_job(|job| *job);
-        (job, id.clone())
+    pub(crate) fn job_and_pgid_ns_identity(&self) -> (JobGroup, PgidNsIdentity) {
+        let ids = self.job.namespace_ids().lock();
+        (self.job(), ids.pgid.clone())
     }
 
     #[inline]
@@ -10986,28 +11011,42 @@ impl ThreadGroup {
         &self,
         namespace: &crate::pid_namespace::PidNamespaceArc,
     ) -> Option<ProcessId> {
-        self.job.pgid_ns().lock().pid_in(namespace.id().raw())
+        self.job
+            .namespace_ids()
+            .lock()
+            .pgid
+            .pid_in(namespace.id().raw())
+    }
+
+    fn replace_job(&self, next: JobGroup, paths: JobNamespaceIds) {
+        let old = {
+            let mut ids = self.job.namespace_ids().lock();
+            self.job.with_job(|job| *job = next);
+            core::mem::replace(&mut *ids, paths)
+        };
+        drop(old);
     }
 
     pub(crate) fn set_job(&self, next: JobGroup) {
-        let old = {
-            let mut id = self.job.pgid_ns().lock();
-            self.job.with_job(|job| *job = next);
-            core::mem::replace(&mut *id, crate::pid_namespace::PgidNsIdentity::empty())
-        };
-        drop(old);
+        self.replace_job(next, JobNamespaceIds::EMPTY);
         self.bump_slow_event_seq();
     }
 
-    pub(crate) fn set_job_with_pgid_identity(
-        &self,
-        next: JobGroup,
-        identity: crate::pid_namespace::PgidNsIdentity,
-    ) {
+    pub(crate) fn set_job_with_pgid_identity(&self, next: JobGroup, pgid: PgidNsIdentity) {
         let old = {
-            let mut id = self.job.pgid_ns().lock();
-            self.job.with_job(|job| *job = next);
-            core::mem::replace(&mut *id, identity)
+            let mut ids = self.job.namespace_ids().lock();
+            let previous = self.job.with_job(|job| core::mem::replace(job, next));
+            // A session is born with its own group. A later group change
+            // must preserve the session path, even after its leader is gone.
+            // Equal numeric IDs alone cannot identify that original group.
+            let sid = if previous.same_session(next) {
+                ids.sid.clone()
+            } else if next.generation == next.session {
+                pgid.clone()
+            } else {
+                PgidNsIdentity::empty()
+            };
+            core::mem::replace(&mut *ids, JobNamespaceIds { pgid, sid })
         };
         drop(old);
         self.bump_slow_event_seq();
@@ -13207,6 +13246,24 @@ impl Process {
         };
         crate::pid_namespace::PgidNsIdentity::try_from_exit_identity(exit_id)
             .map_err(|_| crate::syscall::SyscallError::ENOMEM)
+    }
+
+    /// Non-clone births keep the private job created before PID assignment.
+    /// Fork/clone instead inherit the parent job or already share its slot.
+    fn seed_standalone_job_ids(&self) -> Result<(), ProcessCreateError> {
+        if self.pid_ns_chain.len() > 1 {
+            let pgid = self
+                .try_capture_pid_ns_identity()
+                .map_err(|_| ProcessCreateError::OutOfMemory)?;
+            self.thread_group.replace_job(
+                self.thread_group.job(),
+                JobNamespaceIds {
+                    sid: pgid.clone(),
+                    pgid,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Return whether this process belongs to caller-namespace-local process
@@ -19583,6 +19640,13 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                     .replace_unpublished(Credentials::with_ids(0, 0, 0, 0));
             }
             proc.pid_ns_chain = chain;
+            if !procfs_unpublished {
+                if let Err(error) = proc.seed_standalone_job_ids() {
+                    drop(proc);
+                    cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
+                    return Err(error);
+                }
+            }
             if !Arc::ptr_eq(&proc.pid_ns_for_children, &target_ns) {
                 proc.pid_ns_for_children = target_ns;
             }
@@ -19870,6 +19934,15 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
                 };
                 let mut proc = process.lock();
                 proc.pid_ns_chain = chain;
+                if !procfs_unpublished {
+                    if let Err(error) = proc.seed_standalone_job_ids() {
+                        drop(proc);
+                        cleanup_unpublished_process_resources(
+                            &process, pid, stack_base, stack_phys,
+                        );
+                        return Err(error);
+                    }
+                }
                 proc.pid_ns_for_children = target_ns;
                 publication_sources
             }
@@ -32464,6 +32537,53 @@ mod thread_group_tests {
             120,
         )
         .expect("G1 fixture pcb")
+    }
+
+    #[test]
+    fn job_namespace_paths_follow_inheritance_and_recycle() {
+        use crate::pid_namespace::{
+            ExitPidIdentity, PidNamespace, PidNamespaceMembership, ROOT_PID_NAMESPACE,
+        };
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let root = ROOT_PID_NAMESPACE.clone();
+        let ns = PidNamespace::new_child(root.clone()).unwrap();
+        let leader = pcb(830, 0);
+        let parent = {
+            let mut p = leader.lock();
+            for (ns, pid) in [(root.clone(), 830), (ns.clone(), 11)] {
+                p.pid_ns_chain
+                    .try_push(PidNamespaceMembership { ns, pid })
+                    .unwrap();
+            }
+            p.seed_standalone_job_ids().unwrap();
+            Arc::clone(&p.thread_group)
+        };
+        let child = ThreadGroup::new();
+        child.inherit_job_control(&parent);
+        let local = || child.job_pid_snapshot().ids_in(Some(&ns));
+        assert_eq!(local(), (11, 11));
+        let same_number = parent.job().new_group(830);
+        let replacement = PgidNsIdentity::from_exit_identity(ExitPidIdentity::capture([
+            (0, 830),
+            (ns.id().raw(), 22),
+        ]));
+        child.set_job_with_pgid_identity(same_number, replacement);
+        assert_eq!(local(), (22, 11));
+        assert_eq!(child.job_pid_snapshot().ids_in(Some(&root)), (830, 830));
+        let grandchild = ThreadGroup::new();
+        grandchild.inherit_job_control(&child);
+        child.reset_for_recycle();
+        child.init_job_control(830);
+        assert_eq!(local(), (0, 0));
+        assert_eq!(grandchild.job_pid_snapshot().ids_in(Some(&ns)), (22, 11));
+        // A different session generation must never inherit the old path.
+        grandchild.set_job_with_pgid_identity(
+            JobGroup::new_session(830).new_group(831),
+            PgidNsIdentity::empty(),
+        );
+        assert_eq!(grandchild.job_pid_snapshot().ids_in(Some(&ns)), (0, 0));
     }
 
     #[test]
