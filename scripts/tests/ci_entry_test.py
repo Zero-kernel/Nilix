@@ -358,6 +358,29 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
         self.assertEqual(status, 1)
         self.assertEqual(events, ['conformance-libc-test', 'conformance-ltp', 'busybox-gate', 'report'])
 
+    def test_build_group_runs_stack_frame_oracle_and_propagates_failure(self):
+        invocations = self.root / 'invocations-build.jsonl'
+        status, events = self.run_group(
+            'build',
+            INVOCATIONS=str(invocations),
+            FAIL_GATE='stack-frame-elf',
+        )
+        self.assertEqual(status, 1)
+        self.assertEqual(
+            events,
+            ['build', 'usercopy', 'retpoline-elf', 'stack-frame-elf', 'report'],
+        )
+        recorded = {
+            item['name']: item['argv']
+            for item in map(json.loads, invocations.read_text().splitlines())
+        }
+        cmd = recorded['stack-frame-elf'][recorded['stack-frame-elf'].index('--') + 1:]
+        self.assertEqual(
+            cmd[:4],
+            ['python3', 'scripts/tools/stack_frame_elf_oracle.py', 'esp/kernel.elf', '--json-out'],
+        )
+        self.assertRegex(cmd[4], r'^target/ci/build/run\.[^/]+/stack-frame-oracle\.json$')
+
     def test_missing_stress_prerequisite_cannot_be_accepted_as_qualified(self):
         scripts = Path(__file__).resolve().parents[1]
         artifacts = self.root / 'stress-artifacts'

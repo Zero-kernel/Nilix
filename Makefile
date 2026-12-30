@@ -101,13 +101,19 @@ build:
 	@echo "=== 验证 Retpoline ELF 覆盖率 ==="
 	python3 scripts/tools/retpoline_elf_oracle.py esp/kernel.elf
 
+	@echo "=== 验证 Kernel ELF 最大栈帧阈值 ==="
+	python3 scripts/tools/stack_frame_elf_oracle.py esp/kernel.elf
+
 	@echo "=== 内核信息 ==="
 	@readelf -h esp/kernel.elf | grep "Entry\|Type"
 	@echo "=== 构建完成 ==="
 
-.PHONY: retpoline-check
+.PHONY: retpoline-check stack-frame-check
 retpoline-check:
 	python3 scripts/tools/retpoline_elf_oracle.py --self-test esp/kernel.elf
+
+stack-frame-check:
+	python3 scripts/tools/stack_frame_elf_oracle.py --self-test esp/kernel.elf
 
 # Build with interactive shell instead of hello test
 build-shell:
