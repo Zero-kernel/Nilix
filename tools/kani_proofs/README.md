@@ -7,16 +7,18 @@ for Rust, on the kernel's real source, which `build.rs` reads at build time:
   `extern crate` lines. The one direct allocator call goes through
   `src/model.rs`, so that it can fail.
 - From `kernel/seccomp/types.rs`, the filter language, validators, interpreters
-  and fast-allow code. Two edits make these provable: multiplication and
-  division return arbitrary values, and the loop over 512 syscall numbers runs
-  for one arbitrary number. Both cover at least every real behaviour.
+  and fast-allow code. Two edits make these provable: multiplication, division
+  and remainder return arbitrary values, and the loop over 512 syscall numbers
+  runs for one arbitrary number. Both cover at least every real behaviour.
 - From `kernel/kernel_core/ebpf.rs`, the verifier's arithmetic, branch, load and
   store checks, and the interpreter's code for the same instructions. The match
   arms are lifted into functions of their own, with two edits: multiplication,
-  division and remainder return arbitrary values, but the same value for the same
-  inputs; and loads and stores record the access instead of performing it. The
-  helpers that take a pointer are used whole, with the environment in
-  `src/ebpf/call.rs`. They too record each access, and leave buffers unfilled.
+  division and remainder return arbitrary values cached across the single
+  instruction pair (last-operation cache in `src/model.rs`) so verifier and
+  interpreter see the same value for the same operands; and loads and stores
+  record the access instead of performing it. The helpers that take a pointer
+  are used whole, with the environment in `src/ebpf/call.rs`. They too record
+  each access, and leave buffers unfilled.
 
 Each edit must match a fixed number of times, so most changes to these seams stop
 the build. So does a new eBPF helper, which needs cases of its own.
@@ -32,7 +34,10 @@ make kani-mutations                        # plant known bugs; each must be caug
 ## What is proven
 
 Rules are in `src/*/proofs.rs`; `rules.json` lists every rule and case that
-must run. The runner fails if one is missing, unlisted, fails or times out.
+must run. The runner's static source check fails if a supported proof
+declaration is missing, unlisted, or uses an unsupported macro form, and
+execution fails if any selected harness fails or times out (see *Evidence
+controls* below).
 
 ### Capability table (`cap`)
 
@@ -160,3 +165,87 @@ Weakening a rule can turn a real failure green. Review changes to `proofs.rs`,
 add a mutation to `rules.json` that breaks the kernel logic it protects. A rule
 can pass because its programs or tables are too small to show the bug; only the
 mutation reveals that.
+
+## Evidence controls
+
+The runner acquires an advisory lock on `--target-dir`, reads `rules.json` once
+with duplicate-key rejection, hashes the exact contract bytes alongside all
+evidence inputs, verifies the exact pinned Kani version token and full
+dependency lock resolution via `cargo metadata --locked --format-version 1`
+(since Kani 0.68.0's `cargo kani` CLI does not accept `--locked` directly), and
+runs the `undeclared()` static source pre-check before invoking `cargo kani`.
+`parse_session()` enforces per-harness protocol phases on Kani terse output:
+every harness must emit a valid `module::proofs::...` header, a complete
+ordinary property summary (` ** X of Y failed`, requiring
+`failed + unreachable + undetermined <= total`, rejecting duplicate detail
+categories, zero-check, wholly unreachable, and undetermined summaries, and
+reconciling `Failed Checks:` line counts against `failed`) and any cover/check
+lines strictly BEFORE a single terminal `VERIFICATION:-` status, followed by a
+finite non-negative `Verification Time` that closes the harness record,
+followed by `Verification failed for - ...` entries (only after all started
+harnesses have completed their terminal protocol, and disallowing any subsequent
+harness records or nonblank thread records during the summary phase) reconciled
+unconditionally against raw failed/timed-out harnesses (without erasing
+unrelated valid per-harness verdicts), and an end-of-session `Complete - ...`
+summary reconciled against parsed harness counts as well as expected counts.
+Subprocesses run with `CARGO_TERM_COLOR=never` and ANSI escape sequences are
+stripped before protocol and diagnostic classification. Indented or malformed
+near-protocol markers (including whitespace variants like `VERIFICATION :- FAILED`),
+trailing content after session completion (checked before stripping `Thread N:`
+prefixes), duplicate records, unexpected harnesses (even if declared), timeouts,
+and infrastructure/diagnostic errors (`unwinding`, `unsupported construct`,
+`CBMC failed`, `CBMC timed out`, `out of memory`, `internal error`,
+`solver error`, `missing definition`, `undefined function`, `ignored quantifier`,
+`unsound`, `panicked at`, `Status: ERROR` / `UNDETERMINED` / `UNKNOWN`,
+`CheckStatus::Error` / `Unknown` / `Undetermined`, `error:` / `error[E...]:`
+without matching Rust `::` paths) fail closed as `tool error` (or `timed out`
+for ordinary standalone timeouts) whether they appear inside `Failed Checks:` or
+as standalone diagnostic lines. Rules listed in
+`cover_rules` in `rules.json` (currently the four eBPF helper/map rules with
+explicit `kani::cover!` witnesses) require a well-formed cover summary (parsing
+optional `unreachable`/`undetermined` suffixes and rejecting `undetermined > 0`)
+and full cover satisfaction in both proof and mutation runs (a per-mutation
+`allow_unsatisfied_cover: true` relaxes only satisfaction, never missing or
+undetermined cover evidence); capability and seccomp harnesses rely on ordinary
+property checks rather than blanket cover properties.
+
+Mutation mode validates mutation metadata (unique `bug` names, declared
+`caught_by` targets, canonical production source paths, unequal replacements,
+and single-site `build.rs` application), proves the exact deduplicated baseline
+harness set (`--exact`, including slow cases when targeted) in
+`mutations-baseline`, and then runs each mutation individually, catching any
+subprocess or parser exception per worker so baseline, sibling results, and
+per-mutation exit/completion diagnostics are preserved. A planted bug counts as
+`caught` only with exit code `1`, exact harness equality, a matching
+`Complete - 0 ... 1 failures, 1 total.` summary, matching `Verification failed
+for - ...` identity, valid required cover evidence, and reconciled property
+`Failed Checks:` without infrastructure diagnostics. Limitations of terse text
+parsing: terse output cannot prove which specific assertion expression failed
+within a multi-assertion harness, nor can it observe a hypothetical
+`CheckStatus::Error` or `CheckStatus::Unknown` (undetermined) property that
+emits no diagnostic or undetermined count in terse output; likewise
+`undeclared()` is a static Rust source pre-check rather than a compiled harness
+inventory. `scripts/tests/kani_runner_test.py` tests this
+parser, command construction, lockfile validation, contract validation, and
+control flow; in CI, the `tools` job (selected on kernel, CI, or `tools/`
+changes) runs the default non-slow proof set and all mutations, while `--slow`
+covers the excluded slow seccomp case.
+
+JSON reports (`allow_nan=False`, with `allow_abbrev=False` CLI parsing, written
+atomically on argument-validation errors when `--output` is unambiguous and not
+combined with `--watch`, refusing `--output` destinations that alias any proof
+evidence input, and marked `passed` only after the target lock releases cleanly)
+record `status`, `mode`, `kani_version`, `solver`, `timeout_seconds`,
+`requested_slow`, `effective_slow`, `requested_rules`, `skipped_slow`,
+`selected_count`, `executed_count`, `exit_code`, `expected_complete`,
+`actual_complete`, `errors`, `evidence_sha256` (POSIX-relative SHA-256 hashes
+of the four production inputs, `src/**/*.rs`, `Cargo.toml`, `Cargo.lock`,
+`rules.json`, `build.rs`, and `run.py`, verified unchanged before and after the
+run), and `results` (in mutation mode: `{selected_mutations,
+attempted_mutations, executed_mutations, baseline, mutations, mutation_details,
+errors}`). These hashes identify the inputs behind a run; they are not an
+approval of changed assumptions or a proof of runtime stack, allocator,
+interrupt or SMP behavior. The hosted `heap_owner_state_machine` regression
+complements the allocation-failure proofs with production ledger
+reserve/resize/refusal/commit/absorb/abort/close transitions, including teardown
+conservation. It remains a component test, not a guest syscall test.

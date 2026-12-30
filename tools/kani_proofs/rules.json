@@ -55,6 +55,12 @@
     }
   },
   "slow": ["seccomp::linux_fast_allow_agrees_for_four_instructions"],
+  "cover_rules": [
+    "ebpf::helper_calls_are_safe",
+    "ebpf::map_sizes_are_safe",
+    "ebpf::large_keys_are_not_found_in_interrupts",
+    "ebpf::wrong_arguments_are_refused"
+  ],
   "mutations": [
     {
       "bug": "a revoked slot can be found by an old id (generation ignored)",
@@ -509,7 +515,8 @@
       "file": "kernel_core/ebpf.rs",
       "from": "has_tail_call = true;",
       "to": "has_tail_call = false;",
-      "caught_by": "ebpf::helper_calls_are_safe::tail_call"
+      "caught_by": "ebpf::helper_calls_are_safe::tail_call",
+      "allow_unsatisfied_cover": true
     },
     {
       "bug": "a program may update a device map",

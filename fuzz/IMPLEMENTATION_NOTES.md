@@ -115,32 +115,36 @@ fuzz_target!(|input: (i32, i32, u64)| {
 
 ## Status (updated)
 
-The "cannot compile" premise above held only for the whole kernel. It turns out
-the kernel's **pure validation/parsing layers do compile and link into a hosted
-`std` cargo-fuzz harness** — the one true blocker was `mm`'s `#[global_allocator]`,
-now compiled out under an `mm/host_harness` cargo feature (see
-`kernel/mm/memory.rs`). With that gate, three targets drive real kernel code:
+The "cannot compile" premise above held only for the whole kernel. The kernel's
+pure validation/parsing layers and isolated stateful components compile and link
+into hosted `std` cargo-fuzz harnesses once `mm`'s `#[global_allocator]` and
+bare-metal CPU-local instructions are gated under `host_harness` cargo features
+(see `fuzz/Cargo.toml` and `fuzz/coverage.json`).
 
-- ✅ `fuzz_elf_loader` → `kernel_core::validate_elf_image` (the execve/spawn_image
-  ELF header + program-header-table pre-flight parse; guards the R172-02
-  crafted-ELF `panic=abort` DoS fix).
-- ✅ `fuzz_network_packet` → `net::parse_ethernet/ipv4/tcp/udp/icmp/arp` (the pure
-  received-frame header decoders).
-- ✅ `fuzz_vfs_path` → `vfs::normalize_path` / `split_path` (the R32-VFS-1
-  `..`-escape guard + parent/basename split run before any mount/inode state).
+Current classification (authoritative source: `fuzz/coverage.json`):
 
-- ⚠️ The other seven targets still exercise self-contained input-validation logic:
-  the subsystems they model (syscall dispatch, signals, mm, ipc, scheduler,
-  cgroup, futex) are hardware- and global-state-coupled and are not host-callable
-  without a mock harness.
-- ⏸️ syzkaller integration (whole-kernel syscall fuzzing) remains future work.
+- ✅ **Production parsers (4 scheduled targets):** `fuzz_elf_loader`
+  (`kernel_core::validate_elf_image`), `fuzz_network_packet` (`net` frame
+  decoders), `fuzz_vfs_path` (`vfs::normalize_path` / `split_path`), and
+  `fuzz_memory_ops` (production physical-range admission against a `u128`
+  reference).
+- ✅ **Production stateful components (6 scheduled targets):** `fuzz_syscall`
+  (`UserAddr` arithmetic), `fuzz_signal_delivery` (`PendingSignals`),
+  `fuzz_ipc_message` (`PipeInner` ring + owned-heap admission/accounting),
+  `fuzz_scheduler` (`StealHint`), `fuzz_cgroup_ops` (`pids` admission/release),
+  and `fuzz_futex_ops` (`FUTEX_WAKE_OP` decode/arithmetic).
+- ✅ **Guest E2E (1 scheduled target):** `fuzz_syscall_qemu` (authenticated
+  QEMU syscall executor with KCOV coverage and return-value receipts).
+- ⚠️ **Model-only (2 non-campaign targets):** `fuzz_buddy_allocator` and
+  `fuzz_page_table_ops` remain simplified models, explicitly excluded from
+  scheduled campaigns and production coverage claims.
 
 ## Decision
 
-Wire every kernel subsystem that exposes a **pure, host-safe** entry point to its
-real code (done for ELF/net/path). For the stateful subsystems, either build a
-host mock/shim or pursue syzkaller (QEMU-based) after 1.0-Preview; until then keep
-their targets as input-validation guards so the CI job stays meaningful and green.
+Keep every scheduled target backed by production parser/component code or the
+authenticated QEMU executor, enforce that classification via
+`scripts/tools/fuzz_coverage.py` against `fuzz/coverage.json`, and keep
+model-only harnesses excluded from campaigns until replaced with production code.
 
 ## References
 

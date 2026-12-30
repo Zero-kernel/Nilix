@@ -233,6 +233,15 @@ pub fn pipe_sequence(capacity: u8, data: &[u8]) {
     }
 }
 
+/// Production reservation lifecycle with an independent byte-count oracle.
+/// This is a hosted component workflow, not guest allocation or syscall E2E.
+#[path = "../../kernel/mm/heap_workflow_test_support.rs"]
+mod heap_workflow;
+
+pub fn heap_owner_sequence(data: &[u8]) {
+    heap_workflow::heap_owner_sequence(data).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +259,129 @@ mod tests {
                 test(&data);
             }
         }
+    }
+    #[test]
+    fn heap_owner_state_machine() {
+        heap_workflow::run_regressions().unwrap();
+        // Negative oracle checks: refused shrink, refused equal-size resize,
+        // non-OwnerLimit refusal on usize::MAX, and unrelated error categories must fail.
+        let mut stats = heap_workflow::WorkflowStats::default();
+        let rejected_shrink = heap_workflow::verify_resize_outcome(
+            0,
+            0,
+            128,
+            0,
+            Err(mm::heap_admission::HeapAdmissionError::OwnerLimit),
+            128,
+            128,
+            0,
+            1,
+            128,
+            &mut stats,
+        );
+        assert!(matches!(
+            rejected_shrink,
+            Err(heap_workflow::WorkflowError::UnexpectedResizeError { .. })
+        ));
+        let rejected_equal = heap_workflow::verify_resize_outcome(
+            0,
+            1,
+            128,
+            128,
+            Err(mm::heap_admission::HeapAdmissionError::OwnerLimit),
+            128,
+            128,
+            0,
+            1,
+            128,
+            &mut stats,
+        );
+        assert!(matches!(
+            rejected_equal,
+            Err(heap_workflow::WorkflowError::UnexpectedResizeError { .. })
+        ));
+        for wrong_err in [
+            mm::heap_admission::HeapAdmissionError::GlobalLimit,
+            mm::heap_admission::HeapAdmissionError::BlockingIoOwnerLimit,
+        ] {
+            let rejected = heap_workflow::verify_resize_outcome(
+                0,
+                2,
+                128,
+                usize::MAX,
+                Err(wrong_err),
+                128,
+                128,
+                0,
+                1,
+                128,
+                &mut stats,
+            );
+            assert!(matches!(
+                rejected,
+                Err(heap_workflow::WorkflowError::UnexpectedRefusalKind { .. })
+            ));
+        }
+        // Missing rejection-counter increment on OwnerLimit must also fail.
+        let rejected_counter = heap_workflow::verify_resize_outcome(
+            0,
+            3,
+            128,
+            usize::MAX,
+            Err(mm::heap_admission::HeapAdmissionError::OwnerLimit),
+            128,
+            128,
+            5,
+            5,
+            128,
+            &mut stats,
+        );
+        assert!(matches!(
+            rejected_counter,
+            Err(heap_workflow::WorkflowError::AccountingMismatch {
+                phase: "refused_resize_rejected_counter",
+                ..
+            })
+        ));
+        // Bounded growth (< owner ceiling) must reject impossible owner-local limit errors,
+        // while still accepting shared/global limit refusal when accounting is preserved.
+        for impossible_owner_err in [
+            mm::heap_admission::HeapAdmissionError::OwnerLimit,
+            mm::heap_admission::HeapAdmissionError::OwnerClassLimit,
+        ] {
+            let rejected = heap_workflow::verify_resize_outcome(
+                0,
+                4,
+                64,
+                128,
+                Err(impossible_owner_err),
+                64,
+                64,
+                0,
+                1,
+                64,
+                &mut stats,
+            );
+            assert!(matches!(
+                rejected,
+                Err(heap_workflow::WorkflowError::UnexpectedRefusalKind { .. })
+            ));
+        }
+        let shared_refusal = heap_workflow::verify_resize_outcome(
+            0,
+            5,
+            64,
+            128,
+            Err(mm::heap_admission::HeapAdmissionError::GlobalLimit),
+            64,
+            64,
+            0,
+            0,
+            64,
+            &mut stats,
+        );
+        assert_eq!(shared_refusal, Ok(64));
+        inputs(heap_owner_sequence);
     }
     #[test]
     fn signal_state_machine() {
@@ -355,29 +487,60 @@ mod tests {
             assert_eq!(sibling.get_stats().fds_current, 0);
         }
         // Concurrent sibling transfers use the real hierarchical charge path.
-        // Keep headroom for charge-before-uncharge, then verify conservation
-        // only at quiescent barriers (not inconsistent multi-counter snapshots).
+        // Run outbound and return phases in independently joined worker scopes
+        // (zero inter-worker barriers, so a spawn failure or worker panic can
+        // never deadlock sibling threads) and verify destination counts between
+        // phases so a no-op `Ok(())` migration fails immediately.
+        fn run_phase_workers<F>(count: usize, f: F)
+        where
+            F: Fn(usize) + Sync,
+        {
+            std::thread::scope(|scope| {
+                for worker in 0..count {
+                    let f = &f;
+                    scope.spawn(move || f(worker));
+                }
+            });
+        }
+        // Worker-failure regression: a panicking worker must propagate cleanly
+        // without blocking sibling workers in the same phase scope.
+        let sibling_done = std::sync::atomic::AtomicUsize::new(0);
+        let phase_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_phase_workers(4, |worker| {
+                if worker == 0 {
+                    panic!("injected worker failure");
+                }
+                sibling_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+        }));
+        assert!(phase_err.is_err());
+        assert_eq!(sibling_done.load(std::sync::atomic::Ordering::Relaxed), 3);
+
         cgroup::try_charge_fds(leaf.id(), 4).unwrap();
         cgroup::try_charge_fds(sibling.id(), 4).unwrap();
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                let a = leaf.id();
-                let b = sibling.id();
-                scope.spawn(move || {
-                    for _ in 0..256 {
-                        if cgroup::migrate_fd_charges(1, a, b).is_ok() {
-                            // Four independent units; leaf capacity guarantees
-                            // every successful outbound unit can return.
-                            cgroup::migrate_fd_charges(1, b, a).unwrap();
-                        }
-                    }
-                });
-            }
-        });
-        assert_eq!(leaf.get_stats().fds_current, 4);
-        assert_eq!(sibling.get_stats().fds_current, 4);
-        assert_eq!(parent.get_stats().fds_current, 8);
-        assert_eq!(root.get_stats().fds_current, root_before + 8);
+        let a = leaf.id();
+        let b = sibling.id();
+        for _ in 0..64 {
+            // Headroom (parent=64, sibling=64, leaf=8 with 4 owned units)
+            // guarantees every outbound and return migration must succeed.
+            run_phase_workers(4, |_| {
+                cgroup::migrate_fd_charges(1, a, b)
+                    .expect("outbound FD charge migration must succeed");
+            });
+            assert_eq!(leaf.get_stats().fds_current, 0);
+            assert_eq!(sibling.get_stats().fds_current, 8);
+            assert_eq!(parent.get_stats().fds_current, 8);
+            assert_eq!(root.get_stats().fds_current, root_before + 8);
+
+            run_phase_workers(4, |_| {
+                cgroup::migrate_fd_charges(1, b, a)
+                    .expect("return FD charge migration must succeed");
+            });
+            assert_eq!(leaf.get_stats().fds_current, 4);
+            assert_eq!(sibling.get_stats().fds_current, 4);
+            assert_eq!(parent.get_stats().fds_current, 8);
+            assert_eq!(root.get_stats().fds_current, root_before + 8);
+        }
         cgroup::uncharge_fds(leaf.id(), 4);
         cgroup::uncharge_fds(sibling.id(), 4);
         assert_eq!(root.get_stats().fds_current, root_before);
@@ -387,43 +550,68 @@ mod tests {
         for task in 100000..100004 {
             leaf.attach_task(task).unwrap();
         }
-        let barrier = std::sync::Barrier::new(4);
-        std::thread::scope(|scope| {
-            for task in 100000..100004 {
-                let barrier = &barrier;
-                let a = leaf.id();
-                let b = sibling.id();
-                scope.spawn(move || {
-                    barrier.wait();
-                    let mut from = a;
-                    let mut to = b;
-                    let mut successful = 0;
-                    for _ in 0..10000 {
-                        match cgroup::migrate_task(task, from, to) {
-                            Ok(()) => {
-                                std::mem::swap(&mut from, &mut to);
-                                successful += 1;
-                                if successful == 64 {
-                                    break;
-                                }
-                            }
-                            Err(cgroup::CgroupError::Busy) => std::thread::yield_now(),
-                            other => panic!("unexpected migration result: {other:?}"),
+        let migrate_task_bounded = |task: u64, from: u64, to: u64, deadline: std::time::Instant| {
+            let mut busy_count = 0usize;
+            while std::time::Instant::now() < deadline {
+                match cgroup::migrate_task(task, from, to) {
+                    Ok(()) => return,
+                    Err(cgroup::CgroupError::Busy) => {
+                        busy_count += 1;
+                        if busy_count % 64 == 0 {
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                        } else {
+                            std::thread::yield_now();
                         }
                     }
-                    assert_eq!(successful, 64, "bounded migration progress");
-                    assert_eq!(from, a);
-                });
+                    other => panic!("unexpected migration result for task {task}: {other:?}"),
+                }
             }
-        });
+            panic!("bounded migration timed out for task {task} (busy={busy_count})");
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        for _ in 0..32 {
+            run_phase_workers(4, |worker| {
+                migrate_task_bounded(100000 + worker as u64, a, b, deadline);
+            });
+            assert_eq!(leaf.task_count(), 0);
+            assert_eq!(sibling.task_count(), 4);
+            assert_eq!(leaf.get_stats().pids_current, 0);
+            assert_eq!(sibling.get_stats().pids_current, 4);
+            assert_eq!(parent.get_stats().pids_current, 4);
+            assert_eq!(root.get_stats().pids_current, pids_before + 4);
+            for task in 100000..100004 {
+                assert!(!leaf.has_task(task));
+                assert!(sibling.has_task(task));
+            }
+
+            run_phase_workers(4, |worker| {
+                migrate_task_bounded(100000 + worker as u64, b, a, deadline);
+            });
+            assert_eq!(leaf.task_count(), 4);
+            assert_eq!(sibling.task_count(), 0);
+            assert_eq!(leaf.get_stats().pids_current, 4);
+            assert_eq!(sibling.get_stats().pids_current, 0);
+            assert_eq!(parent.get_stats().pids_current, 4);
+            assert_eq!(root.get_stats().pids_current, pids_before + 4);
+            for task in 100000..100004 {
+                assert!(leaf.has_task(task));
+                assert!(!sibling.has_task(task));
+            }
+        }
         assert_eq!(leaf.task_count(), 4);
         assert_eq!(sibling.task_count(), 0);
+        assert_eq!(leaf.get_stats().pids_current, 4);
+        assert_eq!(sibling.get_stats().pids_current, 0);
+        assert_eq!(parent.get_stats().pids_current, 4);
         assert_eq!(root.get_stats().pids_current, pids_before + 4);
         for task in 100000..100004 {
             assert!(leaf.has_task(task));
             assert!(!sibling.has_task(task));
             leaf.detach_task(task).unwrap();
         }
+        assert_eq!(leaf.get_stats().pids_current, 0);
+        assert_eq!(sibling.get_stats().pids_current, 0);
+        assert_eq!(parent.get_stats().pids_current, 0);
         assert_eq!(root.get_stats().pids_current, pids_before);
         cgroup::delete_cgroup(leaf.id()).unwrap();
         cgroup::delete_cgroup(sibling.id()).unwrap();

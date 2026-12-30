@@ -20,22 +20,34 @@ fn replace_once(source: &mut String, from: &str, to: &str) {
 
 /// `run.py --mutations` sets these to plant one bug and check that a proof
 /// fails. They change the generated copy only, never the kernel source.
-fn mutate(input: &str, source: &mut String) {
+fn canonical_mutation_key(input: &str) -> &str {
+    input
+        .strip_prefix("../../kernel/")
+        .unwrap_or_else(|| panic!("unexpected production input path: {input}"))
+}
+
+fn mutate(input: &str, source: &mut String, applied: &mut usize) {
     for name in ["FILE", "FROM", "TO"] {
         println!("cargo:rerun-if-env-changed=KANI_MUTATION_{name}");
     }
-    if env::var("KANI_MUTATION_FILE").is_ok_and(|file| input.ends_with(&file)) {
-        let from = env::var("KANI_MUTATION_FROM").unwrap();
-        let to = env::var("KANI_MUTATION_TO").unwrap();
-        replace_once(source, &from, &to);
-        println!("cargo:warning=planted a bug in the generated copy of {input}");
+    if let Ok(file) = env::var("KANI_MUTATION_FILE") {
+        let normalized = file.replace('\\', "/");
+        let expected = normalized.strip_prefix("kernel/").unwrap_or(&normalized);
+        if canonical_mutation_key(input) == expected {
+            let from = env::var("KANI_MUTATION_FROM").unwrap();
+            let to = env::var("KANI_MUTATION_TO").unwrap();
+            assert_ne!(from, to, "mutation replacement must change source: {input}");
+            replace_once(source, &from, &to);
+            *applied += 1;
+            println!("cargo:warning=planted a bug in the generated copy of {input}");
+        }
     }
 }
 
-fn read(input: &str) -> String {
+fn read(input: &str, applied: &mut usize) -> String {
     println!("cargo:rerun-if-changed={input}");
     let mut source = fs::read_to_string(input).unwrap().replace("\r\n", "\n");
-    mutate(input, &mut source);
+    mutate(input, &mut source, applied);
     source
 }
 
@@ -414,7 +426,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 
-    let mut cap = read("../../kernel/cap/lib.rs");
+    let mut applied_mutations = 0usize;
+
+    let mut cap = read("../../kernel/cap/lib.rs", &mut applied_mutations);
     // `mm` and `klog_always!` come from src/model.rs; `drivers` is link-only.
     replace_once(&mut cap, "\nextern crate drivers;\n", "\n");
     replace_once(&mut cap, "\n#[macro_use]\nextern crate klog;\n", "\n");
@@ -433,18 +447,28 @@ fn main() {
         .collect();
     fs::write(out.join("cap.rs"), cap).unwrap();
 
-    let types: String = read("../../kernel/cap/types.rs")
+    let types: String = read("../../kernel/cap/types.rs", &mut applied_mutations)
         .lines()
         .filter(|line| !line.starts_with("//!"))
         .flat_map(|line| [line, "\n"])
         .collect();
     fs::write(out.join("types.rs"), types).unwrap();
 
-    let filter = seccomp(&read("../../kernel/seccomp/types.rs"));
+    let filter = seccomp(&read(
+        "../../kernel/seccomp/types.rs",
+        &mut applied_mutations,
+    ));
     fs::write(out.join("seccomp.rs"), filter).unwrap();
 
-    let source = read("../../kernel/kernel_core/ebpf.rs");
+    let source = read("../../kernel/kernel_core/ebpf.rs", &mut applied_mutations);
     fs::write(out.join("ebpf.rs"), ebpf(&source)).unwrap();
     fs::write(out.join("ebpf_jump.rs"), ebpf_jump(&source)).unwrap();
     fs::write(out.join("ebpf_call.rs"), ebpf_call(&source)).unwrap();
+
+    if env::var("KANI_MUTATION_FILE").is_ok() {
+        assert_eq!(
+            applied_mutations, 1,
+            "mutation must apply to exactly one production input"
+        );
+    }
 }

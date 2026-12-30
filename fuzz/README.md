@@ -20,9 +20,10 @@ Production user-pointer arithmetic (overflow and user-space ceiling); syscall ex
 ### 1b. `fuzz_syscall_qemu` - QEMU syscall execution
 
 **Verification status (2026-09-22):** the real adapter and authenticated result path
-run against the KCOV guest. `make fuzz-qemu-smoke` covers nonzero coverage for the
-instrumented `getpid`/`uname` seeds and zero coverage for `sched_yield`; full
-campaign acceptance remains verification pending. See the
+run against the KCOV guest. `make fuzz-qemu-smoke` launches four real guests:
+nonzero coverage for the instrumented `getpid`/`uname` seeds, authenticated
+return-value recovery for `getcwd_recovery`, and zero coverage for `sched_yield`;
+full campaign acceptance remains verification pending. See the
 [handoff](https://github.com/Zero-kernel/Nilix-docs-private/blob/main/fixes/ksa-2026-09-06-handoff-2026-09-10.md) for historical context.
 
 Uses the production `nilix-syz-fuzzer` executor and its 20-syscall allowlist, including
@@ -96,12 +97,13 @@ exact libFuzzer input bytes. Candidate IDs deduplicate inputs, not root causes:
 different IDs can still refer to the same defect. Historical ID-only reports cannot
 recover their lost inputs.
 
-### 2. `fuzz_vfs_path` - VFS Path Operations
-Tests filesystem operations:
-- **Path traversal** attacks (../, multiple slashes)
-- **Rename operations** - R172-14/15 (self-deadlock, ancestor TOCTOU)
-- **rmdir/unlink type gates** - R172 FOLLOW-ON
-- **Special paths** (/proc, /sys, /dev)
+### 2. `fuzz_vfs_path` - VFS Path Normalization and Splitting
+Exercises the pure host-callable path helpers (`vfs::normalize_path` / `vfs::split_path`):
+- **Path traversal / root confinement** (`..`, redundant/repeated slashes)
+- **Normalization idempotence** and parent/basename splitting
+- **Special path strings** (`/proc`, `/sys`, `/dev`)
+
+This target does **not** execute inode/mount mutations (`rename`, `unlink`, `rmdir`) or filesystem race conditions.
 
 ### 3. `fuzz_signal_delivery`
 Production PendingSignals state transitions against an independent boolean-set reference.
@@ -117,7 +119,8 @@ for runtime operations. Old corpus bytes remain valid fuzz data but now decode
 as a different input schema; regenerate useful semantic seeds.
 
 ### 5. `fuzz_ipc_message`
-Production pipe FIFO and read transaction commit/abort against a VecDeque reference.
+Production pipe FIFO and read transaction commit/abort against a VecDeque reference,
+plus production owned-heap reserve/resize/refusal/commit/absorb/abort/close conservation.
 
 ### 6. `fuzz_scheduler`
 Production StealHint sequence publication and stale-scan invalidation.
@@ -129,7 +132,7 @@ Tests packet handling:
 - Buffer overflows
 
 ### 8. `fuzz_cgroup_ops`
-Production pids admission/release with limit and overflow invariants.
+Production pids admission/limit/release (starting from 0 and running up to 512 operations in scheduled campaigns; the hosted `cgroup_state_machine` regression additionally seeds near-`u64::MAX` starting counters to test overflow boundaries).
 
 ### 9. `fuzz_elf_loader` - ELF Loading
 Tests ELF file parsing:
@@ -148,23 +151,24 @@ cd fuzz
 # Run syscall fuzzer (host-based, fast)
 cargo +nightly fuzz run fuzz_syscall
 
-# Run QEMU-based syscall fuzzer (real kernel execution)
-cargo +nightly fuzz run fuzz_syscall_qemu --features qemu-executor -- -timeout=120
+# Run QEMU-based syscall fuzzer (real kernel execution; keep timeout above 900s guest bound)
+cargo +nightly fuzz run fuzz_syscall_qemu --features qemu-executor -- -timeout=1200
 
 # Run with specific timeout and iterations
 cargo +nightly fuzz run fuzz_syscall -- -max_total_time=300 -runs=1000000
 
-# Run with custom dictionary
-cargo +nightly fuzz run fuzz_syscall -- -dict=dictionaries/syscall.dict
+# Run with an optional user-supplied libFuzzer dictionary
+cargo +nightly fuzz run fuzz_syscall -- -dict=/path/to/custom.dict
 ```
 
-### QEMU Fuzzer Quick Start
+### QEMU Fuzzer Quick Start (from the repository root)
 
 ```bash
+# Run from the repository root:
 # Prerequisites: Build KCOV kernel and executor
 make build-fuzz-qemu-deps
 
-# Finite smoke: two valid seeds, real launch/guest evidence, retained artifacts
+# Finite smoke: four guest launches (getpid, uname, getcwd_recovery, sched_yield)
 make fuzz-qemu-smoke
 
 # Campaign run (1 hour)
@@ -174,23 +178,28 @@ make fuzz-qemu-campaign
 make fuzz-qemu-overnight
 ```
 
-### Run all fuzz targets (parallel)
+### Run the ten hosted fuzz targets (parallel, from `fuzz/`)
 
 ```bash
+cd fuzz
 ./run_all_fuzz.sh
+# or: bash run_all_fuzz.sh
 ```
 
-### Check coverage
+### Check coverage (from `fuzz/`)
 
 ```bash
-# Generate coverage report
+cd fuzz
+
+# Collect coverage profile data for a target
 cargo +nightly fuzz coverage fuzz_syscall
 
-# View coverage in HTML
-cargo +nightly fuzz cov fuzz_syscall -- --html
-
-# Open coverage report
-open fuzz/coverage/fuzz_syscall/index.html
+# Render an HTML report using llvm-cov from the generated profdata and instrumented binary
+TARGET_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}')
+llvm-cov show \
+  "target/${TARGET_TRIPLE}/coverage/${TARGET_TRIPLE}/release/fuzz_syscall" \
+  --instr-profile=coverage/fuzz_syscall/coverage.profdata \
+  --format=html --output-dir=coverage/fuzz_syscall/html
 ```
 
 ### Minimize corpus
@@ -200,14 +209,19 @@ open fuzz/coverage/fuzz_syscall/index.html
 cargo +nightly fuzz cmin fuzz_syscall
 ```
 
-### Triage crashes
+### Triage crashes (from `fuzz/`)
 
 ```bash
-# Reproduce a crash
-cargo +nightly fuzz run fuzz_syscall fuzz/artifacts/fuzz_syscall/crash-<hash>
+cd fuzz
+
+# Reproduce a crash from a single-target run (default libFuzzer artifact path)
+cargo +nightly fuzz run fuzz_syscall artifacts/fuzz_syscall/crash-<hash>
+
+# Reproduce a crash from `./run_all_fuzz.sh` (invocation-scoped private crash path)
+cargo +nightly fuzz run fuzz_syscall artifacts/run-<timestamp>-<id>/crashes/fuzz_syscall/crash-<hash>
 
 # Get stack trace
-RUST_BACKTRACE=1 cargo +nightly fuzz run fuzz_syscall fuzz/artifacts/fuzz_syscall/crash-<hash>
+RUST_BACKTRACE=1 cargo +nightly fuzz run fuzz_syscall artifacts/fuzz_syscall/crash-<hash>
 ```
 
 ## Continuous Fuzzing
@@ -231,7 +245,7 @@ only the longer private campaigns and fail-closed result manifests.
 fuzz target. The `tools` PR gate checks that the campaign matrix agrees with
 this inventory, runs the actual hosted tests, and records a JSON execution
 report. Missing, ignored, duplicated or zero-test success cannot satisfy the
-ten named production regression oracles. The four historical mock tests may
+thirteen named production regression oracles. The four historical mock tests may
 still execute, but never count toward this required set.
 
 All 11 scheduled targets now call production code or the real guest. Names
@@ -241,9 +255,9 @@ are historical and do not imply whole-subsystem coverage:
 |---|---|---|
 | syscall | UserAddr overflow/user-space arithmetic | syscall dispatch and effects |
 | signal_delivery | PendingSignals state machine, order, coalescing | signal frames, SROP, cross-CPU delivery |
-| ipc_message | PipeInner ring FIFO, peek, read commit/abort | blocking/wakeup, descriptor lifetime |
+| ipc_message | PipeInner ring FIFO, peek, read commit/abort; owned-heap reserve/resize/commit/absorb/abort/close accounting | blocking/wakeup, descriptor lifetime |
 | scheduler | StealHint generations, conclusive/stale scans | context switches, memory-order exploration |
-| cgroup_ops | pids admission/release, overflow; threaded limit test in PR | hierarchy, migration, memory accounting |
+| cgroup_ops | pids admission/release (<=512 ops from 0 in campaign; near-overflow boundaries in hosted regression; threaded limit test in PR) | hierarchy, migration, memory accounting |
 | futex_ops | FUTEX_WAKE_OP signed decode, operation, comparison | wait queues, requeue and PI |
 | memory_ops | physical-range admission against u128 reference | mmap, page-table mutation, TLB |
 | vfs_path | normalization, root confinement, split, idempotence | inode/mount operations |
@@ -262,13 +276,22 @@ bounded to prevent one generated case from becoming an unbounded soak test.
 Existing hosted scheduler model tests and QEMU SMP/stress gates cover additional
 layers; sequential host state machines do not prove concurrent linearizability.
 
-The QEMU smoke gate verifies authenticated syscall returns as well as coverage:
-two getpid calls must return the same positive PID, while uname and sched_yield
-must succeed. The gate executes these calls on Linux too and compares normalized
-stability/success results, retaining `linux-reference.json`. It does not compare
-kernel-specific uname strings or claim general syscall compatibility. The host receipt is emitted only after authenticated decoding
-and serial/binary identity matching. Negative fixture tests ensure coverage
-cannot hide an errno, unstable PID, missing value or mismatched receipt.
+The QEMU smoke gate launches four real guests and verifies authenticated syscall
+returns and per-seed coverage: two `getpid` calls must return the same positive
+PID with nonzero coverage, `uname` must succeed with nonzero coverage,
+`getcwd_recovery` must return `[-ERANGE, 2, -ERANGE, 2]` (matching root CWD `/`
+recovery twice) with occupancy matching serial slots, and `sched_yield` must
+succeed with zero coverage. The gate executes the corresponding host reference
+calls on Linux (`getpid` twice, `uname`, four `getcwd` calls validating the
+actual host CWD byte length, and `sched_yield`), retains raw and normalized
+values in `linux-reference.json`, and enforces an outer adapter deadline with
+process-group termination. It does not compare kernel-specific uname strings or
+claim general syscall compatibility. The host receipt is emitted only after authenticated decoding and serial/binary
+identity matching. Negative fixture tests ensure coverage cannot hide an errno,
+unstable PID, wrong length, swapped per-seed slots, malformed completion marker,
+or mismatched receipt. Scheduled `fuzz_syscall_qemu` campaigns also install these
+seeds via `make fuzz-qemu-seeds` after corpus restoration; deterministic smoke
+validation remains separate from scheduled mutation campaigns.
 
 Hosted crypto tests run in debug/release with known answers, random streaming
 and SHA-NI/scalar comparison. Hardware-capable hosts must use SHA-NI;
@@ -319,8 +342,8 @@ they do not establish full-kernel correctness.
 - High-priority for regression prevention
 
 ### fuzz_vfs_path
-- Tests path normalization and race conditions
-- Critical for security (path traversal attacks)
+- Tests path normalization, root confinement, and parent/basename splitting
+- Critical for security (path traversal attacks); does not exercise inode/mount mutations or filesystem races
 
 ### fuzz_signal_delivery
 - PendingSignals ordering/coalescing/removal only (see coverage limits above)
@@ -339,7 +362,6 @@ they do not establish full-kernel correctness.
 - Set `-rss_limit_mb=` to prevent memory exhaustion
 - Use `-max_len=` to limit input size
 - Enable AddressSanitizer: `RUSTFLAGS="-Zsanitizer=address"`
-- Enable UndefinedBehaviorSanitizer: `RUSTFLAGS="-Zsanitizer=undefined"`
 
 ## Debugging
 
@@ -392,9 +414,12 @@ and Nilix musl at 1/4 vCPUs. Both must satisfy the exact ordered receipts:
 Hosted extensions check 16,384 reproducible context inputs, 1,024 failed heap
 reservation growth/abort/commit cycles with owner-ledger conservation, concurrent
 FD-charge transfers and 256 successful membership migrations through the real
-cgroup registry. Counter snapshots are asserted after threads join, avoiding
-false failures from observing separate atomics mid-transaction. These are cgroup
-membership/accounting tests, not process scheduler migration tests.
+cgroup registry. Outbound and return migration phases run in independently joined
+worker scopes and assert intermediate destination counts and task membership
+between phases (so no-op `Ok(())` migrations fail immediately) before verifying
+final conservation, avoiding false failures from observing separate atomics
+mid-transaction. These are cgroup membership/accounting tests, not process
+scheduler migration tests.
 
 Replay the shared probe on Linux with:
 
@@ -417,3 +442,18 @@ those established checks as newly added coverage.
 Remaining scope: cross-subsystem allocator/I/O fault schedules, nested invalid signal
 frames, cross-subsystem resource ownership during process migration, and a
 coverage-guided guest mutator are not established by these bounded probes.
+
+The `getcwd_recovery` corpus seed executes four syscalls in one real guest:
+1-byte output (ERANGE), 4096-byte output (success), then the same pair again.
+Authenticated return values must preserve errno, bounds and successful length.
+This workflow may legitimately have zero KCOV coverage; its oracle checks
+returns independently and does not claim getcwd instrumentation.
+The Linux oracle performs the same sequence with libc; CWD contents are outside
+this return-value contract. This does not claim descriptor lifecycle coverage.
+
+`kernel/mm/heap_workflow_test_support.rs` is shared by `fuzz_ipc_message`, hosted
+regressions and the guest runtime `heap_owner_workflow` test. It checks exact
+owner-local accounting after each reserve/resize/refusal/commit/abort/absorb/drop,
+and empty teardown, including 64 seeded replay sequences in the guest. The
+existing runtime CI runs it at 1 and 4 vCPUs; it is not itself a simultaneous
+multi-CPU race test, nor does it replace stack/SMP/long-soak gates.

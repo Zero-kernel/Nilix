@@ -34,6 +34,12 @@ class SelectTests(unittest.TestCase):
         self.assertEqual(self.jobs('fuzz/src/lib.rs', 'userspace/nilix-syz-fuzzer/src/main.rs'),
                          ['tools', 'qemu', 'license'])
 
+    def test_validation_tool_changes_run_quality_and_tools(self):
+        self.assertEqual(self.jobs('tools/kani_proofs/run.py'),
+                         ['quality', 'tools', 'license'])
+        self.assertEqual(self.jobs('tools/crypto_validation/probe.rs'),
+                         ['quality', 'tools', 'license'])
+
     def test_kernel_ci_and_unknown_paths_run_everything(self):
         for path in ('kernel/kernel_core/process.rs', 'bootloader/src/main.rs', 'userspace',
                      '.gitmodules', 'userspace/hello_musl.c', 'Makefile', 'Cargo.lock',

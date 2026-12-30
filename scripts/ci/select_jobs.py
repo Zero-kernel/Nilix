@@ -32,6 +32,8 @@ RULES = (
     ('documentation', ('*.md', 'docs', 'docs/*', 'assets/*', 'LICENSES/*',
                        'LICENSE-*', 'COPYRIGHT', 'REUSE.toml', '.gitignore',
                        '.github/ISSUE_TEMPLATE/*', '.github/CODEOWNERS', '.validation/*'), ()),
+    ('validation tools', ('tools/kani_proofs/*', 'tools/crypto_validation/*'),
+     ('quality', 'tools')),
     ('fuzz tools', ('fuzz/*', 'tools/*', 'userspace/fuzzer/*',
                     'userspace/nilix-syz-fuzzer/*'), ('tools', 'qemu')),
 )

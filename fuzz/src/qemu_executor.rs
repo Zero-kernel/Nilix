@@ -22,6 +22,15 @@ const SYSCALLS: &[u32] = &[
 pub const SMOKE_INPUTS: &[(&str, &[u8])] = &[
     ("getpid", &[2, 1, 0, 1, 0]),
     ("uname", &[1, 12, 1, 3, 0x86, 0x01]),
+    // Same byte decoder as libFuzzer: ERANGE -> success -> ERANGE -> success.
+    (
+        "getcwd_recovery",
+        &[
+            4, 15, 2, 3, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 15, 2, 3, 0, 16, 0, 0, 16, 0, 0, 0, 0, 0,
+            0, 15, 2, 3, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 15, 2, 3, 0, 16, 0, 0, 16, 0, 0, 0, 0, 0,
+            0,
+        ],
+    ),
 ];
 
 /// One allowlisted syscall that has no manual KCOV probe. This is the exact
@@ -143,6 +152,22 @@ mod tests {
             uname.syscalls[0].args,
             vec![Argument::Output { capacity: 390 }]
         );
+    }
+
+    #[test]
+    fn recovery_seed_replays_bounded_output_failures() {
+        let program = parse_fuzzer_input(SMOKE_INPUTS[2].1).unwrap();
+        assert_eq!(program.syscalls.len(), 4);
+        for (call, capacity) in program.syscalls.iter().zip([1, 4096, 1, 4096]) {
+            assert_eq!(call.number, 79);
+            assert_eq!(
+                call.args,
+                vec![
+                    Argument::Output { capacity },
+                    Argument::Immediate(capacity as u64)
+                ]
+            );
+        }
     }
 
     #[test]

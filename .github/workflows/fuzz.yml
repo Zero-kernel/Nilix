@@ -112,6 +112,10 @@ jobs:
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
 
+      - name: Install QEMU corpus seeds
+        if: matrix.target == 'fuzz_syscall_qemu'
+        run: make fuzz-qemu-seeds
+
       # Raw libFuzzer output can include Base64 reproducers and stack traces.
       # Keep plaintext in RUNNER_TEMP. Upload only the sealed age archive.
       - name: Run fuzzer privately

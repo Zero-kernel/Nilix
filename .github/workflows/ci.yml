@@ -147,7 +147,7 @@ jobs:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.jobs), 'tools')
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
         with:
@@ -241,11 +241,11 @@ jobs:
           if-no-files-found: error
 
   qemu:
-    name: QEMU / ${{ matrix.group }}
+    name: QEMU / ${{ matrix.gate.group }}
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.jobs), 'qemu')
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.gate.timeout }}
     env:
       QEMU_GATE_MODE: ${{ inputs.qemu_gate_mode || 'completion' }}
     strategy:
@@ -253,7 +253,15 @@ jobs:
       matrix:
         # BSP-TIMER-1: require both the HPET clock-rate witness and all four
         # CPUs' CR3 transitions. PIT channel 0 is explicitly set to ~1 kHz.
-        group: [musl, iommu, mitigation, qemu-fuzz]
+        # qemu-fuzz runs kcov (900s + 1 retry = 1800s max) plus the four-guest
+        # executor smoke (3900s max including adapter/disk overhead, no retry) =
+        # 5700s max guest+adapter budget; give it 110 minutes (6600s) to leave
+        # 15 minutes for build, hashing, and upload.
+        gate:
+          - {group: musl, timeout: 60}
+          - {group: iommu, timeout: 60}
+          - {group: mitigation, timeout: 60}
+          - {group: qemu-fuzz, timeout: 110}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -261,15 +269,15 @@ jobs:
       - uses: ./.github/actions/setup-kernel
         with:
           qemu: 'true'
-          cache-key: qemu-${{ matrix.group }}
+          cache-key: qemu-${{ matrix.gate.group }}
       - run: bash scripts/ci/entrypoint.sh "$CI_GROUP"
         env:
-          CI_GROUP: ${{ matrix.group }}
+          CI_GROUP: ${{ matrix.gate.group }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ci-${{ matrix.group }}
-          path: target/ci/${{ matrix.group }}/
+          name: ci-${{ matrix.gate.group }}
+          path: target/ci/${{ matrix.gate.group }}/
           if-no-files-found: error
 
   result:

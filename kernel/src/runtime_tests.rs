@@ -478,6 +478,62 @@ impl RuntimeTest for UsercopyBootRootGuardTest {
     }
 }
 
+#[path = "../mm/heap_workflow_test_support.rs"]
+mod heap_workflow;
+
+struct HeapOwnerWorkflowTest;
+
+impl RuntimeTest for HeapOwnerWorkflowTest {
+    fn name(&self) -> &'static str {
+        "heap_owner_workflow"
+    }
+    fn description(&self) -> &'static str {
+        "Replay reserve/refuse/commit/abort/absorb/release with exact owner accounting"
+    }
+    fn run(&self) -> TestResult {
+        fn fallible_fail(args: core::fmt::Arguments<'_>) -> TestResult {
+            // Format into a bounded stack buffer first so diagnostics never
+            // trigger an infallible String allocation/reallocation under heap exhaustion.
+            struct StackBuf {
+                bytes: [u8; 384],
+                len: usize,
+            }
+            impl core::fmt::Write for StackBuf {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let avail = self.bytes.len().saturating_sub(self.len);
+                    let mut take = s.len().min(avail);
+                    while take > 0 && !s.is_char_boundary(take) {
+                        take -= 1;
+                    }
+                    self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+                    self.len += take;
+                    Ok(())
+                }
+            }
+            let mut buf = StackBuf {
+                bytes: [0u8; 384],
+                len: 0,
+            };
+            let _ = core::fmt::write(&mut buf, args);
+            let mut msg = String::new();
+            if msg.try_reserve_exact(buf.len).is_ok() {
+                if let Ok(text) = core::str::from_utf8(&buf.bytes[..buf.len]) {
+                    msg.push_str(text);
+                }
+            }
+            TestResult::Fail(msg)
+        }
+
+        if !mm::heap_budgets_published() {
+            return fallible_fail(format_args!("heap budget publication is required"));
+        }
+        match heap_workflow::run_regressions() {
+            Ok(()) => TestResult::Pass,
+            Err(err) => fallible_fail(format_args!("heap_owner_workflow failed: {:?}", err)),
+        }
+    }
+}
+
 /// Test R186-4 P0-A: VMA/MM metadata heap admission with CoreProcess coexistence
 fn assert_admission_lanes_at_least(
     baseline: mm::HeapAdmissionSnapshot,
@@ -3939,6 +3995,7 @@ impl RuntimeTest for SchedulerSmpGateTest {
 fn runtime_test_registry() -> Vec<&'static dyn RuntimeTest> {
     let mut all_tests: Vec<&'static dyn RuntimeTest> = alloc::vec![
         &HeapAllocationTest,
+        &HeapOwnerWorkflowTest,
         &BuddyAllocatorTest,
         &PcpFrameCacheZeroingAndConservationTest,
         &UsercopyBootRootGuardTest,
