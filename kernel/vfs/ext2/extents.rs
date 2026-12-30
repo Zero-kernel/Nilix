@@ -2607,6 +2607,7 @@ impl Ext2Fs {
                 self.read_physical_block(lb, &mut leaf_pre)?;
                 let mut hdr = decode_header(&leaf_pre)?;
                 if hdr.entries == 0 {
+                    self.check_reclaim_journal_capacity(raw_guard, journal)?;
                     let mut tx = ExtentTxBuilder::try_new(block_size_usize)?;
                     let mut next_raw = *raw_guard;
                     tx.stage_empty_branch(
@@ -2636,6 +2637,7 @@ impl Ext2Fs {
                     if ext_end <= first_freed {
                         break;
                     }
+                    self.check_reclaim_journal_capacity(raw_guard, journal)?;
                     // Free one group-local suffix of this extent.
                     let phys_base = ext.physical()?;
                     let tail_len = (ext_end - first_freed).min(u64::from(ext_len)) as u32;
@@ -3401,6 +3403,7 @@ mod tests {
         data: Mutex<Vec<u8>>,
         before_bitmap: Mutex<Option<Vec<u8>>>,
         before_block: Mutex<Option<(u32, Vec<u8>)>>,
+        write_count: AtomicUsize,
         coalesce: bool,
         #[cfg(feature = "host_harness")]
         pause_bitmap: AtomicUsize,
@@ -3412,6 +3415,7 @@ mod tests {
                 data: Mutex::new(bytes),
                 before_bitmap: Mutex::new(None),
                 before_block: Mutex::new(None),
+                write_count: AtomicUsize::new(0),
                 coalesce: false,
                 #[cfg(feature = "host_harness")]
                 pause_bitmap: AtomicUsize::new(0),
@@ -3486,6 +3490,8 @@ mod tests {
                 }
             }
             guard[off..off + buf.len()].copy_from_slice(buf);
+            // lint-fetch-add: allow
+            self.write_count.fetch_add(1, Ordering::Relaxed);
             Ok(buf.len())
         }
         fn flush(&self) -> Result<(), BlockError> {
@@ -3827,7 +3833,7 @@ mod tests {
     /// the way down to logical block 5. Emptying logical block 5 triggers four
     /// consecutive rotations (an entire 4-step `ReclaimSlice` with zero
     /// `blocks_lo` change) before freeing the empty leaf on the next slice.
-    fn nested_full_deep_extent_image() -> (Vec<u8>, u64, u32) {
+    fn nested_full_deep_extent_image() -> (Vec<u8>, u64, u32, u32) {
         const BLK: usize = 4096;
         const DATA_BLOCKS: u16 = 6;
         let mut img = build_ext4_seeded_image(DATA_BLOCKS);
@@ -3956,7 +3962,7 @@ mod tests {
         for logical in 0..u32::from(DATA_BLOCKS) {
             img[(26 + logical as usize) * BLK] = 0x40 + logical as u8;
         }
-        (img, total_blocks, r4)
+        (img, total_blocks, l4, r4)
     }
 
     #[test]
@@ -4156,7 +4162,7 @@ mod tests {
     fn deep_extent_consecutive_rotations_and_branching_pivot_above_depth_two() {
         let _heap_guard = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
-        let (img, total_blocks, r4_block) = nested_full_deep_extent_image();
+        let (img, total_blocks, l4_block, r4_block) = nested_full_deep_extent_image();
         let dev = Arc::try_new(MemBlockDev::new(img)).unwrap();
         let fs = Ext2Fs::mount(dev.clone()).unwrap();
         let file = fs.lookup(&fs.root_inode(), "seed.bin").unwrap();
@@ -4206,13 +4212,24 @@ mod tests {
         drop(file);
         drop(fs);
 
-        // Recover from the mid-rotation snapshot and finish full reclaim.
+        // Recover from the mid-rotation snapshot and verify JBD2 actually
+        // replayed the first rotation BEFORE any further truncation.
         let recovered = Ext2Fs::mount(Arc::try_new(MemBlockDev::new(rot_snap)).unwrap()).unwrap();
         let rec_file = recovered
             .lookup(&recovered.root_inode(), "seed.bin")
             .unwrap();
         assert_eq!(recovered.statfs().unwrap().f_bfree, free + 1);
         assert_eq!(rec_file.stat().unwrap().blocks, (total_blocks - 1) * 8);
+        let rec_inode = rec_file.as_any().downcast_ref::<Ext2Inode>().unwrap();
+        let rec_root = root_bytes(&rec_inode.raw.read());
+        assert_eq!(decode_idx(&rec_root, 1).unwrap().logical, 1);
+        let mut blk = [0u8; 4096];
+        recovered.read_block(l4_block, &mut blk).unwrap();
+        assert_eq!(decode_header(&blk).unwrap().entries, 1);
+        recovered.read_block(r4_block, &mut blk).unwrap();
+        assert_eq!(decode_header(&blk).unwrap().entries, 2);
+        assert_eq!(decode_idx(&blk, 0).unwrap().logical, 1);
+        assert_eq!(decode_idx(&blk, 1).unwrap().logical, 5);
         for logical in 0..5u64 {
             let mut b = [0u8; 1];
             assert_eq!(rec_file.read_at(logical * 4096, &mut b), Ok(1));
@@ -4228,8 +4245,28 @@ mod tests {
         let _heap_guard = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
-        // Depth-2 tree fits within a 5-home (`max_len == 8`) journal and
-        // unlinks + reclaims completely.
+        // Depth-2 tree fits within a 5-home (`max_len == 8`) journal: direct
+        // truncates (`4096` and `0`) and unlink orphan cleanup all succeed.
+        let dev2_trunc =
+            Arc::try_new(MemBlockDev::new(deep_extent_image_with_journal(2, 340, 8))).unwrap();
+        let fs2_trunc = Ext2Fs::mount(dev2_trunc.clone()).unwrap();
+        let free2_trunc = fs2_trunc.statfs().unwrap().f_bfree;
+        let file2 = fs2_trunc
+            .lookup(&fs2_trunc.root_inode(), "seed.bin")
+            .unwrap();
+        file2.truncate(4096).unwrap();
+        assert_eq!(file2.stat().unwrap().size, 4096);
+        let mut hdr = [0u8; 16];
+        assert_eq!(file2.read_at(0, &mut hdr), Ok(16));
+        assert_eq!(&hdr, b"EXT4-SEED-OKAY!!");
+        file2.truncate(0).unwrap();
+        assert_eq!(file2.stat().unwrap().blocks, 0);
+        assert_eq!(fs2_trunc.statfs().unwrap().f_bfree, free2_trunc + 8);
+        fs2_trunc.shutdown_sync().unwrap();
+        drop((file2, fs2_trunc));
+        let remount2_trunc = Ext2Fs::mount(dev2_trunc).unwrap();
+        assert_eq!(remount2_trunc.statfs().unwrap().f_bfree, free2_trunc + 8);
+
         let dev2 =
             Arc::try_new(MemBlockDev::new(deep_extent_image_with_journal(2, 340, 8))).unwrap();
         let fs2 = Ext2Fs::mount(dev2.clone()).unwrap();
@@ -4252,13 +4289,15 @@ mod tests {
         assert_eq!(remount2.statfs().unwrap().f_bfree, free2 + 8);
 
         // Depth-3 tree with an external pivot requires up to 6 homes for full
-        // reclamation: `unlink` fails closed on `max_len == 8` without
-        // publishing a stranded orphan, while partial tail truncate can still
-        // rotate (4 homes) and prune the empty leaf (5 homes).
+        // reclamation: both `unlink` and destructive `truncate` (`4096`, `0`)
+        // fail closed on `max_len == 8` BEFORE committing any destructive step,
+        // leaving the file intact across retries and remount.
         let dev3 =
             Arc::try_new(MemBlockDev::new(deep_extent_image_with_journal(3, 340, 8))).unwrap();
         let fs3 = Ext2Fs::mount(dev3.clone()).unwrap();
         let free3 = fs3.statfs().unwrap().f_bfree;
+        let file3 = fs3.lookup(&fs3.root_inode(), "seed.bin").unwrap();
+        let blocks3 = file3.stat().unwrap().blocks;
         assert_eq!(
             fs3.unlink(
                 &fs3.root_inode(),
@@ -4270,10 +4309,13 @@ mod tests {
             Err(FsError::NotSupported)
         );
         assert_eq!(fs3.superblock.read().last_orphan, 0);
-        let file3 = fs3.lookup(&fs3.root_inode(), "seed.bin").unwrap();
-        file3.truncate(8192).unwrap();
-        assert_eq!(file3.stat().unwrap().size, 8192);
-        assert_eq!(fs3.statfs().unwrap().f_bfree, free3 + 2);
+        assert_eq!(file3.truncate(4096), Err(FsError::NotSupported));
+        assert_eq!(file3.truncate(0), Err(FsError::NotSupported));
+        // Retry remains consistent and non-destructive.
+        assert_eq!(file3.truncate(4096), Err(FsError::NotSupported));
+        assert_eq!(file3.stat().unwrap().size, 12288);
+        assert_eq!(file3.stat().unwrap().blocks, blocks3);
+        assert_eq!(fs3.statfs().unwrap().f_bfree, free3);
         let mut b = [0u8; 1];
         assert_eq!(file3.read_at(4096, &mut b), Ok(1));
         assert_eq!(b, [0x5a]);
@@ -4282,15 +4324,12 @@ mod tests {
         drop(fs3);
         let remount3 = Ext2Fs::mount(dev3).unwrap();
         assert_eq!(remount3.superblock.read().last_orphan, 0);
-        assert_eq!(
-            remount3
-                .lookup(&remount3.root_inode(), "seed.bin")
-                .unwrap()
-                .stat()
-                .unwrap()
-                .size,
-            8192
-        );
+        let rf3 = remount3.lookup(&remount3.root_inode(), "seed.bin").unwrap();
+        assert_eq!(rf3.stat().unwrap().size, 12288);
+        assert_eq!(rf3.stat().unwrap().blocks, blocks3);
+        assert_eq!(remount3.statfs().unwrap().f_bfree, free3);
+        assert_eq!(rf3.read_at(4096, &mut b), Ok(1));
+        assert_eq!(b, [0x5a]);
     }
 
     #[test]
@@ -4310,6 +4349,7 @@ mod tests {
             .truncate_slice(8192, false, false, &mut slice)
             .unwrap();
         let baseline_disk = dev.data.lock().clone();
+        let writes_before = dev.write_count.load(Ordering::Acquire);
         let base_raw = *inode.raw.read();
         let valid_path = [
             ExtentPathLevel {
@@ -4354,6 +4394,7 @@ mod tests {
                 tx.stage_empty_branch(&fs, journal, &bad_path, &mut raw, &mut scratch),
                 Err(FsError::Invalid)
             );
+            assert_eq!(*dev.data.lock(), baseline_disk);
         }
 
         // 2) Reserved/journal blocks rejected by `stage_index_free`.
@@ -4364,6 +4405,7 @@ mod tests {
                 tx.stage_index_free(&fs, journal, reserved, &mut raw, &mut scratch),
                 Err(FsError::Invalid)
             );
+            assert_eq!(*dev.data.lock(), baseline_disk);
         }
 
         // 3) Insufficient `blocks_lo` rejected without underflow.
@@ -4375,6 +4417,7 @@ mod tests {
                 tx.stage_empty_branch(&fs, journal, &valid_path, &mut raw, &mut scratch),
                 Err(FsError::Invalid)
             );
+            assert_eq!(*dev.data.lock(), baseline_disk);
         }
 
         // 4) Non-unary right sibling (`rh.entries != 1`).
@@ -4394,12 +4437,14 @@ mod tests {
                 },
             );
             dev.data.lock()[31 * 4096..32 * 4096].copy_from_slice(&bad_right);
+            let injected = dev.data.lock().clone();
             let mut tx = ExtentTxBuilder::try_new(4096).unwrap();
             let mut raw = base_raw;
             assert_eq!(
                 tx.stage_empty_branch(&fs, journal, &valid_path, &mut raw, &mut scratch),
                 Err(FsError::Invalid)
             );
+            assert_eq!(*dev.data.lock(), injected);
             dev.data.lock().copy_from_slice(&baseline_disk);
         }
 
@@ -4417,12 +4462,14 @@ mod tests {
                 },
             );
             dev.data.lock()[31 * 4096..32 * 4096].copy_from_slice(&bad_right);
+            let injected = dev.data.lock().clone();
             let mut tx = ExtentTxBuilder::try_new(4096).unwrap();
             let mut raw = base_raw;
             assert_eq!(
                 tx.stage_empty_branch(&fs, journal, &valid_path, &mut raw, &mut scratch),
                 Err(FsError::Invalid)
             );
+            assert_eq!(*dev.data.lock(), injected);
             dev.data.lock().copy_from_slice(&baseline_disk);
         }
 
@@ -4440,12 +4487,14 @@ mod tests {
                 },
             );
             dev.data.lock()[29 * 4096..30 * 4096].copy_from_slice(&bad_left);
+            let injected = dev.data.lock().clone();
             let mut tx = ExtentTxBuilder::try_new(4096).unwrap();
             let mut raw = base_raw;
             assert_eq!(
                 tx.stage_empty_branch(&fs, journal, &valid_path, &mut raw, &mut scratch),
                 Err(FsError::Invalid)
             );
+            assert_eq!(*dev.data.lock(), injected);
             dev.data.lock().copy_from_slice(&baseline_disk);
         }
 
@@ -4468,20 +4517,24 @@ mod tests {
                 tx.stage_empty_branch(&fs, journal, &valid_path, &mut raw, &mut scratch),
                 Err(FsError::Invalid)
             );
+            assert_eq!(*dev.data.lock(), baseline_disk);
         }
 
         // 8) Cleared allocation bit in block bitmap for target index block 31.
         {
             dev.data.lock()[2 * 4096 + 31 / 8] &= !(1u8 << (31 % 8));
+            let injected = dev.data.lock().clone();
             let mut tx = ExtentTxBuilder::try_new(4096).unwrap();
             let mut raw = base_raw;
             assert_eq!(
                 tx.stage_empty_branch(&fs, journal, &valid_path, &mut raw, &mut scratch),
                 Err(FsError::Invalid)
             );
+            assert_eq!(*dev.data.lock(), injected);
             dev.data.lock().copy_from_slice(&baseline_disk);
         }
 
+        assert_eq!(dev.write_count.load(Ordering::Acquire), writes_before);
         assert_eq!(*dev.data.lock(), baseline_disk);
     }
 
