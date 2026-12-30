@@ -7393,13 +7393,6 @@ impl SocketTable {
         Self::encode_adv_window(tcb, available.max(committed_right))
     }
 
-    /// Build an ACK segment carrying SACK blocks (RFC 2018).
-    ///
-    /// If SACK is negotiated and the OOO queue is non-empty, SACK blocks are
-    /// serialized into TCP options. Otherwise a plain ACK is emitted.
-    ///
-    /// The most recently received OOO range is placed first in the SACK block
-    /// list per RFC 2018 Section 3 recommendation.
     /// Pure serialization of a TCP segment without mutating ACK or advertised
     /// receive-window bookkeeping on `tcb` so callers can defer bookkeeping
     /// until admission succeeds.
@@ -7555,6 +7548,13 @@ impl SocketTable {
         self.build_tcb_ack(tcb, src_ip, dst_ip, src_port, dst_port, adv)
     }
 
+    /// Build an ACK segment carrying SACK blocks (RFC 2018).
+    ///
+    /// If SACK is negotiated and the OOO queue is non-empty, SACK blocks are
+    /// serialized into TCP options. Otherwise a plain ACK is emitted.
+    ///
+    /// When the cumulative ACK does not advance, the most recently received
+    /// OOO range must come first (RFC 2018 section 4).
     fn build_sack_ack(
         &self,
         tcb: &mut TcpControlBlock,
