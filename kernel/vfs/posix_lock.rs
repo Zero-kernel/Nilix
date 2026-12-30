@@ -218,6 +218,23 @@ pub fn normalize_byte_range(
 struct InodeLockState {
     _permit: LockedInode,
     ranges: AdmittedVec<ByteRangeLock>,
+    // Ranges are sorted by start. A long shared read can extend beyond
+    // the last entry, so only the maximum end proves a gap at the tail.
+    max_end: u64,
+}
+
+impl InodeLockState {
+    fn retain_ranges(&mut self, mut keep: impl FnMut(&ByteRangeLock) -> bool) {
+        let mut max_end = 0;
+        self.ranges.retain_capacity(|r| {
+            if !keep(r) {
+                return false;
+            }
+            max_end = max_end.max(r.end);
+            true
+        });
+        self.max_end = max_end;
+    }
 }
 
 /// Active blocking wait edge for wait-for-graph `EDEADLK` cycle detection.
@@ -318,17 +335,23 @@ impl RangeEdit {
 
     // Return the number of elements visited during compaction and rotation.
     // The count is used by the full-size hosted regression.
-    fn commit(&self, ranges: &mut AdmittedVec<ByteRangeLock>) -> usize {
+    fn commit(&self, state: &mut InodeLockState) -> usize {
         let mut touched = 0;
-        ranges.retain_capacity(|r| {
-            touched += 1;
-            !self.replaces(r)
-        });
+        if self.removed != 0 {
+            touched = state.ranges.len();
+            state.retain_ranges(|r| !self.replaces(r));
+        }
+        let ranges = &mut state.ranges;
         for &r in self.pieces.iter().flatten() {
-            let pos = ranges.as_slice().partition_point(|e| e.start <= r.start);
-            ranges.try_push(r).expect("reserved range growth");
+            let pos = if r.start > state.max_end {
+                ranges.len()
+            } else {
+                ranges.as_slice().partition_point(|e| e.start <= r.start)
+            };
+            ranges.push_reserved(r).expect("reserved range growth");
             touched += ranges.len() - pos;
             ranges.as_mut_slice()[pos..].rotate_right(1);
+            state.max_end = state.max_end.max(r.end);
         }
         touched
     }
@@ -338,6 +361,9 @@ struct PosixLockTable {
     inodes: AdmittedMap<LockKey, InodeLockState>,
     holds: AdmittedMap<(LockOwner, LockKey), FileLockCharge>,
     process_lock_count: usize,
+    // Existing-inode edits: planned, relocated, compacted and rotated records.
+    #[cfg(test)]
+    range_visits: usize,
 }
 
 static LOCKED_INODES: AtomicUsize = AtomicUsize::new(0);
@@ -348,6 +374,8 @@ impl PosixLockTable {
             inodes: AdmittedMap::new(HeapClass::Vfs),
             holds: AdmittedMap::new(HeapClass::Vfs),
             process_lock_count: 0,
+            #[cfg(test)]
+            range_visits: 0,
         }
     }
 
@@ -424,6 +452,7 @@ impl PosixLockTable {
                     InodeLockState {
                         _permit: permit,
                         ranges,
+                        max_end: end,
                     },
                 )
                 .is_err()
@@ -438,10 +467,18 @@ impl PosixLockTable {
                 wake_waiters: false,
             });
         };
-        let Some(edit) = RangeEdit::plan(state.ranges.as_slice(), owner, desired, start, end)
-        else {
+        // A strict gap excludes both conflicts and same-kind coalescing.
+        // Append through the usual capacity and original-UID admission path.
+        let candidates = if start > state.max_end.saturating_add(1) {
+            &[][..]
+        } else {
+            state.ranges.as_slice()
+        };
+        let Some(edit) = RangeEdit::plan(candidates, owner, desired, start, end) else {
             return Ok(ApplyOutcome::WouldBlock);
         };
+        #[cfg(test)]
+        let planned = candidates.len();
         if desired.is_none() && edit.removed == 0 {
             return Ok(ApplyOutcome::Done {
                 wake_waiters: false,
@@ -475,6 +512,12 @@ impl PosixLockTable {
                 .map_err(|_| SyscallError::ENOLCK)?;
             0
         };
+        #[cfg(test)]
+        let relocated = if capacity.is_some() {
+            state.ranges.len()
+        } else {
+            0
+        };
         if let Some(prepared) = capacity {
             if state.ranges.install_prepared(prepared).is_err() {
                 // Only positive growth can need capacity. Returning the
@@ -492,7 +535,11 @@ impl PosixLockTable {
                 return Err(SyscallError::ENOLCK);
             }
         }
-        edit.commit(&mut state.ranges);
+        let _touched = edit.commit(state);
+        #[cfg(test)]
+        {
+            self.range_visits += planned + relocated + _touched;
+        }
         if matches!(owner, LockOwner::Process(_)) {
             self.process_lock_count = self.process_lock_count - edit.removed + added;
         }
@@ -512,7 +559,7 @@ impl PosixLockTable {
             .inodes
             .get_mut(&key)
             .expect("record lock without inode");
-        state.ranges.retain(|r| r.owner != owner);
+        state.retain_ranges(|r| r.owner != owner);
         if matches!(owner, LockOwner::Process(_)) {
             self.process_lock_count -= charge.units();
         }
@@ -897,7 +944,14 @@ mod tests {
             RangeEdit::plan(&ranges, owner, Some(RangeLockKind::Write), 0, OFFSET_MAX).unwrap();
         assert_eq!(edit.removed, MAX_RANGES_PER_INODE);
         assert_eq!(edit.pieces.iter().flatten().count(), 1);
-        let touched = edit.commit(&mut ranges);
+        let mut state = InodeLockState {
+            _permit: LockedInode::reserve(&LOCKED_INODES, MAX_LOCKED_INODES).unwrap(),
+            max_end: ranges.last().unwrap().end,
+            ranges,
+        };
+        let touched = edit.commit(&mut state);
+        assert_eq!(state.max_end, OFFSET_MAX);
+        let ranges = &state.ranges;
         assert_eq!(touched, MAX_RANGES_PER_INODE + 1);
         assert_eq!(ptr, ranges.as_ptr());
         assert_eq!(ranges.len(), 1);
@@ -934,7 +988,28 @@ mod tests {
                 .try_apply(key, other, Some(RangeLockKind::Read), pos, pos)
                 .unwrap();
         }
-        let before = table.inodes.get(&key).unwrap().ranges.as_ptr();
+        let state = table.inodes.get(&key).unwrap();
+        let before = state.ranges.as_ptr();
+        let max_end = state.max_end;
+        let process_count = table.process_lock_count;
+        // A transferred OFD cannot append against B's quota. Refusal must
+        // leave the original backing, tail bound and both owners intact.
+        assert_eq!(
+            table.try_apply(
+                key,
+                shared,
+                Some(RangeLockKind::Read),
+                max_end + 2,
+                OFFSET_MAX
+            ),
+            Err(SyscallError::ENOLCK)
+        );
+        assert_eq!(table.inodes.get(&key).unwrap().max_end, max_end);
+        assert_eq!(table.process_lock_count, process_count);
+        assert_eq!(
+            table.holds.get(&(other, key)).unwrap().units(),
+            process_count
+        );
         // Splitting a transferred OFD still needs space under A's limit.
         assert_eq!(
             table.try_apply(key, shared, None, 30, 59),
@@ -952,6 +1027,112 @@ mod tests {
         assert!(FileLockCharge::try_waiter().is_some());
         assert!(FileLockCharge::try_new().is_some());
         set_current_owner(None);
+    }
+
+    #[test]
+    fn independent_appends_then_interior_conversion_and_eof_merge() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut table = PosixLockTable::new();
+        let key = LockKey { fs_id: 7, ino: 43 };
+        let owner = LockOwner::Process(101);
+        let write = Some(RangeLockKind::Write);
+        let quiet = Ok(ApplyOutcome::Done {
+            wake_waiters: false,
+        });
+        const COUNT: usize = 1024;
+        for i in 0..COUNT {
+            let start = i as u64 * 16;
+            assert_eq!(table.try_apply(key, owner, write, start, start + 7), quiet);
+        }
+        // One insertion per edit plus geometric backing growth. Scanning or
+        // compacting each prefix would visit 523,776 old records per pass.
+        assert!(
+            (COUNT - 1..2 * COUNT).contains(&table.range_visits),
+            "range visits: {}",
+            table.range_visits
+        );
+        let state = table.inodes.get(&key).unwrap();
+        assert_eq!(state.ranges.len(), COUNT);
+        assert_eq!(state.max_end, (COUNT as u64 - 1) * 16 + 7);
+        assert_eq!(table.holds.get(&(owner, key)).unwrap().units(), COUNT);
+        assert_eq!(table.process_lock_count, COUNT);
+
+        let mid = COUNT / 2;
+        let base = mid as u64 * 16;
+        assert_eq!(
+            table.try_apply(key, owner, Some(RangeLockKind::Read), base + 2, base + 5),
+            Ok(ApplyOutcome::Done { wake_waiters: true })
+        );
+        let ranges = &table.inodes.get(&key).unwrap().ranges;
+        assert_eq!(ranges.len(), COUNT + 2);
+        for (i, kind, start, end) in [
+            (mid, RangeLockKind::Write, base, base + 1),
+            (mid + 1, RangeLockKind::Read, base + 2, base + 5),
+            (mid + 2, RangeLockKind::Write, base + 6, base + 7),
+        ] {
+            assert_eq!(
+                ranges[i],
+                ByteRangeLock {
+                    owner,
+                    kind,
+                    start,
+                    end
+                }
+            );
+        }
+        assert_eq!(table.holds.get(&(owner, key)).unwrap().units(), COUNT + 2);
+        assert_eq!(
+            table.try_apply(key, owner, write, base + 2, OFFSET_MAX),
+            quiet
+        );
+        let state = table.inodes.get(&key).unwrap();
+        assert_eq!(state.ranges.len(), mid + 1);
+        assert_eq!(state.max_end, OFFSET_MAX);
+        assert_eq!(
+            (state.ranges[mid].start, state.ranges[mid].end),
+            (base, OFFSET_MAX)
+        );
+        assert_eq!(table.holds.get(&(owner, key)).unwrap().units(), mid + 1);
+        assert_eq!(table.process_lock_count, mid + 1);
+    }
+
+    #[test]
+    fn tail_bound_covers_earlier_readers_and_shrinks_on_release() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut table = PosixLockTable::new();
+        let key = LockKey { fs_id: 7, ino: 44 };
+        let reader = LockOwner::Ofd(5);
+        let writer = LockOwner::Process(5);
+        let read = Some(RangeLockKind::Read);
+        let write = Some(RangeLockKind::Write);
+        let quiet = Ok(ApplyOutcome::Done {
+            wake_waiters: false,
+        });
+        assert_eq!(table.try_apply(key, reader, read, 0, OFFSET_MAX), quiet);
+        assert_eq!(table.try_apply(key, writer, read, 10, 20), quiet);
+        assert_eq!(
+            table.try_apply(key, writer, write, 40, 60),
+            Ok(ApplyOutcome::WouldBlock)
+        );
+        assert_eq!(table.inodes.get(&key).unwrap().max_end, OFFSET_MAX);
+        assert!(table.release_owner_on_inode(key, reader));
+        assert_eq!(table.inodes.get(&key).unwrap().max_end, 20);
+        assert_eq!(table.try_apply(key, writer, write, 40, 60), quiet);
+        assert_eq!(
+            table.try_apply(key, writer, None, 45, OFFSET_MAX),
+            Ok(ApplyOutcome::Done { wake_waiters: true })
+        );
+        assert_eq!(table.inodes.get(&key).unwrap().max_end, 44);
+        assert_eq!(table.try_apply(key, writer, write, 45, OFFSET_MAX), quiet);
+        let state = table.inodes.get(&key).unwrap();
+        assert_eq!(state.ranges.len(), 2);
+        assert_eq!(
+            (state.ranges[1].start, state.ranges[1].end),
+            (40, OFFSET_MAX)
+        );
+        assert_eq!(state.max_end, OFFSET_MAX);
     }
 
     #[test]
