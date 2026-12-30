@@ -13783,7 +13783,7 @@ pub fn charge_task_exec_budgets_with_samples_and_rt(
             record_deferred_cgroup_debt(cpu_id, proc.pid);
         }
     }
-    let enforce_quota = !proc.needs_exit_progress();
+    let enforce_quota = !proc.is_cgroup_throttle_exempt();
     let mut preempted_by_quota = false;
     let mut quota_contention_deferred = false;
     let debt_sys_ns = base_debt_sys_ns
@@ -14495,7 +14495,7 @@ pub fn settle_remote_exec_locked_with_outcome(
         .saturating_sub(known_sys_ns)
         .saturating_sub(total_unclassified_ns);
     let mut need_kick = false;
-    let enforce_quota = !proc.needs_exit_progress();
+    let enforce_quota = !proc.is_cgroup_throttle_exempt();
     if defer_cgroup_for_blocking_flush {
         proc.cpu_quota_debt_cgid = charged_cgid;
         proc.cpu_quota_debt_ns = total_charge_ns;

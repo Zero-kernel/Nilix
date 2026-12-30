@@ -12996,6 +12996,13 @@ pub struct Process {
     /// guard for exactly-once, while a pre-set Zombie no longer suppresses it.
     pub teardown_claimed: core::sync::atomic::AtomicBool,
 
+    /// Published (`Release`) while this task holds a host-wide `execve`
+    /// `TransientPeakGuard` slot (or has a pending exec handoff carrying one).
+    /// Exempts the task from cgroup `cpu.max` throttling and `cgroup.freeze`
+    /// until it releases the global exec slot so a frozen/throttled tenant
+    /// cannot starve unrelated processes' `execve` calls.
+    pub exec_peak_held: core::sync::atomic::AtomicBool,
+
     /// Published (Release) once exit-time robust-futex and PI-futex ownership
     /// cleanup (`notify_robust_futex_cleanup` -> `walk_dying_robust_list` +
     /// `release_pi_states_of`) has COMPLETED for this task. Allows a
@@ -14015,6 +14022,7 @@ impl Process {
                 seccomp_generation: _,
                 watchdog_handle: _,
                 teardown_claimed: _,
+                exec_peak_held: _,
                 futex_cleanup_done: _,
                 teardown_done: _,
                 perf_exit_cpu_ns: _,
@@ -14273,6 +14281,7 @@ impl Process {
         addr_of_mut!((*dst).watchdog_handle).write(None);
         // Teardown bookkeeping starts unclaimed / not-done.
         addr_of_mut!((*dst).teardown_claimed).write(core::sync::atomic::AtomicBool::new(false));
+        addr_of_mut!((*dst).exec_peak_held).write(core::sync::atomic::AtomicBool::new(false));
         addr_of_mut!((*dst).futex_cleanup_done).write(core::sync::atomic::AtomicBool::new(false));
         addr_of_mut!((*dst).teardown_done).write(core::sync::atomic::AtomicBool::new(false));
         addr_of_mut!((*dst).perf_exit_cpu_ns).write(None);
@@ -16142,6 +16151,52 @@ impl Process {
     #[inline]
     pub fn needs_exit_progress(&self) -> bool {
         self.pending_kill.load(Ordering::Acquire) || self.teardown_claimed.load(Ordering::Acquire)
+    }
+
+    /// True when this task must not be excluded by cgroup `cpu.max` throttling
+    /// or `cgroup.freeze`: either it is performing fatal exit teardown, or it
+    /// currently owns a host-wide `execve` `TransientPeakGuard` slot.
+    #[inline]
+    pub fn is_cgroup_throttle_exempt(&self) -> bool {
+        self.needs_exit_progress() || self.exec_peak_held.load(Ordering::Acquire)
+    }
+
+    /// Record or clear the in-flight ELF-loading CR3 root for this task in a
+    /// lock-free side-table so `Process` stays within its 3776-byte PCB budget.
+    #[inline]
+    pub fn set_exec_loading_space(&self, space: usize) {
+        set_exec_loading_space_for_pid(self.pid, space);
+    }
+
+    /// Clear any in-flight ELF-loading CR3 root recorded for this task.
+    #[inline]
+    pub fn clear_exec_loading_space(&self) {
+        clear_exec_loading_space_for_pid(self.pid);
+    }
+
+    /// Return the in-flight ELF-loading CR3 root for this task (`0` outside
+    /// `exec_from_bytes`'s active loading window).
+    #[inline]
+    pub fn exec_loading_space(&self) -> usize {
+        exec_loading_space_for_pid(self.pid)
+    }
+
+    /// Effective `(kernel_cr3, user_cr3, single_mm)` for scheduler context
+    /// switches. While `exec_from_bytes` is populating `exec_loading_space`
+    /// prior to commit/rollback, rescheduling must save and restore that
+    /// in-flight root instead of the pre-exec `memory_space`.
+    #[inline]
+    pub fn active_switch_memory_spaces(&self) -> (usize, usize, bool) {
+        let loading = self.exec_loading_space();
+        if loading != 0 {
+            (loading, 0, true)
+        } else {
+            (
+                self.memory_space,
+                self.user_memory_space,
+                self.memory_space != 0 && Arc::strong_count(&self.mm) == 1,
+            )
+        }
     }
 
     /// True when the scheduler must exclude this task as stopped.
@@ -18747,6 +18802,7 @@ fn try_pop_recycled_pcb_for_fork(
                 seccomp_generation: _,
                 watchdog_handle: _,
                 teardown_claimed: _,
+                exec_peak_held: _,
                 futex_cleanup_done: _,
                 teardown_done: _,
                 perf_exit_cpu_ns: _,
@@ -18843,6 +18899,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.user_stack = None;
         proc.memory_space = 0;
         proc.user_memory_space = 0;
+        proc.clear_exec_loading_space();
         // mm, files, cap_table, fs, credentials already reset on park
         proc.files_released = false;
         proc.reset_task_nproc_locked();
@@ -18930,6 +18987,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.seccomp_generation = 0;
         proc.watchdog_handle = None;
         proc.teardown_claimed.store(false, Ordering::Release);
+        proc.exec_peak_held.store(false, Ordering::Release);
         proc.futex_cleanup_done.store(false, Ordering::Release);
         proc.teardown_done.store(false, Ordering::Release);
         proc.perf_exit_cpu_ns = None;
@@ -22222,7 +22280,11 @@ pub fn publish_exec_handoff(
             drop(leader);
             return Err((handoff, HandoffRefusal::LeaderGone));
         }
+        let has_peak = handoff.peak.is_some();
         leader.exec_handoff = Some(handoff);
+        if has_peak {
+            leader.exec_peak_held.store(true, Ordering::Release);
+        }
         leader.bump_task_slow_event_seq();
         // lint-fetch-add: allow (at most one pending handoff per group)
         EXEC_HANDOFFS_PENDING.fetch_add(1, Ordering::AcqRel);
@@ -37103,11 +37165,108 @@ pub(crate) fn release_fs_on_exit_for_test(process: &ProcessArc) {
 /// `PROCESS_TABLE.lock()` in canonical `PROCESS_TABLE -> PCB` order, and decide
 /// single-owner final teardown ownership of `old_space`.
 ///
-/// Linearizes strictly against `cleanup_zombie()` and `detach_vfork_child_shared_vm()`
-/// (all three take `PROCESS_TABLE.lock()`), so `old_space` is freed by the sole
-/// last owner — never double-freed and never leaked. Return the old image
-/// generation for deferred io_uring cleanup. A detached mm already carries
-/// its new policy and generation, leaving the parent's mm unchanged.
+/// Serializes concurrent slow-path `commit_exec_memory_space_swap` callers
+/// (shared `CLONE_VM` / `vfork` address spaces) without taking the global
+/// `PROCESS_TABLE.lock()` write lock. Linearizes against `cleanup_zombie()` and
+/// `detach_vfork_child_shared_vm()` via `PROCESS_TABLE.read()` vs their write
+/// lock, while leaving `get_process()` completely unblocked on all CPUs.
+/// Lock-free side-table mapping a task PID to its in-flight ELF-loading CR3
+/// root during `exec_from_bytes` (between `activate_memory_space_exclusive`
+/// and commit/rollback). Kept outside `Process` so the PCB stays within its
+/// 3776-byte budget while adding only one atomic load (`== 0`) on normal
+/// context switches (#443 `kc-fork-exec-12`).
+const MAX_EXEC_LOADING_SLOTS: usize = 64;
+
+struct ExecLoadingSlot {
+    pid_key: AtomicUsize,
+    space: AtomicUsize,
+}
+
+impl ExecLoadingSlot {
+    const fn empty() -> Self {
+        Self {
+            pid_key: AtomicUsize::new(0),
+            space: AtomicUsize::new(0),
+        }
+    }
+}
+
+static EXEC_LOADING_SLOTS: [ExecLoadingSlot; MAX_EXEC_LOADING_SLOTS] =
+    [const { ExecLoadingSlot::empty() }; MAX_EXEC_LOADING_SLOTS];
+static EXEC_LOADING_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn exec_loading_pid_key(pid: ProcessId) -> usize {
+    pid.wrapping_add(1).max(1)
+}
+
+fn set_exec_loading_space_for_pid(pid: ProcessId, space: usize) {
+    if space == 0 {
+        clear_exec_loading_space_for_pid(pid);
+        return;
+    }
+    let key = exec_loading_pid_key(pid);
+    for slot in EXEC_LOADING_SLOTS.iter() {
+        if slot.pid_key.load(Ordering::Acquire) == key {
+            slot.space.store(space, Ordering::Release);
+            return;
+        }
+    }
+    for slot in EXEC_LOADING_SLOTS.iter() {
+        if slot
+            .pid_key
+            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            slot.space.store(space, Ordering::Release);
+            let _ = EXEC_LOADING_ACTIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_add(1))
+            });
+            return;
+        }
+    }
+}
+
+fn clear_exec_loading_space_for_pid(pid: ProcessId) {
+    if EXEC_LOADING_ACTIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let key = exec_loading_pid_key(pid);
+    for slot in EXEC_LOADING_SLOTS.iter() {
+        if slot.pid_key.load(Ordering::Acquire) == key {
+            slot.space.store(0, Ordering::Release);
+            slot.pid_key.store(0, Ordering::Release);
+            let _ = EXEC_LOADING_ACTIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+            return;
+        }
+    }
+}
+
+#[inline]
+fn exec_loading_space_for_pid(pid: ProcessId) -> usize {
+    if EXEC_LOADING_ACTIVE.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let key = exec_loading_pid_key(pid);
+    for slot in EXEC_LOADING_SLOTS.iter() {
+        if slot.pid_key.load(Ordering::Acquire) == key {
+            return slot.space.load(Ordering::Acquire);
+        }
+    }
+    0
+}
+
+static SHARED_AS_SWAP_LOCK: Mutex<()> = Mutex::new(());
+
+/// Linearizes strictly against `cleanup_zombie()` and `detach_vfork_child_shared_vm()`,
+/// so `old_space` is freed by the sole last owner — never double-freed and never
+/// leaked. Standalone processes (`detached_mm.is_none()` and sole `Arc<MmLock>`
+/// owner) commit under `process.lock()` alone without touching `PROCESS_TABLE`
+/// or any other PCB lock. Return the old image generation for deferred io_uring
+/// cleanup. A detached mm already carries its new policy and generation, leaving
+/// the parent's mm unchanged.
 pub(crate) fn commit_exec_memory_space_swap(
     pid: ProcessId,
     process: &ProcessArc,
@@ -37123,8 +37282,64 @@ pub(crate) fn commit_exec_memory_space_swap(
     u64,
     crate::syscall::uring_security::ExecPerfDetach,
 ) {
+    // Fast path for standalone execs: when we are NOT detaching from a shared
+    // vfork mm and `Arc::strong_count(&proc.mm) == 1` while holding `proc.lock()`,
+    // no other live task or zombie can reference `old_space`. Commit without
+    // touching `PROCESS_TABLE` or locking any other PCB.
+    if detached_mm.is_none() {
+        loop {
+            let mut proc = process.lock();
+            let old_space = proc.memory_space;
+            let sole_owner = old_space == 0 || Arc::strong_count(&proc.mm) == 1;
+            if !sole_owner {
+                break;
+            }
+            let old_user_space = proc.user_memory_space;
+            let old_exec_gen = proc.mm.exec_gen();
+            let Some(mut mm) = proc.mm.try_lock_mut_for_fault() else {
+                drop(proc);
+                core::hint::spin_loop();
+                continue;
+            };
+            mm.apply_exec_access(at_secure, &proc.user_ns);
+            drop(mm);
+            let exec_proc_gen = proc.generation;
+            let exec_cpu_ns = proc.cpu_time.saturating_mul(1_000_000);
+            let new_revocation_gen = if at_secure {
+                proc.thread_group.record_perf_exec_revocation(exec_cpu_ns)
+            } else {
+                proc.thread_group.perf_exec_revocation_gen()
+            };
+            let perf_detach = crate::syscall::uring_security::ExecPerfDetach {
+                pid,
+                generation: exec_proc_gen,
+                old_exec_gen,
+                new_revocation_gen,
+                exec_cpu_ns,
+                revoked_unpriv: at_secure,
+            };
+            proc.memory_space = new_memory_space;
+            proc.user_memory_space = new_user_memory_space;
+            proc.clear_exec_loading_space();
+            drop(proc);
+            return (
+                old_space,
+                old_user_space,
+                old_space != 0,
+                None,
+                old_exec_gen,
+                perf_detach,
+            );
+        }
+    }
+
+    // Shared-mm / vfork-detach slow path: serialize against sibling slow-path
+    // execs with `SHARED_AS_SWAP_LOCK` and against `cleanup_zombie()` /
+    // `detach_vfork_child_shared_vm()` via `PROCESS_TABLE.read()` (never the
+    // global `PROCESS_TABLE.lock()` write lock, so `get_process()` never stalls).
+    let _swap_guard = SHARED_AS_SWAP_LOCK.lock();
     let (table, old_space, old_user_space, displaced_old_mm, old_exec_gen, perf_detach) = loop {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         let mut proc = process.lock();
         let old_space = proc.memory_space;
         let old_user_space = proc.user_memory_space;
@@ -37134,6 +37349,8 @@ pub(crate) fn commit_exec_memory_space_swap(
             // republishing a VMA table under PROCESS_TABLE. A busy mm causes
             // both outer guards to drop on retry, before any state changes.
             let Some(mut mm) = proc.mm.try_lock_mut_for_fault() else {
+                drop(proc);
+                drop(table);
                 core::hint::spin_loop();
                 continue;
             };
@@ -37162,6 +37379,7 @@ pub(crate) fn commit_exec_memory_space_swap(
         let displaced = detached_mm.map(|(new_mm, res)| proc.commit_detached_mm(new_mm, res));
         proc.memory_space = new_memory_space;
         proc.user_memory_space = new_user_memory_space;
+        proc.clear_exec_loading_space();
         break (
             table,
             old_space,
@@ -37194,6 +37412,7 @@ pub(crate) fn commit_exec_memory_space_swap(
         None
     };
     drop(table);
+    drop(_swap_guard);
     (
         old_space,
         old_user_space,
@@ -43898,6 +44117,88 @@ mod process_hotpath_tests {
         assert!(Arc::ptr_eq(&mm.user_ns, &next_ns));
         assert_ne!(mm.mm_exec_gen, retired_gen);
         assert_eq!(mm.mm_exec_gen, c.mm.exec_gen());
+    }
+
+    #[test]
+    fn exec_commit_fast_path_skips_bystander_pcb_and_clears_loading_space() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let exec_proc =
+            Process::try_new_pcb(10, 1, ProcessNameSnapshot::from_parts("exec-fast", ""), 10)
+                .expect("exec PCB");
+        let bystander = Process::try_new_pcb(
+            11,
+            1,
+            ProcessNameSnapshot::from_parts("fork-bystander", ""),
+            10,
+        )
+        .expect("bystander PCB");
+
+        const OLD_AS: usize = 0x1111_0000;
+        const OLD_USER_AS: usize = 0x1112_0000;
+        const NEW_AS: usize = 0x2222_0000;
+        const NEW_USER_AS: usize = 0x2223_0000;
+
+        let (exec_slot, bystander_slot) = {
+            let mut table = PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).unwrap();
+            }
+            let e_idx = table.len();
+            table.try_push(Some(Arc::clone(&exec_proc))).unwrap();
+            let b_idx = table.len();
+            table.try_push(Some(Arc::clone(&bystander))).unwrap();
+            exec_proc.lock().pid = e_idx;
+            bystander.lock().pid = b_idx;
+            (e_idx, b_idx)
+        };
+        struct Cleanup(usize, usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                clear_exec_loading_space_for_pid(self.0);
+                let mut table = PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+                if let Some(s) = table.get_mut(self.1) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup(exec_slot, bystander_slot);
+
+        {
+            let mut p = exec_proc.lock();
+            p.memory_space = OLD_AS;
+            p.user_memory_space = OLD_USER_AS;
+            p.set_exec_loading_space(NEW_AS);
+            // While exec_loading_space is active, context switches must use it
+            // with user_cr3 = 0 and single_mm = true.
+            assert_eq!(p.active_switch_memory_spaces(), (NEW_AS, 0, true));
+            // exec_peak_held exempts from cgroup throttling without marking exit.
+            assert!(!p.is_cgroup_throttle_exempt());
+            p.exec_peak_held.store(true, Ordering::Release);
+            assert!(p.is_cgroup_throttle_exempt());
+            assert!(!p.needs_exit_progress());
+            p.exec_peak_held.store(false, Ordering::Release);
+            assert!(!p.is_cgroup_throttle_exempt());
+        }
+
+        // Hold an unrelated bystander PCB lock (modeling a long-running fork)
+        // AND a PROCESS_TABLE read lock: standalone commit_exec_memory_space_swap
+        // must complete without deadlocking on either.
+        let _bystander_guard = bystander.lock();
+        let _table_reader = PROCESS_TABLE.read();
+        let (old_s, old_u, owns_old, owned_mm, _, _) =
+            commit_exec_memory_space_swap(exec_slot, &exec_proc, NEW_AS, NEW_USER_AS, false, None);
+        drop(_table_reader);
+        drop(_bystander_guard);
+
+        assert_eq!((old_s, old_u), (OLD_AS, OLD_USER_AS));
+        assert!(owns_old);
+        assert!(owned_mm.is_none());
+        let p = exec_proc.lock();
+        assert_eq!(p.exec_loading_space(), 0);
+        assert_eq!(p.active_switch_memory_spaces(), (NEW_AS, NEW_USER_AS, true));
     }
 
     #[test]
