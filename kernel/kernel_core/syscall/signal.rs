@@ -705,6 +705,11 @@ pub(super) fn sys_kill(pid: i32, sig: i32, entry_proc: Option<&ProcessArc>) -> S
         return kill_common(pid as ProcessId, sig, KillTarget::Process, None, entry_proc);
     }
 
+    sys_kill_group_or_broadcast(pid, sig)
+}
+
+#[inline(never)]
+fn sys_kill_group_or_broadcast(pid: i32, sig: i32) -> SyscallResult {
     // POSIX process-group and broadcast kill(2):
     // - pid == 0  -> every process in caller's process group
     // - pid < -1  -> every process in process group `-pid`
@@ -734,69 +739,154 @@ pub(super) fn sys_kill(pid: i32, sig: i32, entry_proc: Option<&ProcessArc>) -> S
         None // pid == -1 broadcast
     };
 
-    // Snapshot matching thread-group leaders in caller's namespace without
-    // holding PROCESS_TABLE across kill_common.
-    let mut targets: Vec<ProcessId> = Vec::new();
-    {
-        let table = crate::process::PROCESS_TABLE.lock();
-        for (slot_pid, slot) in table.iter().enumerate() {
-            let Some(arc) = slot else { continue };
-            let p = arc.lock();
-            if p.tgid != slot_pid
-                || matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+    // Scan matching thread-group leaders in bounded, allocation-free stack
+    // batches under `PROCESS_TABLE.read()`, deferring self-delivery strictly
+    // by global `slot_pid == self_tgid` so namespace-PID collisions and
+    // non-leader callers never misclassify or drop targets (#448).
+    let mut self_target: Option<(ProcessId, ProcessId)> = None;
+    let mut found_any = false;
+    let mut delivered = 0usize;
+    let mut last_err: Option<SyscallError> = None;
+
+    if let Some(ref ns) = owning_ns.as_ref().filter(|ns| !ns.is_root()) {
+        let mut next_ns_pid = 1usize;
+        loop {
+            let mut candidates = [(0usize, 0usize); 32];
+            let mut cand_count = 0usize;
+            while cand_count < candidates.len() {
+                let Some((ns_pid, global_pid)) = ns.next_member_from(next_ns_pid) else {
+                    break;
+                };
+                next_ns_pid = ns_pid.saturating_add(1);
+                if target_pgid.is_none()
+                    && (ns_pid == 1 || global_pid == 1 || global_pid == self_tgid)
+                {
+                    continue;
+                }
+                candidates[cand_count] = (global_pid, ns_pid);
+                cand_count += 1;
+            }
+            if cand_count == 0 {
+                break;
+            }
+            let mut targets = [(0usize, 0usize); 32];
+            let mut count = 0usize;
             {
-                continue;
+                let table = crate::process::PROCESS_TABLE.read();
+                for &(slot_pid, view_pid) in &candidates[..cand_count] {
+                    let Some(arc) = table.get(slot_pid).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    let p = arc.lock();
+                    if p.tgid != slot_pid
+                        || matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+                    {
+                        continue;
+                    }
+                    let matched = match target_pgid {
+                        Some(pg) => p.thread_group.pgid() == pg,
+                        None => p.tgid != 1 && p.tgid != self_tgid && view_pid != 1,
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    if slot_pid == self_tgid {
+                        self_target = Some((slot_pid, view_pid));
+                    } else {
+                        targets[count] = (slot_pid, view_pid);
+                        count += 1;
+                    }
+                }
             }
-            let matched = match target_pgid {
-                Some(pg) => p.thread_group.pgid() == pg,
-                None => p.tgid != 1 && p.tgid != self_tgid,
-            };
-            if !matched {
-                continue;
+            for &(target_global, target_view) in &targets[..count] {
+                found_any = true;
+                match kill_global_target(
+                    target_global,
+                    target_view,
+                    sig,
+                    KillTarget::Process,
+                    None,
+                    None,
+                ) {
+                    Ok(_) => delivered += 1,
+                    Err(e) => last_err = Some(e),
+                }
             }
-            let view_pid = match &owning_ns {
-                Some(ns) => match ns.lookup_ns_pid(slot_pid) {
-                    Some(v) => v,
-                    None => continue,
-                },
-                None => slot_pid,
-            };
-            if targets.try_reserve(1).is_err() {
-                return Err(SyscallError::ENOMEM);
+        }
+    } else {
+        let mut next_slot = 0usize;
+        loop {
+            let mut targets = [(0usize, 0usize); 32];
+            let mut count = 0usize;
+            let done;
+            {
+                let table = crate::process::PROCESS_TABLE.read();
+                let table_len = table.len();
+                while next_slot < table_len {
+                    let slot_pid = next_slot;
+                    next_slot += 1;
+                    if target_pgid.is_none() && (slot_pid <= 1 || slot_pid == self_tgid) {
+                        continue;
+                    }
+                    let Some(arc) = &table[slot_pid] else {
+                        continue;
+                    };
+                    let p = arc.lock();
+                    if p.tgid != slot_pid
+                        || matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+                    {
+                        continue;
+                    }
+                    let matched = match target_pgid {
+                        Some(pg) => p.thread_group.pgid() == pg,
+                        None => p.tgid != 1 && p.tgid != self_tgid,
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    if slot_pid == self_tgid {
+                        self_target = Some((slot_pid, slot_pid));
+                    } else {
+                        targets[count] = (slot_pid, slot_pid);
+                        count += 1;
+                        if count == targets.len() {
+                            break;
+                        }
+                    }
+                }
+                done = next_slot >= table_len;
             }
-            targets.push(view_pid);
+            for &(target_global, target_view) in &targets[..count] {
+                found_any = true;
+                match kill_global_target(
+                    target_global,
+                    target_view,
+                    sig,
+                    KillTarget::Process,
+                    None,
+                    None,
+                ) {
+                    Ok(_) => delivered += 1,
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if done {
+                break;
+            }
         }
     }
     drop(owning_ns);
 
-    if targets.is_empty() {
-        return Err(SyscallError::ESRCH);
+    if let Some((self_global, self_view)) = self_target {
+        found_any = true;
+        match kill_global_target(self_global, self_view, sig, KillTarget::Process, None, None) {
+            Ok(_) => delivered += 1,
+            Err(e) => last_err = Some(e),
+        }
     }
 
-    // Deliver to non-self members first so a fatal self-signal in the same
-    // process group still signals sibling processes before self-terminating.
-    let mut self_view: Option<ProcessId> = None;
-    let mut delivered = 0usize;
-    let mut last_err: Option<SyscallError> = None;
-    for target_view in targets {
-        let is_self = target_view == self_tgid
-            || get_process(self_pid).and_then(|p| {
-                crate::pid_namespace::pid_in_owning_namespace(&p.lock().pid_ns_chain)
-            }) == Some(target_view);
-        if is_self {
-            self_view = Some(target_view);
-            continue;
-        }
-        match kill_common(target_view, sig, KillTarget::Process, None, None) {
-            Ok(_) => delivered += 1,
-            Err(e) => last_err = Some(e),
-        }
-    }
-    if let Some(sv) = self_view {
-        match kill_common(sv, sig, KillTarget::Process, None, None) {
-            Ok(_) => delivered += 1,
-            Err(e) => last_err = Some(e),
-        }
+    if !found_any {
+        return Err(SyscallError::ESRCH);
     }
 
     if delivered > 0 {
@@ -6295,5 +6385,175 @@ mod signal_tests {
             st::SYS_MQ_TIMEDRECEIVE,
             &[0, 0, 0, 0, 0x1000, 0]
         ));
+    }
+
+    /// Regression test for #448 (`kc-signal-ptrace-9` & `kc-signal-ptrace-11`):
+    /// group `kill(0, sig)` inside a child PID namespace must use shared
+    /// `PROCESS_TABLE.read()` without locking unrelated out-of-namespace PCBs,
+    /// and must deliver to every peer even when a peer's namespace PID collides
+    /// with the caller's global TGID.
+    #[test]
+    fn group_kill_in_child_pidns_skips_foreign_pcbs_and_handles_pid_collision() {
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        lsm::register_context_provider(
+            crate::lsm_get_pid,
+            crate::lsm_get_credentials,
+            crate::lsm_get_ticks,
+        );
+        lsm::register_tgid_provider(crate::lsm_get_tgid);
+        lsm::register_subject_provider(crate::lsm_get_subject);
+
+        let root_pid_ns = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
+        let child_pid_ns = crate::pid_namespace::PidNamespace::new_child(Arc::clone(&root_pid_ns))
+            .expect("child pid_ns");
+
+        let foreign = crate::process::Process::try_new_pcb(
+            9983,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("foreign", ""),
+            120,
+        )
+        .expect("foreign pcb");
+        let caller = crate::process::Process::try_new_pcb(
+            9984,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("kill-caller", ""),
+            120,
+        )
+        .expect("caller pcb");
+        let peer = crate::process::Process::try_new_pcb(
+            9985,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("kill-peer", ""),
+            120,
+        )
+        .expect("peer pcb");
+
+        let (foreign_pid, caller_pid, peer_pid) = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).expect("reserve pid 0 slot");
+            }
+            let f_pid = table.len();
+            table.try_push(Some(Arc::clone(&foreign))).expect("foreign");
+            let c_pid = table.len();
+            table.try_push(Some(Arc::clone(&caller))).expect("caller");
+            let p_pid = table.len();
+            table.try_push(Some(Arc::clone(&peer))).expect("peer");
+
+            {
+                let mut f = foreign.lock();
+                f.pid = f_pid;
+                f.tgid = f_pid;
+            }
+            {
+                let mut c = caller.lock();
+                c.pid = c_pid;
+                c.tgid = c_pid;
+                c.thread_group.set_pgid(c_pid);
+                c.blocked = crate::signal::Signal::SIGUSR1.bit();
+            }
+            {
+                let mut p = peer.lock();
+                p.pid = p_pid;
+                p.tgid = p_pid;
+                p.thread_group.set_pgid(c_pid);
+                p.blocked = crate::signal::Signal::SIGUSR1.bit();
+            }
+            (f_pid, c_pid, p_pid)
+        };
+
+        // Attach caller as ns_pid=2 and peer with colliding ns_pid=caller_pid
+        // inside `child_pid_ns`; foreign stays strictly outside `child_pid_ns`.
+        let _init_ns_pid = child_pid_ns.alloc_pid(90_000).expect("alloc init ns_pid");
+        let caller_ns_pid = child_pid_ns
+            .alloc_pid(caller_pid)
+            .expect("alloc caller ns_pid");
+        assert_eq!(caller_ns_pid, 2);
+        let mut dummy = 90_001usize;
+        while dummy - 90_001 + 3 < caller_pid {
+            let _ = child_pid_ns.alloc_pid(dummy).expect("pad ns_pid");
+            dummy += 1;
+        }
+        let peer_ns_pid = child_pid_ns
+            .alloc_pid(peer_pid)
+            .expect("alloc colliding peer ns_pid");
+        if caller_pid >= 3 {
+            assert_eq!(peer_ns_pid, caller_pid);
+        }
+        {
+            let mut c = caller.lock();
+            c.pid_ns_chain.clear();
+            c.pid_ns_chain
+                .try_push(crate::pid_namespace::PidNamespaceMembership {
+                    ns: Arc::clone(&root_pid_ns),
+                    pid: caller_pid,
+                })
+                .expect("push root ns membership");
+            c.pid_ns_chain
+                .try_push(crate::pid_namespace::PidNamespaceMembership {
+                    ns: Arc::clone(&child_pid_ns),
+                    pid: caller_ns_pid,
+                })
+                .expect("push child ns membership");
+            c.ns_tgid = caller_ns_pid;
+        }
+        {
+            let mut p = peer.lock();
+            p.pid_ns_chain.clear();
+            p.pid_ns_chain
+                .try_push(crate::pid_namespace::PidNamespaceMembership {
+                    ns: Arc::clone(&root_pid_ns),
+                    pid: peer_pid,
+                })
+                .expect("push root ns membership");
+            p.pid_ns_chain
+                .try_push(crate::pid_namespace::PidNamespaceMembership {
+                    ns: Arc::clone(&child_pid_ns),
+                    pid: peer_ns_pid,
+                })
+                .expect("push child ns membership");
+            p.ns_tgid = peer_ns_pid;
+        }
+
+        struct Cleanup(usize, usize, usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(None);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                for pid in [self.0, self.1, self.2] {
+                    if let Some(s) = table.get_mut(pid) {
+                        *s = None;
+                    }
+                }
+            }
+        }
+        let _cleanup = Cleanup(foreign_pid, caller_pid, peer_pid);
+        crate::process::set_current_pid(Some(caller_pid));
+
+        // Hold an out-of-namespace PCB lock across `sys_kill(0, SIGUSR1)`:
+        // any full-table PCB scan would deadlock.
+        {
+            let _foreign_guard = foreign.lock();
+            assert_eq!(
+                sys_kill(0, crate::signal::Signal::SIGUSR1.as_i32(), None),
+                Ok(0)
+            );
+        }
+
+        // Both peer (despite colliding ns_pid == caller_pid) and caller must
+        // receive SIGUSR1.
+        let sig_bit = crate::signal::Signal::SIGUSR1.bit();
+        assert_ne!(
+            peer.lock().thread_group.shared_pending() & sig_bit,
+            0,
+            "peer with colliding ns_pid must still receive group signal"
+        );
+        assert_ne!(
+            caller.lock().thread_group.shared_pending() & sig_bit,
+            0,
+            "caller must receive group signal after peer"
+        );
     }
 }
