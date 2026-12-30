@@ -9530,9 +9530,11 @@ pub struct SharedAnonRegion {
     pub page_count: usize,
     pub page_offset: usize,
     prot: core::sync::atomic::AtomicI32,
-    /// Immutable rights granted by shmat after IPC authorization. Ordinary
-    /// shared-anonymous mappings have no SysV attachment grant.
-    shm_max_prot: Option<i32>,
+    /// Immutable upper bound on `mprotect` permissions (e.g., SysV `shmat`
+    /// attachment grants, read-only BPF ring-buffer pages, `memfd_secret` and
+    /// `perf_event` non-executable rings). Ordinary anonymous `MAP_SHARED`
+    /// mappings have `None`.
+    max_prot: Option<i32>,
     backing: Arc<SharedAnonPages>,
     /// Set for SysV SHM attachments (`shmat`); `_shm_detach` calls `shm_on_detach` on drop.
     pub shm_id: Option<i32>,
@@ -9552,7 +9554,7 @@ impl SharedAnonRegion {
 
     #[inline]
     pub fn allows_prot(&self, prot: i32) -> bool {
-        self.shm_max_prot.is_none_or(|grant| prot & !grant == 0)
+        self.max_prot.is_none_or(|grant| prot & !grant == 0)
     }
 
     #[inline]
@@ -9562,7 +9564,7 @@ impl SharedAnonRegion {
     }
 
     /// Split a sub-slice of a non-SHM shared anonymous region, sharing the same
-    /// underlying [`SharedAnonPages`] backing.
+    /// underlying [`SharedAnonPages`] backing and preserving any `max_prot` cap.
     pub fn try_slice(
         &self,
         base: usize,
@@ -9573,11 +9575,12 @@ impl SharedAnonRegion {
             return Err(());
         }
         let abs_offset = self.page_offset.checked_add(rel_page_offset).ok_or(())?;
-        Self::try_new_from_backing_slice(
+        Self::try_new_from_backing_slice_with_max_prot(
             base,
             abs_offset,
             page_count,
             self.prot(),
+            self.max_prot,
             Arc::clone(&self.backing),
             None,
         )
@@ -9605,6 +9608,26 @@ impl SharedAnonRegion {
         backing: Arc<SharedAnonPages>,
         shm_id: Option<i32>,
     ) -> Result<Arc<Self>, ()> {
+        Self::try_new_from_backing_slice_with_max_prot(
+            base,
+            page_offset,
+            page_count,
+            prot,
+            shm_id.map(|_| prot),
+            backing,
+            shm_id,
+        )
+    }
+
+    pub fn try_new_from_backing_slice_with_max_prot(
+        base: usize,
+        page_offset: usize,
+        page_count: usize,
+        prot: i32,
+        max_prot: Option<i32>,
+        backing: Arc<SharedAnonPages>,
+        shm_id: Option<i32>,
+    ) -> Result<Arc<Self>, ()> {
         if page_count == 0
             || page_offset
                 .checked_add(page_count)
@@ -9612,12 +9635,18 @@ impl SharedAnonRegion {
         {
             return Err(());
         }
+        let effective_max_prot = match (max_prot, shm_id.map(|_| prot)) {
+            (Some(a), Some(b)) => Some(a & b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         Arc::try_new(Self {
             base,
             page_count,
             page_offset,
             prot: core::sync::atomic::AtomicI32::new(prot),
-            shm_max_prot: shm_id.map(|_| prot),
+            max_prot: effective_max_prot,
             backing,
             shm_id,
             _shm_detach: ShmDetachGuard(shm_id),
@@ -9634,7 +9663,7 @@ impl SharedAnonRegion {
             page_count: self.page_count,
             page_offset: self.page_offset,
             prot: core::sync::atomic::AtomicI32::new(self.prot()),
-            shm_max_prot: self.shm_max_prot,
+            max_prot: self.max_prot,
             backing: Arc::clone(&self.backing),
             shm_id: self.shm_id,
             _shm_detach: ShmDetachGuard(self.shm_id),
