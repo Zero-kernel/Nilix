@@ -1607,16 +1607,99 @@ pub fn close_timerfd(id: u64) {
     drop(tfd);
 }
 
+/// Ascending (expiry, id) keys. A drain consumes a prefix just by moving
+/// `first`. Compact only when at least half the keys have been consumed or
+/// when an insertion needs their space. No stale key participates in search.
+struct TimerFdDeadlines {
+    keys: mm::AdmittedVec<(u64, u64)>,
+    first: usize,
+}
+
+impl TimerFdDeadlines {
+    fn live(&self) -> &[(u64, u64)] {
+        &self.keys[self.first..]
+    }
+
+    fn compact(&mut self) {
+        let mut position = 0;
+        self.keys.retain(|_| {
+            position += 1;
+            position > self.first
+        });
+        self.first = 0;
+    }
+
+    fn try_insert(&mut self, key: (u64, u64)) -> Result<(), mm::AdmittedAllocError> {
+        if self.first != 0 && self.keys.len() == self.keys.capacity() {
+            self.compact();
+        }
+        let offset = self.live().partition_point(|k| *k < key);
+        let end = self.keys.len();
+        self.keys.try_push(key).map_err(|(err, _)| err)?;
+        if self.first + offset < end {
+            self.keys[self.first + offset..].rotate_right(1);
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, key: &(u64, u64)) {
+        if let Ok(offset) = self.live().binary_search(key) {
+            self.keys.remove(self.first + offset);
+        }
+    }
+
+    #[cfg(test)]
+    fn get(&self, key: &(u64, u64)) -> Option<&(u64, u64)> {
+        self.live().binary_search(key).ok().map(|i| &self.live()[i])
+    }
+}
+
+/// IDs can be scattered in any order, but the same inclusive (expiry, id)
+/// cutoff identifies every consumed key here. Filter it on lookup, and
+/// discard retired slots before inserting a key at or below the cutoff.
+struct TimerFdExpiries {
+    slots: AdmittedMap<u64, u64>,
+    retired_through: Option<(u64, u64)>,
+}
+
+impl TimerFdExpiries {
+    fn get(&self, id: &u64) -> Option<&u64> {
+        self.slots
+            .get(id)
+            .filter(|&&exp| self.retired_through.is_none_or(|last| (exp, *id) > last))
+    }
+
+    fn compact(&mut self) {
+        if let Some(last) = self.retired_through.take() {
+            self.slots.retain(|&id, &exp| (exp, id) > last);
+        }
+    }
+
+    fn try_insert(&mut self, id: u64, exp: u64) -> Result<(), mm::AdmittedAllocError> {
+        if let Some(last) = self.retired_through {
+            // A clock change or a reentrant arm can precede the retired keys.
+            // Also reclaim retired slots before requesting more heap capacity.
+            if (exp, id) <= last
+                || (self.slots.len() == self.slots.capacity() && !self.slots.contains_key(&id))
+            {
+                self.compact();
+            }
+        }
+        self.slots.try_insert(id, exp).map(|_| ())
+    }
+}
+
 /// Ordered deadline index for armed `timerfd`s (#442 `kc-events-tty-6`).
 ///
 /// Pure leaf lock (lock order: `TimerFdInstance::inner` -> `TIMERFD_DEADLINES`;
-/// never acquires `TIMERFD_TABLE` or any `TimerFdInstance::inner`), providing:
-/// - O(log N) single-timer deadline updates without scanning or locking siblings.
-/// - O(1) `NEXT_TIMERFD_EXPIRY_NS` publication from the minimum B-tree key.
-/// - O(k log N) deferred drain touching ONLY the `k` expired timers.
+/// never acquires `TIMERFD_TABLE` or any `TimerFdInstance::inner`). Earliest
+/// publication is O(1). Arbitrary sorted insertions/removals can shift O(N)
+/// entries. Extracting k one-shots from the two indexes takes O(k) amortized.
+/// One compaction can still visit O(N) keys. The caller looks up each
+/// returned ID in the timer table after releasing this lock.
 struct TimerFdDeadlineIndex {
-    by_deadline: AdmittedMap<(u64, u64), ()>,
-    by_id: AdmittedMap<u64, u64>,
+    by_deadline: TimerFdDeadlines,
+    by_id: TimerFdExpiries,
     /// Set when an index allocation failed under OOM so `drain_deferred_timerfds`
     /// runs a zero-allocation stack-chunked recovery scan over `TIMERFD_TABLE`
     /// until all armed timerfds are re-indexed.
@@ -1631,8 +1714,14 @@ struct TimerFdDeadlineIndex {
 impl TimerFdDeadlineIndex {
     const fn new() -> Self {
         Self {
-            by_deadline: AdmittedMap::new(HeapClass::SocketObject),
-            by_id: AdmittedMap::new(HeapClass::SocketObject),
+            by_deadline: TimerFdDeadlines {
+                keys: mm::AdmittedVec::new(HeapClass::SocketObject),
+                first: 0,
+            },
+            by_id: TimerFdExpiries {
+                slots: AdmittedMap::new(HeapClass::SocketObject),
+                retired_through: None,
+            },
             unindexed_fallback: false,
             unindexed_earliest_ns: u64::MAX,
             unindexed_gen: 0,
@@ -1643,8 +1732,8 @@ impl TimerFdDeadlineIndex {
     fn earliest(&self) -> u64 {
         let indexed = self
             .by_deadline
-            .keys()
-            .next()
+            .live()
+            .first()
             .map(|&(exp, _)| exp)
             .unwrap_or(u64::MAX);
         if self.unindexed_fallback {
@@ -1654,26 +1743,46 @@ impl TimerFdDeadlineIndex {
         }
     }
 
+    // Each compaction visits at most twice as many slots as it retires.
+    // With no intervening arms, each index moves at most one survivor per
+    // expired timer in aggregate, independently of batch size and ID order.
+    fn compact_if_sparse(&mut self) {
+        let live = self.by_deadline.live().len();
+        if self.by_deadline.first != 0 && self.by_deadline.first >= live {
+            self.by_deadline.compact();
+        }
+        if self.by_id.slots.len() >= 2 * live {
+            self.by_id.compact();
+        }
+    }
+
+    // On failure neither index contains a live key for this ID. Return the
+    // missed expiry so the caller can publish it for the fallback scan.
+    fn replace(&mut self, id: u64, new_expiry: Option<u64>) -> Result<(), u64> {
+        if let Some(old_exp) = self.by_id.get(&id).copied() {
+            self.by_deadline.remove(&(old_exp, id));
+            self.by_id.slots.remove(&id);
+            self.compact_if_sparse();
+        }
+        if let Some(exp) = new_expiry {
+            self.by_deadline.try_insert((exp, id)).map_err(|_| exp)?;
+            if self.by_id.try_insert(id, exp).is_err() {
+                self.by_deadline.remove(&(exp, id));
+                return Err(exp);
+            }
+        }
+        Ok(())
+    }
+
     fn update_inner(
         &mut self,
         id: u64,
         new_expiry: Option<u64>,
         record_external_oom: bool,
     ) -> bool {
-        if let Some(old_exp) = self.by_id.remove(&id) {
-            let _ = self.by_deadline.remove(&(old_exp, id));
-        }
-        if let Some(exp) = new_expiry {
-            if self.by_deadline.try_insert((exp, id), ()).is_ok() {
-                if self.by_id.try_insert(id, exp).is_err() {
-                    let _ = self.by_deadline.remove(&(exp, id));
-                    self.record_unindexed_oom(exp, record_external_oom);
-                    return false;
-                }
-            } else {
-                self.record_unindexed_oom(exp, record_external_oom);
-                return false;
-            }
+        if let Err(exp) = self.replace(id, new_expiry) {
+            self.record_unindexed_oom(exp, record_external_oom);
+            return false;
         }
         NEXT_TIMERFD_EXPIRY_NS.store(self.earliest(), Ordering::Release);
         true
@@ -1700,28 +1809,34 @@ impl TimerFdDeadlineIndex {
         self.update_inner(id, Some(exp), false)
     }
 
-    fn pop_due_batch(&mut self, now_mono: u64, out: &mut [u64]) -> (usize, bool) {
-        let mut n = 0usize;
-        while n < out.len() {
-            let Some(&(exp, id)) = self.by_deadline.keys().next() else {
-                break;
-            };
+    fn take_due(&mut self, now_mono: u64, out: &mut [u64]) -> (usize, bool) {
+        let mut n = 0;
+        for (&(exp, id), slot) in self.by_deadline.live().iter().zip(out) {
             if exp > now_mono {
                 break;
             }
-            let _ = self.by_deadline.remove(&(exp, id));
-            let _ = self.by_id.remove(&id);
-            out[n] = id;
+            *slot = id;
             n += 1;
         }
-        let earliest = self.earliest();
-        NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
+        if n != 0 {
+            // Commit exactly the returned prefix under the leaf lock. Timers
+            // with equal expiry in the next batch remain visible by ID.
+            self.by_id.retired_through = Some(self.by_deadline.live()[n - 1]);
+            self.by_deadline.first += n;
+            self.compact_if_sparse();
+        }
         let indexed_more_due = self
             .by_deadline
-            .keys()
-            .next()
+            .live()
+            .first()
             .is_some_and(|&(exp, _)| exp <= now_mono);
         (n, indexed_more_due)
+    }
+
+    fn pop_due_batch(&mut self, now_mono: u64, out: &mut [u64]) -> (usize, bool) {
+        let batch = self.take_due(now_mono, out);
+        NEXT_TIMERFD_EXPIRY_NS.store(self.earliest(), Ordering::Release);
+        batch
     }
 }
 
@@ -1735,7 +1850,7 @@ static TIMERFD_FALLBACK_DRAIN_LOCK: Mutex<()> = Mutex::new(());
 /// previously experienced an allocation failure while indexing an armed timerfd.
 /// Scans a bounded snapshot of `TIMERFD_TABLE` in 64-ID stack chunks, fires any
 /// due timers, attempts to re-index armed timers, and clears `unindexed_fallback`
-/// once all armed timerfds are back in the O(log N) deadline index.
+/// once all armed timerfds are back in the deadline index.
 fn drain_unindexed_timerfds_fallback(now_mono: u64) {
     let _fallback_guard = TIMERFD_FALLBACK_DRAIN_LOCK.lock();
 
@@ -1842,7 +1957,7 @@ fn drain_unindexed_timerfds_fallback(now_mono: u64) {
 static TIMERFD_DEADLINES: Mutex<TimerFdDeadlineIndex> = Mutex::new(TimerFdDeadlineIndex::new());
 
 /// Synchronize `id`'s armed deadline in `TIMERFD_DEADLINES` and publish
-/// `NEXT_TIMERFD_EXPIRY_NS` in O(log N) without locking any other `timerfd`.
+/// `NEXT_TIMERFD_EXPIRY_NS` without locking any other `timerfd`.
 /// Caller MUST hold `tfd.inner.lock()` to serialize concurrent updates to `id`.
 #[inline]
 fn sync_timerfd_deadline(id: u64, new_expiry: Option<u64>) {
@@ -3127,7 +3242,7 @@ mod tests {
         // Hold `unrelated.inner.lock()` on the CURRENT thread while arming,
         // polling, and draining `near`. If timerfd updates or drains still
         // scanned all timerfds, acquiring `unrelated.inner.lock()` recursively
-        // would deadlock immediately; returning cleanly proves O(log N) isolation.
+        // would deadlock immediately; returning cleanly proves lock isolation.
         {
             let _hold = unrelated.inner.lock();
             // 1 ns periodic interval must be clamped to MIN_TIMERFD_INTERVAL_NS.
@@ -3145,6 +3260,118 @@ mod tests {
 
         close_timerfd(near.id);
         close_timerfd(unrelated.id);
+    }
+
+    #[test]
+    fn timerfd_one_shot_batches_bound_moves_in_both_indexes() {
+        mm::publish_heap_budgets();
+        const CHUNK: usize = 64;
+        // Leave headroom in the shared SocketObject budget for parallel tests.
+        const COUNT: usize = 8 * CHUNK;
+        let mut index = TimerFdDeadlineIndex::new();
+        for id in 1..=COUNT as u64 {
+            index.replace(id, Some(100)).unwrap();
+        }
+
+        let mut ids = [0; CHUNK];
+        let mut moved = [0; 2];
+        let sizes =
+            |idx: &TimerFdDeadlineIndex| [idx.by_deadline.keys.len(), idx.by_id.slots.len()];
+        for done in (0..COUNT).step_by(CHUNK) {
+            let before = sizes(&index);
+            let (n, more) = index.take_due(100, &mut ids);
+            assert_eq!(n, CHUNK.min(COUNT - done));
+            assert_eq!(more, done + n < COUNT);
+            for (offset, &id) in ids[..n].iter().enumerate() {
+                assert_eq!(id, (done + offset + 1) as u64);
+                assert_eq!(index.by_id.get(&id), None);
+                assert!(index.by_deadline.get(&(100, id)).is_none());
+            }
+            if more {
+                assert_eq!(index.by_id.get(&(ids[n - 1] + 1)), Some(&100));
+            }
+            // In this ascending-ID case the holes are a prefix in both
+            // vectors. Every survivor moves once when that vector shrinks.
+            let after = sizes(&index);
+            for i in 0..2 {
+                if after[i] != before[i] {
+                    moved[i] += after[i];
+                }
+            }
+        }
+        assert_eq!(sizes(&index), [0, 0]);
+        assert_eq!(index.by_deadline.keys.capacity(), 0);
+        assert_eq!(index.by_id.slots.capacity(), 0);
+        assert_eq!(index.earliest(), u64::MAX);
+        assert!(moved.iter().all(|&moves| moves <= COUNT), "{moved:?}");
+    }
+
+    #[test]
+    fn timerfd_deadline_prefix_survives_reentry_and_earlier_rearm() {
+        mm::publish_heap_budgets();
+        let mut index = TimerFdDeadlineIndex::new();
+        // Interleave ID order, with a tie spanning the batch boundary.
+        for (id, exp) in [
+            (1, 40),
+            (2, 10),
+            (3, 30),
+            (4, 10),
+            (5, 50),
+            (6, 10),
+            (7, 60),
+        ] {
+            index.replace(id, Some(exp)).unwrap();
+        }
+        assert_eq!(index.take_due(9, &mut [0; 2]), (0, false));
+        assert_eq!(index.take_due(10, &mut []), (0, true));
+        let mut ids = [0; 2];
+        assert_eq!(index.take_due(10, &mut ids), (2, true));
+        assert_eq!(ids, [2, 4]);
+        assert_eq!(index.by_id.get(&4), None);
+        assert_eq!(index.by_id.get(&6), Some(&10));
+
+        // Model a periodic reinsertion and a nested drain while the first
+        // batch is outside the lock. Cancel both retired and pending IDs.
+        index.replace(2, Some(80)).unwrap();
+        index.replace(4, None).unwrap();
+        index.replace(3, None).unwrap();
+        assert_eq!(index.take_due(10, &mut ids), (1, false));
+        assert_eq!(ids[0], 6);
+        assert_eq!(index.earliest(), 40);
+        index.replace(6, Some(5)).unwrap();
+        index.replace(1, Some(90)).unwrap();
+        assert_eq!(index.earliest(), 5);
+        assert_eq!(index.by_id.get(&4), None);
+        assert_eq!(index.by_id.get(&6), Some(&5));
+        assert_eq!(index.by_id.get(&2), Some(&80));
+        assert_eq!(index.by_id.get(&3), None);
+        assert!(index.by_deadline.get(&(40, 1)).is_none());
+        let mut rest = [0; 8];
+        assert_eq!(index.take_due(90, &mut rest), (5, false));
+        assert_eq!(&rest[..5], &[6, 5, 7, 2, 1]);
+        assert_eq!(index.earliest(), u64::MAX);
+    }
+
+    #[test]
+    fn timerfd_compaction_preserves_scattered_later_ids_and_full_range_keys() {
+        mm::publish_heap_budgets();
+        let mut index = TimerFdDeadlineIndex::new();
+        for id in 1..=16 {
+            let exp = if id % 2 == 0 { 0 } else { u64::MAX };
+            index.replace(id, Some(exp)).unwrap();
+        }
+        let mut ids = [0; 8];
+        assert_eq!(index.take_due(0, &mut ids), (8, false));
+        assert_eq!(ids, [2, 4, 6, 8, 10, 12, 14, 16]);
+        assert_eq!(index.by_id.slots.len(), 8);
+        for id in 1..=16 {
+            assert_eq!(
+                index.by_id.get(&id).copied(),
+                (id % 2 == 1).then_some(u64::MAX)
+            );
+        }
+        assert_eq!(index.take_due(u64::MAX, &mut ids), (8, false));
+        assert_eq!(ids, [1, 3, 5, 7, 9, 11, 13, 15]);
     }
 
     #[test]
