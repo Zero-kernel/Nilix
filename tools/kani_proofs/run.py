@@ -2656,18 +2656,15 @@ def _check_output_safety(output_path, target_dir=None, *, allow_output_log=False
                         except ValueError:
                             pass
                     if resolved_target.is_dir():
-                        try:
-                            for entry in resolved_target.iterdir():
-                                if entry.name == "mutations-baseline" or entry.name.startswith(
-                                    "mutation-"
-                                ):
-                                    if resolved_out == (entry / OUTPUT_LOG_FILENAME).resolve():
-                                        return (
-                                            False,
-                                            f"refusing to overwrite runner output log: {output_path}",
-                                        )
-                        except OSError:
-                            pass
+                        for entry in resolved_target.iterdir():
+                            if entry.name == "mutations-baseline" or entry.name.startswith(
+                                "mutation-"
+                            ):
+                                if resolved_out == (entry / OUTPUT_LOG_FILENAME).resolve():
+                                    return (
+                                        False,
+                                        f"refusing to overwrite runner output log: {output_path}",
+                                    )
             elif not allow_output_log and (
                 raw_out.name == OUTPUT_LOG_FILENAME or resolved_out.name == OUTPUT_LOG_FILENAME
             ):
@@ -2988,6 +2985,7 @@ def main(argv=None):
 
     interrupted_exit = None
     post_commit_deferred = False
+    published_under_lock = False
 
     def _record_interruption(signum, error_text):
         nonlocal ok, interrupted_exit
@@ -3013,10 +3011,14 @@ def main(argv=None):
 
     def _publish_under_lock():
         """Publish report while holding _publication_lock; keep deferral active from commit through return."""
+        nonlocal published_under_lock
         while True:
             try:
+                if interrupted_exit is not None:
+                    _enter_post_commit_deferral()
                 with _defer_cancellation(raise_on_exit=False):
                     _publish_report()
+                    published_under_lock = True
                 # Enter post-commit deferral BEFORE leaving the lock-protected commit
                 # section, then perform one final cancellation check while still owning
                 # _publication_lock so there is zero gap between commit and unlock/exit.
@@ -3034,6 +3036,7 @@ def main(argv=None):
                     )
                     _terminate_active_subprocesses(signum=signum)
                     _record_interruption(signum, label)
+                    published_under_lock = False
                     continue
                 break
             except (RunnerInterruptedError, KeyboardInterrupt) as pub_err:
@@ -3045,12 +3048,12 @@ def main(argv=None):
                 _terminate_active_subprocesses(signum=signum)
                 if interrupted_exit is None:
                     _record_interruption(signum, f"{type(pub_err).__name__}: {pub_err}")
-                    continue
                 _enter_post_commit_deferral()
+                if not published_under_lock:
+                    continue
                 break
 
     _UNSET = object()
-    published_under_lock = False
     try:
         with _install_signal_handlers():
             try:
@@ -3120,7 +3123,6 @@ def main(argv=None):
                         while not published_under_lock:
                             try:
                                 _publish_under_lock()
-                                published_under_lock = True
                             except (RunnerInterruptedError, KeyboardInterrupt) as pub_entry_err:
                                 signum = (
                                     pub_entry_err.signum

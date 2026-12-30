@@ -530,6 +530,22 @@ class EvidenceControls(unittest.TestCase):
                 self.assertFalse(safe_redir, f"expected rejection for {redirected_log}")
                 self.assertIn("output log", redir_reason)
 
+            # Target directory enumeration failure (PermissionError on iterdir) must fail
+            # closed rather than skipping redirected mutation-log collision checks.
+            orig_iterdir = Path.iterdir
+
+            def fail_target_iterdir(self_path):
+                if self_path.resolve() == sym_mut_target.resolve():
+                    raise PermissionError("directory not listable")
+                return orig_iterdir(self_path)
+
+            with patch.object(Path, "iterdir", fail_target_iterdir):
+                safe_enum, enum_reason = runner._check_output_safety(
+                    ext_mut0 / runner.OUTPUT_LOG_FILENAME, target_dir=sym_mut_target
+                )
+            self.assertFalse(safe_enum)
+            self.assertIn("directory not listable", enum_reason)
+
             # Symlinked runner lock pointing at an ordinary output.log must cause
             # _write_output_log() to fail closed without changing the lock target's inode.
             lock_alias_dir = Path(tmp) / "lock_alias_log"
@@ -1174,6 +1190,59 @@ class EvidenceControls(unittest.TestCase):
                         self.assertEqual(final_pre["status"], "failed")
                         self.assertNotIn("stale", final_pre)
                         self.assertEqual(runner._DEFER_DEPTH, 0)
+
+                # Repeated SIGTERM (first during proof execution, second right as
+                # `_publish_under_lock` enters deferral) must STILL overwrite any stale
+                # `passed` report under lock rather than returning with 0 writes.
+                pub_out.write_text('{"status": "passed", "stale": true}\n')
+                rep_events = []
+                rep_state = {"second_sent": False}
+
+                def prove_sigterm(_contract, _args, meta_out=None):
+                    signal.raise_signal(signal.SIGTERM)
+                    return True, {}
+
+                def rep_write(path, payload):
+                    rep_events.append((payload["status"], lock_held["value"]))
+                    orig_write_atomic(path, payload)
+
+                def rep_trace(frame, event, _arg):
+                    if (
+                        not rep_state["second_sent"]
+                        and event == "call"
+                        and frame.f_code.co_name == "_publish_under_lock"
+                    ):
+                        rep_state["second_sent"] = True
+                        signal.raise_signal(signal.SIGTERM)
+                    return rep_trace
+
+                with patch.object(runner, "_publication_lock", tracked_pub_lock), patch.object(
+                    runner, "_target_lock"
+                ), patch.object(
+                    runner,
+                    "_load_locked_contract",
+                    return_value=(contract_pub, {"a": "1", runner_key: runner_sha}),
+                ), patch.object(
+                    runner,
+                    "compute_evidence_sha256",
+                    return_value={"a": "1", runner_key: runner_sha},
+                ), patch.object(runner, "check_cargo_lock"), patch.object(
+                    runner, "_run_command_with_process_group", return_value=good_ver_pub
+                ), patch.object(
+                    runner, "prove", side_effect=prove_sigterm
+                ), patch.object(
+                    runner, "_write_json_atomic", side_effect=rep_write
+                ), _with_trace(rep_trace):
+                    rc_rep = runner.main(
+                        ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                    )
+                self.assertTrue(rep_state["second_sent"])
+                self.assertEqual(rc_rep, 128 + int(signal.SIGTERM))
+                self.assertEqual(rep_events, [("failed", True)])
+                final_rep = json.loads(pub_out.read_text())
+                self.assertEqual(final_rep["status"], "failed")
+                self.assertNotIn("stale", final_rep)
+                self.assertEqual(runner._DEFER_DEPTH, 0)
 
                 # Close failure AFTER unlock must NOT trigger an unlocked report rewrite (MINOR 2).
                 close_events = []
