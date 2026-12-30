@@ -8784,6 +8784,23 @@ mod extended_syscall_tests {
     fn process_vm_span_validation() {
         assert!(ptrace::validate_remote_user_span(0x1000, 4096).is_ok());
         assert!(ptrace::validate_remote_user_span(0x1000, 0).is_ok());
+        // Live user stack and vDSO addresses must be accepted by span validation
+        // so `process_vm_readv`/`writev` and `/proc/<pid>/mem` can inspect stack
+        // variables and read vDSO (#469).
+        let stack_top = crate::elf_loader::USER_STACK_TOP as usize;
+        assert!(ptrace::validate_remote_user_span(stack_top - 0x2000, 4096).is_ok());
+        assert!(ptrace::validate_remote_user_span(stack_top - 16, 16).is_ok());
+        let (vdso_start, _vdso_end) = crate::elf_loader::vdso_reserved_window();
+        assert!(ptrace::validate_remote_user_span(vdso_start, 4096).is_ok());
+        // The internal exec trampoline page at `USER_STACK_TOP` remains rejected.
+        assert_eq!(
+            ptrace::validate_remote_user_span(stack_top, 4096),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(
+            ptrace::validate_remote_user_span(stack_top - 16, 32),
+            Err(SyscallError::EFAULT)
+        );
         assert_eq!(
             ptrace::validate_remote_user_span(usize::MAX - 8, 16),
             Err(SyscallError::EFAULT)
