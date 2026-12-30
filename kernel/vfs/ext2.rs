@@ -34522,11 +34522,35 @@ mod ext2_fastpath_tests {
                 .count();
             assert!(home_ops >= 1);
             assert_eq!(f.write_at(BLK as u64, &[0xaau8; BLK]), Ok(BLK));
+            *dev.op_log.lock() = Some(Vec::new());
             *dev.pressure.lock() = Some((1 + home_ops, 4, BlockError::Busy));
             assert_eq!(
                 fs.checkpoint_pending_journal_locked(),
                 Err(FsError::Again),
                 "post-home checkpoint flush Busy exhaustion must return retryable Again"
+            );
+            let fail_log = dev.op_log.lock().take().unwrap();
+            let last_ok_home = fail_log
+                .iter()
+                .rposition(|op| {
+                    op.ok && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                })
+                .expect("home writes succeeded before post-home flush");
+            let post_home_ops = &fail_log[last_ok_home + 1..];
+            assert_eq!(
+                post_home_ops.len(),
+                4,
+                "post-home flush must exhaust exact 4 attempts immediately after final home write: {fail_log:?}"
+            );
+            assert!(
+                post_home_ops
+                    .iter()
+                    .all(|op| !op.ok && op.kind == DeviceOpKind::Flush),
+                "all 4 exhausted ops must be failed Flush barriers: {post_home_ops:?}"
+            );
+            assert!(
+                fs.retry_checkpoint.load(Ordering::Acquire),
+                "retry_checkpoint must arm on transient post-home checkpoint flush failure"
             );
             assert!(
                 fs.pending_checkpoint_count.load(Ordering::Acquire) > 0,
@@ -34535,6 +34559,10 @@ mod ext2_fastpath_tests {
             assert_eq!(fs.ensure_io_healthy(), Ok(()));
             *dev.pressure.lock() = None;
             assert_eq!(fs.checkpoint_pending_journal_locked(), Ok(()));
+            assert!(
+                !fs.retry_checkpoint.load(Ordering::Acquire),
+                "retry_checkpoint must clear after successful checkpoint recovery"
+            );
             assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), 0);
         }
 
@@ -34697,11 +34725,31 @@ mod ext2_fastpath_tests {
                 f.write_buffered_at((3 * BLK) as u64, &payload2),
                 Ok(3 * BLK)
             );
+            *dev.op_log.lock() = Some(Vec::new());
             *dev.pressure.lock() = Some((ops_before_post_flush, 4, BlockError::Busy));
             assert_eq!(
                 f.flush_buffered(),
                 Err(FsError::Io),
                 "post-home BatchBlock flush exhaustion must poison and return FsError::Io"
+            );
+            let fail_log = dev.op_log.lock().take().unwrap();
+            let last_ok_home = fail_log
+                .iter()
+                .rposition(|op| {
+                    op.ok && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                })
+                .expect("BatchBlock home writes succeeded before post-home flush");
+            let post_home_ops = &fail_log[last_ok_home + 1..];
+            assert_eq!(
+                post_home_ops.len(),
+                4,
+                "BatchBlock post-home flush must exhaust exact 4 attempts after final home write: {fail_log:?}"
+            );
+            assert!(
+                post_home_ops
+                    .iter()
+                    .all(|op| !op.ok && op.kind == DeviceOpKind::Flush),
+                "all 4 exhausted BatchBlock ops must be failed Flush barriers: {post_home_ops:?}"
             );
             assert!(fs.io_faulted.load(Ordering::Acquire));
             assert_eq!(fs.ensure_io_healthy(), Err(FsError::Io));

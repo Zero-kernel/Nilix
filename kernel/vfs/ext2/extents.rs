@@ -5796,11 +5796,18 @@ mod tests {
             assert_eq!(fs5.pending_checkpoint_count.load(Ordering::Acquire), 0);
 
             let writes_before = dev5.write_count.load(Ordering::Acquire);
+            *dev5.failed_ops.lock() = Some(Vec::new());
             *dev5.pressure.lock() = Some((0, 4, err));
             assert_eq!(
                 seed.truncate(12288),
                 Err(expected),
                 "metadata-only nojournal sparse extent growth must stay retryable on pre-home flush {err:?}"
+            );
+            let failed_flushes = dev5.failed_ops.lock().take().unwrap();
+            assert_eq!(
+                failed_flushes,
+                alloc::vec![(true, 0, 0); 4],
+                "all 4 exhausted transient errors must target the pre-home Flush barrier"
             );
             assert_eq!(
                 dev5.write_count.load(Ordering::Acquire),

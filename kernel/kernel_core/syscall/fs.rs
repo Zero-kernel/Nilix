@@ -2273,6 +2273,16 @@ pub(super) fn sys_write(
     count: usize,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    sys_write_traced(fd, buf, count, 0, entry_proc)
+}
+
+fn sys_write_traced(
+    fd: i32,
+    buf: *const u8,
+    count: usize,
+    rwf_flags: u32,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     let trace_active = super::uring_security::bpf_trampoline_site_active(
         super::uring_security::BpfTrampolineSite::VfsWrite,
     );
@@ -2283,7 +2293,7 @@ pub(super) fn sys_write(
             &trace_args,
         );
     }
-    let res = sys_write_inner(fd, buf, count, 0, entry_proc);
+    let res = sys_write_inner(fd, buf, count, rwf_flags, entry_proc);
     if trace_active
         || super::uring_security::bpf_trampoline_site_active(
             super::uring_security::BpfTrampolineSite::VfsWrite,
@@ -2572,10 +2582,7 @@ pub(super) fn sys_write_with_flags(
     if (rwf_flags & !(0x02u32 | 0x04u32)) != 0 {
         return Err(SyscallError::EOPNOTSUPP);
     }
-    if rwf_flags == 0 {
-        return sys_write(fd, buf, count, None);
-    }
-    sys_write_inner(fd, buf, count, rwf_flags, None)
+    sys_write_traced(fd, buf, count, rwf_flags, None)
 }
 
 /// sys_writev - 分散写入多个缓冲区

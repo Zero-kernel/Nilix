@@ -4396,7 +4396,38 @@ mod tests {
         );
         assert_eq!(fh_handle.fsync(), Ok(()));
 
-        drop((fd, file, root, fs));
+        // 5) [C48] FUSE-backed handle constructed WITHOUT per-open `FuseOpenFileState`
+        //    (`PreparedFileHandle::finalize`): strict synchronous writes MUST still
+        //    issue `FUSE_FSYNC` with `fh == 0` and fail closed with `EIO` on `ENOSYS`,
+        //    while ordinary `fsync()` preserves `ENOSYS` compatibility.
+        let prepared_no_open = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(fs.clone());
+        let fd_no_open = prepared_no_open.finalize(
+            file.clone(),
+            OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_SYNC),
+            true,
+        );
+        let fh_no_open = fd_no_open.as_any().downcast_ref::<FileHandle>().unwrap();
+        fsync_err.store(0, Ordering::Release);
+        fsync_fh.store(u64::MAX, Ordering::Release);
+        let c_before = fsync_count.load(Ordering::SeqCst);
+        assert_eq!(fh_no_open.write(b"noopen"), Ok(6));
+        assert_eq!(fsync_count.load(Ordering::SeqCst), c_before + 1);
+        assert_eq!(
+            fsync_fh.load(Ordering::SeqCst),
+            0,
+            "strict fallback without FuseOpenFileState must send FUSE_FSYNC with fh = 0"
+        );
+        fsync_err.store(-38, Ordering::Release); // -ENOSYS
+        assert_eq!(fh_no_open.write(b"failno"), Err(FsError::Io));
+        assert_eq!(
+            fd_no_open.sync_write_barrier(0),
+            Err(kernel_core::syscall::SyscallError::EIO)
+        );
+        assert_eq!(fh_no_open.fsync(), Ok(()));
+
+        drop((fd_no_open, fd, file, root, fs));
         stop.store(true, Ordering::Release);
         let _ = daemon.join();
     }
