@@ -11392,6 +11392,37 @@ fn task_memory(task: &process::Process) -> TaskMemory {
     }
 }
 
+struct StatusSignals {
+    pending: u64,
+    shared_pending: u64,
+    blocked: u64,
+    ignored: u64,
+    caught: u64,
+}
+
+/// Keep the two pending sets separate, including signals present in both.
+/// Under the bound PCB lock, sample both dispositions with one SignalTable
+/// leaf lock. Only explicit SIG_IGN counts, even for default-ignore signals.
+fn status_signals(task: &process::Process) -> StatusSignals {
+    let actions = task.sigactions.lock();
+    let mut ignored = 0;
+    let mut caught = 0;
+    for (index, action) in actions.iter().enumerate() {
+        if action.handler == kernel_core::signal::SIG_IGN {
+            ignored |= 1u64 << index;
+        } else if action.is_handler() {
+            caught |= 1u64 << index;
+        }
+    }
+    StatusSignals {
+        pending: task.pending_signals.bits(),
+        shared_pending: task.thread_group.shared_pending(),
+        blocked: task.blocked,
+        ignored,
+        caught,
+    }
+}
+
 /// Generate /proc/[pid]/status content from the bound task.
 fn generate_status(
     identity: &ProcIdentity,
@@ -11417,6 +11448,7 @@ fn generate_status(
         no_new_privs: u8,
         seccomp_mode: u8,
         memory: TaskMemory,
+        signals: StatusSignals,
     }
 
     // GIDs follow the reader's user namespace independently of the proc
@@ -11425,6 +11457,7 @@ fn generate_status(
         .and_then(|pid| process::with_process_ref(pid, |p| Arc::clone(&p.lock().user_ns)));
     let (snap, groups) = {
         let process = bound.lock();
+        let signals = status_signals(&process);
         let (state_char, state_name) = match process.state {
             ProcessState::Zombie => ('Z', "zombie"),
             ProcessState::Terminated => ('X', "dead"),
@@ -11474,6 +11507,7 @@ fn generate_status(
             no_new_privs: u8::from(process.seccomp_state.no_new_privs),
             seccomp_mode,
             memory,
+            signals,
         };
         drop(process);
 
@@ -11548,6 +11582,11 @@ fn generate_status(
         write!(
             &mut output,
             "VmRSS:\t{:8} kB\n\
+                 SigPnd:\t{:016x}\n\
+                 ShdPnd:\t{:016x}\n\
+                 SigBlk:\t{:016x}\n\
+                 SigIgn:\t{:016x}\n\
+                 SigCgt:\t{:016x}\n\
                  CapInh:\t{:016x}\n\
                  CapPrm:\t{:016x}\n\
                  CapEff:\t{:016x}\n\
@@ -11556,6 +11595,11 @@ fn generate_status(
                  NoNewPrivs:\t{}\n\
                  Seccomp:\t{}\n",
             s.memory.vm_rss_kb,
+            s.signals.pending,
+            s.signals.shared_pending,
+            s.signals.blocked,
+            s.signals.ignored,
+            s.signals.caught,
             s.cap_inh,
             s.cap_prm,
             s.cap_eff,
@@ -13202,9 +13246,9 @@ mod thread_listing_tests {
         assert_eq!(fields[38], "3", "field 39: processor");
     }
 
-    // lint-fallible-fn: INFALLIBLE-OK(hosted test helper; at most 512 bytes)
+    // lint-fallible-fn: INFALLIBLE-OK(hosted test helper; at most 1024 bytes)
     fn read_all(inode: &Arc<dyn Inode>) -> String {
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; 1024];
         let len = inode.read_at(0, &mut buf).expect("procfs read");
         String::from(core::str::from_utf8(&buf[..len]).expect("procfs text"))
     }
@@ -13545,6 +13589,115 @@ mod thread_listing_tests {
         let stale = read_all(&status);
         assert!(stale.contains("\nTracerPid:\t0\n"), "{stale}");
         assert!(stale.contains("\nFDSize:\t640\n"), "{stale}");
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn status_signal_masks_separate_task_and_group_pending() {
+        use kernel_core::signal::{send_signal, send_signal_thread, Signal};
+
+        let _serial = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fixture = listing_tasks();
+        let [leader, worker, second, _] = &fixture.tasks;
+        let pid = leader.lock().pid;
+        let tid = worker.lock().pid;
+        let high = Signal::from_index(Signal::SIGRTMAX).unwrap();
+        let shared = Signal::SIGUSR1;
+        leader.lock().blocked = shared.bit() | Signal::SIGHUP.bit();
+        worker.lock().blocked = shared.bit() | high.bit() | Signal::SIGUSR2.bit();
+        second.lock().blocked = shared.bit();
+        process::set_current_pid(Some(pid));
+        send_signal(pid, shared).unwrap();
+        send_signal_thread(pid, Signal::SIGHUP).unwrap();
+        send_signal_thread(tid, high).unwrap();
+        // The same number can be pending independently in both queues.
+        send_signal_thread(tid, shared).unwrap();
+
+        let fs = ProcFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let dir = fs.lookup(&root, &pid.to_string()).unwrap();
+        let tasks = fs.lookup(&dir, "task").unwrap();
+        let status = |dir: &Arc<dyn Inode>| read_all(&fs.lookup(dir, "status").unwrap());
+        let leader_text = status(&dir);
+        assert!(leader_text.contains(
+            "\nSigPnd:\t0000000000000001\nShdPnd:\t0000000000000200\nSigBlk:\t0000000000000201\n"
+        ), "{leader_text}");
+        assert_eq!(
+            status(&fs.lookup(&tasks, &pid.to_string()).unwrap()),
+            leader_text
+        );
+        let worker_text = status(&fs.lookup(&tasks, &tid.to_string()).unwrap());
+        assert!(worker_text.contains(
+            "\nSigPnd:\t8000000000000200\nShdPnd:\t0000000000000200\nSigBlk:\t8000000000000a00\n"
+        ), "{worker_text}");
+        assert_eq!(
+            status(&fs.lookup(&root, &tid.to_string()).unwrap()),
+            worker_text
+        );
+        let second_tid = second.lock().pid;
+        let other_text = status(&fs.lookup(&tasks, &second_tid.to_string()).unwrap());
+        assert!(other_text.contains(
+            "\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000200\nSigBlk:\t0000000000000200\n"
+        ), "{other_text}");
+    }
+
+    #[test]
+    fn status_signal_masks_track_shared_disposition_changes() {
+        use kernel_core::signal::{SigAction, Signal, SA_RESTART, SA_RESTORER, SIG_IGN};
+
+        let _serial = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fixture = listing_tasks();
+        let [leader, worker, _, _] = &fixture.tasks;
+        let pid = leader.lock().pid;
+        let tid = worker.lock().pid;
+        let actions = Arc::clone(&leader.lock().sigactions);
+        worker.lock().sigactions = Arc::clone(&actions);
+        process::set_current_pid(Some(pid));
+        let fs = ProcFs::try_new().unwrap();
+        let dir = fs.lookup(&fs.root_inode(), &pid.to_string()).unwrap();
+        let tasks = fs.lookup(&dir, "task").unwrap();
+        let thread = fs.lookup(&tasks, &tid.to_string()).unwrap();
+        let leader_status = fs.lookup(&dir, "status").unwrap();
+        let worker_status = fs.lookup(&thread, "status").unwrap();
+        let check = |expected: &str| {
+            for file in [&leader_status, &worker_status] {
+                let text = read_all(file);
+                assert!(text.contains(expected), "{text}");
+            }
+        };
+
+        // SIGCHLD's default action is ignore, but only SIG_IGN sets SigIgn.
+        // A default handler with extra flags sets neither disposition bit.
+        actions.replace(
+            Signal::SIGCHLD.as_u8() as usize - 1,
+            SigAction {
+                flags: SA_RESTART,
+                ..SigAction::default_action()
+            },
+        );
+        check("\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n");
+        let ignored = SigAction {
+            handler: SIG_IGN,
+            ..SigAction::default_action()
+        };
+        let caught = SigAction {
+            handler: 0x400000,
+            flags: SA_RESTORER,
+            restorer: 0x401000,
+            mask: 0,
+        };
+        let high = Signal::SIGRTMAX as usize - 1;
+        actions.replace(0, ignored);
+        actions.replace(high, caught);
+        check("\nSigIgn:\t0000000000000001\nSigCgt:\t8000000000000000\n");
+        actions.replace(0, caught);
+        actions.replace(high, ignored);
+        check("\nSigIgn:\t8000000000000000\nSigCgt:\t0000000000000001\n");
+        assert!(actions.reset_if_unchanged(0, caught));
+        actions.replace(high, SigAction::default_action());
+        check("\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n");
     }
 
     #[test]
