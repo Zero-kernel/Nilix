@@ -57,6 +57,8 @@ KANI_VERSION_RE = re.compile(
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
 LOCK_FILENAME = ".kani-runner.lock"
 PUBLICATION_LOCK_FILENAME = ".kani-runner.publish.lock"
+SUBPROCESS_PROBE_TIMEOUT_SECONDS = 60
+DEFAULT_SUBPROCESS_OVERHEAD_SECONDS = 600
 # Unified infrastructure / solver / tool error patterns applied to BOTH
 # `Failed Checks:` lines and standalone diagnostic lines in Kani terse output.
 INFRA_AND_DIAGNOSTIC_PATTERNS = (
@@ -102,6 +104,26 @@ CBMC_DIAGNOSTIC_RE = re.compile(
 
 class RunnerError(RuntimeError):
     """Controlled runner error captured into structured failure reports."""
+
+
+class KaniLogWriteError(OSError):
+    """Raised when `cargo kani` finished, so its result is preserved, but persisting output.log failed."""
+
+    def __init__(self, message, *, returncode, output, cause):
+        super().__init__(message)
+        self.returncode = returncode
+        self.output = output
+        self.cause = cause
+
+
+class KaniSubprocessTimeoutError(RunnerError):
+    """Raised when a `cargo kani` subprocess exceeds its overall wall-clock deadline."""
+
+    def __init__(self, message, *, timeout, output="", log_error=None):
+        super().__init__(message)
+        self.timeout = timeout
+        self.output = output
+        self.log_error = log_error
 
 
 def evidence_files():
@@ -738,14 +760,19 @@ def _subprocess_env(extra_env=None):
 def check_cargo_lock(cwd=None):
     """Verify full Cargo.lock dependency resolution without passing unsupported flags to cargo kani."""
     env = _subprocess_env()
-    proc = subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1"],
-        cwd=HERE if cwd is None else cwd,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=60,
-    )
+    try:
+        proc = subprocess.run(
+            ["cargo", "metadata", "--locked", "--format-version", "1"],
+            cwd=HERE if cwd is None else cwd,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=SUBPROCESS_PROBE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RunnerError(
+            f"cargo metadata --locked timed out after {SUBPROCESS_PROBE_TIMEOUT_SECONDS}s"
+        ) from exc
     if proc.returncode != 0:
         raise RunnerError(
             f"cargo metadata --locked failed (exit {proc.returncode}): "
@@ -753,8 +780,39 @@ def check_cargo_lock(cwd=None):
         )
 
 
+def _decode_subprocess_output(value):
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _subprocess_timeout_seconds(args, harness_count=1, *, parallel=True):
+    explicit = getattr(args, "subprocess_timeout", None)
+    if explicit is not None:
+        return int(explicit)
+    count = max(1, int(harness_count))
+    jobs = max(1, int(getattr(args, "jobs", 1))) if parallel else 1
+    batches = math.ceil(count / jobs)
+    return DEFAULT_SUBPROCESS_OVERHEAD_SECONDS + batches * int(args.timeout)
+
+
+def _with_subprocess_timeout(args, harness_count, *, parallel=True):
+    if getattr(args, "subprocess_timeout", None) is not None:
+        return args
+    derived = argparse.Namespace(**vars(args))
+    derived.subprocess_timeout = _subprocess_timeout_seconds(
+        args, harness_count, parallel=parallel
+    )
+    return derived
+
+
 def kani(wanted, args, target, extra_env=None, exact=False):
     env = _subprocess_env(extra_env)
+    subprocess_timeout = _subprocess_timeout_seconds(
+        args, len(wanted), parallel=not extra_env
+    )
     # Kani 0.68.0 does not accept `--locked`; lockfile consistency is checked
     # separately via `cargo metadata --locked` and pre/post Cargo.lock hashing.
     command = [
@@ -773,13 +831,43 @@ def kani(wanted, args, target, extra_env=None, exact=False):
     # Follow constants through heap objects of up to this many bytes. With the
     # default of 64, a table loses its known shape and proofs explode in size.
     command += ["--cbmc-args", "--max-field-sensitivity-array-size", "1024"]
-    done = subprocess.run(
-        command, cwd=HERE, env=env, text=True,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-    )
-    target.mkdir(parents=True, exist_ok=True)
-    (target / "output.log").write_text(done.stdout)
-    return done.returncode, done.stdout
+    try:
+        done = subprocess.run(
+            command, cwd=HERE, env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=subprocess_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        partial = _decode_subprocess_output(
+            exc.output if exc.output is not None else exc.stdout
+        )
+        log_error = None
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "output.log").write_text(partial)
+        except OSError as err:
+            log_error = (
+                f"failed to write output log {target / 'output.log'}: "
+                f"{type(err).__name__}: {err}"
+            )
+        msg = f"cargo kani subprocess timed out after {subprocess_timeout}s"
+        if log_error:
+            msg = f"{msg}; {log_error}"
+        raise KaniSubprocessTimeoutError(
+            msg, timeout=subprocess_timeout, output=partial, log_error=log_error
+        ) from exc
+    output = _decode_subprocess_output(done.stdout)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "output.log").write_text(output)
+    except OSError as err:
+        raise KaniLogWriteError(
+            f"failed to write output log {target / 'output.log'}: {type(err).__name__}: {err}",
+            returncode=done.returncode,
+            output=output,
+            cause=err,
+        ) from err
+    return done.returncode, output
 
 
 def prove(contract, args, exact_names=None, target_dir=None, meta_out=None):
@@ -821,7 +909,17 @@ def prove(contract, args, exact_names=None, target_dir=None, meta_out=None):
         use_exact = False
 
     run_target = target_dir or args.target_dir
-    code, output = kani(wanted, args, run_target, exact=use_exact)
+    run_args = _with_subprocess_timeout(args, len(names), parallel=True)
+    code = None
+    extra_errors = []
+    try:
+        code, output = kani(wanted, run_args, run_target, exact=use_exact)
+    except KaniLogWriteError as err:
+        code, output = err.returncode, err.output
+        extra_errors.append(str(err))
+    except KaniSubprocessTimeoutError as err:
+        output = err.output
+        extra_errors.append(str(err))
     results, session = parse_session(output, cover_required=cover_required)
     unexpected = sorted(set(results) - set(names))
     for name in names:
@@ -834,8 +932,8 @@ def prove(contract, args, exact_names=None, target_dir=None, meta_out=None):
     expected_complete = {"passed": len(names), "failed": 0, "total": len(names)}
     complete = session["complete"]
     complete_ok = complete == expected_complete
-    errors = list(session["errors"])
-    if code != 0:
+    errors = [*extra_errors, *session["errors"]]
+    if code is not None and code != 0:
         errors.append(f"cargo kani exited with code {code}")
     if not complete_ok:
         errors.append(
@@ -1205,14 +1303,15 @@ def _macro_invocations_in_transcriber(transcriber, macro_bound=(), mod_bound=())
 
 def _has_keyword_metavar(transcriber):
     """Reject metavariables in item/statement-keyword positions without flagging `for $i in ...` or `$m::call()`."""
+    seg = r"(?:(?:r#)?[A-Za-z_][A-Za-z0-9_]*|\$\s*[A-Za-z_][A-Za-z0-9_]*)"
     return bool(
         re.search(
             r"(?:\A|[;{}\]]|\$\s*\(|\bpub\s*\([^)]*\)\s*|\b(?:pub|unsafe|async)\s+)"
             r"\s*\$\s*[A-Za-z_][A-Za-z0-9_]*"
             r"(?:"
-            r"\s+(?!(?:as|in|is|where|match|if|else|return|break|continue)\b)[A-Za-z_][A-Za-z0-9_]*"
+            r"\s+(?!(?:as|in|is|where|match|if|else|return|break|continue)\b)(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
             r"|\s*(?:\$|\{)"
-            r"|\s*::(?:\s*\{|\s*[A-Za-z_][A-Za-z0-9_:]*\s*;|[^;()]*?(?:\bas\b|\*))"
+            rf"|\s*::(?:\s*\{{|\s*{seg}(?:\s*::\s*{seg})*\s*(?:;|::\s*\{{)|[^;()]*?(?:\bas\b|\*))"
             r")",
             transcriber,
         )
@@ -1914,13 +2013,18 @@ def mutate(contract, args):
         }
         try:
             detail["attempted"] = True
-            code, output = kani(
-                [bug["caught_by"]],
-                args,
-                args.target_dir / f"mutation-{index}",
-                env,
-                exact=True,
-            )
+            log_error = None
+            try:
+                code, output = kani(
+                    [bug["caught_by"]],
+                    args,
+                    args.target_dir / f"mutation-{index}",
+                    env,
+                    exact=True,
+                )
+            except KaniLogWriteError as err:
+                code, output = err.returncode, err.output
+                log_error = str(err)
             detail["exit_code"] = code
             allow_unsat = (
                 {bug["caught_by"]} if bug.get("allow_unsatisfied_cover", False) else ()
@@ -1936,6 +2040,8 @@ def mutate(contract, args):
             detail["complete"] = complete
             expected_complete = {"passed": 0, "failed": 1, "total": 1}
             item_errors = list(session["errors"])
+            if log_error is not None:
+                item_errors.append(log_error)
             if code != 1:
                 item_errors.append(f"unexpected exit code {code} (expected 1)")
             if set(parsed) != {bug["caught_by"]}:
@@ -1961,6 +2067,12 @@ def mutate(contract, args):
             detail["status"] = label
             detail["errors"] = item_errors
             return bug["bug"], label, detail
+        except KaniSubprocessTimeoutError as err:
+            if err.output:
+                print(err.output[-3000:], file=sys.stderr)
+            detail["status"] = "missed (timed out)"
+            detail["errors"].append(str(err))
+            return bug["bug"], "missed (timed out)", detail
         except Exception as error:
             msg = f"{type(error).__name__}: {error}"
             detail["status"] = "missed (worker error)"
@@ -2076,13 +2188,19 @@ def _parse_kani_version(output):
 
 
 def _check_kani_version(required_version):
-    proc = subprocess.run(
-        ["cargo", "kani", "--version"],
-        cwd=HERE,
-        text=True,
-        capture_output=True,
-        env=_subprocess_env(),
-    )
+    try:
+        proc = subprocess.run(
+            ["cargo", "kani", "--version"],
+            cwd=HERE,
+            text=True,
+            capture_output=True,
+            env=_subprocess_env(),
+            timeout=SUBPROCESS_PROBE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RunnerError(
+            f"cargo kani --version timed out after {SUBPROCESS_PROBE_TIMEOUT_SECONDS}s"
+        ) from exc
     observed = proc.stdout.strip()
     parsed = _parse_kani_version(observed)
     if proc.returncode != 0 or parsed != required_version:
@@ -2220,6 +2338,7 @@ class _ReportingArgumentParser(argparse.ArgumentParser):
                     "kani_version": None,
                     "solver": None,
                     "timeout_seconds": None,
+                    "subprocess_timeout_seconds": None,
                     "requested_slow": False,
                     "effective_slow": False,
                     "requested_rules": [],
@@ -2238,15 +2357,35 @@ class _ReportingArgumentParser(argparse.ArgumentParser):
 
                 try:
                     if Path(self._target_dir_hint).is_dir():
+                        pub_cm = _publication_lock(self._target_dir_hint)
                         try:
-                            with _publication_lock(self._target_dir_hint):
-                                _write_error_report()
+                            pub_cm.__enter__()
                         except OSError as lock_err:
                             print(
                                 f"Kani runner warning: failed to acquire publication lock for error report {self._output_hint}: {lock_err}",
                                 file=sys.stderr,
                             )
                             _write_error_report()
+                        else:
+                            exc_info = (None, None, None)
+                            try:
+                                _write_error_report()
+                            except OSError as write_err:
+                                print(
+                                    f"Kani runner warning: failed to write error report {self._output_hint}: {write_err}",
+                                    file=sys.stderr,
+                                )
+                            except BaseException:
+                                exc_info = sys.exc_info()
+                                raise
+                            finally:
+                                try:
+                                    pub_cm.__exit__(*exc_info)
+                                except OSError as unlock_err:
+                                    print(
+                                        f"Kani runner warning: failed to release publication lock for error report {self._output_hint}: {unlock_err}",
+                                        file=sys.stderr,
+                                    )
                     else:
                         _write_error_report()
                 except OSError as write_err:
@@ -2270,6 +2409,12 @@ def main(argv=None):
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("--jobs", type=_positive_int, default=4, help="proofs at once (each can use over 1 GiB)")
     parser.add_argument("--timeout", type=_positive_int, default=900, help="seconds per proof")
+    parser.add_argument(
+        "--subprocess-timeout",
+        type=_positive_int,
+        default=None,
+        help="overall wall-clock timeout in seconds for a single cargo kani subprocess",
+    )
     parser.add_argument("--solver", default="minisat", help="SAT solver (default: %(default)s, by far the fastest here)")
     parser.add_argument("--target-dir", type=Path, default=HERE / "target")
     parser.add_argument("--output", type=Path, help="write a JSON report")
@@ -2330,6 +2475,7 @@ def main(argv=None):
         "kani_version": None,
         "solver": args.solver,
         "timeout_seconds": args.timeout,
+        "subprocess_timeout_seconds": args.subprocess_timeout,
         "requested_slow": bool(args.slow),
         "effective_slow": True if args.mutations else bool(args.slow),
         "requested_rules": list(args.rule),

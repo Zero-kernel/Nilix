@@ -1,6 +1,6 @@
 """Fail-closed controls for proof evidence (does not substitute for real Kani)."""
 import argparse
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
 import io
@@ -411,10 +411,11 @@ class EvidenceControls(unittest.TestCase):
         args = argparse.Namespace(jobs=2, timeout=120, solver="minisat")
         captured = {}
 
-        def fake_run(cmd, cwd=None, env=None, **_kwargs):
+        def fake_run(cmd, cwd=None, env=None, timeout=None, **_kwargs):
             captured["cmd"] = cmd
             captured["cwd"] = cwd
             captured["env"] = env
+            captured["timeout"] = timeout
             return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -438,7 +439,130 @@ class EvidenceControls(unittest.TestCase):
             self.assertNotIn("KANI_MUTATION_FILE", captured["env"])
             self.assertEqual(captured["env"].get("CARGO_TERM_COLOR"), "never")
             self.assertEqual(captured["env"].get("RUSTUP_TOOLCHAIN"), "stable")
+            self.assertEqual(
+                captured["timeout"],
+                runner.DEFAULT_SUBPROCESS_OVERHEAD_SECONDS + 120,
+            )
             self.assertEqual((target / "output.log").read_text(), "ok\n")
+
+            # Explicit --subprocess-timeout overrides the derived default, and subprocess
+            # TimeoutExpired preserves partial output (str or bytes) into output.log.
+            explicit_args = argparse.Namespace(
+                jobs=2, timeout=120, subprocess_timeout=45, solver="minisat"
+            )
+            with patch.object(runner.subprocess, "run", side_effect=fake_run):
+                runner.kani(["cap::rule"], explicit_args, target, exact=True)
+            self.assertEqual(captured["timeout"], 45)
+
+            for raw_partial in (b"partial bytes\n", "partial text\n"):
+                with self.subTest(partial_type=type(raw_partial).__name__):
+                    timeout_exc = subprocess.TimeoutExpired(
+                        ["cargo", "kani"], 45, output=raw_partial
+                    )
+                    with patch.object(runner.subprocess, "run", side_effect=timeout_exc):
+                        with self.assertRaises(runner.KaniSubprocessTimeoutError) as ctx:
+                            runner.kani(["cap::rule"], explicit_args, target, exact=True)
+                    self.assertEqual(ctx.exception.timeout, 45)
+                    self.assertIn("timed out after 45s", str(ctx.exception))
+                    expected_text = (
+                        raw_partial.decode("utf-8")
+                        if isinstance(raw_partial, bytes)
+                        else raw_partial
+                    )
+                    self.assertEqual(ctx.exception.output, expected_text)
+                    self.assertEqual((target / "output.log").read_text(), expected_text)
+
+            # Log write failure after completed subprocess preserves returncode & output.
+            with patch.object(runner.subprocess, "run", side_effect=fake_run), patch.object(
+                Path, "write_text", side_effect=OSError("disk full")
+            ):
+                with self.assertRaises(runner.KaniLogWriteError) as log_ctx:
+                    runner.kani(["cap::rule"], args, target, exact=True)
+            self.assertEqual(log_ctx.exception.returncode, 0)
+            self.assertEqual(log_ctx.exception.output, "ok\n")
+            self.assertIn("disk full", str(log_ctx.exception))
+
+            # prove() derives multi-harness subprocess timeout from selected harness count
+            # (even when prefix filters compress wanted) and preserves evidence on log/timeout errors.
+            multi_contract = {
+                "kani": "0.68.0",
+                "rules": {"cap": {"r1": [], "r2": [], "r3": [], "r4": [], "r5": []}},
+                "cover_rules": [],
+            }
+            multi_args = argparse.Namespace(
+                rule=[], slow=False, jobs=2, timeout=100, solver="minisat", target_dir=target
+            )
+            seen_timeouts = []
+
+            def capture_prove_run(cmd, timeout=None, **_kwargs):
+                seen_timeouts.append(timeout)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    session_output(
+                        [
+                            harness_block(
+                                name=f"cap::proofs::r{i}",
+                                end="SUCCESSFUL",
+                                summary=" ** 0 of 1 failed",
+                            )
+                            for i in range(1, 6)
+                        ],
+                        5, 0, 5,
+                    ),
+                    "",
+                )
+
+            with patch.object(runner.subprocess, "run", side_effect=capture_prove_run):
+                ok_multi, _ = runner.prove(multi_contract, multi_args)
+            self.assertTrue(ok_multi)
+            # ceil(5 / 2) = 3 batches -> overhead + 3 * 100
+            self.assertEqual(
+                seen_timeouts, [runner.DEFAULT_SUBPROCESS_OVERHEAD_SECONDS + 300]
+            )
+
+            single_contract = {
+                "kani": "0.68.0",
+                "rules": {"cap": {"r1": []}},
+                "cover_rules": [],
+            }
+            single_ok_out = session_output(
+                [harness_block(name="cap::proofs::r1", end="SUCCESSFUL", summary=" ** 0 of 1 failed")],
+                1, 0, 1,
+            )
+            meta_log_err = {}
+            with patch.object(
+                runner.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["cargo", "kani"], 0, single_ok_out, ""),
+            ), patch.object(Path, "write_text", side_effect=OSError("disk full")):
+                ok_log, res_log = runner.prove(single_contract, multi_args, meta_out=meta_log_err)
+            self.assertFalse(ok_log)
+            self.assertEqual(res_log["cap::r1"], ("proven", 0.1))
+            self.assertEqual(meta_log_err["exit_code"], 0)
+            self.assertEqual(meta_log_err["executed_count"], 1)
+            self.assertTrue(any("disk full" in e for e in meta_log_err["errors"]))
+
+            meta_timeout = {}
+            with patch.object(
+                runner.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["cargo", "kani"], 45, output=""),
+            ):
+                ok_to, _ = runner.prove(single_contract, multi_args, meta_out=meta_timeout)
+            self.assertFalse(ok_to)
+            self.assertIsNone(meta_timeout["exit_code"])
+            self.assertTrue(any("timed out after" in e for e in meta_timeout["errors"]))
+
+            # check_cargo_lock converts subprocess.TimeoutExpired into RunnerError.
+            with patch.object(
+                runner.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["cargo", "metadata"], 60),
+            ):
+                with self.assertRaises(runner.RunnerError) as lock_to_ctx:
+                    runner.check_cargo_lock()
+            self.assertIn("timed out after 60s", str(lock_to_ctx.exception))
 
         # Real Cargo lockfile validation on a temporary crate without Cargo.lock must fail
         # and must not create a lockfile.
@@ -1314,6 +1438,57 @@ class EvidenceControls(unittest.TestCase):
         self.assertFalse(payload["mutation_details"]["update bug"]["harness_executed"])
         self.assertIn("ValueError: parse", payload["mutation_details"]["update bug"]["errors"])
 
+        # Log-write failure after a completed mutation subprocess must preserve exit_code,
+        # harness_executed, and complete while still failing closed.
+        real_write_text = Path.write_text
+
+        def fail_mutation_log_write(self_path, text, *w_args, **w_kwargs):
+            if self_path.name == "output.log" and "mutation-" in str(self_path.parent):
+                raise OSError("disk full")
+            return real_write_text(self_path, text, *w_args, **w_kwargs)
+
+        def fake_subproc_for_log_err(cmd, env=None, **_kwargs):
+            if env and "KANI_MUTATION_FILE" in env:
+                return subprocess.CompletedProcess(cmd, 1, mut_out, "")
+            return subprocess.CompletedProcess(cmd, 0, baseline_out, "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_args = argparse.Namespace(**vars(args))
+            log_args.target_dir = Path(tmp)
+            with patch.object(
+                runner.subprocess, "run", side_effect=fake_subproc_for_log_err
+            ), patch.object(Path, "write_text", fail_mutation_log_write):
+                ok_log, log_payload = runner.mutate(contract, log_args)
+        self.assertFalse(ok_log)
+        self.assertEqual(log_payload["executed_mutations"], 1)
+        mut_detail = log_payload["mutation_details"]["update bug"]
+        self.assertEqual(mut_detail["status"], "missed (tool error)")
+        self.assertTrue(mut_detail["attempted"])
+        self.assertEqual(mut_detail["exit_code"], 1)
+        self.assertTrue(mut_detail["harness_executed"])
+        self.assertEqual(mut_detail["complete"], {"passed": 0, "failed": 1, "total": 1})
+        self.assertTrue(any("disk full" in err for err in mut_detail["errors"]))
+
+        # Subprocess timeout during a mutation fails closed as missed (timed out).
+        def fake_subproc_for_mut_timeout(cmd, env=None, **_kwargs):
+            if env and "KANI_MUTATION_FILE" in env:
+                raise subprocess.TimeoutExpired(cmd, 45, output="partial mut\n")
+            return subprocess.CompletedProcess(cmd, 0, baseline_out, "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            to_args = argparse.Namespace(**vars(args))
+            to_args.target_dir = Path(tmp)
+            to_args.subprocess_timeout = 45
+            with patch.object(
+                runner.subprocess, "run", side_effect=fake_subproc_for_mut_timeout
+            ):
+                ok_to, to_payload = runner.mutate(contract, to_args)
+        self.assertFalse(ok_to)
+        self.assertEqual(to_payload["mutations"]["update bug"], "missed (timed out)")
+        self.assertTrue(
+            any("timed out after 45s" in err for err in to_payload["mutation_details"]["update bug"]["errors"])
+        )
+
         # Exact baseline deduplication and targeted slow-harness inclusion regression:
         # 3 mutations (2 sharing a fast target, 1 targeting a slow case) must prove exactly
         # the 2 deduplicated targets with `--exact` even when `--slow` is False.
@@ -1957,6 +2132,42 @@ class EvidenceControls(unittest.TestCase):
                 "emit_kw_pub!(use);\n",
                 {"cap::<unsupported_macro_invocation:emit_kw_pub>"},
             ),
+            (
+                "macro_generated_keyword_metavar_grouped_abs_import",
+                "macro_rules! emit_kw_group {\n"
+                "    ($kw:ident) => {\n"
+                "        #[kani::proof] fn first_kw_group() {}\n"
+                "        $kw ::kani::{proof};\n"
+                "        #[proof] fn hidden_kw_group() {}\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_group!(use);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_group>"},
+            ),
+            (
+                "macro_generated_keyword_metavar_grouped_abs_multi",
+                "macro_rules! emit_kw_group2 {\n"
+                "    ($kw:ident) => {\n"
+                "        #[kani::proof] fn first_kw_group2() {}\n"
+                "        $kw ::kani::{proof, unwind};\n"
+                "        #[proof] fn hidden_kw_group2() {}\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_group2!(use);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_group2>"},
+            ),
+            (
+                "macro_generated_keyword_metavar_grouped_abs_metavar_seg",
+                "macro_rules! emit_kw_group3 {\n"
+                "    ($kw:ident, $p:ident) => {\n"
+                "        #[kani::proof] fn first_kw_group3() {}\n"
+                "        pub(crate)$kw ::$p::{proof};\n"
+                "        #[proof] fn hidden_kw_group3() {}\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_group3!(use, alias_pkg);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_group3>"},
+            ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
         macro_b, _mod_b = runner._collect_bound_names("use crate::shared::{stringify};")
@@ -2112,9 +2323,11 @@ class EvidenceControls(unittest.TestCase):
             "0.68.0",
         )
         ver_env = {}
+        ver_timeout = {}
 
-        def capture_ver_run(cmd, env=None, **_kwargs):
+        def capture_ver_run(cmd, env=None, timeout=None, **_kwargs):
             ver_env.update(env or {})
+            ver_timeout["value"] = timeout
             return subprocess.CompletedProcess(cmd, 0, "Kani Rust Verifier 0.68.0 (cargo plugin)\n", "")
 
         with patch.dict(
@@ -2125,6 +2338,15 @@ class EvidenceControls(unittest.TestCase):
             runner._check_kani_version("0.68.0")
         self.assertEqual(ver_env.get("CARGO_TERM_COLOR"), "never")
         self.assertEqual(ver_env.get("RUSTUP_TOOLCHAIN"), "stable")
+        self.assertEqual(ver_timeout.get("value"), runner.SUBPROCESS_PROBE_TIMEOUT_SECONDS)
+        with patch.object(
+            runner.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["cargo", "kani", "--version"], 60),
+        ):
+            with self.assertRaises(runner.RunnerError) as ver_to_ctx:
+                runner._check_kani_version("0.68.0")
+        self.assertIn("timed out after 60s", str(ver_to_ctx.exception))
         self.assertEqual(runner._parse_kani_version("kani 0.68.0"), "0.68.0")
         self.assertEqual(runner._parse_kani_version("Kani Rust Verifier 0.68.0-dev (cargo plugin)"), "0.68.0-dev")
         self.assertEqual(runner._parse_kani_version("Kani Rust Verifier 0.68.0.1 (cargo plugin)"), "0.68.0.1")
@@ -2142,6 +2364,7 @@ class EvidenceControls(unittest.TestCase):
         for bad_args in (
             ["--jobs", "0"],
             ["--timeout", "0"],
+            ["--subprocess-timeout", "0"],
             ["--watch", "--mutations"],
             ["--watch", "--output", "/tmp/out.json"],
             ["--rule", "", "--rule", "cap"],
@@ -2382,29 +2605,103 @@ class EvidenceControls(unittest.TestCase):
             self.assertEqual(report["status"], "failed")
             self.assertTrue(any("lock release failed" in err for err in report["errors"]))
 
-            # Valid argparse target-directory and output values must still write argument-error JSON.
-            for td_args in (
-                ["--target-dir", "-"],
-                ["--target-dir=-"],
-                ["--target-dir", "-1"],
-                ["--target-dir", "-1e3"],
-                ["--target-dir", "-1."],
-                ["--target-dir", "-dir name"],
+            # Portable option-value forms must unconditionally write argument-error JSON
+            # across all Python versions.
+            for cli_tail in (
+                ["--target-dir", "-", "--output", str(out_path), "--jobs", "0"],
+                ["--target-dir=-", "--output", str(out_path), "--jobs", "0"],
+                ["--target-dir=-1e3", "--output", str(out_path), "--jobs", "0"],
+                ["--target-dir=-1.", "--output", str(out_path), "--jobs", "0"],
+                ["--target-dir", "-1", "--output", str(out_path), "--jobs", "0"],
+                ["--target-dir", "-dir name", "--output", str(out_path), "--jobs", "0"],
+                ["--target-dir", str(target_dir), "--output=-1e3", "--jobs", "0"],
             ):
-                with self.subTest(target_dir_args=td_args), patch.object(
+                with self.subTest(portable_cli=cli_tail), patch.object(
                     runner, "_write_json_atomic"
                 ) as mock_write:
                     with self.assertRaises(SystemExit) as ctx:
-                        runner.main(td_args + ["--output", str(out_path), "--jobs", "0"])
+                        runner.main(cli_tail)
                     self.assertEqual(ctx.exception.code, 2)
                     self.assertTrue(mock_write.called)
-            with self.subTest(output_arg="-1e3"), patch.object(
-                runner, "_write_json_atomic"
-            ) as mock_write:
+
+            # Interpreter-dependent option values (e.g. `-1e3`, `-1.` across Python 3.11-3.15)
+            # must match an independent argparse instance on the running interpreter.
+            def _argparse_accepts(opt_name, candidate):
+                probe = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+                probe.add_argument(opt_name)
+                try:
+                    with redirect_stderr(io.StringIO()):
+                        probe.parse_args([opt_name, candidate])
+                    return True
+                except SystemExit:
+                    return False
+
+            for candidate in ("-", "-1", "-1e3", "-1.", "-dir name", "--unknown"):
+                expected = _argparse_accepts("--target-dir", candidate)
+                with self.subTest(target_dir_candidate=candidate), patch.object(
+                    runner, "_write_json_atomic"
+                ) as mock_write:
+                    with self.assertRaises(SystemExit) as ctx:
+                        runner.main(["--target-dir", candidate, "--output", str(out_path), "--jobs", "0"])
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertEqual(mock_write.called, expected)
+
+            for candidate in ("-1", "-1e3", "-1.", "--unknown"):
+                expected = _argparse_accepts("--output", candidate)
+                with self.subTest(output_candidate=candidate), patch.object(
+                    runner, "_write_json_atomic"
+                ) as mock_write:
+                    with self.assertRaises(SystemExit) as ctx:
+                        runner.main(["--target-dir", str(target_dir), "--output", candidate, "--jobs", "0"])
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertEqual(mock_write.called, expected)
+
+            # Argument-report write failure inside _publication_lock must NOT trigger an
+            # unlocked retry or misreport a lock-acquisition failure; lock release failure
+            # after a successful write must likewise NOT rewrite outside the lock.
+            events = []
+
+            @contextmanager
+            def tracking_pub_lock(_target_dir, *, fail_release=False):
+                events.append("entered")
+                try:
+                    yield
+                finally:
+                    events.append("released")
+                    if fail_release:
+                        raise OSError("unlock failed")
+
+            def failing_first_write(*_w_args):
+                events.append("write")
+                if events.count("write") == 1:
+                    raise OSError("temporary write failure")
+
+            err_buf = io.StringIO()
+            with patch.object(runner, "_publication_lock", tracking_pub_lock), patch.object(
+                runner, "_write_json_atomic", failing_first_write
+            ), redirect_stderr(err_buf):
                 with self.assertRaises(SystemExit) as ctx:
-                    runner.main(["--target-dir", str(target_dir), "--output", "-1e3", "--jobs", "0"])
-                self.assertEqual(ctx.exception.code, 2)
-                self.assertTrue(mock_write.called)
+                    runner.main(["--target-dir", str(target_dir), "--output", str(out_path), "--jobs", "0"])
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(events, ["entered", "write", "released"])
+            self.assertIn("failed to write error report", err_buf.getvalue())
+            self.assertNotIn("failed to acquire publication lock", err_buf.getvalue())
+
+            events.clear()
+            err_buf = io.StringIO()
+
+            def recording_only_write(*_w_args):
+                events.append("write")
+
+            with patch.object(
+                runner, "_publication_lock", lambda td: tracking_pub_lock(td, fail_release=True)
+            ), patch.object(runner, "_write_json_atomic", recording_only_write), redirect_stderr(err_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main(["--target-dir", str(target_dir), "--output", str(out_path), "--jobs", "0"])
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(events, ["entered", "write", "released"])
+            self.assertIn("failed to release publication lock", err_buf.getvalue())
+            self.assertNotIn("failed to acquire publication lock", err_buf.getvalue())
 
             # Publication lock acquire and release failures must still write failed JSON.
             with patch.object(
