@@ -6691,7 +6691,18 @@ fn sys_splice_resolved(
         })
         .flatten();
 
-    let mut buf = [0u8; 4096];
+    // Use `IoScratchBuffer` (1 KiB inline stack scratch for small transfers,
+    // admitted 4 KiB heap buffer for larger transfers with 1 KiB stack fallback
+    // under OOM) so `sys_splice_resolved` preserves 4 KiB chunks without pinning
+    // 4 KiB on the 32 KiB per-task kernel stack across blocking pipe/socket paths.
+    let mut scratch = match IoScratchBuffer::try_zeroed(remaining.min(4096)) {
+        Ok(b) => b,
+        Err(SyscallError::ENOMEM) if remaining > SMALL_IO_STACK_BUF => {
+            IoScratchBuffer::try_zeroed(SMALL_IO_STACK_BUF)?
+        }
+        Err(e) => return Err(e),
+    };
+    let buf = scratch.as_mut_slice();
     let mut total: usize = 0;
     let mut since_yield: usize = 0;
     let mut splice_io_lease: Option<(crate::cgroup::IoChargeLease, usize)> = None;

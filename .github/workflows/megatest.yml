@@ -94,7 +94,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          make build
+          make build KERNEL_FEATURES=retpoline,ci_fault_diagnostics
           bash userspace/system/build-musl.sh target/userspace-dist
 
       - name: Run KVM Megatest & Regression Gate

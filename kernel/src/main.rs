@@ -1799,21 +1799,62 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                             async_commit: true,
                             ..vfs::ext2::Ext2MountOptions::default()
                         };
-                        if let Ok(fs) = vfs::Ext2Fs::mount_with_options(
+                        let mount_res = match vfs::Ext2Fs::mount_with_options(
                             part_dev.clone(),
                             part_key,
                             parent_key,
                             ext_opts,
                         ) {
-                            if vfs::VFS
-                                .mount_in_namespace(&kernel_core::ROOT_MNT_NAMESPACE, "/mnt", fs)
-                                .is_ok()
-                            {
-                                *mnt_mounted = true;
-                                mounted_part = true;
-                                klog_always!("      ✓ Mounted /dev/{} on /mnt as ext2", part_name);
-                                break;
+                            Err(vfs::FsError::Io | vfs::FsError::Again) => {
+                                klog!(
+                                    Warn,
+                                    "      ! Transient ext2 mount failure on /dev/{}; retrying once",
+                                    part_name
+                                );
+                                vfs::Ext2Fs::mount_with_options(
+                                    part_dev.clone(),
+                                    part_key,
+                                    parent_key,
+                                    ext_opts,
+                                )
                             }
+                            other => other,
+                        };
+                        match mount_res {
+                            Ok(fs) => match vfs::VFS.mount_in_namespace(
+                                &kernel_core::ROOT_MNT_NAMESPACE,
+                                "/mnt",
+                                fs,
+                            ) {
+                                Ok(()) => {
+                                    *mnt_mounted = true;
+                                    mounted_part = true;
+                                    klog_always!(
+                                        "      ✓ Mounted /dev/{} on /mnt as ext2",
+                                        part_name
+                                    );
+                                    break;
+                                }
+                                Err(e) => klog!(
+                                    Warn,
+                                    "      ! Registered /dev/{} but failed to mount on /mnt: {:?}",
+                                    part_name,
+                                    e
+                                ),
+                            },
+                            Err(e)
+                                if requested_partuuid.is_some()
+                                    || preferred_root.is_some()
+                                    || matches!(e, vfs::FsError::Io | vfs::FsError::Again) =>
+                            {
+                                klog!(
+                                    Warn,
+                                    "      ! Failed to mount /dev/{} on /mnt as ext2: {:?}",
+                                    part_name,
+                                    e
+                                );
+                            }
+                            Err(_) => {}
                         }
                     }
                     let whole_allowed = if requested_partuuid.is_some()
@@ -1832,7 +1873,23 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                             async_commit: true,
                             ..vfs::ext2::Ext2MountOptions::default()
                         };
-                        match vfs::Ext2Fs::mount_with_options(device, dev_key, 0, ext_opts) {
+                        let mount_res = match vfs::Ext2Fs::mount_with_options(
+                            device.clone(),
+                            dev_key,
+                            0,
+                            ext_opts,
+                        ) {
+                            Err(vfs::FsError::Io | vfs::FsError::Again) => {
+                                klog!(
+                                    Warn,
+                                    "      ! Transient ext2 mount failure on /dev/{}; retrying once",
+                                    name
+                                );
+                                vfs::Ext2Fs::mount_with_options(device, dev_key, 0, ext_opts)
+                            }
+                            other => other,
+                        };
+                        match mount_res {
                             Ok(fs) => match vfs::VFS.mount_in_namespace(
                                 &kernel_core::ROOT_MNT_NAMESPACE,
                                 "/mnt",

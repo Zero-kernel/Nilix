@@ -3,9 +3,102 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from scripts.gates.conformance import megatest_gate
+
+
+class MegatestDiskSyncTests(unittest.TestCase):
+    def test_fsync_file_syncs_descriptor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "disk.img"
+            p.write_bytes(b"hello world")
+            with mock.patch("os.fsync", wraps=os.fsync) as mock_fsync:
+                megatest_gate.fsync_file(p)
+                mock_fsync.assert_called_once()
+
+    def test_inject_files_writes_only_changed_chunks_and_fsyncs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            img = td_path / "run_disk.img"
+            part_offset = 4096
+            chunk_sz = 4 * 1024 * 1024
+            part_len = chunk_sz * 2
+            gpt_tail = 34 * 512
+            orig = bytearray(part_offset + part_len + gpt_tail)
+            orig[:part_offset] = b"H" * part_offset
+            orig[part_offset : part_offset + chunk_sz] = b"A" * chunk_sz
+            orig[part_offset + chunk_sz : part_offset + part_len] = b"B" * chunk_sz
+            orig[part_offset + part_len :] = b"T" * gpt_tail
+            img.write_bytes(orig)
+
+            payload = td_path / "script.sh"
+            payload.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+
+            def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd[0] == "debugfs" and "-R" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Inode: 12\n", stderr="")
+                if cmd[0] == "debugfs" and "-w" in cmd:
+                    part_path = Path(cmd[-1])
+                    with open(part_path, "r+b") as pf:
+                        # Mutate only the second 4 MiB chunk.
+                        pf.seek(chunk_sz + 128)
+                        pf.write(b"MODIFIED_CHUNK")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+            writes: list[int] = []
+            real_open = open
+
+            class CountingFile:
+                def __init__(self, inner: object) -> None:
+                    self._inner = inner
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(self._inner, name)
+
+                def write(self, data: bytes) -> int:
+                    writes.append(len(data))
+                    return self._inner.write(data)
+
+                def __enter__(self) -> CountingFile:
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc: object) -> object:
+                    return self._inner.__exit__(*exc)
+
+            def wrapped_open(file: object, mode: str = "r", *a: object, **kw: object) -> object:
+                f = real_open(file, mode, *a, **kw)
+                if Path(str(file)) == img and mode == "r+b":
+                    return CountingFile(f)
+                return f
+
+            with (
+                mock.patch.object(megatest_gate, "get_part_offset_bytes", return_value=part_offset),
+                mock.patch("subprocess.run", side_effect=fake_run),
+                mock.patch("os.fsync", wraps=os.fsync) as mock_fsync,
+                mock.patch("builtins.open", side_effect=wrapped_open),
+            ):
+                megatest_gate.inject_files(img, [(payload, "/etc/nilix/boot-script.sh", 0o755)])
+                mock_fsync.assert_called_once()
+
+            # Only the single modified 4 MiB chunk should have been written back.
+            self.assertEqual(writes, [chunk_sz])
+            updated = img.read_bytes()
+            self.assertEqual(updated[: part_offset + chunk_sz], orig[: part_offset + chunk_sz])
+            self.assertEqual(
+                updated[part_offset + chunk_sz + 128 : part_offset + chunk_sz + 128 + 14],
+                b"MODIFIED_CHUNK",
+            )
+            self.assertEqual(updated[part_offset + part_len :], orig[part_offset + part_len :])
+            self.assertFalse(img.with_suffix(".p2.ext3").exists())
+            self.assertFalse(img.with_suffix(".debugfs").exists())
 
 
 class MegatestPanicRegexTests(unittest.TestCase):

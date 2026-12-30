@@ -1187,11 +1187,27 @@ static MOUSE_EVDEV_TAIL: AtomicU64 = AtomicU64::new(0);
 static MOUSE_PREV_BUTTONS: AtomicU32 = AtomicU32::new(0);
 
 const MAX_MOUSE_SOURCES: usize = 64;
-/// Fixed zero-allocation per-pointer held button masks (`table[0]` reserved for
-/// PS/2 `source_key = 0`; `table[1..]` for active USB HID mice `(slot_id << 8) | dci`)
-/// guarded by `MOUSE_EVDEV_LOCK`.
-static MOUSE_SOURCE_BUTTONS: Mutex<[Option<(u16, u8)>; MAX_MOUSE_SOURCES]> =
-    Mutex::new([None; MAX_MOUSE_SOURCES]);
+struct MouseSourceState {
+    buttons: [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
+    /// Static scratch buffers used exclusively by `drain_pending_pointer_state_locked`
+    /// while `MOUSE_EVDEV_LOCK` + `MOUSE_SOURCE_BUTTONS` are held, keeping the
+    /// pointer drain frame tiny on 32 KiB task stacks and 28 KiB HARDIRQ stacks.
+    drain_batch: [Option<PendingPointerOp>; PENDING_POINTER_DRAIN_BATCH],
+    drain_overflow_buttons: [Option<OverflowButtonState>; MAX_MOUSE_SOURCES],
+    drain_overflow_disconnect_owners: [Option<(u8, u64, u64)>; MAX_MOUSE_SOURCES],
+    drain_pre_table: [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
+}
+
+/// Fixed zero-allocation per-pointer held button masks (`buttons[0]` reserved for
+/// PS/2 `source_key = 0`; `buttons[1..]` for active USB HID mice `(slot_id << 8) | dci`)
+/// and drain scratch guarded by `MOUSE_EVDEV_LOCK`.
+static MOUSE_SOURCE_BUTTONS: Mutex<MouseSourceState> = Mutex::new(MouseSourceState {
+    buttons: [None; MAX_MOUSE_SOURCES],
+    drain_batch: [None; PENDING_POINTER_DRAIN_BATCH],
+    drain_overflow_buttons: [None; MAX_MOUSE_SOURCES],
+    drain_overflow_disconnect_owners: [None; MAX_MOUSE_SOURCES],
+    drain_pre_table: [None; MAX_MOUSE_SOURCES],
+});
 /// Lock-free 256-bit pending disconnect mask for xHCI `slot_id`s whose unplug
 /// encountered a contended `MOUSE_EVDEV_LOCK` and must be retried in process context.
 static PENDING_MOUSE_DISCONNECT_SLOTS: [AtomicU64; 4] = [
@@ -1758,28 +1774,21 @@ fn remove_mouse_slot_with_owner_locked(
 /// linearize their ownership capture strictly after all replayed ops. Returns
 /// `None` if additional queued ops remain beyond `MAX_DRAIN_ROUNDS`, in which
 /// case callers must enqueue their new input rather than bypassing the FIFO.
+#[inline(never)]
 fn drain_pending_pointer_state_locked(
-    table: &mut [Option<(u16, u8)>; MAX_MOUSE_SOURCES],
+    mouse: &mut MouseSourceState,
     blocking_legacy: bool,
 ) -> Option<u64> {
     const MAX_DRAIN_ROUNDS: usize = 8;
     for _ in 0..MAX_DRAIN_ROUNDS {
-        let mut batch: [Option<PendingPointerOp>; PENDING_POINTER_DRAIN_BATCH] =
-            [None; PENDING_POINTER_DRAIN_BATCH];
         let mut batch_len = 0usize;
-        let mut overflow_snapshot: Option<(
-            u64,
-            Option<(u16, u16)>,
-            [Option<OverflowButtonState>; MAX_MOUSE_SOURCES],
-            [Option<(u8, u64, u64)>; MAX_MOUSE_SOURCES],
-            [u64; 4],
-        )> = None;
+        let mut overflow_meta: Option<(u64, Option<(u16, u16)>, [u64; 4])> = None;
         let mut drained_owner: Option<u64> = None;
         let mut more_remaining = false;
 
         with_pending_pointer_lock(|state| {
             while batch_len < PENDING_POINTER_DRAIN_BATCH && state.len > 0 {
-                batch[batch_len] = state.queue[state.head].take();
+                mouse.drain_batch[batch_len] = state.queue[state.head].take();
                 state.head = (state.head + 1) % PENDING_POINTER_QUEUE_CAP;
                 state.len -= 1;
                 batch_len += 1;
@@ -1796,20 +1805,22 @@ fn drain_pending_pointer_state_locked(
                 let current_owner = MOUSE_EVDEV_GRABBED_BY.load(Ordering::Acquire);
                 if state.overflow_active || has_disconnects {
                     let tablet_pos = state.overflow_tablet_pos.take();
-                    let buttons =
-                        core::mem::replace(&mut state.overflow_buttons, [None; MAX_MOUSE_SOURCES]);
-                    let disconnect_owners = core::mem::replace(
-                        &mut state.overflow_disconnect_owners,
-                        [None; MAX_MOUSE_SOURCES],
-                    );
+                    for (dst, src) in mouse
+                        .drain_overflow_buttons
+                        .iter_mut()
+                        .zip(state.overflow_buttons.iter_mut())
+                    {
+                        *dst = src.take();
+                    }
+                    for (dst, src) in mouse
+                        .drain_overflow_disconnect_owners
+                        .iter_mut()
+                        .zip(state.overflow_disconnect_owners.iter_mut())
+                    {
+                        *dst = src.take();
+                    }
                     state.overflow_active = false;
-                    overflow_snapshot = Some((
-                        current_owner,
-                        tablet_pos,
-                        buttons,
-                        disconnect_owners,
-                        overflow_disconnects,
-                    ));
+                    overflow_meta = Some((current_owner, tablet_pos, overflow_disconnects));
                 }
                 PENDING_POINTER_EVENTS.store(false, Ordering::Release);
                 drained_owner = Some(current_owner);
@@ -1818,7 +1829,10 @@ fn drain_pending_pointer_state_locked(
             }
         });
 
-        for op in batch[..batch_len].iter().flatten().copied() {
+        for i in 0..batch_len {
+            let Some(op) = mouse.drain_batch[i].take() else {
+                continue;
+            };
             match op {
                 PendingPointerOp::MouseButtons {
                     source_key,
@@ -1826,7 +1840,7 @@ fn drain_pending_pointer_state_locked(
                     grab_owner,
                 } => {
                     apply_stashed_mouse_buttons_locked(
-                        table,
+                        &mut mouse.buttons,
                         source_key,
                         buttons,
                         grab_owner,
@@ -1842,7 +1856,7 @@ fn drain_pending_pointer_state_locked(
                     grab_owner,
                 } => {
                     apply_tablet_packet_with_owner_locked(
-                        table,
+                        &mut mouse.buttons,
                         source_key,
                         buttons,
                         x,
@@ -1858,7 +1872,7 @@ fn drain_pending_pointer_state_locked(
                 } => {
                     remove_mouse_slot_with_owner_locked(
                         slot_id,
-                        table,
+                        &mut mouse.buttons,
                         grab_owner,
                         blocking_legacy,
                     );
@@ -1866,14 +1880,7 @@ fn drain_pending_pointer_state_locked(
             }
         }
 
-        if let Some((
-            fallback_owner,
-            tablet_pos,
-            entries,
-            disconnect_owners,
-            overflow_disconnects,
-        )) = overflow_snapshot
-        {
+        if let Some((fallback_owner, tablet_pos, overflow_disconnects)) = overflow_meta {
             // Silently resynchronize tablet coordinates so a subsequent public
             // relative move never inherits grabbed displacement from overflow.
             if let Some((tx, ty)) = tablet_pos {
@@ -1887,7 +1894,13 @@ fn drain_pending_pointer_state_locked(
             // resolving each changed aggregate button bit's grab owner strictly
             // in chronological sequence order (earliest press for 0->1, latest
             // release for 1->0) rather than storage slot order.
-            let pre_table = *table;
+            let table = &mut mouse.buttons;
+            let pre_table = &mut mouse.drain_pre_table;
+            for (dst, src) in pre_table.iter_mut().zip(table.iter()) {
+                *dst = *src;
+            }
+            let entries = &mouse.drain_overflow_buttons;
+            let disconnect_owners = &mouse.drain_overflow_disconnect_owners;
             for (word_idx, &(mut bits)) in overflow_disconnects.iter().enumerate() {
                 while bits != 0 {
                     let tz = bits.trailing_zeros() as usize;
@@ -2106,8 +2119,8 @@ pub fn drain_pending_mouse_disconnects() {
         return;
     }
     with_mouse_evdev_lock(|| {
-        let mut table = MOUSE_SOURCE_BUTTONS.lock();
-        let _ = drain_pending_pointer_state_locked(&mut table, true);
+        let mut mouse = MOUSE_SOURCE_BUTTONS.lock();
+        let _ = drain_pending_pointer_state_locked(&mut mouse, true);
         let pending_mask = PENDING_LEGACY_MICE_MASK.swap(NO_PENDING_LEGACY_SYNC, Ordering::AcqRel);
         if pending_mask != NO_PENDING_LEGACY_SYNC {
             drivers::keyboard::push_mouse_packet_blocking(drivers::keyboard::MousePacket {
@@ -2176,16 +2189,16 @@ pub fn push_mouse_packet_for_source_irq(source_key: u16, buttons: u8, dx: i16, d
         stash_mouse_buttons_irq(source_key, buttons);
         return;
     };
-    let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
+    let Some(mut mouse) = MOUSE_SOURCE_BUTTONS.try_lock() else {
         stash_mouse_buttons_irq(source_key, buttons);
         return;
     };
-    let Some(grab_owner) = drain_pending_pointer_state_locked(&mut table, false) else {
+    let Some(grab_owner) = drain_pending_pointer_state_locked(&mut mouse, false) else {
         stash_mouse_buttons_irq(source_key, buttons);
         return;
     };
     apply_mouse_packet_locked(
-        &mut table,
+        &mut mouse.buttons,
         source_key,
         drivers::keyboard::MousePacket {
             buttons,
@@ -2571,16 +2584,16 @@ pub fn push_tablet_packet_for_source_irq(source_key: u16, buttons: u8, x: u16, y
         stash_pending_tablet_packet_irq(source_key, buttons, x, y, wheel);
         return;
     };
-    let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
+    let Some(mut mouse) = MOUSE_SOURCE_BUTTONS.try_lock() else {
         stash_pending_tablet_packet_irq(source_key, buttons, x, y, wheel);
         return;
     };
-    let Some(grab_owner) = drain_pending_pointer_state_locked(&mut table, false) else {
+    let Some(grab_owner) = drain_pending_pointer_state_locked(&mut mouse, false) else {
         stash_pending_tablet_packet_irq(source_key, buttons, x, y, wheel);
         return;
     };
     apply_tablet_packet_with_owner_locked(
-        &mut table,
+        &mut mouse.buttons,
         source_key,
         buttons,
         x,
@@ -2604,15 +2617,15 @@ pub fn disconnect_mouse_slot_irq(slot_id: u8) {
         enqueue_pending_mouse_disconnect(slot_id);
         return;
     };
-    let Some(mut table) = MOUSE_SOURCE_BUTTONS.try_lock() else {
+    let Some(mut mouse) = MOUSE_SOURCE_BUTTONS.try_lock() else {
         enqueue_pending_mouse_disconnect(slot_id);
         return;
     };
-    let Some(grab_owner) = drain_pending_pointer_state_locked(&mut table, false) else {
+    let Some(grab_owner) = drain_pending_pointer_state_locked(&mut mouse, false) else {
         enqueue_pending_mouse_disconnect(slot_id);
         return;
     };
-    remove_mouse_slot_with_owner_locked(slot_id, &mut table, grab_owner, false);
+    remove_mouse_slot_with_owner_locked(slot_id, &mut mouse.buttons, grab_owner, false);
 }
 
 /// Current write head of `/dev/input/event1` used to initialize each new open FD's read cursor.

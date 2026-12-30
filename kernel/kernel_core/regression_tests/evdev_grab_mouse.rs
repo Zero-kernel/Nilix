@@ -25,7 +25,11 @@ fn reset_mouse_state() {
     {
         let _guard = MOUSE_EVDEV_LOCK.lock();
         let mut table = MOUSE_SOURCE_BUTTONS.lock();
-        *table = [None; MAX_MOUSE_SOURCES];
+        table.buttons = [None; MAX_MOUSE_SOURCES];
+        table.drain_batch = [None; PENDING_POINTER_DRAIN_BATCH];
+        table.drain_overflow_buttons = [None; MAX_MOUSE_SOURCES];
+        table.drain_overflow_disconnect_owners = [None; MAX_MOUSE_SOURCES];
+        table.drain_pre_table = [None; MAX_MOUSE_SOURCES];
         MOUSE_PREV_BUTTONS.store(0, Ordering::Release);
         LEGACY_MICE_BUTTONS.store(0, Ordering::Release);
         PENDING_LEGACY_MICE_MASK.store(NO_PENDING_LEGACY_SYNC, Ordering::Release);

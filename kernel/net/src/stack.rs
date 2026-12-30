@@ -13910,6 +13910,7 @@ fn should_defer_fq_single_requeue(
 /// Flush accumulated FQ in-flight batch items through `send_batch` (multi-packet)
 /// or `send_single` (single-packet), populating inline stack `settled` tokens
 /// and moving any backpressured suffix by ownership with zero extra allocation.
+#[cfg(test)]
 fn flush_fq_batch_with_sender<FB, FS>(
     key: &mut Option<FqBatchKey>,
     items: &mut mm::AdmittedVec<crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>>,
@@ -13927,8 +13928,29 @@ where
     ) -> Result<(), TxError>,
 {
     let mut step = crate::qdisc::FqDrainStepOutcome::ok();
+    flush_fq_batch_with_sender_into(key, items, send_batch, send_single, &mut step);
+    step
+}
+
+#[inline(never)]
+fn flush_fq_batch_with_sender_into<FB, FS>(
+    key: &mut Option<FqBatchKey>,
+    items: &mut mm::AdmittedVec<crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>>,
+    send_batch: FB,
+    send_single: FS,
+    step: &mut crate::qdisc::FqDrainStepOutcome,
+) where
+    FB: FnOnce(
+        FqBatchKey,
+        &[crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>],
+    ) -> BatchTxOutcome,
+    FS: FnOnce(
+        FqBatchKey,
+        &crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>,
+    ) -> Result<(), TxError>,
+{
     let Some(batch_key) = key.take() else {
-        return step;
+        return;
     };
     if items.len() >= 2 {
         let outcome = send_batch(batch_key, items.as_slice());
@@ -13952,6 +13974,7 @@ where
             for _ in 0..first_unsent.min(items.len()) {
                 let _ = items.remove(0);
             }
+            step.requeue.clear();
             core::mem::swap(&mut step.requeue, items);
         } else {
             items.clear();
@@ -13969,6 +13992,7 @@ where
             }
             Err(TxError::QueueFull) => {
                 step.backpressured = true;
+                step.requeue.clear();
                 core::mem::swap(&mut step.requeue, items);
             }
             Err(_) => {
@@ -13977,7 +14001,6 @@ where
             }
         }
     }
-    step
 }
 
 /// Drain up to `budget` ready paced TCP segments from the global `sch_fq` qdisc
@@ -13987,6 +14010,7 @@ where
 /// EDT, effective connection MSS, device-pin ownership boundaries, retryable
 /// TX ring backpressure (`TxError::QueueFull`), live connection-generation
 /// revalidation, and writer/horizon-waiter wakeups outside the qdisc lock.
+#[inline(never)]
 pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
     let mut batch_key: Option<FqBatchKey> = None;
     let mut batch_items: mm::AdmittedVec<
@@ -13995,9 +14019,9 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
     let flush_batch = |key: &mut Option<FqBatchKey>,
                        items: &mut mm::AdmittedVec<
         crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>,
-    >|
-     -> crate::qdisc::FqDrainStepOutcome {
-        flush_fq_batch_with_sender(
+    >,
+                       step: &mut crate::qdisc::FqDrainStepOutcome| {
+        flush_fq_batch_with_sender_into(
             key,
             items,
             |(_slot_idx, src_ip, dst_ip, net_ns_id, ttl, seg_mss, tx_device_pin), slice| {
@@ -14043,10 +14067,11 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
                     tx_device_pin,
                 )
             },
-        )
+            step,
+        );
     };
 
-    // Drain in chunks of at most 32 packets. `fq_drain_ready_tcp_v4_with_backpressure_wakes`
+    // Drain in chunks of at most 32 packets. `fq_drain_ready_tcp_v4_with_backpressure_wakes_into`
     // records `sock_id` strictly for actually settled tokens (each permanently
     // consuming 1 unit of `chunk`), so the 32-slot wakeup array can never
     // overflow even across zero-delay speculative rollbacks, and rolled-back
@@ -14058,12 +14083,12 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
         let chunk = remaining.min(32);
         let mut wake_socks: [crate::qdisc::FqSettledWake; 32] = [(0, 0, None); 32];
         let mut wake_count = 0usize;
-        let chunk_drained = crate::qdisc::fq_drain_ready_tcp_v4_with_backpressure_wakes(
+        let chunk_drained = crate::qdisc::fq_drain_ready_tcp_v4_with_backpressure_wakes_into(
             now_ns,
             chunk,
             &mut wake_socks,
             &mut wake_count,
-            |ev| match ev {
+            |ev, step| match ev {
                 Some(item) => {
                     // Reject packets belonging to a connection generation that was
                     // terminally aborted / reset before this drain submitted them.
@@ -14073,7 +14098,14 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
                         .sock_id
                         .map(|sid| (sid, item.item.payload.conn_gen));
                     if !paced_owner_is_live(owner) {
-                        return crate::qdisc::FqDrainStepOutcome::settled_drop(&item);
+                        step.push_settled(
+                            item.slot_idx,
+                            item.net_ns_id,
+                            false,
+                            0,
+                            crate::qdisc::fq_segment_wake_info(&item.item.payload),
+                        );
+                        return;
                     }
                     let key = (
                         item.slot_idx,
@@ -14084,52 +14116,38 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
                         item.item.payload.mss,
                         item.item.payload.tx_device_pin,
                     );
-                    let mut step = crate::qdisc::FqDrainStepOutcome::ok();
                     if batch_key != Some(key) {
-                        step = flush_batch(&mut batch_key, &mut batch_items);
+                        flush_batch(&mut batch_key, &mut batch_items, step);
                         if step.backpressured {
                             let defer =
                                 should_defer_fq_single_requeue(step.requeue.as_slice(), &item);
                             step.single_requeue = Some((item, defer));
-                            return step;
+                            return;
                         }
                         batch_key = Some(key);
                     }
                     if batch_items.try_reserve(1).is_ok() {
                         let _ = batch_items.try_push(item);
                         if batch_items.len() >= crate::qdisc::FQ_MAX_COALESCE_BATCH {
-                            return flush_batch(&mut batch_key, &mut batch_items);
+                            flush_batch(&mut batch_key, &mut batch_items, step);
                         }
-                        return step;
+                        return;
                     }
                     // Memory pressure on scratch batch: flush any accumulated same-key
                     // segments then transmit directly after revalidating live owner gen.
                     if !batch_items.is_empty() {
-                        let mut flush_step = flush_batch(&mut batch_key, &mut batch_items);
-                        if flush_step.backpressured {
-                            let defer = should_defer_fq_single_requeue(
-                                flush_step.requeue.as_slice(),
-                                &item,
-                            );
-                            flush_step.single_requeue = Some((item, defer));
-                            return flush_step;
-                        }
-                        for &(slot_idx, net_ns_id, ok_sent, next_pkt_time_ns, wake_info) in
-                            &flush_step.settled[..flush_step.settled_len]
-                        {
-                            step.push_settled(
-                                slot_idx,
-                                net_ns_id,
-                                ok_sent,
-                                next_pkt_time_ns,
-                                wake_info,
-                            );
+                        flush_batch(&mut batch_key, &mut batch_items, step);
+                        if step.backpressured {
+                            let defer =
+                                should_defer_fq_single_requeue(step.requeue.as_slice(), &item);
+                            step.single_requeue = Some((item, defer));
+                            return;
                         }
                     }
                     let item_wake = crate::qdisc::fq_segment_wake_info(&item.item.payload);
                     if !paced_owner_is_live(owner) {
                         step.push_settled(item.slot_idx, item.net_ns_id, false, 0, item_wake);
-                        return step;
+                        return;
                     }
                     match transmit_tcp_segment_opts_pinned(
                         item.item.payload.src_ip,
@@ -14154,9 +14172,8 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
                             step.push_settled(item.slot_idx, item.net_ns_id, false, 0, item_wake)
                         }
                     }
-                    step
                 }
-                None => flush_batch(&mut batch_key, &mut batch_items),
+                None => flush_batch(&mut batch_key, &mut batch_items, step),
             },
         );
         // Clear `paced_pending` per settled segment and deduplicate writer wakeups

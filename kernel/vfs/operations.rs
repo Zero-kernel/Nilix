@@ -16737,6 +16737,7 @@ impl Vfs {
         )
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn open_tmpfile_authorized_with_stat<P, H>(
         &self,

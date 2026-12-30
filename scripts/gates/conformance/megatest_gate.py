@@ -103,6 +103,13 @@ def get_part_offset_bytes(img: Path, part_num: int = 2) -> int:
     return int(parts[part_num - 1]["start"]) * 512
 
 
+def fsync_file(path: Path) -> None:
+    """Flush dirty host page cache for a disk image before QEMU opens it."""
+    with open(path, "r+b") as f:
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def inject_files(img: Path, injections: list[tuple[Path, str, int]]) -> None:
     """Inject (host_path, guest_path, mode_octal) into Ext3 partition 2 via debugfs."""
     if not injections:
@@ -153,13 +160,20 @@ def inject_files(img: Path, injections: list[tuple[Path, str, int]]) -> None:
     cmd_file.unlink(missing_ok=True)
 
     with open(part_img, "rb") as src, open(img, "r+b") as dst:
-        dst.seek(offset)
         buf_sz = 4 * 1024 * 1024
+        pos = 0
         while True:
-            chunk = src.read(buf_sz)
-            if not chunk:
+            src_chunk = src.read(buf_sz)
+            if not src_chunk:
                 break
-            dst.write(chunk)
+            dst.seek(offset + pos)
+            dst_chunk = dst.read(len(src_chunk))
+            if dst_chunk != src_chunk:
+                dst.seek(offset + pos)
+                dst.write(src_chunk)
+            pos += len(src_chunk)
+        dst.flush()
+        os.fsync(dst.fileno())
     part_img.unlink(missing_ok=True)
 
 
@@ -191,6 +205,8 @@ def run_kvm_boot(
         all_inj.extend(injections)
     if all_inj:
         inject_files(disk, all_inj)
+    elif reuse_disk is None:
+        fsync_file(disk)
 
     ovmf_code = find_first(OVMF_CODE_CANDIDATES)
     ovmf_vars_src = find_first(OVMF_VARS_CANDIDATES)
@@ -1213,6 +1229,7 @@ def ensure_base_image(args: argparse.Namespace) -> Path:
             ["mcopy", "-o", "-i", f"{img}@@1M", str(args.efi_bin), "::/EFI/BOOT/BOOTX64.EFI"],
             check=True,
         )
+        fsync_file(img)
         return img
 
     img_dir = Path(args.work_dir) / "base_image"
@@ -1238,7 +1255,9 @@ def ensure_base_image(args: argparse.Namespace) -> Path:
     env = {**os.environ, "TMPDIR": str(tmp_dir)}
     print("[megatest] Building Debian 13 (glibc 2.41) CI megatest image...", flush=True)
     subprocess.run(cmd, env=env, check=True)
-    return img_dir / "nilix-ci-megatest-glibc-base-x86_64.img"
+    out_img = img_dir / "nilix-ci-megatest-glibc-base-x86_64.img"
+    fsync_file(out_img)
+    return out_img
 
 
 def prepare_kselftest_tarball(work_dir: Path) -> Path:

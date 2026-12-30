@@ -5860,10 +5860,11 @@ pub(super) fn sys_sendto_resolved(
             }
 
             // Copy payload from user space.
-            // Use a stack buffer for <= 4 KiB payloads to avoid per-write heap
-            // allocation and global admission-ledger contention on hot stream paths.
+            // Use a 1536 B stack buffer (covering full 1500 B Ethernet MTU / 1460 B TCP MSS)
+            // to avoid per-write heap allocation on hot small/MTU stream writes without
+            // pinning 4 KiB on the kernel stack across deep TCP/veth/XDP/audit call chains.
             validate_user_ptr(buf, send_len)?;
-            const TCP_SEND_STACK_BUF: usize = 4096;
+            const TCP_SEND_STACK_BUF: usize = 1536;
             if send_len <= TCP_SEND_STACK_BUF {
                 let mut stack_raw = core::mem::MaybeUninit::<[u8; TCP_SEND_STACK_BUF]>::uninit();
                 // SAFETY: `copy_from_user` writes all `send_len` bytes before returning `Ok(())`.
@@ -6000,7 +6001,7 @@ pub(super) fn sys_sendto_resolved(
         }
 
         validate_user_ptr(buf, len)?;
-        const UDP_SEND_STACK_BUF: usize = 4096;
+        const UDP_SEND_STACK_BUF: usize = 1536;
         if len <= UDP_SEND_STACK_BUF {
             let mut stack_raw = core::mem::MaybeUninit::<[u8; UDP_SEND_STACK_BUF]>::uninit();
             // SAFETY: `copy_from_user` writes all `len` bytes before returning `Ok(())`.
