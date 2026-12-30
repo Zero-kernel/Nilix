@@ -138,7 +138,7 @@ class RunnerInterruptedError(BaseException):
 
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
-_ACTIVE_PROCS = set()
+_ACTIVE_PROCS = {}
 _CANCEL_SIGNAL = None
 _DEFER_DEPTH = 0
 _SIGNAL_HANDLERS_DEPTH = 0
@@ -857,13 +857,19 @@ def _terminate_active_subprocesses(signum=None):
     global _CANCEL_SIGNAL
     if _CANCEL_SIGNAL is None:
         _CANCEL_SIGNAL = signum if signum is not None else int(getattr(signal, "SIGTERM", 15))
+    caller_tid = threading.get_ident()
     with _defer_cancellation(raise_on_exit=False):
         with _ACTIVE_PROCS_LOCK:
-            procs = list(_ACTIVE_PROCS)
-        for proc in procs:
+            entries = list(_ACTIVE_PROCS.items())
+        for proc, _owner_tid in entries:
             _kill_process_group(proc)
-        for proc in procs:
-            _wait_process_group_gone(proc.pid)
+        for proc, owner_tid in entries:
+            if owner_tid == caller_tid:
+                _cleanup_process_group(proc, proc.pid)
+                with _ACTIVE_PROCS_LOCK:
+                    _ACTIVE_PROCS.pop(proc, None)
+            else:
+                _wait_process_group_gone(proc.pid)
 
 
 @contextmanager
@@ -918,10 +924,13 @@ def _install_signal_handlers():
 def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=False):
     """Run command in its own POSIX process group so timeouts/cancellation terminate all descendants."""
     if _CANCEL_SIGNAL is not None:
+        if threading.current_thread() is threading.main_thread():
+            _raise_pending_cancel()
         raise RunnerError("subprocess cancelled before start")
     proc = None
     pgid = None
     registered = False
+    completed = False
     try:
         with _defer_cancellation(raise_on_exit=False):
             proc = subprocess.Popen(
@@ -936,12 +945,18 @@ def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=
             with _ACTIVE_PROCS_LOCK:
                 if _CANCEL_SIGNAL is not None:
                     _cleanup_process_group(proc, pgid)
-                    _raise_pending_cancel()
-                _ACTIVE_PROCS.add(proc)
+                    completed = True
+                    if threading.current_thread() is threading.main_thread():
+                        _raise_pending_cancel()
+                    raise RunnerError("subprocess cancelled during start")
+                _ACTIVE_PROCS[proc] = threading.get_ident()
                 registered = True
         if _CANCEL_SIGNAL is not None:
-            _raise_pending_cancel()
+            if threading.current_thread() is threading.main_thread():
+                _raise_pending_cancel()
+            raise RunnerError("subprocess cancelled after start")
         stdout, stderr = proc.communicate(timeout=timeout)
+        completed = True
     except subprocess.TimeoutExpired as exc:
         with _defer_cancellation(raise_on_exit=False):
             _kill_process_group(proc)
@@ -961,6 +976,7 @@ def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=
                 except subprocess.TimeoutExpired:
                     pass
             _wait_process_group_gone(pgid)
+            completed = True
         if _CANCEL_SIGNAL is not None and threading.current_thread() is threading.main_thread():
             _raise_pending_cancel()
         raise subprocess.TimeoutExpired(
@@ -969,15 +985,26 @@ def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=
             output=_decode_subprocess_output(stdout),
             stderr=None if merge_stderr else _decode_subprocess_output(stderr),
         ) from exc
-    except BaseException:
-        if proc is not None:
+    except BaseException as exc:
+        if proc is not None and not completed:
             with _defer_cancellation(raise_on_exit=False):
                 _cleanup_process_group(proc, pgid)
+                completed = True
+        if (
+            not isinstance(exc, (RunnerInterruptedError, KeyboardInterrupt))
+            and threading.current_thread() is threading.main_thread()
+            and _CANCEL_SIGNAL is not None
+        ):
+            _raise_pending_cancel()
         raise
     finally:
-        if registered and proc is not None:
+        if proc is not None and not completed:
+            with _defer_cancellation(raise_on_exit=False):
+                _cleanup_process_group(proc, pgid)
+                completed = True
+        if registered and proc is not None and completed:
             with _ACTIVE_PROCS_LOCK:
-                _ACTIVE_PROCS.discard(proc)
+                _ACTIVE_PROCS.pop(proc, None)
     return subprocess.CompletedProcess(
         command,
         proc.returncode,
@@ -1534,9 +1561,10 @@ def _macro_invocations_in_transcriber(transcriber, macro_bound=(), mod_bound=())
 def _has_keyword_metavar(transcriber):
     """Reject metavariables in item/statement-keyword positions without flagging `for $i in ...` or `$m::call()`."""
     seg = r"(?:(?:r#)?[A-Za-z_][A-Za-z0-9_]*|\$\s*[A-Za-z_][A-Za-z0-9_]*)"
+    rep_end = r"\)\s*(?:[^\s()A-Za-z0-9_$]{1,3}\s*)?[*+?]"
     return bool(
         re.search(
-            r"(?:\A|[;{}\]]|\$\s*\(|\bpub\s*\([^)]*\)\s*|\b(?:pub|unsafe|async|extern|const)\b\s*)"
+            rf"(?:\A|[;{{}}\]]|\$\s*\(|{rep_end}|\bpub\s*\([^)]*\)\s*|\b(?:pub|unsafe|async|extern|const)\b\s*)"
             r"\s*\$\s*[A-Za-z_][A-Za-z0-9_]*"
             r"(?:"
             r"\s+(?!(?:as|in|where|match|if|else|return|break|continue)\b)(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
@@ -1568,8 +1596,12 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
     other_macro_calls = []
     self_macro_calls = []
     for matcher, raw_transcriber in arms:
-        # Reject fragment specifiers capable of injecting arbitrary items or tokens.
-        if re.search(r"\$\w+\s*:\s*(?:item|tt|block|stmt|meta|vis)\b", matcher):
+        # Reject fragment specifiers capable of injecting arbitrary items or tokens
+        # (including spaced forms like `$ i:item` or raw identifiers like `$r#i:item`).
+        if re.search(
+            r"\$\s*(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:item|tt|block|stmt|meta|vis)\b",
+            matcher,
+        ):
             return {
                 "literal": [],
                 "generates_mod": False,
@@ -1753,7 +1785,9 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
             "ambiguous": True,
         }
 
-    if not proof_mod_vars and any("$(" in m or "$(" in t for m, t in arms):
+    if not proof_mod_vars and any(
+        re.search(r"\$\s*\(", m) or re.search(r"\$\s*\(", t) for m, t in arms
+    ):
         return {
             "literal": [],
             "generates_mod": False,
@@ -2703,6 +2737,8 @@ def main(argv=None):
         with _install_signal_handlers():
             try:
                 while True:
+                    if _CANCEL_SIGNAL is not None:
+                        _raise_pending_cancel()
                     watched = evidence_files()
                     now = [(path, path.stat().st_mtime_ns) for path in watched]
                     if now != seen:
@@ -2728,6 +2764,8 @@ def main(argv=None):
                                 prove(contract, args)
                         except Exception as error:
                             print(f"Kani watch error: {error}", file=sys.stderr)
+                    if _CANCEL_SIGNAL is not None:
+                        _raise_pending_cancel()
                     time.sleep(1)
             except (RunnerInterruptedError, KeyboardInterrupt) as error:
                 signum = (
@@ -2816,20 +2854,11 @@ def main(argv=None):
         interrupted_exit = 128 + signum
 
     def _publish_under_lock():
-        """Publish report while holding _publication_lock; never allow interruption to fall back unlocked."""
-        with _defer_cancellation(raise_on_exit=False):
+        """Publish report while holding _publication_lock; never allow interruption to escape unlocked or return success."""
+        while True:
             try:
-                _publish_report()
-            except (RunnerInterruptedError, KeyboardInterrupt) as pub_err:
-                signum = (
-                    pub_err.signum
-                    if isinstance(pub_err, RunnerInterruptedError)
-                    else int(signal.SIGINT)
-                )
-                _terminate_active_subprocesses(signum=signum)
-                _record_interruption(signum, f"{type(pub_err).__name__}: {pub_err}")
-                _publish_report()
-            else:
+                with _defer_cancellation(raise_on_exit=False):
+                    _publish_report()
                 if (
                     threading.current_thread() is threading.main_thread()
                     and _CANCEL_SIGNAL is not None
@@ -2843,7 +2872,19 @@ def main(argv=None):
                     )
                     _terminate_active_subprocesses(signum=signum)
                     _record_interruption(signum, label)
-                    _publish_report()
+                    continue
+                break
+            except (RunnerInterruptedError, KeyboardInterrupt) as pub_err:
+                signum = (
+                    pub_err.signum
+                    if isinstance(pub_err, RunnerInterruptedError)
+                    else int(signal.SIGINT)
+                )
+                _terminate_active_subprocesses(signum=signum)
+                if interrupted_exit is None:
+                    _record_interruption(signum, f"{type(pub_err).__name__}: {pub_err}")
+                    continue
+                break
 
     with _install_signal_handlers():
         try:

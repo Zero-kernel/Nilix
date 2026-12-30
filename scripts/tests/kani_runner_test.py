@@ -930,6 +930,159 @@ class EvidenceControls(unittest.TestCase):
                 self.assertEqual(rc_wait_int, 128 + int(signal.SIGINT))
                 self.assertEqual(unlocked_writes, [])
 
+                # Exception-handler entry interruption regressions (MAJOR 1):
+                # SIGINT arriving right at `except subprocess.TimeoutExpired:` OR
+                # right at `except BaseException:` (after SIGTERM) must STILL kill &
+                # reap the child before deregistering from _ACTIVE_PROCS.
+                for window_kind in ("timeout_entry", "base_exc_entry"):
+                    with self.subTest(cleanup_window=window_kind):
+                        win_marker = Path(tmp) / f"win_{window_kind}.marker"
+                        win_launched = []
+                        win_state = {"injected": False, "first_sent": False}
+                        run_fn_code = runner._run_command_with_process_group.__code__
+
+                        def win_trace(frame, event, _arg):
+                            if frame.f_code is not run_fn_code:
+                                return win_trace
+                            proc_obj = frame.f_locals.get("proc")
+                            if proc_obj is not None and not win_launched:
+                                win_launched.append(proc_obj)
+                            if (
+                                window_kind == "base_exc_entry"
+                                and event == "line"
+                                and not win_state["first_sent"]
+                                and frame.f_locals.get("registered") is True
+                            ):
+                                win_state["first_sent"] = True
+                                signal.raise_signal(signal.SIGTERM)
+                            elif (
+                                event == "exception"
+                                and not win_state["injected"]
+                                and proc_obj is not None
+                            ):
+                                exc_type = _arg[0]
+                                want_type = (
+                                    subprocess.TimeoutExpired
+                                    if window_kind == "timeout_entry"
+                                    else runner.RunnerInterruptedError
+                                )
+                                if issubclass(exc_type, want_type):
+                                    win_state["injected"] = True
+                                    signal.raise_signal(signal.SIGINT)
+                            return win_trace
+
+                        with runner._install_signal_handlers():
+                            sys.settrace(win_trace)
+                            try:
+                                with self.assertRaises(KeyboardInterrupt):
+                                    runner._run_command_with_process_group(
+                                        [
+                                            sys.executable,
+                                            "-c",
+                                            (
+                                                "import pathlib, time; time.sleep(0.6); "
+                                                f"pathlib.Path({str(win_marker)!r}).write_text('alive\\n')"
+                                            ),
+                                        ],
+                                        cwd=runner.HERE,
+                                        env=runner._subprocess_env(),
+                                        timeout=0.12 if window_kind == "timeout_entry" else 5,
+                                        merge_stderr=True,
+                                    )
+                            finally:
+                                sys.settrace(None)
+                        self.assertTrue(win_state["injected"])
+                        self.assertEqual(len(win_launched), 1)
+                        self.assertIsNotNone(win_launched[0].poll())
+                        self.assertEqual(len(runner._ACTIVE_PROCS), 0)
+                        time.sleep(0.8)
+                        self.assertFalse(
+                            win_marker.exists(),
+                            f"child survived {window_kind} interruption window",
+                        )
+
+                # Late deferred cancellation on _defer_cancellation exit during
+                # _publish_under_lock must NOT return exit code 0 (MINOR 1).
+                late_events = []
+                late_fired = {"done": False}
+                defer_code = runner._defer_cancellation.__wrapped__.__code__
+
+                def late_write(path, payload):
+                    late_events.append((payload["status"], lock_held["value"]))
+                    orig_write_atomic(path, payload)
+
+                def late_trace(frame, event, _arg):
+                    if (
+                        event == "line"
+                        and frame.f_code is defer_code
+                        and not late_fired["done"]
+                        and len(late_events) == 1
+                        and runner._DEFER_DEPTH > 0
+                    ):
+                        late_fired["done"] = True
+                        signal.raise_signal(signal.SIGTERM)
+                    return late_trace
+
+                with patch.object(runner, "_publication_lock", tracked_pub_lock), patch.object(
+                    runner, "_target_lock"
+                ), patch.object(
+                    runner,
+                    "_load_locked_contract",
+                    return_value=(contract_pub, {"a": "1", runner_key: runner_sha}),
+                ), patch.object(
+                    runner,
+                    "compute_evidence_sha256",
+                    return_value={"a": "1", runner_key: runner_sha},
+                ), patch.object(runner, "check_cargo_lock"), patch.object(
+                    runner, "_run_command_with_process_group", return_value=good_ver_pub
+                ), patch.object(
+                    runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+                ), patch.object(
+                    runner, "_write_json_atomic", side_effect=late_write
+                ):
+                    sys.settrace(late_trace)
+                    try:
+                        rc_late = runner.main(
+                            ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                        )
+                    finally:
+                        sys.settrace(None)
+                self.assertTrue(late_fired["done"])
+                self.assertEqual(rc_late, 128 + int(signal.SIGTERM))
+                self.assertEqual(late_events, [("passed", True), ("failed", True)])
+                self.assertEqual(json.loads(pub_out.read_text())["status"], "failed")
+
+                # Pending SIGTERM during failed Popen startup (FileNotFoundError) must
+                # propagate RunnerInterruptedError instead of being swallowed (MINOR 2).
+                fail_start_fired = {"done": False}
+                run_fn_code = runner._run_command_with_process_group.__code__
+
+                def fail_start_trace(frame, event, _arg):
+                    if (
+                        event == "line"
+                        and frame.f_code is run_fn_code
+                        and not fail_start_fired["done"]
+                        and runner._DEFER_DEPTH > 0
+                    ):
+                        fail_start_fired["done"] = True
+                        signal.raise_signal(signal.SIGTERM)
+                    return fail_start_trace
+
+                with runner._install_signal_handlers():
+                    sys.settrace(fail_start_trace)
+                    try:
+                        with self.assertRaises(runner.RunnerInterruptedError):
+                            runner._run_command_with_process_group(
+                                [str(Path(tmp) / "no_such_binary_kani")],
+                                cwd=runner.HERE,
+                                env=runner._subprocess_env(),
+                                timeout=5,
+                                merge_stderr=True,
+                            )
+                    finally:
+                        sys.settrace(None)
+                self.assertTrue(fail_start_fired["done"])
+
         # Real Cargo lockfile validation on a temporary crate without Cargo.lock must fail
         # and must not create a lockfile.
         if shutil.which("cargo"):
@@ -2586,6 +2739,34 @@ class EvidenceControls(unittest.TestCase):
                 "}\n"
                 "emit_kw_mod_is!(mod);\n",
                 {"cap::<unsupported_macro_invocation:emit_kw_mod_is>"},
+            ),
+            (
+                "macro_generated_keyword_metavar_after_repetition",
+                "macro_rules! emit_kw_after_rep {\n"
+                "    ($rule:ident, $kw:ident, $($n:ident),*) => {\n"
+                "        mod $rule {\n"
+                "            #[kani::proof] fn first() {}\n"
+                "        }\n"
+                "        $(const $n: usize = 0;)*\n"
+                "        $kw kani as k;\n"
+                "        #[k::proof] fn hidden() {}\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_after_rep!(rule, use, FOO);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_after_rep>"},
+            ),
+            *(
+                (
+                    f"macro_spaced_prohibited_fragment_{frag}",
+                    f"macro_rules! emit_frag_{frag} {{\n"
+                    f"    ($ x:{frag}) => {{\n"
+                    f"        #[kani::proof] fn first_{frag}() {{}}\n"
+                    f"    }};\n"
+                    f"}}\n"
+                    f"emit_frag_{frag}!(pub);\n",
+                    {f"cap::<unsupported_macro_invocation:emit_frag_{frag}>"},
+                )
+                for frag in ("item", "tt", "block", "stmt", "meta", "vis")
             ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
