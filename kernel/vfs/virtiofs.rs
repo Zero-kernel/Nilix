@@ -5,6 +5,7 @@
 //! with `FsError::NoDevice` (`ENODEV`) when no live VirtIO-FS transport exists
 //! for the requested tag (never fabricating an empty in-memory filesystem).
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -96,10 +97,106 @@ fn fuse_raw_mode_to_file_mode(raw_mode: u32) -> FileMode {
     }
 }
 
+/// A digital search tree keyed by the low bits of the FUSE node ID. Each
+/// descent consumes one more bit, so even adversarial IDs require at most
+/// 65 probes. Entries never own a strong reference to their node.
+#[derive(Default)]
+struct NodeIndex {
+    root: Option<NodeLink>,
+    #[cfg(test)]
+    probes: usize,
+}
+
+// Field order keeps the allocation charged until after deallocation.
+struct NodeLink {
+    entry: Box<NodeEntry>,
+    _charge: HeapCharge,
+}
+
+struct NodeEntry {
+    nodeid: u64,
+    state: Weak<VirtioFsNodeState>,
+    children: [Option<NodeLink>; 2],
+}
+
+impl NodeIndex {
+    /// Return the matching entry or the vacant link at which to publish it.
+    fn slot(&mut self, nodeid: u64) -> &mut Option<NodeLink> {
+        let mut link = &mut self.root;
+        let mut bits = nodeid;
+        loop {
+            #[cfg(test)]
+            {
+                self.probes = self.probes.checked_add(1).unwrap();
+            }
+            if link
+                .as_ref()
+                .is_some_and(|link| link.entry.nodeid == nodeid)
+            {
+                return link;
+            }
+            let Some(child) = link else { return link };
+            link = &mut child.entry.children[(bits & 1) as usize];
+            bits >>= 1;
+        }
+    }
+
+    fn retire(&mut self, node: &VirtioFsNodeState) -> Option<NodeLink> {
+        let slot = self.slot(node.nodeid);
+        // A lookup can replace an expired Weak before its destructor gets
+        // this lock. Never unlink that newer incarnation of the same ID.
+        if !core::ptr::eq(slot.as_ref()?.entry.state.as_ptr(), node) {
+            return None;
+        }
+        let mut retired = slot.take()?;
+        // Any descendant leaf shares the prefix of this slot. Promote one
+        // without changing the depth of either remaining subtree.
+        let mut children = &mut retired.entry.children;
+        #[cfg(test)]
+        let mut extra = 0usize;
+        while let Some(link) = children.iter_mut().find(|link| link.is_some()) {
+            #[cfg(test)]
+            {
+                extra = extra.checked_add(1).unwrap();
+            }
+            if link.as_ref()?.entry.children.iter().all(Option::is_none) {
+                let mut leaf = link.take()?;
+                core::mem::swap(&mut leaf.entry.children, &mut retired.entry.children);
+                *slot = Some(leaf);
+                break;
+            }
+            children = &mut link.as_mut()?.entry.children;
+        }
+        #[cfg(test)]
+        {
+            self.probes = self.probes.checked_add(extra).unwrap();
+        }
+        Some(retired)
+    }
+}
+
+impl Drop for NodeIndex {
+    fn drop(&mut self) {
+        // Live nodes pin the core through retire(), so the last core normally
+        // sees an empty index. Even a detached, populated index must not drop
+        // a chain of boxes recursively on the kernel stack. Rotate left
+        // children to the root until it has only a right child, then pop it.
+        while let Some(mut root) = self.root.take() {
+            if let Some(mut left) = root.entry.children[0].take() {
+                root.entry.children[0] = left.entry.children[1].take();
+                left.entry.children[1] = Some(root);
+                self.root = Some(left);
+            } else {
+                self.root = root.entry.children[1].take();
+            }
+        }
+    }
+}
+
 struct VirtioFsCore {
     session: Mutex<VirtioFsSession>,
     transport: Arc<dyn VirtioFsTransport>,
-    nodes: Mutex<Vec<(u64, Weak<VirtioFsNodeState>)>>,
+    nodes: Mutex<NodeIndex>,
 }
 
 impl VirtioFsCore {
@@ -708,7 +805,6 @@ struct VirtioFsNodeState {
     ctime_sec: AtomicI64,
     ctime_nsec: AtomicI64,
     nlookup: AtomicU64,
-    in_cache: AtomicBool,
     attr_valid_until_ns: AtomicU64,
 }
 
@@ -793,12 +889,11 @@ impl Drop for VirtioFsNodeState {
         if self.nodeid == FUSE_ROOT_ID {
             return;
         }
-        if self.in_cache.load(Ordering::Acquire) {
-            let mut nodes = self.core.nodes.lock();
-            nodes.retain(|(id, weak)| *id != self.nodeid || weak.strong_count() > 0);
-        }
+        // Only a published node owns the accumulated host lookup count.
         let n = self.nlookup.swap(0, Ordering::AcqRel);
-        if n > 0 {
+        if n != 0 {
+            let retired = self.core.nodes.lock().retire(self);
+            drop(retired);
             self.core.send_forget(self.nodeid, n);
         }
     }
@@ -1477,7 +1572,7 @@ impl VirtioFs {
         let core = Arc::try_new(VirtioFsCore {
             session: Mutex::new(session),
             transport,
-            nodes: Mutex::new(Vec::new()),
+            nodes: Mutex::new(NodeIndex::default()),
         })
         .map_err(|_| FsError::NoMem)?;
 
@@ -1498,7 +1593,6 @@ impl VirtioFs {
             ctime_sec: AtomicI64::new(0),
             ctime_nsec: AtomicI64::new(0),
             nlookup: AtomicU64::new(1),
-            in_cache: AtomicBool::new(false),
             // Start expired so the first `stat` fetches the real exported root
             // directory mode, owner, and timestamps via `FUSE_GETATTR`.
             attr_valid_until_ns: AtomicU64::new(0),
@@ -1539,33 +1633,57 @@ impl VirtioFs {
             self.root.node.apply_attrs(attr);
             return Ok(self.root.node.clone());
         }
-        // Fast path: reuse an already-cached live node, verifying its
-        // established file type matches before updating cached attributes.
-        {
+        // A miss allocates outside the lock and rechecks the same ID once.
+        // A racing publisher wins, and the unused candidate drops with zero
+        // lookups after releasing the lock.
+        let mut prepared: Option<(NodeLink, Arc<VirtioFsNodeState>)> = None;
+        loop {
             let mut nodes = self.core.nodes.lock();
-            nodes.retain(|(_, w)| w.strong_count() > 0);
-            if let Some((_, existing)) = nodes.iter().find(|(id, _)| *id == nodeid) {
-                if let Some(node) = existing.upgrade() {
-                    if (node.mode_raw.load(Ordering::Acquire) & 0o170000)
-                        != (attr.raw_mode & 0o170000)
-                    {
-                        drop(nodes);
-                        self.core.send_forget(nodeid, 1);
-                        return Err(FsError::Io);
-                    }
-                    node.apply_attrs(attr);
-                    let _ = node
+            let slot = nodes.slot(nodeid);
+            if let Some(node) = slot.as_ref().and_then(|link| link.entry.state.upgrade()) {
+                if (node.mode_raw.load(Ordering::Acquire) & 0o170000) != (attr.raw_mode & 0o170000)
+                    || node
                         .nlookup
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+                        .is_err()
+                {
                     drop(nodes);
-                    self.core.transport.release_duplicate_lookup();
-                    return Ok(node);
+                    self.core.send_forget(nodeid, 1);
+                    return Err(FsError::Io);
                 }
+                node.apply_attrs(attr);
+                drop(nodes);
+                self.core.transport.release_duplicate_lookup();
+                return Ok(node);
             }
+            if let Some((mut link, node)) = prepared {
+                if let Some(expired) = slot {
+                    core::mem::swap(&mut link.entry.children, &mut expired.entry.children);
+                }
+                node.nlookup.store(1, Ordering::Release);
+                let retired = slot.replace(link);
+                drop(nodes);
+                drop(retired);
+                return Ok(node);
+            }
+            drop(nodes);
+            prepared = Some(self.prepare_node(nodeid, attr).inspect_err(|_| {
+                self.core.send_forget(nodeid, 1);
+            })?);
         }
-        // Allocate the candidate node OUTSIDE `self.core.nodes` lock with
-        // `in_cache = false` and `nlookup = 0` so an OOM inside `Arc::try_new`
-        // cannot re-enter `nodes.lock()` or double-emit `FUSE_FORGET`.
+    }
+
+    fn prepare_node(
+        &self,
+        nodeid: u64,
+        attr: FuseAttrDecoded,
+    ) -> Result<(NodeLink, Arc<VirtioFsNodeState>), FsError> {
+        let bytes = mm::allocation_charge_bytes(
+            core::mem::size_of::<NodeEntry>(),
+            core::mem::align_of::<NodeEntry>(),
+        )
+        .map_err(|_| FsError::NoMem)?;
+        let reservation = try_reserve_heap(HeapClass::Vfs, bytes).map_err(|_| FsError::NoMem)?;
         let valid_until = compute_valid_until_ns(attr.attr_valid, attr.attr_valid_nsec);
         let candidate = Arc::try_new(VirtioFsNodeState {
             core: self.core.clone(),
@@ -1584,46 +1702,23 @@ impl VirtioFs {
             ctime_sec: AtomicI64::new(attr.ctime_sec),
             ctime_nsec: AtomicI64::new(attr.ctime_nsec),
             nlookup: AtomicU64::new(0),
-            in_cache: AtomicBool::new(false),
             attr_valid_until_ns: AtomicU64::new(valid_until),
         })
-        .map_err(|_| {
-            self.core.send_forget(nodeid, 1);
-            FsError::NoMem
-        })?;
-
-        let mut nodes = self.core.nodes.lock();
-        nodes.retain(|(_, w)| w.strong_count() > 0);
-        if let Some((_, existing)) = nodes.iter().find(|(id, _)| *id == nodeid) {
-            if let Some(node) = existing.upgrade() {
-                if (node.mode_raw.load(Ordering::Acquire) & 0o170000) != (attr.raw_mode & 0o170000)
-                {
-                    drop(nodes);
-                    drop(candidate); // in_cache == false && nlookup == 0 -> clean no-op drop
-                    self.core.send_forget(nodeid, 1);
-                    return Err(FsError::Io);
-                }
-                node.apply_attrs(attr);
-                let _ = node
-                    .nlookup
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
-                drop(nodes);
-                drop(candidate); // in_cache == false && nlookup == 0 -> clean no-op drop
-                self.core.transport.release_duplicate_lookup();
-                return Ok(node);
-            }
-        }
-        if nodes.try_reserve(1).is_err() {
-            drop(nodes);
-            drop(candidate); // in_cache == false && nlookup == 0 -> no-op drop
-            self.core.send_forget(nodeid, 1);
-            return Err(FsError::NoMem);
-        }
-        candidate.nlookup.store(1, Ordering::Release);
-        candidate.in_cache.store(true, Ordering::Release);
-        // lint-fallible: PREALLOCATED(try_reserve(1) above)
-        nodes.push((nodeid, Arc::downgrade(&candidate)));
-        Ok(candidate)
+        .map_err(|_| FsError::NoMem)?;
+        let entry = Box::try_new(NodeEntry {
+            nodeid,
+            state: Arc::downgrade(&candidate),
+            children: [None, None],
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
+        Ok((
+            NodeLink {
+                entry,
+                _charge: charge,
+            },
+            candidate,
+        ))
     }
 }
 
@@ -1918,6 +2013,7 @@ mod tests {
         register_virtio_fs_transport, unregister_virtio_fs_transport, FuseInHeader, FuseOutHeader,
     };
 
+    #[derive(Default)]
     struct MockFuseTransport {
         tag: &'static str,
         file_data: Mutex<Vec<u8>>,
@@ -1926,12 +2022,20 @@ mod tests {
         open_flags_seen: Mutex<Vec<u32>>,
         setattr_seen: Mutex<Vec<(u32, u64)>>,
         forgets: Mutex<Vec<(u64, u64)>>,
+        duplicates: Mutex<usize>,
+        #[cfg(feature = "host_harness")]
+        fail_after_lookup: Mutex<Option<usize>>,
         fail_next: AtomicBool,
     }
 
     impl VirtioFsTransport for MockFuseTransport {
         fn tag(&self) -> &str {
             self.tag
+        }
+
+        fn release_duplicate_lookup(&self) {
+            let mut duplicates = self.duplicates.lock();
+            *duplicates = duplicates.checked_add(1).unwrap();
         }
 
         // lint-fallible-fn: BOUNDED(test mock FUSE_FORGET recorder)
@@ -1970,7 +2074,11 @@ mod tests {
                     out.extend_from_slice(&8192u32.to_le_bytes()); // 20..24: max_write
                 }
                 FUSE_LOOKUP => {
-                    if req_body == b"hello.txt\0" {
+                    let numeric_id = req_body
+                        .strip_suffix(&[0])
+                        .and_then(|name| core::str::from_utf8(name).ok())
+                        .and_then(|name| name.parse::<u64>().ok());
+                    if req_body == b"hello.txt\0" || numeric_id.is_some() {
                         let resp = FuseOutHeader {
                             len: 144,
                             error: 0,
@@ -1978,7 +2086,7 @@ mod tests {
                         };
                         out.extend_from_slice(&resp.encode());
                         let mut entry = [0u8; 128];
-                        entry[0..8].copy_from_slice(&42u64.to_le_bytes()); // nodeid
+                        entry[0..8].copy_from_slice(&numeric_id.unwrap_or(42).to_le_bytes());
                         entry[48..56]
                             .copy_from_slice(&(self.file_data.lock().len() as u64).to_le_bytes()); // attr.size
                         entry[96..100].copy_from_slice(&999_999u32.to_le_bytes()); // attr.ctimensec
@@ -2249,8 +2357,169 @@ mod tests {
                     out.extend_from_slice(&resp.encode());
                 }
             }
+            #[cfg(feature = "host_harness")]
+            if hdr.opcode == FUSE_LOOKUP {
+                if let Some(index) = self.fail_after_lookup.lock().take() {
+                    crate::allocation_probe::fail_allocations_from(index);
+                }
+            }
             Ok(out)
         }
+    }
+
+    fn mount_node_test() -> (Arc<VirtioFs>, Arc<MockFuseTransport>) {
+        mm::publish_heap_budgets();
+        let mock = Arc::new(MockFuseTransport {
+            tag: "node-index",
+            ..Default::default()
+        });
+        register_virtio_fs_transport(mock.clone());
+        let fs = VirtioFs::try_new(mock.tag).unwrap();
+        unregister_virtio_fs_transport(mock.tag);
+        (fs, mock)
+    }
+
+    fn node_of(inode: &Arc<dyn Inode>) -> &Arc<VirtioFsNodeState> {
+        &inode.as_any().downcast_ref::<VirtioFsInode>().unwrap().node
+    }
+
+    #[test]
+    // lint-fallible-fn: BOUNDED(hosted test retaining 192 simultaneous FUSE nodes)
+    fn virtiofs_live_node_index_bounds_lookup_and_retirement_work() {
+        use alloc::string::ToString;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let (fs, mock) = mount_node_test();
+        let root = fs.root_inode();
+        const COUNT: usize = 192;
+        // Consecutive IDs split evenly by low bit at each level. Allow a
+        // final probe of the vacant slot, including the recheck on misses.
+        const MAX_DEPTH: usize = COUNT.ilog2() as usize + 2;
+        let mut live = Vec::new();
+        // Retain every node, then retire internal entries before leaves.
+        for id in (2..COUNT + 2).rev() {
+            live.push(fs.lookup(&root, &id.to_string()).unwrap());
+        }
+        let misses = core::mem::take(&mut fs.core.nodes.lock().probes);
+        assert!(
+            (2 * COUNT..=2 * COUNT * MAX_DEPTH).contains(&misses),
+            "{misses}"
+        );
+        assert!(mock.forgets.lock().is_empty());
+
+        let mut hits = 0usize;
+        let mut retired = 0usize;
+        for (i, file) in live.into_iter().enumerate() {
+            let id = file.ino();
+            let other = fs.lookup(&root, &id.to_string()).unwrap();
+            assert!(Arc::ptr_eq(node_of(&file), node_of(&other)));
+            hits = hits
+                .checked_add(core::mem::take(&mut fs.core.nodes.lock().probes))
+                .unwrap();
+            drop(file);
+            assert_eq!(mock.forgets.lock().len(), i);
+            drop(other);
+            assert_eq!(mock.forgets.lock()[i], (id, 2));
+            retired = retired
+                .checked_add(core::mem::take(&mut fs.core.nodes.lock().probes))
+                .unwrap();
+        }
+        assert!((COUNT..=COUNT * MAX_DEPTH).contains(&hits), "{hits}");
+        assert!((COUNT..=COUNT * MAX_DEPTH).contains(&retired), "{retired}");
+        assert_eq!(*mock.duplicates.lock(), COUNT);
+        assert_eq!(mock.forgets.lock().len(), COUNT);
+        assert!(fs.core.nodes.lock().root.is_none());
+    }
+
+    #[test]
+    // lint-fallible-fn: BOUNDED(hosted test retaining a full 64-bit index path)
+    fn virtiofs_deep_index_teardown_preserves_owner_accounting() {
+        use alloc::string::ToString;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let (fs, mock) = mount_node_test();
+        let root = fs.root_inode();
+        let mut live = Vec::new();
+        // Each successive ID agrees with the final ID for one more low bit.
+        let last = 3u64 << 62;
+        for bit in 0..64 {
+            let id = last ^ (1u64 << bit);
+            live.push(fs.lookup(&root, &id.to_string()).unwrap());
+        }
+        fs.core.nodes.lock().probes = 0;
+        live.push(fs.lookup(&root, &last.to_string()).unwrap());
+        assert_eq!(fs.core.nodes.lock().probes, 2 * 65);
+        let core = Arc::downgrade(&fs.core);
+        drop(root);
+        drop(fs);
+        // Live inodes keep the core alive after unmount. Explicitly detach
+        // the populated index to exercise its otherwise defensive Drop path.
+        let index = core::mem::take(&mut *core.upgrade().unwrap().nodes.lock());
+        drop(index);
+        for file in &live {
+            assert_eq!(Arc::weak_count(node_of(file)), 0);
+        }
+        assert!(mock.forgets.lock().is_empty());
+        drop(live);
+        assert!(core.upgrade().is_none());
+        assert_eq!(mock.forgets.lock().len(), 65);
+        assert!(mock.forgets.lock().iter().all(|&(_, n)| n == 1));
+    }
+
+    #[test]
+    fn virtiofs_duplicate_lookup_pins_the_same_node_through_final_close() {
+        extern crate std;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let (fs, mock) = mount_node_test();
+        let root = fs.root_inode();
+        let start = std::sync::Barrier::new(2);
+        let lookup = || {
+            start.wait();
+            fs.lookup(&root, "hello.txt").unwrap()
+        };
+        let (file, alias) = std::thread::scope(|scope| {
+            let worker = scope.spawn(lookup);
+            (lookup(), worker.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(node_of(&file), node_of(&alias)));
+        assert_eq!(*mock.duplicates.lock(), 1);
+        let prepared = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(fs.clone());
+        let fd = file.open(OpenFlags(OpenFlags::O_RDONLY), prepared).unwrap();
+        drop(alias);
+        assert!(mock.forgets.lock().is_empty());
+        assert!(fs.core.nodes.lock().root.is_some());
+        drop(fd);
+        assert_eq!(&*mock.forgets.lock(), &[(42, 2)]);
+        assert!(fs.core.nodes.lock().root.is_none());
+
+        // A disagreeing type must balance only the new lookup.
+        let directory = fs.lookup(&root, "subdir").unwrap();
+        assert!(matches!(fs.lookup(&root, "43"), Err(FsError::Io)));
+        assert!(directory.is_dir());
+        assert_eq!(&*mock.forgets.lock(), &[(42, 2), (43, 1)]);
+        drop(directory);
+        assert_eq!(&*mock.forgets.lock(), &[(42, 2), (43, 1), (43, 1)]);
+        assert_eq!(*mock.duplicates.lock(), 1);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn virtiofs_post_lookup_allocation_failures_balance_forget() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let (fs, mock) = mount_node_test();
+        let root = fs.root_inode();
+        mock.forgets.lock().try_reserve_exact(3).unwrap();
+        // Candidate Arc, index Box, and inode wrapper after publication.
+        for index in 0..3 {
+            *mock.fail_after_lookup.lock() = Some(index);
+            let result = fs.lookup(&root, "hello.txt");
+            assert!(crate::allocation_probe::finish_failure());
+            assert!(matches!(result, Err(FsError::NoMem)));
+            assert!(fs.core.nodes.lock().root.is_none());
+            assert_eq!(mock.forgets.lock().len(), index + 1);
+            assert_eq!(mock.forgets.lock()[index], (42, 1));
+        }
+        assert_eq!(*mock.duplicates.lock(), 0);
     }
 
     #[test]
@@ -2267,12 +2536,7 @@ mod tests {
         let mock = Arc::new(MockFuseTransport {
             tag: "hostshare",
             file_data: Mutex::new(b"hello virtiofs!".to_vec()),
-            released_fhs: Mutex::new(Vec::new()),
-            fsync_fhs: Mutex::new(Vec::new()),
-            open_flags_seen: Mutex::new(Vec::new()),
-            setattr_seen: Mutex::new(Vec::new()),
-            forgets: Mutex::new(Vec::new()),
-            fail_next: AtomicBool::new(false),
+            ..Default::default()
         });
         register_virtio_fs_transport(mock.clone());
         let fs = VirtioFs::try_new("hostshare").expect("mount virtiofs with live transport");
