@@ -135,7 +135,7 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
     /// probed with a `&str`, a `<usize, _>` with a `&usize`, etc., so this is a true
     /// drop-in for the `BTreeMap` lookup subset.
     #[inline]
-    fn find<Q>(&self, key: &Q) -> Result<usize, usize>
+    pub(super) fn find<Q>(&self, key: &Q) -> Result<usize, usize>
     where
         K: Borrow<Q>,
         Q: Ord + ?Sized,
@@ -380,6 +380,14 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
         }
     }
 
+    /// Close a known nonempty gap in the current backing, moving exactly the
+    /// suffix after it. The admitted batch wrapper owns the index invariant.
+    pub(super) fn compact_gap(&mut self, gap: core::ops::Range<usize>) -> usize {
+        let shifted = self.entries.len() - gap.end;
+        self.entries.drain(gap);
+        shifted
+    }
+
     /// Remove all entries whose keys lie within `range`, returning the count
     /// removed. Uses O(log n) binary search on the ordered backing and never
     /// scans keys outside the matching range.
@@ -476,7 +484,7 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
     /// Resolve a key range to a `[lo, hi)` slice index range, honoring all
     /// `RangeBounds` forms. Always returns `lo <= hi` (an out-of-order or empty
     /// range collapses to an empty slice), so the returned slice is valid.
-    fn bounds_to_indices<R: RangeBounds<K>>(&self, range: &R) -> (usize, usize) {
+    pub(super) fn bounds_to_indices<R: RangeBounds<K>>(&self, range: &R) -> (usize, usize) {
         let lo = match range.start_bound() {
             Bound::Unbounded => 0,
             Bound::Included(k) => self.lower_bound(k),
