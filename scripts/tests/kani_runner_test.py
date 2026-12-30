@@ -499,7 +499,8 @@ class EvidenceControls(unittest.TestCase):
             self.assertEqual(sentinel_file.read_text(), "// untouched\n")
 
             # Report destination colliding with runner-managed output.log is rejected
-            # (root, mutations-baseline, and per-mutation directories).
+            # (root, mutations-baseline, and per-mutation directories, including when
+            # those subdirectories are symlinks redirected outside target_dir).
             for bad_log_out in (
                 target / runner.OUTPUT_LOG_FILENAME,
                 target / "mutations-baseline" / runner.OUTPUT_LOG_FILENAME,
@@ -508,6 +509,26 @@ class EvidenceControls(unittest.TestCase):
                 safe_log, log_reason = runner._check_output_safety(bad_log_out, target_dir=target)
                 self.assertFalse(safe_log)
                 self.assertIn("output log", log_reason)
+
+            ext_base = Path(tmp) / "ext_baseline"
+            ext_mut0 = Path(tmp) / "ext_mut0"
+            ext_base.mkdir()
+            ext_mut0.mkdir()
+            sym_mut_target = Path(tmp) / "sym_mut_target"
+            sym_mut_target.mkdir()
+            (sym_mut_target / "mutations-baseline").symlink_to(ext_base)
+            (sym_mut_target / "mutation-0").symlink_to(ext_mut0)
+            for redirected_log in (
+                sym_mut_target / "mutations-baseline" / runner.OUTPUT_LOG_FILENAME,
+                sym_mut_target / "mutation-0" / runner.OUTPUT_LOG_FILENAME,
+                ext_base / runner.OUTPUT_LOG_FILENAME,
+                ext_mut0 / runner.OUTPUT_LOG_FILENAME,
+            ):
+                safe_redir, redir_reason = runner._check_output_safety(
+                    redirected_log, target_dir=sym_mut_target
+                )
+                self.assertFalse(safe_redir, f"expected rejection for {redirected_log}")
+                self.assertIn("output log", redir_reason)
 
             # Symlinked runner lock pointing at an ordinary output.log must cause
             # _write_output_log() to fail closed without changing the lock target's inode.
@@ -1089,6 +1110,111 @@ class EvidenceControls(unittest.TestCase):
                         self.assertIn("PASSED:", pc_stdout.getvalue())
                         self.assertEqual(json.loads(pub_out.read_text())["status"], "passed")
                         self.assertEqual(runner._DEFER_DEPTH, 0)
+
+                # Pre-publication SIGTERM right at the entry of the publication finalizer
+                # or `_publish_under_lock()` must overwrite any stale `passed` report under
+                # lock rather than leaving stale `passed` on disk (MAJOR 1).
+                for pre_pub_stage in ("before_publish_call", "entering_publish_fn"):
+                    with self.subTest(pre_pub_stage=pre_pub_stage):
+                        pub_out.write_text('{"status": "passed", "stale": true}\n')
+                        pre_fired = {"done": False}
+                        pre_events = []
+                        pre_stdout = io.StringIO()
+                        main_code = runner.main.__code__
+
+                        def pre_write(path, payload):
+                            pre_events.append((payload["status"], lock_held["value"]))
+                            orig_write_atomic(path, payload)
+
+                        def pre_trace(frame, event, _arg):
+                            if not pre_fired["done"]:
+                                if (
+                                    pre_pub_stage == "before_publish_call"
+                                    and event == "line"
+                                    and frame.f_code is main_code
+                                    and frame.f_locals.get("report", {}).get("status") == "passed"
+                                ):
+                                    pre_fired["done"] = True
+                                    signal.raise_signal(signal.SIGTERM)
+                                elif (
+                                    pre_pub_stage == "entering_publish_fn"
+                                    and event == "call"
+                                    and frame.f_code.co_name == "_publish_under_lock"
+                                ):
+                                    pre_fired["done"] = True
+                                    signal.raise_signal(signal.SIGTERM)
+                            return pre_trace
+
+                        with patch.object(runner, "_publication_lock", tracked_pub_lock), patch.object(
+                            runner, "_target_lock"
+                        ), patch.object(
+                            runner,
+                            "_load_locked_contract",
+                            return_value=(contract_pub, {"a": "1", runner_key: runner_sha}),
+                        ), patch.object(
+                            runner,
+                            "compute_evidence_sha256",
+                            return_value={"a": "1", runner_key: runner_sha},
+                        ), patch.object(runner, "check_cargo_lock"), patch.object(
+                            runner, "_run_command_with_process_group", return_value=good_ver_pub
+                        ), patch.object(
+                            runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+                        ), patch.object(
+                            runner, "_write_json_atomic", side_effect=pre_write
+                        ), redirect_stdout(pre_stdout), _with_trace(pre_trace):
+                            rc_pre = runner.main(
+                                ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                            )
+                        self.assertTrue(pre_fired["done"])
+                        self.assertEqual(rc_pre, 128 + int(signal.SIGTERM))
+                        self.assertIn("FAILED:", pre_stdout.getvalue())
+                        self.assertTrue(pre_events)
+                        self.assertTrue(all(held for _status, held in pre_events))
+                        final_pre = json.loads(pub_out.read_text())
+                        self.assertEqual(final_pre["status"], "failed")
+                        self.assertNotIn("stale", final_pre)
+                        self.assertEqual(runner._DEFER_DEPTH, 0)
+
+                # Close failure AFTER unlock must NOT trigger an unlocked report rewrite (MINOR 2).
+                close_events = []
+
+                @contextmanager
+                def close_fail_pub_lock(_td, *, on_release_error=None):
+                    lock_held["value"] = True
+                    close_events.append("lock")
+                    try:
+                        yield io.StringIO()
+                    finally:
+                        lock_held["value"] = False
+                        close_events.append("unlock")
+                        raise OSError("close failed")
+
+                def close_write(path, payload):
+                    close_events.append(("write", payload["status"], lock_held["value"]))
+                    orig_write_atomic(path, payload)
+
+                with patch.object(runner, "_publication_lock", close_fail_pub_lock), patch.object(
+                    runner, "_target_lock"
+                ), patch.object(
+                    runner,
+                    "_load_locked_contract",
+                    return_value=(contract_pub, {"a": "1", runner_key: runner_sha}),
+                ), patch.object(
+                    runner,
+                    "compute_evidence_sha256",
+                    return_value={"a": "1", runner_key: runner_sha},
+                ), patch.object(runner, "check_cargo_lock"), patch.object(
+                    runner, "_run_command_with_process_group", return_value=good_ver_pub
+                ), patch.object(
+                    runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+                ), patch.object(
+                    runner, "_write_json_atomic", side_effect=close_write
+                ):
+                    rc_close = runner.main(
+                        ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                    )
+                self.assertEqual(rc_close, 1)
+                self.assertEqual(close_events, ["lock", ("write", "passed", True), "unlock"])
 
                 # Abnormal leader exit (non-zero) with a pipe-detached descendant must
                 # still terminate the descendant before returning and deregistering (MAJOR 3).

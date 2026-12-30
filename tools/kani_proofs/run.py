@@ -2626,6 +2626,21 @@ def _check_output_safety(output_path, target_dir=None, *, allow_output_log=False
                         raw_out.name == OUTPUT_LOG_FILENAME and raw_out.parent.resolve() == resolved_target
                     ):
                         return False, f"refusing to overwrite runner output log: {output_path}"
+                    # Check both lexical runner-managed subdir paths (even when the subdir
+                    # is a symlink pointing outside target_dir) and resolved paths.
+                    if raw_out.name == OUTPUT_LOG_FILENAME and (
+                        raw_out.parent.name == "mutations-baseline"
+                        or raw_out.parent.name.startswith("mutation-")
+                    ):
+                        try:
+                            if raw_out.parent.parent.resolve() == resolved_target:
+                                return False, f"refusing to overwrite runner output log: {output_path}"
+                        except (OSError, ValueError, RuntimeError):
+                            pass
+                    if resolved_out == (
+                        resolved_target / "mutations-baseline" / OUTPUT_LOG_FILENAME
+                    ).resolve():
+                        return False, f"refusing to overwrite runner output log: {output_path}"
                     if resolved_out.name == OUTPUT_LOG_FILENAME or raw_out.name == OUTPUT_LOG_FILENAME:
                         try:
                             rel = resolved_out.relative_to(resolved_target)
@@ -2639,6 +2654,19 @@ def _check_output_safety(output_path, target_dir=None, *, allow_output_log=False
                             ):
                                 return False, f"refusing to overwrite runner output log: {output_path}"
                         except ValueError:
+                            pass
+                    if resolved_target.is_dir():
+                        try:
+                            for entry in resolved_target.iterdir():
+                                if entry.name == "mutations-baseline" or entry.name.startswith(
+                                    "mutation-"
+                                ):
+                                    if resolved_out == (entry / OUTPUT_LOG_FILENAME).resolve():
+                                        return (
+                                            False,
+                                            f"refusing to overwrite runner output log: {output_path}",
+                                        )
+                        except OSError:
                             pass
             elif not allow_output_log and (
                 raw_out.name == OUTPUT_LOG_FILENAME or resolved_out.name == OUTPUT_LOG_FILENAME
@@ -3022,6 +3050,7 @@ def main(argv=None):
                 break
 
     _UNSET = object()
+    published_under_lock = False
     try:
         with _install_signal_handlers():
             try:
@@ -3088,13 +3117,48 @@ def main(argv=None):
                         report["errors"].append(f"{type(error).__name__}: {error}")
                         print(f"Kani runner error: {error}", file=sys.stderr)
                     finally:
-                        _publish_under_lock()
+                        while not published_under_lock:
+                            try:
+                                _publish_under_lock()
+                                published_under_lock = True
+                            except (RunnerInterruptedError, KeyboardInterrupt) as pub_entry_err:
+                                signum = (
+                                    pub_entry_err.signum
+                                    if isinstance(pub_entry_err, RunnerInterruptedError)
+                                    else int(signal.SIGINT)
+                                )
+                                _terminate_active_subprocesses(signum=signum)
+                                if interrupted_exit is None:
+                                    _record_interruption(
+                                        signum,
+                                        f"{type(pub_entry_err).__name__}: {pub_entry_err}",
+                                    )
                 except BaseException:
                     pub_exc = sys.exc_info()
                     raise
                 finally:
                     if pub_handle is not _UNSET:
                         with _defer_cancellation(raise_on_exit=False):
+                            if not published_under_lock:
+                                if (
+                                    threading.current_thread() is threading.main_thread()
+                                    and _CANCEL_SIGNAL is not None
+                                    and interrupted_exit is None
+                                ):
+                                    signum = _CANCEL_SIGNAL
+                                    label = (
+                                        f"KeyboardInterrupt: interrupted by signal {signum}"
+                                        if hasattr(signal, "SIGINT") and signum == int(signal.SIGINT)
+                                        else f"RunnerInterruptedError: terminated by signal {signum}"
+                                    )
+                                    _terminate_active_subprocesses(signum=signum)
+                                    _record_interruption(signum, label)
+                                elif interrupted_exit is None and report["status"] == "passed":
+                                    ok = False
+                                    report["status"] = "failed"
+                                _enter_post_commit_deferral()
+                                _publish_report()
+                                published_under_lock = True
                             pub_cm.__exit__(*pub_exc)
             except (RunnerInterruptedError, KeyboardInterrupt) as error:
                 # Interrupted outside _publication_lock (e.g. while waiting to acquire it):
@@ -3115,7 +3179,8 @@ def main(argv=None):
                 if not pub_release_failed["done"]:
                     report["errors"].append(f"{type(error).__name__}: {error}")
                     print(f"Kani runner error: {error}", file=sys.stderr)
-                    _publish_report()
+                    if not published_under_lock:
+                        _publish_report()
             finally:
                 _enter_post_commit_deferral()
                 print(
