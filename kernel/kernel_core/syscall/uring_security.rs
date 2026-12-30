@@ -12698,6 +12698,13 @@ fn try_dispatch_iowq_sqe(
     if !iowq_dispatch_eligible(sqe.opcode) {
         return Ok(None);
     }
+    if matches!(
+        sqe.opcode,
+        IORING_OP_WRITE | IORING_OP_WRITE_FIXED | IORING_OP_WRITEV
+    ) && (sqe.op_flags & !(0x02u32 | 0x04u32)) != 0
+    {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
     let Some(wq) = io_uring_wq() else {
         return if from_async_ctx {
             Err(SyscallError::EAGAIN)
@@ -62151,54 +62158,92 @@ mod uring_wave4_tests {
             );
             assert_eq!(bf_res, SyscallError::EOPNOTSUPP as i32);
 
-            // [A-m-new / B-R7-7 / C37] Identical zero-length / empty-iovec SQEs with
-            // unsupported `op_flags = 0x100` MUST return `EOPNOTSUPP` consistently on
-            // BOTH inline `execute_io_uring_sqe` and async `execute_iowq_job_body`.
-            for opcode in [IORING_OP_WRITE, IORING_OP_WRITE_FIXED, IORING_OP_WRITEV] {
-                let empty_sqe = IoUringSqe {
-                    opcode,
-                    flags: IOSQE_FIXED_FILE,
-                    op_flags: 0x100,
-                    fd: 0,
-                    off: 0,
-                    addr: 0,
-                    len: 0,
-                    ..IoUringSqe::default()
-                };
-                let (inline_res, _) = execute_io_uring_sqe(&ring, &empty_sqe, None, false);
-                assert_eq!(
-                    inline_res,
-                    SyscallError::EOPNOTSUPP as i32,
-                    "inline empty opcode={opcode} with unsupported op_flags must return EOPNOTSUPP"
-                );
-                let mut empty_job = IoWqJob {
-                    ring_id: ring.id,
-                    sqe: empty_sqe,
-                    file: Some(fd.clone_box().unwrap()),
-                    iovecs: (opcode == IORING_OP_WRITEV)
-                        .then(|| mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-                    picked_buf: None,
-                    owner: Some(make_ctx()),
-                    slot_acquired: false,
-                    subscription: None,
-                    io_throttle: None,
-                    io_admitted_len: None,
-                    io_throttle_parked_at_ns: 0,
-                };
-                let (async_res, _) = execute_iowq_job_body(
-                    &ring,
-                    95_782,
-                    &mut empty_job,
-                    &mut blocked,
-                    &mut until,
-                    4_500_000_000,
-                );
-                assert_eq!(
-                    async_res,
-                    SyscallError::EOPNOTSUPP as i32,
-                    "async iowq empty opcode={opcode} with unsupported op_flags must return EOPNOTSUPP"
-                );
-            }
+            // [A-m-new / B-R7-7 / C37 / C44] Identical zero-length / empty-iovec SQEs with
+            // unsupported `op_flags = 0x100` MUST return `EOPNOTSUPP` consistently across
+            // inline `execute_io_uring_sqe`, async submission `try_dispatch_iowq_sqe`, AND
+            // worker `execute_iowq_job_body` — both before AND after registering valid fixed
+            // files and buffers on the ring.
+            let owner_ctx_c44 = make_ctx();
+            let check_empty_op_flags = |ring: &IoUringState, label: &str| {
+                for opcode in [IORING_OP_WRITE, IORING_OP_WRITE_FIXED, IORING_OP_WRITEV] {
+                    let empty_sqe = IoUringSqe {
+                        opcode,
+                        flags: IOSQE_FIXED_FILE,
+                        op_flags: 0x100,
+                        fd: 0,
+                        off: 0,
+                        addr: src_buf.as_ptr() as u64,
+                        len: 0,
+                        ..IoUringSqe::default()
+                    };
+                    let (inline_res, _) =
+                        execute_io_uring_sqe(ring, &empty_sqe, Some(&owner_ctx_c44), false);
+                    assert_eq!(
+                        inline_res,
+                        SyscallError::EOPNOTSUPP as i32,
+                        "inline ({label}) empty opcode={opcode} with unsupported op_flags must return EOPNOTSUPP"
+                    );
+                    let mut chain = None;
+                    let submit_res = try_dispatch_iowq_sqe(
+                        ring,
+                        &empty_sqe,
+                        true,
+                        Some(&owner_ctx_c44),
+                        &mut chain,
+                        (opcode == IORING_OP_WRITEV)
+                            .then(|| mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                        None,
+                    );
+                    assert_eq!(
+                        submit_res,
+                        Err(SyscallError::EOPNOTSUPP),
+                        "async submit ({label}) empty opcode={opcode} with unsupported op_flags must return EOPNOTSUPP"
+                    );
+                    let mut empty_job = IoWqJob {
+                        ring_id: ring.id,
+                        sqe: empty_sqe,
+                        file: Some(fd.clone_box().unwrap()),
+                        iovecs: (opcode == IORING_OP_WRITEV)
+                            .then(|| mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                        picked_buf: None,
+                        owner: Some(make_ctx()),
+                        slot_acquired: false,
+                        subscription: None,
+                        io_throttle: None,
+                        io_admitted_len: None,
+                        io_throttle_parked_at_ns: 0,
+                    };
+                    let mut b2 = false;
+                    let mut u2 = 0u64;
+                    let (async_res, _) = execute_iowq_job_body(
+                        ring,
+                        95_782,
+                        &mut empty_job,
+                        &mut b2,
+                        &mut u2,
+                        4_500_000_000,
+                    );
+                    assert_eq!(
+                        async_res,
+                        SyscallError::EOPNOTSUPP as i32,
+                        "async iowq ({label}) empty opcode={opcode} with unsupported op_flags must return EOPNOTSUPP"
+                    );
+                }
+            };
+            // First check with unregistered resources (consistent EOPNOTSUPP precedence).
+            check_empty_op_flags(&ring, "unregistered");
+            // Then register valid fixed file 0 and fixed buffer 0 and re-verify all 3 paths.
+            ring.registered_files
+                .lock()
+                .try_push(Some(fd.clone_box().unwrap()))
+                .unwrap();
+            ring.registered_buffers
+                .lock()
+                .try_push((src_buf.as_ptr() as usize, src_buf.len()))
+                .unwrap();
+            check_empty_op_flags(&ring, "registered");
+            ring.registered_files.lock().clear();
+            ring.registered_buffers.lock().clear();
         }
         barrier_fail.store(false, Ordering::Release);
         sink.lock()[..512].fill(0xAA);

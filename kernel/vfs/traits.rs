@@ -4569,6 +4569,12 @@ fn sync_open_file_barrier(
                 }
                 return offset.owner().filesystem().sync();
             }
+            if strict_sync {
+                if let Some(res) = crate::fuse::fuse_inode_fsync_fh_strict(inode.as_ref(), 0, 0) {
+                    res?;
+                    return offset.owner().filesystem().sync();
+                }
+            }
             if let Some(res) = inode.sync_inode(data_only) {
                 return res;
             }

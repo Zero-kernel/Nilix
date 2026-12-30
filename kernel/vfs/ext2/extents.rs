@@ -5769,5 +5769,77 @@ mod tests {
             assert!(b7.iter().all(|&b| b == 0x55));
             assert!(b8.iter().all(|&b| b == 0));
         }
+
+        // 6) [C43] Eager `nojournal` metadata-only extent sparse growth (no mapped
+        //    blocks in `[8192, 12288)`): exhausting `Busy` or `NoMem` on the
+        //    pre-home flush MUST NOT poison a healthy mount, MUST emit zero writes,
+        //    MUST preserve durable size 8192, and MUST succeed on retry.
+        for err in [BlockError::Busy, BlockError::NoMem] {
+            let expected = match err {
+                BlockError::Busy => FsError::Again,
+                BlockError::NoMem => FsError::NoMem,
+                _ => unreachable!(),
+            };
+            let dev5 = Arc::try_new(MemBlockDev::new(build_ext4_seeded_image(2))).unwrap();
+            let key5 = Arc::as_ptr(&dev5) as *const () as usize;
+            let opts5 = super::Ext2MountOptions {
+                nojournal: true,
+                async_commit: false,
+                nobarrier: false,
+            };
+            let fs5 =
+                Ext2Fs::mount_with_options(dev5.clone(), key5, 0, opts5).expect("mount nojournal");
+            let seed = fs5
+                .lookup(&fs5.root_inode(), "seed.bin")
+                .expect("lookup seed.bin");
+            assert_eq!(seed.stat().unwrap().size, 8192);
+            assert_eq!(fs5.pending_checkpoint_count.load(Ordering::Acquire), 0);
+
+            let writes_before = dev5.write_count.load(Ordering::Acquire);
+            *dev5.pressure.lock() = Some((0, 4, err));
+            assert_eq!(
+                seed.truncate(12288),
+                Err(expected),
+                "metadata-only nojournal sparse extent growth must stay retryable on pre-home flush {err:?}"
+            );
+            assert_eq!(
+                dev5.write_count.load(Ordering::Acquire),
+                writes_before,
+                "pre-home flush exhaustion must emit zero writes"
+            );
+            assert_eq!(
+                fs5.ensure_io_healthy(),
+                Ok(()),
+                "metadata-only nojournal sparse extent growth must NOT poison healthy mount"
+            );
+            // Durable image still has size 8192.
+            let mid_dev = Arc::try_new(MemBlockDev::new(dev5.durable_snapshot())).unwrap();
+            let mid_fs = Ext2Fs::mount(mid_dev).expect("remount unchanged snapshot");
+            assert_eq!(
+                mid_fs
+                    .lookup(&mid_fs.root_inode(), "seed.bin")
+                    .unwrap()
+                    .stat()
+                    .unwrap()
+                    .size,
+                8192
+            );
+
+            // Clear pressure and retry cleanly to 12288.
+            *dev5.pressure.lock() = None;
+            assert_eq!(seed.truncate(12288), Ok(()));
+            assert_eq!(FileSystem::shutdown_sync(&*fs5), Ok(()));
+            let final_dev = Arc::try_new(MemBlockDev::new(dev5.durable_snapshot())).unwrap();
+            let final_fs = Ext2Fs::mount(final_dev).expect("remount grown snapshot");
+            assert_eq!(
+                final_fs
+                    .lookup(&final_fs.root_inode(), "seed.bin")
+                    .unwrap()
+                    .stat()
+                    .unwrap()
+                    .size,
+                12288
+            );
+        }
     }
 }

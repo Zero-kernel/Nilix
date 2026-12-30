@@ -17247,14 +17247,15 @@ impl Ext2Fs {
                 );
             if exposes_prior_data {
                 if let Err(error) = self.flush_device() {
+                    let poison = ordered_data.is_some() || !Self::is_clean_presubmit_error(error);
                     return Err(JournalTxFailure {
-                        error: if Self::is_clean_presubmit_error(error) {
+                        error: if poison && Self::is_clean_presubmit_error(error) {
                             FsError::Io
                         } else {
                             error
                         },
                         committed: false,
-                        poison: true,
+                        poison,
                     });
                 }
             }
@@ -34442,12 +34443,14 @@ mod ext2_fastpath_tests {
             assert_eq!(remount_f.stat().unwrap().size, 1024);
         }
 
-        // 3) `nojournal` ordering (C38 / A-B2 / B-R7-1):
+        // 3) `nojournal` ordering (C38 / C46 / A-B2 / B-R7-1):
         //    (a) Delayed `nojournal` checkpoint under BOTH plain `nojournal`
         //        (`async_commit: false, nobarrier: false`) and `async_commit: true,
-        //        nobarrier: true`: exact data block write MUST precede a real
-        //        hardware `Flush` which MUST precede ALL home writes, followed by
-        //        a final `Flush`.
+        //        nobarrier: true`: exercise `checkpoint_pending_journal_locked()`
+        //        directly (without outer `shutdown_sync()` flush) so we verify the
+        //        checkpoint's OWN data-ordering `Flush` AND post-home `Flush` after
+        //        the LAST metadata home write, plus failure semantics on that exact
+        //        post-home barrier.
         for (async_commit, nobarrier) in [(false, false), (true, true)] {
             let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
             let key = Arc::as_ptr(&dev) as *const () as usize;
@@ -34469,7 +34472,7 @@ mod ext2_fastpath_tests {
 
             *dev.op_log.lock() = Some(Vec::new());
             assert_eq!(f.write_at(0, &[0x99u8; BLK]), Ok(BLK));
-            assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
+            assert_eq!(fs.checkpoint_pending_journal_locked(), Ok(()));
             let ext2_ino = f.as_any().downcast_ref::<Ext2Inode>().unwrap();
             let data_phys = ext2_ino.raw.read().block[0];
             assert_ne!(data_phys, 0);
@@ -34492,21 +34495,47 @@ mod ext2_fastpath_tests {
                     && op.sector0 != data_sector),
                 "no metadata home write may precede data flush: {log:?}"
             );
-            let home_write = log[flush_after_data + 1..]
+            let last_home = log
                 .iter()
-                .position(|op| {
+                .rposition(|op| {
                     op.ok
                         && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
                         && op.sector0 != data_sector
                 })
-                .map(|i| flush_after_data + 1 + i)
-                .expect("metadata home write after data flush");
+                .expect("metadata home writes after data flush");
+            assert!(last_home > flush_after_data);
             assert!(
-                log[home_write + 1..]
+                log[last_home + 1..]
                     .iter()
                     .any(|op| op.ok && op.kind == DeviceOpKind::Flush),
-                "final barrier must follow home writes: {log:?}"
+                "checkpoint's own post-home barrier must follow the last home write: {log:?}"
             );
+
+            // Inject `Busy` exhaustion at the checkpoint's EXACT post-home flush:
+            // count home write ops emitted by `checkpoint_pending_journal_locked()`
+            // (`1` pre-home flush + `home_ops` writes -> skip = `1 + home_ops`).
+            let home_ops = log[flush_after_data + 1..=last_home]
+                .iter()
+                .filter(|op| {
+                    op.ok && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                })
+                .count();
+            assert!(home_ops >= 1);
+            assert_eq!(f.write_at(BLK as u64, &[0xaau8; BLK]), Ok(BLK));
+            *dev.pressure.lock() = Some((1 + home_ops, 4, BlockError::Busy));
+            assert_eq!(
+                fs.checkpoint_pending_journal_locked(),
+                Err(FsError::Again),
+                "post-home checkpoint flush Busy exhaustion must return retryable Again"
+            );
+            assert!(
+                fs.pending_checkpoint_count.load(Ordering::Acquire) > 0,
+                "pending checkpoint images must be preserved when post-home flush fails"
+            );
+            assert_eq!(fs.ensure_io_healthy(), Ok(()));
+            *dev.pressure.lock() = None;
+            assert_eq!(fs.checkpoint_pending_journal_locked(), Ok(()));
+            assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), 0);
         }
 
         //    (b) Eager `nojournal` partial-block indirect allocation (`IndirectData`
@@ -34606,13 +34635,14 @@ mod ext2_fastpath_tests {
             };
             assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
 
-            // Dirty 3 full direct blocks in page cache, then flush via `sync_data`
-            // so `try_flush_alloc_batch_locked` submits all 3 data blocks and commits
-            // an eager `BatchBlock` plan with an initially empty pending checkpoint.
+            // Dirty 3 full direct blocks in page cache, then flush via `flush_buffered`
+            // directly (NO outer `FileSystem::sync` barrier) so `try_flush_alloc_batch_locked`
+            // submits all 3 data blocks and commits an eager `BatchBlock` plan with an
+            // initially empty pending checkpoint.
             let payload = alloc::vec![0x33u8; 3 * BLK];
             assert_eq!(f.write_buffered_at(0, &payload), Ok(3 * BLK));
             *dev.op_log.lock() = Some(Vec::new());
-            assert_eq!(FileSystem::sync(&*fs), Ok(()));
+            assert_eq!(f.flush_buffered(), Ok(()));
             let ext2_ino = f.as_any().downcast_ref::<Ext2Inode>().unwrap();
             let raw = *ext2_ino.raw.read();
             let data_sectors = [
@@ -34656,8 +34686,25 @@ mod ext2_fastpath_tests {
                 log[last_home + 1..]
                     .iter()
                     .any(|op| op.ok && op.kind == DeviceOpKind::Flush),
-                "post-home flush must follow all BatchBlock home writes: {log:?}"
+                "BatchBlock's own post-home flush must follow all home writes: {log:?}"
             );
+
+            // Inject `Busy` exhaustion at the BatchBlock transaction's EXACT post-home
+            // flush (skip = ops up to and including `last_home`): MUST poison & return Io.
+            let ops_before_post_flush = log[..=last_home].iter().filter(|op| op.ok).count();
+            let payload2 = alloc::vec![0x44u8; 3 * BLK];
+            assert_eq!(
+                f.write_buffered_at((3 * BLK) as u64, &payload2),
+                Ok(3 * BLK)
+            );
+            *dev.pressure.lock() = Some((ops_before_post_flush, 4, BlockError::Busy));
+            assert_eq!(
+                f.flush_buffered(),
+                Err(FsError::Io),
+                "post-home BatchBlock flush exhaustion must poison and return FsError::Io"
+            );
+            assert!(fs.io_faulted.load(Ordering::Acquire));
+            assert_eq!(fs.ensure_io_healthy(), Err(FsError::Io));
         }
     }
 }

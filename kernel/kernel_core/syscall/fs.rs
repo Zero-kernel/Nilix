@@ -13655,17 +13655,20 @@ mod vfs_abi_tests {
                 pipe_q.lock().clear();
                 drop(held_guards);
 
-                // [B-R7-4] Deferred splice admission:
-                // 1) Pipe has 1 byte, caller asks for 4096 -> outer admission MUST charge
-                //    exact 1 byte (not 4096), retry MUST pass `nonblock=true` and `buf.len()==1`.
+                // [B-R7-4 / C45] Deferred splice admission with tight 40-byte / 4-IOPS burst:
+                // 1) Pipe has 1 byte, caller asks for 4096 -> outer admission MUST reserve
+                //    exact 1 byte (verified via live unsettled token-budget probes: 39 B fits,
+                //    40 B returns WouldBlock!), retry MUST pass `nonblock=true` and `buf.len()==1`.
                 // 2) If another reader drains the pipe during outer admission, retry gets
-                //    nonblock EAGAIN, drops/refunds the unused lease (0 bytes charged), and
-                //    re-enters blocking pipe read with `nonblock=false` and full `buf.len()==4096`.
+                //    nonblock EAGAIN, drops/refunds the unused lease (verified via full 40 B +
+                //    4 IOPS burst restoration probe!), and re-enters blocking pipe read with
+                //    `nonblock=false` and full `buf.len()==4096`.
                 let sp_cg = crate::cgroup::create_cgroup(0, crate::cgroup::CgroupControllers::IO)
                     .expect("create splice-defer cgroup");
                 sp_cg
                     .set_limit(crate::cgroup::CgroupLimits {
-                        io_max_bytes_per_sec: Some(1_000_000),
+                        io_max_bytes_per_sec: Some(10), // burst = 40 bytes (< 4096!)
+                        io_max_iops_per_sec: Some(1),   // burst = 4 IOPS
                         ..crate::cgroup::CgroupLimits::default()
                     })
                     .expect("set splice-defer limit");
@@ -13719,6 +13722,7 @@ mod vfs_abi_tests {
                 }
                 struct DeferOnceDirect {
                     deferred_once: core::sync::atomic::AtomicBool,
+                    probe_live_reservation: bool,
                     writes: spin::Mutex<Vec<usize>>,
                 }
                 impl crate::poll::DirectRwInline for DeferOnceDirect {
@@ -13737,6 +13741,62 @@ mod vfs_abi_tests {
                             assert!(crate::cgroup::in_nonblocking_io_throttle_scope());
                             crate::cgroup::note_nonblocking_io_throttle_deferred(1);
                             return Err(SyscallError::EAGAIN);
+                        }
+                        if self.probe_live_reservation {
+                            // While `splice_io_lease` is STILL LIVE AND UNSETTLED, probe
+                            // the 40-byte / 4-IOPS burst: exactly 1 byte and 1 IOPS must
+                            // be reserved (so 39 B fits, 40 B fails with WouldBlock, and
+                            // 3 more IOPS fit while a 4th fails with WouldBlock).
+                            let dev = crate::cgroup::IoDeviceKey::WILDCARD;
+                            assert!(
+                                matches!(
+                                    crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
+                                        40,
+                                        crate::cgroup::IoDirection::Write,
+                                        dev,
+                                    ),
+                                    Err((crate::cgroup::IoThrottleStatus::WouldBlock, _))
+                                ),
+                                "1 byte must be reserved from 40-byte burst while lease is live"
+                            );
+                            let p39 = crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
+                                39,
+                                crate::cgroup::IoDirection::Write,
+                                dev,
+                            )
+                            .expect("remaining 39 bytes of 40-byte burst must be available (proving exact 1-byte reservation)");
+                            assert_eq!(p39.reserved_bytes(), 39);
+                            drop(p39);
+                            let i1 =
+                                crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
+                                    1,
+                                    crate::cgroup::IoDirection::Write,
+                                    dev,
+                                )
+                                .expect("2nd IOPS slot available");
+                            let i2 =
+                                crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
+                                    1,
+                                    crate::cgroup::IoDirection::Write,
+                                    dev,
+                                )
+                                .expect("3rd IOPS slot available");
+                            let i3 =
+                                crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
+                                    1,
+                                    crate::cgroup::IoDirection::Write,
+                                    dev,
+                                )
+                                .expect("4th IOPS slot available");
+                            assert!(matches!(
+                                crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
+                                    1,
+                                    crate::cgroup::IoDirection::Write,
+                                    dev,
+                                ),
+                                Err((crate::cgroup::IoThrottleStatus::WouldBlock, _))
+                            ));
+                            drop((i1, i2, i3));
                         }
                         self.writes.lock().push(data.len());
                         Ok(data.len())
@@ -13780,8 +13840,8 @@ mod vfs_abi_tests {
                     }
                 }
 
-                // Sub-case A: 1 byte deferred -> outer admission charges exact 1 byte (not 4096),
-                // retry enforces nonblock=true & chunk=1.
+                // Sub-case A: 1 byte deferred -> outer admission reserves exact 1 byte
+                // (probed live against 40-byte burst), retry enforces nonblock=true & chunk=1.
                 {
                     let st0 = sp_cg.get_stats();
                     let p_in = FileDescriptor::try_new(
@@ -13794,6 +13854,7 @@ mod vfs_abi_tests {
                     .unwrap();
                     let dst_inner = Arc::new(DeferOnceDirect {
                         deferred_once: core::sync::atomic::AtomicBool::new(false),
+                        probe_live_reservation: true,
                         writes: spin::Mutex::new(Vec::new()),
                     });
                     let dst_fd = FileDescriptor::try_new(
@@ -13833,10 +13894,21 @@ mod vfs_abi_tests {
                     assert_eq!(st1.io_write_ios - st0.io_write_ios, 1);
                 }
 
-                // Sub-case B: pipe drained before nonblocking retry -> unused lease is
-                // released/refunded (0 bytes charged), and call 3 blocks normally without lease.
+                // Sub-case B: fresh 40-byte / 4-IOPS cgroup + pipe drained before nonblocking
+                // retry -> unused lease is released/refunded, restoring ALL 40 bytes and ALL 4
+                // IOPS before call 3 blocks normally without a lease.
+                let sp_cg_b = crate::cgroup::create_cgroup(0, crate::cgroup::CgroupControllers::IO)
+                    .expect("create splice-drain cgroup");
+                sp_cg_b
+                    .set_limit(crate::cgroup::CgroupLimits {
+                        io_max_bytes_per_sec: Some(10), // burst = 40 bytes
+                        io_max_iops_per_sec: Some(1),   // burst = 4 IOPS
+                        ..crate::cgroup::CgroupLimits::default()
+                    })
+                    .expect("set splice-drain limit");
+                sp_proc.lock().cgroup_id = sp_cg_b.id();
                 {
-                    let st0 = sp_cg.get_stats();
+                    let st0 = sp_cg_b.get_stats();
                     let calls_log = Arc::new(spin::Mutex::new(Vec::new()));
                     struct TrackedDrainPipe(Arc<spin::Mutex<Vec<(bool, usize)>>>);
                     impl FileOps for TrackedDrainPipe {
@@ -13877,6 +13949,28 @@ mod vfs_abi_tests {
                                 }
                                 1 => Err(SyscallError::EAGAIN),
                                 2 => {
+                                    // Verify ALL 40 bytes and ALL 4 IOPS of burst capacity
+                                    // were restored when the unused lease was cancelled!
+                                    let dev = crate::cgroup::IoDeviceKey::WILDCARD;
+                                    let full_b = crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
+                                        40,
+                                        crate::cgroup::IoDirection::Write,
+                                        dev,
+                                    )
+                                    .expect("full 40-byte burst must be restored after lease cancel");
+                                    drop(full_b);
+                                    let mut iops = Vec::new();
+                                    for _ in 0..4 {
+                                        iops.push(
+                                            crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
+                                                1,
+                                                crate::cgroup::IoDirection::Write,
+                                                dev,
+                                            )
+                                            .expect("all 4 IOPS burst slots must be restored"),
+                                        );
+                                    }
+                                    drop(iops);
                                     buf[0] = 0x43;
                                     commit(&buf[..1])
                                 }
@@ -13891,6 +13985,7 @@ mod vfs_abi_tests {
                     .unwrap();
                     let dst_inner = Arc::new(DeferOnceDirect {
                         deferred_once: core::sync::atomic::AtomicBool::new(false),
+                        probe_live_reservation: false,
                         writes: spin::Mutex::new(Vec::new()),
                     });
                     let dst_fd = FileDescriptor::try_new(
@@ -13919,13 +14014,15 @@ mod vfs_abi_tests {
                         (false, 4096),
                         "after concurrent drain refunds lease, retry blocks normally with full chunk"
                     );
-                    let st1 = sp_cg.get_stats();
+                    let st1 = sp_cg_b.get_stats();
                     assert_eq!(
                         st1.io_write_bytes - st0.io_write_bytes,
                         0,
                         "unused lease must be 100% refunded when pipe drains before retry"
                     );
                 }
+                sp_proc.lock().cgroup_id = 0;
+                let _ = crate::cgroup::delete_cgroup(sp_cg_b.id());
 
                 // [B-R7-5 / B-R7-6 / B-R7-7] Unified `sys_write_with_flags`:
                 // 1) Zero-length flagged write validates unsupported flags and fd rights.
