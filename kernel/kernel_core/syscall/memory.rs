@@ -17130,11 +17130,12 @@ fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
     assert_eq!(swap_waits, 3);
 
     // Mixed contention: `fork_waiters` and a pending VMA must share the exact
-    // same syscall-wide `MADVISE_MAX_YIELDS` budget.
+    // same syscall-wide `MADVISE_MAX_YIELDS` budget. Start with a stable VMA
+    // so ignoring `fork_waiters` would return `Ok(0)` immediately.
     {
         let mut mm = mm_arc.lock();
         mm.fork_waiters = 1;
-        *mm.mmap_regions.get_mut(&base).unwrap() = pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
+        *mm.mmap_regions.get_mut(&base).unwrap() = stable;
     }
     let mut mixed_waits = 0;
     assert_eq!(
@@ -17145,6 +17146,8 @@ fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
             assert!(mixed_waits <= MADVISE_MAX_YIELDS);
             if mixed_waits == 3 {
                 mm.fork_waiters = 0;
+                *mm.mmap_regions.get_mut(&base).unwrap() =
+                    pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
             }
         }),
         Err(SyscallError::EAGAIN)
@@ -17162,7 +17165,10 @@ fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
     // `addr`, private file middle (returning EIO from `file_size` before PT
     // unmap so the test stays hosted-safe), and pinned shared file straddling
     // `end` with a provisional writable upgrade.
+    // Serialize against global uprobe tests because the discard path calls
+    // `cleanup_uprobes_for_range`, which can reap global retired uprobes.
     {
+        let _probe_serial = crate::probes::HOSTED_PROBE_TEST_LOCK.lock();
         use crate::process::{FileMmapRegion, MmapFileBacking, SharedFilePages, SharedFilePinSet};
         struct DummyPinSet;
         impl SharedFilePinSet for DummyPinSet {
