@@ -238,6 +238,12 @@ impl DeviceBusRegistry {
         &self.devices
     }
 
+    /// Every insertion and removal emits an event under the same exclusive
+    /// borrow. At sequence saturation readers must stop reusing cached views.
+    pub fn device_generation(&self) -> Option<u64> {
+        (self.seqnum != u64::MAX).then_some(self.seqnum)
+    }
+
     pub fn uevent_log(&self) -> &[Vec<u8>] {
         &self.uevent_log
     }

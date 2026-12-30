@@ -415,6 +415,8 @@ fn is_valid_pci_bdf_full(s: &str) -> bool {
     parse_hex_range(dom, 4, 4, 0xffff) && is_valid_pci_bdf_short(rest)
 }
 
+const BUS_NAME_MAX: usize = 64;
+
 /// Sanitize a registered bus device's `devpath` into a Linux-compatible
 /// single-component sysfs directory name under `/sys/bus/<bus>/devices/`.
 ///
@@ -423,9 +425,14 @@ fn is_valid_pci_bdf_full(s: &str) -> bool {
 /// names; validate strict hex BDF syntax and normalize `BB:DD.F` by prepending
 /// domain `0000:`.
 fn format_bus_device_name(dev: &drivers::bus::DeviceDescriptor, sb: &mut StackBuf) {
+    #[cfg(test)]
+    bus_tests::record_format();
     let raw = dev.devpath.rsplit('/').next().unwrap_or("");
-    let valid =
-        !raw.is_empty() && raw != "." && raw != ".." && !raw.contains('\0') && raw.len() <= 64;
+    let valid = !raw.is_empty()
+        && raw != "."
+        && raw != ".."
+        && !raw.contains('\0')
+        && raw.len() <= BUS_NAME_MAX;
     if dev.bus == drivers::bus::BusType::Pci {
         if valid && is_valid_pci_bdf_full(raw) {
             let _ = sb.write_str(raw);
@@ -449,6 +456,221 @@ fn format_bus_device_name(dev: &drivers::bus::DeviceDescriptor, sb: &mut StackBu
     }
 }
 
+// Formatted names exclude NUL and fit in BUS_NAME_MAX bytes, including
+// normalized and synthetic PCI addresses. Zero padding preserves equality.
+type BusName = [u8; BUS_NAME_MAX];
+
+struct BusNameIndex {
+    generation: u64,
+    names: mm::AdmittedVec<(BusName, usize)>,
+}
+
+struct BusDeviceDirectory {
+    bus: drivers::bus::BusType,
+    index: spin::Mutex<Option<BusNameIndex>>,
+}
+
+impl BusDeviceDirectory {
+    fn new(bus: drivers::bus::BusType) -> Self {
+        Self {
+            bus,
+            index: spin::Mutex::new(None),
+        }
+    }
+
+    /// Cookies are still ordinals in first-registration order. A failed
+    /// copyout or a short getdents buffer can retry the same ordinal.
+    fn name_at(&self, offset: usize) -> Result<Option<BusName>, FsError> {
+        let mut names = mm::AdmittedVec::new(HeapClass::Vfs);
+        let generation = loop {
+            let registry = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
+            let generation = registry.device_generation();
+            let mut index = self.index.lock();
+            if let Some(cached) = index.as_ref() {
+                if Some(cached.generation) == generation {
+                    return Ok(cached.names.get(offset).map(|entry| entry.0));
+                }
+                // Release stale capacity before admitting a replacement, even
+                // if this bus is now empty. Neither lock covers deallocation.
+                let retired = index.take();
+                drop(index);
+                drop(registry);
+                drop(retired);
+                continue;
+            }
+            drop(index);
+
+            let devices = registry.devices().iter().filter(|dev| dev.bus == self.bus);
+            let count = devices.clone().count();
+            if offset >= count {
+                return Ok(None);
+            }
+            if count > names.capacity() {
+                // Never allocate under the registry lock. Recheck both the
+                // generation and required capacity after any hotplug.
+                drop(registry);
+                names.try_reserve_exact(count).map_err(|_| FsError::NoMem)?;
+                continue;
+            }
+            for (position, dev) in devices.enumerate() {
+                let mut formatted = StackBuf::new();
+                format_bus_device_name(dev, &mut formatted);
+                let mut name = [0; BUS_NAME_MAX];
+                name.get_mut(..formatted.len)
+                    .ok_or(FsError::Invalid)?
+                    .copy_from_slice(formatted.as_slice());
+                names
+                    .push_reserved((name, position))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+            break generation;
+        };
+
+        // Sort outside both locks. The position tie-break selects the same
+        // first matching device as lookup, then restores registration order.
+        names.sort_unstable();
+        let mut previous = None;
+        names.retain(|&(name, _)| previous.replace(name) != Some(name));
+        names.sort_unstable_by_key(|entry| entry.1);
+        let result = names.get(offset).map(|entry| entry.0);
+        if let Some(generation) = generation {
+            let mut index = self.index.lock();
+            if index.as_ref().is_none_or(|old| old.generation < generation) {
+                let retired = index.replace(BusNameIndex { generation, names });
+                drop(index);
+                drop(retired);
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod bus_tests {
+    extern crate std;
+
+    use super::*;
+    use drivers::bus::{BusType, GLOBAL_BUS_REGISTRY};
+
+    std::thread_local! {
+        static FORMATS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record_format() {
+        FORMATS.set(FORMATS.get().checked_add(1).expect("format count"));
+    }
+
+    fn devices(fs: &SysFs, bus: &str) -> Arc<dyn Inode> {
+        let buses = fs.lookup(&fs.root_inode(), "bus").unwrap();
+        let parent = fs.lookup(&buses, bus).unwrap();
+        fs.lookup(&parent, "devices").unwrap()
+    }
+
+    fn assert_device(fs: &SysFs, dir: &Arc<dyn Inode>, offset: usize, name: &str, id: u32) {
+        let (next, entry) = dir.readdir(offset).unwrap().unwrap();
+        assert_eq!(next, offset.checked_add(1).unwrap());
+        assert_eq!(entry.name, name);
+        assert_eq!(entry.file_type, FileType::Directory);
+        let inode = fs.lookup(dir, name).unwrap();
+        assert_eq!(inode.ino(), entry.ino);
+        let node = inode.as_any().downcast_ref::<SysFsInode>().unwrap();
+        assert!(matches!(node.kind, SysFsKind::BusDeviceDir { dev_id, .. } if dev_id == id));
+    }
+
+    #[test]
+    fn bus_names_match_lookup_across_collisions_and_hotplug() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().unwrap();
+        let pci = devices(&fs, "pci");
+        let usb = devices(&fs, "usb");
+        assert!(pci.readdir(0).unwrap().is_none());
+        let (other, first, second, duplicate) = {
+            let mut reg = GLOBAL_BUS_REGISTRY.lock();
+            (
+                reg.register_device(BusType::Usb, 1, 1, 0, "/usb/0000:00:05.0"),
+                reg.register_device(BusType::Pci, 2, 1, 0, "/pci/00:05.0"),
+                reg.register_device(BusType::Pci, 3, 1, 0, "/pci/00:01.0"),
+                reg.register_device(BusType::Pci, 4, 1, 0, "/pci/0000:00:05.0"),
+            )
+        };
+        assert_device(&fs, &pci, 0, "0000:00:05.0", first);
+        assert_device(&fs, &pci, 1, "0000:00:01.0", second);
+        assert!(pci.readdir(2).unwrap().is_none());
+        assert_device(&fs, &usb, 0, "0000:00:05.0", other);
+        assert!(usb.readdir(1).unwrap().is_none());
+
+        // A same-size replacement must invalidate the index. Removing the
+        // winner promotes the later namesake at its own registration position.
+        let added = {
+            let mut reg = GLOBAL_BUS_REGISTRY.lock();
+            assert!(reg.unregister_device(first));
+            reg.register_device(BusType::Pci, 5, 1, 0, "/pci/00:03.0")
+        };
+        assert_device(&fs, &pci, 0, "0000:00:01.0", second);
+        assert_device(&fs, &pci, 1, "0000:00:05.0", duplicate);
+        assert_device(&fs, &pci, 2, "0000:00:03.0", added);
+        assert!(pci.readdir(3).unwrap().is_none());
+        for id in [other, second, duplicate, added] {
+            assert!(GLOBAL_BUS_REGISTRY.lock().unregister_device(id));
+        }
+        assert!(pci.readdir(0).unwrap().is_none());
+    }
+
+    #[test]
+    fn bus_scan_formats_once_per_device_including_retries_and_eof() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().unwrap();
+        let dir = devices(&fs, "i2c");
+        let mut ids = [0; 32];
+        for (i, id) in ids.iter_mut().enumerate() {
+            let name = alloc::format!("chip-{i}");
+            *id = GLOBAL_BUS_REGISTRY
+                .lock()
+                .register_device(BusType::I2c, 0, 0, 0, &name);
+        }
+
+        FORMATS.set(0);
+        let mut offset = 0;
+        for i in 0..ids.len() {
+            let (next, entry) = dir.readdir(offset).unwrap().unwrap();
+            assert_eq!(entry.name, alloc::format!("chip-{i}"));
+            // A short getdents buffer leaves this cookie uncommitted.
+            let (retry, same) = dir.readdir(offset).unwrap().unwrap();
+            assert_eq!((retry, same.name), (next, entry.name));
+            offset = next;
+        }
+        assert!(dir.readdir(offset).unwrap().is_none());
+        assert!(dir.readdir(usize::MAX).unwrap().is_none());
+        assert_eq!(FORMATS.get(), ids.len());
+        for id in ids {
+            assert!(GLOBAL_BUS_REGISTRY.lock().unregister_device(id));
+        }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn bus_index_and_entry_allocation_failures_leave_cookie_retryable() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().unwrap();
+        let dir = devices(&fs, "virtio");
+        let id = GLOBAL_BUS_REGISTRY
+            .lock()
+            .register_device(BusType::Virtio, 1, 1, 0, "virtio0");
+        // Fail the index build, then the returned name on a warm cache.
+        for _ in 0..2 {
+            crate::allocation_probe::fail_allocations_from(0);
+            let result = dir.readdir(0);
+            assert!(crate::allocation_probe::finish_failure());
+            assert!(matches!(result, Err(FsError::NoMem)));
+            assert_device(&fs, &dir, 0, "virtio0", id);
+        }
+        assert!(GLOBAL_BUS_REGISTRY.lock().unregister_device(id));
+    }
+}
+
 enum SysFsKind {
     Root,
     FsDir,
@@ -456,7 +678,7 @@ enum SysFsKind {
     FsBpfDir,
     BusDir,
     BusTypeDir(drivers::bus::BusType),
-    BusDevicesDir(drivers::bus::BusType),
+    BusDevicesDir(BusDeviceDirectory),
     BusDeviceDir {
         bus: drivers::bus::BusType,
         dev_id: u32,
@@ -1350,11 +1572,11 @@ impl FileSystem for SysFs {
                 alloc_sysfs_inode(self.fs_id, INO_BUS, SysFsKind::BusDir)?,
                 b.as_str(),
             ),
-            SysFsKind::BusDevicesDir(b) => (
+            SysFsKind::BusDevicesDir(dir) => (
                 alloc_sysfs_inode(
                     self.fs_id,
-                    dynamic_ino(12, "bus", b.as_str()),
-                    SysFsKind::BusTypeDir(*b),
+                    dynamic_ino(12, "bus", dir.bus.as_str()),
+                    SysFsKind::BusTypeDir(dir.bus),
                 )?,
                 "devices",
             ),
@@ -1382,7 +1604,7 @@ impl FileSystem for SysFs {
                     inode: alloc_sysfs_inode(
                         self.fs_id,
                         dynamic_ino(13, bus.as_str(), "devices"),
-                        SysFsKind::BusDevicesDir(*bus),
+                        SysFsKind::BusDevicesDir(BusDeviceDirectory::new(*bus)),
                     )? as Arc<dyn Inode>,
                     name: try_copy_str(name)?,
                     attached,
@@ -1566,11 +1788,12 @@ impl FileSystem for SysFs {
                 "devices" => alloc_sysfs_inode(
                     self.fs_id,
                     dynamic_ino(13, bus_ty.as_str(), "devices"),
-                    SysFsKind::BusDevicesDir(*bus_ty),
+                    SysFsKind::BusDevicesDir(BusDeviceDirectory::new(*bus_ty)),
                 )?,
                 _ => return Err(FsError::NotFound),
             },
-            SysFsKind::BusDevicesDir(bus_ty) => {
+            SysFsKind::BusDevicesDir(dir) => {
+                let bus_ty = &dir.bus;
                 let found_dev_id = {
                     let reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
                     let mut matched = None;
@@ -2672,49 +2895,17 @@ impl Inode for SysFsInode {
                     Ok(None)
                 }
             }
-            SysFsKind::BusDevicesDir(bus_ty) => {
-                let mut sb = StackBuf::new();
-                let mut found = false;
-                {
-                    let reg = drivers::bus::GLOBAL_BUS_REGISTRY.lock();
-                    let devs = reg.devices();
-                    let mut idx = 0usize;
-                    for (pos, dev) in devs.iter().enumerate() {
-                        if dev.bus != *bus_ty {
-                            continue;
-                        }
-                        let mut cur = StackBuf::new();
-                        format_bus_device_name(dev, &mut cur);
-                        // Deduplicate colliding formatted names so `readdir` stays 1-to-1
-                        // with `lookup` (which resolves the first matching entry).
-                        let dup = devs[..pos].iter().any(|prev| {
-                            if prev.bus != *bus_ty {
-                                return false;
-                            }
-                            let mut prev_sb = StackBuf::new();
-                            format_bus_device_name(prev, &mut prev_sb);
-                            prev_sb.as_slice() == cur.as_slice()
-                        });
-                        if dup {
-                            continue;
-                        }
-                        if idx == offset {
-                            let _ = sb.push_bytes(cur.as_slice());
-                            found = true;
-                            break;
-                        }
-                        idx += 1;
-                    }
-                }
-                if !found {
+            SysFsKind::BusDevicesDir(dir) => {
+                let Some(name) = dir.name_at(offset)? else {
                     return Ok(None);
-                }
-                let name = core::str::from_utf8(sb.as_slice()).unwrap_or("dev0");
+                };
+                let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                let name = core::str::from_utf8(&name[..len]).map_err(|_| FsError::Invalid)?;
                 Ok(Some((
                     offset + 1,
                     dir_entry(
                         name,
-                        dynamic_ino(130, bus_ty.as_str(), name),
+                        dynamic_ino(130, dir.bus.as_str(), name),
                         FileType::Directory,
                     )?,
                 )))
