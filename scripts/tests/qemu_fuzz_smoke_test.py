@@ -543,7 +543,7 @@ class GuestEvidenceTests(unittest.TestCase):
             with patch.object(
                 smoke_mod,
                 "run_adapter",
-                side_effect=lambda cmd, cwd, env, log_path, timeout, defer_signal=False: real_run_adapter(
+                side_effect=lambda cmd, cwd, env, log_path, timeout, defer_signal=False, cancel_state=None: real_run_adapter(
                     [sys.executable, "-c", "import time; time.sleep(0.4)"],
                     self.root,
                     None,
@@ -551,6 +551,7 @@ class GuestEvidenceTests(unittest.TestCase):
                     0.1,
                     grace_seconds=0.05,
                     defer_signal=defer_signal,
+                    cancel_state=cancel_state,
                 ),
             ):
                 rc_perm = smoke_mod.main(
@@ -581,8 +582,8 @@ class GuestEvidenceTests(unittest.TestCase):
             "mod.source_identity = lambda *a, **kw: {'revision': 'deadbeef'}\n"
             "real_ra = mod.run_adapter\n"
             f"child_cmd = [sys.executable, '-c', {main_sig_child!r}]\n"
-            "mod.run_adapter = lambda cmd, cwd, env, log, timeout, defer_signal=False: "
-            "real_ra(child_cmd, cwd, None, log, 30, grace_seconds=0.3, defer_signal=defer_signal)\n"
+            "mod.run_adapter = lambda cmd, cwd, env, log, timeout, defer_signal=False, cancel_state=None: "
+            "real_ra(child_cmd, cwd, None, log, 30, grace_seconds=0.3, defer_signal=defer_signal, cancel_state=cancel_state)\n"
             f"raise SystemExit(mod.main(['--kernel', {str(fake_esp / 'kernel.elf')!r}, '--artifacts', {str(main_sig_out)!r}, '--timeout', '30']))\n"
         )
         main_sig_proc = subprocess.Popen([sys.executable, "-c", main_sig_driver])
@@ -623,8 +624,8 @@ class GuestEvidenceTests(unittest.TestCase):
             "mod.source_identity = lambda *a, **kw: {'revision': 'deadbeef'}\n"
             "real_ra = mod.run_adapter\n"
             f"child_cmd = [sys.executable, '-c', {main_sig2_child!r}]\n"
-            "mod.run_adapter = lambda cmd, cwd, env, log, timeout, defer_signal=False: "
-            "real_ra(child_cmd, cwd, None, log, 30, grace_seconds=0.3, defer_signal=defer_signal)\n"
+            "mod.run_adapter = lambda cmd, cwd, env, log, timeout, defer_signal=False, cancel_state=None: "
+            "real_ra(child_cmd, cwd, None, log, 30, grace_seconds=0.3, defer_signal=defer_signal, cancel_state=cancel_state)\n"
             "real_sha = mod.sha256\n"
             "sent_second = [False]\n"
             "def wrapped_sha(path):\n"
@@ -671,6 +672,58 @@ class GuestEvidenceTests(unittest.TestCase):
         self.assertEqual((sp_dirs[0] / "adapter.status").read_text(), f"signal-{int(signal.SIGTERM)}\n")
         self.assertEqual((sp_dirs[0] / "status").read_text(), f"{128 + int(signal.SIGTERM)}\n")
         self.assertTrue((sp_dirs[0] / "artifacts.sha256.json").is_file())
+
+        # SIGTERM arriving during check_guest_evidence() must NOT publish status=0 / PASS.
+        verif_sig_out = self.root / "gate-verif-sigterm"
+        verif_sig_driver = (
+            "import pathlib, signal, sys\n"
+            f"sys.path.insert(0, {repo_root_early!r})\n"
+            "import scripts.gates.qemu.qemu_fuzz_smoke as mod\n"
+            "mod.source_identity = lambda *a, **kw: {'revision': 'deadbeef'}\n"
+            "mod.run_adapter = lambda cmd, cwd, env, log, timeout, **kw: (pathlib.Path(log).write_text(''), 0)[1]\n"
+            "mod.linux_reference = lambda: {'version': 'test'}\n"
+            "def interrupted_check(*a, **kw):\n"
+            "    signal.raise_signal(signal.SIGTERM)\n"
+            "mod.check_guest_evidence = interrupted_check\n"
+            f"raise SystemExit(mod.main(['--kernel', {str(fake_esp / 'kernel.elf')!r}, '--artifacts', {str(verif_sig_out)!r}, '--timeout', '30']))\n"
+        )
+        verif_sig_proc = subprocess.Popen(
+            [sys.executable, "-c", verif_sig_driver], stdout=subprocess.PIPE, text=True
+        )
+        verif_stdout, _ = verif_sig_proc.communicate(timeout=10)
+        self.assertEqual(verif_sig_proc.returncode, -signal.SIGTERM)
+        self.assertNotIn("QEMU-FUZZ-GATE PASS", verif_stdout)
+        vs_dirs = list(verif_sig_out.glob("gate-*"))
+        self.assertEqual(len(vs_dirs), 1)
+        self.assertEqual((vs_dirs[0] / "status").read_text(), f"{128 + int(signal.SIGTERM)}\n")
+        self.assertTrue((vs_dirs[0] / "artifacts.sha256.json").is_file())
+
+        # Finalization OSError after SIGTERM must STILL propagate SIGTERM (exit -15, not exit 1).
+        finerr_sig_out = self.root / "gate-finerr-sigterm"
+        finerr_sig_driver = (
+            "import pathlib, signal, sys\n"
+            f"sys.path.insert(0, {repo_root_early!r})\n"
+            "import scripts.gates.qemu.qemu_fuzz_smoke as mod\n"
+            "mod.source_identity = lambda *a, **kw: {'revision': 'deadbeef'}\n"
+            "def sig_popen(*args, **kwargs):\n"
+            "    signal.raise_signal(signal.SIGTERM)\n"
+            "    raise OSError('spawn aborted')\n"
+            "mod.subprocess.Popen = sig_popen\n"
+            "real_sha = mod.sha256\n"
+            "def bad_sha(path):\n"
+            "    if pathlib.Path(path).name == 'adapter.log':\n"
+            "        raise OSError('read error')\n"
+            "    return real_sha(path)\n"
+            "mod.sha256 = bad_sha\n"
+            f"raise SystemExit(mod.main(['--kernel', {str(fake_esp / 'kernel.elf')!r}, '--artifacts', {str(finerr_sig_out)!r}, '--timeout', '30']))\n"
+        )
+        finerr_sig_proc = subprocess.Popen(
+            [sys.executable, "-c", finerr_sig_driver], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        self.assertEqual(finerr_sig_proc.wait(timeout=10), -signal.SIGTERM)
+        fe_dirs = list(finerr_sig_out.glob("gate-*"))
+        self.assertEqual(len(fe_dirs), 1)
+        self.assertEqual((fe_dirs[0] / "status").read_text(), f"{128 + int(signal.SIGTERM)}\n")
 
         # Synchronized external SIGTERM regressions:
         # 1. Ordinary SIGTERM
@@ -1034,6 +1087,10 @@ class GuestEvidenceTests(unittest.TestCase):
                 check_guest_evidence(self.root, self.output)
         finally:
             path.write_bytes(orig_bytes)
+        # Valid CRLF adapter stream must be accepted, while bare CR in adapter stream must fail.
+        check_guest_evidence(self.root, self.output.replace("\n", "\r\n"))
+        with self.subTest(case="adapter_bare_cr"), self.assertRaises(RuntimeError):
+            check_guest_evidence(self.root, self.output.replace("\n", "\r"))
 
     def test_missing_result_cannot_pass(self):
         (self.root / "nilix-syz-v2-1/syz-result.host.bin").unlink()

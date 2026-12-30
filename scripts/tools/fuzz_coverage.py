@@ -207,7 +207,7 @@ def _strip_leading_attrs(stmt):
 
 
 DIRECT_ORACLE_CALL_RE = re.compile(
-    r"^(?:let\s+(?:mut\s+)?[A-Za-z_]\w*(?:\s*:\s*[^=]+)?\s*=\s*)?"
+    r"^(?:let\s+(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:\s*[^=]+)?\s*=\s*)?"
     r"nilix_fuzz\s*::\s*stateful\s*::\s*([A-Za-z_]\w*)\s*\("
 )
 WHOLE_COMPONENT_FILE_RE = re.compile(
@@ -267,11 +267,14 @@ RUST_KEYWORDS = frozenset(
 )
 
 
-def _is_safe_first_byte_expr(norm_expr, param_name, require_u64_cast=False):
-    base = rf"{re.escape(param_name)}\.first\(\)\.copied\(\)\.unwrap_or\(\d+(?:_\d+)*\)"
+def _is_safe_first_byte_expr(raw_expr, param_name, require_u64_cast=False):
+    base = (
+        rf"\s*{re.escape(param_name)}\s*\.\s*first\s*\(\s*\)\s*"
+        r"\.\s*copied\s*\(\s*\)\s*\.\s*unwrap_or\s*\(\s*\d+(?:_\d+)*\s*\)"
+    )
     if require_u64_cast:
-        return bool(re.fullmatch(base + r"asu64", norm_expr))
-    return bool(re.fullmatch(base, norm_expr))
+        return bool(re.fullmatch(base + r"\s+as\s+u64\s*", raw_expr))
+    return bool(re.fullmatch(base + r"\s*", raw_expr))
 
 
 EXPECTED_ORACLE_INPUT_TYPES = {
@@ -303,7 +306,7 @@ def _validate_oracle_call_args(oracle_name, args_text, param_name, norm_param_ty
     elif oracle_name == "pipe_sequence":
         if (
             len(norm) != 2
-            or not _is_safe_first_byte_expr(norm[0], param_name, require_u64_cast=False)
+            or not _is_safe_first_byte_expr(args[0], param_name, require_u64_cast=False)
             or norm[1] != param_name
         ):
             raise ValueError(
@@ -313,7 +316,7 @@ def _validate_oracle_call_args(oracle_name, args_text, param_name, norm_param_ty
         if (
             len(norm) != 3
             or not re.fullmatch(r"0(?:u64)?", norm[0])
-            or not _is_safe_first_byte_expr(norm[1], param_name, require_u64_cast=True)
+            or not _is_safe_first_byte_expr(args[1], param_name, require_u64_cast=True)
             or norm[2] != param_name
         ):
             raise ValueError(
@@ -373,6 +376,11 @@ def _extract_direct_oracle_calls(code_text):
         match = DIRECT_ORACLE_CALL_RE.match(core)
         if not match:
             raise ValueError(f"unsupported statement in production-component target: {core!r}")
+        let_binding, oracle_name = match.group(1), match.group(2)
+        if let_binding is not None and let_binding in RUST_KEYWORDS:
+            raise ValueError(
+                f"production-component result binding must not be a Rust keyword: {let_binding!r}"
+            )
         open_paren = match.end() - 1
         close_end = _scan_balanced(core, open_paren)
         if close_end != len(core):
@@ -380,10 +388,10 @@ def _extract_direct_oracle_calls(code_text):
         args_text = core[open_paren + 1:close_end - 1]
         if FORBIDDEN_ARG_TOKENS_RE.search(args_text):
             raise ValueError(
-                f"oracle call {match.group(1)!r} contains forbidden control-flow/closure/macro token"
+                f"oracle call {oracle_name!r} contains forbidden control-flow/closure/macro token"
             )
-        _validate_oracle_call_args(match.group(1), args_text, param_name, norm_param_type)
-        called.add(match.group(1))
+        _validate_oracle_call_args(oracle_name, args_text, param_name, norm_param_type)
+        called.add(oracle_name)
     return called
 
 

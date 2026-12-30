@@ -225,6 +225,9 @@ def parse_adapter_stream(output):
     immediately before its corresponding `QEMU-FUZZ-{SEED,WORKFLOW,ZERO-SMOKE}`
     marker in EXPECTED_SEEDS order, followed by a single `QEMU-FUZZ-SMOKE PASS`.
     """
+    normalized = output.replace("\r\n", "\n")
+    if "\r" in normalized:
+        raise RuntimeError("adapter output contains bare CR character")
     stream_re = re.compile(r"^(?:NILIX_SYZ_QEMU_\S*.*|QEMU-FUZZ-\S*.*)$", re.M)
     launched = []
     adapter_occupancy = {}
@@ -232,7 +235,7 @@ def parse_adapter_stream(output):
     awaiting_marker = False
     smoke_seen = False
 
-    for match in stream_re.finditer(output):
+    for match in stream_re.finditer(normalized):
         line = match.group(0)
         if smoke_seen:
             raise RuntimeError(f"unexpected adapter event after completion: {line}")
@@ -664,7 +667,14 @@ class _AdapterTerminated(BaseException):
 
 
 def run_adapter(
-    command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0, defer_signal=False
+    command,
+    cwd,
+    env,
+    log_path,
+    timeout_seconds,
+    grace_seconds=5.0,
+    defer_signal=False,
+    cancel_state=None,
 ):
     if (
         isinstance(timeout_seconds, bool)
@@ -676,7 +686,7 @@ def run_adapter(
         )
     prev_sigterm = None
     terminated_by_signal = False
-    in_critical = False
+    in_critical = True
     timed_out = False
     cleanup_error = None
     proc = None
@@ -684,7 +694,9 @@ def run_adapter(
         def _on_sigterm(_signum, _frame):
             nonlocal terminated_by_signal
             terminated_by_signal = True
-            # Never interrupt Popen construction or process-group teardown; defer until cleanup finishes.
+            if cancel_state is not None:
+                cancel_state["sigterm"] = True
+            # Never interrupt Popen construction, process-group teardown, or handler restoration.
             if not in_critical:
                 raise _AdapterTerminated()
 
@@ -693,6 +705,9 @@ def run_adapter(
     returncode = None
     run_error = None
     try:
+        if terminated_by_signal or (cancel_state is not None and cancel_state["sigterm"]):
+            terminated_by_signal = True
+            raise _AdapterTerminated()
         with log_path.open("w") as log:
             in_critical = True
             proc = subprocess.Popen(
@@ -703,9 +718,10 @@ def run_adapter(
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-            in_critical = False
-            if terminated_by_signal:
+            if terminated_by_signal or (cancel_state is not None and cancel_state["sigterm"]):
+                terminated_by_signal = True
                 raise _AdapterTerminated()
+            in_critical = False
             returncode = proc.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         timed_out = True
@@ -725,11 +741,13 @@ def run_adapter(
                 f"adapter process-group cleanup failed: {err}"
             )
         finally:
-            in_critical = False
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
+            in_critical = False
 
-    if terminated_by_signal:
+    if terminated_by_signal or (cancel_state is not None and cancel_state["sigterm"]):
+        if cancel_state is not None:
+            cancel_state["sigterm"] = True
         if defer_signal:
             raise AdapterSignalError(
                 signal.SIGTERM,
@@ -801,12 +819,11 @@ def main(argv=None):
     artifact_root.mkdir(parents=True, exist_ok=True)
     run_root = Path(tempfile.mkdtemp(prefix="gate-", dir=artifact_root))
     status = 1
-    pending_sigterm = False
+    cancel_state = {"sigterm": False}
     prev_main_sigterm = None
     if threading.current_thread() is threading.main_thread():
         def _on_main_sigterm(_signum, _frame):
-            nonlocal pending_sigterm
-            pending_sigterm = True
+            cancel_state["sigterm"] = True
 
         prev_main_sigterm = signal.signal(signal.SIGTERM, _on_main_sigterm)
 
@@ -827,13 +844,19 @@ def main(argv=None):
             if args.timeout <= 0:
                 raise RuntimeError("--timeout must be positive")
             (run_root / "command.json").write_text(json.dumps(command) + "\n")
-            if pending_sigterm:
+            if cancel_state["sigterm"]:
                 status = 128 + int(signal.SIGTERM)
                 (run_root / "adapter.status").write_text(f"signal-{int(signal.SIGTERM)}\n")
                 raise RuntimeError(f"gate terminated by signal {int(signal.SIGTERM)} before adapter launch")
             try:
                 returncode = run_adapter(
-                    command, root, env, run_root / "adapter.log", args.timeout, defer_signal=True
+                    command,
+                    root,
+                    env,
+                    run_root / "adapter.log",
+                    args.timeout,
+                    defer_signal=True,
+                    cancel_state=cancel_state,
                 )
             except AdapterTimeoutError:
                 (run_root / "adapter.status").write_text("timeout\n")
@@ -842,7 +865,7 @@ def main(argv=None):
                 (run_root / "adapter.status").write_text("cleanup-failed\n")
                 raise
             except AdapterSignalError as sig_err:
-                pending_sigterm = True
+                cancel_state["sigterm"] = True
                 status = 128 + sig_err.signum
                 (run_root / "adapter.status").write_text(
                     "cleanup-failed\n" if sig_err.cleanup_error else f"signal-{sig_err.signum}\n"
@@ -860,25 +883,37 @@ def main(argv=None):
                     raise RuntimeError("executed kernel identity changed")
                 if sha256(run / "esp/EFI/BOOT/BOOTX64.EFI") != identity["bootloader_sha256"]:
                     raise RuntimeError("executed bootloader identity changed")
+            if cancel_state["sigterm"]:
+                status = 128 + int(signal.SIGTERM)
+                raise RuntimeError(
+                    f"gate terminated by signal {int(signal.SIGTERM)} during verification"
+                )
             status = 0
             print("QEMU-FUZZ-GATE PASS: 4 process launches, 4 authenticated guest completions")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"QEMU-FUZZ-GATE FAIL: {error}")
         finally:
+            if cancel_state["sigterm"]:
+                status = 128 + int(signal.SIGTERM)
             (run_root / "status").write_text(f"{status}\n")
             (run_root / "elapsed-seconds").write_text(f"{time.monotonic() - start:.3f}\n")
             hashes = {str(path.relative_to(run_root)): sha256(path)
                       for path in sorted(run_root.rglob("*")) if path.is_file()}
+            if cancel_state["sigterm"] and status != 128 + int(signal.SIGTERM):
+                status = 128 + int(signal.SIGTERM)
+                (run_root / "status").write_text(f"{status}\n")
+                hashes["status"] = sha256(run_root / "status")
             (run_root / "artifacts.sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
             print(f"QEMU-FUZZ-GATE ARTIFACTS: {run_root}")
     finally:
         if prev_main_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_main_sigterm)
-    if pending_sigterm:
-        if prev_main_sigterm == signal.SIG_DFL:
-            os.kill(os.getpid(), signal.SIGTERM)
-        elif callable(prev_main_sigterm):
-            prev_main_sigterm(signal.SIGTERM, None)
+        if cancel_state["sigterm"]:
+            if prev_main_sigterm == signal.SIG_DFL:
+                os.kill(os.getpid(), signal.SIGTERM)
+            elif callable(prev_main_sigterm):
+                prev_main_sigterm(signal.SIGTERM, None)
+    if cancel_state["sigterm"]:
         return 128 + int(signal.SIGTERM)
     return status
 

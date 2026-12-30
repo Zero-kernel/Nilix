@@ -277,13 +277,23 @@ class FuzzCoverageTests(unittest.TestCase):
             finally:
                 elf_path.write_text(orig_elf)
 
-            # Component target with Rust keyword as callback parameter must be rejected.
+            # Component target with Rust keyword as callback parameter or let-binding must be rejected.
             sig_path = temp_root / "fuzz/fuzz_targets/fuzz_signal_delivery.rs"
             orig_sig = sig_path.read_text()
             try:
-                sig_path.write_text(orig_sig.replace("data", "fn"))
-                with self.subTest(mode="signal_keyword_param"), self.assertRaises(ValueError):
-                    validate_contract(temp_root, self.contract)
+                for mode, bad_sig in (
+                    ("signal_keyword_param", orig_sig.replace("data", "fn")),
+                    (
+                        "signal_keyword_let_binding",
+                        orig_sig.replace(
+                            "nilix_fuzz::stateful::signal_sequence(data);",
+                            "let fn = nilix_fuzz::stateful::signal_sequence(data);",
+                        ),
+                    ),
+                ):
+                    sig_path.write_text(bad_sig)
+                    with self.subTest(mode=mode), self.assertRaises(ValueError):
+                        validate_contract(temp_root, self.contract)
             finally:
                 sig_path.write_text(orig_sig)
 
@@ -311,6 +321,13 @@ class FuzzCoverageTests(unittest.TestCase):
                         orig_cgroup.replace(
                             "data.first().copied().unwrap_or(0) as u64",
                             "data.first().copied().unwrap_or(0)",
+                        ),
+                    ),
+                    (
+                        "cgroup_glued_asu64_cast",
+                        orig_cgroup.replace(
+                            "as u64",
+                            "asu64",
                         ),
                     ),
                 ):
