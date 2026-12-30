@@ -16591,12 +16591,25 @@ fn verify_vma_coverage(
     start: usize,
     end: usize,
 ) -> Result<(), SyscallError> {
+    match pending_vma_in_range(mm, start, end)? {
+        Some(_) => Err(SyscallError::EBUSY),
+        None => Ok(()),
+    }
+}
+
+/// Return the first transient VMA base, or ENOMEM for a gap encountered
+/// first. A base is only a hint for waiting, never permission to discard.
+fn pending_vma_in_range(
+    mm: &crate::process::MmState,
+    start: usize,
+    end: usize,
+) -> Result<Option<usize>, SyscallError> {
     let mut covered = start;
     if let Some((&pb, &pe)) = mm.mmap_regions.range(..start).next_back() {
         let pend = pb.saturating_add(mmap_region_len(pe));
         if pend > start {
             if pe.has_transient() {
-                return Err(SyscallError::EBUSY);
+                return Ok(Some(pb));
             }
             covered = pend.min(end);
         }
@@ -16606,7 +16619,7 @@ fn verify_vma_coverage(
             return Err(SyscallError::ENOMEM);
         }
         if re.has_transient() {
-            return Err(SyscallError::EBUSY);
+            return Ok(Some(rb));
         }
         let rend = rb.saturating_add(mmap_region_len(re));
         if rend > covered {
@@ -16616,7 +16629,7 @@ fn verify_vma_coverage(
     if covered < end {
         return Err(SyscallError::ENOMEM);
     }
-    Ok(())
+    Ok(None)
 }
 
 /// `madvise(2)` - give advice about use of memory.
@@ -16755,36 +16768,928 @@ pub(super) fn sys_madvise_on_cpu(
     }
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
-    let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
-    let mut prepared_split_sfps = if matches!(
+    madvise_slow(
+        process,
+        pid,
+        addr,
+        end,
         advice,
-        MADV_DONTFORK
-            | MADV_DOFORK
-            | MADV_WIPEONFORK
-            | MADV_KEEPONFORK
-            | MADV_DONTDUMP
-            | MADV_DODUMP
-            | MADV_DONTNEED
-            | MADV_DONTNEED_LOCKED
-    ) {
-        prepare_split_pinned_file_sfps(&process, addr, end)?
-    } else {
-        PreparedSplitSfps::default()
-    };
-    let mut retired_split_sfps: [Option<crate::process::SharedFilePagesArc>; 2] = [None, None];
+        crate::scheduler_hook::force_reschedule,
+    )
+}
 
-    let (tgid, mm_root_phys, mm_arc, dontneed_targets) = {
+// Bound full range walks separately from cheap probes of one busy VMA.
+// Both budgets are per syscall, including repeated edits at different bases
+// and inhibitor-wait yields.
+const MADVISE_MAX_RECHECKS: usize = 128;
+const MADVISE_MAX_YIELDS: usize = 4096;
+
+#[inline]
+fn madvise_abort_locked(proc: &crate::process::Process) -> bool {
+    crate::process::wait_abort_locked(proc)
+        || crate::signal::pending_fatal_signal_locked(proc).is_some()
+}
+
+#[inline]
+fn madvise_should_abort(process: &ProcessArc) -> bool {
+    let proc = process.lock();
+    madvise_abort_locked(&proc)
+}
+
+/// Acquire both `fork_inhibit` and `swap_out_inhibit` atomically for
+/// `MADV_DONTNEED` / `MADV_DONTNEED_LOCKED` without holding any locks,
+/// inhibitors, or prepared split references across `reschedule()`, charging
+/// every wait yield against the syscall-wide `yields` budget and aborting
+/// promptly with `EINTR` on fatal exit, fatal signal, or exec handoff.
+fn try_acquire_madvise_inhibits(
+    process: &ProcessArc,
+    yields: &mut usize,
+    prepared_split_sfps: &mut PreparedSplitSfps,
+    prepared_sfps_stale_retry: &mut bool,
+    reschedule: &mut impl FnMut(),
+) -> Result<(ForkInhibitGuard, SwapOutInhibitGuard), SyscallError> {
+    loop {
+        let mm_arc = {
+            let proc = process.lock();
+            if madvise_abort_locked(&proc) {
+                return Err(SyscallError::EINTR);
+            }
+            Arc::clone(&proc.mm)
+        };
+        {
+            let mut mm = mm_arc.lock();
+            if !mm.fork_in_progress && mm.fork_waiters == 0 && !mm.swap_out_in_progress {
+                mm.fork_inhibit = mm.fork_inhibit.saturating_add(1);
+                mm.swap_out_inhibit = mm.swap_out_inhibit.saturating_add(1);
+                drop(mm);
+                return Ok((
+                    ForkInhibitGuard(Arc::clone(&mm_arc)),
+                    SwapOutInhibitGuard(mm_arc),
+                ));
+            }
+        }
+        if *yields == 0 {
+            return Err(SyscallError::EAGAIN);
+        }
+        // Never hold pinned split-file references across a scheduling point.
+        *prepared_split_sfps = PreparedSplitSfps::default();
+        *prepared_sfps_stale_retry = false;
+        *yields -= 1;
+        reschedule();
+    }
+}
+
+/// Commit a private anonymous VMA entry after `MADV_DONTNEED` /
+/// `MADV_DONTNEED_LOCKED` unmapping, preserving `MLOCKED` from the live slot
+/// rather than the pre-unmap snapshot so a concurrent `munlockall()` cannot
+/// have its `MLOCKED` clear resurrected without restoring `locked_vm_bytes`.
+fn commit_dontneed_anon_slot(
+    mm: &mut crate::process::MmState,
+    vma_base: usize,
+    vma_len: usize,
+    clip_start: usize,
+    clip_len: usize,
+    old_flags: usize,
+) {
+    if let Some(slot) = mm.mmap_regions.get_mut(&vma_base) {
+        if slot.is_pending_mprotect() {
+            let full_vma = clip_start == vma_base && clip_len == vma_len;
+            let prot_bits = old_flags
+                & (MMAP_REGION_FLAG_PROT_READ
+                    | MMAP_REGION_FLAG_PROT_WRITE
+                    | MMAP_REGION_FLAG_PROT_EXEC);
+            let mlocked_bit = slot.flags() & MMAP_REGION_FLAG_MLOCKED;
+            let unfaulted_bit = if full_vma {
+                MMAP_REGION_FLAG_UNFAULTED
+            } else {
+                0
+            };
+            *slot = MmapEntry::from_len_flags(
+                vma_len,
+                prot_bits | mlocked_bit | MMAP_REGION_FLAG_LAZY_ANON | unfaulted_bit,
+            );
+            if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0 {
+                mm.invalidate_lazy_anon_cache();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
+    use crate::process::{ExecHandoff, HandoffThreadState, Process, ProcessNameSnapshot};
+    use crate::signal::Signal;
+    mm::publish_heap_budgets();
+    let pid = 9202;
+    let process =
+        Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("madvise", ""), 10).unwrap();
+    let mm_arc = Arc::clone(&process.lock().mm);
+    let base = 0x4000;
+    let flags = mmap_prot_to_flags(PROT_READ | PROT_WRITE)
+        | MMAP_REGION_FLAG_LAZY_ANON
+        | MMAP_REGION_FLAG_UNFAULTED;
+    let stable = MmapEntry::from_len_flags(0x3000, flags);
+    let pending = |bit| MmapEntry::from_len_flags(0x3000, flags | bit);
+    assert!(mm_arc.lock().mmap_regions.try_insert(base, stable).is_ok());
+
+    // Drive the real slow path with a deterministic sibling transition at
+    // the scheduling point. Cover both a VMA starting at addr and a prefix.
+    for (bit, start, advice) in [
+        (MMAP_REGION_FLAG_PENDING_MPROTECT, base, MADV_DONTNEED),
+        (MMAP_REGION_FLAG_PENDING_MAP, base + 0x1000, MADV_DONTNEED),
+        (
+            MMAP_REGION_FLAG_PENDING_UNMAP,
+            base + 0x1000,
+            MADV_DONTNEED_LOCKED,
+        ),
+    ] {
+        *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() = pending(bit);
+        let mut waits = 0;
+        let result = madvise_slow(
+            Arc::clone(&process),
+            pid,
+            start,
+            base + 0x3000,
+            advice,
+            || {
+                let _proc = process.try_lock().expect("process held across reschedule");
+                let mut mm = mm_arc.try_lock_mut().expect("mm held across reschedule");
+                assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+                waits += 1;
+                if waits == MADVISE_MAX_RECHECKS + 1 {
+                    *mm.mmap_regions.get_mut(&base).unwrap() = stable;
+                }
+            },
+        );
+        assert_eq!(result, Ok(0));
+        assert_eq!(waits, MADVISE_MAX_RECHECKS + 1);
+    }
+
+    let advise = |wait: &mut dyn FnMut()| {
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            base,
+            base + 0x3000,
+            MADV_DONTNEED,
+            wait,
+        )
+    };
+
+    // Exhausting the per-syscall yield budget on one persistently busy VMA returns EAGAIN.
+    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() =
+        pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
+    let mut waits = 0;
+    assert_eq!(
+        advise(&mut || {
+            waits += 1;
+            assert!(waits <= MADVISE_MAX_YIELDS);
+        }),
+        Err(SyscallError::EAGAIN)
+    );
+    assert_eq!(waits, MADVISE_MAX_YIELDS);
+
+    // Unrelated advice must still fail immediately with EBUSY without yielding.
+    assert_eq!(
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            base,
+            base + 0x3000,
+            MADV_NORMAL,
+            || panic!("unrelated advice must not wait")
+        ),
+        Err(SyscallError::EBUSY)
+    );
+
+    // Failed `mm_arc.try_lock()` polling branch: keep the MM lock held across
+    // one callback boundary and release/stabilize it on the next callback.
+    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() =
+        pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
+    let mut held_mm = None;
+    let mut try_lock_waits = 0;
+    assert_eq!(
+        advise(&mut || {
+            try_lock_waits += 1;
+            if try_lock_waits == 1 {
+                held_mm = Some(mm_arc.lock());
+            } else {
+                let mut mm = held_mm.take().expect("mm guard held from previous yield");
+                *mm.mmap_regions.get_mut(&base).unwrap() = stable;
+            }
+        }),
+        Ok(0)
+    );
+    assert!(held_mm.is_none());
+    assert_eq!(try_lock_waits, 2);
+
+    // Post-wait revalidation: mlocked -> EINVAL, sealed -> EPERM, unmapped -> ENOMEM.
+    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() =
+        pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
+    assert_eq!(
+        advise(&mut || {
+            *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() = stable.with_mlocked();
+        }),
+        Err(SyscallError::EINVAL)
+    );
+    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() =
+        pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
+    assert_eq!(
+        advise(&mut || {
+            let mut mm = mm_arc.lock();
+            *mm.mmap_regions.get_mut(&base).unwrap() = stable;
+            mm.seal_range(base, base + 0x3000).unwrap();
+        }),
+        Err(SyscallError::EPERM)
+    );
+    assert_eq!(mm_arc.lock().mmap_regions.get(&base).copied(), Some(stable));
+    mm_arc.lock().sealed_ranges.clear();
+
+    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() = pending(MMAP_REGION_FLAG_PENDING_UNMAP);
+    assert_eq!(
+        advise(&mut || {
+            mm_arc.lock().mmap_regions.remove(&base);
+        }),
+        Err(SyscallError::ENOMEM)
+    );
+
+    // Full-range recheck budget: alternate transient flags across two adjacent
+    // VMAs so every callback forces a new outer range walk.
+    let vma_a = base;
+    let vma_b = base + 0x1000;
+    let page_stable = MmapEntry::from_len_flags(0x1000, flags);
+    let page_pending = MmapEntry::from_len_flags(0x1000, flags | MMAP_REGION_FLAG_PENDING_MPROTECT);
+    {
+        let mut mm = mm_arc.lock();
+        mm.mmap_regions.clear();
+        assert!(mm.mmap_regions.try_insert(vma_a, page_pending).is_ok());
+        assert!(mm.mmap_regions.try_insert(vma_b, page_stable).is_ok());
+    }
+    let mut handoffs = 0;
+    assert_eq!(
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            vma_a,
+            vma_b + 0x1000,
+            MADV_DONTNEED,
+            || {
+                let mut mm = mm_arc.lock();
+                handoffs += 1;
+                if handoffs < 4 {
+                    if handoffs % 2 == 1 {
+                        *mm.mmap_regions.get_mut(&vma_a).unwrap() = page_stable;
+                        *mm.mmap_regions.get_mut(&vma_b).unwrap() = page_pending;
+                    } else {
+                        *mm.mmap_regions.get_mut(&vma_a).unwrap() = page_pending;
+                        *mm.mmap_regions.get_mut(&vma_b).unwrap() = page_stable;
+                    }
+                } else {
+                    *mm.mmap_regions.get_mut(&vma_a).unwrap() = page_stable;
+                    *mm.mmap_regions.get_mut(&vma_b).unwrap() = page_stable;
+                }
+            },
+        ),
+        Ok(0)
+    );
+    assert_eq!(handoffs, 4);
+
+    {
+        let mut mm = mm_arc.lock();
+        *mm.mmap_regions.get_mut(&vma_a).unwrap() = page_pending;
+        *mm.mmap_regions.get_mut(&vma_b).unwrap() = page_stable;
+    }
+    let mut recheck_waits = 0;
+    assert_eq!(
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            vma_a,
+            vma_b + 0x1000,
+            MADV_DONTNEED,
+            || {
+                let mut mm = mm_arc.lock();
+                assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+                recheck_waits += 1;
+                if recheck_waits % 2 == 1 {
+                    *mm.mmap_regions.get_mut(&vma_a).unwrap() = page_stable;
+                    *mm.mmap_regions.get_mut(&vma_b).unwrap() = page_pending;
+                } else {
+                    *mm.mmap_regions.get_mut(&vma_a).unwrap() = page_pending;
+                    *mm.mmap_regions.get_mut(&vma_b).unwrap() = page_stable;
+                }
+            },
+        ),
+        Err(SyscallError::EAGAIN)
+    );
+    assert_eq!(recheck_waits, MADVISE_MAX_RECHECKS);
+
+    // Shortened replacement prefix VMA must break inner polling immediately
+    // once it no longer overlaps `[addr, end)`.
+    {
+        let mut mm = mm_arc.lock();
+        mm.mmap_regions.clear();
+        assert!(mm
+            .mmap_regions
+            .try_insert(base, pending(MMAP_REGION_FLAG_PENDING_MPROTECT))
+            .is_ok());
+    }
+    let mut split_waits = 0;
+    assert_eq!(
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            base + 0x2000,
+            base + 0x3000,
+            MADV_DONTNEED,
+            || {
+                let mut mm = mm_arc.lock();
+                split_waits += 1;
+                assert_eq!(split_waits, 1, "must not spin on non-overlapping prefix");
+                *mm.mmap_regions.get_mut(&base).unwrap() =
+                    MmapEntry::from_len_flags(0x2000, flags | MMAP_REGION_FLAG_PENDING_MPROTECT);
+                assert!(mm
+                    .mmap_regions
+                    .try_insert(base + 0x2000, page_stable)
+                    .is_ok());
+            },
+        ),
+        Ok(0)
+    );
+    assert_eq!(split_waits, 1);
+
+    // Kill, fatal signal, and exec handoff abort promptly with EINTR, both
+    // pre-existing and arriving on the first yield (even if VMA stabilizes).
+    {
+        let mut mm = mm_arc.lock();
+        mm.mmap_regions.clear();
+        assert!(mm
+            .mmap_regions
+            .try_insert(base, pending(MMAP_REGION_FLAG_PENDING_MPROTECT))
+            .is_ok());
+    }
+    process
+        .lock()
+        .pending_kill
+        .store(true, AtomicOrdering::Release);
+    assert_eq!(
+        advise(&mut || panic!("already-killed task must not yield")),
+        Err(SyscallError::EINTR)
+    );
+    process
+        .lock()
+        .pending_kill
+        .store(false, AtomicOrdering::Release);
+
+    for stabilize_on_kill in [false, true] {
+        *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() =
+            pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
+        let mut kill_waits = 0;
+        assert_eq!(
+            advise(&mut || {
+                kill_waits += 1;
+                assert_eq!(kill_waits, 1);
+                process
+                    .lock()
+                    .pending_kill
+                    .store(true, AtomicOrdering::Release);
+                if stabilize_on_kill {
+                    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() = stable;
+                }
+            }),
+            Err(SyscallError::EINTR)
+        );
+        assert_eq!(kill_waits, 1);
+        process
+            .lock()
+            .pending_kill
+            .store(false, AtomicOrdering::Release);
+    }
+
+    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() =
+        pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
+    let mut sig_waits = 0;
+    assert_eq!(
+        advise(&mut || {
+            sig_waits += 1;
+            assert_eq!(sig_waits, 1);
+            process.lock().pending_signals.set(Signal::SIGTERM);
+        }),
+        Err(SyscallError::EINTR)
+    );
+    assert_eq!(sig_waits, 1);
+    process.lock().pending_signals.clear(Signal::SIGTERM);
+
+    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() =
+        pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
+    let mut exec_waits = 0;
+    assert_eq!(
+        advise(&mut || {
+            exec_waits += 1;
+            assert_eq!(exec_waits, 1);
+            let mut proc = process.lock();
+            let state = HandoffThreadState {
+                blocked: 0,
+                pending: 0,
+                rt_sigqueue: crate::signal::RtSigQueue::new(),
+                rlimits: proc.rlimits,
+                nproc_observed_epoch: proc.nproc_observed_epoch(),
+                nproc_exceeded: proc.nproc_exceeded(),
+                allowed_cpus: proc.allowed_cpus,
+                seccomp_state: proc.seccomp_state.try_clone().unwrap(),
+                seccomp_generation: 0,
+                pledge_state: None,
+                landlock_domain: None,
+                lsm_attrs: None,
+                spec_ctrl_flags: 0,
+                pid_ns_for_children: proc.pid_ns_for_children.clone(),
+                files: None,
+                fs: None,
+                exec_former_tid: proc.pid,
+                exec_former_tid_in_tracer_ns: None,
+                ptrace_transfer: None,
+            };
+            proc.exec_handoff = Some(
+                ExecHandoff::try_new(
+                    crate::elf_loader::ExecImage::new(),
+                    None,
+                    vec::Vec::new(),
+                    vec::Vec::new(),
+                    vec::Vec::new(),
+                    None,
+                    vec::Vec::new(),
+                    state,
+                    None,
+                    0x7FFF_FFFF_E000,
+                )
+                .unwrap(),
+            );
+        }),
+        Err(SyscallError::EINTR)
+    );
+    assert_eq!(exec_waits, 1);
+    process.lock().exec_handoff = None;
+
+    // Inhibit-guard waits (fork_in_progress / swap_out_in_progress) share the
+    // syscall-wide yield budget and abort promptly on pending_kill.
+    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() = stable;
+    mm_arc.lock().fork_in_progress = true;
+    let mut fork_waits = 0;
+    assert_eq!(
+        advise(&mut || {
+            let mm = mm_arc.try_lock().expect("mm held across fork wait yield");
+            assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+            fork_waits += 1;
+            assert!(fork_waits <= MADVISE_MAX_YIELDS);
+        }),
+        Err(SyscallError::EAGAIN)
+    );
+    assert_eq!(fork_waits, MADVISE_MAX_YIELDS);
+    let mut fork_kill_waits = 0;
+    assert_eq!(
+        advise(&mut || {
+            fork_kill_waits += 1;
+            assert_eq!(fork_kill_waits, 1);
+            process
+                .lock()
+                .pending_kill
+                .store(true, AtomicOrdering::Release);
+        }),
+        Err(SyscallError::EINTR)
+    );
+    assert_eq!(fork_kill_waits, 1);
+    process
+        .lock()
+        .pending_kill
+        .store(false, AtomicOrdering::Release);
+    mm_arc.lock().fork_in_progress = false;
+
+    mm_arc.lock().swap_out_in_progress = true;
+    let mut swap_waits = 0;
+    assert_eq!(
+        advise(&mut || {
+            swap_waits += 1;
+            if swap_waits == 3 {
+                mm_arc.lock().swap_out_in_progress = false;
+            }
+        }),
+        Ok(0)
+    );
+    assert_eq!(swap_waits, 3);
+
+    // Mixed contention: `fork_waiters` and a pending VMA must share the exact
+    // same syscall-wide `MADVISE_MAX_YIELDS` budget. Start with a stable VMA
+    // so ignoring `fork_waiters` would return `Ok(0)` immediately.
+    {
+        let mut mm = mm_arc.lock();
+        mm.fork_waiters = 1;
+        *mm.mmap_regions.get_mut(&base).unwrap() = stable;
+    }
+    let mut mixed_waits = 0;
+    assert_eq!(
+        advise(&mut || {
+            let mut mm = mm_arc.try_lock_mut().expect("mm held across mixed yield");
+            assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+            mixed_waits += 1;
+            assert!(mixed_waits <= MADVISE_MAX_YIELDS);
+            if mixed_waits == 3 {
+                mm.fork_waiters = 0;
+                *mm.mmap_regions.get_mut(&base).unwrap() =
+                    pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
+            }
+        }),
+        Err(SyscallError::EAGAIN)
+    );
+    assert_eq!(mixed_waits, MADVISE_MAX_YIELDS);
+    {
+        let mm = mm_arc.lock();
+        assert_eq!(
+            (mm.fork_inhibit, mm.swap_out_inhibit, mm.fork_waiters),
+            (0, 0, 0)
+        );
+    }
+
+    // Mixed-boundary pinned-file split retry: eager anonymous prefix straddling
+    // `addr`, private file middle (returning EIO from `file_size` before PT
+    // unmap so the test stays hosted-safe), and pinned shared file straddling
+    // `end` with a provisional writable upgrade.
+    // Serialize against global uprobe tests because the discard path calls
+    // `cleanup_uprobes_for_range`, which can reap global retired uprobes.
+    {
+        let _probe_serial = crate::probes::HOSTED_PROBE_TEST_LOCK.lock();
+        use crate::process::{FileMmapRegion, MmapFileBacking, SharedFilePages, SharedFilePinSet};
+        struct DummyPinSet;
+        impl SharedFilePinSet for DummyPinSet {
+            fn get_or_load_page(
+                &self,
+                _page_index: u64,
+            ) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
+                Err(SyscallError::EIO)
+            }
+            fn sync_page(
+                &self,
+                _page_index: u64,
+                _page: &mm::PageCacheEntry,
+                _sync_to_disk: bool,
+            ) -> Result<(), SyscallError> {
+                Ok(())
+            }
+            fn inherit_pins_for_range(
+                &self,
+                _source: &dyn SharedFilePinSet,
+                _start_page: u64,
+                _end_page: u64,
+            ) -> Result<(), SyscallError> {
+                Ok(())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+        }
+        struct DummyPinnedBacking;
+        impl MmapFileBacking for DummyPinnedBacking {
+            fn dev_ino(&self) -> (u64, u64) {
+                (1, 92021)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(0x2000)
+            }
+            fn read_at(&self, _offset: u64, _dst: &mut [u8]) -> Result<usize, SyscallError> {
+                Err(SyscallError::EIO)
+            }
+            fn is_writable(&self) -> bool {
+                true
+            }
+            fn try_new_shared_pin_set(
+                &self,
+            ) -> Result<Option<Arc<dyn SharedFilePinSet>>, SyscallError> {
+                Ok(Some(Arc::new(DummyPinSet)))
+            }
+        }
+        struct DummyPrivateEioBacking;
+        impl MmapFileBacking for DummyPrivateEioBacking {
+            fn dev_ino(&self) -> (u64, u64) {
+                (1, 92022)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Err(SyscallError::EIO)
+            }
+            fn read_at(&self, _offset: u64, _dst: &mut [u8]) -> Result<usize, SyscallError> {
+                Err(SyscallError::EIO)
+            }
+            fn is_writable(&self) -> bool {
+                false
+            }
+        }
+
+        let pinned_backing: Arc<dyn MmapFileBacking> = Arc::new(DummyPinnedBacking);
+        let pinned_sfp =
+            SharedFilePages::try_new_pinned_reservation(Arc::clone(&pinned_backing), 0, 2)
+                .unwrap()
+                .unwrap();
+        assert!(pinned_sfp.has_pin_set());
+        assert!(pinned_sfp.try_mark_writable().unwrap());
+        assert!(pinned_sfp.has_pending_writable_upgrade());
+
+        let eager_unfaulted = MmapEntry::from_len_flags(
+            0x2000,
+            mmap_prot_to_flags(PROT_READ | PROT_WRITE) | MMAP_REGION_FLAG_UNFAULTED,
+        );
+        let priv_file_entry = MmapEntry::from_len_flags(
+            0x1000,
+            mmap_prot_to_flags(PROT_READ) | MMAP_REGION_FLAG_FILE,
+        );
+        let shared_pinned_entry = MmapEntry::from_len_flags(
+            0x2000,
+            mmap_prot_to_flags(PROT_READ) | MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE,
+        );
+        let priv_fr = FileMmapRegion::new(
+            Arc::new(DummyPrivateEioBacking),
+            0,
+            0x1000,
+            false,
+            0x1000,
+            None,
+            false,
+        );
+        let shared_fr = FileMmapRegion::new(
+            pinned_backing,
+            0,
+            0x2000,
+            true,
+            0x2000,
+            Some(Arc::clone(&pinned_sfp)),
+            false,
+        );
+        {
+            let mut mm = mm_arc.lock();
+            mm.mmap_regions.clear();
+            mm.file_regions.clear();
+            assert!(mm.mmap_regions.try_insert(base, eager_unfaulted).is_ok());
+            assert!(mm
+                .mmap_regions
+                .try_insert(base + 0x2000, priv_file_entry)
+                .is_ok());
+            assert!(mm.file_regions.try_insert(base + 0x2000, priv_fr).is_ok());
+            assert!(mm
+                .mmap_regions
+                .try_insert(base + 0x3000, shared_pinned_entry)
+                .is_ok());
+            assert!(mm.file_regions.try_insert(base + 0x3000, shared_fr).is_ok());
+        }
+
+        // An unmapped gap must return ENOMEM immediately without being masked
+        // by the provisional writable upgrade on the pinned file boundary.
+        assert_eq!(
+            madvise_slow(
+                Arc::clone(&process),
+                pid,
+                base - 0x1000,
+                base + 0x4000,
+                MADV_DONTNEED,
+                || panic!("unmapped gap must not yield on pinned file upgrade"),
+            ),
+            Err(SyscallError::ENOMEM)
+        );
+
+        // Persistent provisional writable upgrade yields with all guards
+        // dropped and exhausts the bounded recheck budget cleanly with EAGAIN.
+        let mut sfp_exhaust_waits = 0;
+        assert_eq!(
+            madvise_slow(
+                Arc::clone(&process),
+                pid,
+                base + 0x1000,
+                base + 0x4000,
+                MADV_DONTNEED,
+                || {
+                    let _proc = process.try_lock().expect("process held across sfp yield");
+                    let mm = mm_arc.try_lock().expect("mm held across sfp yield");
+                    assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+                    sfp_exhaust_waits += 1;
+                    assert!(sfp_exhaust_waits <= MADVISE_MAX_RECHECKS);
+                },
+            ),
+            Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(sfp_exhaust_waits, MADVISE_MAX_RECHECKS);
+
+        // Clearing the provisional writable upgrade on yield 1 lets lazy
+        // preparation succeed on revalidation and split both straddling VMAs.
+        let mut sfp_retry_waits = 0;
+        assert_eq!(
+            madvise_slow(
+                Arc::clone(&process),
+                pid,
+                base + 0x1000,
+                base + 0x4000,
+                MADV_DONTNEED,
+                || {
+                    let _proc = process.try_lock().expect("process held across sfp yield");
+                    let mm = mm_arc.try_lock().expect("mm held across sfp yield");
+                    assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+                    sfp_retry_waits += 1;
+                    assert_eq!(sfp_retry_waits, 1);
+                    pinned_sfp.rollback_writable();
+                },
+            ),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(sfp_retry_waits, 1);
+        {
+            let mut mm = mm_arc.lock();
+            assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+            assert_eq!(
+                mmap_region_len(*mm.mmap_regions.get(&base).unwrap()),
+                0x1000
+            );
+            assert_eq!(
+                mmap_region_len(*mm.mmap_regions.get(&(base + 0x1000)).unwrap()),
+                0x1000
+            );
+            assert!(!mm
+                .mmap_regions
+                .get(&(base + 0x2000))
+                .unwrap()
+                .has_transient());
+            assert_eq!(
+                mmap_region_len(*mm.mmap_regions.get(&(base + 0x3000)).unwrap()),
+                0x1000
+            );
+            assert_eq!(
+                mmap_region_len(*mm.mmap_regions.get(&(base + 0x4000)).unwrap()),
+                0x1000
+            );
+            let left_sfp = mm
+                .file_regions
+                .get(&(base + 0x3000))
+                .and_then(|fr| fr.shared_pages.as_ref())
+                .expect("split left pinned sfp");
+            let right_sfp = mm
+                .file_regions
+                .get(&(base + 0x4000))
+                .and_then(|fr| fr.shared_pages.as_ref())
+                .expect("split right pinned sfp");
+            assert!(!Arc::ptr_eq(left_sfp, &pinned_sfp));
+            assert!(!Arc::ptr_eq(right_sfp, &pinned_sfp));
+            assert!(!Arc::ptr_eq(left_sfp, right_sfp));
+            mm.mmap_regions.clear();
+            mm.file_regions.clear();
+            assert!(mm.mmap_regions.try_insert(base, stable).is_ok());
+        }
+    }
+
+    // Commit path must preserve MLOCKED from the live slot so a concurrent
+    // `munlockall()` clearing MLOCKED is never resurrected without accounting.
+    {
+        let mut mm = mm_arc.lock();
+        let locked_flags = mmap_prot_to_flags(PROT_READ | PROT_WRITE)
+            | MMAP_REGION_FLAG_LAZY_ANON
+            | MMAP_REGION_FLAG_MLOCKED;
+        let mut entry = MmapEntry::from_len_flags(0x3000, locked_flags);
+        entry.set_pending_mprotect();
+        *mm.mmap_regions.get_mut(&base).unwrap() = entry;
+        mm.locked_vm_bytes = 0x3000;
+        // Simulate concurrent `munlockall()` clearing MLOCKED and locked_vm_bytes.
+        let slot = mm.mmap_regions.get_mut(&base).unwrap();
+        *slot = slot.without_mlocked();
+        mm.locked_vm_bytes = 0;
+        commit_dontneed_anon_slot(&mut mm, base, 0x3000, base, 0x3000, locked_flags);
+        let committed = *mm.mmap_regions.get(&base).unwrap();
+        assert!(!committed.is_mlocked());
+        assert!(!committed.has_transient());
+        assert!(committed.is_unfaulted());
+        assert_eq!(mm.locked_vm_bytes, 0);
+
+        // When no `munlockall()` ran, MLOCKED remains preserved.
+        let mut still_locked = MmapEntry::from_len_flags(0x3000, locked_flags);
+        still_locked.set_pending_mprotect();
+        *mm.mmap_regions.get_mut(&base).unwrap() = still_locked;
+        mm.locked_vm_bytes = 0x3000;
+        commit_dontneed_anon_slot(&mut mm, base, 0x3000, base, 0x3000, locked_flags);
+        let committed_locked = *mm.mmap_regions.get(&base).unwrap();
+        assert!(committed_locked.is_mlocked());
+        assert!(!committed_locked.has_transient());
+        assert_eq!(mm.locked_vm_bytes, 0x3000);
+    }
+
+    let mm = mm_arc.lock();
+    assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+}
+
+fn madvise_slow(
+    process: ProcessArc,
+    pid: ProcessId,
+    addr: usize,
+    end: usize,
+    advice: i32,
+    mut reschedule: impl FnMut(),
+) -> SyscallResult {
+    let len_aligned = end - addr;
+    let is_dontneed = matches!(advice, MADV_DONTNEED | MADV_DONTNEED_LOCKED);
+    let mut rechecks = MADVISE_MAX_RECHECKS;
+    let mut yields = MADVISE_MAX_YIELDS;
+    let mut prepared_split_sfps = PreparedSplitSfps::default();
+    let mut prepared_sfps_stale_retry = false;
+    let (tgid, mm_root_phys, mm_arc, dontneed_targets, _fork_guard, _swap_guard) = loop {
+        let (_fork_inhibit, _swap_inhibit) = if is_dontneed {
+            try_acquire_madvise_inhibits(
+                &process,
+                &mut yields,
+                &mut prepared_split_sfps,
+                &mut prepared_sfps_stale_retry,
+                &mut reschedule,
+            )?
+        } else {
+            (
+                ForkInhibitGuard::acquire_and_wait(&process),
+                SwapOutInhibitGuard::acquire_and_wait(&process),
+            )
+        };
+        if matches!(
+            advice,
+            MADV_DONTFORK
+                | MADV_DOFORK
+                | MADV_WIPEONFORK
+                | MADV_KEEPONFORK
+                | MADV_DONTDUMP
+                | MADV_DODUMP
+        ) {
+            prepared_split_sfps = prepare_split_pinned_file_sfps(&process, addr, end)?;
+        }
+        let mut retired_split_sfps: [Option<crate::process::SharedFilePagesArc>; 2] = [None, None];
         let proc = process.lock();
         let tgid = proc.tgid;
         let mm_root_phys = proc.memory_space as u64;
         let mm_arc = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
 
+        if is_dontneed {
+            if madvise_abort_locked(&proc) {
+                return Err(SyscallError::EINTR);
+            }
+            if !Arc::ptr_eq(&mm_arc, &_fork_inhibit.0) {
+                if rechecks == 0 {
+                    return Err(SyscallError::EAGAIN);
+                }
+                rechecks -= 1;
+                prepared_sfps_stale_retry = false;
+                drop(mm);
+                drop(proc);
+                drop(retired_split_sfps);
+                drop(_swap_inhibit);
+                drop(_fork_inhibit);
+                prepared_split_sfps = PreparedSplitSfps::default();
+                continue;
+            }
+        }
         if mm.fork_in_progress || mm.swap_out_in_progress {
             return Err(SyscallError::EAGAIN);
         }
-        verify_vma_coverage(&mm, addr, end)?;
+        if let Some(base) = pending_vma_in_range(&mm, addr, end)? {
+            if !is_dontneed {
+                return Err(SyscallError::EBUSY);
+            }
+            if madvise_abort_locked(&proc) {
+                return Err(SyscallError::EINTR);
+            }
+            if rechecks == 0 || yields == 0 {
+                return Err(SyscallError::EAGAIN);
+            }
+            rechecks -= 1;
+            prepared_sfps_stale_retry = false;
+            drop(mm);
+            drop(proc);
+            drop(retired_split_sfps);
+            drop(_swap_inhibit);
+            drop(_fork_inhibit);
+            prepared_split_sfps = PreparedSplitSfps::default();
+
+            // A sibling may be updating page tables with the mm lock dropped.
+            // Yield without locks or inhibitors. Poll just its pending entry
+            // (while it still overlaps `[addr, end)`) so a single long edit
+            // does not burn the range-walk budget.
+            while yields > 0 {
+                yields -= 1;
+                reschedule();
+                if madvise_should_abort(&process) {
+                    return Err(SyscallError::EINTR);
+                }
+                if mm_arc.try_lock().is_some_and(|state| {
+                    !state.mmap_regions.get(&base).is_some_and(|entry| {
+                        entry.has_transient()
+                            && base < end
+                            && base.saturating_add(mmap_region_len(*entry)) > addr
+                    })
+                }) {
+                    break;
+                }
+            }
+            // Reacquire the current mm and repeat coverage, seal and permission
+            // checks even if the old entry disappeared or was replaced.
+            continue;
+        }
         if matches!(
             advice,
             MADV_DONTNEED
@@ -17195,14 +18100,71 @@ pub(super) fn sys_madvise_on_cpu(
             prev_eager || tail_eager
         };
         if boundary_needs_split {
-            split_mmap_boundaries_with_sfps(
+            match split_mmap_boundaries_with_sfps(
                 &mut mm,
                 addr,
                 end,
                 false,
                 Some(&mut prepared_split_sfps),
                 &mut retired_split_sfps,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(SyscallError::EAGAIN) => {
+                    drop(mm);
+                    drop(proc);
+                    drop(retired_split_sfps);
+                    drop(_swap_inhibit);
+                    drop(_fork_inhibit);
+                    prepared_split_sfps = PreparedSplitSfps::default();
+                    if !prepared_sfps_stale_retry {
+                        if madvise_should_abort(&process) {
+                            return Err(SyscallError::EINTR);
+                        }
+                        if rechecks == 0 {
+                            return Err(SyscallError::EAGAIN);
+                        }
+                        rechecks -= 1;
+                        match prepare_split_pinned_file_sfps(&process, addr, end) {
+                            Ok(sfps) => {
+                                prepared_split_sfps = sfps;
+                                prepared_sfps_stale_retry = true;
+                                continue;
+                            }
+                            Err(SyscallError::EAGAIN) => {
+                                if madvise_should_abort(&process) {
+                                    return Err(SyscallError::EINTR);
+                                }
+                                if yields == 0 {
+                                    return Err(SyscallError::EAGAIN);
+                                }
+                                yields -= 1;
+                                reschedule();
+                                if madvise_should_abort(&process) {
+                                    return Err(SyscallError::EINTR);
+                                }
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        prepared_sfps_stale_retry = false;
+                        if madvise_should_abort(&process) {
+                            return Err(SyscallError::EINTR);
+                        }
+                        if rechecks == 0 || yields == 0 {
+                            return Err(SyscallError::EAGAIN);
+                        }
+                        rechecks -= 1;
+                        yields -= 1;
+                        reschedule();
+                        if madvise_should_abort(&process) {
+                            return Err(SyscallError::EINTR);
+                        }
+                        continue;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         // Collect `(vma_base, vma_len, clip_start, clip_len, old_flags, opt_file_region)`.
@@ -17266,10 +18228,18 @@ pub(super) fn sys_madvise_on_cpu(
         }
 
         drop(mm);
-        (tgid, mm_root_phys, mm_arc, targets)
+        drop(proc);
+        drop(retired_split_sfps);
+        drop(prepared_split_sfps);
+        break (
+            tgid,
+            mm_root_phys,
+            mm_arc,
+            targets,
+            _fork_inhibit,
+            _swap_inhibit,
+        );
     };
-    drop(retired_split_sfps);
-    drop(prepared_split_sfps);
 
     for idx in 0..dontneed_targets.len() {
         let (vma_base, vma_len, clip_start, clip_len, old_flags, opt_file) =
@@ -17345,28 +18315,7 @@ pub(super) fn sys_madvise_on_cpu(
         };
         let _proc = process.lock();
         let mut mm = mm_arc.lock();
-        if let Some(slot) = mm.mmap_regions.get_mut(&vma_base) {
-            if slot.is_pending_mprotect() {
-                let full_vma = clip_start == vma_base && clip_len == vma_len;
-                let prot_bits = old_flags
-                    & (MMAP_REGION_FLAG_PROT_READ
-                        | MMAP_REGION_FLAG_PROT_WRITE
-                        | MMAP_REGION_FLAG_PROT_EXEC
-                        | MMAP_REGION_FLAG_MLOCKED);
-                let unfaulted_bit = if full_vma {
-                    MMAP_REGION_FLAG_UNFAULTED
-                } else {
-                    0
-                };
-                *slot = MmapEntry::from_len_flags(
-                    vma_len,
-                    prot_bits | MMAP_REGION_FLAG_LAZY_ANON | unfaulted_bit,
-                );
-                if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0 {
-                    mm.invalidate_lazy_anon_cache();
-                }
-            }
-        }
+        commit_dontneed_anon_slot(&mut mm, vma_base, vma_len, clip_start, clip_len, old_flags);
         if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf_count > 0 {
             mm.lazy_anon_resident_bytes = mm
                 .lazy_anon_resident_bytes
