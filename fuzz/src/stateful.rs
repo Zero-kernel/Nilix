@@ -239,7 +239,7 @@ pub fn pipe_sequence(capacity: u8, data: &[u8]) {
 mod heap_workflow;
 
 pub fn heap_owner_sequence(data: &[u8]) {
-    heap_workflow::heap_owner_sequence(data);
+    heap_workflow::heap_owner_sequence(data).unwrap();
 }
 
 #[cfg(test)]
@@ -262,11 +262,25 @@ mod tests {
     }
     #[test]
     fn heap_owner_state_machine() {
-        heap_workflow::run_regressions();
-        // reserve -> refused growth -> publish -> reserve -> absorb -> close.
-        heap_owner_sequence(&[0, 64, 1, 255, 2, 0, 0, 32, 5, 0, 4, 0]);
-        // private construction abort and shrink-to-zero.
-        heap_owner_sequence(&[0, 128, 1, 0, 3, 0, 0, 16, 3, 0]);
+        heap_workflow::run_regressions().unwrap();
+        // Negative oracle check: an implementation that refuses shrink/equal
+        // resizes must be rejected rather than silently accepted.
+        let mut stats = heap_workflow::WorkflowStats::default();
+        let rejected = heap_workflow::verify_resize_outcome(
+            0,
+            0,
+            128,
+            0,
+            Err(mm::heap_admission::HeapAdmissionError::OwnerLimit),
+            128,
+            128,
+            128,
+            &mut stats,
+        );
+        assert!(matches!(
+            rejected,
+            Err(heap_workflow::WorkflowError::UnexpectedResizeError { .. })
+        ));
         inputs(heap_owner_sequence);
     }
     #[test]

@@ -1,7 +1,26 @@
 import copy
 import json
+from pathlib import Path
+import shutil
+import tempfile
 import unittest
 from scripts.tools.fuzz_coverage import ROOT, validate_contract, verify_events
+
+EXPECTED_REQUIRED_TESTS = {
+    "properties::tests::path_properties_regression",
+    "properties::tests::physical_range_properties_regression",
+    "stateful::tests::cgroup_hierarchy_rejection_rolls_back",
+    "stateful::tests::cgroup_state_machine",
+    "stateful::tests::concurrent_pid_admission_never_exceeds_limit",
+    "stateful::tests::failed_heap_growth_preserves_owner_ledger",
+    "stateful::tests::futex_arithmetic_differential",
+    "stateful::tests::heap_owner_state_machine",
+    "stateful::tests::hostile_signal_context_properties",
+    "stateful::tests::pipe_state_machine",
+    "stateful::tests::scheduler_state_machine",
+    "stateful::tests::signal_state_machine",
+    "stateful::tests::syscall_address_differential",
+}
 
 
 class FuzzCoverageTests(unittest.TestCase):
@@ -9,7 +28,7 @@ class FuzzCoverageTests(unittest.TestCase):
         self.contract = json.loads((ROOT / "fuzz/coverage.json").read_text())
 
     def test_checked_in_contract(self):
-        self.assertEqual(len(validate_contract(ROOT, self.contract)), 13)
+        self.assertEqual(validate_contract(ROOT, self.contract), EXPECTED_REQUIRED_TESTS)
 
     def test_missing_classification_rejected(self):
         del self.contract["targets"]["fuzz_syscall"]
@@ -25,6 +44,27 @@ class FuzzCoverageTests(unittest.TestCase):
         self.contract["targets"]["fuzz_syscall"]["campaign"] = False
         with self.assertRaises(ValueError):
             validate_contract(ROOT, self.contract)
+
+    def test_disconnected_ipc_oracle_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_root = Path(tmp)
+            (temp_root / "fuzz").mkdir(parents=True)
+            shutil.copy2(ROOT / "fuzz/Cargo.toml", temp_root / "fuzz/Cargo.toml")
+            shutil.copytree(ROOT / "fuzz/fuzz_targets", temp_root / "fuzz/fuzz_targets")
+            (temp_root / ".github/workflows").mkdir(parents=True)
+            shutil.copy2(
+                ROOT / ".github/workflows/fuzz.yml",
+                temp_root / ".github/workflows/fuzz.yml",
+            )
+            target_file = temp_root / "fuzz/fuzz_targets/fuzz_ipc_message.rs"
+            original = target_file.read_text()
+            for call in ("heap_owner_sequence", "pipe_sequence"):
+                stripped = "\n".join(
+                    line for line in original.splitlines() if call not in line
+                ) + "\n"
+                target_file.write_text(stripped)
+                with self.subTest(removed=call), self.assertRaises(ValueError):
+                    validate_contract(temp_root, self.contract)
 
     def test_real_pass_required(self):
         events = [{"type": "test", "event": "ok", "name": "required"},

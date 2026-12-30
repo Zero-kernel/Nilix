@@ -40,9 +40,17 @@ def validate_contract(root, contract):
         if entry["campaign"] and (entry["level"] == "model-only" or "MockKernelContext" in source.read_text()):
             raise ValueError("model-only target must not count as a production campaign")
         if entry["level"] == "production-component":
-            oracle = entry["oracle"].removeprefix("real:")
-            if f"stateful::{oracle}(" not in source.read_text() or not entry["regressions"]:
+            raw_oracles = entry["oracle"]
+            oracles = [raw_oracles] if isinstance(raw_oracles, str) else list(raw_oracles)
+            source_text = source.read_text()
+            if not oracles or not entry["regressions"]:
                 raise ValueError("component target is disconnected from its regression oracle")
+            for raw_oracle in oracles:
+                if not isinstance(raw_oracle, str) or not raw_oracle.startswith("real:"):
+                    raise ValueError("component target oracle must start with real:")
+                oracle = raw_oracle.removeprefix("real:")
+                if not oracle or f"stateful::{oracle}(" not in source_text:
+                    raise ValueError("component target is disconnected from its regression oracle")
         required.update(entry["regressions"])
     if not required or any(name.startswith("mock_kernel::") for name in required):
         raise ValueError("required tests must exercise production oracles")

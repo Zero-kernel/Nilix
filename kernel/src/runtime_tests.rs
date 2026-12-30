@@ -494,8 +494,10 @@ impl RuntimeTest for HeapOwnerWorkflowTest {
         if !mm::heap_budgets_published() {
             return TestResult::Fail(String::from("heap budget publication is required"));
         }
-        heap_workflow::run_regressions();
-        TestResult::Pass
+        match heap_workflow::run_regressions() {
+            Ok(()) => TestResult::Pass,
+            Err(err) => TestResult::Fail(alloc::format!("heap_owner_workflow failed: {:?}", err)),
+        }
     }
 }
 

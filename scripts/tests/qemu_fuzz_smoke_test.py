@@ -7,7 +7,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.gates.qemu.qemu_fuzz_smoke import check_guest_evidence, sha256, source_identity
+from scripts.gates.qemu.qemu_fuzz_smoke import (
+    check_guest_evidence,
+    run_adapter,
+    sha256,
+    source_identity,
+)
 
 
 class GuestEvidenceTests(unittest.TestCase):
@@ -45,7 +50,7 @@ class GuestEvidenceTests(unittest.TestCase):
     def test_coverage_success_does_not_hide_wrong_syscall_results(self):
         for index, values in [(0, [42, 43]), (0, [0, 0]), (0, [42]),
                               (0, [True, True]), (1, [-14]), (3, [1]), (2, [0, 2, -34, 2]), (2, [-34, 2, -34, 3]),
-                              (2, [-34, 0, -34, 0]), (2, [-34, 4097, -34, 4097])]:
+                              (2, [-34, 0, -34, 0]), (2, [-34, 4096, -34, 4096]), (2, [-34, 4097, -34, 4097])]:
             path = self.root / f"nilix-syz-v2-{index}/authenticated-returns.json"
             original = path.read_text()
             receipt = json.loads(original)
@@ -59,10 +64,24 @@ class GuestEvidenceTests(unittest.TestCase):
 
     def test_workflow_completion_and_coverage_must_match(self):
         marker = "QEMU-FUZZ-WORKFLOW PASS name=getcwd_recovery occupied=0\n"
-        for output in (self.output.replace(marker, ""), self.output + marker,
-                       self.output.replace(marker, marker.replace("occupied=0", "occupied=1"))):
+        for output in (
+            self.output.replace(marker, ""),
+            self.output + marker,
+            self.output.replace(marker, marker.replace("occupied=0", "occupied=1")),
+            self.output + "QEMU-FUZZ-SEED PASS name=getcwd_recovery occupied=1\n",
+        ):
             with self.subTest(output=output), self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, output)
+
+        # Positive nonzero workflow coverage passes when adapter and serial match.
+        path = self.root / "nilix-syz-v2-2/serial.log"
+        original = path.read_text()
+        try:
+            path.write_text(original.replace("slots=0", "slots=3"))
+            positive_out = self.output.replace(marker, marker.replace("occupied=0", "occupied=3"))
+            check_guest_evidence(self.root, positive_out)
+        finally:
+            path.write_text(original)
 
     def test_semantic_receipt_must_match_authenticated_run(self):
         path = self.root / "nilix-syz-v2-0/authenticated-returns.json"
@@ -80,11 +99,45 @@ class GuestEvidenceTests(unittest.TestCase):
             check_guest_evidence(self.root, "QEMU-FUZZ-SMOKE PASS seeds=4\n")
 
     def test_missing_or_duplicate_completion_cannot_pass(self):
-        for output in (self.output.replace("QEMU-FUZZ-SMOKE PASS seeds=4", ""),
-                       self.output + "QEMU-FUZZ-SMOKE PASS seeds=4\n",
-                       self.output.replace("occupied=1", "occupied=0")):
+        for output in (
+            self.output.replace("QEMU-FUZZ-SMOKE PASS seeds=4", ""),
+            self.output + "QEMU-FUZZ-SMOKE PASS seeds=4\n",
+            self.output + "QEMU-FUZZ-SMOKE PASS seeds=3\n",
+            self.output.replace("QEMU-FUZZ-SMOKE PASS seeds=4", "QEMU-FUZZ-SMOKE PASS seeds=40"),
+            self.output.replace("occupied=1", "occupied=0"),
+        ):
             with self.subTest(output=output), self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, output)
+
+    def test_per_seed_occupancy_and_swapped_slots_cannot_pass(self):
+        # Swapping uname (slots=1) and sched_yield (slots=0) must fail closed.
+        uname_log = self.root / "nilix-syz-v2-1/serial.log"
+        yield_log = self.root / "nilix-syz-v2-3/serial.log"
+        uname_orig = uname_log.read_text()
+        yield_orig = yield_log.read_text()
+        try:
+            uname_log.write_text(uname_orig.replace("slots=1", "slots=0"))
+            yield_log.write_text(yield_orig.replace("slots=0", "slots=1"))
+            with self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, self.output)
+        finally:
+            uname_log.write_text(uname_orig)
+            yield_log.write_text(yield_orig)
+
+        # Unequal positive slot counts (adapter occupied=1 vs serial slots=2) must fail.
+        getpid_log = self.root / "nilix-syz-v2-0/serial.log"
+        getpid_orig = getpid_log.read_text()
+        try:
+            getpid_log.write_text(getpid_orig.replace("slots=1", "slots=2"))
+            with self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, self.output)
+        finally:
+            getpid_log.write_text(getpid_orig)
+
+    def test_run_adapter_enforces_outer_timeout(self):
+        log_path = self.root / "timeout.log"
+        with self.assertRaises(RuntimeError):
+            run_adapter(["python3", "-c", "import time; time.sleep(5)"], self.root, None, log_path, 1)
 
     def test_zero_coverage_distribution_cannot_pass_when_mismatched(self):
         missing = self.output.replace(

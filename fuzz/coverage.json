@@ -42,7 +42,10 @@
         "stateful::tests::pipe_state_machine",
         "stateful::tests::heap_owner_state_machine"
       ],
-      "oracle": "real:pipe_sequence",
+      "oracle": [
+        "real:pipe_sequence",
+        "real:heap_owner_sequence"
+      ],
       "scope": "PipeInner ring and read commit/abort; no blocking/wakeup; production owned-heap reserve/resize/commit/absorb/abort/close conservation"
     },
     "fuzz_memory_ops": {

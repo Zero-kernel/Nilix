@@ -55,6 +55,12 @@
     }
   },
   "slow": ["seccomp::linux_fast_allow_agrees_for_four_instructions"],
+  "cover_rules": [
+    "ebpf::helper_calls_are_safe",
+    "ebpf::map_sizes_are_safe",
+    "ebpf::large_keys_are_not_found_in_interrupts",
+    "ebpf::wrong_arguments_are_refused"
+  ],
   "mutations": [
     {
       "bug": "a revoked slot can be found by an old id (generation ignored)",

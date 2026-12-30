@@ -241,11 +241,11 @@ jobs:
           if-no-files-found: error
 
   qemu:
-    name: QEMU / ${{ matrix.group }}
+    name: QEMU / ${{ matrix.gate.group }}
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.jobs), 'qemu')
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.gate.timeout }}
     env:
       QEMU_GATE_MODE: ${{ inputs.qemu_gate_mode || 'completion' }}
     strategy:
@@ -253,7 +253,13 @@ jobs:
       matrix:
         # BSP-TIMER-1: require both the HPET clock-rate witness and all four
         # CPUs' CR3 transitions. PIT channel 0 is explicitly set to ~1 kHz.
-        group: [musl, iommu, mitigation, qemu-fuzz]
+        # qemu-fuzz runs four smoke guests plus the KCOV guest, so give it a
+        # dedicated 90-minute job budget rather than sharing the 60-minute cap.
+        gate:
+          - {group: musl, timeout: 60}
+          - {group: iommu, timeout: 60}
+          - {group: mitigation, timeout: 60}
+          - {group: qemu-fuzz, timeout: 90}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -261,15 +267,15 @@ jobs:
       - uses: ./.github/actions/setup-kernel
         with:
           qemu: 'true'
-          cache-key: qemu-${{ matrix.group }}
+          cache-key: qemu-${{ matrix.gate.group }}
       - run: bash scripts/ci/entrypoint.sh "$CI_GROUP"
         env:
-          CI_GROUP: ${{ matrix.group }}
+          CI_GROUP: ${{ matrix.gate.group }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ci-${{ matrix.group }}
-          path: target/ci/${{ matrix.group }}/
+          name: ci-${{ matrix.gate.group }}
+          path: target/ci/${{ matrix.gate.group }}/
           if-no-files-found: error
 
   result:

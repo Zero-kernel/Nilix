@@ -20,9 +20,10 @@ Production user-pointer arithmetic (overflow and user-space ceiling); syscall ex
 ### 1b. `fuzz_syscall_qemu` - QEMU syscall execution
 
 **Verification status (2026-09-22):** the real adapter and authenticated result path
-run against the KCOV guest. `make fuzz-qemu-smoke` covers nonzero coverage for the
-instrumented `getpid`/`uname` seeds and zero coverage for `sched_yield`; full
-campaign acceptance remains verification pending. See the
+run against the KCOV guest. `make fuzz-qemu-smoke` launches four real guests:
+nonzero coverage for the instrumented `getpid`/`uname` seeds, authenticated
+return-value recovery for `getcwd_recovery`, and zero coverage for `sched_yield`;
+full campaign acceptance remains verification pending. See the
 [handoff](https://github.com/Zero-kernel/Nilix-docs-private/blob/main/fixes/ksa-2026-09-06-handoff-2026-09-10.md) for historical context.
 
 Uses the production `nilix-syz-fuzzer` executor and its 20-syscall allowlist, including
@@ -117,7 +118,8 @@ for runtime operations. Old corpus bytes remain valid fuzz data but now decode
 as a different input schema; regenerate useful semantic seeds.
 
 ### 5. `fuzz_ipc_message`
-Production pipe FIFO and read transaction commit/abort against a VecDeque reference.
+Production pipe FIFO and read transaction commit/abort against a VecDeque reference,
+plus production owned-heap reserve/resize/refusal/commit/absorb/abort/close conservation.
 
 ### 6. `fuzz_scheduler`
 Production StealHint sequence publication and stale-scan invalidation.
@@ -148,8 +150,8 @@ cd fuzz
 # Run syscall fuzzer (host-based, fast)
 cargo +nightly fuzz run fuzz_syscall
 
-# Run QEMU-based syscall fuzzer (real kernel execution)
-cargo +nightly fuzz run fuzz_syscall_qemu --features qemu-executor -- -timeout=120
+# Run QEMU-based syscall fuzzer (real kernel execution; keep timeout above 900s guest bound)
+cargo +nightly fuzz run fuzz_syscall_qemu --features qemu-executor -- -timeout=1200
 
 # Run with specific timeout and iterations
 cargo +nightly fuzz run fuzz_syscall -- -max_total_time=300 -runs=1000000
@@ -164,7 +166,7 @@ cargo +nightly fuzz run fuzz_syscall -- -dict=dictionaries/syscall.dict
 # Prerequisites: Build KCOV kernel and executor
 make build-fuzz-qemu-deps
 
-# Finite smoke: two valid seeds, real launch/guest evidence, retained artifacts
+# Finite smoke: four guest launches (getpid, uname, getcwd_recovery, sched_yield)
 make fuzz-qemu-smoke
 
 # Campaign run (1 hour)
@@ -231,7 +233,7 @@ only the longer private campaigns and fail-closed result manifests.
 fuzz target. The `tools` PR gate checks that the campaign matrix agrees with
 this inventory, runs the actual hosted tests, and records a JSON execution
 report. Missing, ignored, duplicated or zero-test success cannot satisfy the
-ten named production regression oracles. The four historical mock tests may
+thirteen named production regression oracles. The four historical mock tests may
 still execute, but never count toward this required set.
 
 All 11 scheduled targets now call production code or the real guest. Names
@@ -241,7 +243,7 @@ are historical and do not imply whole-subsystem coverage:
 |---|---|---|
 | syscall | UserAddr overflow/user-space arithmetic | syscall dispatch and effects |
 | signal_delivery | PendingSignals state machine, order, coalescing | signal frames, SROP, cross-CPU delivery |
-| ipc_message | PipeInner ring FIFO, peek, read commit/abort | blocking/wakeup, descriptor lifetime |
+| ipc_message | PipeInner ring FIFO, peek, read commit/abort; owned-heap reserve/resize/commit/absorb/abort/close accounting | blocking/wakeup, descriptor lifetime |
 | scheduler | StealHint generations, conclusive/stale scans | context switches, memory-order exploration |
 | cgroup_ops | pids admission/release, overflow; threaded limit test in PR | hierarchy, migration, memory accounting |
 | futex_ops | FUTEX_WAKE_OP signed decode, operation, comparison | wait queues, requeue and PI |
@@ -262,13 +264,21 @@ bounded to prevent one generated case from becoming an unbounded soak test.
 Existing hosted scheduler model tests and QEMU SMP/stress gates cover additional
 layers; sequential host state machines do not prove concurrent linearizability.
 
-The QEMU smoke gate verifies authenticated syscall returns as well as coverage:
-two getpid calls must return the same positive PID, while uname and sched_yield
-must succeed. The gate executes these calls on Linux too and compares normalized
-stability/success results, retaining `linux-reference.json`. It does not compare
-kernel-specific uname strings or claim general syscall compatibility. The host receipt is emitted only after authenticated decoding
-and serial/binary identity matching. Negative fixture tests ensure coverage
-cannot hide an errno, unstable PID, missing value or mismatched receipt.
+The QEMU smoke gate launches four real guests and verifies authenticated syscall
+returns and per-seed coverage: two `getpid` calls must return the same positive
+PID with nonzero coverage, `uname` must succeed with nonzero coverage,
+`getcwd_recovery` must return `[-ERANGE, 2, -ERANGE, 2]` (matching root CWD `/`
+recovery twice) with occupancy matching serial slots, and `sched_yield` must
+succeed with zero coverage. The gate executes the same sequence on Linux too,
+checks exact Linux `getcwd` length, retains raw and normalized values in
+`linux-reference.json`, and enforces an outer adapter deadline. It does not
+compare kernel-specific uname strings or claim general syscall compatibility.
+The host receipt is emitted only after authenticated decoding and serial/binary
+identity matching. Negative fixture tests ensure coverage cannot hide an errno,
+unstable PID, wrong length, swapped per-seed slots, malformed completion marker,
+or mismatched receipt. Scheduled `fuzz_syscall_qemu` campaigns also install these
+seeds via `make fuzz-qemu-seeds` after corpus restoration; deterministic smoke
+validation remains separate from scheduled mutation campaigns.
 
 Hosted crypto tests run in debug/release with known answers, random streaming
 and SHA-NI/scalar comparison. Hardware-capable hosts must use SHA-NI;

@@ -7,16 +7,18 @@ for Rust, on the kernel's real source, which `build.rs` reads at build time:
   `extern crate` lines. The one direct allocator call goes through
   `src/model.rs`, so that it can fail.
 - From `kernel/seccomp/types.rs`, the filter language, validators, interpreters
-  and fast-allow code. Two edits make these provable: multiplication and
-  division return arbitrary values, and the loop over 512 syscall numbers runs
-  for one arbitrary number. Both cover at least every real behaviour.
+  and fast-allow code. Two edits make these provable: multiplication, division
+  and remainder return arbitrary values, and the loop over 512 syscall numbers
+  runs for one arbitrary number. Both cover at least every real behaviour.
 - From `kernel/kernel_core/ebpf.rs`, the verifier's arithmetic, branch, load and
   store checks, and the interpreter's code for the same instructions. The match
   arms are lifted into functions of their own, with two edits: multiplication,
-  division and remainder return arbitrary values, but the same value for the same
-  inputs; and loads and stores record the access instead of performing it. The
-  helpers that take a pointer are used whole, with the environment in
-  `src/ebpf/call.rs`. They too record each access, and leave buffers unfilled.
+  division and remainder return arbitrary values cached across the single
+  instruction pair (last-operation cache in `src/model.rs`) so verifier and
+  interpreter see the same value for the same operands; and loads and stores
+  record the access instead of performing it. The helpers that take a pointer
+  are used whole, with the environment in `src/ebpf/call.rs`. They too record
+  each access, and leave buffers unfilled.
 
 Each edit must match a fixed number of times, so most changes to these seams stop
 the build. So does a new eBPF helper, which needs cases of its own.
@@ -163,15 +165,39 @@ mutation reveals that.
 
 ## Evidence controls
 
-The runner requires a complete terminal result and rejects duplicate harness
-records, inconsistent success/failure output, timeouts and vacuous proofs.
-Mutation mode first proves the selected unchanged harnesses; a planted bug counts
-only with a counterexample, the expected nonzero exit, and exactly the selected
-harness. `scripts/tests/kani_runner_test.py` tests this fail-closed parser and
-control flow; real Kani proofs and mutations remain mandatory in CI.
+The runner parses Kani terse output fail-closed: every harness must emit a valid
+`module::proofs::...` header, a complete ordinary property summary (`** X of Y
+failed`, rejecting zero-check, wholly unreachable, and undetermined summaries),
+a single terminal `VERIFICATION:-` status, a finite non-negative `Verification
+Time`, and a matching session `Complete - ...` summary. Rules listed in
+`cover_rules` in `rules.json` (currently the four eBPF helper/map rules with
+explicit `kani::cover!` witnesses) also require a satisfied cover summary;
+capability and seccomp harnesses rely on ordinary property checks rather than
+blanket cover properties. Duplicate records, orphaned or malformed protocol
+lines, unexpected harnesses (even if declared), timeouts, and truncated outputs
+all fail closed.
 
-JSON reports include hashes of the production inputs, harnesses, model, build
-transformations, rules and runner. These identify the assumptions behind a run;
+Mutation mode validates mutation metadata (unique `bug` names, declared
+`caught_by` targets, canonical production source paths, unequal replacements,
+and single-site `build.rs` application), first proves the exact deduplicated
+baseline harness set (`--exact`, including slow cases when targeted) in
+`mutations-baseline`, and then runs each mutation individually. A planted bug
+counts as `caught` only with exit code `1`, exact harness equality, a matching
+`Complete - 0 ... 1 failures, 1 total.` summary, and a genuine property
+counterexample (unwinding assertions, unsupported Kani constructs, empty `Failed
+Checks:`, and solver/CBMC errors are rejected as `tool error`).
+`scripts/tests/kani_runner_test.py` tests this parser, contract validation, and
+control flow; in CI, the `tools` job (selected on kernel, CI, or `tools/`
+changes) runs the default non-slow proof set and all mutations, while
+`--slow` covers the excluded slow seccomp case.
+
+JSON reports (`allow_nan=False`, written atomically) record `status`, `mode`,
+`kani_version`, `solver`, `timeout_seconds`, `slow`, `selected_count`,
+`executed_count`, `errors`, `evidence_sha256` (POSIX-relative SHA-256 hashes of
+the four production inputs, `src/**/*.rs`, `Cargo.toml`, `Cargo.lock`,
+`rules.json`, `build.rs`, and `run.py`, verified unchanged before and after the
+run), and `results` (in mutation mode: `{selected_mutations, executed_mutations,
+baseline, mutations, errors}`). These hashes identify the inputs behind a run;
 they are not an approval of changed assumptions or a proof of runtime stack,
 allocator, interrupt or SMP behavior. The hosted `heap_owner_state_machine`
 regression complements the allocation-failure proofs with production ledger

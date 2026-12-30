@@ -75,10 +75,23 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
         self.assertEqual([name for name in events if name.startswith('kani')], [])
 
     def test_crypto_reference_failure_fails_tools_but_preserves_other_checks(self):
-        status, events = self.run_group('tools', FAIL_GATE='crypto-reference')
+        invocations = self.root / 'invocations.jsonl'
+        status, events = self.run_group(
+            'tools',
+            INVOCATIONS=str(invocations),
+            FAIL_GATE='crypto-reference',
+        )
         self.assertEqual(status, 1)
         self.assertEqual(events[0], 'crypto-reference')
         self.assertIn('executor', events)
+        recorded = {
+            item['name']: item['argv']
+            for item in map(json.loads, invocations.read_text().splitlines())
+        }
+        argv = recorded['crypto-reference']
+        cmd = argv[argv.index('--') + 1:]
+        self.assertEqual(cmd[:3], ['python3', 'scripts/tools/crypto_validation.py', '--output'])
+        self.assertTrue(cmd[3].endswith('/crypto-reference.json'))
 
     def test_failed_proof_fails_the_group_but_still_checks_planted_bugs(self):
         status, events = self.run_group('proofs', FAIL_GATE='kani-proofs')
