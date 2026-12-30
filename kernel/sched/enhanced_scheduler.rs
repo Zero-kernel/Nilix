@@ -1204,6 +1204,22 @@ static PER_CPU_SCHED_STATS: [PerCpuSchedStats; cpu_local::max_cpus()] =
     [const { PerCpuSchedStats::new() }; cpu_local::max_cpus()];
 
 #[inline]
+/// Emit the built-in `sched:sched_switch` tracepoint (`TP_SCHED_SWITCH`, ID 1)
+/// with `[prev_pid, next_pid]` outside all scheduler/PCB locks when enabled.
+#[inline]
+fn emit_sched_switch_tracepoint(prev_pid: usize, next_pid: usize) {
+    if trace::TP_SCHED_SWITCH.is_enabled() {
+        emit_sched_switch_tracepoint_slow(prev_pid, next_pid);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn emit_sched_switch_tracepoint_slow(prev_pid: usize, next_pid: usize) {
+    let ts = kernel_core::time::monotonic_ns();
+    let _ = trace::TP_SCHED_SWITCH.emit(ts, &[prev_pid as u64, next_pid as u64]);
+}
+
 fn record_sched_stat_switch(cpu_id: usize) {
     if let Some(slot) = PER_CPU_SCHED_STATS.get(cpu_id) {
         slot.total_switches.fetch_add(1, Ordering::Relaxed);
@@ -6653,6 +6669,7 @@ impl Scheduler {
                         process::set_current_pid(None);
                         kernel_core::syscall::publish_syscall_frame_binding(0, 0);
                         process::note_context_switch(local_cpu);
+                        emit_sched_switch_tracepoint(old_pid, 0);
                         if !selection.complete_cycle || candidate_deferred || candidate_rejected {
                             current_cpu().set_need_resched();
                         }
@@ -6799,6 +6816,7 @@ impl Scheduler {
                                 process::set_current_pid(None);
                                 kernel_core::syscall::publish_syscall_frame_binding(0, 0);
                                 process::note_context_switch(local_cpu);
+                                emit_sched_switch_tracepoint(old_pid, 0);
                                 if !selection.complete_cycle
                                     || candidate_deferred
                                     || candidate_rejected
@@ -7426,6 +7444,7 @@ impl Scheduler {
         process::set_current_cgroup_id_fast(next_cgroup_id);
         kernel_core::syscall::publish_syscall_frame_binding(0, next_pid as u64);
         process::note_context_switch(local_cpu);
+        emit_sched_switch_tracepoint(old_pid.unwrap_or(0), next_pid);
         record_sched_stat_switch(local_cpu);
         kernel_core::scheduler_hook::clear_mandatory_desched_retry();
 
@@ -11413,5 +11432,55 @@ mod exact_exec_integration_tests {
                 );
             }
         }
+    }
+
+    /// Regression test for #463 (`trace-klog-coverage-6`): enabling built-in
+    /// `sched:sched_switch` (`TP_SCHED_SWITCH`) must emit `[prev_pid, next_pid]`
+    /// on scheduler context switches and remain silent while disabled.
+    #[test]
+    fn sched_switch_tracepoint_emits_prev_and_next_pid_when_enabled() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        static HITS: AtomicU64 = AtomicU64::new(0);
+        static LAST_PREV: AtomicU64 = AtomicU64::new(u64::MAX);
+        static LAST_NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+        fn on_sched_switch(rec: &trace::TraceRecord) {
+            LAST_PREV.store(rec.args[0], Ordering::Release);
+            LAST_NEXT.store(rec.args[1], Ordering::Release);
+            // lint-fetch-add: allow (test-only hit counter)
+            HITS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        HITS.store(0, Ordering::Release);
+        LAST_PREV.store(u64::MAX, Ordering::Release);
+        LAST_NEXT.store(u64::MAX, Ordering::Release);
+
+        struct TpGuard;
+        impl Drop for TpGuard {
+            fn drop(&mut self) {
+                trace::TP_SCHED_SWITCH.disable();
+                trace::TP_SCHED_SWITCH.clear_callback();
+            }
+        }
+        trace::TP_SCHED_SWITCH.clear_callback();
+        trace::TP_SCHED_SWITCH
+            .install_callback(on_sched_switch)
+            .expect("install sched_switch callback");
+        let _guard = TpGuard;
+
+        emit_sched_switch_tracepoint(11, 22);
+        assert_eq!(HITS.load(Ordering::Acquire), 0);
+
+        trace::TP_SCHED_SWITCH.enable();
+        emit_sched_switch_tracepoint(11, 22);
+        assert_eq!(HITS.load(Ordering::Acquire), 1);
+        assert_eq!(LAST_PREV.load(Ordering::Acquire), 11);
+        assert_eq!(LAST_NEXT.load(Ordering::Acquire), 22);
+
+        emit_sched_switch_tracepoint(22, 0);
+        assert_eq!(HITS.load(Ordering::Acquire), 2);
+        assert_eq!(LAST_PREV.load(Ordering::Acquire), 22);
+        assert_eq!(LAST_NEXT.load(Ordering::Acquire), 0);
     }
 }
