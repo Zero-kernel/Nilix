@@ -785,7 +785,7 @@ fn fallback_pwrite_pinned(
 ) -> Result<usize, SyscallError> {
     // VFS handles implement pwrite_file. Other descriptor types are not
     // seekable: a numeric VFS callback could instead find a replacement file.
-    file.pwrite_file(offset, data)
+    file.pwrite_file_chunk(offset, data)
         .unwrap_or(Err(SyscallError::ESPIPE))
 }
 
@@ -794,14 +794,7 @@ fn fallback_fsync_pinned(
     file: &crate::process::FileDescriptor,
     rwf_flags: u32,
 ) -> Result<(), SyscallError> {
-    if rwf_flags & (RWF_DSYNC | RWF_SYNC) == 0 {
-        return Ok(());
-    }
-    let data_only = (rwf_flags & RWF_SYNC) == 0;
-    match file.fsync_file_mode(data_only) {
-        Ok(()) | Err(SyscallError::EINVAL | SyscallError::EOPNOTSUPP) => Ok(()),
-        Err(err) => Err(err),
-    }
+    file.sync_write_barrier(rwf_flags)
 }
 
 pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> SyscallResult {
@@ -969,8 +962,9 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
                 .ok_or(SyscallError::EFAULT)? as *const u8;
             if let Err(e) = copy_from_user(&mut tmp.as_mut_slice()[..chunk], src) {
                 if total_written > 0 {
-                    if let PositionedFd::Direct(direct) = &target {
-                        direct.sync_barrier(0)?;
+                    match &target {
+                        PositionedFd::Direct(direct) => direct.sync_barrier(0)?,
+                        PositionedFd::Fallback(file) => fallback_fsync_pinned(file, 0)?,
                     }
                     crate::bdi_flush::balance_dirty_pages();
                     return Ok(total_written);
@@ -1002,8 +996,9 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
                 }
                 Err(e) => {
                     if total_written > 0 {
-                        if let PositionedFd::Direct(direct) = &target {
-                            direct.sync_barrier(0)?;
+                        match &target {
+                            PositionedFd::Direct(direct) => direct.sync_barrier(0)?,
+                            PositionedFd::Fallback(file) => fallback_fsync_pinned(file, 0)?,
                         }
                         crate::bdi_flush::balance_dirty_pages();
                         return Ok(total_written);
@@ -1013,8 +1008,9 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
             }
         }
         if total_written > 0 {
-            if let PositionedFd::Direct(direct) = &target {
-                direct.sync_barrier(0)?;
+            match &target {
+                PositionedFd::Direct(direct) => direct.sync_barrier(0)?,
+                PositionedFd::Fallback(file) => fallback_fsync_pinned(file, 0)?,
             }
             crate::bdi_flush::balance_dirty_pages();
         }
@@ -1027,7 +1023,11 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
     let res = match target {
         PositionedFd::Direct(direct) => direct.pwrite(offset as u64, tmp.as_slice()),
         PositionedFd::Fallback(ref file) => {
-            fallback_pwrite_pinned(file, tmp.as_slice(), offset as u64)
+            let n = fallback_pwrite_pinned(file, tmp.as_slice(), offset as u64)?;
+            if n > 0 {
+                fallback_fsync_pinned(file, 0)?;
+            }
+            Ok(n)
         }
     };
     if matches!(res, Ok(n) if n > 0) {
@@ -1889,9 +1889,9 @@ fn write_pinned_buffers(
                     return Err(SyscallError::EISDIR);
                 }
                 let result = if large_fifo {
-                    file.write_file_nonatomic(data)
+                    file.write_file_nonatomic_chunk(data)
                 } else {
-                    file.write_file(data)
+                    file.write_file_chunk(data)
                 };
                 let n = result.ok_or(SyscallError::EBADF)??;
                 (n, atomic_limit == 0)
@@ -6309,11 +6309,12 @@ pub(super) fn sys_copy_file_range(
         let mut write_err: Option<SyscallError> = None;
         while written_chunk < n {
             let w_res = match user_off_out {
-                Some(off) => out_direct.pwrite(
+                Some(off) => out_direct.pwrite_flags(
                     off.saturating_add(written_chunk as u64),
                     &buf[written_chunk..n],
+                    0,
                 ),
-                None => out_direct.write(&buf[written_chunk..n]),
+                None => out_direct.write_flags(&buf[written_chunk..n], 0),
             };
             match w_res {
                 Ok(0) => {
@@ -6356,6 +6357,9 @@ pub(super) fn sys_copy_file_range(
     }
     if let Some(off) = user_off_out {
         write_user_offset(off_out_ptr, off)?;
+    }
+    if total > 0 {
+        out_direct.sync_barrier(0)?;
     }
     Ok(total)
 }

@@ -4073,17 +4073,17 @@ impl FileHandle {
 
     /// Write to current offset (or end if append mode)
     pub fn write(&self, data: &[u8]) -> Result<usize, FsError> {
-        self.write_with_atomicity_and_throttle(data, true, true)
+        self.write_with_atomicity_and_throttle(data, true, true, true)
     }
 
     pub fn write_nonatomic(&self, data: &[u8]) -> Result<usize, FsError> {
-        self.write_with_atomicity_and_throttle(data, false, true)
+        self.write_with_atomicity_and_throttle(data, false, true, true)
     }
 
     /// Internal kernel write path that preserves full `FileHandle` VFS
     /// semantics without entering cgroup `io.max` sleep.
     pub fn write_unthrottled(&self, data: &[u8]) -> Result<usize, FsError> {
-        self.write_with_atomicity_and_throttle(data, true, false)
+        self.write_with_atomicity_and_throttle(data, true, false, true)
     }
 
     /// Atomically verify `eof % align == 0` and append `data` under the
@@ -4139,6 +4139,7 @@ impl FileHandle {
         data: &[u8],
         atomic_small: bool,
         throttle: bool,
+        run_sync_barrier: bool,
     ) -> Result<usize, FsError> {
         let flags = self.flags();
         if !flags.is_writable() {
@@ -4211,6 +4212,9 @@ impl FileHandle {
                     kernel_core::fs_notify::IN_MODIFY,
                 );
             }
+            if run_sync_barrier && sync && n > 0 {
+                finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
+            }
             return Ok(n);
         }
 
@@ -4278,7 +4282,7 @@ impl FileHandle {
                     kernel_core::fs_notify::IN_MODIFY,
                 );
             }
-            if sync && n > 0 {
+            if run_sync_barrier && sync && n > 0 {
                 finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
             }
             return Ok(n);
@@ -4317,7 +4321,7 @@ impl FileHandle {
                 kernel_core::fs_notify::IN_MODIFY,
             );
         }
-        if sync && n > 0 {
+        if run_sync_barrier && sync && n > 0 {
             finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
         }
         Ok(n)
@@ -4325,6 +4329,15 @@ impl FileHandle {
 
     /// Linux pwrite preserves the shared offset even when O_APPEND selects EOF.
     pub fn pwrite(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.pwrite_inner(offset, data, true)
+    }
+
+    fn pwrite_inner(
+        &self,
+        offset: u64,
+        data: &[u8],
+        run_sync_barrier: bool,
+    ) -> Result<usize, FsError> {
         let flags = self.flags();
         if !flags.is_writable() {
             return Err(FsError::BadFd);
@@ -4413,7 +4426,7 @@ impl FileHandle {
                     kernel_core::fs_notify::IN_MODIFY,
                 );
             }
-            if sync && n > 0 {
+            if run_sync_barrier && sync && n > 0 {
                 finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
             }
         }
@@ -5871,6 +5884,11 @@ impl FileOps for FileHandle {
         self.fsync_mode(data_only).map_err(SyscallError::from)
     }
 
+    fn sync_write_barrier(&self, rwf_flags: u32) -> Result<(), SyscallError> {
+        let cur_flags = self.flags();
+        finish_combined_sync_barrier(&self.inode, &self.offset, cur_flags, rwf_flags)
+    }
+
     fn pwrite_file(&self, offset: u64, data: &[u8]) -> Option<Result<usize, SyscallError>> {
         let status = self.offset.status().load(Ordering::Relaxed);
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
@@ -5881,6 +5899,22 @@ impl FileOps for FileHandle {
             return Some(Err(SyscallError::ESPIPE));
         }
         match self.pwrite(offset, data) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
+    }
+
+    fn pwrite_file_chunk(&self, offset: u64, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_writable() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.seekable {
+            return Some(Err(SyscallError::ESPIPE));
+        }
+        match self.pwrite_inner(offset, data, false) {
             Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
             Ok(count) => Some(Ok(count)),
             Err(err) => Some(Err(SyscallError::from(err))),
@@ -5908,8 +5942,24 @@ impl FileOps for FileHandle {
         }
     }
 
+    fn write_file_chunk(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        match self.write_with_atomicity_and_throttle(data, true, true, false) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
+    }
+
     fn write_file_nonatomic(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
         match self.write_nonatomic(data) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
+    }
+
+    fn write_file_nonatomic_chunk(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        match self.write_with_atomicity_and_throttle(data, false, true, false) {
             Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
             Ok(count) => Some(Ok(count)),
             Err(err) => Some(Err(SyscallError::from(err))),
