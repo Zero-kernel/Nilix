@@ -11371,6 +11371,27 @@ fn status_tracer_pid(identity: &ProcIdentity, tracer: Option<(usize, u64)>) -> u
     .unwrap_or(0)
 }
 
+struct TaskMemory {
+    vsize_bytes: Option<u64>,
+    vm_rss_kb: u64,
+}
+
+/// Sample the bound task once under PCB -> MmState. The virtual size uses
+/// mapping metadata only, with no page-table walks or per-thread summation.
+/// Even a detached task retains an MmLock, possibly with old image metadata.
+fn task_memory(task: &process::Process) -> TaskMemory {
+    let has_mm = task.memory_space != 0
+        && !task.is_kthread
+        && !matches!(task.state, ProcessState::Zombie | ProcessState::Terminated);
+    let mm = task.mm.lock();
+    TaskMemory {
+        vsize_bytes: has_mm.then(|| mm.proc_vsize_bytes()),
+        // Preserve the existing status estimate. These charges cannot supply
+        // the current resident page count for stat field 24.
+        vm_rss_kb: mm.elf_charged_bytes.saturating_add(mm.vm_charged_bytes) / 1024,
+    }
+}
+
 /// Generate /proc/[pid]/status content from the bound task.
 fn generate_status(
     identity: &ProcIdentity,
@@ -11395,7 +11416,7 @@ fn generate_status(
         cap_amb: u64,
         no_new_privs: u8,
         seccomp_mode: u8,
-        vm_rss_kb: u64,
+        memory: TaskMemory,
     }
 
     // GIDs follow the reader's user namespace independently of the proc
@@ -11431,10 +11452,7 @@ fn generate_status(
         } else {
             0
         };
-        let vm_rss_kb = {
-            let mm = process.mm.lock();
-            mm.elf_charged_bytes.saturating_add(mm.vm_charged_bytes) / 1024
-        };
+        let memory = task_memory(&process);
         let snap = StatusSnap {
             name: process::ProcessNameSnapshot::from_parts(&process.name, ""),
             tracer: process
@@ -11455,7 +11473,7 @@ fn generate_status(
             cap_amb: creds.cap_ambient,
             no_new_privs: u8::from(process.seccomp_state.no_new_privs),
             seccomp_mode,
-            vm_rss_kb,
+            memory,
         };
         drop(process);
 
@@ -11520,8 +11538,16 @@ fn generate_status(
             &mut output,
             "\nNStgid:{tgids}\n\
                  NSpid:{tids}\n\
-                 Threads:\t{}\n\
-                 VmRSS:\t{:8} kB\n\
+                 Threads:\t{}\n",
+            group.threads,
+        )
+        .map_err(|_| FsError::NoMem)?;
+        if let Some(bytes) = s.memory.vsize_bytes {
+            writeln!(&mut output, "VmSize:\t{:8} kB", bytes / 1024).map_err(|_| FsError::NoMem)?;
+        }
+        write!(
+            &mut output,
+            "VmRSS:\t{:8} kB\n\
                  CapInh:\t{:016x}\n\
                  CapPrm:\t{:016x}\n\
                  CapEff:\t{:016x}\n\
@@ -11529,8 +11555,7 @@ fn generate_status(
                  CapAmb:\t{:016x}\n\
                  NoNewPrivs:\t{}\n\
                  Seccomp:\t{}\n",
-            group.threads,
-            s.vm_rss_kb,
+            s.memory.vm_rss_kb,
             s.cap_inh,
             s.cap_prm,
             s.cap_eff,
@@ -11587,12 +11612,23 @@ fn generate_stat(
             process.priority,
             process.nice,
             process.created_at / MS_PER_USER_TICK,
+            task_memory(&process).vsize_bytes.unwrap_or(0),
             u32::from(process.last_cpu),
         )
     };
 
-    let (name, state_char, task_cpu_ms, cutime, cstime, priority, nice, starttime, processor) =
-        snapshot;
+    let (
+        name,
+        state_char,
+        task_cpu_ms,
+        cutime,
+        cstime,
+        priority,
+        nice,
+        starttime,
+        vsize_bytes,
+        processor,
+    ) = snapshot;
     // G8: the parent, process group and num_threads of a thread are
     // its group's.
     let group = task_group_fields(identity, bound)?;
@@ -11616,6 +11652,7 @@ fn generate_stat(
             nice,
             num_threads: group.threads,
             starttime,
+            vsize_bytes,
             processor,
         },
     )
@@ -11645,23 +11682,25 @@ struct StatLine<'a> {
     num_threads: usize,
     /// Process creation timestamp in ticks since boot (`USER_HZ = 100` Hz), field 22 (`starttime`).
     starttime: u64,
+    /// Virtual address-space size in bytes, field 23 (`vsize`).
+    vsize_bytes: u64,
     /// Last executed CPU number, field 39 (`processor`).
     processor: u32,
 }
 
-/// Fields 23..=38 of proc(5) (vsize .. exit_signal); untracked.
-const STAT_UNTRACKED_MID_FIELDS: usize = 16;
+/// Fields 24..=38 of proc(5) (rss .. exit_signal); untracked.
+const STAT_UNTRACKED_MID_FIELDS: usize = 15;
 /// Fields 40..=52 of proc(5) (rt_priority .. exit_code); untracked.
 const STAT_UNTRACKED_TAIL_FIELDS: usize = 13;
 
 /// Write one 52-field Linux stat line. Untracked fields are 0 (tpgid -1).
-/// Fields 1-22: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt
+/// Fields 1-23: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt
 /// cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads
-/// itrealvalue starttime. Field 39: processor.
+/// itrealvalue starttime vsize. Field 39: processor.
 fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Result {
     write!(
         out,
-        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} {} {} {} 0 {}",
+        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} {} {} {} 0 {} {}",
         line.pid,
         line.comm,
         line.state,
@@ -11676,6 +11715,7 @@ fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Resu
         line.nice,
         line.num_threads,
         line.starttime,
+        line.vsize_bytes,
     )?;
     for _ in 0..STAT_UNTRACKED_MID_FIELDS {
         out.write_str(" 0")?;
@@ -13133,6 +13173,7 @@ mod thread_listing_tests {
                 nice: -5,
                 num_threads: 3,
                 starttime: 42,
+                vsize_bytes: 17 * 4096,
                 processor: 3,
             },
         )
@@ -13156,6 +13197,8 @@ mod thread_listing_tests {
         assert_eq!(fields[19], "3", "field 20: num_threads");
         assert_eq!(fields[20], "0", "field 21: itrealvalue");
         assert_eq!(fields[21], "42", "field 22: starttime");
+        assert_eq!(fields[22], "69632", "field 23: vsize in bytes");
+        assert_eq!(fields[23], "0", "field 24: rss remains untracked");
         assert_eq!(fields[38], "3", "field 39: processor");
     }
 
@@ -13502,6 +13545,101 @@ mod thread_listing_tests {
         let stale = read_all(&status);
         assert!(stale.contains("\nTracerPid:\t0\n"), "{stale}");
         assert!(stale.contains("\nFDSize:\t640\n"), "{stale}");
+    }
+
+    #[test]
+    fn procfs_virtual_size_uses_one_live_mm_for_pid_and_task() {
+        use kernel_core::syscall::MmapEntry;
+
+        let _serial = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fixture = listing_tasks();
+        let [leader, worker, second, _] = &fixture.tasks;
+        let pid = leader.lock().pid;
+        let tid = worker.lock().pid;
+        let shared_mm = Arc::clone(&leader.lock().mm);
+        for member in [leader, worker, second] {
+            let mut task = member.lock();
+            task.mm = Arc::clone(&shared_mm);
+            task.memory_space = 0x1000;
+            task.created_at = 420;
+            task.last_cpu = 3;
+        }
+        {
+            // Four ELF pages (two unfaulted), three heap pages after rounding,
+            // three committed stack pages, vvar/vDSO, plus a sparse >4 GiB VMA.
+            let mut mm = shared_mm.lock();
+            mm.elf_segments = Some(Arc::new(alloc::vec![(0x400000, 0x404000)]));
+            mm.elf_unfaulted_pages = 2;
+            mm.elf_charged_bytes = 5 * 4096;
+            mm.brk_start = 0x404000;
+            mm.brk = 0x406123;
+            mm.stack_floor_committed = 0x7fff_0000_0000;
+            mm.stack_top = mm.stack_floor_committed + 3 * 4096;
+            mm.vvar_va = mm.stack_top + 4096;
+            mm.vdso_va = mm.vvar_va + 4096;
+            mm.mmap_regions
+                .try_insert(0x1000_0000, MmapEntry::prot_none((1usize << 32) + 5 * 4096))
+                .unwrap();
+        }
+
+        process::set_current_pid(Some(pid));
+
+        let fs = ProcFs::try_new().unwrap();
+        let dir = fs.lookup(&fs.root_inode(), &pid.to_string()).unwrap();
+        let tasks = fs.lookup(&dir, "task").unwrap();
+        let thread = fs.lookup(&tasks, &tid.to_string()).unwrap();
+        for entry in [&dir, &thread] {
+            let listed = names(entry);
+            for name in ["stat", "status"] {
+                assert!(listed.iter().any(|item| item == name));
+                let inode = fs.lookup(entry, name).unwrap();
+                assert_eq!(inode.stat().unwrap().mode.perm, 0o400);
+                let text = read_all(&inode);
+                let value = if name == "stat" {
+                    let fields: Vec<_> = text.split_whitespace().collect();
+                    assert_eq!(fields.len(), 52);
+                    assert_eq!(&fields[21..24], &["42", "4295036928", "0"]);
+                    assert_eq!(fields[38], "3");
+                    "4295036928"
+                } else {
+                    assert!(text.contains("VmSize:\t 4194372 kB\n"), "{text}");
+                    "4194372"
+                };
+                let offset = text.find(value).unwrap() as u64;
+                let mut buf = [0u8; 4];
+                assert_eq!(inode.read_at(offset + 1, &mut buf), Ok(4));
+                assert_eq!(&buf, &value.as_bytes()[1..5]);
+                assert_eq!(inode.read_at(text.len() as u64, &mut buf), Ok(0));
+            }
+        }
+
+        let stat = fs.lookup(&dir, "stat").unwrap();
+        let status = fs.lookup(&dir, "status").unwrap();
+        // Demand faults change resident charges but leave virtual spans intact.
+        {
+            let mut mm = shared_mm.lock();
+            mm.elf_unfaulted_pages -= 1;
+            mm.elf_charged_bytes += 4096;
+        }
+        assert_eq!(
+            read_all(&stat).split_whitespace().nth(22),
+            Some("4295036928")
+        );
+        shared_mm.lock().mmap_regions.remove(&0x1000_0000);
+        assert_eq!(read_all(&stat).split_whitespace().nth(22), Some("49152"));
+        assert!(read_all(&status).contains("VmSize:\t      48 kB\n"));
+
+        // A detached task can still hold the same metadata as a live sibling.
+        leader.lock().memory_space = 0;
+        assert_eq!(read_all(&stat).split_whitespace().nth(22), Some("0"));
+        assert!(!read_all(&status).contains("VmSize:"));
+        assert!(read_all(&fs.lookup(&thread, "status").unwrap()).contains("VmSize:\t      48 kB\n"));
+
+        leader.lock().state = ProcessState::Terminated;
+        for inode in [stat, status] {
+            assert_eq!(inode.read_at(0, &mut [0; 1]), Err(FsError::PermDenied));
+        }
     }
 
     #[test]
