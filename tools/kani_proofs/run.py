@@ -659,9 +659,11 @@ def validate_contract(contract, check_mutation_sources=True):
 def _subprocess_env(extra_env=None):
     """Build deterministic subprocess environment shared across version, lockfile, and kani calls."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("KANI_MUTATION_")}
-    env.update(extra_env or {})
+    # Always enforce the stable toolchain and disable Cargo ANSI colors so an
+    # inherited nightly/color environment cannot alter Kani or metadata behavior.
+    env["RUSTUP_TOOLCHAIN"] = "stable"
     env["CARGO_TERM_COLOR"] = "never"
-    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
+    env.update(extra_env or {})
     return env
 
 
@@ -703,8 +705,6 @@ def kani(wanted, args, target, extra_env=None, exact=False):
     # Follow constants through heap objects of up to this many bytes. With the
     # default of 64, a table loses its known shape and proofs explode in size.
     command += ["--cbmc-args", "--max-field-sensitivity-array-size", "1024"]
-    # The kernel toolchain file must not override the one Kani brings.
-    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     done = subprocess.run(
         command, cwd=HERE, env=env, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1114,22 +1114,29 @@ def _extract_proof_rules(source):
     """Extract proof functions and proof-bearing submodules from a proofs.rs file."""
     cleaned = _strip_rust_comments_and_strings(source)
 
-    # Locate macro_rules! definitions (any Rust delimiter, optional whitespace around !) and classify proof macros.
-    proof_macros = {}
+    # First locate all `macro_rules!` definitions with their spans (needed to ignore items inside macro bodies).
+    raw_macros = []
     macro_spans = []
     for match in re.finditer(r"\bmacro_rules\s*!\s*(\w+)\s*([(\[{])", cleaned):
         body, end_pos = _scan_delimited(cleaned, match.end() - 1)
         if body is None:
             continue
         macro_spans.append((match.start(), end_pos))
-        if re.search(KANI_PROOF_ATTR_RE, body):
-            proof_macros[match.group(1)] = _classify_proof_macro(body)
+        is_proof = bool(re.search(KANI_PROOF_ATTR_RE, body))
+        info = _classify_proof_macro(body) if is_proof else None
+        raw_macros.append((match.start(), end_pos, match.group(1), is_proof, info))
 
     def _in_span(pos, spans):
         return any(s <= pos < e for s, e in spans)
 
-    split = set(re.findall(r"\bprove_for_\w+\s*!\s*[(\[{]\s*(\w+)", cleaned))
+    # Locate top-level `mod` blocks (excluding those inside macro_rules! bodies).
     mod_spans = []
+    proof_macro_names = {name for _, _, name, is_proof, _ in raw_macros if is_proof}
+    split = set()
+    plain = set()
+    if re.search(r"#\s*\[\s*macro_use\s*\](?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?mod\b", cleaned):
+        plain.add("<unsupported_macro_invocation:macro_use>")
+
     for match in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{", cleaned):
         if _in_span(match.start(), macro_spans):
             continue
@@ -1139,11 +1146,19 @@ def _extract_proof_rules(source):
         if (
             re.search(KANI_PROOF_ATTR_RE, body)
             or re.search(r"\bprove_\w+\s*!", body)
-            or any(re.search(rf"\b{re.escape(macro)}\s*!", body) for macro in proof_macros)
+            or any(re.search(rf"\b{re.escape(macro)}\s*!", body) for macro in proof_macro_names)
         ):
             split.add(name)
 
-    plain = set()
+    # Track top-level macro definitions in lexical declaration order so redefinition/shadowing
+    # resolves each top-level invocation against its latest preceding top-level definition,
+    # and nested-module definitions never overwrite top-level bindings.
+    top_macro_defs = {}
+    for start, _end, name, is_proof, info in raw_macros:
+        if _in_span(start, mod_spans):
+            continue
+        top_macro_defs.setdefault(name, []).append((start, is_proof, info))
+
     for match in re.finditer(
         rf"{KANI_PROOF_ATTR_RE}(?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
         cleaned,
@@ -1151,10 +1166,19 @@ def _extract_proof_rules(source):
         if not _in_span(match.start(), macro_spans) and not _in_span(match.start(), mod_spans):
             plain.add(match.group(1))
 
-    # Top-level invocations of proof macros across all Rust delimiters: (), {}, [].
-    for macro, info in proof_macros.items():
+    # Top-level invocations of macros defined at top level across all Rust delimiters: (), {}, [].
+    for macro, defs in top_macro_defs.items():
+        if not any(is_proof for _, is_proof, _ in defs):
+            continue
         for match in re.finditer(rf"\b{re.escape(macro)}\s*!\s*([(\[{{])", cleaned):
             if _in_span(match.start(), macro_spans) or _in_span(match.start(), mod_spans):
+                continue
+            preceding = [entry for entry in defs if entry[0] < match.start()]
+            if not preceding:
+                plain.add(f"<unsupported_macro_invocation:{macro}>")
+                continue
+            _, is_proof, info = preceding[-1]
+            if not is_proof:
                 continue
             arg_text, _ = _scan_delimited(cleaned, match.end() - 1)
             if arg_text is None or info["ambiguous"]:
@@ -1179,6 +1203,13 @@ def _extract_proof_rules(source):
                         plain.add(candidate)
                     else:
                         plain.add(f"<unsupported_macro_invocation:{macro}>")
+
+    # Preserve discovery of imported/external `prove_for_*!` invocations if not locally defined.
+    for match in re.finditer(r"\b(prove_for_\w+)\s*!\s*[(\[{]\s*(\w+)", cleaned):
+        if _in_span(match.start(), macro_spans) or _in_span(match.start(), mod_spans):
+            continue
+        if match.group(1) not in top_macro_defs:
+            split.add(match.group(2))
 
     return plain | split
 
@@ -1441,7 +1472,7 @@ def _check_output_safety(output_path):
             if resolved_out == path.resolve():
                 return False, f"refusing to overwrite proof evidence input: {output_path}"
         return True, None
-    except (OSError, ValueError) as err:
+    except (OSError, ValueError, RuntimeError) as err:
         return False, f"could not verify output destination safety for {output_path}: {err}"
 
 

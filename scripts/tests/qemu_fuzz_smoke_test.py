@@ -194,12 +194,25 @@ class GuestEvidenceTests(unittest.TestCase):
             bin_path.write_bytes(orig_bin)
 
     def test_semantic_receipt_must_match_authenticated_run(self):
-        path = self.root / "nilix-syz-v2-0/authenticated-returns.json"
-        receipt = json.loads(path.read_text())
-        receipt["run"] = "d" * 32
-        path.write_text(json.dumps(receipt))
-        with self.assertRaises(RuntimeError):
-            check_guest_evidence(self.root, self.output)
+        # Keep receipt and binary mutually consistent while serial differs so the
+        # serial-to-receipt identity check is exercised directly (not masked by binary check).
+        run = self.root / "nilix-syz-v2-0"
+        orig_receipt = (run / "authenticated-returns.json").read_text()
+        orig_bin = (run / "syz-result.host.bin").read_bytes()
+        try:
+            receipt = json.loads(orig_receipt)
+            receipt["run"] = "d" * 32
+            (run / "authenticated-returns.json").write_text(json.dumps(receipt))
+            (run / "syz-result.host.bin").write_bytes(
+                _build_result_bin(
+                    receipt["sequence"], "d" * 32, receipt["program"], receipt["returns"], 1, "c" * 64
+                )
+            )
+            with self.assertRaisesRegex(RuntimeError, "semantic receipt identity mismatch"):
+                check_guest_evidence(self.root, self.output)
+        finally:
+            (run / "authenticated-returns.json").write_text(orig_receipt)
+            (run / "syz-result.host.bin").write_bytes(orig_bin)
 
     def test_complete_fixture(self):
         check_guest_evidence(self.root, self.output)
@@ -270,31 +283,51 @@ class GuestEvidenceTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid, 0)
 
-        # External SIGTERM to the gate must clean up its separate-session adapter before exiting.
-        child_pid_file = self.root / "sigterm-child.pid"
-        child_code = (
-            "import os, time\n"
-            f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid()))\n"
-            "time.sleep(30)\n"
-        )
-        gate_script = (
-            "import pathlib, sys\n"
-            f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
-            "from scripts.gates.qemu.qemu_fuzz_smoke import run_adapter\n"
-            f"child_cmd = [sys.executable, '-c', {child_code!r}]\n"
-            f"run_adapter(child_cmd, pathlib.Path({str(self.root)!r}), None, pathlib.Path({str(self.root / 'sigterm.log')!r}), timeout_seconds=30, grace_seconds=0.3)\n"
-        )
-        gate_proc = subprocess.Popen([sys.executable, "-c", gate_script])
-        deadline = time.monotonic() + 5.0
-        while not child_pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertTrue(child_pid_file.exists(), "adapter child did not start in time")
-        adapter_pid = int(child_pid_file.read_text())
-        gate_proc.send_signal(signal.SIGTERM)
-        rc = gate_proc.wait(timeout=5)
-        self.assertNotEqual(rc, 0)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(adapter_pid, 0)
+        # External SIGTERM (including repeated SIGTERM during cleanup, and SIGTERM during
+        # timeout cleanup) must terminate and reap the SIGTERM-ignoring adapter before exit.
+        for mode, gate_timeout, send_twice in (
+            ("single_sigterm", 30, False),
+            ("repeated_sigterm_during_cleanup", 30, True),
+            ("sigterm_during_timeout_cleanup", 0.3, False),
+        ):
+            with self.subTest(mode=mode):
+                child_pid_file = self.root / f"{mode}-child.pid"
+                child_code = (
+                    "import os, signal, time\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                    "time.sleep(30)\n"
+                )
+                gate_script = (
+                    "import pathlib, sys\n"
+                    f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+                    "from scripts.gates.qemu.qemu_fuzz_smoke import run_adapter\n"
+                    f"child_cmd = [sys.executable, '-c', {child_code!r}]\n"
+                    f"run_adapter(child_cmd, pathlib.Path({str(self.root)!r}), None, pathlib.Path({str(self.root / (mode + '.log'))!r}), timeout_seconds={gate_timeout!r}, grace_seconds=0.4)\n"
+                )
+                gate_proc = subprocess.Popen([sys.executable, "-c", gate_script])
+                deadline = time.monotonic() + 5.0
+                while not child_pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(child_pid_file.exists(), f"{mode}: adapter child did not start in time")
+                adapter_pid = int(child_pid_file.read_text())
+                if mode == "sigterm_during_timeout_cleanup":
+                    # Wait until timeout fires and enters the 0.4s grace window, then send SIGTERM.
+                    time.sleep(0.45)
+                    gate_proc.send_signal(signal.SIGTERM)
+                else:
+                    gate_proc.send_signal(signal.SIGTERM)
+                    if send_twice:
+                        time.sleep(0.1)
+                        gate_proc.send_signal(signal.SIGTERM)
+                began_wait = time.monotonic()
+                rc = gate_proc.wait(timeout=5)
+                elapsed = time.monotonic() - began_wait
+                self.assertNotEqual(rc, 0)
+                # Fast post-SIGKILL leader reaping must not stall for the full 5s kill window.
+                self.assertLess(elapsed, 3.0)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(adapter_pid, 0)
 
     def test_rejects_malformed_markers_impossible_counts_ordering_and_receipt_shapes(self):
         # Unknown/truncated adapter markers, malformed launch records, and out-of-order streams must fail.
@@ -351,9 +384,32 @@ class GuestEvidenceTests(unittest.TestCase):
                     for cap in (1, 2, 1, 2)
                 ]
             }
-            prog2.write_text(json.dumps(wrong_caps))
-            with self.assertRaisesRegex(RuntimeError, "retained syscall program mismatch"):
-                check_guest_evidence(self.root, self.output)
+            for bad_prog in (
+                wrong_caps,
+                {
+                    "syscalls": [
+                        {"number": 79, "args": [{"Output": {"capacity": True if cap == 1 else cap}}, {"Immediate": cap}]}
+                        for cap in (1, 4096, 1, 4096)
+                    ]
+                },
+                {
+                    "syscalls": [
+                        {"number": 79, "args": [{"Output": {"capacity": cap}}, {"Immediate": True if cap == 1 else cap}]}
+                        for cap in (1, 4096, 1, 4096)
+                    ]
+                },
+                {
+                    "syscalls": [
+                        {"number": 79.0, "args": [{"Output": {"capacity": cap}}, {"Immediate": cap}]}
+                        for cap in (1, 4096, 1, 4096)
+                    ]
+                },
+            ):
+                prog2.write_text(json.dumps(bad_prog))
+                with self.subTest(bad_prog=str(bad_prog)[:80]), self.assertRaisesRegex(
+                    RuntimeError, "retained syscall program mismatch"
+                ):
+                    check_guest_evidence(self.root, self.output)
         finally:
             prog2.write_text(orig_prog2)
 

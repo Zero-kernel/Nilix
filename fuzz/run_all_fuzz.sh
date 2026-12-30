@@ -85,11 +85,14 @@ for target in "${TARGETS[@]}"; do
         echo "✗ ${target}: did not complete"
         MISSING_TARGETS=$((MISSING_TARGETS + 1))
     else
-        rc=$(cat "${RUN_DIR}/${target}.status" 2>/dev/null || true)
-        if [[ ! "${rc}" =~ ^[0-9]+$ ]]; then
-            echo "✗ ${target}: malformed status file (${rc:-empty})"
+        rc=""
+        if ! rc=$(cat "${RUN_DIR}/${target}.status"); then
+            echo "✗ ${target}: failed to read status file"
             FAILED_TARGETS=$((FAILED_TARGETS + 1))
-        elif [ "${rc}" -ne 0 ]; then
+        elif [[ ! "${rc}" =~ ^(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ ]]; then
+            echo "✗ ${target}: malformed exit status (${rc:-empty})"
+            FAILED_TARGETS=$((FAILED_TARGETS + 1))
+        elif [ "${rc}" != "0" ]; then
             echo "✗ ${target}: exited with status ${rc}"
             FAILED_TARGETS=$((FAILED_TARGETS + 1))
         fi

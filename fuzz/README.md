@@ -209,14 +209,19 @@ llvm-cov show \
 cargo +nightly fuzz cmin fuzz_syscall
 ```
 
-### Triage crashes
+### Triage crashes (from `fuzz/`)
 
 ```bash
-# Reproduce a crash
-cargo +nightly fuzz run fuzz_syscall fuzz/artifacts/fuzz_syscall/crash-<hash>
+cd fuzz
+
+# Reproduce a crash from a single-target run (default libFuzzer artifact path)
+cargo +nightly fuzz run fuzz_syscall artifacts/fuzz_syscall/crash-<hash>
+
+# Reproduce a crash from `./run_all_fuzz.sh` (invocation-scoped private crash path)
+cargo +nightly fuzz run fuzz_syscall artifacts/run-<timestamp>-<id>/crashes/fuzz_syscall/crash-<hash>
 
 # Get stack trace
-RUST_BACKTRACE=1 cargo +nightly fuzz run fuzz_syscall fuzz/artifacts/fuzz_syscall/crash-<hash>
+RUST_BACKTRACE=1 cargo +nightly fuzz run fuzz_syscall artifacts/fuzz_syscall/crash-<hash>
 ```
 
 ## Continuous Fuzzing

@@ -179,6 +179,19 @@ CANONICAL_UINT = r"(?:0|[1-9][0-9]*)"
 IDENTITY_RE = r"seq=[0-9a-f]{16} run=[0-9a-f]{32} program=[0-9a-f]{64}"
 
 
+def _strict_json_equal(left, right):
+    """Recursive JSON equality that rejects bool/int and float/int cross-type matches."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(_strict_json_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_strict_json_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def load_json_strict(text):
     """Parse JSON while rejecting duplicate keys at every object level."""
     def reject_duplicates(pairs):
@@ -428,7 +441,7 @@ def check_guest_evidence(artifact_root, output, reference=None):
         if not program_path.is_file():
             raise RuntimeError(f"missing retained syscall program artifact: {run}")
         submitted_program = load_json_strict(program_path.read_text())
-        if submitted_program != EXPECTED_PROGRAMS[name]:
+        if not _strict_json_equal(submitted_program, EXPECTED_PROGRAMS[name]):
             raise RuntimeError(
                 f"retained syscall program mismatch for {name}: {run}"
             )
@@ -472,7 +485,9 @@ def _terminate_process_group(proc, grace_seconds=5.0):
         except ProcessLookupError:
             pass
         kill_deadline = time.monotonic() + 5.0
-        while time.monotonic() < kill_deadline and _pgrp_alive(pgid):
+        while time.monotonic() < kill_deadline:
+            if proc.poll() is not None and not _pgrp_alive(pgid):
+                break
             time.sleep(0.05)
     try:
         proc.wait(timeout=5)
@@ -495,16 +510,22 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
         )
     prev_sigterm = None
     terminated_by_signal = False
+    in_critical = False
+    timed_out = False
+    proc = None
     if threading.current_thread() is threading.main_thread():
         def _on_sigterm(_signum, _frame):
             nonlocal terminated_by_signal
             terminated_by_signal = True
-            raise _AdapterTerminated()
+            # Never interrupt Popen construction or process-group teardown; defer until cleanup finishes.
+            if not in_critical:
+                raise _AdapterTerminated()
 
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
         with log_path.open("w") as log:
+            in_critical = True
             proc = subprocess.Popen(
                 command,
                 cwd=cwd,
@@ -513,17 +534,19 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-            try:
-                return proc.wait(timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
-                _terminate_process_group(proc, grace_seconds=grace_seconds)
-                raise RuntimeError(f"adapter timed out after {timeout_seconds}s")
-            except BaseException:
-                _terminate_process_group(proc, grace_seconds=grace_seconds)
-                raise
+            in_critical = False
+            if terminated_by_signal:
+                raise _AdapterTerminated()
+            return proc.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        timed_out = True
     except _AdapterTerminated:
         pass
     finally:
+        if proc is not None and (proc.poll() is None or _pgrp_alive(proc.pid)):
+            in_critical = True
+            _terminate_process_group(proc, grace_seconds=grace_seconds)
+            in_critical = False
         if prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
 
@@ -533,6 +556,8 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
         elif callable(prev_sigterm):
             prev_sigterm(signal.SIGTERM, None)
         raise SystemExit(128 + signal.SIGTERM)
+    if timed_out:
+        raise RuntimeError(f"adapter timed out after {timeout_seconds}s")
 
 
 def _positive_timeout(value):

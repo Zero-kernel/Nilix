@@ -115,6 +115,39 @@ class FuzzCoverageTests(unittest.TestCase):
                     with self.subTest(mode=mode, call=call), self.assertRaises(ValueError):
                         validate_contract(temp_root, self.contract)
 
+            # Whole-file bypasses: conditional #[cfg(test)] callback + active #[cfg(not(test))] callback,
+            # and local `mod stateful` shadowing real production oracle must both be rejected.
+            for whole_mode, fake_src in (
+                (
+                    "cfg_dual_callback",
+                    "#![no_main]\n"
+                    "use libfuzzer_sys::fuzz_target;\n"
+                    "#[cfg(test)]\n"
+                    "fuzz_target!(|data: &[u8]| {\n"
+                    "    nilix_fuzz::stateful::heap_owner_sequence(data);\n"
+                    "    nilix_fuzz::stateful::pipe_sequence(data.first().copied().unwrap_or(0), data);\n"
+                    "});\n"
+                    "#[cfg(not(test))]\n"
+                    "fuzz_target!(|data: &[u8]| nilix_fuzz::stateful::pipe_sequence(data.first().copied().unwrap_or(0), data));\n",
+                ),
+                (
+                    "local_mod_stateful_shadow",
+                    "#![no_main]\n"
+                    "use libfuzzer_sys::fuzz_target;\n"
+                    "mod stateful {\n"
+                    "    pub use nilix_fuzz::stateful::pipe_sequence;\n"
+                    "    pub fn heap_owner_sequence(_data: &[u8]) {}\n"
+                    "}\n"
+                    "fuzz_target!(|data: &[u8]| {\n"
+                    "    stateful::heap_owner_sequence(data);\n"
+                    "    stateful::pipe_sequence(data.first().copied().unwrap_or(0), data);\n"
+                    "});\n",
+                ),
+            ):
+                target_file.write_text(fake_src)
+                with self.subTest(mode=whole_mode), self.assertRaises(ValueError):
+                    validate_contract(temp_root, self.contract)
+
             # Swapping Cargo [[bin]] paths between production and model-only targets must be rejected.
             target_file.write_text(original)
             cargo_toml = temp_root / "fuzz/Cargo.toml"

@@ -417,9 +417,15 @@ class EvidenceControls(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "t"
-            with patch.dict(runner.os.environ, {"KANI_MUTATION_FILE": "stale"}, clear=False), patch.object(
-                runner.subprocess, "run", side_effect=fake_run
-            ):
+            with patch.dict(
+                runner.os.environ,
+                {
+                    "KANI_MUTATION_FILE": "stale",
+                    "CARGO_TERM_COLOR": "always",
+                    "RUSTUP_TOOLCHAIN": "nightly-2025-12-08",
+                },
+                clear=False,
+            ), patch.object(runner.subprocess, "run", side_effect=fake_run):
                 code, _ = runner.kani(["cap::rule"], args, target, exact=True)
             self.assertEqual(code, 0)
             self.assertNotIn("--locked", captured["cmd"])
@@ -429,6 +435,7 @@ class EvidenceControls(unittest.TestCase):
             self.assertIn("cap::proofs::rule", captured["cmd"])
             self.assertNotIn("KANI_MUTATION_FILE", captured["env"])
             self.assertEqual(captured["env"].get("CARGO_TERM_COLOR"), "never")
+            self.assertEqual(captured["env"].get("RUSTUP_TOOLCHAIN"), "stable")
             self.assertEqual((target / "output.log").read_text(), "ok\n")
 
         # Real Cargo lockfile validation on a temporary crate without Cargo.lock must fail
@@ -1051,6 +1058,14 @@ class EvidenceControls(unittest.TestCase):
                 "emit_mixed_proof_mod!(declared_rule, mixed_extra);\n"
                 "macro_rules! emit_rep { ($($name:ident),+) => { $(#[kani::proof] fn $name() {})+ } }\n"
                 "emit_rep!(rep_a, rep_b);\n"
+                "macro_rules! emit_shadow { ($first:ident, $second:ident) => { #[kani::proof] fn $first() {} } }\n"
+                "emit_shadow!(shadow_first_rule, declared_rule);\n"
+                "mod inner_shadow {\n"
+                "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { fn nope() {} } }\n"
+                "}\n"
+                "emit_shadow!(shadow_still_first_rule, declared_rule);\n"
+                "macro_rules! emit_shadow { ($first:ident, $second:ident) => { #[kani::proof] fn $second() {} } }\n"
+                "emit_shadow!(unused_arg, shadow_second_rule);\n"
                 "#[kani::proof]\n"
                 "fn declared_rule() {}\n"
                 "mod split_rule {\n"
@@ -1081,6 +1096,9 @@ class EvidenceControls(unittest.TestCase):
                     "cap::macro_helper_mod_proof",
                     "cap::<unsupported_macro_invocation:emit_mixed_proof_mod>",
                     "cap::<unsupported_macro_invocation:emit_rep>",
+                    "cap::shadow_first_rule",
+                    "cap::shadow_still_first_rule",
+                    "cap::shadow_second_rule",
                     "newmod::hidden_rule",
                 },
             )
@@ -1114,11 +1132,14 @@ class EvidenceControls(unittest.TestCase):
             ver_env.update(env or {})
             return subprocess.CompletedProcess(cmd, 0, "Kani Rust Verifier 0.68.0 (cargo plugin)\n", "")
 
-        with patch.dict(runner.os.environ, {"CARGO_TERM_COLOR": "always"}, clear=False), patch.object(
-            runner.subprocess, "run", side_effect=capture_ver_run
-        ):
+        with patch.dict(
+            runner.os.environ,
+            {"CARGO_TERM_COLOR": "always", "RUSTUP_TOOLCHAIN": "nightly-2025-12-08"},
+            clear=False,
+        ), patch.object(runner.subprocess, "run", side_effect=capture_ver_run):
             runner._check_kani_version("0.68.0")
         self.assertEqual(ver_env.get("CARGO_TERM_COLOR"), "never")
+        self.assertEqual(ver_env.get("RUSTUP_TOOLCHAIN"), "stable")
         self.assertEqual(runner._parse_kani_version("kani 0.68.0"), "0.68.0")
         self.assertEqual(runner._parse_kani_version("Kani Rust Verifier 0.68.0-dev (cargo plugin)"), "0.68.0-dev")
         self.assertEqual(runner._parse_kani_version("Kani Rust Verifier 0.68.0.1 (cargo plugin)"), "0.68.0.1")
@@ -1188,7 +1209,11 @@ class EvidenceControls(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     runner.main(["--output", str(out_path), "--jobs", "0"])
                 self.assertEqual(ctx.exception.code, 2)
-            for discovery_exc in (ValueError("outside repo"), PermissionError("denied")):
+            for discovery_exc in (
+                ValueError("outside repo"),
+                PermissionError("denied"),
+                RuntimeError("Symlink loop from report.json"),
+            ):
                 out_path.write_text('{"status": "passed"}\n')
                 with patch.object(runner, "evidence_files", side_effect=discovery_exc):
                     for ev_err_args in (

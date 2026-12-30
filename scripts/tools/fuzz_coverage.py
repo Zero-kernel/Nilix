@@ -190,7 +190,13 @@ def _strip_leading_attrs(stmt):
 
 DIRECT_ORACLE_CALL_RE = re.compile(
     r"^(?:let\s+(?:mut\s+)?[A-Za-z_]\w*(?:\s*:\s*[^=]+)?\s*=\s*)?"
-    r"(?:(?:crate|nilix_fuzz)\s*::\s*)?stateful\s*::\s*([A-Za-z_]\w*)\s*\("
+    r"nilix_fuzz\s*::\s*stateful\s*::\s*([A-Za-z_]\w*)\s*\("
+)
+WHOLE_COMPONENT_FILE_RE = re.compile(
+    r"^\s*#\s*!\s*\[\s*no_main\s*\]\s*"
+    r"use\s+libfuzzer_sys\s*::\s*fuzz_target\s*;\s*"
+    r"fuzz_target\s*!\s*\(\s*\|\s*(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:[^|]*)?\|\s*\{",
+    re.S,
 )
 
 
@@ -262,27 +268,32 @@ def _validate_oracle_call_args(oracle_name, args_text, param_name):
 
 
 def _extract_direct_oracle_calls(code_text):
-    """Return the set of `stateful::<oracle>(...)` names invoked unconditionally at top level.
+    """Return the set of `nilix_fuzz::stateful::<oracle>(...)` names invoked unconditionally.
 
-    Enforces a strict callback structure for `production-component` targets:
-    every top-level statement inside `fuzz_target!(|<param>: ...| { ... })`
-    must be a direct, unconditional `stateful::<oracle>(...)` call passing the
-    fuzz input parameter in the expected argument position without control
-    flow, closures, attributes, or macros.
+    Enforces a strict whole-file grammar for `production-component` targets:
+    the entire file must contain only `#![no_main]`,
+    `use libfuzzer_sys::fuzz_target;`, and a single unconditional
+    `fuzz_target!(|<param>: ...| { ... });` whose body consists exclusively of
+    direct, unattributed `nilix_fuzz::stateful::<oracle>(...)` calls with the
+    expected per-oracle fuzz input arguments. Rejects conditional callbacks,
+    local `mod stateful` substitutions, alternate imports, and extra items.
     """
-    matches = list(
-        re.finditer(
-            r"\bfuzz_target!\s*\(\s*\|\s*(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:[^|]*)?\|\s*\{",
-            code_text,
+    head = WHOLE_COMPONENT_FILE_RE.match(code_text)
+    if not head:
+        raise ValueError(
+            "production-component target must match strict whole-file grammar "
+            "(#![no_main], use libfuzzer_sys::fuzz_target;, single unconditional fuzz_target!)"
         )
-    )
-    if len(matches) != 1:
-        raise ValueError("fuzz target must contain exactly one fuzz_target!(|param| { ... }) block")
-    param_name = matches[0].group(1)
-    end_brace = _scan_balanced(code_text, matches[0].end() - 1)
+    param_name = head.group(1)
+    end_brace = _scan_balanced(code_text, head.end() - 1)
     if end_brace is None:
         raise ValueError("unbalanced braces in fuzz_target! block")
-    body = code_text[matches[0].end():end_brace - 1]
+    trailing = code_text[end_brace:]
+    if not re.fullmatch(r"\s*\)\s*;\s*", trailing):
+        raise ValueError(
+            f"unexpected trailing items after fuzz_target! in production-component target: {trailing.strip()!r}"
+        )
+    body = code_text[head.end():end_brace - 1]
 
     called = set()
     for stmt in _split_top_level_statements(body):
