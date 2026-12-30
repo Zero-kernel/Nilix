@@ -353,6 +353,33 @@ static LAST_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
 /// for `CLOCK_REALTIME` / `gettimeofday` (seeded from CMOS RTC at boot).
 static WALL_CLOCK_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Ordinary clock reads and IRQ handlers use the lock-free offset alone.
+/// Timerfds also need the exact endpoints of the most recent clock step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WallClockSnapshot {
+    pub offset_ns: u64,
+    pub revision: u64,
+    /// Later of the wall times immediately before and after publication.
+    pub reached_ns: u64,
+}
+
+static WALL_CLOCK_STATE: Mutex<WallClockSnapshot> = Mutex::new(WallClockSnapshot {
+    offset_ns: 0,
+    revision: 0,
+    reached_ns: 0,
+});
+
+pub(crate) fn wall_clock_snapshot() -> WallClockSnapshot {
+    *WALL_CLOCK_STATE.lock()
+}
+
+/// Pair the arm's monotonic sample with its wall projection. A clock step
+/// must not split the observation and charge time to the wrong offset.
+pub(crate) fn sample_wall_clock() -> (u64, WallClockSnapshot) {
+    let wall = WALL_CLOCK_STATE.lock();
+    (monotonic_ns(), *wall)
+}
+
 /// Earliest armed process timer (ITIMER_REAL or POSIX timer) expiry in
 /// monotonic nanoseconds (`u64::MAX` when no timers are armed).
 static NEXT_TIMER_EXPIRY_NS: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -425,10 +452,7 @@ pub fn register_monotonic_ns_provider(provider: MonotonicNsProvider, resolution_
 /// from the boot-time CMOS RTC reading (UTC Unix epoch seconds).
 pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
     let epoch_ns = unix_secs.saturating_mul(1_000_000_000);
-    let mono = monotonic_ns();
-    let wall_off = epoch_ns.saturating_sub(mono);
-    WALL_CLOCK_OFFSET_NS.store(wall_off, Ordering::Release);
-    crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
+    let _ = publish_wall_clock(|mono| Ok(epoch_ns.saturating_sub(mono)));
 }
 
 /// Set the `CLOCK_REALTIME` wall-clock time to `target_ns` (nanoseconds
@@ -437,10 +461,33 @@ pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
 /// Rejects values strictly below current monotonic uptime (`Err(())`) so the
 /// unsigned `WALL_CLOCK_OFFSET_NS` never saturates to a wrong timestamp.
 pub fn set_wall_clock_ns(target_ns: u64) -> Result<(), ()> {
-    let mono = monotonic_ns();
-    let wall_off = target_ns.checked_sub(mono).ok_or(())?;
-    WALL_CLOCK_OFFSET_NS.store(wall_off, Ordering::Release);
-    crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
+    publish_wall_clock(|mono| target_ns.checked_sub(mono).ok_or(()))
+}
+
+fn publish_wall_clock(offset_at: impl FnOnce(u64) -> Result<u64, ()>) -> Result<(), ()> {
+    let step = {
+        let mut wall = WALL_CLOCK_STATE.lock();
+        // Sample the boundary while publications are serialized. Using the
+        // walk's later monotonic time with the old offset invents elapsed time.
+        let mono = monotonic_ns();
+        let wall_off = offset_at(mono)?;
+        let changed = wall_off != wall.offset_ns;
+        if changed {
+            *wall = WallClockSnapshot {
+                offset_ns: wall_off,
+                revision: wall.revision.wrapping_add(1),
+                reached_ns: mono.saturating_add(wall.offset_ns.max(wall_off)),
+            };
+            WALL_CLOCK_OFFSET_NS.store(wall_off, Ordering::Release);
+        }
+        crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
+        changed.then_some(*wall)
+    };
+    // Each walk carries its own boundary even if a newer publication wins
+    // the race. No timerfd lock or wake callback nests under the clock writer.
+    if let Some(step) = step {
+        crate::event_fd::timerfd_clock_was_set(step);
+    }
     Ok(())
 }
 
