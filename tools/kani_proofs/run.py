@@ -1157,8 +1157,18 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
         )
         transcriber = _mask_spans(raw_transcriber, t_stringify_spans)
 
-        # Reject any `$` inside `#[...]` attributes except literal `#[kani::unwind($var)]`
+        # Reject any `#` that is not a direct `#[...]` attribute (e.g. `# $([kani::$attr])?`)
+        # and any `$` inside `#[...]` attributes except literal `#[kani::unwind($var)]`
         # (blocks `#[kani::$attr]`, `#[$tool::proof]`, `#[cfg_attr(kani, kani::$attr)]`, etc.).
+        for hash_m in re.finditer(r"#", transcriber):
+            if not re.match(r"#\s*\[", transcriber[hash_m.start():]):
+                return {
+                    "literal": [],
+                    "generates_mod": False,
+                    "param_indices": [],
+                    "arity": None,
+                    "ambiguous": True,
+                }
         for attr_m in re.finditer(r"#\s*\[", transcriber):
             attr_inner, _ = _scan_delimited(transcriber, attr_m.end() - 1)
             if attr_inner is None:
@@ -1273,6 +1283,15 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
         }
 
     if self_macro_calls:
+        return {
+            "literal": [],
+            "generates_mod": False,
+            "param_indices": [],
+            "arity": None,
+            "ambiguous": True,
+        }
+
+    if not proof_mod_vars and any("$(" in m or "$(" in t for m, t in arms):
         return {
             "literal": [],
             "generates_mod": False,

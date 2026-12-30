@@ -347,6 +347,34 @@ class FuzzCoverageTests(unittest.TestCase):
                         + "    }\n});\n"
                         + orig_qemu[orig_qemu.index("fn fail_boot"):],
                     ),
+                    (
+                        "qemu_guarded_wildcard_before_arms",
+                        orig_qemu.replace(
+                            "match executor.execute(&program) {",
+                            "match executor.execute(&program) {\n        _ if !data.is_empty() => {}",
+                        ),
+                    ),
+                    (
+                        "qemu_crash_panic_in_unused_closure",
+                        orig_qemu.replace(
+                            'panic!("kernel/QEMU crash: {}", info.classification);',
+                            'let _ = || panic!("kernel/QEMU crash: {}", info.classification);',
+                        ),
+                    ),
+                    (
+                        "qemu_crash_panic_only_in_debug_assertions",
+                        orig_qemu.replace(
+                            'panic!("kernel/QEMU crash: {}", info.classification);',
+                            'if cfg!(debug_assertions) { panic!("kernel/QEMU crash: {}", info.classification); }',
+                        ),
+                    ),
+                    (
+                        "qemu_conditional_exit_2_fallback_exit_0",
+                        orig_qemu.replace(
+                            "unsafe { nix::libc::_exit(2) }",
+                            "if cfg!(debug_assertions) { unsafe { nix::libc::_exit(2) } } else { unsafe { nix::libc::_exit(0) } }",
+                        ),
+                    ),
                 ):
                     qemu_path.write_text(bad_qemu)
                     with self.subTest(mode=mode), self.assertRaises(ValueError):

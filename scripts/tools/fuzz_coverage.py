@@ -613,8 +613,13 @@ def _validate_guest_target(code_text, target_name):
     if fail_end is None or after_ft[fail_end:].strip():
         raise ValueError(f"{target_name} has unexpected trailing items after fail_boot")
     fail_body = _normalize_ws(after_ft[m_fail.end():fail_end - 1])
-    if "nix::libc::_exit(2)" not in fail_body:
-        raise ValueError(f"{target_name} fail_boot must terminate via nix::libc::_exit(2)")
+    if not re.fullmatch(
+        r"(?:eprintln!\([^;{}|]*\);)?unsafe\{nix::libc::_exit\(2\)\}",
+        fail_body,
+    ):
+        raise ValueError(
+            f"{target_name} fail_boot must unconditionally terminate via unsafe {{ nix::libc::_exit(2) }}, got {fail_body!r}"
+        )
 
     stmts = _split_top_level_statements(body)
     if len(stmts) != 3:
@@ -658,21 +663,20 @@ def _validate_guest_target(code_text, target_name):
     if match_end != len(stmts[2]):
         raise ValueError(f"{target_name} statement 2 has trailing tokens after match block")
     match_body = _normalize_ws(stmts[2][m_match.end():match_end - 1])
-    if re.search(r"(?:^|[,}])_=>", match_body):
-        raise ValueError(f"{target_name} match must handle every ExecutionResult variant explicitly without wildcard `_ =>`")
-    required_arm_patterns = (
-        r"Ok\(ExecutionResult::Success\([^)]*\)\)=>\{\}",
-        r"Ok\(ExecutionResult::Crash\([^)]*\)\)=>\{[^}]*panic!\([^}]*\}",
-        r"Ok\(ExecutionResult::BootFailure\([^)]*\)\)=>\{[^}]*fail_boot\([^}]*\}",
-        r"Ok\(ExecutionResult::Timeout\)=>fail_boot\([^)]*\),",
-        r"Ok\(ExecutionResult::Hang\)=>panic!\([^)]*\),",
-        r"Err\([^)]*\)=>panic!\([^)]*\),?",
+    # Enforce an exhaustive six-arm grammar with unconditional panic!/fail_boot actions
+    # (no extra arms, no match guards, no closures, no cfg!/if branches).
+    expected_match_re = re.compile(
+        r"Ok\(ExecutionResult::Success\([A-Za-z_]\w*\)\)=>\{\},?"
+        r"Ok\(ExecutionResult::Crash\(([A-Za-z_]\w*)\)\)=>\{(?:eprintln!\([^;{}|]*\);)?panic!\([^;{}|]*\);?\},?"
+        r"Ok\(ExecutionResult::BootFailure\(([A-Za-z_]\w*)\)\)=>\{(?:eprintln!\([^;{}|]*\);)?fail_boot\(&\2\.classification\);?\},?"
+        r"Ok\(ExecutionResult::Timeout\)=>fail_boot\([^;{}|]*\),?"
+        r"Ok\(ExecutionResult::Hang\)=>panic!\([^;{}|]*\),?"
+        r"Err\([A-Za-z_]\w*\)=>panic!\([^;{}|]*\),?"
     )
-    for arm_pat in required_arm_patterns:
-        if not re.search(arm_pat, match_body):
-            raise ValueError(
-                f"{target_name} match missing required non-discarding execution result arm matching {arm_pat!r}"
-            )
+    if not expected_match_re.fullmatch(match_body):
+        raise ValueError(
+            f"{target_name} match body must exhaustively fail on Crash/BootFailure/Timeout/Hang/Err without guards or extra arms: {match_body!r}"
+        )
 
 MANDATORY_TARGET_REGRESSIONS = {
     "fuzz_cgroup_ops": {"stateful::tests::cgroup_state_machine"},

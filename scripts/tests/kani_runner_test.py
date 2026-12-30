@@ -1394,6 +1394,12 @@ class EvidenceControls(unittest.TestCase):
                 "pair_imp!(first_tm);\n",
                 {"cap::<unsupported_macro_invocation:pair_imp>"},
             ),
+            (
+                "split_hash_repetition_attr",
+                "macro_rules! pair_rep_attr { ($($attr:ident)?) => { #[kani::proof] fn first_ra() {} # $([kani::$attr])? fn hidden_ra() {} }; }\n"
+                "pair_rep_attr!(proof);\n",
+                {"cap::<unsupported_macro_invocation:pair_rep_attr>"},
+            ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
         macro_b, _mod_b = runner._collect_bound_names("use crate::shared::{stringify};")
