@@ -1405,6 +1405,7 @@ pub fn register_syscall_callbacks() {
         vfs_fsync_callback,
         vfs_fdatasync_callback,
         vfs_sync_callback,
+        vfs_syncfs_callback,
         vfs_sync_file_range_callback,
     );
     kernel_core::syscall::register_vfs_shutdown_sync_callback(vfs_shutdown_sync_callback);
@@ -3935,20 +3936,14 @@ pub(crate) fn finish_fallocate_post_op(
     res
 }
 
-/// clone the descriptor's file handle so its filesystem owner stays
-/// pinned, then release the PCB lock before any device work. `not_a_file` is the
-/// errno for a descriptor that is not a VFS file.
-fn durability_handle(fd: i32, not_a_file: SyscallError) -> Result<FileHandle, SyscallError> {
+/// Pin the open description, including its mount lifetime, before releasing
+/// the process and fd-table locks. A valid non-VFS descriptor has no file owner.
+fn durability_handle(fd: i32) -> Result<Option<FileHandle>, SyscallError> {
     let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
     kernel_core::process::with_process_ref(pid, |process| {
         let proc = process.lock();
         let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
-        let file = handle
-            .as_any()
-            .downcast_ref::<FileHandle>()
-            .ok_or(not_a_file)?
-            .clone();
-        Ok(file)
+        Ok(handle.as_any().downcast_ref::<FileHandle>().cloned())
     })
     .ok_or(SyscallError::ESRCH)?
 }
@@ -3963,25 +3958,44 @@ fn durability_error(error: FsError) -> SyscallError {
 
 /// fsync(2): flush inode data + metadata and enforce a durability barrier.
 fn vfs_fsync_callback(fd: i32) -> Result<(), SyscallError> {
-    durability_handle(fd, SyscallError::EINVAL)?
+    durability_handle(fd)?
+        .ok_or(SyscallError::EINVAL)?
         .fsync_mode(false)
         .map_err(durability_error)
 }
 
 /// fdatasync(2): flush inode data + retrieval-critical metadata with a barrier.
 fn vfs_fdatasync_callback(fd: i32) -> Result<(), SyscallError> {
-    durability_handle(fd, SyscallError::EINVAL)?
+    durability_handle(fd)?
+        .ok_or(SyscallError::EINVAL)?
         .fsync_mode(true)
         .map_err(durability_error)
+}
+
+/// syncfs(2) follows the open description even after a rename, detach or
+/// namespace change. No mount lookup or per-inode fsync is needed.
+fn vfs_syncfs_callback(fd: i32) -> Result<(), SyscallError> {
+    use kernel_core::process::FileOps;
+
+    let Some(file) = durability_handle(fd)? else {
+        // Anonymous descriptors such as pipes have no persistent backing.
+        return Ok(());
+    };
+    if let Some(result) = file.try_fsync_fast() {
+        return result;
+    }
+    file.filesystem().sync().map_err(durability_error)
 }
 
 /// sync(2) over the caller's mount namespace. Every filesystem is
 /// attempted; unlike Linux, a failure is reported rather than discarded.
 fn vfs_sync_callback() -> Result<(), SyscallError> {
     let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
-    let filesystems = VFS
-        .visible_filesystems(context.mount_namespace())
-        .map_err(durability_error)?;
+    sync_visible_filesystems(&VFS, context.mount_namespace())
+}
+
+fn sync_visible_filesystems(vfs: &Vfs, ns: &Arc<MountNamespace>) -> Result<(), SyscallError> {
+    let filesystems = vfs.visible_filesystems(ns).map_err(durability_error)?;
     let mut failed = false;
     for filesystem in filesystems.iter() {
         if let Err(error) = filesystem.sync() {
@@ -4082,11 +4096,7 @@ fn vfs_sync_file_range_callback(
 ) -> Result<(), SyscallError> {
     // A valid pipe/socket descriptor still gets argument validation before
     // ESPIPE. Bad descriptors and O_PATH retain precedence over EINVAL.
-    let file = match durability_handle(fd, SyscallError::ESPIPE) {
-        Ok(file) => Some(file),
-        Err(SyscallError::ESPIPE) => None,
-        Err(error) => return Err(error),
-    };
+    let file = durability_handle(fd)?;
     if file.as_ref().is_some_and(|file| file.flags().is_path()) {
         return Err(SyscallError::EBADF);
     }
