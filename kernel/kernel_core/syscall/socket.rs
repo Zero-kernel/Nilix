@@ -9538,6 +9538,31 @@ pub(super) fn set_broadcast_opt(
     Ok(0)
 }
 
+/// Linux validates and reads the common SOL_SOCKET int before rejecting
+/// SO_SNDLOWAT. Check the signed size first, even for a null optval.
+#[inline]
+pub(super) fn reject_sndlowat_option(
+    optlen: u32,
+    read_i32: impl FnOnce() -> Result<i32, SyscallError>,
+) -> SyscallResult {
+    if (optlen as i32) < 4 {
+        return Err(SyscallError::EINVAL);
+    }
+    read_i32()?;
+    Err(SyscallError::ENOPROTOOPT)
+}
+
+/// Linux fixes the send low-water mark at one byte. Raw sockets need the
+/// same truncated native int as INET, including an empty optval at length 0.
+#[inline]
+pub(super) fn get_sndlowat_option(
+    user_len: usize,
+    write: impl FnOnce(&[u8]) -> SyscallResult,
+) -> SyscallResult {
+    let bytes = 1i32.to_ne_bytes();
+    write(&bytes[..user_len.min(bytes.len())])
+}
+
 /// Linux struct linger is two native-endian signed ints. Read exactly the
 /// struct (even for larger optlen) before publishing either field.
 pub(super) fn set_linger_option(
@@ -9587,6 +9612,7 @@ fn is_fast_setsockopt_option(level: i32, optname: i32) -> bool {
                 | SO_REUSEPORT
                 | SO_KEEPALIVE
                 | SO_LINGER
+                | SO_SNDLOWAT
                 | SO_ZEROCOPY
                 | SO_TIMESTAMP
                 | SO_TIMESTAMPNS
@@ -9724,6 +9750,7 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
             socket.set_reuseport(val != 0);
             0
         }),
+        (SOL_SOCKET, SO_SNDLOWAT) => reject_sndlowat_option(optlen, read_i32_opt),
         (SOL_SOCKET, SO_LINGER) => set_linger_option(socket.linger(), optlen, |bytes| {
             crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, bytes, optval)
                 .map_err(|_| SyscallError::EFAULT)
@@ -9880,7 +9907,7 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
 ///   `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_LINGER`
 /// - `IPPROTO_TCP`: `TCP_NODELAY` (TCP sockets only)
 /// - `IPPROTO_IP`: `IP_TTL` (1..=255, or -1 to reset to default 64)
-/// Returns `ENOPROTOOPT` for unsupported or read-only (`SO_TYPE`/`SO_ERROR`) options.
+/// Returns `ENOPROTOOPT` for unsupported or read-only (`SO_TYPE`/`SO_ERROR`/`SO_SNDLOWAT`) options.
 pub(super) fn sys_setsockopt(
     fd: i32,
     level: i32,
@@ -9982,6 +10009,7 @@ pub(super) fn sys_setsockopt(
             socket.set_reuseport(val != 0);
             Ok(0)
         }
+        (SOL_SOCKET, SO_SNDLOWAT) => reject_sndlowat_option(optlen, read_i32_opt),
         (SOL_SOCKET, SO_LINGER) => set_linger_option(socket.linger(), optlen, |bytes| {
             copy_from_user(bytes, optval)
         }),
@@ -10659,6 +10687,7 @@ fn is_fast_getsockopt_option(level: i32, optname: i32) -> bool {
                 | SO_REUSEPORT
                 | SO_KEEPALIVE
                 | SO_LINGER
+                | SO_SNDLOWAT
                 | SO_ZEROCOPY
                 | SO_TIMESTAMP
                 | SO_TIMESTAMPNS
@@ -10771,12 +10800,24 @@ pub(super) fn sys_getsockopt_fast_on_cpu(
         }
         Ok(0)
     };
+    dispatch_fast_inet_getsockopt(&socket, level, optname, provided_len, write_bytes)
+}
+
+#[inline]
+fn dispatch_fast_inet_getsockopt(
+    socket: &net::SocketState,
+    level: i32,
+    optname: i32,
+    provided_len: u32,
+    write_bytes: impl Fn(&[u8]) -> SyscallResult,
+) -> Option<SyscallResult> {
     let write_i32 = |v: i32| -> SyscallResult { write_bytes(&v.to_ne_bytes()) };
 
     let res = match (level, optname) {
         (SOL_SOCKET, SO_BROADCAST) => write_i32(i32::from(socket.broadcast())),
         (SOL_SOCKET, SO_REUSEADDR) => write_i32(i32::from(socket.reuseaddr())),
         (SOL_SOCKET, SO_REUSEPORT) => write_i32(i32::from(socket.reuseport())),
+        (SOL_SOCKET, SO_SNDLOWAT) => get_sndlowat_option(provided_len as usize, write_bytes),
         (SOL_SOCKET, SO_LINGER) => {
             get_linger_option(socket.linger(), provided_len as usize, write_bytes)
         }
@@ -10868,6 +10909,7 @@ where
         (SOL_SOCKET, SO_BROADCAST) => write_i32!(i32::from(socket.broadcast())),
         (SOL_SOCKET, SO_REUSEADDR) => write_i32!(i32::from(socket.reuseaddr())),
         (SOL_SOCKET, SO_REUSEPORT) => write_i32!(i32::from(socket.reuseport())),
+        (SOL_SOCKET, SO_SNDLOWAT) => get_sndlowat_option(provided_len as usize, write_bytes),
         (SOL_SOCKET, SO_LINGER) => {
             get_linger_option(socket.linger(), provided_len as usize, write_bytes)
         }
@@ -12338,6 +12380,204 @@ pub(super) fn encode_zerocopy_errqueue_cmsg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn so_sndlowat_read_only_int_contract() {
+        use SyscallError::{EFAULT, EINVAL, ENOPROTOOPT};
+
+        assert_eq!(SO_SNDLOWAT, 19);
+        assert!(is_fast_setsockopt_option(SOL_SOCKET, SO_SNDLOWAT));
+        assert!(is_fast_getsockopt_option(SOL_SOCKET, SO_SNDLOWAT));
+        assert!(!is_fast_setsockopt_option(IPPROTO_IPV6, SO_SNDLOWAT));
+        assert!(!is_fast_getsockopt_option(IPPROTO_IPV6, SO_SNDLOWAT));
+        for len in [0, 1, 3, i32::MIN as u32, u32::MAX] {
+            assert_eq!(reject_sndlowat_option(len, || unreachable!()), Err(EINVAL));
+        }
+        for len in [4, 8] {
+            for value in [0, 1, -1, i32::MAX] {
+                assert_eq!(reject_sndlowat_option(len, || Ok(value)), Err(ENOPROTOOPT));
+            }
+            assert_eq!(reject_sndlowat_option(len, || Err(EFAULT)), Err(EFAULT));
+        }
+        assert_eq!(validate_getsockopt_optlen(u32::MAX), Err(EINVAL));
+        assert_eq!(get_sndlowat_option(4, |_| Err(EFAULT)), Err(EFAULT));
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn so_sndlowat_inet_and_raw_descriptor_dispatch() {
+        use crate::process::{self, Process, ProcessNameSnapshot};
+        use SyscallError::{EBADF, EFAULT, EINVAL, ENOPROTOOPT};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let [pid] = process::reserve_test_pids();
+        let name = ProcessNameSnapshot::from_parts("so-sndlowat", "");
+        let proc = Process::try_new_pcb(pid, 0, name, 120).expect("test process");
+        struct RestorePid(ProcessId, Option<ProcessId>, ProcessArc);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                process::remove_process_for_test(self.0, &self.2);
+            }
+        }
+        process::insert_process_for_test(pid, proc.clone());
+        let _restore = RestorePid(pid, current_pid(), proc.clone());
+        process::set_current_pid(Some(pid));
+        proc.lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| {
+                c.cap_effective = 1u64 << process::CAP_NET_RAW;
+                c.cap_permitted = c.cap_effective;
+            });
+
+        let inet = |fd| match resolve_socket_meta_fd(fd, Some(&proc), false).unwrap() {
+            ResolvedSocketMeta::Inet { socket, .. } => socket,
+            ResolvedSocketMeta::Unix { .. } => unreachable!(),
+        };
+        let packet = |fd| {
+            let (cap, id, _) = try_packet_handle_from_fd(fd).unwrap().unwrap();
+            resolve_packet_socket(cap, id).unwrap().1
+        };
+        let set =
+            |fd, value, len| sys_setsockopt(fd, SOL_SOCKET, SO_SNDLOWAT, value, len, Some(&proc));
+        let get_null = |fd| {
+            sys_getsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_SNDLOWAT,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                Some(&proc),
+            )
+        };
+        assert_eq!(set(-1, core::ptr::null(), 0), Err(EBADF));
+        assert_eq!(get_null(-1), Err(EBADF));
+
+        // Hosted processes lack an active user CR3. Exercise real descriptors,
+        // substituting the writer only after option dispatch.
+        for (domain, ty, protocol) in [
+            (AF_INET, net::SocketType::SOCK_DGRAM, 0),
+            (AF_INET, net::SocketType::SOCK_STREAM, 0),
+            (AF_INET6, net::SocketType::SOCK_DGRAM, 0),
+            (AF_INET6, net::SocketType::SOCK_STREAM, 0),
+            (AF_INET, 3, net::packet_sock::IPPROTO_RAW as i32),
+        ] {
+            let fd = sys_socket(domain as i32, ty as i32, protocol).unwrap() as i32;
+            let alias = sys_dup(fd, Some(&proc)).unwrap() as i32;
+            if protocol != 0 {
+                packet(fd).set_broadcast(true);
+                packet(fd).linger.set(true, 37);
+            } else {
+                inet(fd).set_broadcast(true);
+                inet(fd).linger().set(true, 37);
+            }
+            let bytes = 0i32.to_ne_bytes();
+            for len in [0, 1, 3, u32::MAX] {
+                assert_eq!(set(fd, bytes.as_ptr(), len), Err(EINVAL));
+                assert_eq!(set(fd, core::ptr::null(), len), Err(EINVAL));
+            }
+            for len in [4, 8] {
+                assert_eq!(set(fd, core::ptr::null(), len), Err(EFAULT));
+            }
+            assert_eq!(get_null(fd), Err(EFAULT));
+            let original = proc.lock().remove_fd(fd);
+            drop(original);
+
+            for len in [0usize, 1, 2, 3, 4, 8] {
+                let check = |data: &[u8]| {
+                    assert_eq!(data, &1i32.to_ne_bytes()[..len.min(4)]);
+                    Ok(data.len())
+                };
+                let expected = Ok(len.min(4));
+                if protocol != 0 {
+                    assert_eq!(
+                        dispatch_packet_getsockopt(
+                            &packet(alias),
+                            SOL_SOCKET,
+                            SO_SNDLOWAT,
+                            len,
+                            len == 0,
+                            check
+                        ),
+                        expected
+                    );
+                } else {
+                    let socket = inet(alias);
+                    assert_eq!(
+                        dispatch_inet_getsockopt(
+                            &socket,
+                            SOL_SOCKET,
+                            SO_SNDLOWAT,
+                            len as u32,
+                            check
+                        ),
+                        expected
+                    );
+                    assert_eq!(
+                        dispatch_fast_inet_getsockopt(
+                            &socket,
+                            SOL_SOCKET,
+                            SO_SNDLOWAT,
+                            len as u32,
+                            check
+                        ),
+                        Some(expected)
+                    );
+                }
+            }
+            if protocol != 0 {
+                let socket = packet(alias);
+                assert!(socket.broadcast());
+                assert_eq!(socket.linger.get(), (true, 37));
+                assert_eq!(
+                    dispatch_packet_getsockopt(
+                        &socket,
+                        SOL_SOCKET,
+                        SO_SNDLOWAT,
+                        1,
+                        true,
+                        |_| unreachable!()
+                    ),
+                    Err(EFAULT)
+                );
+            } else {
+                let socket = inet(alias);
+                assert!(socket.broadcast());
+                assert_eq!(socket.linger().get(), (true, 37));
+                if domain == AF_INET6 {
+                    // IPV6_MULTICAST_LOOP is also option 19.
+                    socket.set_ipv6_multicast_loop(false);
+                    assert_eq!(
+                        dispatch_inet_getsockopt(&socket, IPPROTO_IPV6, SO_SNDLOWAT, 4, |data| {
+                            assert_eq!(data, &0i32.to_ne_bytes());
+                            Ok(0)
+                        }),
+                        Ok(0)
+                    );
+                }
+            }
+            let duplicate = proc.lock().remove_fd(alias);
+            drop(duplicate);
+        }
+
+        // AF_PACKET shares the raw dispatcher but remains outside this option.
+        let fd = sys_socket(AF_PACKET as i32, 3, 0).unwrap() as i32;
+        assert_eq!(set(fd, core::ptr::null(), 4), Err(ENOPROTOOPT));
+        assert_eq!(
+            dispatch_packet_getsockopt(
+                &packet(fd),
+                SOL_SOCKET,
+                SO_SNDLOWAT,
+                4,
+                true,
+                |_| unreachable!()
+            ),
+            Err(ENOPROTOOPT)
+        );
+        let desc = proc.lock().remove_fd(fd);
+        drop(desc);
+    }
 
     #[test]
     fn so_linger_signed_timeout_and_copy_contract() {

@@ -351,6 +351,7 @@ pub(super) const SO_DETACH_BPF: i32 = 27;
 pub(super) const SO_ATTACH_BPF: i32 = 50;
 pub(super) const SO_PASSCRED: i32 = 16;
 pub(super) const SO_PEERCRED: i32 = 17;
+pub(super) const SO_SNDLOWAT: i32 = 19;
 pub(super) const SO_RCVTIMEO: i32 = 20;
 pub(super) const SO_SNDTIMEO: i32 = 21;
 pub(super) const SO_BINDTODEVICE: i32 = 25;
