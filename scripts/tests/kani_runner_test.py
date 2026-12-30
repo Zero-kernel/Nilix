@@ -428,7 +428,7 @@ class EvidenceControls(unittest.TestCase):
                     "RUSTUP_TOOLCHAIN": "nightly-2025-12-08",
                 },
                 clear=False,
-            ), patch.object(runner.subprocess, "run", side_effect=fake_run):
+            ), patch.object(runner, "_run_command_with_process_group", side_effect=fake_run):
                 code, _ = runner.kani(["cap::rule"], args, target, exact=True)
             self.assertEqual(code, 0)
             self.assertNotIn("--locked", captured["cmd"])
@@ -450,7 +450,7 @@ class EvidenceControls(unittest.TestCase):
             explicit_args = argparse.Namespace(
                 jobs=2, timeout=120, subprocess_timeout=45, solver="minisat"
             )
-            with patch.object(runner.subprocess, "run", side_effect=fake_run):
+            with patch.object(runner, "_run_command_with_process_group", side_effect=fake_run):
                 runner.kani(["cap::rule"], explicit_args, target, exact=True)
             self.assertEqual(captured["timeout"], 45)
 
@@ -459,7 +459,9 @@ class EvidenceControls(unittest.TestCase):
                     timeout_exc = subprocess.TimeoutExpired(
                         ["cargo", "kani"], 45, output=raw_partial
                     )
-                    with patch.object(runner.subprocess, "run", side_effect=timeout_exc):
+                    with patch.object(
+                        runner, "_run_command_with_process_group", side_effect=timeout_exc
+                    ):
                         with self.assertRaises(runner.KaniSubprocessTimeoutError) as ctx:
                             runner.kani(["cap::rule"], explicit_args, target, exact=True)
                     self.assertEqual(ctx.exception.timeout, 45)
@@ -473,7 +475,9 @@ class EvidenceControls(unittest.TestCase):
                     self.assertEqual((target / "output.log").read_text(), expected_text)
 
             # Log write failure after completed subprocess preserves returncode & output.
-            with patch.object(runner.subprocess, "run", side_effect=fake_run), patch.object(
+            with patch.object(
+                runner, "_run_command_with_process_group", side_effect=fake_run
+            ), patch.object(
                 Path, "write_text", side_effect=OSError("disk full")
             ):
                 with self.assertRaises(runner.KaniLogWriteError) as log_ctx:
@@ -513,7 +517,9 @@ class EvidenceControls(unittest.TestCase):
                     "",
                 )
 
-            with patch.object(runner.subprocess, "run", side_effect=capture_prove_run):
+            with patch.object(
+                runner, "_run_command_with_process_group", side_effect=capture_prove_run
+            ):
                 ok_multi, _ = runner.prove(multi_contract, multi_args)
             self.assertTrue(ok_multi)
             # ceil(5 / 2) = 3 batches -> overhead + 3 * 100
@@ -532,8 +538,8 @@ class EvidenceControls(unittest.TestCase):
             )
             meta_log_err = {}
             with patch.object(
-                runner.subprocess,
-                "run",
+                runner,
+                "_run_command_with_process_group",
                 return_value=subprocess.CompletedProcess(["cargo", "kani"], 0, single_ok_out, ""),
             ), patch.object(Path, "write_text", side_effect=OSError("disk full")):
                 ok_log, res_log = runner.prove(single_contract, multi_args, meta_out=meta_log_err)
@@ -545,8 +551,8 @@ class EvidenceControls(unittest.TestCase):
 
             meta_timeout = {}
             with patch.object(
-                runner.subprocess,
-                "run",
+                runner,
+                "_run_command_with_process_group",
                 side_effect=subprocess.TimeoutExpired(["cargo", "kani"], 45, output=""),
             ):
                 ok_to, _ = runner.prove(single_contract, multi_args, meta_out=meta_timeout)
@@ -556,8 +562,8 @@ class EvidenceControls(unittest.TestCase):
 
             # check_cargo_lock converts subprocess.TimeoutExpired into RunnerError.
             with patch.object(
-                runner.subprocess,
-                "run",
+                runner,
+                "_run_command_with_process_group",
                 side_effect=subprocess.TimeoutExpired(["cargo", "metadata"], 60),
             ):
                 with self.assertRaises(runner.RunnerError) as lock_to_ctx:
@@ -566,9 +572,11 @@ class EvidenceControls(unittest.TestCase):
 
             # Real short-lived child + grandchild process-group timeout regression:
             # on timeout, runner.kani() must terminate the entire process group so the
-            # descendant never writes its completion marker, while preserving partial output.
+            # descendant never writes its completion marker, even if subprocess.run is wrapped,
+            # while preserving partial output (including truncated UTF-8 bytes).
             if runner.os.name == "posix":
                 import os
+                import signal
                 import sys
                 import time
 
@@ -596,7 +604,9 @@ class EvidenceControls(unittest.TestCase):
                     jobs=1, timeout=10, subprocess_timeout=1, solver="minisat"
                 )
                 old_path = os.environ.get("PATH", "")
-                with patch.dict(
+                with patch.object(
+                    subprocess, "run", wraps=subprocess.run
+                ), patch.dict(
                     runner.os.environ,
                     {"PATH": f"{fake_bin}{os.pathsep}{old_path}"},
                     clear=False,
@@ -610,6 +620,166 @@ class EvidenceControls(unittest.TestCase):
                 self.assertFalse(
                     marker.exists(),
                     "descendant process survived past subprocess timeout cleanup",
+                )
+
+                # Truncated UTF-8 output during subprocess timeout must NOT mask KaniSubprocessTimeoutError.
+                utf8_cargo = fake_bin / "cargo"
+                utf8_cargo.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, time\n"
+                    "os.write(1, b'OK\\n\\xe2')\n"
+                    "time.sleep(5)\n"
+                )
+                utf8_cargo.chmod(0o755)
+                utf8_target = Path(tmp) / "utf8_target"
+                with patch.dict(
+                    runner.os.environ,
+                    {"PATH": f"{fake_bin}{os.pathsep}{old_path}"},
+                    clear=False,
+                ):
+                    with self.assertRaises(runner.KaniSubprocessTimeoutError) as utf8_ctx:
+                        runner.kani(["cap::rule"], pg_args, utf8_target, exact=True)
+                self.assertEqual(utf8_ctx.exception.output, "OK\n\ufffd")
+                self.assertEqual((utf8_target / "output.log").read_text(), "OK\n\ufffd")
+
+                # Runner SIGTERM cancellation regression: SIGTERM sent to the runner's
+                # process group must terminate active isolated child/grandchild workers,
+                # write a failed JSON report, release locks, and exit 143.
+                term_ready = Path(tmp) / "term_ready.marker"
+                term_survived = Path(tmp) / "term_survived.marker"
+                term_report = Path(tmp) / "term_report.json"
+                term_target = Path(tmp) / "term_target"
+                term_cargo = fake_bin / "cargo"
+                term_worker = (
+                    "import pathlib, signal, time; "
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    f"pathlib.Path({str(term_ready)!r}).write_text('ready\\n'); "
+                    "time.sleep(1.5); "
+                    f"pathlib.Path({str(term_survived)!r}).write_text('survived\\n')"
+                )
+                term_cargo.write_text(
+                    f"#!{sys.executable}\n"
+                    "import subprocess, sys, time\n"
+                    "if '--version' in sys.argv:\n"
+                    "    print('Kani Rust Verifier 0.68.0 (cargo plugin)')\n"
+                    "    sys.exit(0)\n"
+                    "if 'metadata' in sys.argv:\n"
+                    "    print('{}')\n"
+                    "    sys.exit(0)\n"
+                    f"subprocess.Popen([sys.executable, '-c', {term_worker!r}])\n"
+                    "time.sleep(5)\n"
+                )
+                term_cargo.chmod(0o755)
+                term_env = dict(os.environ)
+                term_env["PATH"] = f"{fake_bin}{os.pathsep}{old_path}"
+                term_proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(runner.__file__),
+                        "--target-dir",
+                        str(term_target),
+                        "--output",
+                        str(term_report),
+                        "--rule",
+                        "cap",
+                    ],
+                    env=term_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                deadline = time.monotonic() + 5.0
+                while not term_ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(term_ready.exists(), "SIGTERM worker failed to start")
+                os.killpg(term_proc.pid, signal.SIGTERM)
+                term_proc.communicate(timeout=5.0)
+                self.assertEqual(term_proc.returncode, 128 + int(signal.SIGTERM))
+                self.assertTrue(term_report.exists())
+                self.assertEqual(json.loads(term_report.read_text())["status"], "failed")
+                time.sleep(1.7)
+                self.assertFalse(
+                    term_survived.exists(),
+                    "descendant worker survived SIGTERM cancellation",
+                )
+
+                # Runner SIGINT cancellation during mutation execution must immediately
+                # terminate worker subprocess groups instead of waiting for completion.
+                int_ready = Path(tmp) / "int_ready.marker"
+                int_survived = Path(tmp) / "int_survived.marker"
+                int_report = Path(tmp) / "int_report.json"
+                int_target = Path(tmp) / "int_target"
+                int_cargo = fake_bin / "cargo"
+                int_worker = (
+                    "import pathlib, signal, time; "
+                    "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    f"pathlib.Path({str(int_ready)!r}).write_text('ready\\n'); "
+                    "time.sleep(2.0); "
+                    f"pathlib.Path({str(int_survived)!r}).write_text('survived\\n')"
+                )
+                int_cargo.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, subprocess, sys, time\n"
+                    "if '--version' in sys.argv:\n"
+                    "    print('Kani Rust Verifier 0.68.0 (cargo plugin)')\n"
+                    "    sys.exit(0)\n"
+                    "if 'metadata' in sys.argv:\n"
+                    "    print('{}')\n"
+                    "    sys.exit(0)\n"
+                    "if 'KANI_MUTATION_FILE' not in os.environ:\n"
+                    "    harnesses = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == '--harness']\n"
+                    "    for h in harnesses:\n"
+                    "        print(f'Checking harness {h}...')\n"
+                    "        print(' ** 0 of 4 failed')\n"
+                    "        print(' ** 1 of 1 cover properties satisfied')\n"
+                    "        print('VERIFICATION:- SUCCESSFUL')\n"
+                    "        print('Verification Time: 0.1s')\n"
+                    "    print(f'Complete - {len(harnesses)} successfully verified harnesses, 0 failures, {len(harnesses)} total.')\n"
+                    "    sys.exit(0)\n"
+                    f"subprocess.Popen([sys.executable, '-c', {int_worker!r}])\n"
+                    "time.sleep(5)\n"
+                )
+                int_cargo.chmod(0o755)
+                int_proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(runner.__file__),
+                        "--mutations",
+                        "--jobs",
+                        "2",
+                        "--target-dir",
+                        str(int_target),
+                        "--output",
+                        str(int_report),
+                        "--rule",
+                        "ebpf",
+                    ],
+                    env=term_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                deadline = time.monotonic() + 5.0
+                while not int_ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(int_ready.exists(), "SIGINT mutation worker failed to start")
+                t_sig = time.monotonic()
+                os.killpg(int_proc.pid, signal.SIGINT)
+                int_proc.communicate(timeout=5.0)
+                elapsed_cancel = time.monotonic() - t_sig
+                self.assertEqual(int_proc.returncode, 128 + int(signal.SIGINT))
+                self.assertLess(
+                    elapsed_cancel,
+                    1.5,
+                    "SIGINT waited for mutation worker instead of cancelling immediately",
+                )
+                self.assertTrue(int_report.exists())
+                self.assertEqual(json.loads(int_report.read_text())["status"], "failed")
+                time.sleep(2.1)
+                self.assertFalse(
+                    int_survived.exists(),
+                    "mutation worker survived SIGINT cancellation",
                 )
 
         # Real Cargo lockfile validation on a temporary crate without Cargo.lock must fail
@@ -1504,7 +1674,7 @@ class EvidenceControls(unittest.TestCase):
             log_args = argparse.Namespace(**vars(args))
             log_args.target_dir = Path(tmp)
             with patch.object(
-                runner.subprocess, "run", side_effect=fake_subproc_for_log_err
+                runner, "_run_command_with_process_group", side_effect=fake_subproc_for_log_err
             ), patch.object(Path, "write_text", fail_mutation_log_write):
                 ok_log, log_payload = runner.mutate(contract, log_args)
         self.assertFalse(ok_log)
@@ -1538,7 +1708,9 @@ class EvidenceControls(unittest.TestCase):
                 to_args.target_dir = Path(tmp)
                 to_args.subprocess_timeout = 45
                 with patch.object(
-                    runner.subprocess, "run", side_effect=fake_subproc_for_mut_timeout
+                    runner,
+                    "_run_command_with_process_group",
+                    side_effect=fake_subproc_for_mut_timeout,
                 ):
                     ok_to, to_payload = runner.mutate(contract, to_args)
                 self.assertFalse(ok_to)
@@ -2256,6 +2428,17 @@ class EvidenceControls(unittest.TestCase):
                 "emit_kw_compact_extern!(crate);\n",
                 {"cap::<unsupported_macro_invocation:emit_kw_compact_extern>"},
             ),
+            (
+                "macro_generated_keyword_metavar_mod_is",
+                "macro_rules! emit_kw_mod_is {\n"
+                "    ($kw:ident) => {\n"
+                "        #[kani::proof] fn first_kw_mod_is() {}\n"
+                "        $kw is;\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_mod_is!(mod);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_mod_is>"},
+            ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
         macro_b, _mod_b = runner._collect_bound_names("use crate::shared::{stringify};")
@@ -2422,14 +2605,14 @@ class EvidenceControls(unittest.TestCase):
             runner.os.environ,
             {"CARGO_TERM_COLOR": "always", "RUSTUP_TOOLCHAIN": "nightly-2025-12-08"},
             clear=False,
-        ), patch.object(runner.subprocess, "run", side_effect=capture_ver_run):
+        ), patch.object(runner, "_run_command_with_process_group", side_effect=capture_ver_run):
             runner._check_kani_version("0.68.0")
         self.assertEqual(ver_env.get("CARGO_TERM_COLOR"), "never")
         self.assertEqual(ver_env.get("RUSTUP_TOOLCHAIN"), "stable")
         self.assertEqual(ver_timeout.get("value"), runner.SUBPROCESS_PROBE_TIMEOUT_SECONDS)
         with patch.object(
-            runner.subprocess,
-            "run",
+            runner,
+            "_run_command_with_process_group",
             side_effect=subprocess.TimeoutExpired(["cargo", "kani", "--version"], 60),
         ):
             with self.assertRaises(runner.RunnerError) as ver_to_ctx:
@@ -2592,7 +2775,7 @@ class EvidenceControls(unittest.TestCase):
             bad_ver = subprocess.CompletedProcess(
                 ["cargo", "kani", "--version"], 0, "Kani Rust Verifier 0.68.0-dev (cargo plugin)\n", ""
             )
-            with patch.object(runner.subprocess, "run", return_value=bad_ver):
+            with patch.object(runner, "_run_command_with_process_group", return_value=bad_ver):
                 rc = runner.main(["--target-dir", str(target_dir), "--output", str(out_path)])
             self.assertEqual(rc, 1)
             report = json.loads(out_path.read_text())
@@ -2630,7 +2813,7 @@ class EvidenceControls(unittest.TestCase):
             ), patch.object(
                 runner, "undeclared", return_value=set()
             ), patch.object(
-                runner.subprocess, "run", return_value=good_ver
+                runner, "_run_command_with_process_group", return_value=good_ver
             ), patch.object(
                 runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
             ):
@@ -2645,7 +2828,7 @@ class EvidenceControls(unittest.TestCase):
             ), patch.object(
                 runner, "compute_evidence_sha256", return_value={"a": "2", runner_key: runner_sha}
             ), patch.object(runner, "check_cargo_lock"), patch.object(
-                runner.subprocess, "run", return_value=good_ver
+                runner, "_run_command_with_process_group", return_value=good_ver
             ), patch.object(
                 runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
             ):
@@ -2662,7 +2845,7 @@ class EvidenceControls(unittest.TestCase):
             ), patch.object(
                 runner, "compute_evidence_sha256", return_value={"a": "1", runner_key: runner_sha}
             ), patch.object(runner, "check_cargo_lock"), patch.object(
-                runner.subprocess, "run", return_value=good_ver
+                runner, "_run_command_with_process_group", return_value=good_ver
             ), patch.object(
                 runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
             ), patch.object(
@@ -2684,7 +2867,7 @@ class EvidenceControls(unittest.TestCase):
                 runner, "compute_evidence_sha256", return_value={"a": "1", runner_key: runner_sha}
             ), patch.object(
                 runner, "check_cargo_lock"
-            ), patch.object(runner.subprocess, "run", return_value=good_ver), patch.object(
+            ), patch.object(runner, "_run_command_with_process_group", return_value=good_ver), patch.object(
                 runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
             ):
                 rc = runner.main(["--target-dir", str(target_dir), "--output", str(out_path)])
@@ -2816,7 +2999,7 @@ class EvidenceControls(unittest.TestCase):
             ), patch.object(
                 runner, "compute_evidence_sha256", return_value={"a": "1", runner_key: runner_sha}
             ), patch.object(runner, "check_cargo_lock"), patch.object(
-                runner.subprocess, "run", return_value=good_ver
+                runner, "_run_command_with_process_group", return_value=good_ver
             ), patch.object(
                 runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
             ):
@@ -2892,7 +3075,7 @@ class EvidenceControls(unittest.TestCase):
             ), patch.object(
                 runner, "compute_evidence_sha256", return_value={"a": "1", runner_key: runner_sha}
             ), patch.object(runner, "check_cargo_lock"), patch.object(
-                runner.subprocess, "run", return_value=good_ver
+                runner, "_run_command_with_process_group", return_value=good_ver
             ), patch.object(runner, "prove", side_effect=fake_prove_seq), patch.object(
                 runner, "_write_json_atomic", side_effect=recording_write
             ):
@@ -2935,7 +3118,7 @@ class EvidenceControls(unittest.TestCase):
             ), patch.object(
                 runner, "compute_evidence_sha256", return_value={"a": "1", runner_key: runner_sha}
             ), patch.object(runner, "check_cargo_lock"), patch.object(
-                runner.subprocess, "run", return_value=good_ver
+                runner, "_run_command_with_process_group", return_value=good_ver
             ), patch.object(
                 runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
             ), patch.object(

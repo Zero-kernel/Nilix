@@ -8,7 +8,7 @@
     run.py --watch              rerun when a proven source file changes
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 import hashlib
 import json
@@ -20,6 +20,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 try:
@@ -61,7 +62,6 @@ PUBLICATION_LOCK_FILENAME = ".kani-runner.publish.lock"
 SUBPROCESS_PROBE_TIMEOUT_SECONDS = 60
 DEFAULT_SUBPROCESS_OVERHEAD_SECONDS = 600
 _PROCESS_GROUP_DRAIN_GRACE_SECONDS = 5.0
-_STDLIB_SUBPROCESS_RUN = subprocess.run
 # Unified infrastructure / solver / tool error patterns applied to BOTH
 # `Failed Checks:` lines and standalone diagnostic lines in Kani terse output.
 INFRA_AND_DIAGNOSTIC_PATTERNS = (
@@ -127,6 +127,19 @@ class KaniSubprocessTimeoutError(RunnerError):
         self.timeout = timeout
         self.output = output
         self.log_error = log_error
+
+
+class RunnerInterruptedError(BaseException):
+    """Raised on SIGTERM so cleanup handlers kill active process groups and write failed reports."""
+
+    def __init__(self, signum):
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
+
+
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS = set()
+_CANCELLING = threading.Event()
 
 
 def evidence_files():
@@ -795,47 +808,70 @@ def _wait_process_group_gone(pgid, timeout_seconds=0.5):
         time.sleep(0.01)
 
 
-def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=False):
-    """Run command in its own POSIX process group so timeouts terminate all descendants before returning."""
-    if subprocess.run is not _STDLIB_SUBPROCESS_RUN:
-        if merge_stderr:
-            return subprocess.run(
-                command,
-                cwd=cwd,
-                env=env,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
-            )
-        return subprocess.run(
-            command,
-            cwd=cwd,
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-        )
+def _terminate_active_subprocesses():
+    """Kill every tracked subprocess group and wait for kernel teardown."""
+    _CANCELLING.set()
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        _kill_process_group(proc)
+    for proc in procs:
+        _wait_process_group_gone(proc.pid)
 
+
+@contextmanager
+def _install_signal_handlers():
+    """Install SIGTERM/SIGINT handlers on the main thread for clean process-group cancellation."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _on_sigterm(signum, _frame):
+        _CANCELLING.set()
+        raise RunnerInterruptedError(signum)
+
+    def _on_sigint(signum, _frame):
+        _CANCELLING.set()
+        raise KeyboardInterrupt(f"interrupted by signal {signum}")
+
+    prev_term = None
+    prev_int = None
+    has_sigterm = hasattr(signal, "SIGTERM")
+    has_sigint = hasattr(signal, "SIGINT")
+    try:
+        if has_sigterm:
+            prev_term = signal.signal(signal.SIGTERM, _on_sigterm)
+        if has_sigint:
+            prev_int = signal.signal(signal.SIGINT, _on_sigint)
+    except ValueError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        if has_sigterm and prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
+        if has_sigint and prev_int is not None:
+            signal.signal(signal.SIGINT, prev_int)
+        _CANCELLING.clear()
+
+
+def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=False):
+    """Run command in its own POSIX process group so timeouts/cancellation terminate all descendants."""
+    if _CANCELLING.is_set():
+        raise RunnerError("subprocess cancelled before start")
     proc = subprocess.Popen(
         command,
         cwd=cwd,
         env=env,
-        text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
         start_new_session=(os.name == "posix"),
     )
     pgid = proc.pid
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        _kill_process_group(proc)
-        try:
-            stdout, stderr = proc.communicate(timeout=_PROCESS_GROUP_DRAIN_GRACE_SECONDS)
-        except subprocess.TimeoutExpired as drain_exc:
-            stdout = drain_exc.stdout if drain_exc.stdout is not None else exc.stdout
-            stderr = drain_exc.stderr if drain_exc.stderr is not None else exc.stderr
+    with _ACTIVE_PROCS_LOCK:
+        if _CANCELLING.is_set():
+            _kill_process_group(proc)
             for pipe in (proc.stdout, proc.stderr):
                 if pipe is not None:
                     try:
@@ -846,25 +882,59 @@ def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 pass
-        _wait_process_group_gone(pgid)
-        raise subprocess.TimeoutExpired(
-            command, timeout, output=stdout, stderr=stderr
-        ) from exc
-    except BaseException:
-        _kill_process_group(proc)
-        for pipe in (proc.stdout, proc.stderr):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
+            _wait_process_group_gone(pgid)
+            raise RunnerError("subprocess cancelled during start")
+        _ACTIVE_PROCS.add(proc)
+    try:
         try:
-            proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            pass
-        _wait_process_group_gone(pgid)
-        raise
-    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_group(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=_PROCESS_GROUP_DRAIN_GRACE_SECONDS)
+            except subprocess.TimeoutExpired as drain_exc:
+                stdout = drain_exc.stdout if drain_exc.stdout is not None else exc.stdout
+                stderr = drain_exc.stderr if drain_exc.stderr is not None else exc.stderr
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            _wait_process_group_gone(pgid)
+            raise subprocess.TimeoutExpired(
+                command,
+                timeout,
+                output=_decode_subprocess_output(stdout),
+                stderr=None if merge_stderr else _decode_subprocess_output(stderr),
+            ) from exc
+        except BaseException:
+            _kill_process_group(proc)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            _wait_process_group_gone(pgid)
+            raise
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+    return subprocess.CompletedProcess(
+        command,
+        proc.returncode,
+        _decode_subprocess_output(stdout),
+        None if merge_stderr else _decode_subprocess_output(stderr),
+    )
 
 
 def check_cargo_lock(cwd=None):
@@ -1420,7 +1490,7 @@ def _has_keyword_metavar(transcriber):
             r"(?:\A|[;{}\]]|\$\s*\(|\bpub\s*\([^)]*\)\s*|\b(?:pub|unsafe|async|extern|const)\b\s*)"
             r"\s*\$\s*[A-Za-z_][A-Za-z0-9_]*"
             r"(?:"
-            r"\s+(?!(?:as|in|is|where|match|if|else|return|break|continue)\b)(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
+            r"\s+(?!(?:as|in|where|match|if|else|return|break|continue)\b)(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
             r"|\s*(?:\$|\{)"
             rf"|\s*::(?:\s*\{{|\s*{seg}(?:\s*::\s*{seg})*\s*(?:;|::\s*\{{)|[^;()]*?(?:\bas\b|\*))"
             r")",
@@ -2196,8 +2266,24 @@ def mutate(contract, args):
             detail["errors"].append(msg)
             return bug["bug"], "missed (worker error)", detail
 
-    with ThreadPoolExecutor(args.jobs) as pool:
-        outcomes = list(pool.map(one, chosen))
+    pool = ThreadPoolExecutor(args.jobs)
+    try:
+        futures = [pool.submit(one, item) for item in chosen]
+        outcomes = []
+        for future in futures:
+            while True:
+                try:
+                    outcomes.append(future.result(timeout=0.05))
+                    break
+                except FuturesTimeoutError:
+                    continue
+    except BaseException:
+        _terminate_active_subprocesses()
+        pool.shutdown(wait=True, cancel_futures=True)
+        _CANCELLING.clear()
+        raise
+    else:
+        pool.shutdown(wait=True)
 
     results = {}
     details = {}
@@ -2557,33 +2643,44 @@ def main(argv=None):
     if args.watch:
         initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
         seen = None
-        while True:
-            watched = evidence_files()
-            now = [(path, path.stat().st_mtime_ns) for path in watched]
-            if now != seen:
-                seen = now
-                print(f"\n{time.strftime('%H:%M:%S')} checking", flush=True)
-                if hashlib.sha256(runner_path.read_bytes()).hexdigest() != initial_runner_hash:
-                    print("run.py changed on disk; restart --watch to use the updated runner", file=sys.stderr)
-                    return 1
-                try:
-                    with _target_lock(args.target_dir):
-                        contract, locked_hashes = _load_locked_contract()
-                        if locked_hashes.get(runner_key) != initial_runner_hash:
-                            raise RunnerError(
-                                f"runner script {runner_key} changed while waiting for target lock"
-                            )
-                        _check_kani_version(contract["kani"])
-                        check_cargo_lock()
-                        drift = undeclared(contract)
-                        if drift:
-                            raise RunnerError(
-                                f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}"
-                            )
-                        prove(contract, args)
-                except Exception as error:
-                    print(f"Kani watch error: {error}", file=sys.stderr)
-            time.sleep(1)
+        with _install_signal_handlers():
+            try:
+                while True:
+                    watched = evidence_files()
+                    now = [(path, path.stat().st_mtime_ns) for path in watched]
+                    if now != seen:
+                        seen = now
+                        print(f"\n{time.strftime('%H:%M:%S')} checking", flush=True)
+                        if hashlib.sha256(runner_path.read_bytes()).hexdigest() != initial_runner_hash:
+                            print("run.py changed on disk; restart --watch to use the updated runner", file=sys.stderr)
+                            return 1
+                        try:
+                            with _target_lock(args.target_dir):
+                                contract, locked_hashes = _load_locked_contract()
+                                if locked_hashes.get(runner_key) != initial_runner_hash:
+                                    raise RunnerError(
+                                        f"runner script {runner_key} changed while waiting for target lock"
+                                    )
+                                _check_kani_version(contract["kani"])
+                                check_cargo_lock()
+                                drift = undeclared(contract)
+                                if drift:
+                                    raise RunnerError(
+                                        f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}"
+                                    )
+                                prove(contract, args)
+                        except Exception as error:
+                            print(f"Kani watch error: {error}", file=sys.stderr)
+                    time.sleep(1)
+            except (RunnerInterruptedError, KeyboardInterrupt) as error:
+                _terminate_active_subprocesses()
+                _CANCELLING.clear()
+                signum = (
+                    error.signum
+                    if isinstance(error, RunnerInterruptedError)
+                    else int(signal.SIGINT)
+                )
+                return 128 + signum
 
     report = {
         "status": "failed",
@@ -2652,71 +2749,101 @@ def main(argv=None):
         print(f"Kani runner error: {release_err}", file=sys.stderr)
         _publish_report()
 
-    try:
-        initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
-        with _publication_lock(args.target_dir, on_release_error=_on_pub_release_error) as pub_handle:
-            try:
-                with _target_lock(args.target_dir, reject_same_as=pub_handle):
-                    if args.output is not None:
-                        safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
-                        if not safe:
-                            raise RunnerError(reason)
-                    contract, pre_hashes = _load_locked_contract()
-                    report["evidence_sha256"] = pre_hashes
-                    if pre_hashes.get(runner_key) != initial_runner_hash:
-                        raise RunnerError(
-                            f"runner script {runner_key} changed while waiting for target lock"
-                        )
-                    report["kani_version"] = _check_kani_version(contract["kani"])
-                    check_cargo_lock()
-                    drift = undeclared(contract)
-                    if drift:
-                        raise RunnerError(
-                            f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}"
-                        )
-                    if args.mutations:
-                        ok, results = mutate(contract, args)
-                        report["results"] = results
-                        report["selected_count"] = results.get("selected_mutations", 0)
-                        report["executed_count"] = results.get("executed_mutations", 0)
-                        report["errors"].extend(results.get("errors", []))
-                    else:
-                        prove_meta = {}
-                        ok, results = prove(contract, args, meta_out=prove_meta)
-                        report["results"] = results
-                        report["selected_count"] = prove_meta.get("selected_count", 0)
-                        report["executed_count"] = prove_meta.get("executed_count", 0)
-                        report["exit_code"] = prove_meta.get("exit_code")
-                        report["expected_complete"] = prove_meta.get("expected_complete")
-                        report["actual_complete"] = prove_meta.get("actual_complete")
-                        report["skipped_slow"] = prove_meta.get("skipped_slow", [])
-                        report["errors"].extend(prove_meta.get("errors", []))
-                    post_hashes = compute_evidence_sha256()
-                    if post_hashes != pre_hashes:
-                        ok = False
-                        report["errors"].append("evidence inputs changed during verification")
-                # Mark passed ONLY after releasing _target_lock cleanly.
-                if ok:
-                    report["status"] = "passed"
-            except Exception as error:
-                ok = False
-                report["status"] = "failed"
+    interrupted_exit = None
+    with _install_signal_handlers():
+        try:
+            initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
+            with _publication_lock(args.target_dir, on_release_error=_on_pub_release_error) as pub_handle:
+                try:
+                    with _target_lock(args.target_dir, reject_same_as=pub_handle):
+                        if args.output is not None:
+                            safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
+                            if not safe:
+                                raise RunnerError(reason)
+                        contract, pre_hashes = _load_locked_contract()
+                        report["evidence_sha256"] = pre_hashes
+                        if pre_hashes.get(runner_key) != initial_runner_hash:
+                            raise RunnerError(
+                                f"runner script {runner_key} changed while waiting for target lock"
+                            )
+                        report["kani_version"] = _check_kani_version(contract["kani"])
+                        check_cargo_lock()
+                        drift = undeclared(contract)
+                        if drift:
+                            raise RunnerError(
+                                f"rules.json and src/*/proofs.rs disagree about: {sorted(drift)}"
+                            )
+                        if args.mutations:
+                            ok, results = mutate(contract, args)
+                            report["results"] = results
+                            report["selected_count"] = results.get("selected_mutations", 0)
+                            report["executed_count"] = results.get("executed_mutations", 0)
+                            report["errors"].extend(results.get("errors", []))
+                        else:
+                            prove_meta = {}
+                            ok, results = prove(contract, args, meta_out=prove_meta)
+                            report["results"] = results
+                            report["selected_count"] = prove_meta.get("selected_count", 0)
+                            report["executed_count"] = prove_meta.get("executed_count", 0)
+                            report["exit_code"] = prove_meta.get("exit_code")
+                            report["expected_complete"] = prove_meta.get("expected_complete")
+                            report["actual_complete"] = prove_meta.get("actual_complete")
+                            report["skipped_slow"] = prove_meta.get("skipped_slow", [])
+                            report["errors"].extend(prove_meta.get("errors", []))
+                        post_hashes = compute_evidence_sha256()
+                        if post_hashes != pre_hashes:
+                            ok = False
+                            report["errors"].append("evidence inputs changed during verification")
+                    # Mark passed ONLY after releasing _target_lock cleanly.
+                    if ok:
+                        report["status"] = "passed"
+                except (RunnerInterruptedError, KeyboardInterrupt) as error:
+                    _terminate_active_subprocesses()
+                    ok = False
+                    report["status"] = "failed"
+                    report["errors"].append(f"{type(error).__name__}: {error}")
+                    print(f"Kani runner error: {error}", file=sys.stderr)
+                    interrupted_exit = 128 + (
+                        error.signum
+                        if isinstance(error, RunnerInterruptedError)
+                        else int(signal.SIGINT)
+                    )
+                except Exception as error:
+                    ok = False
+                    report["status"] = "failed"
+                    report["errors"].append(f"{type(error).__name__}: {error}")
+                    print(f"Kani runner error: {error}", file=sys.stderr)
+                finally:
+                    _publish_report()
+        except (RunnerInterruptedError, KeyboardInterrupt) as error:
+            _terminate_active_subprocesses()
+            ok = False
+            report["status"] = "failed"
+            interrupted_exit = 128 + (
+                error.signum
+                if isinstance(error, RunnerInterruptedError)
+                else int(signal.SIGINT)
+            )
+            if not pub_release_failed["done"]:
                 report["errors"].append(f"{type(error).__name__}: {error}")
                 print(f"Kani runner error: {error}", file=sys.stderr)
-            finally:
                 _publish_report()
-    except Exception as error:
-        ok = False
-        report["status"] = "failed"
-        if not pub_release_failed["done"]:
-            report["errors"].append(f"{type(error).__name__}: {error}")
-            print(f"Kani runner error: {error}", file=sys.stderr)
-            _publish_report()
-    finally:
-        print(
-            f"{'PASSED' if ok else 'FAILED'}: {report['executed_count']}/{report['selected_count']} "
-            f"checks in {time.monotonic() - began:.0f}s"
-        )
+        except Exception as error:
+            ok = False
+            report["status"] = "failed"
+            if not pub_release_failed["done"]:
+                report["errors"].append(f"{type(error).__name__}: {error}")
+                print(f"Kani runner error: {error}", file=sys.stderr)
+                _publish_report()
+        finally:
+            if interrupted_exit is not None:
+                _CANCELLING.clear()
+            print(
+                f"{'PASSED' if ok else 'FAILED'}: {report['executed_count']}/{report['selected_count']} "
+                f"checks in {time.monotonic() - began:.0f}s"
+            )
+    if interrupted_exit is not None:
+        return interrupted_exit
     return 0 if ok else 1
 
 
