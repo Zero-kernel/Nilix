@@ -11413,24 +11413,27 @@ fn status_tracer_pid(identity: &ProcIdentity, tracer: Option<(usize, u64)>) -> u
 }
 
 struct TaskMemory {
-    vsize_bytes: Option<u64>,
+    vsize_bytes: u64,
     vm_rss_kb: u64,
 }
 
 /// Sample the bound task once under PCB -> MmState. The virtual size uses
 /// mapping metadata only, with no page-table walks or per-thread summation.
 /// Even a detached task retains an MmLock, possibly with old image metadata.
-fn task_memory(task: &process::Process) -> TaskMemory {
-    let has_mm = task.memory_space != 0
-        && !task.is_kthread
-        && !matches!(task.state, ProcessState::Zombie | ProcessState::Terminated);
+fn task_memory(task: &process::Process) -> Option<TaskMemory> {
+    if task.memory_space == 0
+        || task.is_kthread
+        || matches!(task.state, ProcessState::Zombie | ProcessState::Terminated)
+    {
+        return None;
+    }
     let mm = task.mm.lock();
-    TaskMemory {
-        vsize_bytes: has_mm.then(|| mm.proc_vsize_bytes()),
+    Some(TaskMemory {
+        vsize_bytes: mm.proc_vsize_bytes(),
         // Preserve the existing status estimate. These charges cannot supply
         // the current resident page count for stat field 24.
         vm_rss_kb: mm.elf_charged_bytes.saturating_add(mm.vm_charged_bytes) / 1024,
-    }
+    })
 }
 
 struct StatusSignals {
@@ -11489,7 +11492,7 @@ fn generate_status(
         cap_amb: u64,
         no_new_privs: u8,
         seccomp_mode: u8,
-        memory: TaskMemory,
+        memory: Option<TaskMemory>,
         signals: StatusSignals,
     }
 
@@ -11632,13 +11635,18 @@ fn generate_status(
         .map_err(|_| FsError::NoMem)?;
         writeln!(&mut output, "Kthread:\t{}", u8::from(s.is_kthread))
             .map_err(|_| FsError::NoMem)?;
-        if let Some(bytes) = s.memory.vsize_bytes {
-            writeln!(&mut output, "VmSize:\t{:8} kB", bytes / 1024).map_err(|_| FsError::NoMem)?;
+        if let Some(memory) = s.memory {
+            writeln!(
+                &mut output,
+                "VmSize:\t{:8} kB\nVmRSS:\t{:8} kB",
+                memory.vsize_bytes / 1024,
+                memory.vm_rss_kb,
+            )
+            .map_err(|_| FsError::NoMem)?;
         }
         write!(
             &mut output,
-            "VmRSS:\t{:8} kB\n\
-                 SigPnd:\t{:016x}\n\
+            "SigPnd:\t{:016x}\n\
                  ShdPnd:\t{:016x}\n\
                  SigBlk:\t{:016x}\n\
                  SigIgn:\t{:016x}\n\
@@ -11650,7 +11658,6 @@ fn generate_status(
                  CapAmb:\t{:016x}\n\
                  NoNewPrivs:\t{}\n\
                  Seccomp:\t{}\n",
-            s.memory.vm_rss_kb,
             s.signals.pending,
             s.signals.shared_pending,
             s.signals.blocked,
@@ -11712,7 +11719,7 @@ fn generate_stat(
             process.priority,
             process.nice,
             process.created_at / MS_PER_USER_TICK,
-            task_memory(&process).vsize_bytes.unwrap_or(0),
+            task_memory(&process).map_or(0, |memory| memory.vsize_bytes),
             u32::from(process.last_cpu),
         )
     };
@@ -13983,6 +13990,7 @@ mod thread_listing_tests {
             mm.elf_charged_bytes = 5 * 4096;
             mm.brk_start = 0x404000;
             mm.brk = 0x406123;
+            mm.vm_charged_bytes = 3 * 4096;
             mm.stack_floor_committed = 0x7fff_0000_0000;
             mm.stack_top = mm.stack_floor_committed + 3 * 4096;
             mm.vvar_va = mm.stack_top + 4096;
@@ -14037,13 +14045,40 @@ mod thread_listing_tests {
         );
         shared_mm.lock().mmap_regions.remove(&0x1000_0000);
         assert_eq!(read_all(&stat).split_whitespace().nth(22), Some("49152"));
-        assert!(read_all(&status).contains("VmSize:\t      48 kB\n"));
+        let check_live = |inode: &Arc<dyn Inode>| {
+            let text = read_all(inode);
+            assert!(text.contains("VmSize:\t      48 kB\n"), "{text}");
+            assert!(text.contains("VmRSS:\t      36 kB\n"), "{text}");
+        };
+        check_live(&status);
 
-        // A detached task can still hold the same metadata as a live sibling.
-        leader.lock().memory_space = 0;
-        assert_eq!(read_all(&stat).split_whitespace().nth(22), Some("0"));
-        assert!(!read_all(&status).contains("VmSize:"));
-        assert!(read_all(&fs.lookup(&thread, "status").unwrap()).contains("VmSize:\t      48 kB\n"));
+        // The leader can retain the live workers' charged mm after detaching.
+        // A zombie leader remains visible even before its root is cleared.
+        process::set_current_pid(Some(tid));
+        let worker_status = fs.lookup(&thread, "status").unwrap();
+        let worker_stat = fs.lookup(&thread, "stat").unwrap();
+        for (state, root, kthread) in [
+            (ProcessState::Ready, 0x1000, true),
+            (ProcessState::Ready, 0, false),
+            (ProcessState::Zombie, 0x1000, false),
+            (ProcessState::Zombie, 0, false),
+        ] {
+            {
+                let mut task = leader.lock();
+                task.state = state;
+                task.memory_space = root;
+                task.is_kthread = kthread;
+            }
+            let text = read_all(&status);
+            assert!(!text.contains("VmSize:"), "{text}");
+            assert!(!text.contains("VmRSS:"), "{text}");
+            assert_eq!(read_all(&stat).split_whitespace().nth(22), Some("0"));
+            check_live(&worker_status);
+            assert_eq!(
+                read_all(&worker_stat).split_whitespace().nth(22),
+                Some("49152")
+            );
+        }
 
         leader.lock().state = ProcessState::Terminated;
         for inode in [stat, status] {
