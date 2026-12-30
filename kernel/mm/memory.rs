@@ -224,6 +224,7 @@ fn validate_memory_map(map_info: &MemoryMapInfo) -> Option<usize> {
 /// nominally free after `ExitBootServices`, firmware commonly leaves
 /// runtime-needed data in those regions, so handing them to the buddy risks
 /// corrupting live firmware memory. Only type 7 is reliably ownable.
+const EFI_LOADER_DATA: u32 = 2;
 const EFI_CONVENTIONAL_MEMORY: u32 = 7;
 
 /// BootInfo ABI version shared with the bootloader mirror. Bump on any
@@ -636,6 +637,10 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
             if end <= dm_limit {
                 BOOT_INITRAMFS_PHYS_BASE.store(boot_info.initramfs_phys_base, Ordering::Release);
                 BOOT_INITRAMFS_PHYS_SIZE.store(boot_info.initramfs_phys_size, Ordering::Release);
+                BOOT_INITRAMFS_RECLAIMABLE.store(
+                    validated_initramfs_reclaim_span(boot_info, dm_limit).is_some(),
+                    Ordering::Release,
+                );
             }
         }
     }
@@ -1560,6 +1565,7 @@ pub fn copy_boot_e820_map(out: &mut [(u64, u64, u32)]) -> usize {
 static BOOT_ACPI_RSDP_ADDR: AtomicU64 = AtomicU64::new(0);
 static BOOT_INITRAMFS_PHYS_BASE: AtomicU64 = AtomicU64::new(0);
 static BOOT_INITRAMFS_PHYS_SIZE: AtomicU64 = AtomicU64::new(0);
+static BOOT_INITRAMFS_RECLAIMABLE: AtomicBool = AtomicBool::new(false);
 
 /// Return the firmware ACPI RSDP physical address recorded from `BootInfo`
 /// (`0` if unavailable). Used by `kexec_file_load` to populate Linux
@@ -1570,7 +1576,7 @@ pub fn acpi_rsdp_address() -> u64 {
 }
 
 /// Return the physical `(base, size)` of the bootloader-loaded initramfs CPIO
-/// archive, or `None` if no initramfs was provided.
+/// archive, or `None` if no initramfs was provided (or it was already reclaimed).
 #[inline]
 pub fn boot_initramfs_region() -> Option<(u64, usize)> {
     let base = BOOT_INITRAMFS_PHYS_BASE.load(Ordering::Acquire);
@@ -1581,6 +1587,125 @@ pub fn boot_initramfs_region() -> Option<(u64, usize)> {
     let size_usize = usize::try_from(size).ok()?;
     base.checked_add(size)?;
     Some((base, size_usize))
+}
+
+#[inline]
+fn phys_spans_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
+}
+
+/// Validate that the bootloader-supplied initramfs span is page-aligned, inside
+/// `[MIN_SAFE_ADDRESS, map_limit]`, disjoint from the kernel image and
+/// framebuffer, and wholly backed by `EFI_LOADER_DATA` descriptors in the UEFI
+/// memory map so it can be admitted as a reserved buddy subrange and reclaimed
+/// after rootfs extraction (`#433 bootloader-7`).
+fn validated_initramfs_reclaim_span(boot_info: &BootInfo, map_limit: u64) -> Option<(u64, u64)> {
+    let base = boot_info.initramfs_phys_base;
+    let size = boot_info.initramfs_phys_size;
+    if base == 0 || size == 0 || !base.is_multiple_of(PAGE_SIZE) || base < MIN_SAFE_ADDRESS {
+        return None;
+    }
+    let raw_end = base.checked_add(size)?;
+    let end = align_up(raw_end, PAGE_SIZE);
+    if end <= base || end > map_limit {
+        return None;
+    }
+    if boot_info.kernel_phys_base != 0 && boot_info.kernel_phys_size != 0 {
+        let k_end = align_up(
+            boot_info
+                .kernel_phys_base
+                .checked_add(boot_info.kernel_phys_size)?,
+            PAGE_SIZE,
+        );
+        if phys_spans_overlap(
+            base,
+            end,
+            align_down(boot_info.kernel_phys_base, PAGE_SIZE),
+            k_end,
+        ) {
+            return None;
+        }
+    }
+    if boot_info.framebuffer.base != 0 && boot_info.framebuffer.size != 0 {
+        let fb_end = align_up(
+            boot_info
+                .framebuffer
+                .base
+                .checked_add(boot_info.framebuffer.size as u64)?,
+            PAGE_SIZE,
+        );
+        if phys_spans_overlap(
+            base,
+            end,
+            align_down(boot_info.framebuffer.base, PAGE_SIZE),
+            fb_end,
+        ) {
+            return None;
+        }
+    }
+
+    let desc_count = validate_memory_map(&boot_info.memory_map)?;
+    let mut cursor = base;
+    // Bounded sweep: each iteration must strictly advance `cursor` through a
+    // covering `EFI_LOADER_DATA` descriptor until `end` is reached.
+    for _ in 0..desc_count {
+        if cursor >= end {
+            return Some((base, end));
+        }
+        let mut advanced = false;
+        for i in 0..desc_count {
+            let offset = i.checked_mul(boot_info.memory_map.descriptor_size)?;
+            let addr = boot_info.memory_map.buffer.checked_add(offset as u64)?;
+            // SAFETY: validate_memory_map proved every descriptor prefix fits.
+            let desc = unsafe { core::ptr::read_unaligned(addr as *const EfiMemoryDescriptor) };
+            if desc.typ != EFI_LOADER_DATA || desc.page_count == 0 {
+                continue;
+            }
+            let d_start = desc.phys_start;
+            let d_end = d_start.checked_add(desc.page_count.checked_mul(PAGE_SIZE)?)?;
+            if d_start <= cursor && d_end > cursor {
+                cursor = d_end.min(end);
+                advanced = true;
+                break;
+            }
+        }
+        if !advanced {
+            return None;
+        }
+    }
+    (cursor >= end).then_some((base, end))
+}
+
+/// Zero and return the bootloader-loaded initramfs physical frames back to the
+/// buddy frame allocator after rootfs extraction completes (`#433 bootloader-7`).
+///
+/// Idempotent: clears the recorded initramfs span on first call and returns the
+/// number of 4 KiB pages reclaimed into the buddy allocator.
+pub fn reclaim_boot_initramfs() -> usize {
+    let base = BOOT_INITRAMFS_PHYS_BASE.swap(0, Ordering::AcqRel);
+    let size = BOOT_INITRAMFS_PHYS_SIZE.swap(0, Ordering::AcqRel);
+    let reclaimable = BOOT_INITRAMFS_RECLAIMABLE.swap(false, Ordering::AcqRel);
+    if !reclaimable || base == 0 || size == 0 || !base.is_multiple_of(PAGE_SIZE) {
+        return 0;
+    }
+    let Some(raw_end) = base.checked_add(size) else {
+        return 0;
+    };
+    let end = align_up(raw_end, PAGE_SIZE);
+    let dm_limit = direct_map_limit();
+    if end <= base || end > dm_limit {
+        return 0;
+    }
+    let aligned_bytes = (end - base) as usize;
+    let page_count = aligned_bytes / PAGE_SIZE as usize;
+    let virt = crate::page_table::phys_to_virt(PhysAddr::new(base));
+    // SAFETY: Caller has finished reading and dropped the initramfs slice; the
+    // frames remain `PAGE_RESERVED` in the buddy allocator and wholly within the
+    // linear direct map (`end <= dm_limit`), so exclusive zeroing is sound.
+    unsafe {
+        core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, aligned_bytes);
+    }
+    buddy_allocator::reclaim_reserved_pages(base, page_count)
 }
 
 /// Discover up to `MAX_BUDDY_ZONES` disjoint `EFI_CONVENTIONAL_MEMORY`
@@ -1606,6 +1731,62 @@ fn select_regions_from_bootinfo(
 
     klog_always!("  Scanning UEFI memory map ({} descriptors)...", desc_count);
 
+    let insert_span = |spans: &mut [(u64, u64); MAX_CANDIDATE_SPANS],
+                       span_count: &mut usize,
+                       start: u64,
+                       end: u64| {
+        let mut insert_at = *span_count;
+        for idx in 0..*span_count {
+            if start < spans[idx].0 {
+                insert_at = idx;
+                break;
+            }
+        }
+        if *span_count < MAX_CANDIDATE_SPANS {
+            let mut j = *span_count;
+            while j > insert_at {
+                spans[j] = spans[j - 1];
+                j -= 1;
+            }
+            spans[insert_at] = (start, end);
+            *span_count += 1;
+            let mut write = 0usize;
+            for read in 1..*span_count {
+                if spans[read].0 <= spans[write].1 {
+                    if spans[read].1 > spans[write].1 {
+                        spans[write].1 = spans[read].1;
+                    }
+                } else {
+                    write += 1;
+                    spans[write] = spans[read];
+                }
+            }
+            *span_count = write + 1;
+        } else {
+            let mut merged = false;
+            for idx in 0..*span_count {
+                if start <= spans[idx].1 && end >= spans[idx].0 {
+                    spans[idx].0 = spans[idx].0.min(start);
+                    spans[idx].1 = spans[idx].1.max(end);
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                let len = end - start;
+                let mut smallest = 0usize;
+                for idx in 1..*span_count {
+                    if (spans[idx].1 - spans[idx].0) < (spans[smallest].1 - spans[smallest].0) {
+                        smallest = idx;
+                    }
+                }
+                if len > (spans[smallest].1 - spans[smallest].0) {
+                    spans[smallest] = (start, end);
+                }
+            }
+        }
+    };
+
     for i in 0..desc_count {
         let Some(offset) = i.checked_mul(map_info.descriptor_size) else {
             break;
@@ -1616,7 +1797,9 @@ fn select_regions_from_bootinfo(
         // SAFETY: validate_memory_map proved every descriptor prefix fits.
         let desc = unsafe { core::ptr::read_unaligned(addr as *const EfiMemoryDescriptor) };
 
-        // Only EFI_CONVENTIONAL_MEMORY is admitted to the buddy frame allocator.
+        // Only EFI_CONVENTIONAL_MEMORY is admitted to the buddy frame allocator
+        // unconditionally (validated initramfs LOADER_DATA is admitted below and
+        // stays PAGE_RESERVED until reclaimed after extraction).
         if desc.typ != EFI_CONVENTIONAL_MEMORY || desc.page_count == 0 {
             continue;
         }
@@ -1634,59 +1817,16 @@ fn select_regions_from_bootinfo(
             continue;
         }
 
-        // Insert into sorted-by-start span list and merge adjacent/overlapping spans.
-        let mut insert_at = span_count;
-        for idx in 0..span_count {
-            if start < spans[idx].0 {
-                insert_at = idx;
-                break;
-            }
-        }
-        if span_count < MAX_CANDIDATE_SPANS {
-            let mut j = span_count;
-            while j > insert_at {
-                spans[j] = spans[j - 1];
-                j -= 1;
-            }
-            spans[insert_at] = (start, end);
-            span_count += 1;
-            // Coalesce adjacent/overlapping spans in-place.
-            let mut write = 0usize;
-            for read in 1..span_count {
-                if spans[read].0 <= spans[write].1 {
-                    if spans[read].1 > spans[write].1 {
-                        spans[write].1 = spans[read].1;
-                    }
-                } else {
-                    write += 1;
-                    spans[write] = spans[read];
-                }
-            }
-            span_count = write + 1;
-        } else {
-            // Table full: try merging into an existing adjacent span or replace smallest.
-            let mut merged = false;
-            for idx in 0..span_count {
-                if start <= spans[idx].1 && end >= spans[idx].0 {
-                    spans[idx].0 = spans[idx].0.min(start);
-                    spans[idx].1 = spans[idx].1.max(end);
-                    merged = true;
-                    break;
-                }
-            }
-            if !merged {
-                let len = end - start;
-                let mut smallest = 0usize;
-                for idx in 1..span_count {
-                    if (spans[idx].1 - spans[idx].0) < (spans[smallest].1 - spans[smallest].0) {
-                        smallest = idx;
-                    }
-                }
-                if len > (spans[smallest].1 - spans[smallest].0) {
-                    spans[smallest] = (start, end);
-                }
-            }
-        }
+        insert_span(&mut spans, &mut span_count, start, end);
+    }
+
+    // Admit a validated bootloader initramfs span (`EFI_LOADER_DATA`) into the
+    // candidate spans so it coalesces into its covering buddy zone with full
+    // COW/mapcount/buddy metadata while remaining `PAGE_RESERVED` in
+    // `build_buddy_reservations()` until `reclaim_boot_initramfs()` frees it.
+    if let Some((initrd_start, initrd_end)) = validated_initramfs_reclaim_span(boot_info, map_limit)
+    {
+        insert_span(&mut spans, &mut span_count, initrd_start, initrd_end);
     }
 
     // Filter to spans >= MIN_USABLE_REGION and keep the largest MAX_BUDDY_ZONES.
@@ -3530,5 +3670,87 @@ mod tests {
         assert_eq!(slab.live_bytes(), 0);
         slab.reclaim_empty_slabs();
         assert_eq!(slab.backing_pages(), 0);
+    }
+
+    /// Regression test for #433 (`bootloader-7`): a validated `EFI_LOADER_DATA`
+    /// initramfs span coalesces into its adjacent conventional buddy zone while
+    /// remaining reserved by `build_buddy_reservations()` until reclaimed.
+    #[test]
+    fn select_regions_admits_validated_initramfs_loader_data_for_post_extract_reclaim() {
+        let mib = 1024u64 * 1024;
+        let initrd_base = 64 * mib;
+        let initrd_size = 16 * mib;
+        let descriptors = [
+            descriptor(EFI_CONVENTIONAL_MEMORY, 16 * mib, (48 * mib) / PAGE_SIZE),
+            descriptor(EFI_LOADER_DATA, initrd_base, initrd_size / PAGE_SIZE),
+            descriptor(EFI_CONVENTIONAL_MEMORY, 80 * mib, (64 * mib) / PAGE_SIZE),
+        ];
+        let boot_info = BootInfo {
+            memory_map: MemoryMapInfo {
+                buffer: descriptors.as_ptr() as u64,
+                size: core::mem::size_of_val(&descriptors),
+                descriptor_size: core::mem::size_of::<EfiMemoryDescriptor>(),
+                descriptor_version: 1,
+            },
+            framebuffer: FramebufferInfo {
+                base: 0,
+                size: 0,
+                width: 0,
+                height: 0,
+                stride: 0,
+                pixel_format: PixelFormat::Unknown,
+            },
+            kaslr_slide: 0,
+            rsdp_address: 0,
+            cmdline_len: 0,
+            cmdline: [0; 256],
+            kernel_phys_base: 0x10_0000,
+            kernel_phys_size: 0x40_0000,
+            version: BOOT_INFO_VERSION,
+            kaslr_flags: 0,
+            direct_map_base: PHYSICAL_MEMORY_OFFSET,
+            direct_map_limit: 512 * mib,
+            initramfs_phys_base: initrd_base,
+            initramfs_phys_size: initrd_size,
+        };
+
+        assert_eq!(
+            validated_initramfs_reclaim_span(&boot_info, 512 * mib),
+            Some((initrd_base, initrd_base + initrd_size))
+        );
+        let (regions, count) = select_regions_from_bootinfo(&boot_info, 512 * mib);
+        assert_eq!(count, 1);
+        assert_eq!(regions[0].0, 16 * mib);
+        assert_eq!(regions[0].1, (128 * mib) as usize);
+
+        // The initramfs range must still be withheld in reservations until extracted.
+        let mut reserved = [(0u64, 0u64); MAX_RESERVED_RANGES];
+        let rcount = build_buddy_reservations(
+            &boot_info,
+            regions[0].0,
+            regions[0].1,
+            20 * mib,
+            &mut reserved,
+        );
+        assert!(reserved[..rcount].iter().any(
+            |&(s, len)| s <= initrd_base && s.saturating_add(len) >= initrd_base + initrd_size
+        ));
+
+        // Non-LOADER_DATA (e.g. MMIO/Reserved type 11) must be rejected.
+        let bad_descs = [
+            descriptor(EFI_CONVENTIONAL_MEMORY, 16 * mib, (48 * mib) / PAGE_SIZE),
+            descriptor(11, initrd_base, initrd_size / PAGE_SIZE),
+            descriptor(EFI_CONVENTIONAL_MEMORY, 80 * mib, (64 * mib) / PAGE_SIZE),
+        ];
+        let bad_boot = BootInfo {
+            memory_map: MemoryMapInfo {
+                buffer: bad_descs.as_ptr() as u64,
+                size: core::mem::size_of_val(&bad_descs),
+                descriptor_size: core::mem::size_of::<EfiMemoryDescriptor>(),
+                descriptor_version: 1,
+            },
+            ..boot_info
+        };
+        assert_eq!(validated_initramfs_reclaim_span(&bad_boot, 512 * mib), None);
     }
 }

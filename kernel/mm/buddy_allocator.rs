@@ -966,6 +966,66 @@ impl BuddyAllocator {
         }
     }
 
+    /// Return a previously `PAGE_RESERVED` boot-only span (such as the
+    /// extracted initramfs archive) back to the buddy free lists, coalescing
+    /// buddies automatically (`#433 bootloader-7`).
+    ///
+    /// Non-reserved pages and pages outside this zone are ignored so the call
+    /// is safe and idempotent.
+    pub(crate) fn reclaim_reserved_range(&mut self, phys_base: u64, page_count: usize) -> usize {
+        if self.poisoned || page_count == 0 || !phys_base.is_multiple_of(PAGE_SIZE as u64) {
+            return 0;
+        }
+        let Some(span_bytes) = (page_count as u64).checked_mul(PAGE_SIZE as u64) else {
+            return 0;
+        };
+        let Some(phys_end) = phys_base.checked_add(span_bytes) else {
+            return 0;
+        };
+        let region_start = self.base_addr.as_u64();
+        let region_bytes = (self.total_pages as u64).saturating_mul(PAGE_SIZE as u64);
+        let Some(region_end) = region_start.checked_add(region_bytes) else {
+            return 0;
+        };
+        if phys_end <= region_start || phys_base >= region_end {
+            return 0;
+        }
+        let Some(order0_state) = allocation_start_state(0) else {
+            return 0;
+        };
+        let overlap_start = phys_base.max(region_start);
+        let overlap_end = phys_end.min(region_end);
+        let start_idx = ((overlap_start - region_start) / PAGE_SIZE as u64) as usize;
+        let end_idx = ((overlap_end - region_start) / PAGE_SIZE as u64) as usize;
+        let mut reclaimed = 0usize;
+        for page_idx in start_idx..end_idx.min(self.total_pages) {
+            if self.page_state.load(page_idx) != PAGE_RESERVED {
+                continue;
+            }
+            let page_phys = region_start + (page_idx as u64) * PAGE_SIZE as u64;
+            // Release the reservation count BEFORE calling `try_free_pages_internal`
+            // because the internal free invariant asserts
+            // `new_free_pages <= total_pages - reserved_pages`.
+            self.reserved_pages = self.reserved_pages.saturating_sub(1);
+            self.page_state.store(page_idx, order0_state);
+            match self.try_free_pages_internal(
+                PhysFrame::containing_address(PhysAddr::new(page_phys)),
+                0,
+                FreePhase::Direct,
+            ) {
+                Ok(()) => {
+                    reclaimed += 1;
+                }
+                Err(_) => {
+                    self.reserved_pages = self.reserved_pages.saturating_add(1);
+                    self.page_state.store(page_idx, PAGE_RESERVED);
+                    break;
+                }
+            }
+        }
+        reclaimed
+    }
+
     /// 初始化内存区域
     ///
     /// Builds the free lists from the maximal runs of **non-reserved**
@@ -3138,6 +3198,24 @@ impl PcpBuddyPool {
         let (free, total) = guard.free_and_total_pages().unwrap_or((0, 0));
         self.buddy_free_pages.store(free, Ordering::Release);
         self.buddy_total_pages.store(total, Ordering::Release);
+    }
+
+    fn reclaim_reserved_pages(&self, phys_base: u64, page_count: usize) -> usize {
+        if page_count == 0 {
+            return 0;
+        }
+        self.with_buddy_locked(|guard| {
+            let mut reclaimed = 0usize;
+            for idx in 0..guard.len {
+                if let Some(zone) = guard.zones[idx].as_mut() {
+                    reclaimed += zone.reclaim_reserved_range(phys_base, page_count);
+                }
+            }
+            if reclaimed > 0 {
+                self.sync_buddy_free_pages(guard);
+            }
+            reclaimed
+        })
     }
 
     #[inline]
@@ -6353,6 +6431,12 @@ pub fn zone_count() -> usize {
     GLOBAL_BUDDY.zone_count.load(Ordering::Acquire)
 }
 
+/// Return a previously reserved boot-only physical range (e.g., extracted
+/// initramfs frames) back to the global buddy allocator (`#433 bootloader-7`).
+pub fn reclaim_reserved_pages(phys_base: u64, page_count: usize) -> usize {
+    GLOBAL_BUDDY.reclaim_reserved_pages(phys_base, page_count)
+}
+
 /// Allocate `count` contiguous physical pages strictly below `max_phys_exclusive`
 /// (e.g., for legacy 32-bit DMA or low-RAM callers).
 pub fn alloc_physical_pages_below(count: usize, max_phys_exclusive: u64) -> Option<PhysFrame> {
@@ -8948,6 +9032,56 @@ mod tests {
             pool.buddy.lock().as_ref().unwrap().validate_metadata(),
             Ok(())
         );
+    }
+
+    /// Regression test for #433 (`bootloader-7`): reclaiming a boot-reserved
+    /// initramfs span returns every page to the buddy free lists, coalesces
+    /// adjacent blocks, updates stats, and is idempotent on repeat calls.
+    #[test]
+    fn reclaim_reserved_range_returns_pages_and_coalesces_buddies() {
+        const TOTAL_PAGES: usize = 64;
+        const BASE: u64 = 0x2000_0000;
+        const INITRAMFS_START: u64 = BASE + 16 * PAGE_SIZE as u64;
+        const INITRAMFS_PAGES: usize = 16;
+        let reserved = [(INITRAMFS_START, (INITRAMFS_PAGES as u64) * PAGE_SIZE as u64)];
+        let alloc = BuddyAllocator::new_with_reservations(
+            PhysAddr::new(BASE),
+            TOTAL_PAGES * PAGE_SIZE,
+            &reserved,
+        )
+        .expect("buddy with reserved initramfs span");
+        assert_eq!(alloc.reserved_pages, INITRAMFS_PAGES);
+        assert_eq!(alloc.free_pages, TOTAL_PAGES - INITRAMFS_PAGES);
+
+        let pool = PcpBuddyPool::new();
+        pool.publish(alloc);
+        assert_eq!(
+            pool.stats().unwrap().free_pages,
+            TOTAL_PAGES - INITRAMFS_PAGES
+        );
+
+        let reclaimed = pool.reclaim_reserved_pages(INITRAMFS_START, INITRAMFS_PAGES);
+        assert_eq!(reclaimed, INITRAMFS_PAGES);
+        assert_eq!(pool.stats().unwrap().free_pages, TOTAL_PAGES);
+        assert_eq!(pool.buddy_free_pages.load(Ordering::Acquire), TOTAL_PAGES);
+        assert_eq!(pool.buddy.lock().as_ref().unwrap().reserved_pages, 0);
+        assert_eq!(
+            pool.buddy.lock().as_ref().unwrap().validate_metadata(),
+            Ok(())
+        );
+
+        // Repeat call must be an idempotent no-op.
+        assert_eq!(
+            pool.reclaim_reserved_pages(INITRAMFS_START, INITRAMFS_PAGES),
+            0
+        );
+        assert_eq!(pool.stats().unwrap().free_pages, TOTAL_PAGES);
+
+        // All 64 pages should coalesce into a single order-6 block.
+        let big = pool
+            .try_alloc_multi_with(6, 0, 1, false, AllocClass::Kernel)
+            .expect("reclaimed span must coalesce with surrounding free buddies");
+        assert_eq!(big.start_address().as_u64(), BASE);
     }
 }
 

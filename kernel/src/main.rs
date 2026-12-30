@@ -1412,13 +1412,18 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             );
         }
         let virt = mm::page_table::phys_to_virt(x86_64::PhysAddr::new(phys_base));
-        let archive = unsafe { core::slice::from_raw_parts(virt.as_ptr::<u8>(), size) };
-        match vfs::VFS.extract_initramfs_into_root(archive) {
+        let extract_result = {
+            let archive = unsafe { core::slice::from_raw_parts(virt.as_ptr::<u8>(), size) };
+            vfs::VFS.extract_initramfs_into_root(archive)
+        };
+        match extract_result {
             Ok(entries) => {
+                let reclaimed_pages = mm::reclaim_boot_initramfs();
                 klog_always!(
-                    "      ✓ Extracted initramfs ({} bytes, {} entries) into rootfs",
+                    "      ✓ Extracted initramfs ({} bytes, {} entries) into rootfs (reclaimed {} KiB)",
                     size,
-                    entries
+                    entries,
+                    reclaimed_pages.saturating_mul(4)
                 );
                 true
             }
