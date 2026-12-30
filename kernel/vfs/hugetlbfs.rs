@@ -19,7 +19,10 @@ use spin::{Mutex, RwLock};
 
 use crate::topology::{Edge, MutationContext, Retirement};
 use crate::traits::{FileSystem, Inode, PreparedFileHandle};
-use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec};
+use crate::types::{DirEntry, FileMode, FileType, FsError, FsStat, OpenFlags, Stat, TimeSpec};
+
+/// Linux `HUGETLBFS_MAGIC` for both statfs and statmount.
+pub(crate) const HUGETLBFS_MAGIC: u32 = 0x9584_58f6;
 
 #[derive(Debug)]
 struct HugeNameKey(AdmittedString);
@@ -140,6 +143,19 @@ impl FileSystem for HugeTlbFs {
 
     fn fs_type(&self) -> &'static str {
         "hugetlbfs"
+    }
+
+    fn statfs(&self) -> Result<FsStat, FsError> {
+        let block_size = self.page_size.bytes() as i64;
+        // There is no per-mount block or inode quota. The hugepage pool is shared.
+        Ok(FsStat {
+            f_type: i64::from(HUGETLBFS_MAGIC),
+            f_bsize: block_size,
+            f_frsize: block_size,
+            f_fsid: [self.fs_id as i32, (self.fs_id >> 32) as i32],
+            f_namelen: 255,
+            ..FsStat::default()
+        })
     }
 
     fn supports_idmap(&self) -> bool {
@@ -731,6 +747,7 @@ mod tests {
         let st = file.stat().expect("stat huge file");
         assert_eq!(st.blksize, 2 * 1024 * 1024);
         assert_eq!(st.size, 14);
+        assert_eq!(st.blocks, (2 * 1024 * 1024) / 512);
         let after_write = mm::hugetlb::pool_stats(HugePageSize::Size2M);
         // Writing consumes 1 physical 2 MiB hugepage (in-use = total - free increases by 1),
         // while `reserved` (HugePages_Rsvd) tracks only unfulfilled reservations.
