@@ -39,8 +39,26 @@ def _consume_char_literal(source, start):
     return None
 
 
+def _read_rust_source_strict(path):
+    """Read Rust source bytes, normalizing CRLF to LF while rejecting standalone CR characters."""
+    raw = Path(path).read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise ValueError(f"{path} is not valid UTF-8: {err}") from err
+    normalized = text.replace("\r\n", "\n")
+    if "\r" in normalized:
+        raise ValueError(
+            f"{path} contains bare CR character (ambiguous Rust line-comment termination)"
+        )
+    return normalized
+
+
 def strip_rust_comments_and_strings(source):
     """Strip Rust comments, string/raw-string literals, and char literals cleanly."""
+    source = source.replace("\r\n", "\n")
+    if "\r" in source:
+        raise ValueError("Rust source contains bare CR character")
     out = []
     i = 0
     n = len(source)
@@ -237,11 +255,19 @@ def _normalize_ws(expr):
 
 
 PURE_INT_RE = re.compile(r"^\d+(?:_\d+)*(?:u8|u16|u32|u64|usize)?$")
+RUST_KEYWORDS = frozenset(
+    {
+        "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+        "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "if",
+        "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override",
+        "priv", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+        "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual",
+        "where", "while", "yield",
+    }
+)
 
 
 def _is_safe_first_byte_expr(norm_expr, param_name, allow_u64_cast=False):
-    if PURE_INT_RE.fullmatch(norm_expr):
-        return True
     base = rf"{re.escape(param_name)}\.first\(\)\.copied\(\)\.unwrap_or\(\d+(?:_\d+)*\)"
     if re.fullmatch(base, norm_expr):
         return True
@@ -288,12 +314,12 @@ def _validate_oracle_call_args(oracle_name, args_text, param_name, norm_param_ty
     elif oracle_name == "cgroup_sequence":
         if (
             len(norm) != 3
-            or not PURE_INT_RE.fullmatch(norm[0])
+            or not re.fullmatch(r"0(?:u64)?", norm[0])
             or not _is_safe_first_byte_expr(norm[1], param_name, allow_u64_cast=True)
             or norm[2] != param_name
         ):
             raise ValueError(
-                f"oracle 'cgroup_sequence' must pass pure initial/limit exprs and {param_name!r}, got {args!r}"
+                f"oracle 'cgroup_sequence' must pass zero initial count, input-derived limit, and {param_name!r}, got {args!r}"
             )
     elif oracle_name in ("futex_word", "syscall_address"):
         if norm != [f"{param_name}.0", f"{param_name}.1"]:
@@ -627,20 +653,29 @@ def _validate_guest_target(code_text, target_name):
             f"{target_name} must have exactly 3 top-level statements (init executor, parse input, match execute), got {len(stmts)}"
         )
     # Statement 0: strict OnceLock::get_or_init -> configured_executor() with NO early return,
-    # NO input inspection, and ONLY literal/format! fail_boot arguments (no conditional exits or calls).
+    # NO input inspection, and ONLY literal/format! fail_boot arguments referencing the bound error variable.
     if re.search(r"\breturn\b", stmts[0]) or re.search(rf"\b{re.escape(param_name)}\b", stmts[0]):
         raise ValueError(f"{target_name} statement 0 must not return early or inspect {param_name!r}")
-    arg_list_ws = r"(?:\s*,\s*[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)*"
     m_exec = re.fullmatch(
         r"let\s+([A-Za-z_]\w*)\s*=\s*EXECUTOR\s*\.\s*get_or_init\s*\(\s*\|\|\s*\{\s*"
-        r"configured_executor\s*\(\s*\)\s*\.\s*unwrap_or_else\s*\(\s*\|\s*[A-Za-z_]\w*\s*\|\s*\{\s*"
-        rf"fail_boot\s*\(\s*(?:&\s*format!\s*\(\s*{arg_list_ws}\s*\))?\s*\)\s*;?\s*\}}\s*\)\s*\}}\s*\)",
+        r"configured_executor\s*\(\s*\)\s*\.\s*unwrap_or_else\s*\(\s*\|\s*([A-Za-z_]\w*)\s*\|\s*\{\s*"
+        r"fail_boot\s*\(\s*(?:&\s*format!\s*\(([^)]*)\))?\s*\)\s*;?\s*\}\s*\)\s*\}\s*\)",
         stmts[0],
         re.S,
     )
     if not m_exec:
         raise ValueError(f"{target_name} statement 0 must strictly initialize EXECUTOR via configured_executor()")
-    exec_var = m_exec.group(1)
+    exec_var, init_err_var, init_fmt_args = m_exec.groups()
+    if exec_var in RUST_KEYWORDS or init_err_var in RUST_KEYWORDS:
+        raise ValueError(f"{target_name} statement 0 uses reserved keyword as binding")
+    if init_fmt_args is not None:
+        if not re.fullmatch(
+            rf"(?:\s*,\s*{re.escape(init_err_var)}(?:\s*\.\s*[A-Za-z_]\w*)*)*\s*",
+            init_fmt_args,
+        ):
+            raise ValueError(
+                f"{target_name} statement 0 fail_boot format! arguments must only reference {init_err_var!r}, got {init_fmt_args!r}"
+            )
     # Statement 1: decode fuzz input parameter directly (rejecting `&[]` or other constants)
     m_parse = re.fullmatch(
         rf"let\s+Ok\(\s*([A-Za-z_]\w*)\s*\)\s*=\s*parse_fuzzer_input\(\s*{re.escape(param_name)}\s*\)\s*else\s*\{{\s*return\s*;\s*\}}",
@@ -652,6 +687,8 @@ def _validate_guest_target(code_text, target_name):
             f"{target_name} statement 1 must decode {param_name!r} via `let Ok(program) = parse_fuzzer_input({param_name}) else {{ return; }};`"
         )
     prog_var = m_parse.group(1)
+    if prog_var in RUST_KEYWORDS:
+        raise ValueError(f"{target_name} statement 1 uses reserved keyword as binding")
     # Statement 2: match executor.execute(&program) and fail on Crash, BootFailure, Timeout, Hang, and Err.
     m_match = re.match(
         rf"match\s+{re.escape(exec_var)}\s*\.\s*execute\s*\(\s*&\s*{re.escape(prog_var)}\s*\)\s*\{{",
@@ -664,22 +701,34 @@ def _validate_guest_target(code_text, target_name):
     match_end = _scan_balanced(stmts[2], m_match.end() - 1)
     if match_end != len(stmts[2]):
         raise ValueError(f"{target_name} statement 2 has trailing tokens after match block")
-    match_body = _normalize_ws(stmts[2][m_match.end():match_end - 1])
+    raw_match_body = stmts[2][m_match.end():match_end - 1]
+    if re.search(r"\b(?:return|break|continue|loop|while|for|if|else|match|unsafe)\b", raw_match_body):
+        raise ValueError(
+            f"{target_name} match body must not contain control-flow or unsafe keywords: {raw_match_body!r}"
+        )
+    match_body = _normalize_ws(raw_match_body)
     # Enforce an exhaustive six-arm grammar with unconditional panic!/fail_boot actions
-    # and pure field-access logging arguments only (no extra arms, no match guards,
-    # no closures, no function calls in arguments, no cfg!/if branches).
-    arg_list = r"(?:,[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)*"
+    # and logging arguments restricted strictly to each arm's bound non-keyword variable
+    # (and its field accesses), blocking control-flow keywords like `panic!("{:?}", return);`.
+    def _bound_args(group_ref):
+        return rf"(?:,{group_ref}(?:\.[A-Za-z_]\w*)*)*"
+
     expected_match_re = re.compile(
-        r"Ok\(ExecutionResult::Success\([A-Za-z_]\w*\)\)=>\{\},?"
-        rf"Ok\(ExecutionResult::Crash\(([A-Za-z_]\w*)\)\)=>\{{(?:eprintln!\({arg_list}\);)?panic!\({arg_list}\);?\}},?"
-        rf"Ok\(ExecutionResult::BootFailure\(([A-Za-z_]\w*)\)\)=>\{{(?:eprintln!\({arg_list}\);)?fail_boot\(&\2\.classification\);?\}},?"
+        r"Ok\(ExecutionResult::Success\(([A-Za-z_]\w*)\)\)=>\{\},?"
+        rf"Ok\(ExecutionResult::Crash\(([A-Za-z_]\w*)\)\)=>\{{(?:eprintln!\({_bound_args(r'\2')}\);)?panic!\({_bound_args(r'\2')}\);?\}},?"
+        rf"Ok\(ExecutionResult::BootFailure\(([A-Za-z_]\w*)\)\)=>\{{(?:eprintln!\({_bound_args(r'\3')}\);)?fail_boot\(&\3\.classification\);?\}},?"
         r"Ok\(ExecutionResult::Timeout\)=>fail_boot\(\),?"
         r"Ok\(ExecutionResult::Hang\)=>panic!\(\),?"
-        rf"Err\([A-Za-z_]\w*\)=>panic!\({arg_list}\),?"
+        rf"Err\(([A-Za-z_]\w*)\)=>panic!\({_bound_args(r'\4')}\),?"
     )
-    if not expected_match_re.fullmatch(match_body):
+    m_arms = expected_match_re.fullmatch(match_body)
+    if not m_arms:
         raise ValueError(
             f"{target_name} match body must exhaustively fail on Crash/BootFailure/Timeout/Hang/Err without guards or extra arms: {match_body!r}"
+        )
+    if any(binding in RUST_KEYWORDS for binding in m_arms.groups()):
+        raise ValueError(
+            f"{target_name} match arms must not bind reserved Rust keywords: {m_arms.groups()!r}"
         )
 
 MANDATORY_TARGET_REGRESSIONS = {
@@ -739,7 +788,7 @@ def validate_contract(root, contract):
             raise ValueError("target source mismatch")
         if entry["level"] not in {"production-component", "production-parser", "guest-e2e", "model-only"}:
             raise ValueError("unknown coverage level")
-        code_text = strip_rust_comments_and_strings(source.read_text())
+        code_text = strip_rust_comments_and_strings(_read_rust_source_strict(source))
         if entry["campaign"] and (
             entry["level"] == "model-only"
             or any(token in code_text for token in FORBIDDEN_MODEL_TOKENS)

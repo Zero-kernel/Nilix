@@ -88,46 +88,19 @@ impl MockKernelContext {
         };
 
         // Add stdin/stdout/stderr
-        init.open_fds.insert(
-            0,
-            MockFileDescriptor {
-                fd: 0,
-                inode: 1,
-                offset: 0,
-                flags: 0,
-            },
-        );
-        init.open_fds.insert(
-            1,
-            MockFileDescriptor {
-                fd: 1,
-                inode: 2,
-                offset: 0,
-                flags: 1,
-            },
-        );
-        init.open_fds.insert(
-            2,
-            MockFileDescriptor {
-                fd: 2,
-                inode: 3,
-                offset: 0,
-                flags: 1,
-            },
-        );
+        init.open_fds.insert(0, MockFileDescriptor { fd: 0, inode: 1, offset: 0, flags: 0 });
+        init.open_fds.insert(1, MockFileDescriptor { fd: 1, inode: 2, offset: 0, flags: 1 });
+        init.open_fds.insert(2, MockFileDescriptor { fd: 2, inode: 3, offset: 0, flags: 1 });
 
         ctx.processes.insert(1, init);
 
         // Create /dev/null inode
-        ctx.inodes.insert(
-            1,
-            MockInode {
-                ino: 1,
-                size: 0,
-                mode: 0o666,
-                data: Vec::new(),
-            },
-        );
+        ctx.inodes.insert(1, MockInode {
+            ino: 1,
+            size: 0,
+            mode: 0o666,
+            data: Vec::new(),
+        });
 
         ctx
     }
@@ -169,7 +142,9 @@ impl MockKernelContext {
 
     /// Get FD count (for coverage feedback)
     pub fn fd_count(&self) -> usize {
-        self.processes.values().map(|p| p.open_fds.len()).sum()
+        self.processes.values()
+            .map(|p| p.open_fds.len())
+            .sum()
     }
 
     /// Execute a syscall with current context
@@ -216,52 +191,32 @@ impl MockKernelContext {
         let ino = self.alloc_ino();
 
         // Create mock inode
-        self.inodes.insert(
+        self.inodes.insert(ino, MockInode {
             ino,
-            MockInode {
-                ino,
-                size: 0,
-                mode: 0o644,
-                data: Vec::new(),
-            },
-        );
+            size: 0,
+            mode: 0o644,
+            data: Vec::new(),
+        });
 
         // Add to process FD table
-        let proc = self
-            .processes
-            .get_mut(&1)
-            .ok_or(SyscallError::InvalidProcess)?;
-        proc.open_fds.insert(
+        let proc = self.processes.get_mut(&1).ok_or(SyscallError::InvalidProcess)?;
+        proc.open_fds.insert(fd, MockFileDescriptor {
             fd,
-            MockFileDescriptor {
-                fd,
-                inode: ino,
-                offset: 0,
-                flags,
-            },
-        );
+            inode: ino,
+            offset: 0,
+            flags,
+        });
 
         Ok(fd)
     }
 
     fn sys_close(&mut self, fd: u64) -> Result<u64, SyscallError> {
-        let proc = self
-            .processes
-            .get_mut(&1)
-            .ok_or(SyscallError::InvalidProcess)?;
+        let proc = self.processes.get_mut(&1).ok_or(SyscallError::InvalidProcess)?;
         proc.open_fds.remove(&fd).ok_or(SyscallError::BadFd)?;
         Ok(0)
     }
 
-    fn sys_mmap(
-        &mut self,
-        addr: u64,
-        length: u64,
-        prot: u64,
-        flags: u64,
-        _fd: u64,
-        _offset: u64,
-    ) -> Result<u64, SyscallError> {
+    fn sys_mmap(&mut self, addr: u64, length: u64, prot: u64, flags: u64, _fd: u64, _offset: u64) -> Result<u64, SyscallError> {
         if length == 0 || length > (1 << 30) {
             return Err(SyscallError::InvalidArg);
         }
@@ -273,10 +228,7 @@ impl MockKernelContext {
             addr
         };
 
-        let proc = self
-            .processes
-            .get_mut(&1)
-            .ok_or(SyscallError::InvalidProcess)?;
+        let proc = self.processes.get_mut(&1).ok_or(SyscallError::InvalidProcess)?;
         proc.memory_regions.push(MockMemoryRegion {
             start,
             size: length,
@@ -288,14 +240,10 @@ impl MockKernelContext {
     }
 
     fn sys_munmap(&mut self, addr: u64, length: u64) -> Result<u64, SyscallError> {
-        let proc = self
-            .processes
-            .get_mut(&1)
-            .ok_or(SyscallError::InvalidProcess)?;
+        let proc = self.processes.get_mut(&1).ok_or(SyscallError::InvalidProcess)?;
 
         // Find and remove matching region
-        proc.memory_regions
-            .retain(|r| r.start != addr || r.size != length);
+        proc.memory_regions.retain(|r| r.start != addr || r.size != length);
 
         Ok(0)
     }
@@ -328,20 +276,14 @@ impl MockKernelContext {
     }
 
     fn sys_exit(&mut self, code: i32) -> Result<u64, SyscallError> {
-        let proc = self
-            .processes
-            .get_mut(&1)
-            .ok_or(SyscallError::InvalidProcess)?;
+        let proc = self.processes.get_mut(&1).ok_or(SyscallError::InvalidProcess)?;
         proc.state = ProcessState::Zombie;
         proc.exit_code = Some(code);
         Ok(0)
     }
 
     fn sys_kill(&mut self, pid: u64, sig: u64) -> Result<u64, SyscallError> {
-        let proc = self
-            .processes
-            .get_mut(&pid)
-            .ok_or(SyscallError::InvalidProcess)?;
+        let proc = self.processes.get_mut(&pid).ok_or(SyscallError::InvalidProcess)?;
 
         // Add signal to queue
         if sig > 0 && sig < 64 {

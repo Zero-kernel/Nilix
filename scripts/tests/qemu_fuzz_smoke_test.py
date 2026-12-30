@@ -522,6 +522,89 @@ class GuestEvidenceTests(unittest.TestCase):
         self.assertEqual(len(gate_dirs), 1)
         self.assertEqual((gate_dirs[0] / "adapter.status").read_text(), "cleanup-failed\n")
 
+        # PermissionError from os.killpg during timeout cleanup must be wrapped in AdapterCleanupError
+        # and recorded by main() as `cleanup-failed` in adapter.status.
+        perm_gate_out = self.root / "gate-killpg-perm-test"
+        short_proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        try:
+            with patch.object(smoke_mod.os, "killpg", side_effect=PermissionError("EPERM")):
+                with self.assertRaises(smoke_mod.AdapterCleanupError):
+                    smoke_mod._terminate_process_group(
+                        short_proc,
+                        grace_seconds=0.05,
+                        kill_grace_seconds=0.05,
+                    )
+        finally:
+            short_proc.wait(timeout=5)
+        with patch.object(smoke_mod, "source_identity", return_value={"revision": "deadbeef"}), patch.object(
+            smoke_mod.os, "killpg", side_effect=PermissionError("EPERM")
+        ):
+            real_run_adapter = smoke_mod.run_adapter
+            with patch.object(
+                smoke_mod,
+                "run_adapter",
+                side_effect=lambda cmd, cwd, env, log_path, timeout, defer_signal=False: real_run_adapter(
+                    [sys.executable, "-c", "import time; time.sleep(0.4)"],
+                    self.root,
+                    None,
+                    log_path,
+                    0.1,
+                    grace_seconds=0.05,
+                    defer_signal=defer_signal,
+                ),
+            ):
+                rc_perm = smoke_mod.main(
+                    ["--kernel", str(fake_esp / "kernel.elf"), "--artifacts", str(perm_gate_out), "--timeout", "10"]
+                )
+        self.assertEqual(rc_perm, 1)
+        perm_dirs = list(perm_gate_out.glob("gate-*"))
+        self.assertEqual(len(perm_dirs), 1)
+        self.assertEqual((perm_dirs[0] / "adapter.status").read_text(), "cleanup-failed\n")
+
+        # Verify main() receiving SIGTERM finalizes adapter.status, status, elapsed-seconds,
+        # and artifacts.sha256.json BEFORE propagating SIGTERM (exiting -15).
+        main_sig_out = self.root / "gate-main-sigterm"
+        main_sig_pid = self.root / "main-sig-child.pid"
+        main_sig_tmp = self.root / "main-sig-child.pid.tmp"
+        repo_root_early = str(Path(__file__).resolve().parents[2])
+        main_sig_child = (
+            "import os, signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"open({str(main_sig_tmp)!r}, 'w').write(str(os.getpid()))\n"
+            f"os.replace({str(main_sig_tmp)!r}, {str(main_sig_pid)!r})\n"
+            "time.sleep(30)\n"
+        )
+        main_sig_driver = (
+            "import os, pathlib, sys\n"
+            f"sys.path.insert(0, {repo_root_early!r})\n"
+            "import scripts.gates.qemu.qemu_fuzz_smoke as mod\n"
+            "mod.source_identity = lambda *a, **kw: {'revision': 'deadbeef'}\n"
+            "real_ra = mod.run_adapter\n"
+            f"child_cmd = [sys.executable, '-c', {main_sig_child!r}]\n"
+            "mod.run_adapter = lambda cmd, cwd, env, log, timeout, defer_signal=False: "
+            "real_ra(child_cmd, cwd, None, log, 30, grace_seconds=0.3, defer_signal=defer_signal)\n"
+            f"raise SystemExit(mod.main(['--kernel', {str(fake_esp / 'kernel.elf')!r}, '--artifacts', {str(main_sig_out)!r}, '--timeout', '30']))\n"
+        )
+        main_sig_proc = subprocess.Popen([sys.executable, "-c", main_sig_driver])
+        ms_dl = time.monotonic() + 5.0
+        while not main_sig_pid.exists() and time.monotonic() < ms_dl:
+            time.sleep(0.02)
+        self.assertTrue(main_sig_pid.exists(), "main() SIGTERM child did not start")
+        main_sig_child_pid = int(main_sig_pid.read_text())
+        main_sig_proc.send_signal(signal.SIGTERM)
+        self.assertEqual(main_sig_proc.wait(timeout=10), -signal.SIGTERM)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(main_sig_child_pid, 0)
+        ms_dirs = list(main_sig_out.glob("gate-*"))
+        self.assertEqual(len(ms_dirs), 1)
+        self.assertEqual((ms_dirs[0] / "adapter.status").read_text(), f"signal-{int(signal.SIGTERM)}\n")
+        self.assertEqual((ms_dirs[0] / "status").read_text(), f"{128 + int(signal.SIGTERM)}\n")
+        self.assertTrue((ms_dirs[0] / "elapsed-seconds").is_file())
+        self.assertTrue((ms_dirs[0] / "artifacts.sha256.json").is_file())
+        manifest = json.loads((ms_dirs[0] / "artifacts.sha256.json").read_text())
+        self.assertIn("adapter.status", manifest)
+        self.assertIn("status", manifest)
+
         # Synchronized external SIGTERM regressions:
         # 1. Ordinary SIGTERM
         # 2. Repeated SIGTERM delivered explicitly during cleanup

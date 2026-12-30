@@ -89,7 +89,7 @@ PROPERTY_STATUS_RE = re.compile(
 # Match compiler/tool error diagnostics (`error:`, `error :`, `error[E0308] :`) without
 # matching Rust enum/module paths like `HeapAdmissionError::LimitExceeded`.
 RUSTC_OR_TOOL_ERROR_RE = re.compile(
-    r"(?:^|[\s(\[])error(?:\s*\[e\d+\])?\s*:(?!\s*:)", re.IGNORECASE
+    r"(?:^|[\s(\[])error(?:\s*\[e\d+\])?\s*:(?!:)", re.IGNORECASE
 )
 
 
@@ -1229,7 +1229,10 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
             re.search(r"\buse\b[^;]*\$", raw_transcriber)
             or re.search(r"\buse\b[^;]*\bkani\b", raw_transcriber)
             or re.search(r"\bextern\s+crate\b[^;]*(?:\$|\bkani\b)", raw_transcriber)
-            or re.search(r"\bmod\s+(?:[A-Za-z_][A-Za-z0-9_]*|\$\w+)\s*;", raw_transcriber)
+            or re.search(
+                r"\bmod(?:\s+[A-Za-z_][A-Za-z0-9_]*|\s*\$\s*[A-Za-z_][A-Za-z0-9_]*)\s*;",
+                raw_transcriber,
+            )
             or _has_macro_use_attr(raw_transcriber)
         ):
             return {
@@ -1482,7 +1485,7 @@ def _has_preceding_cfg_attr(cleaned, pos):
     return False
 
 
-def _module_contains_proof(body, all_macro_bound, all_mod_bound):
+def _module_contains_proof(body, all_macro_bound, all_mod_bound, unsupported_out=None):
     """Determine conservatively whether a `mod` body generates any proof.
 
     Skips inert `stringify!(...)` argument token trees (unless `stringify` is
@@ -1526,12 +1529,24 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound):
         inherited_mod_bound=all_mod_bound,
     )
     active_body = _mask_spans(body, local_macro_spans + nested_mod_spans + inert_stringify_spans)
-    if (
-        _has_macro_use_attr(active_body)
-        or re.search(r"\buse\b[^;]*\bkani\b", active_body)
-        or re.search(r"\bextern\s+crate\b[^;]*\bkani\b", active_body)
-        or re.search(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;", active_body)
+    found_unsupported = False
+    if _has_macro_use_attr(active_body):
+        found_unsupported = True
+        if unsupported_out is not None:
+            unsupported_out.add("<unsupported_macro_invocation:macro_use>")
+    if re.search(r"\buse\b[^;]*\bkani\b", active_body) or re.search(
+        r"\bextern\s+crate\b[^;]*\bkani\b", active_body
     ):
+        found_unsupported = True
+        if unsupported_out is not None:
+            unsupported_out.add("<unsupported_kani_import>")
+    for ext_mod in re.finditer(
+        r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", active_body
+    ):
+        found_unsupported = True
+        if unsupported_out is not None:
+            unsupported_out.add(f"<unsupported_external_mod:{ext_mod.group(1)}>")
+    if found_unsupported:
         return True
 
     proof_tok_re = re.compile(ANY_KANI_PROOF_TOKEN_RE)
@@ -1581,10 +1596,13 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound):
             continue
         pos += 1
 
+    has_nested_proof = False
     for nested_body in nested_mod_bodies:
-        if _module_contains_proof(nested_body, macro_bound, mod_bound):
-            return True
-    return False
+        if _module_contains_proof(
+            nested_body, macro_bound, mod_bound, unsupported_out=unsupported_out
+        ):
+            has_nested_proof = True
+    return has_nested_proof
 
 
 def _extract_proof_rules(source):
@@ -1672,7 +1690,7 @@ def _extract_proof_rules(source):
     mod_spans = []
     split = set()
     plain = set()
-    active_top = _mask_spans(cleaned, macro_spans + stringify_spans)
+    active_top = _mask_spans(cleaned, macro_spans + top_mod_body_spans + stringify_spans)
     if _has_macro_use_attr(active_top):
         plain.add("<unsupported_macro_invocation:macro_use>")
     if re.search(r"\buse\b[^;]*\bkani\b", active_top) or re.search(
@@ -1688,7 +1706,9 @@ def _extract_proof_rules(source):
         if _in_span(start, stringify_spans):
             continue
         mod_spans.append((start, end_pos))
-        if _module_contains_proof(body_inner, top_macro_bound, top_mod_bound):
+        if _module_contains_proof(
+            body_inner, top_macro_bound, top_mod_bound, unsupported_out=plain
+        ):
             split.add(name)
 
     direct_fn_attr_spans = []
@@ -1888,16 +1908,15 @@ def mutate(contract, args):
             if item_errors and verdict == "failed":
                 verdict = "tool error"
             if verdict != "failed":
-                if not item_errors:
-                    diag = session.get("harness_diagnostics", {}).get(bug["caught_by"], ())
-                    if diag:
-                        item_errors.append(
-                            f"harness {bug['caught_by']} rejected ({verdict}): {'; '.join(diag)}"
-                        )
-                    else:
-                        item_errors.append(
-                            f"harness {bug['caught_by']} did not produce an assertion failure (verdict={verdict!r})"
-                        )
+                diag = session.get("harness_diagnostics", {}).get(bug["caught_by"], ())
+                if diag:
+                    item_errors.append(
+                        f"harness {bug['caught_by']} rejected ({verdict}): {'; '.join(diag)}"
+                    )
+                elif not item_errors:
+                    item_errors.append(
+                        f"harness {bug['caught_by']} did not produce an assertion failure (verdict={verdict!r})"
+                    )
                 print(output[-3000:], file=sys.stderr)
             label = "caught" if verdict == "failed" and not item_errors else f"missed ({verdict})"
             detail["status"] = label
@@ -2025,10 +2044,11 @@ def _load_locked_contract():
 def _check_output_safety(output_path, target_dir=None):
     """Return (safe, reason). Fails closed if output_path aliases any evidence input, lock file, or `src/**/*.rs`."""
     try:
-        resolved_out = Path(output_path).resolve()
-        if resolved_out.name == LOCK_FILENAME:
+        raw_out = Path(output_path)
+        resolved_out = raw_out.resolve()
+        if raw_out.name == LOCK_FILENAME or resolved_out.name == LOCK_FILENAME:
             return False, f"refusing to overwrite runner lock file: {output_path}"
-        if target_dir is not None and resolved_out == (Path(target_dir).resolve() / LOCK_FILENAME):
+        if target_dir is not None and resolved_out == (Path(target_dir) / LOCK_FILENAME).resolve():
             return False, f"refusing to overwrite runner lock file: {output_path}"
         src_root = (HERE / "src").resolve()
         if resolved_out.suffix == ".rs":

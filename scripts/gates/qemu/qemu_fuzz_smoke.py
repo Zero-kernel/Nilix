@@ -603,12 +603,29 @@ class AdapterCleanupError(RuntimeError):
     """Raised when adapter process-group termination cannot be confirmed."""
 
 
+class AdapterSignalError(RuntimeError):
+    """Raised after adapter cleanup when the gate receives a termination signal."""
+
+    def __init__(self, signum, prev_handler=None, cleanup_error=None):
+        detail = f"adapter terminated by signal {signum}"
+        if cleanup_error is not None:
+            detail += f" (cleanup failed: {cleanup_error})"
+        super().__init__(detail)
+        self.signum = signum
+        self.prev_handler = prev_handler
+        self.cleanup_error = cleanup_error
+
+
 def _terminate_process_group(proc, grace_seconds=5.0, kill_grace_seconds=5.0):
     pgid = proc.pid
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         pass
+    except OSError as err:
+        raise AdapterCleanupError(
+            f"failed to send SIGTERM to adapter process group {pgid}: {err}"
+        ) from err
     deadline = time.monotonic() + grace_seconds
     while time.monotonic() < deadline:
         if proc.poll() is not None and not _pgrp_alive(pgid):
@@ -619,6 +636,10 @@ def _terminate_process_group(proc, grace_seconds=5.0, kill_grace_seconds=5.0):
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except OSError as err:
+            raise AdapterCleanupError(
+                f"failed to send SIGKILL to adapter process group {pgid}: {err}"
+            ) from err
         kill_deadline = time.monotonic() + kill_grace_seconds
         while time.monotonic() < kill_deadline:
             if proc.poll() is not None and not _pgrp_alive(pgid):
@@ -638,7 +659,9 @@ class _AdapterTerminated(BaseException):
     """Internal control-flow signal raised by scoped SIGTERM cleanup handler."""
 
 
-def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0):
+def run_adapter(
+    command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0, defer_signal=False
+):
     if (
         isinstance(timeout_seconds, bool)
         or not isinstance(timeout_seconds, (int, float))
@@ -688,14 +711,22 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
         try:
             if proc is not None and (proc.poll() is None or _pgrp_alive(proc.pid)):
                 _terminate_process_group(proc, grace_seconds=grace_seconds)
-        except Exception as err:
+        except AdapterCleanupError as err:
             cleanup_error = err
+        except Exception as err:
+            cleanup_error = AdapterCleanupError(
+                f"adapter process-group cleanup failed: {err}"
+            )
         finally:
             in_critical = False
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
 
     if terminated_by_signal:
+        if defer_signal:
+            raise AdapterSignalError(
+                signal.SIGTERM, prev_handler=prev_sigterm, cleanup_error=cleanup_error
+            )
         if prev_sigterm == signal.SIG_DFL:
             os.kill(os.getpid(), signal.SIGTERM)
         elif callable(prev_sigterm):
@@ -758,6 +789,7 @@ def main(argv=None):
     artifact_root.mkdir(parents=True, exist_ok=True)
     run_root = Path(tempfile.mkdtemp(prefix="gate-", dir=artifact_root))
     status = 1
+    pending_signal = None
     start = time.monotonic()
     try:
         if args.input_manifest and not args.revision:
@@ -775,12 +807,21 @@ def main(argv=None):
             raise RuntimeError("--timeout must be positive")
         (run_root / "command.json").write_text(json.dumps(command) + "\n")
         try:
-            returncode = run_adapter(command, root, env, run_root / "adapter.log", args.timeout)
+            returncode = run_adapter(
+                command, root, env, run_root / "adapter.log", args.timeout, defer_signal=True
+            )
         except AdapterTimeoutError:
             (run_root / "adapter.status").write_text("timeout\n")
             raise
         except AdapterCleanupError:
             (run_root / "adapter.status").write_text("cleanup-failed\n")
+            raise
+        except AdapterSignalError as sig_err:
+            pending_signal = sig_err
+            status = 128 + sig_err.signum
+            (run_root / "adapter.status").write_text(
+                "cleanup-failed\n" if sig_err.cleanup_error else f"signal-{sig_err.signum}\n"
+            )
             raise
         (run_root / "adapter.status").write_text(f"{returncode}\n")
         if returncode != 0:
@@ -805,6 +846,11 @@ def main(argv=None):
                   for path in sorted(run_root.rglob("*")) if path.is_file()}
         (run_root / "artifacts.sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
         print(f"QEMU-FUZZ-GATE ARTIFACTS: {run_root}")
+    if pending_signal is not None:
+        if pending_signal.prev_handler == signal.SIG_DFL:
+            os.kill(os.getpid(), pending_signal.signum)
+        elif callable(pending_signal.prev_handler):
+            pending_signal.prev_handler(pending_signal.signum, None)
     return status
 
 

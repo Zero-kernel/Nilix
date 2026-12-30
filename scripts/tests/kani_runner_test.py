@@ -1117,6 +1117,36 @@ class EvidenceControls(unittest.TestCase):
                     0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
                 ),
             ),
+            (
+                "error_followed_by_absolute_rust_path",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("error: ::foo::bar is unavailable",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
+            (
+                "error_code_followed_by_absolute_rust_path",
+                session_output(
+                    [
+                        harness_block(
+                            name="ebpf::proofs::helper_calls_are_safe::map_update",
+                            end="FAILED",
+                            failed_checks=("error[E0308]: ::foo::T is not assignable",),
+                            summary=" ** 1 of 4 failed",
+                            cover=" ** 1 of 1 cover properties satisfied",
+                        )
+                    ],
+                    0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+                ),
+            ),
         ):
             with self.subTest(bad_mut_case=bad_mut_case):
                 with patch.object(
@@ -1132,6 +1162,32 @@ class EvidenceControls(unittest.TestCase):
                 self.assertTrue(payload["mutation_details"]["update bug"]["errors"])
                 self.assertTrue(payload["errors"])
 
+        # Harness diagnostics must be preserved even when another error (e.g. exit code 137) is also present.
+        infra_mut_out = session_output(
+            [
+                harness_block(
+                    name="ebpf::proofs::helper_calls_are_safe::map_update",
+                    end="FAILED",
+                    failed_checks=("CBMC failed with status 6",),
+                    summary=" ** 1 of 4 failed",
+                    cover=" ** 1 of 1 cover properties satisfied",
+                )
+            ],
+            0, 1, 1, ("ebpf::proofs::helper_calls_are_safe::map_update",),
+        )
+        with patch.object(
+            runner,
+            "kani",
+            side_effect=lambda w, a, t, extra_env=None, exact=False: (
+                (0, baseline_out) if extra_env is None else (137, infra_mut_out)
+            ),
+        ):
+            ok, payload = runner.mutate(contract, args)
+        self.assertFalse(ok)
+        errs = payload["mutation_details"]["update bug"]["errors"]
+        self.assertTrue(any("unexpected exit code 137" in e for e in errs))
+        self.assertTrue(any("CBMC failed with status 6" in e for e in errs))
+
         # Malformed protocol lines and spaced/ANSI diagnostics fail closed during proof sessions too.
         for bad_proof_case, extra_line in (
             ("no_space_thread_prefix", "Thread1: VERIFICATION:- FAILED"),
@@ -1141,6 +1197,8 @@ class EvidenceControls(unittest.TestCase):
             ("spaced_error_colon", "error : solver crashed"),
             ("spaced_error_code_colon", "error[E0308] : mismatched types"),
             ("ansi_colon_sgr_error", "\x1b[38:2:1:2:3merror: compiler failed\x1b[0m"),
+            ("error_abs_path", "error: ::foo::bar is unavailable"),
+            ("error_code_abs_path", "error[E0308]: ::foo::T is not assignable"),
         ):
             with self.subTest(bad_proof_case=bad_proof_case):
                 bad_proof_out = session_output(
@@ -1792,6 +1850,28 @@ class EvidenceControls(unittest.TestCase):
                 "mod extra;\n",
                 {"cap::<unsupported_external_mod:extra>"},
             ),
+            (
+                "macro_generated_spaced_metavar_external_mod",
+                "macro_rules! emit_ext_sp {\n"
+                "    ($n:ident) => {\n"
+                "        #[kani::proof] fn first_ext_sp() {}\n"
+                "        mod $ n;\n"
+                "    };\n"
+                "}\n"
+                "emit_ext_sp!(extra);\n",
+                {"cap::<unsupported_macro_invocation:emit_ext_sp>"},
+            ),
+            (
+                "macro_generated_compact_metavar_external_mod",
+                "macro_rules! emit_ext_cp {\n"
+                "    ($n:ident) => {\n"
+                "        #[kani::proof] fn first_ext_cp() {}\n"
+                "        mod$n;\n"
+                "    };\n"
+                "}\n"
+                "emit_ext_cp!(extra);\n",
+                {"cap::<unsupported_macro_invocation:emit_ext_cp>"},
+            ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
         macro_b, _mod_b = runner._collect_bound_names("use crate::shared::{stringify};")
@@ -1800,7 +1880,8 @@ class EvidenceControls(unittest.TestCase):
             runner._extract_proof_rules("use crate::shared::{stringify};\nstringify!(extra);\n"),
             {"<unsupported_macro_invocation:stringify>"},
         )
-        # Sibling modules must not leak local macro bindings across one another.
+        # Sibling modules must not leak local macro bindings across one another,
+        # and inert stringify! inside inline modules must not cause false drift.
         self.assertEqual(
             runner._extract_proof_rules(
                 "mod a { macro_rules! assert { () => {} } }\n"
@@ -1816,6 +1897,19 @@ class EvidenceControls(unittest.TestCase):
                 "}\n"
             ),
             set(),
+        )
+        self.assertEqual(
+            runner._extract_proof_rules(
+                "mod helper {\n"
+                "    const _: &str = stringify!(mod extra;);\n"
+                "    const __: &str = stringify!(use kani as k;);\n"
+                "}\n"
+            ),
+            set(),
+        )
+        self.assertIn(
+            "<unsupported_external_mod:extra>",
+            runner._extract_proof_rules("mod helper { mod extra; }\n"),
         )
         for case_name, source_text, expected_drift in fail_closed_cases:
             with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
@@ -1903,6 +1997,21 @@ class EvidenceControls(unittest.TestCase):
             safe_lock, lock_reason = runner._check_output_safety(lock_out, target_dir=target_dir)
             self.assertFalse(safe_lock)
             self.assertIn("lock file", lock_reason)
+            # Symlinked .kani-runner.lock -> shared.lock must reject BOTH the symlink and its target.
+            sym_target_dir = Path(tmp) / "sym_target"
+            sym_target_dir.mkdir()
+            shared_lock = sym_target_dir / "shared.lock"
+            shared_lock.write_text("lock-sentinel\n")
+            sym_lock = sym_target_dir / runner.LOCK_FILENAME
+            sym_lock.symlink_to(shared_lock)
+            for candidate in (sym_lock, shared_lock):
+                safe_sym, sym_reason = runner._check_output_safety(candidate, target_dir=sym_target_dir)
+                self.assertFalse(safe_sym)
+                self.assertIn("lock file", sym_reason)
+            with self.assertRaises(SystemExit) as sym_ctx:
+                runner.main(["--target-dir", str(sym_target_dir), "--output", str(sym_lock), "--jobs", "0"])
+            self.assertEqual(sym_ctx.exception.code, 2)
+            self.assertEqual(shared_lock.read_text(), "lock-sentinel\n")
 
             # Invalid CLI arguments with an unambiguous --output must overwrite any stale passed report.
             for cli_err_args in (

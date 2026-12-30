@@ -261,8 +261,43 @@ class FuzzCoverageTests(unittest.TestCase):
                     elf_path.write_text(bad_elf)
                     with self.subTest(mode=mode), self.assertRaises(ValueError):
                         validate_contract(temp_root, self.contract)
+                # Bare CR inside a Rust line comment creates a lexer divergence vs universal newlines.
+                elf_path.write_bytes(
+                    b"#![no_main]\nuse libfuzzer_sys::fuzz_target;\n"
+                    b"fuzz_target!(|data: &[u8]| {\n"
+                    b"// note\r    let _ = kernel_core::validate_elf_image(data);\n"
+                    b"});\n"
+                )
+                with self.subTest(mode="elf_bare_cr_comment"), self.assertRaises(ValueError):
+                    validate_contract(temp_root, self.contract)
             finally:
                 elf_path.write_text(orig_elf)
+
+            # cgroup_sequence must pass zero initial count and an input-derived limit (not constants like 1000, 0).
+            cgroup_path = temp_root / "fuzz/fuzz_targets/fuzz_cgroup_ops.rs"
+            orig_cgroup = cgroup_path.read_text()
+            try:
+                for mode, bad_cgroup in (
+                    (
+                        "cgroup_nonzero_initial_and_zero_limit",
+                        orig_cgroup.replace(
+                            "0, data.first().copied().unwrap_or(0) as u64, data",
+                            "1000, 0, data",
+                        ),
+                    ),
+                    (
+                        "cgroup_constant_zero_limit",
+                        orig_cgroup.replace(
+                            "data.first().copied().unwrap_or(0) as u64",
+                            "0",
+                        ),
+                    ),
+                ):
+                    cgroup_path.write_text(bad_cgroup)
+                    with self.subTest(mode=mode), self.assertRaises(ValueError):
+                        validate_contract(temp_root, self.contract)
+            finally:
+                cgroup_path.write_text(orig_cgroup)
 
             net_path = temp_root / "fuzz/fuzz_targets/fuzz_network_packet.rs"
             orig_net = net_path.read_text()
@@ -401,6 +436,21 @@ class FuzzCoverageTests(unittest.TestCase):
                         orig_qemu.replace(
                             'fail_boot(&format!("executor setup failed: {error:#}"));',
                             'fail_boot(&if cfg!(debug_assertions) { format!("executor setup failed: {error:#}") } else { unsafe { nix::libc::_exit(0) } });',
+                        ),
+                    ),
+                    (
+                        "qemu_crash_panic_return_keyword",
+                        orig_qemu.replace(
+                            'panic!("kernel/QEMU crash: {}", info.classification);',
+                            'panic!("{:?}", return);',
+                        ),
+                    ),
+                    (
+                        "qemu_crash_eprintln_return_keyword",
+                        orig_qemu.replace(
+                            'eprintln!("{}\\n{}", info.serial_log, info.qemu_stderr);',
+                            'eprintln!("{:?}", return);',
+                            1,
                         ),
                     ),
                 ):
