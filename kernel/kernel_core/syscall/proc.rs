@@ -4310,6 +4310,11 @@ fn zombie_wait_event_locked(child: &crate::process::Process) -> WaitEventKind {
     WaitEventKind::Exited(child.exit_code.unwrap_or(0))
 }
 
+#[cfg(test)]
+pub(crate) fn zombie_wait_event_wstatus_for_test(child: &crate::process::Process) -> i32 {
+    zombie_wait_event_locked(child).encode_wstatus()
+}
+
 /// Resource-usage snapshot captured from a waited-for child before cleanup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct WaitChildRusage {
@@ -4321,8 +4326,8 @@ pub(super) struct WaitChildRusage {
 impl WaitChildRusage {
     #[inline]
     pub(super) fn from_child_locked(child: &crate::process::Process) -> Self {
-        let self_s = child.sys_ticks as u64;
-        let self_u = child.cpu_time.saturating_sub(self_s);
+        let self_s = child.sys_ticks_u64();
+        let self_u = child.user_ticks();
         let (exited_u, exited_s) = child.thread_group.exited_member_ticks();
         let (cu, cs, cmaxrss) = child.thread_group.children_rusage();
         let self_rss = if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated) {
@@ -4372,8 +4377,8 @@ impl WaitChildRusage {
             if let Some(arc) = slot {
                 let p = arc.lock();
                 if p.tgid == child_tgid && Arc::ptr_eq(&p.thread_group, &group) {
-                    let s = p.sys_ticks as u64;
-                    let u = p.cpu_time.saturating_sub(s);
+                    let s = p.sys_ticks_u64();
+                    let u = p.user_ticks();
                     live_u = live_u.saturating_add(u);
                     live_s = live_s.saturating_add(s);
                 }

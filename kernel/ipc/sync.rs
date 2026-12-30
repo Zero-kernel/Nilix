@@ -1304,6 +1304,9 @@ impl WaitQueue {
                 None => (false, false, false),
             };
             if !still_blocked || aborted {
+                if !still_blocked {
+                    process::rearm_current_exec_clock_process_ctx();
+                }
                 return (aborted, still_queued);
             }
             kernel_core::wait_kick::halt_blocked_wait_with_lazy_tlb(snapshot, &mut lazy_tlb);
@@ -1337,6 +1340,7 @@ impl WaitQueue {
             WaitOutcome::Woken
         };
         self.reclaim_empty_waiter_capacity();
+        process::rearm_current_exec_clock_process_ctx();
         outcome
     }
 
@@ -1928,12 +1932,21 @@ impl WaitQueue {
                 // prepare_to_wait (state IS Blocked), so their behavior is
                 // byte-identical.
                 if let Some(proc_arc) = proc_arc {
+                    let is_current = process::current_pid() == Some(pid);
                     let mut proc = proc_arc.lock();
                     if proc.waitq_addr == self as *const Self as usize {
                         proc.waitq_addr = 0;
                     }
                     if proc.state == ProcessState::Blocked {
                         proc.enter_ready_at(kernel_core::get_ticks());
+                    }
+                    if is_current
+                        && proc.on_cpu.load(Ordering::Acquire)
+                        && !proc.is_sleep_armed()
+                        && matches!(proc.state, ProcessState::Running | ProcessState::Ready)
+                        && !proc.eevdf.is_exec_active()
+                    {
+                        proc.arm_exec_clock_now();
                     }
                 }
 

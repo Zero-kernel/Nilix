@@ -203,7 +203,14 @@ pub(super) fn sys_shmat(shmid: i32, shmaddr: usize, shmflg: i32) -> SyscallResul
     } else {
         shmaddr
     };
-    let fixed = effective_addr != 0;
+    use super::memory::MmapArm;
+    let arm = if remap {
+        MmapArm::Fixed
+    } else if effective_addr != 0 {
+        MmapArm::Exact
+    } else {
+        MmapArm::Auto
+    };
 
     let mut prot = PROT_READ;
     if !rdonly {
@@ -230,8 +237,7 @@ pub(super) fn sys_shmat(shmid: i32, shmaddr: usize, shmflg: i32) -> SyscallResul
         effective_addr,
         aligned_len,
         prot,
-        fixed,
-        remap,
+        arm,
         backing,
         Some(attach_token),
     )

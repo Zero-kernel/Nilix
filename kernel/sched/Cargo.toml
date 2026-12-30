@@ -29,3 +29,6 @@ klog = { path = "../klog" }
 mm = { path = "../mm" }
 # R190-4: cpuset management is MAC-mediated (hook_sched_cpuset).
 lsm = { path = "../lsm" }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+kernel_core = { path = "../kernel_core", features = ["host_harness"] }

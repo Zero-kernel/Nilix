@@ -244,6 +244,7 @@ pub(super) fn sys_cgroup_destroy(cgroup_id: u64) -> Result<usize, SyscallError> 
             );
             Ok(0)
         }
+        Err(cgroup::CgroupError::OutOfMemory) => Err(SyscallError::ENOMEM),
         Err(cgroup::CgroupError::NotFound) => Err(SyscallError::ENOENT),
         Err(cgroup::CgroupError::NotEmpty) => Err(SyscallError::EBUSY),
         Err(cgroup::CgroupError::PermissionDenied) => Err(SyscallError::EPERM),
@@ -343,10 +344,69 @@ pub(super) fn cgroup_is_descendant_of(target_id: u64, ancestor_id: u64) -> bool 
 ///
 /// Delegated managers must own **both** source and destination
 /// (shared with cgroupfs via `cgroup::authorize_cgroup_migrate`).
+/// Settle active local/remote execution and synchronously flush all source
+/// cgroup debts (usage-only + quota-bearing + mode-only, preserving mode split)
+/// under the held `Process` lock BEFORE `migrate_task` releases `from_id`'s
+/// freeze. Clocks are sampled INSIDE this locked settlement boundary (after
+/// destination precharge), never at syscall entry (B4-01 / C4-M2).
+#[inline]
+fn settle_and_flush_source_cgroup_for_attach_locked(
+    proc: &mut crate::process::Process,
+    pid: crate::process::ProcessId,
+    sample_exec_clock: &mut impl FnMut() -> (u64, u64),
+    sample_flush_clock: &mut impl FnMut() -> u64,
+) -> (
+    bool,
+    Option<crate::sched_policy::RemoteSettleOutcome>,
+    Option<u64>,
+) {
+    let is_self = current_pid() == Some(pid);
+    let (now_mono_ns, now_budget_ns) = sample_exec_clock();
+    let remote_outcome = crate::process::settle_exec_for_cgroup_migrate_locked_at_with_outcome(
+        proc,
+        now_mono_ns,
+        now_budget_ns,
+    );
+    let debts = crate::process::take_cgroup_debts_locked(proc);
+    let flush_now_ns = sample_flush_clock();
+    let source_throttled =
+        crate::process::flush_cgroup_debt_snapshot_with_throttle(debts, flush_now_ns);
+    (is_self, remote_outcome, source_throttled)
+}
+
 pub(super) fn sys_cgroup_attach(
     cgroup_id: u64,
     entry_proc: Option<&crate::process::ProcessArc>,
 ) -> Result<usize, SyscallError> {
+    sys_cgroup_attach_with_clock(
+        cgroup_id,
+        entry_proc,
+        || {
+            (
+                crate::time::monotonic_ns(),
+                crate::time::get_ticks().saturating_mul(1_000_000),
+            )
+        },
+        || crate::current_timestamp_ms().saturating_mul(1_000_000),
+    )
+}
+
+/// Deterministic-clock core of [`sys_cgroup_attach`] (used directly by
+/// `sys_cgroup_attach` and hosted migration regressions — B4-01 / C4-M2).
+///
+/// `sample_exec_clock` is invoked ONLY inside the locked target PCB critical
+/// section immediately before source settlement (after destination precharge);
+/// `sample_flush_clock` is invoked immediately before flushing source debts.
+pub(crate) fn sys_cgroup_attach_with_clock<FExec, FFlush>(
+    cgroup_id: u64,
+    entry_proc: Option<&crate::process::ProcessArc>,
+    mut sample_exec_clock: FExec,
+    mut sample_flush_clock: FFlush,
+) -> Result<usize, SyscallError>
+where
+    FExec: FnMut() -> (u64, u64),
+    FFlush: FnMut() -> u64,
+{
     let pid = crate::process::current_pid().ok_or(SyscallError::ESRCH)?;
     let process = match entry_proc {
         Some(proc_arc) => proc_arc.clone(),
@@ -485,12 +545,49 @@ pub(super) fn sys_cgroup_attach(
         });
     }
 
+    // Sample destination's committed `(cg_scale, com_gen)` BEFORE settling
+    // source execution (`B29-03`) so the destination baseline generation is
+    // strictly <= the migration execution clock anchor; any subsequent weight
+    // change at the destination splits accurately on the next accounting call.
+    let dest_weight_before = cgroup::effective_committed_cpu_weight_scale_blocking(cgroup_id);
+
+    // Settle any active self-execution interval and flush any accumulated
+    // source cgroup debt BEFORE `migrate_task` releases `from_id`'s membership
+    // freeze so `from_id` cannot be deleted before its deferred cpuacct/quota
+    // charge lands on `from_id` and its surviving ancestors.
+    let (is_self, remote_outcome, source_throttled) =
+        settle_and_flush_source_cgroup_for_attach_locked(
+            &mut proc,
+            pid,
+            &mut sample_exec_clock,
+            &mut sample_flush_clock,
+        );
+
     let task_is_runnable = proc.reconcile_runnable_for_migration_locked(crate::get_ticks());
     if let Err(error) =
         cgroup::migrate_task_with_runnable(pid as u64, from_id, cgroup_id, Some(task_is_runnable))
     {
         cgroup::uncharge_memory(cgroup_id, total_charged_bytes);
         cgroup::uncharge_fds(cgroup_id, fd_count);
+        drop(proc);
+        // Deliver any already-committed rescheduling obligation from
+        // pre-migration settlement or source-cgroup debt flush even though
+        // `migrate_task` failed (A8-MAJOR-05).
+        if is_self {
+            if source_throttled.is_some() {
+                crate::scheduler_hook::mark_mandatory_desched_retry();
+            }
+        } else if let Some(out) = remote_outcome {
+            if let Some(until) = source_throttled {
+                cgroup::note_throttle_expiry_on_cpu(out.owner_cpu, until);
+            }
+            if out.need_kick || source_throttled.is_some() {
+                if out.owner_cpu < 64 {
+                    crate::process::notify_cpuset_kick_cpus(1u64 << out.owner_cpu);
+                }
+                crate::scheduler_hook::notify_sched_param_changed(pid);
+            }
+        }
         return match error {
             cgroup::CgroupError::OutOfMemory => Err(SyscallError::ENOMEM),
             cgroup::CgroupError::NotFound => Err(SyscallError::ENOENT),
@@ -507,19 +604,20 @@ pub(super) fn sys_cgroup_attach(
     cgroup::commit_memory_peak(cgroup_id);
     cgroup::uncharge_fds(from_id, fd_count);
 
-    // Land any contention-deferred CPU-quota debt on the old cgroup
-    // before re-pointing the PCB.
-    let quota_debt = (proc.cpu_quota_debt_cgid, proc.cpu_quota_debt_ns);
-    proc.cpu_quota_debt_ns = 0;
-    cgroup::flush_cpu_quota_debt(
-        quota_debt.0,
-        quota_debt.1,
-        crate::current_timestamp_ms().saturating_mul(1_000_000),
-    );
-
-    proc.set_cgroup_id(cgroup_id);
+    proc.set_cgroup_id_with_weight(cgroup_id, dest_weight_before);
     drop(proc);
-    cgroup::notify_task_migrated_cpuset(cgroup_id, crate::process::current_pid() == Some(pid));
+    if is_self {
+        // Revalidate the destination cgroup's quota/throttle state before
+        // returning to userspace, persisting across transient lock contention.
+        crate::scheduler_hook::mark_mandatory_desched_retry();
+    } else if let Some(out) = remote_outcome {
+        if out.need_kick && out.owner_cpu < 64 {
+            crate::process::notify_cpuset_kick_cpus(1u64 << out.owner_cpu);
+        }
+        crate::scheduler_hook::notify_sched_param_changed(pid);
+    }
+    cgroup::notify_task_migrated_cpuset(cgroup_id, is_self);
+    cgroup::reclaim_empty_evicted_archives_process_ctx();
     let _ = audit::emit_cgroup_governance_event(
         get_audit_subject(),
         audit::AuditCgroupGovernanceOp::Attach,
@@ -701,6 +799,7 @@ pub(super) fn sys_cgroup_set_limit(
             );
             Ok(0)
         }
+        Err(cgroup::CgroupError::OutOfMemory) => Err(SyscallError::ENOMEM),
         Err(cgroup::CgroupError::ControllerDisabled) => Err(SyscallError::ENOENT),
         Err(cgroup::CgroupError::InvalidLimit) => Err(SyscallError::EINVAL),
         Err(_) => Err(SyscallError::EINVAL),
@@ -818,4 +917,326 @@ pub(super) fn cgroup_stats_collect_and_copy(
         copy_cgroup_stats_to_user(buf, &result, copy_len)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cgroup_attach_exec_tests {
+    use super::*;
+    use crate::cgroup::{self, CgroupControllers, CgroupLimits};
+    use crate::process::{
+        current_pid, force_init_current_pid, set_current_pid, Process, ProcessNameSnapshot,
+        PROCESS_TABLE,
+    };
+
+    #[test]
+    fn sys_cgroup_attach_settles_active_exec_and_preserves_usage_quota_mode_split() {
+        struct AttachFixtureGuard {
+            pid: Option<usize>,
+            saved_pid: Option<usize>,
+            saved_need_resched: bool,
+            saved_mandatory_desched: bool,
+            src_id: Option<u64>,
+            dst_id: Option<u64>,
+            parent_id: Option<u64>,
+        }
+        impl Drop for AttachFixtureGuard {
+            fn drop(&mut self) {
+                set_current_pid(self.saved_pid);
+                if self.saved_mandatory_desched {
+                    crate::scheduler_hook::mark_mandatory_desched_retry();
+                } else {
+                    crate::scheduler_hook::clear_mandatory_desched_retry();
+                }
+                crate::scheduler_hook::restore_need_resched(self.saved_need_resched);
+                if let Some(pid) = self.pid {
+                    let removed = {
+                        let mut table = PROCESS_TABLE.lock();
+                        if pid < table.len() {
+                            table[pid].take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ref arc) = removed {
+                        let cid = arc.lock().cgroup_id;
+                        if let Some(cg) = cgroup::lookup_cgroup(cid) {
+                            let _ = cg.detach_task(pid as u64);
+                        }
+                    }
+                    drop(removed);
+                }
+                if let Some(id) = self.dst_id {
+                    let _ = cgroup::delete_cgroup(id);
+                }
+                if let Some(id) = self.src_id {
+                    let _ = cgroup::delete_cgroup(id);
+                }
+                if let Some(id) = self.parent_id {
+                    let _ = cgroup::delete_cgroup(id);
+                }
+                cgroup::reset_throttle_trackers_for_test();
+            }
+        }
+
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        cgroup::init();
+        cgroup::reset_throttle_trackers_for_test();
+        force_init_current_pid();
+
+        let mut fx = AttachFixtureGuard {
+            pid: None,
+            saved_pid: current_pid(),
+            saved_need_resched: crate::scheduler_hook::is_need_resched_pending(),
+            saved_mandatory_desched: crate::scheduler_hook::is_mandatory_desched_pending(),
+            src_id: None,
+            dst_id: None,
+            parent_id: None,
+        };
+        crate::scheduler_hook::clear_mandatory_desched_retry();
+        crate::scheduler_hook::restore_need_resched(false);
+
+        let parent = cgroup::create_cgroup(0, CgroupControllers::CPU | CgroupControllers::PIDS)
+            .expect("attach parent cg");
+        fx.parent_id = Some(parent.id());
+        let src =
+            cgroup::create_cgroup(parent.id(), CgroupControllers::CPU).expect("attach src cg");
+        fx.src_id = Some(src.id());
+        let dst =
+            cgroup::create_cgroup(parent.id(), CgroupControllers::CPU).expect("attach dst cg");
+        fx.dst_id = Some(dst.id());
+        src.set_limit(CgroupLimits {
+            cpu_max: Some((300, 100_000)),
+            ..Default::default()
+        })
+        .expect("set 300 us src quota");
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        fx.pid = Some(pid);
+        let pcb = Process::try_new_pcb(
+            pid,
+            0,
+            ProcessNameSnapshot::from_parts("attach_mig", ""),
+            120,
+        )
+        .expect("attach mig pcb");
+        let caller_euid = {
+            let p = pcb.lock();
+            p.shared_credentials().try_read().expect("creds").euid
+        };
+        cgroup::delegate_cgroup(parent.id(), Some(caller_euid), true)
+            .expect("delegate attach parent");
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = src.id();
+            proc.last_cpu = 0;
+            proc.on_cpu
+                .store(true, core::sync::atomic::Ordering::Release);
+            proc.cpu_quota_debt_cgid = src.id();
+            proc.cpu_quota_debt_ns = 150_000;
+            {
+                let ext = proc.exec_ext_mut();
+                ext.cpu_quota_sys_debt_ns = 60_000;
+                ext.cpu_usage_debt_ns = 400_000;
+                ext.cpu_usage_sys_debt_ns = 160_000;
+            }
+            // Start active self-execution at 30.0 ms.
+            proc.eevdf.arm_exec(30_000_000);
+        }
+        src.attach_task(pid as u64).expect("attach to src");
+        {
+            let mut table = PROCESS_TABLE.lock();
+            let prev = table[pid].replace(pcb.clone());
+            drop(table);
+            drop(prev);
+        }
+        set_current_pid(Some(pid));
+
+        // Early rejection before PCB lock (non-existent target cgroup ID):
+        // settlement and flush clocks MUST NOT be sampled (C5-m4).
+        let mut rejected_exec_calls = 0usize;
+        let mut rejected_flush_calls = 0usize;
+        assert_eq!(
+            sys_cgroup_attach_with_clock(
+                9_999_999,
+                Some(&pcb),
+                || {
+                    rejected_exec_calls += 1;
+                    (30_050_000, 30_000_000)
+                },
+                || {
+                    rejected_flush_calls += 1;
+                    30_000_000
+                },
+            ),
+            Err(SyscallError::ENOENT)
+        );
+        assert_eq!(rejected_exec_calls, 0);
+        assert_eq!(rejected_flush_calls, 0);
+
+        // Prove `sys_cgroup_attach_with_clock` samples clocks STRICTLY INSIDE
+        // the locked settlement boundary (after precharging), NOT at syscall
+        // entry (B4-01 / C4-M2 / C5-m4): `pcb.try_lock().is_none()` proves the
+        // target PCB lock is already held when `exec_clock` runs!
+        let mut exec_clock_calls = 0usize;
+        let mut flush_clock_calls = 0usize;
+        let res = sys_cgroup_attach_with_clock(
+            dst.id(),
+            Some(&pcb),
+            || {
+                exec_clock_calls += 1;
+                assert!(
+                    pcb.try_lock().is_none(),
+                    "settlement clock must be sampled while target PCB lock is held (C5-m4)"
+                );
+                (30_050_000, 30_000_000)
+            },
+            || {
+                flush_clock_calls += 1;
+                30_000_000
+            },
+        );
+        assert_eq!(res, Ok(0), "full sys_cgroup_attach_with_clock must succeed");
+        assert_eq!(exec_clock_calls, 1);
+        assert_eq!(flush_clock_calls, 1);
+
+        {
+            let proc = pcb.lock();
+            assert_eq!(proc.cgroup_id, dst.id());
+            assert_eq!(proc.cpu_quota_debt_ns, 0);
+            assert_eq!(proc.exec_ext().cpu_usage_debt_ns, 0);
+            assert_eq!(proc.eevdf.exec_start_ns, 30_050_000);
+        }
+
+        let stats = src.get_stats();
+        assert_eq!(stats.cpu_time_ns, 600_000);
+        assert_eq!(stats.cpu_system_ns, 220_000);
+        assert_eq!(stats.cpu_user_ns, 380_000);
+        assert_eq!(dst.get_stats().cpu_time_ns, 0);
+        // Only 150 us + 50 us = 200 us (< 300 us quota) hit quota; 400 us usage-only did not!
+        assert_eq!(stats.cpu_nr_throttled, 0);
+
+        // C9-m2 / A8-MAJOR-05: Failed self-migration (`pids.max = 0`) after
+        // source debt flush trips source finite `cpu.max` quota MUST still set
+        // `mandatory_desched_retry`!
+        let blocked_dst = cgroup::create_cgroup(
+            parent.id(),
+            CgroupControllers::CPU | CgroupControllers::PIDS,
+        )
+        .expect("blocked dst");
+        let _cleanup_blocked = {
+            struct DropGuard(u64);
+            impl Drop for DropGuard {
+                fn drop(&mut self) {
+                    crate::scheduler_hook::clear_mandatory_desched_retry();
+                    let _ = cgroup::delete_cgroup(self.0);
+                }
+            }
+            DropGuard(blocked_dst.id())
+        };
+        blocked_dst
+            .set_limit(CgroupLimits {
+                pids_max: Some(0),
+                ..Default::default()
+            })
+            .expect("blocked pids.max = 0");
+        dst.set_limit(CgroupLimits {
+            cpu_max: Some((20, 100_000)),
+            ..Default::default()
+        })
+        .expect("dst 20us quota");
+        {
+            let mut proc = pcb.lock();
+            proc.cpu_quota_debt_cgid = dst.id();
+            proc.cpu_quota_debt_ns = 50_000;
+            proc.exec_ext_mut().cpu_quota_sys_debt_ns = 10_000;
+        }
+        crate::scheduler_hook::clear_mandatory_desched_retry();
+        let fail_res = sys_cgroup_attach_with_clock(
+            blocked_dst.id(),
+            Some(&pcb),
+            || (30_050_000, 30_000_000),
+            || 30_000_000,
+        );
+        assert_eq!(fail_res, Err(SyscallError::EAGAIN));
+        assert_eq!(dst.get_stats().cpu_nr_throttled, 1);
+        assert!(
+            crate::scheduler_hook::is_mandatory_desched_pending(),
+            "failed self-migration tripping source quota must set mandatory_desched_retry (A8-MAJOR-05 / C9-m2)"
+        );
+        crate::scheduler_hook::clear_mandatory_desched_retry();
+        dst.set_limit(CgroupLimits {
+            cpu_max: Some((u64::MAX, 100_000)),
+            ..Default::default()
+        })
+        .expect("restore dst unlimited");
+
+        // C30-m3 / B29-03: Verify destination committed weight is sampled
+        // BEFORE source settlement in `sys_cgroup_attach_with_clock`: inject a
+        // destination weight publication (`100 -> 50 @ 35ms`) inside the locked
+        // source-settlement clock hook so `[34ms, 36ms)` after attach splits
+        // across `35ms` (`1ms @ 1024 + 1ms @ 512 = 3_000_000` vns), proving
+        // pre-settlement baseline sampling rather than post-settlement `512`
+        // (which would misprice as `4_000_000` vns)!
+        let dst_pre_w = cgroup::create_cgroup(
+            parent.id(),
+            CgroupControllers::CPU | CgroupControllers::PIDS,
+        )
+        .expect("create dst_pre_w");
+        let _cleanup_dst_pre_w = {
+            struct DropGuard(cgroup::CgroupArc, u64);
+            impl Drop for DropGuard {
+                fn drop(&mut self) {
+                    let _ = self.0.detach_task(self.1);
+                    let _ = cgroup::delete_cgroup(self.0.id());
+                }
+            }
+            DropGuard(dst_pre_w.clone(), pid as u64)
+        };
+        {
+            let mut proc = pcb.lock();
+            proc.sched_policy = crate::sched_policy::SCHED_OTHER;
+            proc.eevdf.short_burst = false;
+            proc.eevdf.place(10_000_000, false);
+            proc.on_cpu
+                .store(true, core::sync::atomic::Ordering::Release);
+            crate::sched_policy::arm_task_exec(&mut proc, 0, 33_000_000, 33_000_000);
+        }
+        let mut injected_dst_pub = false;
+        let pre_w_res = sys_cgroup_attach_with_clock(
+            dst_pre_w.id(),
+            Some(&pcb),
+            || {
+                if !injected_dst_pub {
+                    injected_dst_pub = true;
+                    dst_pre_w
+                        .set_limit_with_clock(
+                            CgroupLimits {
+                                cpu_weight: Some(50),
+                                ..Default::default()
+                            },
+                            || (35_000_000, 35_000_000),
+                        )
+                        .expect("inject dst 50 @ 35ms during source settlement");
+                }
+                (34_000_000, 34_000_000)
+            },
+            || 34_000_000,
+        );
+        assert_eq!(pre_w_res, Ok(0));
+        {
+            let mut proc = pcb.lock();
+            let vr_before = proc.eevdf.vruntime;
+            let _ = crate::sched_policy::account_fair_slice_update_at(
+                &mut proc, 2_000_000, 36_000_000, 1_000_000,
+            );
+            assert_eq!(
+                proc.eevdf.vruntime - vr_before,
+                3_000_000,
+                "pre-settlement destination weight sampling must split [34ms,36ms) at 35ms -> 1ms@1024 + 1ms@512 = 3ms (C30-m3 / B29-03)"
+            );
+            assert_eq!(proc.eevdf.weight, 512);
+        }
+    }
 }
