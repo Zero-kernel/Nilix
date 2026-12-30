@@ -1020,15 +1020,22 @@ class EvidenceControls(unittest.TestCase):
             mock_kani.assert_not_called()
 
     def test_undeclared_handles_comments_char_literals_macros_spacing_and_modules(self):
+        # 1. Valid-Rust supported patterns (all distinct declarations, no unresolved macros).
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp)
             (src / "cap").mkdir()
             (src / "cap/proofs.rs").write_text(
                 "const QUOTE: char = '\"';\n"
                 "const BQUOTE: u8 = b'\"';\n"
+                "const _: &str = stringify!(#[kani::proof] fn ignored_top_stringify() {});\n"
+                "fn helper_fn(_x: u32) {}\n"
                 "mod helper_only {\n"
                 "    // #[kani::proof]\n"
-                "    fn util() { let _ = \"#[kani::proof] {\"; }\n"
+                "    fn util() {\n"
+                "        let _ = \"#[kani::proof] {\";\n"
+                "        let _ = stringify!(#[kani::proof] fn ignored_mod_stringify() {});\n"
+                "        assert!(true);\n"
+                "    }\n"
                 "}\n"
                 "#[kani::proof]\n"
                 "// explanation comment\n"
@@ -1051,68 +1058,15 @@ class EvidenceControls(unittest.TestCase):
                 "emit_param![macro_param_bracket];\n"
                 "emit_param /* comment */ ! { macro_param_spaced_bang }\n"
                 "macro_rules! emit_second { ($rule:ident, $name:ident) => { #[kani::proof] fn $name() { $rule(0); } } }\n"
-                "emit_second!(declared_rule, macro_second_arg_rule);\n"
+                "emit_second!(helper_fn, macro_second_arg_rule);\n"
                 "macro_rules! emit_with_helper_mod { ($helper:ident, $proof:ident) => { mod $helper { pub const N: u32 = 1; } #[kani::proof] fn $proof() { assert!($helper::N == 1); } } }\n"
-                "emit_with_helper_mod!(declared_rule, macro_helper_mod_proof);\n"
-                "macro_rules! emit_mixed_proof_mod { ($m:ident, $p:ident) => { mod $m { #[kani::proof] fn inner() {} } #[kani::proof] fn $p() {} } }\n"
-                "emit_mixed_proof_mod!(declared_rule, mixed_extra);\n"
-                "macro_rules! emit_rep { ($($name:ident),+) => { $(#[kani::proof] fn $name() {})+ } }\n"
-                "emit_rep!(rep_a, rep_b);\n"
-                "macro_rules! emit_shadow { ($first:ident, $second:ident) => { #[kani::proof] fn $first() {} } }\n"
-                "emit_shadow!(shadow_first_rule, declared_rule);\n"
-                "mod inner_shadow {\n"
-                "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { 1 } }\n"
-                "    fn helper() { let _ = emit_shadow!(a, b); }\n"
-                "}\n"
-                "mod helper_fn_local_shadow {\n"
-                "    fn helper() {\n"
-                "        macro_rules! emit_shadow { ($first:ident, $second:ident) => { 1 } }\n"
-                "        let _ = emit_shadow!(a, b);\n"
-                "    }\n"
-                "}\n"
-                "mod helper_nested_mod_shadow {\n"
-                "    mod deep {\n"
-                "        macro_rules! emit_shadow { ($first:ident, $second:ident) => { 1 } }\n"
-                "        fn helper() { let _ = emit_shadow!(a, b); }\n"
-                "    }\n"
-                "}\n"
-                "fn fn_local_shadow() {\n"
-                "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { 1 } }\n"
-                "    let _ = emit_shadow!(a, b);\n"
-                "}\n"
-                "const _: () = {\n"
-                "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { 2 } }\n"
-                "};\n"
-                "macro_rules! unexpanded_outer { () => { macro_rules! emit_shadow { ($first:ident, $second:ident) => { 3 } } } }\n"
-                "macro_rules! unexpanded_paren ( () => ( macro_rules! emit_shadow { ($first:ident, $second:ident) => { 4 } } ) );\n"
-                "macro_rules! unexpanded_bracket [ () => [ macro_rules! emit_shadow { ($first:ident, $second:ident) => { 5 } } ] ];\n"
-                "emit_shadow!(shadow_still_first_rule, declared_rule);\n"
-                "macro_rules! emit_shadow { ($first:ident, $second:ident) => { #[kani::proof] fn $second() {} } }\n"
-                "emit_shadow!(unused_arg, shadow_second_rule);\n"
-                "macro_rules! emit_cfg_shadow { ($n:ident) => { #[kani::proof] fn $n() {} } }\n"
-                "#[cfg(any())]\n"
-                "macro_rules! emit_cfg_shadow { ($n:ident) => { 0 } }\n"
-                "emit_cfg_shadow!(cfg_shadowed_rule);\n"
+                "emit_with_helper_mod!(helper_mod_arg, macro_helper_mod_proof);\n"
+                "macro_rules! unexpanded_outer { () => { macro_rules! emit_param { ($name:ident) => { 3 } } } }\n"
+                "macro_rules! unexpanded_paren ( () => ( macro_rules! emit_param { ($name:ident) => { 4 } } ) );\n"
+                "macro_rules! unexpanded_bracket [ () => [ macro_rules! emit_param { ($name:ident) => { 5 } } ] ];\n"
+                "emit_param!(still_active_after_nested_defs);\n"
                 "macro_rules! prove_for_free_slots { ($r:ident: $($c:ident = $n:literal),+) => { mod $r { $(#[kani::proof] fn $c() {})+ } } }\n"
-                "macro_rules! prove_for_one { ($r:ident) => { prove_for_free_slots!($r: free0 = 0); } }\n"
-                "prove_for_one!(forwarded_rule);\n"
-                "macro_rules! wrapper_before_def { ($n:ident) => { emit_defined_later!($n); } }\n"
-                "macro_rules! emit_defined_later { ($n:ident) => { #[kani::proof] fn $n() {} } }\n"
-                "wrapper_before_def!(hidden_after_wrapper);\n"
-                "macro_rules! pair_direct_and_fwd { ($a:ident, $b:ident) => { #[kani::proof] fn $a() {} emit_param!($b); } }\n"
-                "pair_direct_and_fwd!(declared_rule, hidden_second);\n"
-                "macro_rules! prove_for_local_fn { ($a:ident) => { #[kani::proof] fn $a() {} } }\n"
-                "macro_rules! fwd_local_prove_for { ($a:ident) => { prove_for_local_fn!($a); } }\n"
-                "fwd_local_prove_for!(declared_rule);\n"
-                "mod local_mod_forward {\n"
-                "    macro_rules! loads { () => { prove_accesses!(BPF_LDX); } }\n"
-                "    loads!();\n"
-                "}\n"
-                "mod local_mod_cfg_shadow {\n"
-                "    #[cfg(any())]\n"
-                "    macro_rules! prove_accesses { ($c:ident) => {} }\n"
-                "    prove_accesses!(BPF_LDX);\n"
-                "}\n"
+                "prove_for_free_slots!(macro_mod_rule: free0 = 0);\n"
                 "#[kani::proof]\n"
                 "fn declared_rule() {}\n"
                 "mod split_rule {\n"
@@ -1141,21 +1095,137 @@ class EvidenceControls(unittest.TestCase):
                     "cap::macro_param_spaced_bang",
                     "cap::macro_second_arg_rule",
                     "cap::macro_helper_mod_proof",
-                    "cap::<unsupported_macro_invocation:emit_mixed_proof_mod>",
-                    "cap::<unsupported_macro_invocation:emit_rep>",
-                    "cap::<unsupported_macro_invocation:emit_cfg_shadow>",
-                    "cap::<unsupported_macro_invocation:wrapper_before_def>",
-                    "cap::<unsupported_macro_invocation:pair_direct_and_fwd>",
-                    "cap::<unsupported_macro_invocation:fwd_local_prove_for>",
-                    "cap::shadow_first_rule",
-                    "cap::shadow_still_first_rule",
-                    "cap::shadow_second_rule",
-                    "cap::forwarded_rule",
-                    "cap::local_mod_forward",
-                    "cap::local_mod_cfg_shadow",
+                    "cap::still_active_after_nested_defs",
+                    "cap::macro_mod_rule",
                     "newmod::hidden_rule",
                 },
             )
+
+        # 2. Isolated valid-Rust fail-closed fixtures for unsupported macro & module patterns.
+        fail_closed_cases = (
+            (
+                "mixed_proof_mod",
+                "macro_rules! emit_mixed_proof_mod { ($m:ident, $p:ident) => { mod $m { #[kani::proof] fn inner() {} } #[kani::proof] fn $p() {} } }\n"
+                "emit_mixed_proof_mod!(m_a, mixed_extra);\n",
+                {"cap::<unsupported_macro_invocation:emit_mixed_proof_mod>"},
+            ),
+            (
+                "repetition_fn_macro",
+                "macro_rules! emit_rep { ($($name:ident),+) => { $(#[kani::proof] fn $name() {})+ } }\n"
+                "emit_rep!(rep_a, rep_b);\n",
+                {"cap::<unsupported_macro_invocation:emit_rep>"},
+            ),
+            (
+                "redefined_macro",
+                "macro_rules! emit_shadow { ($a:ident, $b:ident) => { #[kani::proof] fn $a() {} } }\n"
+                "emit_shadow!(shadow_first, unused_a);\n"
+                "macro_rules! emit_shadow { ($a:ident, $b:ident) => { #[kani::proof] fn $b() {} } }\n"
+                "emit_shadow!(unused_b, shadow_second);\n",
+                {"cap::<unsupported_macro_invocation:emit_shadow>"},
+            ),
+            (
+                "cfg_shadowed_macro",
+                "macro_rules! emit_cfg { ($n:ident) => { #[kani::proof] fn $n() {} } }\n"
+                "#[cfg(any())]\n"
+                "macro_rules! emit_cfg { ($n:ident) => { 0 } }\n"
+                "emit_cfg!(cfg_rule);\n",
+                {"cap::<unsupported_macro_invocation:emit_cfg>"},
+            ),
+            (
+                "item_forwarding_paren",
+                "macro_rules! suite { ($i:item) => { $i }; }\n"
+                "suite!(mod extra { #[kani::proof] fn hidden() {} });\n",
+                {"cap::<unsupported_macro_invocation:suite>", "cap::<unsupported_proof_location>"},
+            ),
+            (
+                "item_forwarding_bracket",
+                "macro_rules! suite { ($i:item) => { $i }; }\n"
+                "suite![#[kani::proof] fn hidden() {}];\n",
+                {"cap::<unsupported_macro_invocation:suite>", "cap::<unsupported_proof_location>"},
+            ),
+            (
+                "item_forwarding_brace",
+                "macro_rules! suite { ($i:item) => { $i }; }\n"
+                "suite! { #[kani::proof] fn hidden() {} }\n",
+                {"cap::<unsupported_macro_invocation:suite>", "cap::<unsupported_proof_location>"},
+            ),
+            (
+                "forwarding_wrapper_redefined_callee",
+                "macro_rules! cases { ($n:ident, $m:ident) => { mod $n { #[kani::proof] fn $m() {} } }; }\n"
+                "macro_rules! wrap { ($n:ident) => { cases!($n, extra); }; }\n"
+                "macro_rules! cases { ($n:ident, $m:ident) => { #[kani::proof] fn $m() {} }; }\n"
+                "wrap!(declared_rule);\n",
+                {"cap::<unsupported_macro_invocation:wrap>"},
+            ),
+            (
+                "imported_prove_for_alias_and_qualified_call",
+                "macro_rules! emit { ($a:ident, $b:ident) => { #[kani::proof] fn $b() {} }; }\n"
+                "pub(crate) use emit;\n"
+                "pub(crate) use emit as prove_for_alias;\n"
+                "prove_for_alias!(declared_rule, extra_alias);\n"
+                "self::emit!(declared_rule, extra_qual);\n",
+                {
+                    "cap::<unsupported_macro_invocation:prove_for_alias>",
+                    "cap::<unsupported_macro_invocation:emit>",
+                },
+            ),
+            (
+                "wrapper_before_callee_def",
+                "macro_rules! wrapper_before_def { ($n:ident) => { emit_defined_later!($n); }; }\n"
+                "macro_rules! emit_defined_later { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "wrapper_before_def!(hidden_after_wrapper);\n",
+                {"cap::<unsupported_macro_invocation:wrapper_before_def>"},
+            ),
+            (
+                "pair_direct_and_fwd",
+                "macro_rules! emit_one { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "macro_rules! pair_direct_and_fwd { ($a:ident, $b:ident) => { #[kani::proof] fn $a() {} emit_one!($b); }; }\n"
+                "pair_direct_and_fwd!(first_rule, hidden_second);\n",
+                {"cap::<unsupported_macro_invocation:pair_direct_and_fwd>"},
+            ),
+            (
+                "fwd_local_prove_for",
+                "macro_rules! prove_for_local_fn { ($a:ident) => { #[kani::proof] fn $a() {} }; }\n"
+                "macro_rules! fwd_local_prove_for { ($a:ident) => { prove_for_local_fn!($a); }; }\n"
+                "fwd_local_prove_for!(hidden_local_fwd);\n",
+                {"cap::<unsupported_macro_invocation:fwd_local_prove_for>"},
+            ),
+            (
+                "module_local_forward_cfg_and_stringify_inert",
+                "const BPF_LDX: u8 = 1;\n"
+                "macro_rules! prove_accesses { ($c:ident) => { #[kani::proof] fn case_x() { let _ = $c; } }; }\n"
+                "mod local_mod_forward {\n"
+                "    use super::BPF_LDX;\n"
+                "    macro_rules! loads { () => { prove_accesses!(BPF_LDX); }; }\n"
+                "    loads!();\n"
+                "}\n"
+                "mod local_mod_cfg_shadow {\n"
+                "    use super::BPF_LDX;\n"
+                "    #[cfg(any())]\n"
+                "    macro_rules! prove_accesses { ($c:ident) => {}; }\n"
+                "    prove_accesses!(BPF_LDX);\n"
+                "}\n"
+                "mod stringify_inert_shadow {\n"
+                "    use super::BPF_LDX;\n"
+                "    const _: &str = stringify!(macro_rules! prove_accesses { ($c:ident) => {} });\n"
+                "    prove_accesses!(BPF_LDX);\n"
+                "}\n",
+                {
+                    "cap::local_mod_forward",
+                    "cap::local_mod_cfg_shadow",
+                    "cap::stringify_inert_shadow",
+                },
+            ),
+        )
+        for case_name, source_text, expected_drift in fail_closed_cases:
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp)
+                (src / "cap").mkdir()
+                (src / "cap/proofs.rs").write_text(
+                    "#[kani::proof]\nfn declared_rule() {}\n" + source_text
+                )
+                contract = {"rules": {"cap": {"declared_rule": []}}}
+                self.assertEqual(runner.undeclared(contract, src_root=src), expected_drift)
 
     def test_evidence_manifest_strict_json_and_version_parsing(self):
         hashes = runner.compute_evidence_sha256()

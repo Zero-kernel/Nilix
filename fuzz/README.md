@@ -414,9 +414,12 @@ and Nilix musl at 1/4 vCPUs. Both must satisfy the exact ordered receipts:
 Hosted extensions check 16,384 reproducible context inputs, 1,024 failed heap
 reservation growth/abort/commit cycles with owner-ledger conservation, concurrent
 FD-charge transfers and 256 successful membership migrations through the real
-cgroup registry. Counter snapshots are asserted after threads join, avoiding
-false failures from observing separate atomics mid-transaction. These are cgroup
-membership/accounting tests, not process scheduler migration tests.
+cgroup registry. Outbound and return migration phases run in independently joined
+worker scopes and assert intermediate destination counts and task membership
+between phases (so no-op `Ok(())` migrations fail immediately) before verifying
+final conservation, avoiding false failures from observing separate atomics
+mid-transaction. These are cgroup membership/accounting tests, not process
+scheduler migration tests.
 
 Replay the shared probe on Linux with:
 

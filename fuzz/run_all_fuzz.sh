@@ -7,12 +7,13 @@ set -euo pipefail
 TIMEOUT=${1:-300}  # Default 5 minutes per target
 JOBS=${2:-4}       # Default 4 parallel jobs
 
-if [[ ! "${TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "Error: timeout_seconds must be a positive integer, got '${TIMEOUT}'" >&2
+MAX_INT32=2147483647
+if [[ ! "${TIMEOUT}" =~ ^[1-9][0-9]*$ ]] || [ "${#TIMEOUT}" -gt 10 ] || [ "${TIMEOUT}" -gt "${MAX_INT32}" ]; then
+    echo "Error: timeout_seconds must be an integer between 1 and ${MAX_INT32}, got '${TIMEOUT}'" >&2
     exit 2
 fi
-if [[ ! "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "Error: jobs must be a positive integer, got '${JOBS}'" >&2
+if [[ ! "${JOBS}" =~ ^[1-9][0-9]*$ ]] || [ "${#JOBS}" -gt 10 ] || [ "${JOBS}" -gt "${MAX_INT32}" ]; then
+    echo "Error: jobs must be an integer between 1 and ${MAX_INT32}, got '${JOBS}'" >&2
     exit 2
 fi
 

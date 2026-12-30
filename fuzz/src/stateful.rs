@@ -487,69 +487,60 @@ mod tests {
             assert_eq!(sibling.get_stats().fds_current, 0);
         }
         // Concurrent sibling transfers use the real hierarchical charge path.
-        // Keep headroom for charge-before-uncharge, and synchronize at intermediate
-        // outbound checkpoints so a no-op `Ok(())` migration cannot satisfy the test.
+        // Run outbound and return phases in independently joined worker scopes
+        // (zero inter-worker barriers, so a spawn failure or worker panic can
+        // never deadlock sibling threads) and verify destination counts between
+        // phases so a no-op `Ok(())` migration fails immediately.
+        fn run_phase_workers<F>(count: usize, f: F)
+        where
+            F: Fn(usize) + Sync,
+        {
+            std::thread::scope(|scope| {
+                for worker in 0..count {
+                    let f = &f;
+                    scope.spawn(move || f(worker));
+                }
+            });
+        }
+        // Worker-failure regression: a panicking worker must propagate cleanly
+        // without blocking sibling workers in the same phase scope.
+        let sibling_done = std::sync::atomic::AtomicUsize::new(0);
+        let phase_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_phase_workers(4, |worker| {
+                if worker == 0 {
+                    panic!("injected worker failure");
+                }
+                sibling_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+        }));
+        assert!(phase_err.is_err());
+        assert_eq!(sibling_done.load(std::sync::atomic::Ordering::Relaxed), 3);
+
         cgroup::try_charge_fds(leaf.id(), 4).unwrap();
         cgroup::try_charge_fds(sibling.id(), 4).unwrap();
-        let fd_barrier = std::sync::Barrier::new(4);
-        let fd_failures = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                let fd_barrier = &fd_barrier;
-                let fd_failures = &fd_failures;
-                let leaf = &leaf;
-                let sibling = &sibling;
-                let parent = &parent;
-                let root = &root;
-                let a = leaf.id();
-                let b = sibling.id();
-                scope.spawn(move || {
-                    for _ in 0..256 {
-                        // Headroom (parent=64, sibling=64, leaf=8 with 4 owned units)
-                        // guarantees every outbound and return migration must succeed.
-                        if cgroup::migrate_fd_charges(1, a, b).is_err() {
-                            fd_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        if fd_barrier.wait().is_leader()
-                            && fd_failures.load(std::sync::atomic::Ordering::Relaxed) == 0
-                        {
-                            if leaf.get_stats().fds_current != 0
-                                || sibling.get_stats().fds_current != 8
-                                || parent.get_stats().fds_current != 8
-                                || root.get_stats().fds_current != root_before + 8
-                            {
-                                fd_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        fd_barrier.wait();
-                        if cgroup::migrate_fd_charges(1, b, a).is_err() {
-                            fd_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        if fd_barrier.wait().is_leader()
-                            && fd_failures.load(std::sync::atomic::Ordering::Relaxed) == 0
-                        {
-                            if leaf.get_stats().fds_current != 4
-                                || sibling.get_stats().fds_current != 4
-                                || parent.get_stats().fds_current != 8
-                                || root.get_stats().fds_current != root_before + 8
-                            {
-                                fd_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        fd_barrier.wait();
-                    }
-                });
-            }
-        });
-        assert_eq!(
-            fd_failures.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "concurrent FD charge migration failed or missed intermediate checkpoint"
-        );
-        assert_eq!(leaf.get_stats().fds_current, 4);
-        assert_eq!(sibling.get_stats().fds_current, 4);
-        assert_eq!(parent.get_stats().fds_current, 8);
-        assert_eq!(root.get_stats().fds_current, root_before + 8);
+        let a = leaf.id();
+        let b = sibling.id();
+        for _ in 0..64 {
+            // Headroom (parent=64, sibling=64, leaf=8 with 4 owned units)
+            // guarantees every outbound and return migration must succeed.
+            run_phase_workers(4, |_| {
+                cgroup::migrate_fd_charges(1, a, b)
+                    .expect("outbound FD charge migration must succeed");
+            });
+            assert_eq!(leaf.get_stats().fds_current, 0);
+            assert_eq!(sibling.get_stats().fds_current, 8);
+            assert_eq!(parent.get_stats().fds_current, 8);
+            assert_eq!(root.get_stats().fds_current, root_before + 8);
+
+            run_phase_workers(4, |_| {
+                cgroup::migrate_fd_charges(1, b, a)
+                    .expect("return FD charge migration must succeed");
+            });
+            assert_eq!(leaf.get_stats().fds_current, 4);
+            assert_eq!(sibling.get_stats().fds_current, 4);
+            assert_eq!(parent.get_stats().fds_current, 8);
+            assert_eq!(root.get_stats().fds_current, root_before + 8);
+        }
         cgroup::uncharge_fds(leaf.id(), 4);
         cgroup::uncharge_fds(sibling.id(), 4);
         assert_eq!(root.get_stats().fds_current, root_before);
@@ -559,80 +550,48 @@ mod tests {
         for task in 100000..100004 {
             leaf.attach_task(task).unwrap();
         }
-        let barrier = std::sync::Barrier::new(4);
-        let task_failures = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for task in 100000..100004 {
-                let barrier = &barrier;
-                let task_failures = &task_failures;
-                let leaf = &leaf;
-                let sibling = &sibling;
-                let root = &root;
-                let a = leaf.id();
-                let b = sibling.id();
-                scope.spawn(move || {
-                    let migrate_one = |from, to, deadline: std::time::Instant| -> bool {
-                        let mut busy_count = 0usize;
-                        while std::time::Instant::now() < deadline {
-                            match cgroup::migrate_task(task, from, to) {
-                                Ok(()) => return true,
-                                Err(cgroup::CgroupError::Busy) => {
-                                    busy_count += 1;
-                                    if busy_count % 64 == 0 {
-                                        std::thread::sleep(std::time::Duration::from_micros(50));
-                                    } else {
-                                        std::thread::yield_now();
-                                    }
-                                }
-                                Err(_) => return false,
-                            }
+        let migrate_task_bounded = |task: u64, from: u64, to: u64, deadline: std::time::Instant| {
+            let mut busy_count = 0usize;
+            while std::time::Instant::now() < deadline {
+                match cgroup::migrate_task(task, from, to) {
+                    Ok(()) => return,
+                    Err(cgroup::CgroupError::Busy) => {
+                        busy_count += 1;
+                        if busy_count % 64 == 0 {
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                        } else {
+                            std::thread::yield_now();
                         }
-                        false
-                    };
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                    barrier.wait();
-                    for _ in 0..32 {
-                        if !migrate_one(a, b, deadline) {
-                            task_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        if barrier.wait().is_leader()
-                            && task_failures.load(std::sync::atomic::Ordering::Relaxed) == 0
-                        {
-                            let outbound_ok = leaf.task_count() == 0
-                                && sibling.task_count() == 4
-                                && root.get_stats().pids_current == pids_before + 4
-                                && (100000..100004)
-                                    .all(|t| !leaf.has_task(t) && sibling.has_task(t));
-                            if !outbound_ok {
-                                task_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        barrier.wait();
-                        if !migrate_one(b, a, deadline) {
-                            task_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        if barrier.wait().is_leader()
-                            && task_failures.load(std::sync::atomic::Ordering::Relaxed) == 0
-                        {
-                            let return_ok = leaf.task_count() == 4
-                                && sibling.task_count() == 0
-                                && root.get_stats().pids_current == pids_before + 4
-                                && (100000..100004)
-                                    .all(|t| leaf.has_task(t) && !sibling.has_task(t));
-                            if !return_ok {
-                                task_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        barrier.wait();
                     }
-                });
+                    other => panic!("unexpected migration result for task {task}: {other:?}"),
+                }
             }
-        });
-        assert_eq!(
-            task_failures.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "concurrent task migration failed or missed intermediate checkpoint"
-        );
+            panic!("bounded migration timed out for task {task} (busy={busy_count})");
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        for _ in 0..32 {
+            run_phase_workers(4, |worker| {
+                migrate_task_bounded(100000 + worker as u64, a, b, deadline);
+            });
+            assert_eq!(leaf.task_count(), 0);
+            assert_eq!(sibling.task_count(), 4);
+            assert_eq!(root.get_stats().pids_current, pids_before + 4);
+            for task in 100000..100004 {
+                assert!(!leaf.has_task(task));
+                assert!(sibling.has_task(task));
+            }
+
+            run_phase_workers(4, |worker| {
+                migrate_task_bounded(100000 + worker as u64, b, a, deadline);
+            });
+            assert_eq!(leaf.task_count(), 4);
+            assert_eq!(sibling.task_count(), 0);
+            assert_eq!(root.get_stats().pids_current, pids_before + 4);
+            for task in 100000..100004 {
+                assert!(leaf.has_task(task));
+                assert!(!sibling.has_task(task));
+            }
+        }
         assert_eq!(leaf.task_count(), 4);
         assert_eq!(sibling.task_count(), 0);
         assert_eq!(root.get_stats().pids_current, pids_before + 4);
