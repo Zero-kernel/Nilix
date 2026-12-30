@@ -31188,6 +31188,38 @@ impl core::ops::DerefMut for AdmittedPartialIoReservation {
     }
 }
 
+/// Latest two one-byte refill deadlines in one locked admission attempt.
+/// Record each empty bucket once, keyed by (chain index, per-device).
+#[derive(Default)]
+struct IoByteWaitMaxima {
+    latest: u64,
+    second_latest: u64,
+    latest_bucket: (usize, bool),
+}
+
+impl IoByteWaitMaxima {
+    #[inline]
+    fn record(&mut self, index: usize, is_dev: bool, deadline: u64) {
+        if deadline >= self.latest {
+            // Keep both occurrences on a tie. Excluding either still leaves the other.
+            self.second_latest = self.latest;
+            self.latest = deadline;
+            self.latest_bucket = (index, is_dev);
+        } else {
+            self.second_latest = self.second_latest.max(deadline);
+        }
+    }
+
+    #[inline]
+    fn excluding(&self, index: usize, is_dev: bool) -> u64 {
+        if self.latest_bucket == (index, is_dev) {
+            self.second_latest
+        } else {
+            self.latest
+        }
+    }
+}
+
 /// Outcome of one non-blocking admission step on an [`AsyncIoReservation`].
 #[allow(clippy::large_enum_variant)]
 pub enum AsyncIoStep {
@@ -31919,6 +31951,7 @@ impl AsyncIoReservation {
                                 // hold a FIFO byte waiter turn and stall unrelated devices.
                                 let mut agg_one_byte_wait = [0u64; CGROUP_CHAIN_CAPACITY];
                                 let mut dev_one_byte_wait = [0u64; CGROUP_CHAIN_CAPACITY];
+                                let mut one_byte_maxima = IoByteWaitMaxima::default();
                                 let mut highest_bps_blocked: Option<usize> = None;
                                 for index in (0..lease_box.chain.len).rev() {
                                     if let Some(inner) = guards[index].as_deref() {
@@ -31928,8 +31961,10 @@ impl AsyncIoReservation {
                                             != 0;
                                         if let Some(bps) = inner.aggregate.bps.filter(|&v| v > 0) {
                                             if inner.aggregate.byte_tokens == 0 {
-                                                agg_one_byte_wait[index] =
+                                                let deadline =
                                                     inner.aggregate.byte_wait_until(bps, 1, now_ns);
+                                                agg_one_byte_wait[index] = deadline;
+                                                one_byte_maxima.record(index, false, deadline);
                                                 level_bps_blocked = true;
                                             } else if inner.aggregate.byte_tokens
                                                 < remaining.min(
@@ -31943,8 +31978,10 @@ impl AsyncIoReservation {
                                         if let Some(db) = inner.device_bucket(dev, op) {
                                             if let Some(bps) = db.bps.filter(|&v| v > 0) {
                                                 if db.byte_tokens == 0 {
-                                                    dev_one_byte_wait[index] =
+                                                    let deadline =
                                                         db.byte_wait_until(bps, 1, now_ns);
+                                                    dev_one_byte_wait[index] = deadline;
+                                                    one_byte_maxima.record(index, true, deadline);
                                                     level_bps_blocked = true;
                                                 } else if db.byte_tokens
                                                     < remaining.min(
@@ -32054,19 +32091,8 @@ impl AsyncIoReservation {
                                             } else {
                                                 agg_one_byte_wait[index]
                                             };
-                                            let mut other_max_one_byte_wait = 0u64;
-                                            for j in 0..lease_box.chain.len {
-                                                if j != index || is_dev {
-                                                    other_max_one_byte_wait =
-                                                        other_max_one_byte_wait
-                                                            .max(agg_one_byte_wait[j]);
-                                                }
-                                                if j != index || !is_dev {
-                                                    other_max_one_byte_wait =
-                                                        other_max_one_byte_wait
-                                                            .max(dev_one_byte_wait[j]);
-                                                }
-                                            }
+                                            let other_max_one_byte_wait =
+                                                one_byte_maxima.excluding(index, is_dev);
                                             let other_bucket_fifo_blocked = if is_dev {
                                                 agg_fifo_blocked_mask != 0
                                                     || (dev_fifo_blocked_mask & !(1u64 << index))
@@ -38389,6 +38415,144 @@ mod cgroup_limit_tests {
         );
 
         let _ = delete_cgroup(cg.id());
+    }
+
+    #[test]
+    fn io_max_one_byte_exclusion_matches_chain_scan() {
+        // Each level supplies [aggregate, device]. The final, unlimited root
+        // contributes zero to the old scan and never requests an exclusion.
+        fn check(waits: &[[u64; 2]]) -> (usize, usize, usize, usize) {
+            let mut maxima = IoByteWaitMaxima::default();
+            let (mut records, mut queries, mut levels, mut comparisons) = (0, 0, 0, 0);
+            for (index, &[agg, dev]) in waits.iter().enumerate().rev() {
+                for (is_dev, deadline) in [(false, agg), (true, dev)] {
+                    if deadline != 0 {
+                        maxima.record(index, is_dev, deadline);
+                        records += 1;
+                    }
+                }
+            }
+            for index in 0..waits.len() - 1 {
+                for is_dev in [false, true] {
+                    let mut expected = 0;
+                    for (j, &[agg, dev]) in waits.iter().enumerate() {
+                        levels += 1;
+                        if j != index || is_dev {
+                            expected = expected.max(agg);
+                            comparisons += 1;
+                        }
+                        if j != index || !is_dev {
+                            expected = expected.max(dev);
+                            comparisons += 1;
+                        }
+                    }
+                    assert_eq!(maxima.excluding(index, is_dev), expected);
+                    queries += 1;
+                }
+            }
+            (records, queries, levels, comparisons)
+        }
+
+        // Exhaust all 3^6 placements of ready, waiting and saturated deadlines.
+        // Include lone maxima, same-level ties and ties across levels.
+        for mut pattern in 0..3usize.pow(6) {
+            let mut waits = [[0; 2]; 4];
+            for slot in waits[..3].iter_mut().flatten() {
+                *slot = [0, 17, u64::MAX][pattern % 3];
+                pattern /= 3;
+            }
+            check(&waits);
+        }
+        let mut full = [[1, 2]; CGROUP_CHAIN_CAPACITY];
+        full[CGROUP_CHAIN_CAPACITY - 1] = [0, 0];
+        let levels = full.len();
+        let buckets = 2 * (levels - 1);
+        assert_eq!(
+            check(&full),
+            (
+                buckets,
+                buckets,
+                buckets * levels,
+                buckets * (2 * levels - 1)
+            )
+        );
+    }
+
+    #[test]
+    fn io_max_one_byte_deadlines_keep_only_slowest_bucket_turns() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
+        let _cg_reg = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = IoDeviceKey::new(8, 1);
+        let op = IoDirection::Read;
+        // A 1 B/s bucket is always slowest. Exercise each position, ties and
+        // progress beyond its four-byte burst before the one-byte deficit.
+        for (parent_rate, child_rate, device_rate, held) in [
+            (1, 2, 4, 1),
+            (4, 1, 2, 1),
+            (2, 4, 1, 1),
+            (1, 1, 1, 1),
+            (2, 1, 1, 4),
+        ] {
+            let parent = create_cgroup(0, CgroupControllers::IO).unwrap();
+            let child = create_cgroup(parent.id(), CgroupControllers::IO).unwrap();
+            for (cg, rate) in [(&parent, parent_rate), (&child, child_rate)] {
+                cg.set_limit(CgroupLimits {
+                    io_max_bytes_per_sec: Some(rate),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            child
+                .set_io_max_device_limit(dev, Some(Some(device_rate)), None, None, None)
+                .unwrap();
+            let start = io_throttle_now_ns();
+            for cg in [&parent, &child] {
+                let mut state = cg.io_throttle.state.lock();
+                let (agg, db) = state.both_buckets_mut(dev, op);
+                for bucket in core::iter::once(agg).chain(db) {
+                    bucket.refill(start);
+                    bucket.byte_tokens = held;
+                }
+            }
+            let oversized = held + 1 > IoBucketState::byte_burst_cap(1);
+            let mut request = AsyncIoReservation::new_for_device(held + 1, op, dev);
+            let end = start + NS_PER_SEC;
+            for now in [start, start + NS_PER_SEC / 2] {
+                let AsyncIoStep::Pending { wait_until_ns } =
+                    request.try_advance_at(child.id(), now)
+                else {
+                    panic!("expected a one-byte deficit");
+                };
+                assert_eq!(wait_until_ns, end);
+                assert_eq!(request.partial.as_ref().unwrap().reserved_bytes, held);
+                // Oversized requests rotate only on the step that made progress.
+                let rotated = oversized && now == start;
+                let parent_waits = parent.io_throttle.state.lock().aggregate.has_waiters();
+                assert_eq!(parent_waits, !rotated && parent_rate == 1);
+                let state = child.io_throttle.state.lock();
+                assert_eq!(state.aggregate.has_waiters(), !rotated && child_rate == 1);
+                assert_eq!(
+                    state.device_bucket(dev, op).unwrap().has_waiters(),
+                    !rotated && device_rate == 1
+                );
+            }
+            let AsyncIoStep::Admitted(lease) = request.try_advance_at(child.id(), end) else {
+                panic!("expected admission at the slowest refill");
+            };
+            // Short completion refunds the final byte at every charged bucket.
+            lease.finish_at(held, end);
+            for cg in [&parent, &child] {
+                let state = cg.io_throttle.state.lock();
+                for bucket in core::iter::once(&state.aggregate).chain(state.device_bucket(dev, op))
+                {
+                    assert_eq!(bucket.byte_tokens, bucket.bps.unwrap());
+                    assert!(!bucket.has_waiters());
+                }
+            }
+            delete_cgroup(child.id()).unwrap();
+            delete_cgroup(parent.id()).unwrap();
+        }
     }
 
     #[test]
