@@ -3169,6 +3169,19 @@ pub(crate) fn send_signal_full_for_test_arc(
     )
 }
 
+/// Translate a signal sender's canonical host real UID into the receiver's user
+/// namespace, falling back to Linux's `overflowuid` (`65534`) when unmapped
+/// (`kc-signal-ptrace-10`).
+#[inline]
+fn translate_sender_uid_for_target(
+    sender_host_ruid: Option<u32>,
+    target_user_ns: &crate::user_namespace::UserNamespace,
+) -> u32 {
+    sender_host_ruid
+        .and_then(|host_uid| target_user_ns.map_uid_to_ns(host_uid))
+        .unwrap_or(process::OVERFLOW_UID)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_signal_inner_with_arc(
     pid: ProcessId,
@@ -3211,21 +3224,27 @@ fn send_signal_inner_with_arc(
         // and intentionally bypass this branch.
         let sender_pid = require_signal_sender_pid(process::current_pid())?;
         let sender_arc = process::get_process(sender_pid).ok_or(SignalError::NoSuchProcess)?;
-        let (sender_tgid, sender_uid) = {
+        let (sender_tgid, sender_host_ruid) = {
             let s = sender_arc.lock();
-            let uid = s.try_credentials_read().map_or(0, |c| c.uid);
-            (s.tgid, uid)
+            let creds = s
+                .try_credentials_read()
+                .ok_or(SignalError::CredentialBusy)?;
+            (s.tgid, creds.host_real_ids(&s.user_ns).0)
         };
         if explicit_info.is_none() {
-            let target_owning_ns = {
+            let (target_owning_ns, target_user_ns) = {
                 let target = process_arc.lock();
-                crate::pid_namespace::owning_namespace(&target.pid_ns_chain)
+                (
+                    crate::pid_namespace::owning_namespace(&target.pid_ns_chain),
+                    Arc::clone(&target.user_ns),
+                )
             };
             let visible_pid = match target_owning_ns {
                 Some(ns) => crate::pid_namespace::pid_in_namespace(&ns, sender_tgid).unwrap_or(0),
                 None => sender_tgid,
             };
-            synthesized_sender = Some((visible_pid as i32, sender_uid));
+            let visible_uid = translate_sender_uid_for_target(sender_host_ruid, &target_user_ns);
+            synthesized_sender = Some((visible_pid as i32, visible_uid));
         }
         let has_dac_permission = user_signal_dac_allowed(&process_arc)?;
         let mut namespace_init_supervisor = false;
@@ -3382,7 +3401,11 @@ fn send_signal_inner_with_arc(
                     crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
                         .unwrap_or(proc.tgid)
                 };
-                synthesized_sender = Some((visible_pid as i32, creds.uid));
+                let visible_uid = translate_sender_uid_for_target(
+                    creds.host_real_ids(&proc.user_ns).0,
+                    &proc.user_ns,
+                );
+                synthesized_sender = Some((visible_pid as i32, visible_uid));
             }
         }
 
@@ -4983,6 +5006,152 @@ fn force_rseq_sigsegv_disposition_resets_handler_ign_and_blocked_to_fatal_sigseg
         assert_eq!(l.sigactions.non_dfl_mask() & Signal::SIGSEGV.bit(), 0);
         assert!(!l.sigactions.was_mutated());
     }
+}
+
+/// Regression test for #448 (`kc-signal-ptrace-10`): synthesized `si_uid` must
+/// translate sender's host real UID into the receiver's user namespace (using
+/// `OVERFLOW_UID` when unmapped) and return `CredentialBusy` instead of
+/// fabricating `si_uid = 0` under sender credential write contention.
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+#[test]
+fn si_uid_translates_across_user_namespaces_and_rejects_cred_contention() {
+    let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+
+    let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+    let child_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
+        .expect("child user_ns");
+    child_ns
+        .set_uid_map_from_parent(
+            alloc::vec![crate::user_namespace::UidGidMapping {
+                ns_id: 0,
+                host_id: 1000,
+                count: 1,
+            }],
+            &root_ns,
+            0,
+            true,
+            true,
+        )
+        .expect("set uid_map");
+
+    // Host UID 1000 maps to 0 inside child_ns; host UID 2000 is unmapped -> overflowuid.
+    assert_eq!(translate_sender_uid_for_target(Some(1000), &child_ns), 0);
+    assert_eq!(
+        translate_sender_uid_for_target(Some(2000), &child_ns),
+        process::OVERFLOW_UID
+    );
+    assert_eq!(
+        translate_sender_uid_for_target(None, &root_ns),
+        process::OVERFLOW_UID
+    );
+
+    let sender = process::Process::try_new_pcb(
+        9981,
+        1,
+        process::ProcessNameSnapshot::from_parts("sig-sender", ""),
+        120,
+    )
+    .expect("sender pcb");
+    let target = process::Process::try_new_pcb(
+        9982,
+        1,
+        process::ProcessNameSnapshot::from_parts("sig-target", ""),
+        120,
+    )
+    .expect("target pcb");
+
+    let (sender_pid, target_pid, sender_creds, target_creds) = {
+        let mut table = process::PROCESS_TABLE.lock();
+        if table.is_empty() {
+            table.try_push(None).expect("reserve pid 0 slot");
+        }
+        let s_pid = table.len();
+        table
+            .try_push(Some(Arc::clone(&sender)))
+            .expect("push sender");
+        let t_pid = table.len();
+        table
+            .try_push(Some(Arc::clone(&target)))
+            .expect("push target");
+        let sc = {
+            let mut s = sender.lock();
+            s.pid = s_pid;
+            s.tgid = s_pid;
+            s.user_ns = Arc::clone(&child_ns);
+            s.shared_credentials()
+        };
+        let tc = {
+            let mut t = target.lock();
+            t.pid = t_pid;
+            t.tgid = t_pid;
+            t.user_ns = Arc::clone(&root_ns);
+            t.blocked = Signal::SIGUSR1.bit();
+            t.shared_credentials()
+        };
+        (s_pid, t_pid, sc, tc)
+    };
+    // Sender is UID 0 inside `child_ns` (which maps to host UID 1000).
+    sender_creds
+        .mutate(|c| {
+            c.uid = 0;
+            c.euid = 0;
+            c.suid = 0;
+            c.fsuid = 0;
+            Ok(process::CredentialMutation::Changed(()))
+        })
+        .expect("sender creds");
+    // Target is host UID 1000 in `root_ns` (so sender's host UID 1000 has DAC permission).
+    target_creds
+        .mutate(|c| {
+            c.uid = 1000;
+            c.euid = 1000;
+            c.suid = 1000;
+            c.fsuid = 1000;
+            Ok(process::CredentialMutation::Changed(()))
+        })
+        .expect("target creds");
+
+    struct Cleanup(usize, usize);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            process::set_current_pid(None);
+            let mut table = process::PROCESS_TABLE.lock();
+            if let Some(s) = table.get_mut(self.0) {
+                *s = None;
+            }
+            if let Some(s) = table.get_mut(self.1) {
+                *s = None;
+            }
+        }
+    }
+    let _cleanup = Cleanup(sender_pid, target_pid);
+    process::set_current_pid(Some(sender_pid));
+
+    // Cross-namespace delivery: target in root_ns must observe si_uid == 1000, not 0.
+    let _ = send_signal(target_pid, Signal::SIGUSR1).expect("send SIGUSR1");
+    let entry = target
+        .lock()
+        .thread_group
+        .claim_shared_entry(Signal::SIGUSR1)
+        .flatten()
+        .expect("queued siginfo");
+    assert_eq!(
+        entry.info.uid, 1000,
+        "si_uid must be translated to target user_ns"
+    );
+
+    // Under sender credential writer contention, delivery must return CredentialBusy
+    // (EAGAIN) rather than fabricating si_uid == 0.
+    sender_creds
+        .mutate(|_| {
+            assert_eq!(
+                send_signal(target_pid, Signal::SIGUSR2),
+                Err(SignalError::CredentialBusy)
+            );
+            Ok(process::CredentialMutation::Unchanged(()))
+        })
+        .expect("credential contention probe");
 }
 
 /// Get signal name for debugging
