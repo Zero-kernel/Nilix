@@ -1004,10 +1004,13 @@ pub struct PsiSnapshot {
 
 #[derive(Debug)]
 struct PsiEwmaState {
-    initialized: bool,
-    last_update_ns: u64,
+    last_observed_ns: Option<u64>,
     prev_some_ns: u64,
     prev_full_ns: u64,
+    // Elapsed time and stalls already observed in the unfinished two-second period.
+    partial_ns: u64,
+    partial_some_ns: u64,
+    partial_full_ns: u64,
     avg_some: [u64; 3],
     avg_full: [u64; 3],
 }
@@ -1015,12 +1018,84 @@ struct PsiEwmaState {
 impl PsiEwmaState {
     const fn new() -> Self {
         Self {
-            initialized: false,
-            last_update_ns: 0,
+            last_observed_ns: None,
             prev_some_ns: 0,
             prev_full_ns: 0,
+            partial_ns: 0,
+            partial_some_ns: 0,
+            partial_full_ns: 0,
             avg_some: [0; 3],
             avg_full: [0; 3],
+        }
+    }
+
+    fn observe(&mut self, now_ns: u64, some_total: u64, full_total: u64) {
+        let elapsed = match self.last_observed_ns {
+            Some(last) if now_ns <= last => return,
+            Some(last) => now_ns - last,
+            // Preserve the initial sample of any stalls recorded before the first read.
+            None => PSI_FREQ_NS,
+        };
+        let some = some_total.saturating_sub(self.prev_some_ns);
+        let full = full_total.saturating_sub(self.prev_full_ns);
+        self.last_observed_ns = Some(now_ns);
+        self.prev_some_ns = some_total;
+        self.prev_full_ns = full_total;
+
+        // After initialization partial_ns is bounded by the previous observation time.
+        let span = self.partial_ns + elapsed;
+        if span < PSI_FREQ_NS {
+            self.partial_ns = span;
+            self.partial_some_ns = self.partial_some_ns.saturating_add(some);
+            self.partial_full_ns = self.partial_full_ns.saturating_add(full);
+            return;
+        }
+
+        // Only the new interval has unknown stall placement. Use its mean rate
+        // to split it at period boundaries, leaving rounding residue in the tail.
+        let share = |stall: u64, duration: u64| {
+            ((stall as u128 * duration as u128) / elapsed as u128) as u64
+        };
+        let mut periods = span / PSI_FREQ_NS;
+        if self.partial_ns != 0 && periods < PSI_MAX_DECAY_PERIODS {
+            let first = PSI_FREQ_NS - self.partial_ns;
+            self.advance(
+                self.partial_some_ns.saturating_add(share(some, first)),
+                self.partial_full_ns.saturating_add(share(full, first)),
+                PSI_FREQ_NS,
+                1,
+            );
+            periods -= 1;
+        }
+        if periods != 0 {
+            self.advance(some, full, elapsed, periods);
+        }
+        self.partial_ns = span % PSI_FREQ_NS;
+        let completed = elapsed - self.partial_ns;
+        self.partial_some_ns = some - share(some, completed);
+        self.partial_full_ns = full - share(full, completed);
+    }
+
+    fn advance(&mut self, some: u64, full: u64, elapsed: u64, periods: u64) {
+        let percentage = |stall: u64| {
+            ((stall.min(elapsed) as u128 * 100 * PSI_FIXED_1 as u128) / elapsed as u128) as u64
+        };
+        let some_sample = percentage(some);
+        let full_sample = percentage(full);
+        if periods >= PSI_MAX_DECAY_PERIODS {
+            // Over >= 512 periods (~17 min), approximate convergence to the interval mean.
+            self.avg_some = [some_sample; 3];
+            self.avg_full = [full_sample; 3];
+            return;
+        }
+        for _ in 0..periods {
+            for (i, exp) in [PSI_EXP_10, PSI_EXP_60, PSI_EXP_300]
+                .into_iter()
+                .enumerate()
+            {
+                self.avg_some[i] = psi_calc_ewma(self.avg_some[i], exp, some_sample);
+                self.avg_full[i] = psi_calc_ewma(self.avg_full[i], exp, full_sample);
+            }
         }
     }
 }
@@ -3407,56 +3482,12 @@ impl PsiResourceState {
 
     /// Advance the 2-second EWMA to `now_ns` and return a formatted-ready snapshot.
     pub fn snapshot(&self, now_ns: u64) -> PsiSnapshot {
+        // Serialize counter reads with the baselines so a delayed reader cannot
+        // install older totals after another reader has advanced the average.
+        let mut ewma = self.ewma.lock();
         let some_total = self.some_total_ns.load(Ordering::Relaxed);
         let full_total = self.full_total_ns.load(Ordering::Relaxed);
-        let mut ewma = self.ewma.lock();
-        let exps = [PSI_EXP_10, PSI_EXP_60, PSI_EXP_300];
-
-        if !ewma.initialized {
-            ewma.initialized = true;
-            ewma.last_update_ns = now_ns;
-            if some_total > 0 || full_total > 0 {
-                let some_sample =
-                    ((some_total.min(PSI_FREQ_NS) as u128 * 100 * PSI_FIXED_1 as u128)
-                        / PSI_FREQ_NS as u128) as u64;
-                let full_sample =
-                    ((full_total.min(PSI_FREQ_NS) as u128 * 100 * PSI_FIXED_1 as u128)
-                        / PSI_FREQ_NS as u128) as u64;
-                for i in 0..3 {
-                    ewma.avg_some[i] = psi_calc_ewma(ewma.avg_some[i], exps[i], some_sample);
-                    ewma.avg_full[i] = psi_calc_ewma(ewma.avg_full[i], exps[i], full_sample);
-                }
-                ewma.prev_some_ns = some_total;
-                ewma.prev_full_ns = full_total;
-            }
-        } else if now_ns >= ewma.last_update_ns.saturating_add(PSI_FREQ_NS) {
-            let elapsed = now_ns - ewma.last_update_ns;
-            let total_periods = elapsed / PSI_FREQ_NS;
-            let step_ns = total_periods.saturating_mul(PSI_FREQ_NS);
-            let delta_some = some_total.saturating_sub(ewma.prev_some_ns);
-            let delta_full = full_total.saturating_sub(ewma.prev_full_ns);
-            // Mean stall percentage across the elapsed interval in [0..=100 * PSI_FIXED_1].
-            let some_sample = ((delta_some.min(elapsed) as u128 * 100 * PSI_FIXED_1 as u128)
-                / elapsed as u128) as u64;
-            let full_sample = ((delta_full.min(elapsed) as u128 * 100 * PSI_FIXED_1 as u128)
-                / elapsed as u128) as u64;
-
-            if total_periods >= PSI_MAX_DECAY_PERIODS {
-                // Over >= 512 periods (~17 min), the EWMA converges to the interval mean.
-                ewma.avg_some = [some_sample; 3];
-                ewma.avg_full = [full_sample; 3];
-            } else {
-                for _ in 0..total_periods {
-                    for i in 0..3 {
-                        ewma.avg_some[i] = psi_calc_ewma(ewma.avg_some[i], exps[i], some_sample);
-                        ewma.avg_full[i] = psi_calc_ewma(ewma.avg_full[i], exps[i], full_sample);
-                    }
-                }
-            }
-            ewma.last_update_ns = ewma.last_update_ns.saturating_add(step_ns);
-            ewma.prev_some_ns = some_total;
-            ewma.prev_full_ns = full_total;
-        }
+        ewma.observe(now_ns, some_total, full_total);
 
         PsiSnapshot {
             some_avg10: psi_fixed_to_parts(ewma.avg_some[0]),
@@ -37339,6 +37370,92 @@ mod cgroup_limit_tests {
         delete_cgroup(child.id()).expect("delete child");
         delete_cgroup(parent.id()).expect("delete parent");
         delete_cgroup(sibling.id()).expect("delete sibling");
+    }
+
+    #[test]
+    fn psi_ewma_is_stable_across_irregular_reads() {
+        let run = |times_ms: &[u64], full_divisor| {
+            let psi = PsiResourceState::new();
+            let mut last = psi.snapshot(0);
+            let mut prev = 0;
+            for &ms in times_ms {
+                let delta = (ms - prev) * 1_000_000;
+                psi.record_stall(delta, delta / full_divisor);
+                last = psi.snapshot(ms * 1_000_000);
+                assert_eq!(last.some_total_us, ms * 1_000);
+                assert_eq!(last.full_total_us, ms * 1_000 / full_divisor);
+                prev = ms;
+            }
+            last
+        };
+
+        let reference = run(&[2_000, 4_000], 1);
+        assert_eq!(reference.some_avg10, (32, 94));
+        assert_eq!(reference.full_avg10, (32, 94));
+        assert_eq!(run(&[4_000], 1), reference);
+        for mid in [1_999, 2_001, 2_500, 3_000, 3_999] {
+            assert_eq!(run(&[mid, 4_000], 1), reference, "mid = {mid} ms");
+        }
+        assert_eq!(
+            run(&[125, 3_125, 3_375, 7_750, 8_000], 4),
+            run(&[2_000, 4_000, 6_000, 8_000], 4)
+        );
+    }
+
+    #[test]
+    fn psi_ewma_carries_only_into_the_next_period_before_idle_decay() {
+        let regular = PsiResourceState::new();
+        regular.snapshot(0);
+        regular.record_stall(2_000_000_000, 1_000_000_000);
+        let first = regular.snapshot(2_000_000_000);
+        regular.record_stall(1_000_000_000, 500_000_000);
+        let second = regular.snapshot(4_000_000_000);
+        let third = regular.snapshot(6_000_000_000);
+        assert!(third.some_avg10 < second.some_avg10);
+        assert!(third.full_avg10 < second.full_avg10);
+
+        let irregular = PsiResourceState::new();
+        irregular.snapshot(0);
+        irregular.record_stall(3_000_000_000, 1_500_000_000);
+        let at_three = irregular.snapshot(3_000_000_000);
+        assert_eq!(at_three.some_avg10, first.some_avg10);
+        assert_eq!(at_three.full_avg10, first.full_avg10);
+        assert_eq!(irregular.snapshot(2_500_000_000), at_three);
+        assert_eq!(irregular.snapshot(6_000_000_000), third);
+        let idle = irregular.snapshot(u64::MAX);
+        assert_eq!(
+            idle,
+            PsiSnapshot {
+                some_total_us: 3_000_000,
+                full_total_us: 1_500_000,
+                ..PsiSnapshot::default()
+            }
+        );
+        assert_eq!(irregular.snapshot(u64::MAX), idle);
+    }
+
+    #[test]
+    fn psi_ewma_preserves_subperiod_stalls_and_rounding_remainders() {
+        let psi = PsiResourceState::new();
+        psi.snapshot(0);
+        psi.record_stall(1_250_000_001, 625_000_001);
+        psi.snapshot(2_500_000_000);
+        {
+            let state = psi.ewma.lock();
+            assert_eq!(state.partial_some_ns, 250_000_001);
+            assert_eq!(state.partial_full_ns, 125_000_001);
+        }
+        // Each fractional nanosecond split rounds the completed share down.
+        // The extra nanosecond must survive to complete the next 50% / 25% sample.
+        psi.record_stall(749_999_999, 374_999_999);
+        psi.snapshot(3_500_000_000);
+        let actual = psi.snapshot(5_000_000_000);
+
+        let regular = PsiResourceState::new();
+        regular.snapshot(0);
+        regular.record_stall(2_000_000_000, 1_000_000_000);
+        assert_eq!(actual, regular.snapshot(4_000_000_000));
+        assert_eq!(psi.snapshot(6_000_000_000), regular.snapshot(6_000_000_000));
     }
 
     #[test]
