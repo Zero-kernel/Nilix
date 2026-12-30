@@ -104,6 +104,12 @@ CBMC_DIAGNOSTIC_RE = re.compile(
     r"appears\s+to\s+have\s+run\s+out\s+of\s+memory|out\s+of\s+memory)\b",
     re.IGNORECASE,
 )
+# Kani 0.68.0 (`kani-compiler`) emits this non-fatal codegen warning header during
+# compilation before any harness runs when std/core contains constructs lowered to
+# `assert(false, "... is not currently supported by Kani")` if reachable.
+KANI_CODEGEN_UNSUPPORTED_WARNING_RE = re.compile(
+    r"^warning:\s+Found the following unsupported constructs:\s*$"
+)
 
 
 class RunnerError(RuntimeError):
@@ -487,6 +493,12 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
         )
         name = current.get(thread)
         if name is None:
+            if (
+                not prefix
+                and not results
+                and KANI_CODEGEN_UNSUPPORTED_WARNING_RE.match(line)
+            ):
+                continue
             if is_protocol_line or (stripped and _is_infra_or_diagnostic_error(line)):
                 session_errors.append(f"orphaned verification/diagnostic record: {line!r}")
             continue

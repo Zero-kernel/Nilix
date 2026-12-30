@@ -407,6 +407,165 @@ class EvidenceControls(unittest.TestCase):
         self.assertEqual(verdicts["cap::b"], ("timed out", None))
         self.assertEqual(session["errors"], [])
 
+    def test_pre_verification_codegen_unsupported_warning_is_benign_only_before_harnesses(self):
+        # Kani 0.68.0 emits `warning: Found the following unsupported constructs:` during
+        # compilation before any `Checking harness` runs. Both plain and ANSI-colored forms
+        # must pass when harnesses subsequently verify cleanly (and in mutation baselines).
+        for label, warn_line in (
+            ("plain", "warning: Found the following unsupported constructs:\n"),
+            ("ansi", "\x1b[1;33mwarning\x1b[0m: Found the following unsupported constructs:\n"),
+        ):
+            with self.subTest(pre_verification_warning=label):
+                ok_out = (
+                    "   Compiling nilix-kani-proofs v0.1.0\n"
+                    + warn_line
+                    + "             - foreign function (1)\n"
+                    + "Note: The verification will fail if any of these constructs are reachable.\n"
+                    + session_output([harness_block(name="cap::proofs::a")], 1, 0, 1)
+                )
+                verdicts, session = runner.parse_session(ok_out)
+                self.assertEqual(verdicts["cap::a"], ("proven", 0.1))
+                self.assertEqual(session["errors"], [])
+
+        # Mutation baseline with the same pre-verification warning must succeed when the
+        # baseline proves cleanly and the mutation is caught.
+        mut_contract = {
+            "kani": "0.68.0",
+            "rules": {"cap": {"a": []}},
+            "slow": [],
+            "cover_rules": [],
+            "mutations": [
+                {
+                    "bug": "sample bug",
+                    "file": "cap/lib.rs",
+                    "from": "old",
+                    "to": "new",
+                    "caught_by": "cap::a",
+                }
+            ],
+        }
+        baseline_with_warn = (
+            "warning: Found the following unsupported constructs:\n"
+            "             - foreign function (1)\n"
+            + session_output([harness_block(name="cap::proofs::a")], 1, 0, 1)
+        )
+        mut_caught = (
+            "warning: Found the following unsupported constructs:\n"
+            "             - foreign function (1)\n"
+            + session_output(
+                [
+                    harness_block(
+                        name="cap::proofs::a",
+                        end="FAILED",
+                        failed_checks=("assertion failed",),
+                        summary=" ** 1 of 4 failed",
+                    )
+                ],
+                0, 1, 1,
+                failed_for=("cap::proofs::a",),
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            mut_args = argparse.Namespace(
+                rule=[], slow=False, jobs=1, timeout=60, solver="minisat", target_dir=Path(tmp)
+            )
+            with patch.object(
+                runner,
+                "kani",
+                side_effect=lambda _w, _a, _t, extra_env=None, exact=False: (
+                    (1, mut_caught) if extra_env else (0, baseline_with_warn)
+                ),
+            ):
+                ok_mut, payload = runner.mutate(mut_contract, mut_args)
+        self.assertTrue(ok_mut)
+        self.assertEqual(payload["baseline"]["status"], "passed")
+        self.assertEqual(payload["mutations"]["sample bug"], "caught")
+
+        # The SAME warning line emitted anywhere outside unprefixed pre-verification
+        # compilation MUST still fail closed.
+        for label, bad_out, expect_session_err in (
+            (
+                "thread_prefixed_before_harness",
+                "Thread 1: warning: Found the following unsupported constructs:\n"
+                + session_output([harness_block(name="cap::proofs::a")], 1, 0, 1),
+                True,
+            ),
+            (
+                "after_harness_started_on_idle_thread",
+                "Thread 1: Checking harness cap::proofs::a...\n"
+                "Thread 2: warning: Found the following unsupported constructs:\n"
+                "Thread 1:  ** 0 of 4 failed\n"
+                "Thread 1: VERIFICATION:- SUCCESSFUL\n"
+                "Thread 1: Verification Time: 0.1s\n"
+                "Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n",
+                True,
+            ),
+            (
+                "inside_open_harness",
+                session_output(
+                    [
+                        harness_block(
+                            name="cap::proofs::a",
+                            extra_lines=("warning: Found the following unsupported constructs:",),
+                        )
+                    ],
+                    1, 0, 1,
+                ),
+                False,
+            ),
+            (
+                "after_closed_harness",
+                harness_block(name="cap::proofs::a")
+                + "warning: Found the following unsupported constructs:\n"
+                + "Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n",
+                False,
+            ),
+            (
+                "inside_failed_checks",
+                session_output(
+                    [
+                        harness_block(
+                            name="cap::proofs::a",
+                            end="FAILED",
+                            failed_checks=("warning: Found the following unsupported constructs:",),
+                            summary=" ** 1 of 4 failed",
+                        )
+                    ],
+                    0, 1, 1,
+                    failed_for=("cap::proofs::a",),
+                ),
+                False,
+            ),
+            (
+                "extra_suffix_before_harness",
+                "warning: Found the following unsupported constructs: unexpected extra\n"
+                + session_output([harness_block(name="cap::proofs::a")], 1, 0, 1),
+                True,
+            ),
+            (
+                "real_compile_error_before_harness",
+                "error: could not compile `nilix-kani-proofs`\n"
+                + session_output([harness_block(name="cap::proofs::a")], 1, 0, 1),
+                True,
+            ),
+            (
+                "panic_before_harness",
+                "thread 'rustc' panicked at compiler/kani.rs:42\n"
+                + session_output([harness_block(name="cap::proofs::a")], 1, 0, 1),
+                True,
+            ),
+        ):
+            with self.subTest(must_reject=label):
+                verdicts, session = runner.parse_session(bad_out)
+                if expect_session_err:
+                    self.assertTrue(session["errors"], f"expected session error for {label}")
+                else:
+                    self.assertEqual(
+                        verdicts["cap::a"][0],
+                        "tool error",
+                        f"expected tool error verdict for {label}",
+                    )
+
     def test_kani_command_construction_and_cargo_lock_validation(self):
         args = argparse.Namespace(jobs=2, timeout=120, solver="minisat")
         captured = {}
