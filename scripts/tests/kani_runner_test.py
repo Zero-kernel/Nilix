@@ -564,6 +564,54 @@ class EvidenceControls(unittest.TestCase):
                     runner.check_cargo_lock()
             self.assertIn("timed out after 60s", str(lock_to_ctx.exception))
 
+            # Real short-lived child + grandchild process-group timeout regression:
+            # on timeout, runner.kani() must terminate the entire process group so the
+            # descendant never writes its completion marker, while preserving partial output.
+            if runner.os.name == "posix":
+                import os
+                import sys
+                import time
+
+                marker = Path(tmp) / "descendant_survived.marker"
+                fake_bin = Path(tmp) / "fake_bin"
+                fake_bin.mkdir()
+                fake_cargo = fake_bin / "cargo"
+                worker_code = (
+                    "import pathlib, signal, time; "
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    "print('WORKER_STARTED', flush=True); "
+                    "time.sleep(1.3); "
+                    f"pathlib.Path({str(marker)!r}).write_text('survived\\n')"
+                )
+                fake_cargo.write_text(
+                    f"#!{sys.executable}\n"
+                    "import subprocess, sys, time\n"
+                    "print('WRAPPER_STARTED', flush=True)\n"
+                    f"subprocess.Popen([sys.executable, '-c', {worker_code!r}])\n"
+                    "time.sleep(5)\n"
+                )
+                fake_cargo.chmod(0o755)
+                pg_target = Path(tmp) / "pg_target"
+                pg_args = argparse.Namespace(
+                    jobs=1, timeout=10, subprocess_timeout=1, solver="minisat"
+                )
+                old_path = os.environ.get("PATH", "")
+                with patch.dict(
+                    runner.os.environ,
+                    {"PATH": f"{fake_bin}{os.pathsep}{old_path}"},
+                    clear=False,
+                ):
+                    with self.assertRaises(runner.KaniSubprocessTimeoutError) as pg_ctx:
+                        runner.kani(["cap::rule"], pg_args, pg_target, exact=True)
+                self.assertIn("WRAPPER_STARTED", pg_ctx.exception.output)
+                self.assertIn("WORKER_STARTED", pg_ctx.exception.output)
+                self.assertIn("WORKER_STARTED", (pg_target / "output.log").read_text())
+                time.sleep(0.5)
+                self.assertFalse(
+                    marker.exists(),
+                    "descendant process survived past subprocess timeout cleanup",
+                )
+
         # Real Cargo lockfile validation on a temporary crate without Cargo.lock must fail
         # and must not create a lockfile.
         if shutil.which("cargo"):
@@ -1469,25 +1517,41 @@ class EvidenceControls(unittest.TestCase):
         self.assertEqual(mut_detail["complete"], {"passed": 0, "failed": 1, "total": 1})
         self.assertTrue(any("disk full" in err for err in mut_detail["errors"]))
 
-        # Subprocess timeout during a mutation fails closed as missed (timed out).
-        def fake_subproc_for_mut_timeout(cmd, env=None, **_kwargs):
-            if env and "KANI_MUTATION_FILE" in env:
-                raise subprocess.TimeoutExpired(cmd, 45, output="partial mut\n")
-            return subprocess.CompletedProcess(cmd, 0, baseline_out, "")
+        # Subprocess timeout during a mutation fails closed as missed (timed out) and
+        # preserves parsed execution metadata when partial/complete output is present.
+        for label, timeout_output, expect_executed, expect_complete in (
+            ("partial_only", "partial mut\n", False, None),
+            (
+                "complete_before_timeout",
+                mut_out.encode("utf-8"),
+                True,
+                {"passed": 0, "failed": 1, "total": 1},
+            ),
+        ):
+            def fake_subproc_for_mut_timeout(cmd, env=None, _out=timeout_output, **_kwargs):
+                if env and "KANI_MUTATION_FILE" in env:
+                    raise subprocess.TimeoutExpired(cmd, 45, output=_out)
+                return subprocess.CompletedProcess(cmd, 0, baseline_out, "")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            to_args = argparse.Namespace(**vars(args))
-            to_args.target_dir = Path(tmp)
-            to_args.subprocess_timeout = 45
-            with patch.object(
-                runner.subprocess, "run", side_effect=fake_subproc_for_mut_timeout
-            ):
-                ok_to, to_payload = runner.mutate(contract, to_args)
-        self.assertFalse(ok_to)
-        self.assertEqual(to_payload["mutations"]["update bug"], "missed (timed out)")
-        self.assertTrue(
-            any("timed out after 45s" in err for err in to_payload["mutation_details"]["update bug"]["errors"])
-        )
+            with self.subTest(mut_timeout=label), tempfile.TemporaryDirectory() as tmp:
+                to_args = argparse.Namespace(**vars(args))
+                to_args.target_dir = Path(tmp)
+                to_args.subprocess_timeout = 45
+                with patch.object(
+                    runner.subprocess, "run", side_effect=fake_subproc_for_mut_timeout
+                ):
+                    ok_to, to_payload = runner.mutate(contract, to_args)
+                self.assertFalse(ok_to)
+                self.assertEqual(to_payload["mutations"]["update bug"], "missed (timed out)")
+                self.assertEqual(to_payload["executed_mutations"], 1 if expect_executed else 0)
+                to_detail = to_payload["mutation_details"]["update bug"]
+                self.assertEqual(to_detail["status"], "missed (timed out)")
+                self.assertIsNone(to_detail["exit_code"])
+                self.assertEqual(to_detail["harness_executed"], expect_executed)
+                self.assertEqual(to_detail["complete"], expect_complete)
+                self.assertTrue(
+                    any("timed out after 45s" in err for err in to_detail["errors"])
+                )
 
         # Exact baseline deduplication and targeted slow-harness inclusion regression:
         # 3 mutations (2 sharing a fast target, 1 targeting a slow case) must prove exactly
@@ -2167,6 +2231,30 @@ class EvidenceControls(unittest.TestCase):
                 "}\n"
                 "emit_kw_group3!(use, alias_pkg);\n",
                 {"cap::<unsupported_macro_invocation:emit_kw_group3>"},
+            ),
+            (
+                "macro_generated_keyword_metavar_compact_pub",
+                "macro_rules! emit_kw_compact_pub {\n"
+                "    ($kw:ident) => {\n"
+                "        #[kani::proof] fn first_kw_compact_pub() {}\n"
+                "        pub$kw ::kani::{proof};\n"
+                "        #[proof] fn hidden_kw_compact_pub() {}\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_compact_pub!(use);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_compact_pub>"},
+            ),
+            (
+                "macro_generated_keyword_metavar_compact_extern",
+                "macro_rules! emit_kw_compact_extern {\n"
+                "    ($kw:ident) => {\n"
+                "        #[kani::proof] fn first_kw_compact_extern() {}\n"
+                "        extern$kw kani as k;\n"
+                "        #[k::proof] fn hidden_kw_compact_extern() {}\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_compact_extern!(crate);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_compact_extern>"},
             ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).

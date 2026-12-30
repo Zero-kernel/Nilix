@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,8 @@ LOCK_FILENAME = ".kani-runner.lock"
 PUBLICATION_LOCK_FILENAME = ".kani-runner.publish.lock"
 SUBPROCESS_PROBE_TIMEOUT_SECONDS = 60
 DEFAULT_SUBPROCESS_OVERHEAD_SECONDS = 600
+_PROCESS_GROUP_DRAIN_GRACE_SECONDS = 5.0
+_STDLIB_SUBPROCESS_RUN = subprocess.run
 # Unified infrastructure / solver / tool error patterns applied to BOTH
 # `Failed Checks:` lines and standalone diagnostic lines in Kani terse output.
 INFRA_AND_DIAGNOSTIC_PATTERNS = (
@@ -757,17 +760,123 @@ def _subprocess_env(extra_env=None):
     return env
 
 
+def _kill_process_group(proc):
+    """Terminate proc and all descendants in its process group (POSIX) or proc itself."""
+    if os.name == "posix" and hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        else:
+            return
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _wait_process_group_gone(pgid, timeout_seconds=0.5):
+    """Wait briefly for kernel SIGKILL teardown of any process still in pgid (signal 0 only)."""
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        return
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.01)
+
+
+def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=False):
+    """Run command in its own POSIX process group so timeouts terminate all descendants before returning."""
+    if subprocess.run is not _STDLIB_SUBPROCESS_RUN:
+        if merge_stderr:
+            return subprocess.run(
+                command,
+                cwd=cwd,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+            )
+        return subprocess.run(
+            command,
+            cwd=cwd,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+
+    proc = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+        start_new_session=(os.name == "posix"),
+    )
+    pgid = proc.pid
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_group(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=_PROCESS_GROUP_DRAIN_GRACE_SECONDS)
+        except subprocess.TimeoutExpired as drain_exc:
+            stdout = drain_exc.stdout if drain_exc.stdout is not None else exc.stdout
+            stderr = drain_exc.stderr if drain_exc.stderr is not None else exc.stderr
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        _wait_process_group_gone(pgid)
+        raise subprocess.TimeoutExpired(
+            command, timeout, output=stdout, stderr=stderr
+        ) from exc
+    except BaseException:
+        _kill_process_group(proc)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        _wait_process_group_gone(pgid)
+        raise
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
 def check_cargo_lock(cwd=None):
     """Verify full Cargo.lock dependency resolution without passing unsupported flags to cargo kani."""
     env = _subprocess_env()
     try:
-        proc = subprocess.run(
+        proc = _run_command_with_process_group(
             ["cargo", "metadata", "--locked", "--format-version", "1"],
             cwd=HERE if cwd is None else cwd,
             env=env,
-            text=True,
-            capture_output=True,
             timeout=SUBPROCESS_PROBE_TIMEOUT_SECONDS,
+            merge_stderr=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise RunnerError(
@@ -832,10 +941,12 @@ def kani(wanted, args, target, extra_env=None, exact=False):
     # default of 64, a table loses its known shape and proofs explode in size.
     command += ["--cbmc-args", "--max-field-sensitivity-array-size", "1024"]
     try:
-        done = subprocess.run(
-            command, cwd=HERE, env=env, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        done = _run_command_with_process_group(
+            command,
+            cwd=HERE,
+            env=env,
             timeout=subprocess_timeout,
+            merge_stderr=True,
         )
     except subprocess.TimeoutExpired as exc:
         partial = _decode_subprocess_output(
@@ -1306,7 +1417,7 @@ def _has_keyword_metavar(transcriber):
     seg = r"(?:(?:r#)?[A-Za-z_][A-Za-z0-9_]*|\$\s*[A-Za-z_][A-Za-z0-9_]*)"
     return bool(
         re.search(
-            r"(?:\A|[;{}\]]|\$\s*\(|\bpub\s*\([^)]*\)\s*|\b(?:pub|unsafe|async)\s+)"
+            r"(?:\A|[;{}\]]|\$\s*\(|\bpub\s*\([^)]*\)\s*|\b(?:pub|unsafe|async|extern|const)\b\s*)"
             r"\s*\$\s*[A-Za-z_][A-Za-z0-9_]*"
             r"(?:"
             r"\s+(?!(?:as|in|is|where|match|if|else|return|break|continue)\b)(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
@@ -2014,6 +2125,8 @@ def mutate(contract, args):
         try:
             detail["attempted"] = True
             log_error = None
+            timeout_error = None
+            code = None
             try:
                 code, output = kani(
                     [bug["caught_by"]],
@@ -2025,6 +2138,9 @@ def mutate(contract, args):
             except KaniLogWriteError as err:
                 code, output = err.returncode, err.output
                 log_error = str(err)
+            except KaniSubprocessTimeoutError as err:
+                output = err.output
+                timeout_error = str(err)
             detail["exit_code"] = code
             allow_unsat = (
                 {bug["caught_by"]} if bug.get("allow_unsatisfied_cover", False) else ()
@@ -2040,6 +2156,13 @@ def mutate(contract, args):
             detail["complete"] = complete
             expected_complete = {"passed": 0, "failed": 1, "total": 1}
             item_errors = list(session["errors"])
+            if timeout_error is not None:
+                item_errors.insert(0, timeout_error)
+                if output:
+                    print(output[-3000:], file=sys.stderr)
+                detail["status"] = "missed (timed out)"
+                detail["errors"] = item_errors
+                return bug["bug"], "missed (timed out)", detail
             if log_error is not None:
                 item_errors.append(log_error)
             if code != 1:
@@ -2067,12 +2190,6 @@ def mutate(contract, args):
             detail["status"] = label
             detail["errors"] = item_errors
             return bug["bug"], label, detail
-        except KaniSubprocessTimeoutError as err:
-            if err.output:
-                print(err.output[-3000:], file=sys.stderr)
-            detail["status"] = "missed (timed out)"
-            detail["errors"].append(str(err))
-            return bug["bug"], "missed (timed out)", detail
         except Exception as error:
             msg = f"{type(error).__name__}: {error}"
             detail["status"] = "missed (worker error)"
@@ -2189,13 +2306,12 @@ def _parse_kani_version(output):
 
 def _check_kani_version(required_version):
     try:
-        proc = subprocess.run(
+        proc = _run_command_with_process_group(
             ["cargo", "kani", "--version"],
             cwd=HERE,
-            text=True,
-            capture_output=True,
             env=_subprocess_env(),
             timeout=SUBPROCESS_PROBE_TIMEOUT_SECONDS,
+            merge_stderr=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise RunnerError(
