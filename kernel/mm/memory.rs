@@ -3345,18 +3345,29 @@ mod tests {
         heap.activate(512 * 1024);
 
         let early_peak = 64 * 1024usize;
+        let early_peak_atomic = AtomicUsize::new(early_peak);
         let early_used = AtomicUsize::new(32 * 1024);
+        let early_lock = LockedHeap::empty();
         let small = Layout::from_size_align(64, 64).unwrap();
 
         // Warm up CPU 0's active slab and 16 KiB credit chunk via the EXACT
-        // production post-activation dispatcher used by `InstrumentedKernelHeap::alloc`.
-        let first = alloc_from_active_slab(&heap, small, &early_used);
+        // outer `dispatch_kernel_alloc_with_hook` path used by
+        // `InstrumentedKernelHeap::alloc`, panicking if the early-lock branch
+        // were ever entered while `heap` is active.
+        let first = dispatch_kernel_alloc_with_hook(
+            &heap,
+            small,
+            &early_used,
+            &early_peak_atomic,
+            &early_lock,
+            || panic!("active slab must not enter early-lock path"),
+        );
         assert!(!first.is_null());
         let mut ptrs = alloc::vec![first];
 
-        // 62 local fast-path hits through `alloc_from_active_slab`: must perform
-        // zero credit-bank scans, remote credit ops, drains, peak atomic ops,
-        // global reserves, backend calls, or global `KERNEL_SLAB` scans.
+        // 62 local fast-path hits through `dispatch_kernel_alloc_with_hook`:
+        // must perform zero credit-bank scans, remote credit ops, drains, peak
+        // atomic ops, global reserves, backend calls, or global `KERNEL_SLAB` scans.
         let (reads_before, remote_before, drains_before, peak_ops_before, global_before) =
             heap.diagnostic_counters();
         let global_scans_before = crate::slab::test_kernel_slab_live_scans();
@@ -3365,7 +3376,14 @@ mod tests {
         let oom_before = heap.backend().oom_calls.load(Ordering::Relaxed);
         let credit_before = heap.cpu_credit_bytes(0);
         for _ in 0..62 {
-            let p = alloc_from_active_slab(&heap, small, &early_used);
+            let p = dispatch_kernel_alloc_with_hook(
+                &heap,
+                small,
+                &early_used,
+                &early_peak_atomic,
+                &early_lock,
+                || panic!("active slab must not enter early-lock path"),
+            );
             assert!(!p.is_null());
             ptrs.push(p);
         }
@@ -3409,7 +3427,14 @@ mod tests {
         // Slab peak overtakes early peak on a 64 KiB large allocation, including
         // `early_used` (32 KiB) exactly once.
         let large64k = Layout::from_size_align(64 * 1024, 4096).unwrap();
-        let p64 = alloc_from_active_slab(&heap, large64k, &early_used);
+        let p64 = dispatch_kernel_alloc_with_hook(
+            &heap,
+            large64k,
+            &early_used,
+            &early_peak_atomic,
+            &early_lock,
+            || panic!("active slab must not enter early-lock path"),
+        );
         assert!(!p64.is_null());
         let small_live = ptrs.len() * small.size();
         let expected_slab_peak = 32 * 1024 + small_live + 64 * 1024;
@@ -3427,7 +3452,14 @@ mod tests {
             expected_slab_peak
         );
         let large128k = Layout::from_size_align(128 * 1024, 4096).unwrap();
-        let p128 = alloc_from_active_slab(&heap, large128k, &early_used);
+        let p128 = dispatch_kernel_alloc_with_hook(
+            &heap,
+            large128k,
+            &early_used,
+            &early_peak_atomic,
+            &early_lock,
+            || panic!("active slab must not enter early-lock path"),
+        );
         assert!(!p128.is_null());
         let expected_high = 8 * 1024 + small_live + 64 * 1024 + 128 * 1024;
         assert_eq!(heap.test_peek_peak_reserved_bytes(), expected_high);

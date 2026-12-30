@@ -31,9 +31,10 @@
 //! - Live allocations are bounded by a runtime RAM-scaled capacity ceiling
 //!   (`capacity_bytes`): fast-path local credit hits and local frees stay
 //!   lock-free on `PerCpuSlabBank[cpu].credit_bytes`, while slow-path global
-//!   admission, credit drains/flushes, and large-page pending->committed
-//!   transitions serialize under the leaf IRQ-safe `AlignedGlobalAccounting`
-//!   lock before allocating backing pages.
+//!   admission (before backend allocation), credit drains/flushes, and
+//!   large-page commit/rollback transitions (after backend allocation returns)
+//!   serialize under the leaf IRQ-safe `AlignedGlobalAccounting` lock, which is
+//!   never held across `PageBackend` operations.
 //! - Empty slabs above [`MAX_CACHED_EMPTY_SLABS`] are immediately returned to
 //!   the buddy allocator, and [`reclaim_empty_slabs`] flushes all cached empty
 //!   slabs on demand under memory pressure.
@@ -1111,10 +1112,10 @@ impl<B: PageBackend> SlabHeap<B> {
     /// while holding the leaf `accounting` lock so competing drainers never
     /// observe zeroed credit banks against stale global totals.
     ///
-    /// Note: lock-free local frees (`release_live`) and local credit hits run
-    /// outside `accounting`, so near-cap callers perform up to
-    /// [`SLAB_MAX_CAP_DRAIN_SWEEPS`] bounded sweeps to catch credits moved
-    /// behind the first scan cursor.
+    /// Note: lock-free local frees (`release_live`) and local credit hits
+    /// intentionally run outside `accounting` without a stop-the-world barrier,
+    /// so near-cap callers perform up to [`SLAB_MAX_CAP_DRAIN_SWEEPS`] bounded
+    /// sweeps to reclaim credits moved behind the first scan cursor.
     fn drain_all_cpu_credits_locked(&self, state: &mut GlobalAccountingState) {
         #[cfg(all(test, feature = "host_harness"))]
         self.diagnostic_credit_drains
@@ -1191,10 +1192,15 @@ impl<B: PageBackend> SlabHeap<B> {
         let mut early_now = early_used.load(Ordering::Acquire);
         if let Some(next_committed) = checked(state, early_now) {
             let projected_peak = next_committed.saturating_add(early_now);
+            let current_peak = self.load_peak_reserved_bytes();
+            let crossing_boot_ceiling = projected_peak
+                > crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+                && current_peak <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES;
             if projected_peak > drain_watermark
-                && projected_peak > self.load_peak_reserved_bytes()
-                && projected_peak.saturating_sub(state.last_proactive_drain_baseline)
-                    >= drain_hysteresis
+                && projected_peak > current_peak
+                && (crossing_boot_ceiling
+                    || projected_peak.saturating_sub(state.last_proactive_drain_baseline)
+                        >= drain_hysteresis)
             {
                 self.drain_all_cpu_credits_locked(state);
                 early_now = early_used.load(Ordering::Acquire);
@@ -2046,7 +2052,66 @@ impl PageBackend for HostPageBackend {
 #[cfg(all(test, feature = "host_harness"))]
 mod tests {
     use super::*;
+    use core::sync::atomic::AtomicPtr;
+    use std::boxed::Box;
     use std::vec::Vec;
+
+    type HookFn = Box<dyn FnMut(&SlabHeap<HookPageBackend>, usize) -> bool + Send>;
+
+    struct HookPageBackend {
+        inner: HostPageBackend,
+        heap_ptr: AtomicPtr<SlabHeap<HookPageBackend>>,
+        hook: Mutex<Option<HookFn>>,
+    }
+
+    impl HookPageBackend {
+        const fn new() -> Self {
+            Self {
+                inner: HostPageBackend::new(),
+                heap_ptr: AtomicPtr::new(core::ptr::null_mut()),
+                hook: Mutex::new(None),
+            }
+        }
+    }
+
+    impl PageBackend for HookPageBackend {
+        fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
+            let maybe_hook = self.hook.lock().take();
+            if let Some(mut f) = maybe_hook {
+                let ptr = self.heap_ptr.load(Ordering::Acquire);
+                assert!(!ptr.is_null());
+                // SAFETY: `heap` is owned by a `Box<SlabHeap<HookPageBackend>>`
+                // constructed via `new_hook_heap()` with a stable heap address
+                // that outlives all synchronous hook invocations; `heap_ptr`
+                // was derived from a shared reference `&SlabHeap<_>` and is
+                // dereferenced only as a shared reference.
+                let allow = f(unsafe { &*ptr }, pages);
+                if !allow {
+                    return None;
+                }
+            }
+            self.inner.alloc_pages(pages)
+        }
+
+        fn alloc_pages_no_oom(&self, pages: usize) -> Option<NonNull<u8>> {
+            self.inner.alloc_pages_no_oom(pages)
+        }
+
+        unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize) {
+            self.inner.free_pages(ptr, pages);
+        }
+    }
+
+    fn new_hook_heap(cap: usize) -> Box<SlabHeap<HookPageBackend>> {
+        let heap = Box::new(SlabHeap::new(HookPageBackend::new()));
+        let heap_addr = (&*heap as *const SlabHeap<HookPageBackend>) as usize;
+        heap.backend.heap_ptr.store(
+            heap_addr as *mut SlabHeap<HookPageBackend>,
+            Ordering::Release,
+        );
+        heap.activate(cap);
+        heap
+    }
 
     #[test]
     fn slab_alloc_free_all_classes_alignment_and_reclaim() {
@@ -2821,65 +2886,12 @@ mod tests {
 
     #[test]
     fn slab_peak_published_before_surplus_credit_and_pending_large_hidden_during_backend() {
-        use core::sync::atomic::AtomicPtr;
-        use std::boxed::Box;
         use std::sync::Arc;
-
-        type HookFn = Box<dyn FnMut(&SlabHeap<HookPageBackend>, usize) -> bool + Send>;
-
-        struct HookPageBackend {
-            inner: HostPageBackend,
-            heap_ptr: AtomicPtr<SlabHeap<HookPageBackend>>,
-            hook: Mutex<Option<HookFn>>,
-        }
-
-        impl HookPageBackend {
-            const fn new() -> Self {
-                Self {
-                    inner: HostPageBackend::new(),
-                    heap_ptr: AtomicPtr::new(core::ptr::null_mut()),
-                    hook: Mutex::new(None),
-                }
-            }
-        }
-
-        impl PageBackend for HookPageBackend {
-            fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
-                let maybe_hook = self.hook.lock().take();
-                if let Some(mut f) = maybe_hook {
-                    let ptr = self.heap_ptr.load(Ordering::Acquire);
-                    assert!(!ptr.is_null());
-                    // SAFETY: `heap` is owned by a `Box<SlabHeap<HookPageBackend>>`
-                    // with a stable heap address that outlives all synchronous
-                    // hook invocations; `heap_ptr` was derived from a shared
-                    // reference `&SlabHeap<_>` and is dereferenced only as a
-                    // shared reference.
-                    let allow = f(unsafe { &*ptr }, pages);
-                    if !allow {
-                        return None;
-                    }
-                }
-                self.inner.alloc_pages(pages)
-            }
-
-            fn alloc_pages_no_oom(&self, pages: usize) -> Option<NonNull<u8>> {
-                self.inner.alloc_pages_no_oom(pages)
-            }
-
-            unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize) {
-                self.inner.free_pages(ptr, pages);
-            }
-        }
 
         let _cpu0 = TestCpuGuard::new(0);
         let early = 4096usize;
-        let heap = Box::new(SlabHeap::new(HookPageBackend::new()));
+        let heap = new_hook_heap(crate::memory::NORMAL_HEAP_SIZE_BYTES);
         let heap_addr = (&*heap as *const SlabHeap<HookPageBackend>) as usize;
-        heap.backend.heap_ptr.store(
-            heap_addr as *mut SlabHeap<HookPageBackend>,
-            Ordering::Release,
-        );
-        heap.activate(crate::memory::NORMAL_HEAP_SIZE_BYTES);
 
         // Install a publication-boundary observer that fires AT the exact
         // instant BEFORE surplus credit is published, BEFORE
@@ -3071,55 +3083,7 @@ mod tests {
 
     #[test]
     fn slab_pending_large_refreshes_early_used_and_enforces_capacity_rejection() {
-        use core::sync::atomic::AtomicPtr;
-        use std::boxed::Box;
         use std::sync::Arc;
-
-        type HookFn = Box<dyn FnMut(&SlabHeap<HookPageBackend>, usize) -> bool + Send>;
-
-        struct HookPageBackend {
-            inner: HostPageBackend,
-            heap_ptr: AtomicPtr<SlabHeap<HookPageBackend>>,
-            hook: Mutex<Option<HookFn>>,
-        }
-
-        impl HookPageBackend {
-            const fn new() -> Self {
-                Self {
-                    inner: HostPageBackend::new(),
-                    heap_ptr: AtomicPtr::new(core::ptr::null_mut()),
-                    hook: Mutex::new(None),
-                }
-            }
-        }
-
-        impl PageBackend for HookPageBackend {
-            fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
-                let maybe_hook = self.hook.lock().take();
-                if let Some(mut f) = maybe_hook {
-                    let ptr = self.heap_ptr.load(Ordering::Acquire);
-                    assert!(!ptr.is_null());
-                    // SAFETY: `heap` is owned by a `Box<SlabHeap<HookPageBackend>>`
-                    // with a stable heap address that outlives all synchronous
-                    // hook invocations; `heap_ptr` was derived from a shared
-                    // reference `&SlabHeap<_>` and is dereferenced only as a
-                    // shared reference.
-                    let allow = f(unsafe { &*ptr }, pages);
-                    if !allow {
-                        return None;
-                    }
-                }
-                self.inner.alloc_pages(pages)
-            }
-
-            fn alloc_pages_no_oom(&self, pages: usize) -> Option<NonNull<u8>> {
-                self.inner.alloc_pages_no_oom(pages)
-            }
-
-            unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize) {
-                self.inner.free_pages(ptr, pages);
-            }
-        }
 
         // Subcase 1: Concurrent early deallocation + new slab allocation while a
         // 64 KiB pending large allocation is inside `backend.alloc_pages`.
@@ -3129,13 +3093,7 @@ mod tests {
             let _cpu0 = TestCpuGuard::new(0);
             let cap = 128 * 1024usize;
             let early_used = Arc::new(AtomicUsize::new(64 * 1024));
-            let heap = Box::new(SlabHeap::new(HookPageBackend::new()));
-            let heap_addr = (&*heap as *const SlabHeap<HookPageBackend>) as usize;
-            heap.backend.heap_ptr.store(
-                heap_addr as *mut SlabHeap<HookPageBackend>,
-                Ordering::Release,
-            );
-            heap.activate(cap);
+            let heap = new_hook_heap(cap);
 
             let large64k = Layout::from_size_align(64 * 1024, 4096).unwrap();
             let chunk16k = Layout::from_size_align(SLAB_CPU_CREDIT_CHUNK, 4096).unwrap();
@@ -3186,13 +3144,7 @@ mod tests {
             let _cpu0 = TestCpuGuard::new(0);
             let early_used = AtomicUsize::new(8 * 1024);
             let cap = 8 * 1024 + 64 * 1024;
-            let heap = Box::new(SlabHeap::new(HookPageBackend::new()));
-            let heap_addr = (&*heap as *const SlabHeap<HookPageBackend>) as usize;
-            heap.backend.heap_ptr.store(
-                heap_addr as *mut SlabHeap<HookPageBackend>,
-                Ordering::Release,
-            );
-            heap.activate(cap);
+            let heap = new_hook_heap(cap);
 
             let small = Layout::from_size_align(64, 64).unwrap();
             let large64k = Layout::from_size_align(64 * 1024, 4096).unwrap();
@@ -3538,6 +3490,63 @@ mod tests {
                 heap.dealloc(probe.as_ptr(), probe_layout);
                 for p in baseline {
                     heap.dealloc(p.as_ptr(), baseline_chunk);
+                }
+            }
+            assert_eq!(heap.live_bytes(), 0);
+            heap.reclaim_empty_slabs();
+            assert_eq!(heap.backing_pages(), 0);
+            assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
+        }
+
+        // Scenario C (fresh 1x heap): 4-CPU sequential 32 KiB churn starting
+        // from 1,440 KiB genuine live usage (96 KiB below BOOT_PEAK_USED_MAX_BYTES).
+        // Crossing `BOOT_PEAK_USED_MAX_BYTES` must bypass hysteresis and reclaim
+        // idle credits so peak never falsely breaches 1,536 KiB.
+        {
+            let heap = SlabHeap::new(HostPageBackend::new());
+            heap.activate(crate::memory::NORMAL_HEAP_SIZE_BYTES);
+            let high_base_live = crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES - 96 * 1024;
+            let early_high = 64 * 1024usize;
+            let slab_live_target = high_base_live - early_high;
+            let mut base_ptrs = Vec::new();
+            {
+                let _cpu0 = TestCpuGuard::new(0);
+                let mut rem = slab_live_target;
+                while rem >= 64 * 1024 {
+                    base_ptrs.push((
+                        heap.alloc(baseline_chunk, early_high).unwrap(),
+                        baseline_chunk,
+                    ));
+                    rem -= 64 * 1024;
+                }
+                while rem >= SLAB_CPU_CREDIT_CHUNK {
+                    base_ptrs.push((heap.alloc(chunk16k, early_high).unwrap(), chunk16k));
+                    rem -= SLAB_CPU_CREDIT_CHUNK;
+                }
+                assert_eq!(rem, 0);
+            }
+            assert_eq!(early_high + heap.live_bytes(), high_base_live);
+
+            for cpu in 0..4 {
+                let _guard = TestCpuGuard::new(cpu);
+                let a = heap.alloc(chunk16k, early_high).unwrap();
+                let b = heap.alloc(chunk16k, early_high).unwrap();
+                unsafe {
+                    heap.dealloc(a.as_ptr(), chunk16k);
+                    heap.dealloc(b.as_ptr(), chunk16k);
+                }
+            }
+            assert!(
+                heap.test_peek_peak_reserved_bytes()
+                    <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES,
+                "boot-ceiling crossing must bypass drain hysteresis ({} <= {})",
+                heap.test_peek_peak_reserved_bytes(),
+                crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+            );
+
+            unsafe {
+                for (p, l) in base_ptrs {
+                    heap.dealloc(p.as_ptr(), l);
                 }
             }
             assert_eq!(heap.live_bytes(), 0);
