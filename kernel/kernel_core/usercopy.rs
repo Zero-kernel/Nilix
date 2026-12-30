@@ -440,6 +440,8 @@ __zero_os_usercopy_copy_small:
 
     // Exception-table protected 1-byte probe read (used by eBPF probe_read_kernel
     // and non-faulting probe_read_user). Returns 0 on success, 1 on fault.
+    // Placed in `.noprobe.text` so the linker bounds it exactly against kprobes/livepatches.
+    .pushsection .noprobe.text,"ax",@progbits
     .global __zero_os_usercopy_probe_get_u8
     .hidden __zero_os_usercopy_probe_get_u8
 __zero_os_usercopy_probe_get_u8:
@@ -480,6 +482,7 @@ __zero_os_usercopy_probe_get_u64_access:
     .balign 8
 .Lex_probe_get_u64_fault: .long .Lprobe_get_u64_access - .Lex_probe_get_u64_fault
 .Lex_probe_get_u64_fixup: .long .Lprobe_get_u64_fixup - .Lex_probe_get_u64_fixup
+    .popsection
     .popsection
 
 "#
@@ -3469,6 +3472,7 @@ pub fn nofault_usercopy_fault(fault_addr: usize, fault_ip: usize) -> bool {
 /// `.ex_table`-protected eBPF probe helper (`probe_read_kernel` or non-faulting
 /// `probe_read_user`). The `#PF` handler rewrites `RIP` to the exception-table
 /// fixup immediately without taking any locks or invoking demand-paging.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn is_probe_access_fault(fault_addr: usize, fault_ip: usize) -> bool {
     let probe_u8_ip = core::ptr::addr_of!(__zero_os_usercopy_probe_get_u8_access) as usize;
     let probe_u64_ip = core::ptr::addr_of!(__zero_os_usercopy_probe_get_u64_access) as usize;
@@ -3486,6 +3490,7 @@ pub fn is_probe_access_fault(fault_addr: usize, fault_ip: usize) -> bool {
 ///
 /// Rejects non-canonical or lower-half addresses before touching memory.
 #[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn probe_read_kernel_u8_ex(addr: usize) -> Option<u8> {
     if addr < 0xffff_8000_0000_0000 {
         return None;
@@ -3502,6 +3507,7 @@ pub fn probe_read_kernel_u8_ex(addr: usize) -> Option<u8> {
 /// Fault-safe aligned 8-byte kernel probe read backed by `.ex_table` (used for
 /// lock-free page-table entry inspection).
 #[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn probe_read_kernel_u64_ex(addr: usize) -> Option<u64> {
     if addr < 0xffff_8000_0000_0000 || (addr & 7) != 0 {
         return None;

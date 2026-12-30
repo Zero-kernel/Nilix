@@ -1396,6 +1396,7 @@ impl<T> CpuLocal<T> {
 /// Once SMP bring-up is complete, an unregistered CPU panics in every build:
 /// falling back to CPU 0 would alias its per-CPU slots.
 #[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn current_cpu_id() -> usize {
     current_cpu_id_impl()
 }
@@ -1545,6 +1546,7 @@ fn lapic_cpu_lookup() -> CurrentCpuLookup {
 #[cfg(not(feature = "host_harness"))]
 #[cold]
 #[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn current_cpu_id_slow() -> usize {
     match current_cpu_lookup() {
         CurrentCpuLookup::Registered(cpu_id) => cpu_id,

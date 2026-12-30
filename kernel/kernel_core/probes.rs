@@ -164,6 +164,7 @@ impl Drop for BpfProgActiveGuard {
 /// preempt this CPU while borrowing its static `BpfIrqScratch`.
 /// Returns `None` if an eBPF program is already active on this CPU.
 #[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn enter_bpf_prog_guard(cpu_id: usize) -> Option<BpfProgActiveGuard> {
     let was_irq = save_and_disable_irq();
     let idx = cpu_id.min(MAX_PROBE_CPUS - 1);
@@ -635,71 +636,30 @@ pub extern "C" fn kprobe_selftest_target(arg0: u64, arg1: u64) -> u64 {
 
 /// Initialize the dynamic probe subsystem at boot:
 /// - Register core kernel symbols in `trace::probes`.
-/// - Blacklist probe-dispatch, usercopy-probe, and CPU-local internals.
+/// - Blacklist linker-bounded `.noprobe.text` internals (probes, livepatch,
+///   usercopy probe helpers, and CPU-local helpers) with byte-exact bounds.
 /// - Wire `trace::probes` `kprobe_events`/`uprobe_events` patch hooks.
 pub fn init_probe_subsystem() {
-    let internal_fns: [(u64, u64); 20] = [
-        (handle_kprobe_breakpoint as *const () as usize as u64, 8192),
-        (handle_kprobe_singlestep as *const () as usize as u64, 4096),
-        (handle_uprobe_breakpoint as *const () as usize as u64, 8192),
-        (handle_uprobe_singlestep as *const () as usize as u64, 4096),
-        (install_int3_kprobe as *const () as usize as u64, 4096),
-        (remove_int3_kprobe as *const () as usize as u64, 4096),
-        (disarm_kprobe_slot as *const () as usize as u64, 4096),
-        (install_int3_uprobe as *const () as usize as u64, 4096),
-        (disarm_uprobe_slot as *const () as usize as u64, 4096),
-        (
-            cleanup_pending_uprobe_step_for_tid as *const () as usize as u64,
-            4096,
-        ),
-        (
-            resolve_active_user_uprobe_alias as *const () as usize as u64,
-            4096,
-        ),
-        (
-            resolve_user_uprobe_alias_in_mm as *const () as usize as u64,
-            4096,
-        ),
-        (
-            try_current_task_trace_meta as *const () as usize as u64,
-            4096,
-        ),
-        (patch_code_byte_atomic as *const () as usize as u64, 4096),
-        (enter_bpf_prog_guard as *const () as usize as u64, 4096),
-        (
-            crate::syscall::uring_security::dispatch_probe_bpf_and_perf as *const () as usize
-                as u64,
-            8192,
-        ),
-        (
-            crate::usercopy::is_probe_access_fault as *const () as usize as u64,
-            4096,
-        ),
-        (
-            crate::usercopy::probe_read_kernel_u8_ex as *const () as usize as u64,
-            4096,
-        ),
-        (
-            crate::usercopy::probe_read_kernel_u64_ex as *const () as usize as u64,
-            4096,
-        ),
-        (cpu_local::current_cpu_id as *const () as usize as u64, 4096),
-    ];
-    for (fn_addr, span) in internal_fns {
-        if fn_addr != 0 {
-            register_kprobe_blacklist_range(fn_addr, fn_addr.saturating_add(span));
+    #[cfg(target_os = "none")]
+    {
+        let (noprobe_start, noprobe_end) = livepatch::noprobe_text_bounds();
+        if noprobe_start != 0 && noprobe_end > noprobe_start {
+            register_kprobe_blacklist_range(noprobe_start as u64, noprobe_end as u64);
         }
     }
-    for (fn_addr, span) in livepatch::protected_runtime_ranges() {
-        if fn_addr != 0 {
-            let start = fn_addr as u64;
-            register_kprobe_blacklist_range(start, start.saturating_add(span as u64));
+    #[cfg(not(target_os = "none"))]
+    {
+        for (fn_addr, span) in livepatch::protected_runtime_ranges() {
+            if fn_addr != 0 {
+                let start = fn_addr as u64;
+                register_kprobe_blacklist_range(start, start.saturating_add(span as u64));
+            }
         }
-    }
-    for (fn_addr, span) in crate::livepatch_ops::protected_ops_ranges() {
-        if fn_addr != 0 {
-            let start = fn_addr as u64;
-            register_kprobe_blacklist_range(start, start.saturating_add(span as u64));
+        for (fn_addr, span) in crate::livepatch_ops::protected_ops_ranges() {
+            if fn_addr != 0 {
+                let start = fn_addr as u64;
+                register_kprobe_blacklist_range(start, start.saturating_add(span as u64));
+            }
         }
     }
 
@@ -777,6 +737,7 @@ fn on_tracefs_uprobe_remove(_name: &str) {
 // ============================================================================
 
 #[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 unsafe fn patch_code_byte_atomic(alias_va: u64, byte: u8) {
     let p = alias_va as *const AtomicU8;
     (*p).store(byte, Ordering::SeqCst);
@@ -1251,6 +1212,7 @@ enum UserUprobeAlias {
 
 /// Lock-free page-table walk on explicit `mm_root_phys` for uprobe `#BP`/`#DB`
 /// and cross-process thread teardown (`P1-4`, `P0-1`).
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn resolve_user_uprobe_alias_in_mm(
     mm_root_phys: u64,
     user_va: u64,
@@ -1336,6 +1298,7 @@ fn resolve_user_uprobe_alias_in_mm(
 
 /// Validate an executable source or XOL mapping in the active address space.
 #[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn resolve_active_user_uprobe_alias(user_va: u64, expected_phys: u64) -> UserUprobeAlias {
     resolve_user_uprobe_alias_in_mm(active_cr3_phys(), user_va, expected_phys)
 }
@@ -1373,6 +1336,7 @@ fn restore_irq(was_enabled: bool) {
 ///
 /// Uses `try_with_process_ref` so zero `Arc` clones/drops occur inside `#BP`/IRQ
 /// context (P0-5: never risk running `Process::drop` from trap/IRQ context).
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn try_current_task_trace_meta(cpu: usize) -> (u64, u64, u64, [u8; 16]) {
     let tid = crate::process::current_pid_on_cpu(cpu).unwrap_or(0);
     if tid == 0 {
@@ -1520,12 +1484,14 @@ static KPROBE_IN_HANDLER: [AtomicBool; MAX_PROBE_CPUS] =
 
 /// Fast lock-free check for `#BP` Ring-0 entry.
 #[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn has_active_int3_kprobes() -> bool {
     ACTIVE_INT3_KPROBES.load(Ordering::Acquire) != 0
 }
 
 /// Install and arm a real `int3` (`0xCC`) kprobe at validated kernel `.text` address `addr`.
 /// Returns the unique kprobe slot ID on success.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn install_int3_kprobe(
     name: &str,
     symbol: &str,
@@ -1641,6 +1607,7 @@ pub fn install_int3_kprobe(
 }
 
 #[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn disarm_kprobe_slot(
     slot_idx: usize,
     slot: &KprobeInt3Slot,
@@ -1732,6 +1699,7 @@ fn disarm_kprobe_slot(
 }
 
 /// Remove and unpatch an armed `int3` kprobe by its slot ID.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn remove_int3_kprobe(slot_id: u64) -> Result<(), SyscallError> {
     if slot_id == 0 {
         return Err(SyscallError::ENOENT);
@@ -1748,6 +1716,7 @@ pub fn remove_int3_kprobe(slot_id: u64) -> Result<(), SyscallError> {
 }
 
 /// Remove and unpatch a tracefs-owned (`perf_event_id == 0`) `int3` kprobe by name (P1-7).
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn remove_int3_kprobe_by_name(name: &str) -> Result<(), SyscallError> {
     let admin = KPROBE_ADMIN_LOCK.lock();
     for (slot_idx, slot) in KPROBE_SLOTS.iter().enumerate() {
@@ -1784,6 +1753,7 @@ pub fn kprobe_slot_hits(slot_id: u64) -> u64 {
 ///
 /// Called from `arch::interrupts::breakpoint_handler` with `IF=0` on the `#BP` IST stack.
 #[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn handle_kprobe_breakpoint(
     rip_after_int3: u64,
     regs: &ProbePtRegs,
@@ -1944,6 +1914,7 @@ pub fn handle_kprobe_breakpoint(
 /// (LIFO nesting, P0-4) and redirect `rip` from `xol_va + insn_len` back to
 /// `probe_addr + insn_len` without ever writing to kernel `.text`.
 #[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn handle_kprobe_singlestep(rip: &mut u64, rflags: &mut u64) -> bool {
     let cpu = cpu_local::try_current_cpu_id_gs_fast()
         .unwrap_or_else(cpu_local::current_cpu_id)
@@ -2244,6 +2215,7 @@ static UPROBE_SLOTS: [UprobeInt3Slot; MAX_INT3_UPROBES] =
 
 /// Fast lock-free check for Ring-3 `#BP` / `munmap` / `mremap` / `exit` / `fork`.
 #[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn has_active_int3_uprobes() -> bool {
     ACTIVE_INT3_UPROBES.load(Ordering::Acquire) != 0
 }
@@ -2867,6 +2839,7 @@ fn unmap_uprobe_xol(tgid: ProcessId, root: u64, va: u64, phys: u64) -> UnmapXolO
 }
 
 /// Install and arm a real `int3` (`0xCC`) uprobe on the address space of `target_pid` at `user_va`.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn install_int3_uprobe(
     name: &str,
     target_pid: ProcessId,
@@ -2889,6 +2862,7 @@ pub fn install_int3_uprobe(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn install_int3_uprobe_for_gen(
     name: &str,
     target_pid: ProcessId,
@@ -3269,6 +3243,7 @@ pub fn poll_reap_retired_uprobes() {
     }
 }
 
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn disarm_uprobe_slot_no_reap(
     slot_idx: usize,
     slot: &UprobeInt3Slot,
@@ -3420,6 +3395,7 @@ fn disarm_uprobe_slot_no_reap(
     Ok(())
 }
 
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn disarm_uprobe_slot(
     slot_idx: usize,
     slot: &UprobeInt3Slot,
@@ -3661,6 +3637,7 @@ pub fn uprobe_slot_hits(slot_id: u64) -> u64 {
 }
 
 /// Drop all borrowed XOL slots, including interrupted signal-handler steps.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn cleanup_pending_uprobe_step_for_tid(tid: ProcessId) {
     if let Some(d) = UPROBE_SIG_DEPTH.get(tid) {
         d.store(0, Ordering::Release);
@@ -4312,6 +4289,7 @@ pub fn cleanup_uprobes_on_fork_child(
 /// Called from `arch::interrupts::breakpoint_handler` BEFORE ptrace/SIGTRAP
 /// with `IF=0`. Matches any thread in the probed address space (`tgid` / `cr3`).
 #[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn handle_uprobe_breakpoint(
     tid: u64,
     rip_after_int3: u64,
@@ -4321,6 +4299,7 @@ pub fn handle_uprobe_breakpoint(
     uprobe_breakpoint_in_mm(tid, tid, active_cr3_phys(), rip_after_int3, regs, rflags)
 }
 
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn uprobe_breakpoint_in_mm(
     tid: u64,
     fallback_tgid: u64,
@@ -4479,10 +4458,12 @@ fn uprobe_breakpoint_in_mm(
 /// [`UprobeStepOutcome::HandledForwardToPtrace`] so the debugger stops at the
 /// exact architectural continuation address.
 #[inline(never)]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn handle_uprobe_singlestep(tid: u64, rip: &mut u64, rflags: &mut u64) -> UprobeStepOutcome {
     uprobe_singlestep_in_mm(tid, tid, active_cr3_phys(), rip, rflags)
 }
 
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn uprobe_singlestep_in_mm(
     tid: u64,
     fallback_tgid: u64,
