@@ -2339,6 +2339,15 @@ impl FuseInode {
     }
 
     fn fsync_with_fh(&self, fh: u64, open_id: u64) -> Result<(), FsError> {
+        self.fsync_with_fh_mode(fh, open_id, false)
+    }
+
+    fn fsync_with_fh_mode(
+        &self,
+        fh: u64,
+        open_id: u64,
+        fail_on_enosys: bool,
+    ) -> Result<(), FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         let mut req = [0u8; 16];
         req[0..8].copy_from_slice(&fh.to_le_bytes());
@@ -2348,7 +2357,8 @@ impl FuseInode {
             FUSE_FSYNC
         };
         match fs.call_daemon_for_open(opcode, self.nodeid, &req, open_id) {
-            Ok(_) | Err(FsError::NotSupported) => Ok(()),
+            Ok(_) => Ok(()),
+            Err(FsError::NotSupported) if !fail_on_enosys => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -2867,6 +2877,23 @@ pub(crate) fn fuse_inode_fsync_fh(
         .as_any()
         .downcast_ref::<FuseOpenDirInode>()
         .map(|od| od.inode.fsync_with_fh(fh, open_id))
+}
+
+/// Dispatch strict `fsync` for synchronous-write barriers (`O_SYNC`/`O_DSYNC`/
+/// `RWF_SYNC`/`RWF_DSYNC`), preserving daemon `ENOSYS` (`FsError::NotSupported`)
+/// so synchronous writes fail closed instead of succeeding without durability.
+pub(crate) fn fuse_inode_fsync_fh_strict(
+    inode: &dyn Inode,
+    fh: u64,
+    open_id: u64,
+) -> Option<Result<(), FsError>> {
+    if let Some(fi) = inode.as_any().downcast_ref::<FuseInode>() {
+        return Some(fi.fsync_with_fh_mode(fh, open_id, true));
+    }
+    inode
+        .as_any()
+        .downcast_ref::<FuseOpenDirInode>()
+        .map(|od| od.inode.fsync_with_fh_mode(fh, open_id, true))
 }
 
 /// True if `inode` belongs to a userspace-blocking [`FuseFs`].
@@ -4357,6 +4384,17 @@ mod tests {
             Err(kernel_core::syscall::SyscallError::EIO)
         );
         assert_eq!(fsync_count.load(Ordering::SeqCst), 4);
+
+        // 4) [A-M3] Daemon `ENOSYS` (-38) on FUSE_FSYNC MUST fail closed with EIO
+        //    on synchronous-write barriers (`O_SYNC` write & `sync_write_barrier`),
+        //    while ordinary `fsync()` continues to accept `ENOSYS`.
+        fsync_err.store(-38, Ordering::Release); // -ENOSYS
+        assert_eq!(fh_handle.write(b"enosys"), Err(FsError::Io));
+        assert_eq!(
+            fd.sync_write_barrier(0),
+            Err(kernel_core::syscall::SyscallError::EIO)
+        );
+        assert_eq!(fh_handle.fsync(), Ok(()));
 
         drop((fd, file, root, fs));
         stop.store(true, Ordering::Release);

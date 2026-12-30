@@ -13166,10 +13166,11 @@ impl IoWqJob {
         desc: &FileDescriptor,
         direct: &crate::poll::OwnedDirectRw,
         buf: &[u8],
+        rwf_flags: u32,
         blocked: &mut bool,
     ) -> Result<usize, SyscallError> {
         if self.subscription.is_none() {
-            return direct.write_flags(buf, 0);
+            return direct.write_flags(buf, rwf_flags);
         }
         if desc.pipe_is_read_end() != Some(false) {
             return Err(SyscallError::EBADF);
@@ -13972,6 +13973,9 @@ fn execute_iowq_job_body(
             let Some(direct) = desc.direct_rw_arm() else {
                 return (SyscallError::EOPNOTSUPP as i32, 0);
             };
+            if (sqe.op_flags & !(0x02u32 | 0x04u32)) != 0 {
+                return (SyscallError::EOPNOTSUPP as i32, 0);
+            }
             let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Write);
             if is_throttled && job.io_admitted_len.is_none() {
                 if let Err(e) =
@@ -14023,6 +14027,7 @@ fn execute_iowq_job_body(
             let Some(ref desc) = job.file else {
                 return (SyscallError::EBADF as i32, 0);
             };
+            let rwf_flags = sqe.op_flags;
             let mut outer_lease_used = true;
             let res = {
                 let pre_scope = if let Some(ref lease) = io_lease {
@@ -14035,9 +14040,9 @@ fn execute_iowq_job_body(
                     None
                 };
                 let r = if sqe.off == u64::MAX {
-                    job.write_once(desc, &direct, tmp.as_slice(), blocked)
+                    job.write_once(desc, &direct, tmp.as_slice(), rwf_flags, blocked)
                 } else {
-                    direct.pwrite_flags(sqe.off, tmp.as_slice(), 0)
+                    direct.pwrite_flags(sqe.off, tmp.as_slice(), rwf_flags)
                 };
                 if let Some(g) = pre_scope {
                     outer_lease_used = !g.was_mismatched();
@@ -14053,7 +14058,7 @@ fn execute_iowq_job_body(
                         }
                     }
                     if n > 0 && job.subscription.is_none() {
-                        if let Err(e) = direct.sync_barrier(0) {
+                        if let Err(e) = direct.sync_barrier(rwf_flags) {
                             return (e as i32, 0);
                         }
                     }
@@ -14464,6 +14469,9 @@ fn execute_iowq_job_body(
             let Some(direct) = desc.direct_rw_arm() else {
                 return (SyscallError::EOPNOTSUPP as i32, 0);
             };
+            if (sqe.op_flags & !(0x02u32 | 0x04u32)) != 0 {
+                return (SyscallError::EOPNOTSUPP as i32, 0);
+            }
             let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Write);
             let admitted_cap = if is_throttled {
                 if let Some(planned) = job.io_admitted_len {
@@ -14673,9 +14681,15 @@ fn execute_iowq_job_body(
                         None
                     };
                     let r = if cur_off == u64::MAX {
-                        job.write_once(desc, &direct, &tmp.as_slice()[..filled], blocked)
+                        job.write_once(
+                            desc,
+                            &direct,
+                            &tmp.as_slice()[..filled],
+                            sqe.op_flags,
+                            blocked,
+                        )
                     } else {
-                        direct.pwrite_flags(cur_off, &tmp.as_slice()[..filled], 0)
+                        direct.pwrite_flags(cur_off, &tmp.as_slice()[..filled], sqe.op_flags)
                     };
                     if let Some(g) = pre_scope {
                         batch_used_outer = !g.was_mismatched();
@@ -14715,7 +14729,7 @@ fn execute_iowq_job_body(
                 }
             }
             if total > 0 && job.subscription.is_none() {
-                if let Err(e) = direct.sync_barrier(0) {
+                if let Err(e) = direct.sync_barrier(sqe.op_flags) {
                     return (e as i32, 0);
                 }
             }
@@ -17758,8 +17772,21 @@ fn fixed_file_writev_slice(
     desc: &FileDescriptor,
     iovecs: &[(usize, usize)],
     offset: u64,
+    copy_in: impl FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+) -> SyscallResult {
+    fixed_file_writev_slice_flags(desc, iovecs, offset, 0, copy_in)
+}
+
+fn fixed_file_writev_slice_flags(
+    desc: &FileDescriptor,
+    iovecs: &[(usize, usize)],
+    offset: u64,
+    rwf_flags: u32,
     mut copy_in: impl FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
 ) -> SyscallResult {
+    if (rwf_flags & !(0x02u32 | 0x04u32)) != 0 {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
     if iovecs.is_empty() {
         return Ok(0);
     }
@@ -17969,9 +17996,9 @@ fn fixed_file_writev_slice(
                 None
             };
             let r = if cur_off == u64::MAX {
-                direct.write_flags(&tmp.as_slice()[..filled], 0)
+                direct.write_flags(&tmp.as_slice()[..filled], rwf_flags)
             } else {
-                direct.pwrite_flags(cur_off, &tmp.as_slice()[..filled], 0)
+                direct.pwrite_flags(cur_off, &tmp.as_slice()[..filled], rwf_flags)
             };
             if let Some(g) = pre_scope {
                 batch_used_outer = !g.was_mismatched();
@@ -18014,7 +18041,7 @@ fn fixed_file_writev_slice(
         if direct.is_buffered_file() {
             crate::bdi_flush::balance_dirty_pages();
         }
-        direct.sync_barrier(0)?;
+        direct.sync_barrier(rwf_flags)?;
     }
     Ok(total)
 }
@@ -18054,7 +18081,11 @@ fn fixed_file_write(
     buf: *const u8,
     count: usize,
     offset: u64,
+    rwf_flags: u32,
 ) -> SyscallResult {
+    if (rwf_flags & !(0x02u32 | 0x04u32)) != 0 {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
     if count == 0 {
         return Ok(0);
     }
@@ -18064,14 +18095,18 @@ fn fixed_file_write(
     validate_user_ptr(buf, count)?;
     let direct = desc.direct_rw_arm().ok_or(SyscallError::EOPNOTSUPP)?;
     let tmp = IoScratchBuffer::try_from_user(buf, count)?;
-    if offset == u64::MAX {
-        direct.write(tmp.as_slice())
+    let written = if offset == u64::MAX {
+        direct.write_flags(tmp.as_slice(), rwf_flags)?
     } else {
         if (offset as i64) < 0 {
             return Err(SyscallError::EINVAL);
         }
-        direct.pwrite(offset, tmp.as_slice())
+        direct.pwrite_flags(offset, tmp.as_slice(), rwf_flags)?
+    };
+    if written > 0 {
+        direct.sync_barrier(rwf_flags)?;
     }
+    Ok(written)
 }
 
 fn execute_io_uring_poll_add(state: &IoUringState, sqe: &IoUringSqe, fixed: bool) -> SyscallResult {
@@ -18483,18 +18518,32 @@ fn execute_io_uring_sqe(
             }
         }
         IORING_OP_WRITE => {
-            if fixed {
+            if (sqe.op_flags & !(0x02u32 | 0x04u32)) != 0 {
+                Err(SyscallError::EOPNOTSUPP)
+            } else if fixed {
                 clone_registered_file(state, sqe.fd).and_then(|desc| {
-                    fixed_file_write(&desc, sqe.addr as *const u8, sqe.len as usize, sqe.off)
+                    fixed_file_write(
+                        &desc,
+                        sqe.addr as *const u8,
+                        sqe.len as usize,
+                        sqe.off,
+                        sqe.op_flags,
+                    )
                 })
             } else if sqe.off == u64::MAX {
-                sys_write(sqe.fd, sqe.addr as *const u8, sqe.len as usize, None)
+                sys_write_with_flags(
+                    sqe.fd,
+                    sqe.addr as *const u8,
+                    sqe.len as usize,
+                    sqe.op_flags,
+                )
             } else {
-                sys_pwrite64(
+                sys_pwrite64_with_flags(
                     sqe.fd,
                     sqe.addr as *const u8,
                     sqe.len as usize,
                     sqe.off as i64,
+                    sqe.op_flags,
                 )
             }
         }
@@ -18516,22 +18565,38 @@ fn execute_io_uring_sqe(
                 }
             }),
         IORING_OP_WRITE_FIXED => {
-            validate_registered_buffer(state, sqe.buf_index, sqe.addr, sqe.len).and_then(|()| {
-                if fixed {
-                    clone_registered_file(state, sqe.fd).and_then(|desc| {
-                        fixed_file_write(&desc, sqe.addr as *const u8, sqe.len as usize, sqe.off)
-                    })
-                } else if sqe.off == u64::MAX {
-                    sys_write(sqe.fd, sqe.addr as *const u8, sqe.len as usize, None)
-                } else {
-                    sys_pwrite64(
-                        sqe.fd,
-                        sqe.addr as *const u8,
-                        sqe.len as usize,
-                        sqe.off as i64,
-                    )
-                }
-            })
+            if (sqe.op_flags & !(0x02u32 | 0x04u32)) != 0 {
+                Err(SyscallError::EOPNOTSUPP)
+            } else {
+                validate_registered_buffer(state, sqe.buf_index, sqe.addr, sqe.len).and_then(|()| {
+                    if fixed {
+                        clone_registered_file(state, sqe.fd).and_then(|desc| {
+                            fixed_file_write(
+                                &desc,
+                                sqe.addr as *const u8,
+                                sqe.len as usize,
+                                sqe.off,
+                                sqe.op_flags,
+                            )
+                        })
+                    } else if sqe.off == u64::MAX {
+                        sys_write_with_flags(
+                            sqe.fd,
+                            sqe.addr as *const u8,
+                            sqe.len as usize,
+                            sqe.op_flags,
+                        )
+                    } else {
+                        sys_pwrite64_with_flags(
+                            sqe.fd,
+                            sqe.addr as *const u8,
+                            sqe.len as usize,
+                            sqe.off as i64,
+                            sqe.op_flags,
+                        )
+                    }
+                })
+            }
         }
         IORING_OP_READV => {
             if fixed {
@@ -18573,14 +18638,22 @@ fn execute_io_uring_sqe(
             }
         }
         IORING_OP_WRITEV => {
-            if fixed {
+            if (sqe.op_flags & !(0x02u32 | 0x04u32)) != 0 {
+                Err(SyscallError::EOPNOTSUPP)
+            } else if fixed {
                 let iov_cnt = sqe.len as usize;
                 copy_io_uring_iovecs_from_user(sqe.addr, iov_cnt).and_then(|iovecs| {
                     clone_registered_file(state, sqe.fd).and_then(|desc| {
-                        fixed_file_writev_slice(&desc, iovecs.as_slice(), sqe.off, |base, buf| {
-                            validate_user_ptr(base as *const u8, buf.len())?;
-                            copy_from_user_io_uring_host_aware(buf, base as *const u8)
-                        })
+                        fixed_file_writev_slice_flags(
+                            &desc,
+                            iovecs.as_slice(),
+                            sqe.off,
+                            sqe.op_flags,
+                            |base, buf| {
+                                validate_user_ptr(base as *const u8, buf.len())?;
+                                copy_from_user_io_uring_host_aware(buf, base as *const u8)
+                            },
+                        )
                     })
                 })
             } else if let Some(desc) =
@@ -18588,20 +18661,32 @@ fn execute_io_uring_sqe(
             {
                 let iov_cnt = sqe.len as usize;
                 copy_io_uring_iovecs_from_user(sqe.addr, iov_cnt).and_then(|iovecs| {
-                    fixed_file_writev_slice(&desc, iovecs.as_slice(), sqe.off, |base, buf| {
-                        validate_user_ptr(base as *const u8, buf.len())?;
-                        copy_from_user_io_uring_host_aware(buf, base as *const u8)
-                    })
+                    fixed_file_writev_slice_flags(
+                        &desc,
+                        iovecs.as_slice(),
+                        sqe.off,
+                        sqe.op_flags,
+                        |base, buf| {
+                            validate_user_ptr(base as *const u8, buf.len())?;
+                            copy_from_user_io_uring_host_aware(buf, base as *const u8)
+                        },
+                    )
                 })
             } else if sqe.off == u64::MAX {
-                sys_writev(sqe.fd, sqe.addr as *const Iovec, sqe.len as usize)
+                sys_writev_with_flags(
+                    sqe.fd,
+                    sqe.addr as *const Iovec,
+                    sqe.len as usize,
+                    sqe.op_flags,
+                )
             } else {
-                sys_pwritev(
+                sys_pwritev2(
                     sqe.fd,
                     sqe.addr as *const Iovec,
                     sqe.len as usize,
                     sqe.off,
                     0,
+                    sqe.op_flags,
                 )
             }
         }
@@ -61496,12 +61581,15 @@ mod uring_wave4_tests {
         let barrier_calls = Arc::new(core::sync::atomic::AtomicUsize::new(0));
         // lint-fallible: BOUNDED(test-only fixture)
         let barrier_fail = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        // lint-fallible: BOUNDED(test-only fixture)
+        let last_barrier_flags = Arc::new(core::sync::atomic::AtomicU32::new(u32::MAX));
 
         struct RecordingVectorDirect {
             sink: Arc<spin::Mutex<alloc::vec::Vec<u8>>>,
             ofd_off: Arc<core::sync::atomic::AtomicUsize>,
             barrier_calls: Arc<core::sync::atomic::AtomicUsize>,
             barrier_fail: Arc<core::sync::atomic::AtomicBool>,
+            last_barrier_flags: Arc<core::sync::atomic::AtomicU32>,
         }
         impl crate::poll::DirectRwInline for RecordingVectorDirect {
             fn read_with_commit(
@@ -61543,9 +61631,27 @@ mod uring_wave4_tests {
                 dst[start..start + n].copy_from_slice(&data[..n]);
                 Ok(n)
             }
-            fn sync_barrier(&self, _rwf_flags: u32) -> Result<(), SyscallError> {
+            fn write_flags(&self, data: &[u8], rwf_flags: u32) -> Result<usize, SyscallError> {
+                if (rwf_flags & !(0x02u32 | 0x04u32)) != 0 {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                self.write(data)
+            }
+            fn pwrite_flags(
+                &self,
+                off: u64,
+                data: &[u8],
+                rwf_flags: u32,
+            ) -> Result<usize, SyscallError> {
+                if (rwf_flags & !(0x02u32 | 0x04u32)) != 0 {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                self.pwrite(off, data)
+            }
+            fn sync_barrier(&self, rwf_flags: u32) -> Result<(), SyscallError> {
                 // lint-fetch-add: allow (test-only barrier counter)
                 self.barrier_calls.fetch_add(1, Ordering::SeqCst);
+                self.last_barrier_flags.store(rwf_flags, Ordering::SeqCst);
                 if self.barrier_fail.load(Ordering::Acquire) {
                     Err(SyscallError::EIO)
                 } else {
@@ -61559,6 +61665,7 @@ mod uring_wave4_tests {
             ofd_off: Arc<core::sync::atomic::AtomicUsize>,
             barrier_calls: Arc<core::sync::atomic::AtomicUsize>,
             barrier_fail: Arc<core::sync::atomic::AtomicBool>,
+            last_barrier_flags: Arc<core::sync::atomic::AtomicU32>,
         }
         impl crate::process::FileOps for RecordingVectorFile {
             fn clone_box(&self) -> Result<FileDescriptor, ()> {
@@ -61568,6 +61675,7 @@ mod uring_wave4_tests {
                         ofd_off: Arc::clone(&self.ofd_off),
                         barrier_calls: Arc::clone(&self.barrier_calls),
                         barrier_fail: Arc::clone(&self.barrier_fail),
+                        last_barrier_flags: Arc::clone(&self.last_barrier_flags),
                     },
                     mm::HeapClass::CoreProcess,
                 )
@@ -61613,6 +61721,7 @@ mod uring_wave4_tests {
                         ofd_off: Arc::clone(&self.ofd_off),
                         barrier_calls: Arc::clone(&self.barrier_calls),
                         barrier_fail: Arc::clone(&self.barrier_fail),
+                        last_barrier_flags: Arc::clone(&self.last_barrier_flags),
                     },
                 ))
             }
@@ -61632,6 +61741,7 @@ mod uring_wave4_tests {
                 ofd_off: Arc::clone(&ofd_off),
                 barrier_calls: Arc::clone(&barrier_calls),
                 barrier_fail: Arc::clone(&barrier_fail),
+                last_barrier_flags: Arc::clone(&last_barrier_flags),
             },
             mm::HeapClass::CoreProcess,
         )
@@ -61927,6 +62037,122 @@ mod uring_wave4_tests {
                 TOTAL_LEN as u64
             );
             assert_eq!(st_v1.io_write_ios - st_v0.io_write_ios, 1);
+
+            // [A-B1] Per-request `RWF_DSYNC` / `RWF_SYNC` flags propagate through
+            // fixed_file_writev_slice_flags and iowq WRITE/WRITEV to sync_barrier,
+            // and unsupported op_flags fail closed with EOPNOTSUPP before writing.
+            barrier_fail.store(false, Ordering::Release);
+            last_barrier_flags.store(u32::MAX, Ordering::SeqCst);
+            assert_eq!(
+                fixed_file_writev_slice_flags(&fd, &iovs_w[..1], 0, 0x04, |_b, dst| {
+                    dst.fill(0x99u8);
+                    Ok(())
+                }),
+                Ok(LEN_A)
+            );
+            assert_eq!(last_barrier_flags.load(Ordering::SeqCst), 0x04);
+            assert_eq!(
+                fixed_file_writev_slice_flags(&fd, &iovs_w[..1], 0, 0x100, |_b, _dst| Ok(())),
+                Err(SyscallError::EOPNOTSUPP)
+            );
+
+            last_barrier_flags.store(u32::MAX, Ordering::SeqCst);
+            let mut sync_write_job = IoWqJob {
+                ring_id: ring.id,
+                sqe: IoUringSqe {
+                    opcode: IORING_OP_WRITE,
+                    flags: IOSQE_FIXED_FILE,
+                    op_flags: 0x02, // RWF_DSYNC
+                    fd: 0,
+                    off: 0,
+                    addr: src_buf.as_ptr() as u64,
+                    len: 4096,
+                    ..IoUringSqe::default()
+                },
+                file: Some(fd.clone_box().unwrap()),
+                iovecs: None,
+                picked_buf: None,
+                owner: Some(make_ctx()),
+                slot_acquired: false,
+                subscription: None,
+                io_throttle: None,
+                io_admitted_len: None,
+                io_throttle_parked_at_ns: 0,
+            };
+            ring.async_reqs
+                .lock()
+                .try_push(AsyncReqEntry {
+                    req_id: 95_780,
+                    user_data: 0xF780,
+                    poll_arm_gen: 0,
+                    kind: AsyncReqKind::IoWq {
+                        fd: 0,
+                        fixed: true,
+                        opcode: IORING_OP_WRITE,
+                        running: true,
+                        wait_key: None,
+                        can_park_throttle: true,
+                        notify_pending: false,
+                        waiting: false,
+                        cancel_if_blocked: false,
+                        timer_expired: false,
+                        immediate_timeout: None,
+                        throttle_deadline_ns: 0,
+                        throttle_gen: 0,
+                        throttle_cookie: 0,
+                        throttle_work_id: None,
+                        completed_cqe: None,
+                        completed_primary_res: None,
+                        immediate_timeout_res: None,
+                        submitter: None,
+                    },
+                    linked_timeout_id: None,
+                    work_id: None,
+                    deferred_chain: None,
+                })
+                .unwrap();
+            let (sw_res, _) = execute_iowq_job_body(
+                &ring,
+                95_780,
+                &mut sync_write_job,
+                &mut blocked,
+                &mut until,
+                3_000_000_000,
+            );
+            assert_eq!(sw_res, 4096);
+            assert_eq!(last_barrier_flags.load(Ordering::SeqCst), 0x02);
+
+            let mut bad_flag_job = IoWqJob {
+                ring_id: ring.id,
+                sqe: IoUringSqe {
+                    opcode: IORING_OP_WRITE,
+                    flags: IOSQE_FIXED_FILE,
+                    op_flags: 0x100, // unsupported
+                    fd: 0,
+                    off: 0,
+                    addr: src_buf.as_ptr() as u64,
+                    len: 4096,
+                    ..IoUringSqe::default()
+                },
+                file: Some(fd.clone_box().unwrap()),
+                iovecs: None,
+                picked_buf: None,
+                owner: Some(make_ctx()),
+                slot_acquired: false,
+                subscription: None,
+                io_throttle: None,
+                io_admitted_len: None,
+                io_throttle_parked_at_ns: 0,
+            };
+            let (bf_res, _) = execute_iowq_job_body(
+                &ring,
+                95_781,
+                &mut bad_flag_job,
+                &mut blocked,
+                &mut until,
+                4_000_000_000,
+            );
+            assert_eq!(bf_res, SyscallError::EOPNOTSUPP as i32);
         }
         barrier_fail.store(false, Ordering::Release);
         sink.lock()[..512].fill(0xAA);

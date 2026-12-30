@@ -2358,13 +2358,12 @@ impl Ext2Fs {
                         let block = base.checked_add(offset).ok_or(FsError::Invalid)?;
                         if block != phys {
                             if let Err(error) = self.write_block(block, scratch.block()) {
-                                if wrote_any || !Self::is_clean_presubmit_error(error) {
+                                // Sibling blocks still belong to an UNWRITTEN extent on
+                                // disk (reads always return zero), so clean pre-submit
+                                // transient pressure keeps the mount healthy and retries
+                                // cleanly; only hard/ambiguous device errors poison.
+                                if !Self::is_clean_presubmit_error(error) {
                                     self.io_faulted.store(true, Ordering::Release);
-                                    return Err(if Self::is_clean_presubmit_error(error) {
-                                        FsError::Io
-                                    } else {
-                                        error
-                                    });
                                 }
                                 return Err(error);
                             }
@@ -2373,12 +2372,10 @@ impl Ext2Fs {
                     }
                     if wrote_any {
                         if let Err(error) = self.flush_device() {
-                            self.io_faulted.store(true, Ordering::Release);
-                            return Err(if Self::is_clean_presubmit_error(error) {
-                                FsError::Io
-                            } else {
-                                error
-                            });
+                            if !Self::is_clean_presubmit_error(error) {
+                                self.io_faulted.store(true, Ordering::Release);
+                            }
+                            return Err(error);
                         }
                     }
                 } else if needs_split {
@@ -2601,8 +2598,9 @@ impl Ext2Fs {
                 let Ok(cur_u32) = u32::try_from(cur_blk) else {
                     break;
                 };
-                let Some((ext_logical, ext_phys, ext_len)) =
-                    self.next_written_extent_from(raw_guard, cur_u32, scratch)?
+                let Some((ext_logical, ext_phys, ext_len)) = self
+                    .next_written_extent_from(raw_guard, cur_u32, scratch)
+                    .map_err(|e| publication.fail(e))?
                 else {
                     break;
                 };
@@ -2617,7 +2615,7 @@ impl Ext2Fs {
                     let offset_in_ext = (blk_idx - ext_start) as u32;
                     let phys = ext_phys
                         .checked_add(offset_in_ext)
-                        .ok_or(FsError::Invalid)?;
+                        .ok_or_else(|| publication.fail(FsError::Invalid))?;
                     let blk_start = blk_idx * block_size;
                     let z_start = old_size.saturating_sub(blk_start) as usize;
                     let z_end = (new_size.min(blk_start + block_size) - blk_start) as usize;
@@ -2625,24 +2623,15 @@ impl Ext2Fs {
                         if z_start == 0 && z_end == block_size_usize {
                             scratch.block_mut().fill(0);
                         } else {
-                            if let Err(error) = self.read_block(phys, scratch.block_mut()) {
-                                if publication.pending && Self::is_clean_presubmit_error(error) {
-                                    return Err(FsError::Io);
-                                }
-                                return Err(error);
-                            }
+                            self.read_block(phys, scratch.block_mut())
+                                .map_err(|e| publication.fail(e))?;
                             scratch.block_mut()[z_start..z_end].fill(0);
                         }
                         if let Err(error) = self.write_block(phys, scratch.block()) {
-                            if publication.pending || !Self::is_clean_presubmit_error(error) {
+                            if !Self::is_clean_presubmit_error(error) {
                                 self.io_faulted.store(true, Ordering::Release);
-                                return Err(if Self::is_clean_presubmit_error(error) {
-                                    FsError::Io
-                                } else {
-                                    error
-                                });
                             }
-                            return Err(error);
+                            return Err(publication.fail(error));
                         }
                         publication.pending = true;
                     }
@@ -2650,13 +2639,7 @@ impl Ext2Fs {
                 cur_blk = last;
             }
             if publication.pending {
-                if let Err(error) = self.flush_device() {
-                    return Err(if Self::is_clean_presubmit_error(error) {
-                        FsError::Io
-                    } else {
-                        error
-                    });
-                }
+                self.flush_device().map_err(|e| publication.fail(e))?;
             }
             let commit_result = tx.commit_staged_inode_outcome(
                 self, journal, inode.ino, raw_guard, &next_raw, None, scratch,
@@ -2674,7 +2657,7 @@ impl Ext2Fs {
                 }
             }
             if let Err(failure) = commit_result {
-                return Err(failure.error);
+                return Err(publication.fail(failure.error));
             }
             publication.pending = false;
             return Ok(());
@@ -5681,6 +5664,54 @@ mod tests {
             assert_eq!(f3.read_at(0, &mut verify), Ok(2048));
             assert!(verify[..1024].iter().all(|&b| b == 0x4b));
             assert!(verify[1024..2048].iter().all(|&b| b == 0x00));
+        }
+
+        // 5) [B-R6-3] Transient `Busy` on the 2nd sibling block while zeroing an
+        //    unwritten extent (with full inline root so it cannot split) must
+        //    NOT poison the mount because the extent remains unwritten on disk;
+        //    clearing pressure and retrying succeeds cleanly.
+        {
+            let dev4 = Arc::try_new(MemBlockDev::new(build_ext4_seeded_image(32))).unwrap();
+            let fs4 = Ext2Fs::mount(dev4.clone()).expect("mount ext4 for unwritten sibling");
+            let root4 = fs4.root_inode();
+            let f4 = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs4.create(&root4, "unwritten_sib.bin", FileMode::regular(0o644), &ctx)
+                    .expect("create unwritten_sib.bin")
+            };
+            // Populate 3 disjoint written extents in the inline root (slots 0..3),
+            // leaving slot 3 for a 3-block unwritten extent (blocks 6, 7, 8).
+            assert_eq!(f4.write_at(0, &[0x11u8; 4096]), Ok(4096));
+            assert_eq!(f4.write_at(2 * 4096, &[0x22u8; 4096]), Ok(4096));
+            assert_eq!(f4.write_at(4 * 4096, &[0x33u8; 4096]), Ok(4096));
+            f4.fallocate(0, 6 * 4096, 3 * 4096)
+                .expect("fallocate 3-block unwritten extent in 4th root slot");
+            assert_eq!(FileSystem::shutdown_sync(&*fs4), Ok(()));
+
+            // Writing the middle block (logical 7) of a 3-block unwritten extent
+            // with full inline root initializes siblings 6 & 8 first:
+            // skip=1 lets sibling 6 succeed, then exhausts `Busy` on sibling 8!
+            *dev4.pressure.lock() = Some((1, 4, BlockError::Busy));
+            assert_eq!(f4.write_at(7 * 4096, &[0x55u8; 4096]), Err(FsError::Again));
+            assert_eq!(
+                fs4.ensure_io_healthy(),
+                Ok(()),
+                "transient Busy during unwritten-extent sibling zeroing must NOT poison mount"
+            );
+            *dev4.pressure.lock() = None;
+
+            assert_eq!(f4.write_at(7 * 4096, &[0x55u8; 4096]), Ok(4096));
+            assert_eq!(FileSystem::shutdown_sync(&*fs4), Ok(()));
+            let mut b6 = [0xffu8; 4096];
+            let mut b7 = [0u8; 4096];
+            let mut b8 = [0xffu8; 4096];
+            assert_eq!(f4.read_at(6 * 4096, &mut b6), Ok(4096));
+            assert_eq!(f4.read_at(7 * 4096, &mut b7), Ok(4096));
+            assert_eq!(f4.read_at(8 * 4096, &mut b8), Ok(4096));
+            assert!(b6.iter().all(|&b| b == 0));
+            assert!(b7.iter().all(|&b| b == 0x55));
+            assert!(b8.iter().all(|&b| b == 0));
         }
     }
 }

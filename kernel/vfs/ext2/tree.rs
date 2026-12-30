@@ -688,7 +688,11 @@ impl Ext2Fs {
             }
             if let Err(error) = self.flush_device() {
                 self.io_faulted.store(true, Ordering::Release);
-                return Err(error);
+                return Err(if Self::is_clean_presubmit_error(error) {
+                    FsError::Io
+                } else {
+                    error
+                });
             }
             let result = self.commit_metadata_transaction(journal, metadata, scratch);
             self.publish_tree_step(raw, &block, result)?;
@@ -799,7 +803,11 @@ impl Ext2Fs {
         }
         if let Err(error) = self.flush_device() {
             self.io_faulted.store(true, Ordering::Release);
-            return Err(error);
+            return Err(if Self::is_clean_presubmit_error(error) {
+                FsError::Io
+            } else {
+                error
+            });
         }
         let result =
             self.commit_metadata_transaction(journal, JournalMetadataPlan::Tree(&plan), scratch);

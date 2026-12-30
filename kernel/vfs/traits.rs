@@ -3626,7 +3626,7 @@ impl FileHandle {
         if self.flags.is_path() {
             return Err(FsError::BadFd);
         }
-        sync_open_file_barrier(&self.inode, &self.offset, data_only)
+        sync_open_file_barrier(&self.inode, &self.offset, data_only, false)
     }
 
     /// sync_file_range admission after argument validation.
@@ -4546,6 +4546,7 @@ fn sync_open_file_barrier(
     inode: &Arc<dyn Inode>,
     offset: &SharedFileOffset,
     data_only: bool,
+    strict_sync: bool,
 ) -> Result<(), FsError> {
     match inode.stat()?.mode.file_type {
         FileType::Regular | FileType::Directory | FileType::Symlink => {
@@ -4556,7 +4557,12 @@ fn sync_open_file_barrier(
                 return res;
             }
             if let Some((fh, open_id)) = offset.fuse_open().map(|s| (s.fh(), s.open_id())) {
-                if let Some(res) = crate::fuse::fuse_inode_fsync_fh(inode.as_ref(), fh, open_id) {
+                let fuse_res = if strict_sync {
+                    crate::fuse::fuse_inode_fsync_fh_strict(inode.as_ref(), fh, open_id)
+                } else {
+                    crate::fuse::fuse_inode_fsync_fh(inode.as_ref(), fh, open_id)
+                };
+                if let Some(res) = fuse_res {
                     res?;
                 } else {
                     inode.flush_buffered()?;
@@ -4595,7 +4601,7 @@ fn sync_write_barrier(
 ) -> Result<(), FsError> {
     match inode.stat().map_err(|_| FsError::Io)?.mode.file_type {
         FileType::Regular | FileType::Directory | FileType::Symlink => {
-            sync_open_file_barrier(inode, offset, data_only).map_err(|_| FsError::Io)
+            sync_open_file_barrier(inode, offset, data_only, true).map_err(|_| FsError::Io)
         }
         FileType::BlockDevice => {
             if let Some(res) = crate::devfs::fsync_block_dev_inode(inode.as_ref()) {

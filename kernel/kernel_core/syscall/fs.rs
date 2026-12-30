@@ -919,6 +919,16 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
 ///
 /// Number of bytes written or errno
 pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -> SyscallResult {
+    sys_pwrite64_with_flags(fd, buf, count, offset, 0)
+}
+
+pub(super) fn sys_pwrite64_with_flags(
+    fd: i32,
+    buf: *const u8,
+    count: usize,
+    offset: i64,
+    rwf_flags: u32,
+) -> SyscallResult {
     let target = classify_positioned_fd(fd)?;
 
     // Validate offset (must be non-negative)
@@ -946,6 +956,30 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
         }
     }
 
+    pwrite_pinned_with_flags(
+        &target,
+        offset as u64,
+        count,
+        rwf_flags,
+        |dst, off_in_buf| {
+            let src = (buf as usize)
+                .checked_add(off_in_buf)
+                .ok_or(SyscallError::EFAULT)? as *const u8;
+            copy_from_user(dst, src)
+        },
+    )
+}
+
+fn pwrite_pinned_with_flags(
+    target: &PositionedFd,
+    offset: u64,
+    count: usize,
+    rwf_flags: u32,
+    mut copy_in: impl FnMut(&mut [u8], usize) -> Result<(), SyscallError>,
+) -> SyscallResult {
+    if count == 0 {
+        return Ok(0);
+    }
     // stack-inline <= 4 KiB (zero heap, no redundant pre-zeroing),
     // admitted heap otherwise. Stream > 64 KiB in 32 KiB chunks to stay
     // below the per-thread-group BlockingIo scratch ceiling.
@@ -954,26 +988,23 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
     if count > PWRITE_CHUNK_TRIGGER {
         let mut tmp = IoScratchBuffer::try_zeroed(PWRITE_CHUNK_BYTES)?;
         let mut total_written = 0usize;
-        let mut cur_off = offset as u64;
+        let mut cur_off = offset;
         while total_written < count {
             let chunk = (count - total_written).min(PWRITE_CHUNK_BYTES);
-            let src = (buf as usize)
-                .checked_add(total_written)
-                .ok_or(SyscallError::EFAULT)? as *const u8;
-            if let Err(e) = copy_from_user(&mut tmp.as_mut_slice()[..chunk], src) {
+            if let Err(e) = copy_in(&mut tmp.as_mut_slice()[..chunk], total_written) {
                 if total_written > 0 {
-                    match &target {
-                        PositionedFd::Direct(direct) => direct.sync_barrier(0)?,
-                        PositionedFd::Fallback(file) => fallback_fsync_pinned(file, 0)?,
+                    match target {
+                        PositionedFd::Direct(direct) => direct.sync_barrier(rwf_flags)?,
+                        PositionedFd::Fallback(file) => fallback_fsync_pinned(file, rwf_flags)?,
                     }
                     crate::bdi_flush::balance_dirty_pages();
                     return Ok(total_written);
                 }
                 return Err(e);
             }
-            let res = match &target {
+            let res = match target {
                 PositionedFd::Direct(direct) => {
-                    direct.pwrite_flags(cur_off, &tmp.as_slice()[..chunk], 0)
+                    direct.pwrite_flags(cur_off, &tmp.as_slice()[..chunk], rwf_flags)
                 }
                 PositionedFd::Fallback(file) => {
                     fallback_pwrite_pinned(file, &tmp.as_slice()[..chunk], cur_off)
@@ -996,9 +1027,9 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
                 }
                 Err(e) => {
                     if total_written > 0 {
-                        match &target {
-                            PositionedFd::Direct(direct) => direct.sync_barrier(0)?,
-                            PositionedFd::Fallback(file) => fallback_fsync_pinned(file, 0)?,
+                        match target {
+                            PositionedFd::Direct(direct) => direct.sync_barrier(rwf_flags)?,
+                            PositionedFd::Fallback(file) => fallback_fsync_pinned(file, rwf_flags)?,
                         }
                         crate::bdi_flush::balance_dirty_pages();
                         return Ok(total_written);
@@ -1008,24 +1039,31 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
             }
         }
         if total_written > 0 {
-            match &target {
-                PositionedFd::Direct(direct) => direct.sync_barrier(0)?,
-                PositionedFd::Fallback(file) => fallback_fsync_pinned(file, 0)?,
+            match target {
+                PositionedFd::Direct(direct) => direct.sync_barrier(rwf_flags)?,
+                PositionedFd::Fallback(file) => fallback_fsync_pinned(file, rwf_flags)?,
             }
             crate::bdi_flush::balance_dirty_pages();
         }
         return Ok(total_written);
     }
 
-    let tmp = IoScratchBuffer::try_from_user(buf, count)?;
+    let mut tmp = IoScratchBuffer::try_zeroed(count)?;
+    copy_in(tmp.as_mut_slice(), 0)?;
 
     // Call positioned write (does not mutate fd offset)
     let res = match target {
-        PositionedFd::Direct(direct) => direct.pwrite(offset as u64, tmp.as_slice()),
-        PositionedFd::Fallback(ref file) => {
-            let n = fallback_pwrite_pinned(file, tmp.as_slice(), offset as u64)?;
+        PositionedFd::Direct(direct) => {
+            let n = direct.pwrite_flags(offset, tmp.as_slice(), rwf_flags)?;
             if n > 0 {
-                fallback_fsync_pinned(file, 0)?;
+                direct.sync_barrier(rwf_flags)?;
+            }
+            Ok(n)
+        }
+        PositionedFd::Fallback(file) => {
+            let n = fallback_pwrite_pinned(file, tmp.as_slice(), offset)?;
+            if n > 0 {
+                fallback_fsync_pinned(file, rwf_flags)?;
             }
             Ok(n)
         }
@@ -2510,11 +2548,48 @@ pub(super) fn copy_iovec_array_from_user(
 ///
 /// # Returns
 /// 成功返回写入的总字节数，失败返回错误码
+pub(super) fn sys_write_with_flags(
+    fd: i32,
+    buf: *const u8,
+    count: usize,
+    rwf_flags: u32,
+) -> SyscallResult {
+    if rwf_flags == 0 {
+        return sys_write(fd, buf, count, None);
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    let orig_count = count;
+    let count = count.min(MAX_RW_SIZE);
+    validate_user_ptr(buf, count)?;
+    let entry = Iovec {
+        iov_base: buf,
+        iov_len: count,
+    };
+    match pin_write_fd(fd, None)? {
+        WriteFd::Buffered(target) => {
+            if let PinnedWrite::Direct { rw: ref direct, .. } = target {
+                if let Some(align) = direct.direct_io_align() {
+                    if !(buf as usize).is_multiple_of(align) || !orig_count.is_multiple_of(align) {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+            }
+            write_pinned_buffers(&target, &[entry], rwf_flags, IoScratchBuffer::try_from_user)
+        }
+        WriteFd::Socket(..) | WriteFd::Vsock(..) | WriteFd::EventFd(..) => {
+            sys_write(fd, buf, count, None)
+        }
+        WriteFd::Invalid => Err(SyscallError::EBADF),
+    }
+}
+
 pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallResult {
     sys_writev_with_flags(fd, iov, iovcnt, 0)
 }
 
-fn sys_writev_with_flags(
+pub(super) fn sys_writev_with_flags(
     fd: i32,
     iov: *const Iovec,
     iovcnt: usize,
@@ -6138,6 +6213,7 @@ fn sys_sendfile_resolved(
     let mut buf = [0u8; 4096];
     let mut total: usize = 0;
     let mut since_yield: usize = 0;
+    let mut splice_io_lease: Option<crate::cgroup::IoChargeLease> = None;
     while remaining > 0 {
         if out_is_console && crate::tty::has_tostop() {
             if let Err(e) = crate::pty::check_console_write_job_control() {
@@ -6336,6 +6412,7 @@ fn sys_copy_file_range_resolved(
     let mut buf = [0u8; 4096];
     let mut total: usize = 0;
     let mut since_yield: usize = 0;
+    let mut splice_io_lease: Option<crate::cgroup::IoChargeLease> = None;
     while remaining > 0 {
         if let Some(pid) = current_pid() {
             if crate::process::wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
@@ -6610,6 +6687,7 @@ fn sys_splice_resolved(
     let mut buf = [0u8; 4096];
     let mut total: usize = 0;
     let mut since_yield: usize = 0;
+    let mut splice_io_lease: Option<crate::cgroup::IoChargeLease> = None;
     while remaining > 0 {
         // Check console TOSTOP job control strictly outside any pipe read transaction
         // so SIGTTOU stop waits never hold `in_pipe.read_inflight`.
@@ -6646,6 +6724,8 @@ fn sys_splice_resolved(
             let out_fd_nonblock =
                 out_pipe.is_none() && (out_desc.status_flags().unwrap_or(0) & 0o4000) != 0;
             let mut console_drain_seq = 0u64;
+            let mut deferred_io_throttle = false;
+            let mut lease_used = false;
             let transferred = in_desc.pipe_read_with_partial_commit_opt_nonblock(
                 &mut buf[..chunk],
                 nonblock_now,
@@ -6677,18 +6757,49 @@ fn sys_splice_resolved(
                                 .finish_checked()
                                 .map_err(console_stop_to_syscall_err)
                         }
-                    } else if let Some(off) = user_off_out {
-                        match out_target.as_ref() {
-                            Some(PinnedIoTarget::Direct(direct)) => {
-                                direct.pwrite_flags(off, data, 0)
-                            }
-                            _ => Err(SyscallError::ESPIPE),
-                        }
                     } else {
-                        out_target
-                            .as_ref()
-                            .expect("non-pipe out_target")
-                            .write_slice_deferred(data, true)
+                        // Never enter blocking `io.max` sleep while `in_pipe.read_inflight`
+                        // is held: run under `NonBlockingIoThrottleGuard` (plus any
+                        // pre-acquired outer `splice_io_lease`) and defer any blocking
+                        // throttle wait until after the pipe transaction aborts cleanly.
+                        let nb_guard = crate::cgroup::NonBlockingIoThrottleGuard::try_enter().ok();
+                        let pre_scope = if let Some(ref lease) = splice_io_lease {
+                            match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(
+                                lease.dev(),
+                            ) {
+                                Ok(g) => Some(g),
+                                Err(e) => {
+                                    drop(nb_guard);
+                                    commit_err = Some(e);
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let r = if let Some(off) = user_off_out {
+                            match out_target.as_ref() {
+                                Some(PinnedIoTarget::Direct(direct)) => {
+                                    direct.pwrite_flags(off, data, 0)
+                                }
+                                _ => Err(SyscallError::ESPIPE),
+                            }
+                        } else {
+                            out_target
+                                .as_ref()
+                                .expect("non-pipe out_target")
+                                .write_slice_deferred(data, true)
+                        };
+                        if let Some(g) = pre_scope {
+                            lease_used = !g.was_mismatched();
+                            drop(g);
+                        }
+                        if let Some(ref g) = nb_guard {
+                            if g.take_deferred().is_some() {
+                                deferred_io_throttle = true;
+                            }
+                        }
+                        r
                     };
                     match w_res {
                         Ok(0) => {
@@ -6703,6 +6814,48 @@ fn sys_splice_resolved(
                     }
                 },
             );
+            if let Some(lease) = splice_io_lease.take() {
+                if let Ok(w) = transferred {
+                    if w > 0 && lease_used {
+                        lease.finish(w as u64);
+                    }
+                }
+            }
+            if deferred_io_throttle {
+                if total > 0 {
+                    break;
+                }
+                if nonblock_now || out_fd_nonblock {
+                    return Err(SyscallError::EAGAIN);
+                }
+                let dev = out_desc.io_device_key(crate::cgroup::IoDirection::Write);
+                match crate::cgroup::acquire_io_lease_current_for_device(
+                    chunk as u64,
+                    crate::cgroup::IoDirection::Write,
+                    dev,
+                    true,
+                ) {
+                    Ok(lease) => {
+                        splice_io_lease = Some(lease);
+                        continue;
+                    }
+                    Err(
+                        crate::cgroup::IoThrottleStatus::Unlimited
+                        | crate::cgroup::IoThrottleStatus::Allowed,
+                    ) => {
+                        continue;
+                    }
+                    Err(crate::cgroup::IoThrottleStatus::Interrupted) => {
+                        return Err(SyscallError::EINTR);
+                    }
+                    Err(crate::cgroup::IoThrottleStatus::OutOfMemory) => {
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    Err(_) => {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                }
+            }
             if needs_console_job_control {
                 if let Err(e) = crate::pty::check_console_write_job_control() {
                     if total > 0 {
@@ -12857,20 +13010,81 @@ mod vfs_abi_tests {
         );
         assert_eq!(st.lock().barriers.len(), 1);
 
-        // 5) Positioned fallback multi-chunk pwrite (`fallback_pwrite_pinned`):
-        //    emits one trailing barrier on success, and propagates EIO on barrier failure.
-        let (st_pw, fd_pw) = make_fd(O_RDWR_FLAG | O_DSYNC_BITS);
-        assert_eq!(
-            fallback_pwrite_pinned(&fd_pw, &payload_a, 128),
-            Ok(payload_a.len())
-        );
-        assert_eq!(fallback_fsync_pinned(&fd_pw, RWF_SYNC_BIT), Ok(()));
-        assert_eq!(
-            st_pw.lock().barriers,
-            alloc::vec![(O_RDWR_FLAG | O_DSYNC_BITS, RWF_SYNC_BIT)]
-        );
-        st_pw.lock().barrier_err = Some(SyscallError::EIO);
-        assert_eq!(fallback_fsync_pinned(&fd_pw, 0), Err(SyscallError::EIO));
+        // 5) [C32] Positioned fallback multi-chunk streaming loop (`pwrite_pinned_with_flags`,
+        //    >64 KiB payload split into 32 KiB chunks): asserts individual chunk offsets,
+        //    exactly ONE trailing barrier, partial progress, zero progress, and barrier EIO.
+        {
+            let (st_pw, fd_pw) = make_fd(O_RDWR_FLAG | O_DSYNC_BITS);
+            let target_pw = PositionedFd::Fallback(fd_pw);
+            let payload_96k = alloc::vec![0x44u8; 96 * 1024];
+            let copy_pw = |dst: &mut [u8], off_in_buf: usize| -> Result<(), SyscallError> {
+                dst.copy_from_slice(&payload_96k[off_in_buf..off_in_buf + dst.len()]);
+                Ok(())
+            };
+            assert_eq!(
+                pwrite_pinned_with_flags(&target_pw, 128, payload_96k.len(), RWF_SYNC_BIT, copy_pw),
+                Ok(96 * 1024)
+            );
+            {
+                let g = st_pw.lock();
+                assert_eq!(
+                    g.pwrite_calls,
+                    alloc::vec![
+                        (128, 32 * 1024),
+                        (128 + 32 * 1024, 32 * 1024),
+                        (128 + 64 * 1024, 32 * 1024),
+                    ]
+                );
+                assert_eq!(
+                    g.barriers,
+                    alloc::vec![(O_RDWR_FLAG | O_DSYNC_BITS, RWF_SYNC_BIT)]
+                );
+            }
+
+            // Zero-length positioned write emits 0 barriers.
+            st_pw.lock().barriers.clear();
+            assert_eq!(
+                pwrite_pinned_with_flags(&target_pw, 0, 0, RWF_SYNC_BIT, copy_pw),
+                Ok(0)
+            );
+            assert!(st_pw.lock().barriers.is_empty());
+
+            // Partial progress (chunk 1 succeeds, chunk 2 errors): still emits ONE barrier.
+            {
+                let mut g = st_pw.lock();
+                g.pwrite_calls.clear();
+                g.barriers.clear();
+                g.fail_after_chunks = Some(1);
+            }
+            assert_eq!(
+                pwrite_pinned_with_flags(
+                    &target_pw,
+                    256,
+                    payload_96k.len(),
+                    RWF_DSYNC_BIT,
+                    copy_pw
+                ),
+                Ok(32 * 1024)
+            );
+            assert_eq!(
+                st_pw.lock().barriers,
+                alloc::vec![(O_RDWR_FLAG | O_DSYNC_BITS, RWF_DSYNC_BIT)]
+            );
+
+            // Failing final barrier propagates EIO across multi-chunk positioned fallback write.
+            {
+                let mut g = st_pw.lock();
+                g.pwrite_calls.clear();
+                g.barriers.clear();
+                g.fail_after_chunks = None;
+                g.barrier_err = Some(SyscallError::EIO);
+            }
+            assert_eq!(
+                pwrite_pinned_with_flags(&target_pw, 0, payload_96k.len(), 0, copy_pw),
+                Err(SyscallError::EIO)
+            );
+            assert_eq!(st_pw.lock().barriers.len(), 1);
+        }
     }
 
     #[test]
@@ -13205,6 +13419,158 @@ mod vfs_abi_tests {
             assert_eq!(retry_total, 0);
             assert_eq!(retry_barrier, None);
             assert_eq!(dst_st.lock().buf, payload);
+
+            // [C33] Shared-offset (`user_off_out = None`) 8 KiB splice with failing
+            // barrier EIO: pipe MUST consume all 8 KiB, destination offset and data
+            // advance accurately, 1 barrier runs, and retry produces 0 duplicates.
+            let mut shared_payload = alloc::vec![0x12u8; 4096];
+            shared_payload.extend_from_slice(&[0x34u8; 4096]);
+            pipe_q.lock().extend_from_slice(&shared_payload);
+            let (sh_st, sh_fd) = make_reg(108, Vec::new());
+            sh_st.lock().barrier_err = Some(SyscallError::EIO);
+            let (sh_total, _, sh_out, sh_bar_err) = sys_splice_resolved(
+                pipe_fd.try_clone().unwrap(),
+                Some(999),
+                None,
+                sh_fd.try_clone().unwrap(),
+                None,
+                None,
+                8192,
+                false,
+            )
+            .expect("shared-offset splice commits accepted bytes and surfaces barrier_err");
+            assert_eq!(sh_total, 8192);
+            assert_eq!(sh_out, None);
+            assert_eq!(sh_bar_err, Some(SyscallError::EIO));
+            assert!(pipe_q.lock().is_empty());
+            assert_eq!(sh_st.lock().pos, 8192);
+            assert_eq!(sh_st.lock().buf, shared_payload);
+            assert_eq!(sh_st.lock().barriers, 1);
+            sh_st.lock().barrier_err = None;
+            let (sh_retry, _, _, sh_retry_err) = sys_splice_resolved(
+                pipe_fd.try_clone().unwrap(),
+                Some(999),
+                None,
+                sh_fd,
+                None,
+                None,
+                8192,
+                false,
+            )
+            .unwrap();
+            assert_eq!(sh_retry, 0);
+            assert_eq!(sh_retry_err, None);
+            assert_eq!(sh_st.lock().buf, shared_payload);
+
+            // [B-R6-4] Throttled pipe-to-file splice: destination callback MUST run
+            // inside `in_nonblocking_io_throttle_scope()` (never sleeping under
+            // `in_pipe.read_inflight`), both for shared and explicit offsets.
+            {
+                let [sp_pid] = crate::process::reserve_test_pids::<1>();
+                let sp_proc = crate::process::Process::try_new_pcb(
+                    sp_pid,
+                    1,
+                    crate::process::ProcessNameSnapshot::from_parts("splice-nb", ""),
+                    120,
+                )
+                .unwrap();
+                let prev_pid = crate::process::current_pid();
+                {
+                    let mut tbl = crate::process::PROCESS_TABLE.write();
+                    tbl.as_mut_slice()[sp_pid] = Some(Arc::clone(&sp_proc));
+                }
+                struct RestoreSpPid {
+                    prev: Option<crate::process::ProcessId>,
+                    pid: crate::process::ProcessId,
+                }
+                impl Drop for RestoreSpPid {
+                    fn drop(&mut self) {
+                        crate::process::set_current_pid(self.prev);
+                        let mut tbl = crate::process::PROCESS_TABLE.write();
+                        if self.pid < tbl.len() {
+                            tbl.as_mut_slice()[self.pid] = None;
+                        }
+                    }
+                }
+                crate::process::set_current_pid(Some(sp_pid));
+                let _restore_sp = RestoreSpPid {
+                    prev: prev_pid,
+                    pid: sp_pid,
+                };
+                struct NonBlockCheckDirect(Arc<core::sync::atomic::AtomicBool>);
+                impl crate::poll::DirectRwInline for NonBlockCheckDirect {
+                    fn read_with_commit(
+                        &self,
+                        _: &mut [u8],
+                        _: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+                    ) -> SyscallResult {
+                        Err(SyscallError::EBADF)
+                    }
+                    fn write(&self, data: &[u8]) -> SyscallResult {
+                        assert!(
+                            crate::cgroup::in_nonblocking_io_throttle_scope(),
+                            "pipe-to-file splice write must run under NonBlockingIoThrottleGuard"
+                        );
+                        self.0.store(true, core::sync::atomic::Ordering::Release);
+                        Ok(data.len())
+                    }
+                    fn pwrite(&self, _off: u64, data: &[u8]) -> SyscallResult {
+                        assert!(
+                            crate::cgroup::in_nonblocking_io_throttle_scope(),
+                            "pipe-to-file splice pwrite must run under NonBlockingIoThrottleGuard"
+                        );
+                        self.0.store(true, core::sync::atomic::Ordering::Release);
+                        Ok(data.len())
+                    }
+                }
+                struct NonBlockCheckFile(Arc<core::sync::atomic::AtomicBool>);
+                impl FileOps for NonBlockCheckFile {
+                    fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                        FileDescriptor::try_new(Self(Arc::clone(&self.0)), mm::HeapClass::Vfs)
+                            .map_err(|_| ())
+                    }
+                    fn as_any(&self) -> &dyn core::any::Any {
+                        self
+                    }
+                    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                        self
+                    }
+                    fn type_name(&self) -> &'static str {
+                        "NonBlockCheckFile"
+                    }
+                    fn status_flags(&self) -> Result<u32, SyscallError> {
+                        Ok(0o2)
+                    }
+                    fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+                        Some(crate::poll::OwnedDirectRw::from_inline_ops(
+                            NonBlockCheckDirect(Arc::clone(&self.0)),
+                        ))
+                    }
+                }
+                for out_off in [None, Some(0u64)] {
+                    let saw_nb = Arc::new(core::sync::atomic::AtomicBool::new(false));
+                    let nb_fd = FileDescriptor::try_new(
+                        NonBlockCheckFile(Arc::clone(&saw_nb)),
+                        mm::HeapClass::Vfs,
+                    )
+                    .unwrap();
+                    pipe_q.lock().extend_from_slice(&[0x77u8; 64]);
+                    let (n, _, _, err) = sys_splice_resolved(
+                        pipe_fd.try_clone().unwrap(),
+                        Some(999),
+                        None,
+                        nb_fd,
+                        None,
+                        out_off,
+                        64,
+                        false,
+                    )
+                    .unwrap();
+                    assert_eq!(n, 64);
+                    assert_eq!(err, None);
+                    assert!(saw_nb.load(core::sync::atomic::Ordering::Acquire));
+                }
+            }
 
             // Blocking splice hitting exhausted storage EAGAIN on AlwaysReady direct file
             // must return EAGAIN in 1 attempt (never spin indefinitely).

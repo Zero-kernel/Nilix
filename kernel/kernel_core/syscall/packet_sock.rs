@@ -1218,6 +1218,9 @@ pub(super) fn sys_packet_setsockopt(
     };
 
     match (level, optname) {
+        (PKT_SOL_SOCKET, SO_SNDLOWAT) if sock.domain == AF_INET => {
+            socket::reject_sndlowat_option(optlen, read_i32_opt)
+        }
         (PKT_SOL_SOCKET, SO_LINGER) if sock.domain == AF_INET => {
             socket::set_linger_option(&sock.linger, optlen, |bytes| copy_from_user(bytes, optval))
         }
@@ -1317,6 +1320,12 @@ where
                 return Err(SyscallError::EFAULT);
             }
             write_exact(&bytes[..len])
+        }
+        (PKT_SOL_SOCKET, SO_SNDLOWAT) if sock.domain == AF_INET => {
+            if optval_is_null && user_len != 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            socket::get_sndlowat_option(user_len, write_exact)
         }
         (PKT_SOL_SOCKET, SO_LINGER) if sock.domain == AF_INET => {
             if optval_is_null && user_len != 0 {
