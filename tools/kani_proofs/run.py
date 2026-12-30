@@ -37,22 +37,28 @@ KERNEL_SOURCES = [
 ]
 SOURCES = [*KERNEL_SOURCES, *sorted(HERE.glob("src/**/*.rs"))]
 
-THREAD_RE = re.compile(r"^Thread (\d+): ?(.*)$")
+THREAD_RE = re.compile(r"^Thread (\d{1,6}): ?(.*)$")
 HARNESS_RE = re.compile(r"^Checking harness ([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)\.\.\.$")
-SUMMARY_RE = re.compile(r"^ \*\* (\d+) of (\d+) failed(?: \(([^)]+)\))?$")
-COVER_RE = re.compile(r"^ \*\* (\d+) of (\d+) cover properties satisfied$")
-TIME_RE = re.compile(r"^Verification Time:\s+(\d+(?:\.\d+)?)s$")
+SUMMARY_RE = re.compile(r"^ \*\* (\d{1,12}) of (\d{1,12}) failed(?: \(([^)]+)\))?$")
+COVER_RE = re.compile(
+    r"^ \*\* (\d{1,12}) of (\d{1,12}) cover properties satisfied(?: \(([^)]+)\))?$"
+)
+TIME_RE = re.compile(r"^Verification Time:\s+(\d{1,12}(?:\.\d{1,9})?)s$")
 VERIF_FAILED_FOR_RE = re.compile(
     r"^Verification failed for - ([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)$"
 )
 COMPLETE_RE = re.compile(
-    r"^Complete - (\d+) successfully verified harnesses, (\d+) failures, (\d+) total\.$"
+    r"^Complete - (\d{1,12}) successfully verified harnesses, "
+    r"(\d{1,12}) failures, (\d{1,12}) total\.$"
 )
 KANI_VERSION_RE = re.compile(
     r"^(?:kani(?:\s+rust\s+verifier)?)\s+([^\s()]+)", re.IGNORECASE
 )
-INFRA_FAILURE_PATTERNS = (
+# Unified infrastructure / solver / tool error patterns applied to BOTH
+# `Failed Checks:` lines and standalone diagnostic lines in Kani terse output.
+INFRA_AND_DIAGNOSTIC_PATTERNS = (
     "unwinding assertion",
+    "unwinding",
     "is not currently supported by kani",
     "unsupported construct",
     "kani currently doesn't support",
@@ -64,18 +70,11 @@ INFRA_FAILURE_PATTERNS = (
     "ignored quantifier",
     "unsound",
     "reached unreachable code during symbolic execution",
-)
-DIAGNOSTIC_ERROR_PATTERNS = (
-    "cbmc failed",
-    "internal error",
-    "solver error",
-    "missing definition",
-    "undefined function",
-    "ignored quantifier",
-    "unsound",
     "panicked at",
-    "error: ",
+    "error:",
     "kani has detected",
+    "status: error",
+    "checkstatus::error",
 )
 
 
@@ -167,7 +166,7 @@ def _parse_summary_details(detail_text, total):
     seen_kinds = set()
     for part in detail_text.split(","):
         token = part.strip()
-        match = re.fullmatch(r"(\d+) (unreachable|undetermined)", token)
+        match = re.fullmatch(r"(\d{1,12}) (unreachable|undetermined)", token)
         if not match:
             return 0, 0, False
         count = int(match.group(1))
@@ -184,31 +183,51 @@ def _parse_summary_details(detail_text, total):
     return unreachable, undetermined, True
 
 
-def _is_infra_failure(detail):
-    lowered = detail.strip().lower()
+def _is_infra_or_diagnostic_error(text):
+    lowered = text.strip().lower()
     if not lowered:
         return True
-    return any(marker in lowered for marker in INFRA_FAILURE_PATTERNS)
+    return any(marker in lowered for marker in INFRA_AND_DIAGNOSTIC_PATTERNS)
 
 
-def _is_diagnostic_error_line(line):
-    lowered = line.strip().lower()
-    if not lowered:
-        return False
-    return any(marker in lowered for marker in DIAGNOSTIC_ERROR_PATTERNS)
+def _looks_like_malformed_protocol_line(line):
+    """Catch near-protocol lines like `VERIFICATION: FAILED`, `Failed Checks :`, `Thread foo:`."""
+    stripped = line.lstrip()
+    if stripped.startswith("VERIFICATION:") and not line.startswith("VERIFICATION:- "):
+        return True
+    if re.match(r"^Failed Checks\s+:", stripped):
+        return True
+    if re.match(r"^Verification Time\s+:", stripped):
+        return True
+    if stripped.startswith("Thread ") and not THREAD_RE.match(line):
+        return True
+    return False
 
 
 def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
-    """Parse Kani terse output fail-closed, returning (verdicts, session_info)."""
+    """Parse Kani terse output fail-closed, returning (verdicts, session_info).
+
+    Enforces per-harness protocol phases:
+      1. Harness started (`Checking harness <module>::proofs::...`)
+      2. Property summary, optional cover summary, and `Failed Checks:` (all BEFORE terminal)
+      3. Terminal verdict (`VERIFICATION:- SUCCESSFUL|FAILED|...`)
+      4. Duration (`Verification Time: <n>s`) closes the harness record
+      5. Optional `Verification failed for - <path>` lines (after harnesses, before `Complete`)
+      6. Final `Complete - X successfully verified harnesses, Y failures, Z total.` closes session
+    """
     results, current = {}, {}
     thread = "0"
     session_errors = []
     complete = None
     failed_for = []
+    in_failed_for_phase = False
     cover_required = set(cover_required)
     allow_unsatisfied_cover = set(allow_unsatisfied_cover)
 
     for raw in output.splitlines():
+        if raw.startswith("Thread ") and not THREAD_RE.match(raw):
+            session_errors.append(f"malformed thread prefix: {raw!r}")
+            continue
         prefix = THREAD_RE.match(raw)
         if prefix:
             thread, line = prefix.groups()
@@ -219,6 +238,10 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
         if complete is not None:
             if stripped:
                 session_errors.append(f"trailing content after session completion: {line!r}")
+            continue
+
+        if _looks_like_malformed_protocol_line(line):
+            session_errors.append(f"malformed protocol line: {line!r}")
             continue
 
         # Detect indented/malformed protocol markers before normal dispatch.
@@ -249,6 +272,9 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
 
         failed_for_match = VERIF_FAILED_FOR_RE.match(line)
         if failed_for_match:
+            if not results:
+                session_errors.append("failed-harness summary preceded harness output")
+            in_failed_for_phase = True
             norm = _normalize_kani_path(failed_for_match.group(1))
             if norm is None:
                 session_errors.append(f"malformed failed-harness summary path: {line!r}")
@@ -260,6 +286,9 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
             continue
 
         if line.startswith("Checking harness"):
+            if in_failed_for_phase:
+                session_errors.append(f"harness header after failed-harness summary: {line!r}")
+                continue
             started = HARNESS_RE.match(line)
             if not started:
                 session_errors.append(f"malformed harness header: {line!r}")
@@ -281,6 +310,7 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
                     infra_failure=False,
                     summary=None,
                     cover=None,
+                    cover_undetermined=0,
                     empty=False,
                     invalid=False,
                     timeout=False,
@@ -298,12 +328,12 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
         )
         name = current.get(thread)
         if name is None:
-            if is_protocol_line or _is_diagnostic_error_line(line):
+            if is_protocol_line or (stripped and _is_infra_or_diagnostic_error(line)):
                 session_errors.append(f"orphaned verification/diagnostic record: {line!r}")
             continue
 
         row = results[name]
-        if row["closed"] and (is_protocol_line or _is_diagnostic_error_line(line)):
+        if row["closed"] and (is_protocol_line or (stripped and _is_infra_or_diagnostic_error(line))):
             row["invalid"] = True
             continue
 
@@ -313,35 +343,52 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
             else:
                 row["terminal"] = line.removeprefix("VERIFICATION:- ").strip()
         elif line.startswith("Failed Checks:"):
-            detail = line.removeprefix("Failed Checks:").strip()
-            if _is_infra_failure(detail):
-                row["infra_failure"] = True
-                row["infra_failed_checks"] += 1
+            # Must precede terminal verdict.
+            if row["terminal"] is not None:
+                row["invalid"] = True
             else:
-                row["failed_checks"].append(detail)
+                detail = line.removeprefix("Failed Checks:").strip()
+                if _is_infra_or_diagnostic_error(detail):
+                    row["infra_failure"] = True
+                    row["infra_failed_checks"] += 1
+                else:
+                    row["failed_checks"].append(detail)
         elif covers := COVER_RE.match(line):
-            sat, total = int(covers.group(1)), int(covers.group(2))
-            if row["cover"] is not None or total == 0 or sat > total:
+            if row["terminal"] is not None or row["cover"] is not None:
                 row["invalid"] = True
             else:
-                row["cover"] = (sat, total)
-                if sat != total:
-                    row["empty"] = True
+                sat, total = int(covers.group(1)), int(covers.group(2))
+                unreachable, undetermined, ok_detail = _parse_summary_details(
+                    covers.group(3), total
+                )
+                if (
+                    not ok_detail
+                    or total == 0
+                    or sat > total
+                    or sat + unreachable + undetermined > total
+                ):
+                    row["invalid"] = True
+                else:
+                    row["cover"] = (sat, total, unreachable, undetermined)
+                    row["cover_undetermined"] = undetermined
+                    if sat != total:
+                        row["empty"] = True
         elif summary := SUMMARY_RE.match(line):
-            failed_count, total = int(summary.group(1)), int(summary.group(2))
-            unreachable, undetermined, ok_detail = _parse_summary_details(
-                summary.group(3), total
-            )
-            if (
-                row["summary"] is not None
-                or not ok_detail
-                or failed_count + unreachable + undetermined > total
-            ):
+            if row["terminal"] is not None or row["summary"] is not None:
                 row["invalid"] = True
             else:
-                row["summary"] = (failed_count, total, unreachable, undetermined)
+                failed_count, total = int(summary.group(1)), int(summary.group(2))
+                unreachable, undetermined, ok_detail = _parse_summary_details(
+                    summary.group(3), total
+                )
+                if (
+                    not ok_detail
+                    or failed_count + unreachable + undetermined > total
+                ):
+                    row["invalid"] = True
+                else:
+                    row["summary"] = (failed_count, total, unreachable, undetermined)
         elif stripped.startswith("**"):
-            # Any malformed/unrecognized `**...` summary line (e.g. `**0 of 1 cover...`)
             row["invalid"] = True
         elif line.startswith("CBMC timed out"):
             row["timeout"] = True
@@ -356,13 +403,13 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
                 else:
                     row["seconds"] = round(value, 1)
                     row["closed"] = True
-        elif _is_diagnostic_error_line(line):
+        elif stripped and _is_infra_or_diagnostic_error(line):
             row["infra_failure"] = True
 
     verdicts = {}
     for name, row in results.items():
         verdict = "tool error"
-        if not row["invalid"] and not session_errors:
+        if not row["invalid"]:
             if row["timeout"]:
                 verdict = "timed out"
             elif row["terminal"] is None:
@@ -374,6 +421,7 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
                 raw_failed_lines = len(row["failed_checks"]) + row["infra_failed_checks"]
                 if (
                     undetermined > 0
+                    or row["cover_undetermined"] > 0
                     or row["infra_failure"]
                     or raw_failed_lines != failed_count
                 ):
@@ -391,30 +439,40 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
                     else:
                         verdict = "proven"
                 elif row["terminal"] == "FAILED":
-                    cover_ok = (
-                        name not in cover_required
-                        or name in allow_unsatisfied_cover
-                        or (row["cover"] is not None and not row["empty"])
-                    )
-                    if failed_count > 0 and row["failed_checks"] and cover_ok:
-                        verdict = "failed"
-                    elif failed_count > 0 and row["failed_checks"] and not cover_ok:
+                    # A harness in cover_required ALWAYS requires a well-formed cover summary;
+                    # allow_unsatisfied_cover relaxes only satisfaction (sat < total), never absence.
+                    if name in cover_required and row["cover"] is None:
                         verdict = "vacuous"
+                    elif (
+                        name in cover_required
+                        and row["empty"]
+                        and name not in allow_unsatisfied_cover
+                    ):
+                        verdict = "vacuous"
+                    elif failed_count > 0 and row["failed_checks"]:
+                        verdict = "failed"
                     else:
                         verdict = "tool error"
         verdicts[name] = (verdict, row["seconds"])
 
-    # Reconcile `Verification failed for - ...` lines against parsed failed verdicts.
-    if failed_for:
-        if len(failed_for) != len(set(failed_for)):
-            session_errors.append("duplicate Verification failed for entries")
-        parsed_failed = {n for n, (v, _) in verdicts.items() if v == "failed"}
-        if set(failed_for) != parsed_failed:
+    # Reconcile `Verification failed for - ...` unconditionally against raw terminal
+    # non-success harnesses (preserving individual verdicts like `proven` and `timed out`).
+    raw_failed = {
+        n for n, row in results.items()
+        if row["terminal"] == "FAILED" or row["timeout"]
+    }
+    if len(failed_for) != len(set(failed_for)):
+        session_errors.append("duplicate Verification failed for entries")
+    if complete is not None:
+        if set(failed_for) != raw_failed or len(failed_for) != complete["failed"]:
             session_errors.append(
-                f"failed-harness summary {sorted(failed_for)} disagrees with verdicts {sorted(parsed_failed)}"
+                f"failed-harness summary {sorted(failed_for)} disagrees with "
+                f"raw failed harnesses {sorted(raw_failed)} / complete.failed={complete['failed']}"
             )
-            for name in list(verdicts):
-                verdicts[name] = ("tool error", verdicts[name][1])
+    elif failed_for and set(failed_for) != raw_failed:
+        session_errors.append(
+            f"failed-harness summary {sorted(failed_for)} disagrees with raw failed harnesses {sorted(raw_failed)}"
+        )
 
     return verdicts, {
         "complete": complete,
@@ -425,11 +483,13 @@ def parse_session(output, cover_required=(), allow_unsatisfied_cover=()):
 
 def parse(output, cover_required=(), allow_unsatisfied_cover=()):
     """Block-level parser mapping each harness to (verdict, seconds); fails closed."""
-    verdicts, _ = parse_session(
+    verdicts, session = parse_session(
         output,
         cover_required=cover_required,
         allow_unsatisfied_cover=allow_unsatisfied_cover,
     )
+    if session["errors"]:
+        return {name: ("tool error", secs) for name, (_, secs) in verdicts.items()}
     return verdicts
 
 
@@ -524,13 +584,13 @@ def validate_contract(contract, check_mutation_sources=True):
                 )
 
 
-def check_cargo_lock():
-    """Verify Cargo.lock consistency without passing unsupported flags to cargo kani."""
+def check_cargo_lock(cwd=None):
+    """Verify full Cargo.lock dependency resolution without passing unsupported flags to cargo kani."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("KANI_MUTATION_")}
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     proc = subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"],
-        cwd=HERE,
+        ["cargo", "metadata", "--locked", "--format-version", "1"],
+        cwd=HERE if cwd is None else cwd,
         env=env,
         text=True,
         capture_output=True,
@@ -657,8 +717,32 @@ def prove(contract, args, exact_names=None, target_dir=None, meta_out=None):
     return ok, report_results
 
 
+def _consume_char_literal(source, start):
+    """If source[start:] starts with a Rust char/byte-char literal (not a lifetime), return end index."""
+    n = len(source)
+    i = start
+    if source[i] == "b" and i + 1 < n and source[i + 1] == "'":
+        i += 1
+    if i >= n or source[i] != "'":
+        return None
+    if i + 2 < n and source[i + 1] == "\\":
+        j = i + 2
+        if source[j] in ("'", '"', "\\", "n", "r", "t", "0") and j + 1 < n and source[j + 1] == "'":
+            return j + 2
+        if source[j] == "x" and j + 3 < n and source[j + 3] == "'":
+            return j + 4
+        if source[j] == "u" and j + 1 < n and source[j + 1] == "{":
+            close = source.find("}'", j + 2)
+            if close != -1 and close - j <= 10:
+                return close + 2
+        return None
+    if i + 2 < n and source[i + 1] not in ("'", "\\", "\n", "\r") and source[i + 2] == "'":
+        return i + 3
+    return None
+
+
 def _strip_rust_comments_and_strings(source):
-    """Strip Rust comments and string/raw-string literals while preserving newlines."""
+    """Strip Rust comments, string/raw-string literals, and char literals while preserving newlines."""
     out = []
     i = 0
     n = len(source)
@@ -686,6 +770,13 @@ def _strip_rust_comments_and_strings(source):
                     i += 1
             out.append(" ")
             continue
+        # Char / byte-char literals (e.g. '"', b'"', '\'') without touching lifetimes ('a).
+        if ch == "'" or (ch == "b" and nxt == "'"):
+            end = _consume_char_literal(source, i)
+            if end is not None:
+                out.append(" ")
+                i = end
+                continue
         # Raw strings r"...", r#"..."#, br#"..."#
         if ch == "r" or (ch == "b" and nxt == "r"):
             start = i + (2 if ch == "b" else 1)
@@ -735,30 +826,36 @@ def _scan_braced_body(source, open_brace_end):
     return source[open_brace_end:pos]
 
 
+KANI_PROOF_ATTR_RE = r"#\[\s*kani\s*::\s*proof\s*\]"
+
+
 def _extract_proof_rules(source):
     """Extract proof functions and proof-bearing submodules from a proofs.rs file."""
     cleaned = _strip_rust_comments_and_strings(source)
 
-    # First locate macro_rules! definitions so we do not confuse macro templates
-    # with top-level proof functions, while capturing proof-generating macros.
+    # Locate macro_rules! definitions and classify literal-fn and parameterized-ident proof macros.
     proof_macros = {}
     macro_spans = []
     for match in re.finditer(r"\bmacro_rules!\s+(\w+)\s*\{", cleaned):
         body = _scan_braced_body(cleaned, match.end())
         macro_spans.append((match.start(), match.end() + len(body)))
-        if "#[kani::proof]" in body:
+        if re.search(KANI_PROOF_ATTR_RE, body):
             literal_fns = re.findall(
-                r"#\[kani::proof\](?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
+                rf"{KANI_PROOF_ATTR_RE}(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
                 body,
             )
-            proof_macros[match.group(1)] = [
-                fn for fn in literal_fns if not fn.startswith("$")
-            ]
+            param_fns = re.findall(
+                rf"{KANI_PROOF_ATTR_RE}(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+\$(\w+)\s*\(",
+                body,
+            )
+            proof_macros[match.group(1)] = {
+                "literal": [fn for fn in literal_fns if not fn.startswith("$")],
+                "param_ident": bool(param_fns),
+            }
 
     def _in_span(pos, spans):
         return any(s <= pos < e for s, e in spans)
 
-    # Find mod blocks and classify those that contain proofs or proof macros.
     split = set(re.findall(r"\bprove_for_\w+!\(\s*(\w+)", cleaned))
     mod_spans = []
     for match in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{", cleaned):
@@ -768,35 +865,36 @@ def _extract_proof_rules(source):
         body = _scan_braced_body(cleaned, match.end())
         mod_spans.append((match.start(), match.end() + len(body)))
         if (
-            "#[kani::proof]" in body
+            re.search(KANI_PROOF_ATTR_RE, body)
             or re.search(r"\bprove_\w+!", body)
             or any(re.search(rf"\b{re.escape(macro)}!", body) for macro in proof_macros)
         ):
             split.add(name)
 
-    # Top-level #[kani::proof] functions (outside macro_rules! and mod blocks),
-    # allowing comments, blank lines, extra attributes, or single-line formatting.
     plain = set()
     for match in re.finditer(
-        r"#\[kani::proof\](?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
+        rf"{KANI_PROOF_ATTR_RE}(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
         cleaned,
     ):
         if not _in_span(match.start(), macro_spans) and not _in_span(match.start(), mod_spans):
             plain.add(match.group(1))
 
-    # Top-level invocations of zero-arg / literal-fn proof-generating macros.
-    for macro, literal_fns in proof_macros.items():
-        if not literal_fns:
-            continue
-        for match in re.finditer(rf"\b{re.escape(macro)}!\s*[\(\{{\[]", cleaned):
-            if not _in_span(match.start(), macro_spans) and not _in_span(match.start(), mod_spans):
-                plain.update(literal_fns)
+    # Top-level invocations of literal-fn or parameterized-ident proof macros.
+    for macro, info in proof_macros.items():
+        for match in re.finditer(rf"\b{re.escape(macro)}!\s*\(([^)]*)\)", cleaned):
+            if _in_span(match.start(), macro_spans) or _in_span(match.start(), mod_spans):
+                continue
+            plain.update(info["literal"])
+            if info["param_ident"]:
+                first_arg = match.group(1).split(",", 1)[0].strip()
+                if re.fullmatch(r"[A-Za-z_]\w*", first_arg):
+                    plain.add(first_arg)
 
     return plain | split
 
 
 def undeclared(contract, src_root=None):
-    """Rules that only the source or only rules.json names. `prove` compares the cases."""
+    """Static source-drift check comparing src/*/proofs.rs against rules.json."""
     src_root = HERE / "src" if src_root is None else Path(src_root)
     disk_modules = {p.parent.name: p for p in sorted(src_root.glob("*/proofs.rs"))}
     all_modules = sorted(set(contract["rules"]) | set(disk_modules))
@@ -814,30 +912,27 @@ def undeclared(contract, src_root=None):
 
 
 def mutate(contract, args):
+    empty_payload = {
+        "selected_mutations": 0,
+        "attempted_mutations": 0,
+        "executed_mutations": 0,
+        "baseline": None,
+        "mutations": {},
+        "mutation_details": {},
+        "errors": [],
+    }
     try:
         validate_contract(contract, check_mutation_sources=False)
     except ValueError as error:
         print(f"invalid mutation contract: {error}", file=sys.stderr)
-        return False, {
-            "selected_mutations": 0,
-            "executed_mutations": 0,
-            "baseline": None,
-            "mutations": {},
-            "errors": [str(error)],
-        }
+        return False, {**empty_payload, "errors": [str(error)]}
 
     rule_filters = list(getattr(args, "rule", ()))
     for text in rule_filters:
         if not any(text in bug["caught_by"] for bug in contract["mutations"]):
             msg = f"no mutation matches {text!r}"
             print(msg, file=sys.stderr)
-            return False, {
-                "selected_mutations": 0,
-                "executed_mutations": 0,
-                "baseline": None,
-                "mutations": {},
-                "errors": [msg],
-            }
+            return False, {**empty_payload, "errors": [msg]}
 
     chosen = [
         (i, bug)
@@ -847,16 +942,9 @@ def mutate(contract, args):
     if not chosen:
         msg = "no mutations selected"
         print(msg, file=sys.stderr)
-        return False, {
-            "selected_mutations": 0,
-            "executed_mutations": 0,
-            "baseline": None,
-            "mutations": {},
-            "errors": [msg],
-        }
+        return False, {**empty_payload, "errors": [msg]}
 
     cover_required = cover_required_harnesses(contract)
-    # Exact deduplicated baseline: never widen via substring matching.
     baseline_names = list(dict.fromkeys(bug["caught_by"] for _, bug in chosen))
     baseline_args = argparse.Namespace(**vars(args))
     baseline_args.rule = []
@@ -879,10 +967,9 @@ def mutate(contract, args):
     }
     if not baseline_ok:
         return False, {
+            **empty_payload,
             "selected_mutations": len(chosen),
-            "executed_mutations": 0,
             "baseline": baseline_record,
-            "mutations": {},
             "errors": ["baseline positive control failed", *baseline_record["errors"]],
         }
 
@@ -897,40 +984,68 @@ def mutate(contract, args):
                 env,
                 exact=True,
             )
+            allow_unsat = (
+                {bug["caught_by"]} if bug.get("allow_unsatisfied_cover", False) else ()
+            )
+            parsed, session = parse_session(
+                output,
+                cover_required=cover_required,
+                allow_unsatisfied_cover=allow_unsat,
+            )
+            harness_executed = bug["caught_by"] in parsed
+            verdict = parsed.get(bug["caught_by"], ("missing",))[0]
+            complete = session["complete"]
+            expected_complete = {"passed": 0, "failed": 1, "total": 1}
+            item_errors = list(session["errors"])
+            if code != 1:
+                item_errors.append(f"unexpected exit code {code} (expected 1)")
+            if set(parsed) != {bug["caught_by"]}:
+                item_errors.append(f"parsed harnesses {sorted(parsed)} != {[bug['caught_by']]}")
+            if complete != expected_complete:
+                item_errors.append(
+                    f"completion {complete} != {expected_complete}"
+                )
+            if item_errors and verdict == "failed":
+                verdict = "tool error"
+            if verdict != "failed":
+                print(output[-3000:], file=sys.stderr)
+            label = "caught" if verdict == "failed" and not item_errors else f"missed ({verdict})"
+            detail = {
+                "status": label,
+                "exit_code": code,
+                "harness_executed": harness_executed,
+                "complete": complete,
+                "errors": item_errors,
+            }
+            return bug["bug"], label, detail, True
         except Exception as error:
-            return bug["bug"], "missed (worker error)", f"{bug['bug']}: {type(error).__name__}: {error}"
-
-        allow_unsat = (
-            {bug["caught_by"]} if bug.get("allow_unsatisfied_cover", False) else ()
-        )
-        parsed, session = parse_session(
-            output,
-            cover_required=cover_required,
-            allow_unsatisfied_cover=allow_unsat,
-        )
-        verdict = parsed.get(bug["caught_by"], ("missing",))[0]
-        complete = session["complete"]
-        complete_ok = complete == {"passed": 0, "failed": 1, "total": 1}
-        if (
-            code != 1
-            or set(parsed) != {bug["caught_by"]}
-            or session["errors"]
-            or not complete_ok
-        ):
-            verdict = "tool error"
-        if verdict != "failed":
-            print(output[-3000:], file=sys.stderr)
-        return bug["bug"], ("caught" if verdict == "failed" else f"missed ({verdict})"), None
+            msg = f"{type(error).__name__}: {error}"
+            detail = {
+                "status": "missed (worker error)",
+                "exit_code": None,
+                "harness_executed": False,
+                "complete": None,
+                "errors": [msg],
+            }
+            return bug["bug"], "missed (worker error)", detail, False
 
     with ThreadPoolExecutor(args.jobs) as pool:
         outcomes = list(pool.map(one, chosen))
 
     results = {}
+    details = {}
     errors = []
-    for bug_name, status_label, worker_err in outcomes:
+    attempted = 0
+    executed = 0
+    for bug_name, status_label, detail, ran_ok in outcomes:
         results[bug_name] = status_label
-        if worker_err:
-            errors.append(worker_err)
+        details[bug_name] = detail
+        if ran_ok:
+            attempted += 1
+        if detail["harness_executed"]:
+            executed += 1
+        for err in detail["errors"]:
+            errors.append(f"{bug_name}: {err}")
     for bug, verdict in results.items():
         print(f"{verdict:>10}  {bug}")
     if len(results) != len(chosen):
@@ -942,9 +1057,11 @@ def mutate(contract, args):
     )
     return ok, {
         "selected_mutations": len(chosen),
-        "executed_mutations": sum(1 for _, _, err in outcomes if err is None),
+        "attempted_mutations": attempted,
+        "executed_mutations": executed,
         "baseline": baseline_record,
         "mutations": results,
+        "mutation_details": details,
         "errors": errors,
     }
 
@@ -1096,9 +1213,11 @@ def main(argv=None):
         "results": (
             {
                 "selected_mutations": 0,
+                "attempted_mutations": 0,
                 "executed_mutations": 0,
                 "baseline": None,
                 "mutations": {},
+                "mutation_details": {},
                 "errors": [],
             }
             if args.mutations

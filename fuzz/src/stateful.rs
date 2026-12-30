@@ -263,8 +263,8 @@ mod tests {
     #[test]
     fn heap_owner_state_machine() {
         heap_workflow::run_regressions().unwrap();
-        // Negative oracle checks: refused shrink, refused equal-size resize, and
-        // unrelated admission error categories must all be rejected.
+        // Negative oracle checks: refused shrink, refused equal-size resize,
+        // non-OwnerLimit refusal on usize::MAX, and unrelated error categories must fail.
         let mut stats = heap_workflow::WorkflowStats::default();
         let rejected_shrink = heap_workflow::verify_resize_outcome(
             0,
@@ -274,6 +274,8 @@ mod tests {
             Err(mm::heap_admission::HeapAdmissionError::OwnerLimit),
             128,
             128,
+            0,
+            1,
             128,
             &mut stats,
         );
@@ -289,6 +291,8 @@ mod tests {
             Err(mm::heap_admission::HeapAdmissionError::OwnerLimit),
             128,
             128,
+            0,
+            1,
             128,
             &mut stats,
         );
@@ -296,20 +300,48 @@ mod tests {
             rejected_equal,
             Err(heap_workflow::WorkflowError::UnexpectedResizeError { .. })
         ));
-        let rejected_unrelated = heap_workflow::verify_resize_outcome(
+        for wrong_err in [
+            mm::heap_admission::HeapAdmissionError::GlobalLimit,
+            mm::heap_admission::HeapAdmissionError::BlockingIoOwnerLimit,
+        ] {
+            let rejected = heap_workflow::verify_resize_outcome(
+                0,
+                2,
+                128,
+                usize::MAX,
+                Err(wrong_err),
+                128,
+                128,
+                0,
+                1,
+                128,
+                &mut stats,
+            );
+            assert!(matches!(
+                rejected,
+                Err(heap_workflow::WorkflowError::UnexpectedRefusalKind { .. })
+            ));
+        }
+        // Missing rejection-counter increment on OwnerLimit must also fail.
+        let rejected_counter = heap_workflow::verify_resize_outcome(
             0,
-            2,
+            3,
             128,
             usize::MAX,
-            Err(mm::heap_admission::HeapAdmissionError::BlockingIoOwnerLimit),
+            Err(mm::heap_admission::HeapAdmissionError::OwnerLimit),
             128,
             128,
+            5,
+            5,
             128,
             &mut stats,
         );
         assert!(matches!(
-            rejected_unrelated,
-            Err(heap_workflow::WorkflowError::UnexpectedRefusalKind { .. })
+            rejected_counter,
+            Err(heap_workflow::WorkflowError::AccountingMismatch {
+                phase: "refused_resize_rejected_counter",
+                ..
+            })
         ));
         inputs(heap_owner_sequence);
     }
@@ -460,20 +492,29 @@ mod tests {
                     let mut from = a;
                     let mut to = b;
                     let mut successful = 0;
-                    for _ in 0..10000 {
+                    let mut busy_count = 0usize;
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while successful < 64 && std::time::Instant::now() < deadline {
                         match cgroup::migrate_task(task, from, to) {
                             Ok(()) => {
                                 std::mem::swap(&mut from, &mut to);
                                 successful += 1;
-                                if successful == 64 {
-                                    break;
+                            }
+                            Err(cgroup::CgroupError::Busy) => {
+                                busy_count += 1;
+                                if busy_count % 64 == 0 {
+                                    std::thread::sleep(std::time::Duration::from_micros(50));
+                                } else {
+                                    std::thread::yield_now();
                                 }
                             }
-                            Err(cgroup::CgroupError::Busy) => std::thread::yield_now(),
                             other => panic!("unexpected migration result: {other:?}"),
                         }
                     }
-                    assert_eq!(successful, 64, "bounded migration progress");
+                    assert_eq!(
+                        successful, 64,
+                        "bounded migration progress for task {task} (busy={busy_count})"
+                    );
                     assert_eq!(from, a);
                 });
             }

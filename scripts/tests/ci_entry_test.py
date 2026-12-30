@@ -54,8 +54,8 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
         # The caller's own CI settings must not leak into the group under test:
         # an exported CI_GUEST_RETRIES=0 would disable the retry these tests pin.
         inherited = {key: value for key, value in os.environ.items()
-                     if key not in ('CI_GUEST_RETRIES', 'CI_STRESS_PROFILE', 'CI_STRESS_CPUS',
-                                    'CI_STRESS_SECONDS', 'QEMU_GATE_MODE',
+                     if key not in ('CI_ARTIFACTS', 'CI_GUEST_RETRIES', 'CI_STRESS_PROFILE',
+                                    'CI_STRESS_CPUS', 'CI_STRESS_SECONDS', 'QEMU_GATE_MODE',
                                     'ZERO_OS_STRICT_TESTS')}
         result = subprocess.run(['bash', str(self.root / 'scripts/ci/entrypoint.sh'), group],
                                 cwd=self.root, env={**inherited, 'EVENTS': str(events), **environment},
@@ -97,28 +97,62 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
         self.assertEqual(cmd[:3], ['python3', 'scripts/tools/crypto_validation.py', '--output'])
         self.assertRegex(cmd[3], r'^target/ci/tools/run\.[^/]+/crypto-reference\.json$')
 
-    def test_qemu_fuzz_group_disables_executor_retry_and_fits_workflow_budget(self):
-        invocations = self.root / 'invocations.jsonl'
-        status, events = self.run_group(
-            'qemu-fuzz',
-            INVOCATIONS=str(invocations),
-            FAIL_GATE='executor-guest',
+        # Explicit CI_ARTIFACTS override routes crypto-reference output under the override directory.
+        override_invocations = self.root / 'invocations-override.jsonl'
+        custom_dir = str(self.root / 'custom artifacts')
+        status2, _ = self.run_group(
+            'tools',
+            CI_ARTIFACTS=custom_dir,
+            INVOCATIONS=str(override_invocations),
         )
-        self.assertEqual(status, 1)
-        # executor-guest runs four sequential guests with its own 3600s deadline;
-        # it must not be retried so kcov (900s * 2) + executor (3600s) fit inside 105m.
-        self.assertEqual(events.count('executor-guest'), 1)
-        self.assertEqual(events[-1], 'report')
-        recorded = {
+        self.assertEqual(status2, 0)
+        recorded2 = {
             item['name']: item['argv']
-            for item in map(json.loads, invocations.read_text().splitlines())
+            for item in map(json.loads, override_invocations.read_text().splitlines())
         }
-        cmd = recorded['executor-guest'][recorded['executor-guest'].index('--') + 1:]
-        self.assertIn('--timeout', cmd)
-        timeout_sec = int(cmd[cmd.index('--timeout') + 1])
-        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml').read_text()
-        self.assertIn('{group: qemu-fuzz, timeout: 105}', workflow)
-        self.assertLessEqual(2 * 900 + timeout_sec + 900, 105 * 60)
+        cmd2 = recorded2['crypto-reference'][recorded2['crypto-reference'].index('--') + 1:]
+        self.assertEqual(len(cmd2), 4)
+        self.assertEqual(cmd2[:3], ['python3', 'scripts/tools/crypto_validation.py', '--output'])
+        self.assertRegex(
+            cmd2[3],
+            rf'^{re.escape(custom_dir)}/run\.[^/]+/crypto-reference\.json$',
+        )
+
+    def test_qemu_fuzz_group_disables_executor_retry_and_fits_workflow_budget(self):
+        # Test both retryable exit statuses (1 and 2) with FAIL_ATTEMPTS=1 so a
+        # reintroduced check_guest retry is deterministically detected.
+        for fail_status in ('1', '2'):
+            invocations = self.root / f'invocations-qf-{fail_status}.jsonl'
+            events_file = self.root / 'events.jsonl'
+            events_file.unlink(missing_ok=True)
+            status, events = self.run_group(
+                'qemu-fuzz',
+                INVOCATIONS=str(invocations),
+                FAIL_GATE='executor-guest',
+                FAIL_ATTEMPTS='1',
+                FAIL_STATUS=fail_status,
+            )
+            with self.subTest(fail_status=fail_status):
+                self.assertEqual(status, 1)
+                self.assertEqual(
+                    [name for name in events if name.startswith('executor-guest')],
+                    ['executor-guest'],
+                )
+                self.assertEqual(events[-1], 'report')
+                recorded = {
+                    item['name']: item['argv']
+                    for item in map(json.loads, invocations.read_text().splitlines())
+                }
+                kcov_cmd = recorded['kcov-guest'][recorded['kcov-guest'].index('--') + 1:]
+                kcov_timeout = int(
+                    next(arg.split('=', 1)[1] for arg in kcov_cmd if arg.startswith('KERNEL_TEST_TIMEOUT='))
+                )
+                exec_cmd = recorded['executor-guest'][recorded['executor-guest'].index('--') + 1:]
+                self.assertIn('--timeout', exec_cmd)
+                exec_timeout = int(exec_cmd[exec_cmd.index('--timeout') + 1])
+                workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml').read_text()
+                self.assertIn('{group: qemu-fuzz, timeout: 110}', workflow)
+                self.assertLessEqual(2 * kcov_timeout + exec_timeout + 900, 110 * 60)
 
     def test_failed_proof_fails_the_group_but_still_checks_planted_bugs(self):
         status, events = self.run_group('proofs', FAIL_GATE='kani-proofs')

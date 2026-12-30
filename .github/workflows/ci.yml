@@ -254,13 +254,14 @@ jobs:
         # BSP-TIMER-1: require both the HPET clock-rate witness and all four
         # CPUs' CR3 transitions. PIT channel 0 is explicitly set to ~1 kHz.
         # qemu-fuzz runs kcov (900s + 1 retry = 1800s max) plus the four-guest
-        # executor smoke (3600s max, no retry) = 5400s max guest budget; give it
-        # 105 minutes (6300s) to leave 15 minutes for build, hashing, and upload.
+        # executor smoke (3900s max including adapter/disk overhead, no retry) =
+        # 5700s max guest+adapter budget; give it 110 minutes (6600s) to leave
+        # 15 minutes for build, hashing, and upload.
         gate:
           - {group: musl, timeout: 60}
           - {group: iommu, timeout: 60}
           - {group: mitigation, timeout: 60}
-          - {group: qemu-fuzz, timeout: 105}
+          - {group: qemu-fuzz, timeout: 110}
     steps:
       - uses: actions/checkout@v7
         with:

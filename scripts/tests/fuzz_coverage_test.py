@@ -90,9 +90,26 @@ class FuzzCoverageTests(unittest.TestCase):
                 with self.subTest(mode="string_literal", call=call), self.assertRaises(ValueError):
                     validate_contract(temp_root, self.contract)
 
+                for mode, replacement in (
+                    ("cfg_test", f"#[cfg(test)]\n{original_line}" if (original_line := next(l for l in original.splitlines() if call in l)) else ""),
+                    ("cfg_any", f"#[cfg(any())]\n{original_line}"),
+                    ("unused_fn", f"fn _unused(data: &[u8]) {{ {original_line.strip()} }}"),
+                    ("stringify", f'let _ = stringify!({original_line.strip()});'),
+                    ("byte_quote_desync", f'let _ = b\'"\'; let _ = "{original_line.strip()}";'),
+                ):
+                    mutated_src = "\n".join(
+                        replacement if call in line else line
+                        for line in original.splitlines()
+                    ) + "\n"
+                    target_file.write_text(mutated_src)
+                    with self.subTest(mode=mode, call=call), self.assertRaises(ValueError):
+                        validate_contract(temp_root, self.contract)
+
         for bad_oracle in (
             ["real:pipe_sequence", "real:pipe_sequence"],
             {"real:pipe_sequence": True, "real:heap_owner_sequence": True},
+            ["real:pipe_sequence", {}],
+            ["real:pipe_sequence", []],
             [],
         ):
             mutated = copy.deepcopy(self.contract)

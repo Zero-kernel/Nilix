@@ -162,16 +162,17 @@ class GuestEvidenceTests(unittest.TestCase):
             _os.kill(child_pid, 0)
 
     def test_rejects_malformed_markers_impossible_counts_ordering_and_receipt_shapes(self):
-        # Unknown/truncated adapter markers and out-of-order completion must fail.
+        # Unknown/truncated adapter markers, malformed launch records, and out-of-order completion must fail.
         for bad_output in (
             self.output + "QEMU-FUZZ-UNKNOWN PASS name=foo occupied=0\n",
             self.output + "QEMU-FUZZ-WORKFLO PASS name=getcwd_recovery occupied=0\n",
+            self.output + "NILIX_SYZ_QEMU_STARTED pid=bad artifacts=/tmp/x\n",
             "QEMU-FUZZ-SMOKE PASS seeds=4\n" + self.output.replace("QEMU-FUZZ-SMOKE PASS seeds=4\n", ""),
         ):
             with self.subTest(bad_output=bad_output[:80]), self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, bad_output)
 
-        # Matching occupancy > 32768 (4 KiB bitmap cap) must fail.
+        # Matching occupancy > 32768 (4 KiB bitmap cap) or zero-padded decimals must fail.
         wf_marker = "QEMU-FUZZ-WORKFLOW PASS name=getcwd_recovery occupied=0\n"
         wf_log = self.root / "nilix-syz-v2-2/serial.log"
         wf_orig = wf_log.read_text()
@@ -182,12 +183,20 @@ class GuestEvidenceTests(unittest.TestCase):
                     self.root,
                     self.output.replace(wf_marker, wf_marker.replace("occupied=0", "occupied=32769")),
                 )
+            wf_log.write_text(wf_orig.replace("slots=0", "slots=000"))
+            with self.assertRaises(RuntimeError):
+                check_guest_evidence(
+                    self.root,
+                    self.output.replace(wf_marker, wf_marker.replace("occupied=0", "occupied=00")),
+                )
         finally:
             wf_log.write_text(wf_orig)
 
-        # Serial PASS preceding BEGIN or truncated duplicate PASS must fail.
+        # Serial PASS preceding BEGIN, truncated PASS/PAS, or malformed hex run identity must fail.
         log0 = self.root / "nilix-syz-v2-0/serial.log"
         orig0 = log0.read_text()
+        receipt_path = self.root / "nilix-syz-v2-0/authenticated-returns.json"
+        orig_receipt = receipt_path.read_text()
         lines = orig0.splitlines(keepends=True)
         try:
             log0.write_text(lines[1] + lines[0] + lines[2])
@@ -196,16 +205,29 @@ class GuestEvidenceTests(unittest.TestCase):
             log0.write_text(orig0 + "NILIX_SYZ_V2_PASS truncated\n")
             with self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, self.output)
+            log0.write_text(orig0 + "NILIX_SYZ_V2_PAS truncated\n")
+            with self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, self.output)
+            log0.write_text(orig0.replace("a" * 32, "wrong"))
+            receipt_path.write_text(orig_receipt.replace("a" * 32, "wrong"))
+            with self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, self.output)
         finally:
             log0.write_text(orig0)
+            receipt_path.write_text(orig_receipt)
 
-        # Non-object or missing-field JSON receipts must raise controlled RuntimeError.
-        receipt_path = self.root / "nilix-syz-v2-0/authenticated-returns.json"
-        orig_receipt = receipt_path.read_text()
+        # Non-object, missing-field, or duplicate-key JSON receipts must raise controlled RuntimeError.
         try:
-            for bad_json in ("[]", "null", '"scalar"', '{"returns": [42, 42]}'):
+            for bad_json in (
+                "[]",
+                "null",
+                '"scalar"',
+                '{"returns": [42, 42]}',
+                f'{{"sequence": "{"0" * 16}", "run": "{"a" * 32}", "program": "{"b" * 64}", "returns": [0, 0], "returns": [42, 42]}}',
+                f'{{"sequence": "{"0" * 16}", "sequence": "{"0" * 16}", "run": "{"a" * 32}", "program": "{"b" * 64}", "returns": [42, 42]}}',
+            ):
                 receipt_path.write_text(bad_json)
-                with self.subTest(bad_json=bad_json), self.assertRaises(RuntimeError):
+                with self.subTest(bad_json=bad_json[:80]), self.assertRaises(RuntimeError):
                     check_guest_evidence(self.root, self.output)
         finally:
             receipt_path.write_text(orig_receipt)

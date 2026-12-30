@@ -38,6 +38,10 @@ MIN_HMAC_BATCH_CASES = 24
 
 def streaming_hw_eligible(total_len, chunk):
     """Independently compute whether Sha256::update_report_hw hits the 128B SHA-NI path."""
+    if not isinstance(total_len, int) or isinstance(total_len, bool) or total_len < 0:
+        raise ValueError(f"invalid SHA-256 total_len: {total_len!r}")
+    if not isinstance(chunk, int) or isinstance(chunk, bool) or chunk <= 0:
+        raise ValueError(f"invalid SHA-256 chunk size: {chunk!r}")
     remaining = total_len
     buf_len = 0
     while remaining > 0:
@@ -107,6 +111,69 @@ def build_cases():
     return stdin_lines, expected, meta
 
 
+def _decoded_hex_len(token):
+    if token == "-":
+        return 0
+    if len(token) % 2 != 0:
+        raise ValueError(f"odd-length hex payload: {len(token)}")
+    bytes.fromhex(token)
+    return len(token) // 2
+
+
+def validate_serialized_stream(stdin_lines, meta):
+    """Verify the actual serialized probe input matches meta 1-to-1 before execution."""
+    reconstructed = []
+    batch_idx = 0
+    for line_no, line in enumerate(stdin_lines):
+        fields = line.split()
+        if not fields:
+            raise ValueError(f"empty serialized probe input at line {line_no}")
+        first = fields[0]
+        if first == "hmac":
+            if len(fields) != 3:
+                raise ValueError(f"malformed hmac line {line_no}")
+            reconstructed.append({
+                "kind": "hmac",
+                "key_size": _decoded_hex_len(fields[1]),
+                "size": _decoded_hex_len(fields[2]),
+            })
+        elif first == "hmac_batch":
+            rest = line.removeprefix("hmac_batch ")
+            entries = rest.split("|")
+            if len(entries) < MIN_HMAC_BATCH_ITEMS_PER_SESSION:
+                raise ValueError(
+                    f"serialized hmac_batch line {line_no} has {len(entries)} < {MIN_HMAC_BATCH_ITEMS_PER_SESSION} entries"
+                )
+            for offset, entry in enumerate(entries):
+                parts = entry.split()
+                if len(parts) != 2:
+                    raise ValueError(f"malformed hmac_batch entry at line {line_no} offset {offset}")
+                reconstructed.append({
+                    "kind": "hmac_batch",
+                    "batch": batch_idx,
+                    "offset": offset,
+                    "key_size": _decoded_hex_len(parts[0]),
+                    "size": _decoded_hex_len(parts[1]),
+                })
+            batch_idx += 1
+        else:
+            if len(fields) not in (1, 2):
+                raise ValueError(f"malformed sha256 line {line_no}")
+            chunk = int(first)
+            if chunk <= 0:
+                raise ValueError(f"nonpositive serialized chunk size at line {line_no}: {chunk}")
+            hex_data = fields[1] if len(fields) == 2 else ""
+            size = _decoded_hex_len("-" if not hex_data else hex_data)
+            reconstructed.append({"kind": "sha256", "size": size, "chunk": chunk})
+
+    if reconstructed != meta:
+        raise ValueError(
+            f"serialized probe input diverges from corpus metadata "
+            f"(stream={len(reconstructed)}, meta={len(meta)})"
+        )
+    return validate_corpus(reconstructed)
+
+
 def validate_corpus(meta):
     """Enforce the independent corpus coverage contract (counts, pairs, and multi-message batches)."""
     sha = [m for m in meta if m["kind"] == "sha256"]
@@ -115,6 +182,16 @@ def validate_corpus(meta):
 
     if len(sha) + len(single_hmac) + len(batch_hmac) != len(meta):
         raise ValueError("unknown case kind in crypto corpus")
+    for item in sha:
+        if not isinstance(item.get("size"), int) or item["size"] < 0:
+            raise ValueError(f"invalid SHA-256 size in corpus: {item!r}")
+        if not isinstance(item.get("chunk"), int) or item["chunk"] <= 0:
+            raise ValueError(f"invalid SHA-256 chunk size in corpus: {item!r}")
+    for item in single_hmac + batch_hmac:
+        if not isinstance(item.get("key_size"), int) or item["key_size"] < 0:
+            raise ValueError(f"invalid HMAC key_size in corpus: {item!r}")
+        if not isinstance(item.get("size"), int) or item["size"] < 0:
+            raise ValueError(f"invalid HMAC size in corpus: {item!r}")
     if len(sha) < MIN_SHA256_CASES:
         raise ValueError(f"insufficient SHA-256 corpus: {len(sha)} < {MIN_SHA256_CASES}")
     if len(single_hmac) < MIN_HMAC_SINGLE_CASES:
@@ -179,15 +256,24 @@ def validate_corpus(meta):
     return len(sha), expected_sha_eligible, len(single_hmac), len(batches), len(batch_hmac)
 
 
-def parse_and_verify(expected, meta, stdout, stderr):
+def parse_and_verify(expected, meta, stdout, stderr, stdin_lines=None):
     """Compare probe digests and validate SHA-256, HMAC, and timing evidence."""
-    (
-        sha_expected,
-        sha_eligible_expected,
-        hmac_expected,
-        batch_sessions_expected,
-        batch_expected,
-    ) = validate_corpus(meta)
+    if stdin_lines is not None:
+        (
+            sha_expected,
+            sha_eligible_expected,
+            hmac_expected,
+            batch_sessions_expected,
+            batch_expected,
+        ) = validate_serialized_stream(stdin_lines, meta)
+    else:
+        (
+            sha_expected,
+            sha_eligible_expected,
+            hmac_expected,
+            batch_sessions_expected,
+            batch_expected,
+        ) = validate_corpus(meta)
     if len(expected) != len(meta):
         raise ValueError(
             f"expected/meta cardinality mismatch: expected={len(expected)}, meta={len(meta)}"
@@ -329,13 +415,16 @@ def main(argv=None):
                 "scripts/tools/crypto_validation.py",
             ]
         }
-        report["rustc"] = subprocess.check_output(["rustc", "-Vv"], text=True, timeout=30)
+        rustc_ver = subprocess.run(
+            ["rustc", "-Vv"], check=True, capture_output=True, text=True, timeout=30
+        )
+        report["rustc"] = rustc_ver.stdout
         cpu = Path("/proc/cpuinfo")
         report["cpuinfo"] = (
             cpu.read_text().split("\n\n")[0] if cpu.exists() else platform.processor()
         )
         stdin_lines, expected, meta = build_cases()
-        validate_corpus(meta)
+        validate_serialized_stream(stdin_lines, meta)
 
         with tempfile.TemporaryDirectory(prefix="nilix-crypto-") as tmp_dir:
             tmp = Path(tmp_dir)
@@ -366,7 +455,7 @@ def main(argv=None):
                 env={**os.environ, "NILIX_CRYPTO_BENCH": "1"},
             )
             sha_evidence, hmac_evidence, timings = parse_and_verify(
-                expected, meta, result.stdout, result.stderr
+                expected, meta, result.stdout, result.stderr, stdin_lines=stdin_lines
             )
 
         # Mark passed only after the TemporaryDirectory context exits cleanly.

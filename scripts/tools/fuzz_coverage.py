@@ -15,8 +15,32 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _consume_char_literal(source, start):
+    """If source[start:] begins a Rust char/byte-char literal (not a lifetime), return end index."""
+    n = len(source)
+    i = start
+    if source[i] == "b" and i + 1 < n and source[i + 1] == "'":
+        i += 1
+    if i >= n or source[i] != "'":
+        return None
+    if i + 2 < n and source[i + 1] == "\\":
+        j = i + 2
+        if source[j] in ("'", '"', "\\", "n", "r", "t", "0") and j + 1 < n and source[j + 1] == "'":
+            return j + 2
+        if source[j] == "x" and j + 3 < n and source[j + 3] == "'":
+            return j + 4
+        if source[j] == "u" and j + 1 < n and source[j + 1] == "{":
+            close = source.find("}'", j + 2)
+            if close != -1 and close - j <= 10:
+                return close + 2
+        return None
+    if i + 2 < n and source[i + 1] not in ("'", "\\", "\n", "\r") and source[i + 2] == "'":
+        return i + 3
+    return None
+
+
 def strip_rust_comments_and_strings(source):
-    """Strip Rust comments and string/raw-string literals so disabled calls cannot match."""
+    """Strip Rust comments, string/raw-string literals, and char literals cleanly."""
     out = []
     i = 0
     n = len(source)
@@ -44,6 +68,12 @@ def strip_rust_comments_and_strings(source):
                     i += 1
             out.append(" ")
             continue
+        if ch == "'" or (ch == "b" and nxt == "'"):
+            end = _consume_char_literal(source, i)
+            if end is not None:
+                out.append(" ")
+                i = end
+                continue
         if ch == "r" or (ch == "b" and nxt == "r"):
             start = i + (2 if ch == "b" else 1)
             j = start
@@ -79,6 +109,71 @@ def strip_rust_comments_and_strings(source):
     return "".join(out)
 
 
+def _extract_active_fuzz_target_statements(code_text):
+    """Extract executable top-level statements inside `fuzz_target!(|...| { ... })`.
+
+    Rejects `#[cfg(...)]` attributes, nested `fn`/`mod` definitions, and macro
+    invocations (like `stringify!(...)`) when checking oracle invocations.
+    """
+    matches = list(re.finditer(r"\bfuzz_target!\s*\(\s*\|[^|]*\|\s*\{", code_text))
+    if len(matches) != 1:
+        raise ValueError("fuzz target must contain exactly one fuzz_target!(|...| { ... }) block")
+    start = matches[0].end()
+    depth = 1
+    pos = start
+    while pos < len(code_text) and depth > 0:
+        if code_text[pos] == "{":
+            depth += 1
+        elif code_text[pos] == "}":
+            depth -= 1
+        pos += 1
+    if depth != 0:
+        raise ValueError("unbalanced braces in fuzz_target! block")
+    body = code_text[start:pos - 1]
+
+    # Split top-level statements (at brace/paren/bracket depth 0) inside the closure.
+    statements = []
+    buf = []
+    b_depth = p_depth = k_depth = 0
+    for ch in body:
+        if ch == "{":
+            b_depth += 1
+        elif ch == "}":
+            b_depth = max(0, b_depth - 1)
+        elif ch == "(":
+            p_depth += 1
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+        elif ch == "[":
+            k_depth += 1
+        elif ch == "]":
+            k_depth = max(0, k_depth - 1)
+        if ch == ";" and b_depth == 0 and p_depth == 0 and k_depth == 0:
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+
+    executable = []
+    for stmt in statements:
+        # Never credit conditionally compiled statements, local fn/mod defs, or macro calls.
+        if re.search(r"#\s*\[\s*cfg\b", stmt):
+            continue
+        if re.match(r"^(?:pub(?:\([^)]*\))?\s+)?(?:fn|mod)\b", stmt):
+            continue
+        if re.match(r"^[A-Za-z_]\w*\s*!", stmt):
+            continue
+        # Strip any nested macro invocations like `stringify!(...)` inside an expression.
+        cleaned_stmt = re.sub(r"\b[A-Za-z_]\w*\s*!\s*\([^)]*\)", " ", stmt)
+        executable.append(cleaned_stmt)
+    return "\n".join(executable)
+
+
 def validate_contract(root, contract):
     if contract.get("version") != 1:
         raise ValueError("unknown coverage contract version")
@@ -112,15 +207,18 @@ def validate_contract(root, contract):
                 oracles = raw_oracles
             else:
                 raise ValueError("component target oracle must be a string or list of strings")
-            if not oracles or len(oracles) != len(set(oracles)) or not entry["regressions"]:
+            if not oracles or not all(isinstance(item, str) for item in oracles):
+                raise ValueError("component target oracle entries must be non-empty strings")
+            if len(oracles) != len(set(oracles)) or not entry["regressions"]:
                 raise ValueError("component target is disconnected from its regression oracle")
+            active_code = _extract_active_fuzz_target_statements(code_text)
             for raw_oracle in oracles:
-                if not isinstance(raw_oracle, str) or not raw_oracle.startswith("real:"):
+                if not raw_oracle.startswith("real:"):
                     raise ValueError("component target oracle must start with real:")
                 oracle = raw_oracle.removeprefix("real:")
                 if not re.fullmatch(r"[A-Za-z_]\w*", oracle):
                     raise ValueError(f"invalid oracle identifier: {oracle!r}")
-                if not re.search(rf"\bstateful::{re.escape(oracle)}\s*\(", code_text):
+                if not re.search(rf"\bstateful::{re.escape(oracle)}\s*\(", active_code):
                     raise ValueError("component target is disconnected from its regression oracle")
         required.update(entry["regressions"])
     if not required or any(name.startswith("mock_kernel::") for name in required):

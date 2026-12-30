@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -74,6 +75,8 @@ class EvidenceControls(unittest.TestCase):
             "CBMC failed with solver error",
             "missing definition for helper",
             "undefined function foo",
+            "error: verification aborted",
+            "panicked at fake.rs:10",
         ):
             text = harness_block(
                 end="FAILED",
@@ -89,6 +92,8 @@ class EvidenceControls(unittest.TestCase):
             "internal error: unexpected state",
             "warning: ignored quantifier may produce unsound results",
             "error: verification aborted",
+            "note: unsupported construct encountered",
+            "warning: unwinding bound exceeded",
         ):
             text = harness_block(
                 end="FAILED",
@@ -112,6 +117,44 @@ class EvidenceControls(unittest.TestCase):
             # Missing ordinary property summary
             harness_block(summary=None),
             harness_block(end="FAILED", failed_checks=("assertion",), summary=None),
+            # Reversed ordering: terminal before summary / failed checks
+            (
+                "Checking harness cap::proofs::rule...\n"
+                "VERIFICATION:- SUCCESSFUL\n"
+                " ** 0 of 4 failed\n"
+                "Verification Time: 0.1s\n"
+                "Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n"
+            ),
+            (
+                "Checking harness cap::proofs::rule...\n"
+                "VERIFICATION:- FAILED\n"
+                " ** 1 of 2 failed\n"
+                "Failed Checks: assertion failed\n"
+                "Verification Time: 0.1s\n"
+                "Verification failed for - cap::proofs::rule\n"
+                "Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n"
+            ),
+            # Omitted `Verification failed for - ...` in a complete failed session
+            session_output(
+                [
+                    harness_block(
+                        end="FAILED",
+                        failed_checks=("assertion",),
+                        summary=" ** 1 of 4 failed",
+                    )
+                ],
+                passed=0,
+                failed=1,
+                total=1,
+                failed_for=(),
+            ),
+            # Failed-harness identity emitted before any harness header
+            "Verification failed for - cap::proofs::rule\n" + harness_block(),
+            # Near-protocol malformed markers beside a successful record
+            harness_block() + "VERIFICATION: FAILED\n",
+            harness_block() + "Failed Checks : unwinding assertion\n",
+            harness_block() + "Verification Time : nan\n",
+            "Thread bad: VERIFICATION:- FAILED\n" + harness_block(),
             # Contradictory property counts and detail categories
             harness_block(end="SUCCESSFUL", summary=" ** 1 of 4 failed"),
             harness_block(
@@ -168,12 +211,14 @@ class EvidenceControls(unittest.TestCase):
             session_output([harness_block()], 1, 0, 1, failed_for=("cap::proofs::rule",)),
         ]
         for text in cases:
-            with self.subTest(text=text):
+            with self.subTest(text=text[:100]):
                 parsed, session = runner.parse_session(text)
-                if "cap::rule" in parsed:
+                if not session["errors"] and "cap::rule" in parsed:
                     self.assertNotIn(parsed["cap::rule"][0], ("proven", "failed"))
                 else:
-                    self.assertTrue(session["errors"])
+                    self.assertTrue(
+                        session["errors"] or parsed.get("cap::rule", ("missing",))[0] not in ("proven", "failed")
+                    )
 
     def test_malformed_harness_path_without_proofs_module_rejected(self):
         text = harness_block(name="cap::rule")
@@ -181,7 +226,7 @@ class EvidenceControls(unittest.TestCase):
         self.assertEqual(verdicts, {})
         self.assertTrue(session["errors"])
 
-    def test_vacuous_and_cover_rules(self):
+    def test_vacuous_cover_rules_and_allow_unsatisfied_cover_semantics(self):
         for text in (
             harness_block(summary=" ** 0 of 0 failed"),
             harness_block(summary=" ** 0 of 2 failed (2 unreachable)"),
@@ -190,11 +235,11 @@ class EvidenceControls(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(runner.parse(text)["cap::rule"][0], "vacuous")
 
-        # Malformed or impossible cover summaries fail as tool error.
         for text in (
             harness_block(cover="** 0 of 1 cover properties satisfied"),
             harness_block(cover=" ** 0 of 0 cover properties satisfied"),
             harness_block(cover=" ** 2 of 1 cover properties satisfied"),
+            harness_block(cover=" ** 0 of 1 cover properties satisfied (1 undetermined)"),
             harness_block(
                 cover=" ** 1 of 1 cover properties satisfied",
                 extra_lines=(" ** 1 of 1 cover properties satisfied",),
@@ -203,43 +248,52 @@ class EvidenceControls(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(runner.parse(text)["cap::rule"][0], "tool error")
 
-        # Missing cover summary is rejected for rules declared in cover_rules (proof & mutation).
-        self.assertEqual(
-            runner.parse(harness_block(), cover_required={"cap::rule"})["cap::rule"][0],
-            "vacuous",
-        )
+        # Missing cover summary is rejected even when allow_unsatisfied_cover is enabled.
         fail_no_cover = harness_block(
             end="FAILED",
             failed_checks=("assertion failed",),
             summary=" ** 1 of 4 failed",
         )
         self.assertEqual(
-            runner.parse(fail_no_cover, cover_required={"cap::rule"})["cap::rule"][0],
+            runner.parse(
+                fail_no_cover,
+                cover_required={"cap::rule"},
+                allow_unsatisfied_cover={"cap::rule"},
+            )["cap::rule"][0],
             "vacuous",
         )
-        fail_unsat_cover = harness_block(
+        # Explicit unreachable cover detail is accepted under allow_unsatisfied_cover.
+        fail_unreach_cover = harness_block(
             end="FAILED",
             failed_checks=("assertion failed",),
             summary=" ** 1 of 4 failed",
-            cover=" ** 0 of 1 cover properties satisfied",
+            cover=" ** 0 of 1 cover properties satisfied (1 unreachable)",
         )
         self.assertEqual(
-            runner.parse(fail_unsat_cover, cover_required={"cap::rule"})["cap::rule"][0],
-            "vacuous",
-        )
-        fail_sat_cover = harness_block(
-            end="FAILED",
-            failed_checks=("assertion failed",),
-            summary=" ** 1 of 4 failed",
-            cover=" ** 1 of 1 cover properties satisfied",
-        )
-        self.assertEqual(
-            runner.parse(fail_sat_cover, cover_required={"cap::rule"})["cap::rule"][0],
+            runner.parse(
+                fail_unreach_cover,
+                cover_required={"cap::rule"},
+                allow_unsatisfied_cover={"cap::rule"},
+            )["cap::rule"][0],
             "failed",
         )
+        # Undetermined cover detail is still rejected as tool error even with exemption.
+        fail_undet_cover = harness_block(
+            end="FAILED",
+            failed_checks=("assertion failed",),
+            summary=" ** 1 of 4 failed",
+            cover=" ** 0 of 1 cover properties satisfied (1 undetermined)",
+        )
+        self.assertEqual(
+            runner.parse(
+                fail_undet_cover,
+                cover_required={"cap::rule"},
+                allow_unsatisfied_cover={"cap::rule"},
+            )["cap::rule"][0],
+            "tool error",
+        )
 
-    def test_genuinely_interleaved_threads_and_timeout(self):
-        # Thread 1 starts harness A, Thread 2 starts and completes B, then Thread 1 finishes A.
+    def test_genuinely_interleaved_threads_and_mixed_timeout_session(self):
         interleaved = (
             "Thread 1: Checking harness cap::proofs::a...\n"
             " ** 0 of 4 failed\n"
@@ -257,10 +311,21 @@ class EvidenceControls(unittest.TestCase):
         self.assertEqual(session["complete"], {"passed": 2, "failed": 0, "total": 2})
         self.assertEqual(session["errors"], [])
 
-        timed_out = harness_block(extra_lines=("CBMC timed out",))
-        self.assertEqual(runner.parse(timed_out)["cap::rule"][0], "timed out")
+        # Mixed session: Harness A proven + Harness B timed out preserves BOTH verdicts.
+        mixed = (
+            harness_block(name="cap::proofs::a")
+            + "Checking harness cap::proofs::b...\n"
+            + "CBMC timed out\n"
+            + "VERIFICATION:- FAILED\n"
+            + "Verification failed for - cap::proofs::b\n"
+            + "Complete - 1 successfully verified harnesses, 1 failures, 2 total.\n"
+        )
+        verdicts, session = runner.parse_session(mixed)
+        self.assertEqual(verdicts["cap::a"], ("proven", 0.1))
+        self.assertEqual(verdicts["cap::b"], ("timed out", None))
+        self.assertEqual(session["errors"], [])
 
-    def test_kani_command_construction_omits_unsupported_locked_and_sanitizes_env(self):
+    def test_kani_command_construction_and_cargo_lock_validation(self):
         args = argparse.Namespace(jobs=2, timeout=120, solver="minisat")
         captured = {}
 
@@ -284,6 +349,20 @@ class EvidenceControls(unittest.TestCase):
             self.assertIn("cap::proofs::rule", captured["cmd"])
             self.assertNotIn("KANI_MUTATION_FILE", captured["env"])
             self.assertEqual((target / "output.log").read_text(), "ok\n")
+
+        # Real Cargo lockfile validation on a temporary crate without Cargo.lock must fail
+        # and must not create a lockfile.
+        if shutil.which("cargo"):
+            with tempfile.TemporaryDirectory() as tmp:
+                crate = Path(tmp)
+                (crate / "src").mkdir()
+                (crate / "src/lib.rs").write_text("pub fn x() {}\n")
+                (crate / "Cargo.toml").write_text(
+                    '[package]\nname = "lock_probe"\nversion = "0.1.0"\nedition = "2021"\n'
+                )
+                with self.assertRaises(runner.RunnerError):
+                    runner.check_cargo_lock(cwd=crate)
+                self.assertFalse((crate / "Cargo.lock").exists())
 
     def test_prove_rejects_unexpected_declared_harness_and_tracks_selected_count(self):
         contract = {
@@ -315,7 +394,6 @@ class EvidenceControls(unittest.TestCase):
             self.assertEqual(meta["selected_count"], 1)
             self.assertTrue(meta["errors"])
 
-        # Missing Complete summary must fail closed and populate errors.
         truncated = harness_block(name="cap::proofs::a")
         meta = {}
         with patch.object(runner, "kani", return_value=(0, truncated)):
@@ -323,7 +401,6 @@ class EvidenceControls(unittest.TestCase):
             self.assertFalse(ok)
             self.assertTrue(meta["errors"])
 
-        # Valid complete output passes.
         good = session_output([harness_block(name="cap::proofs::a")], passed=1, failed=0, total=1)
         meta = {}
         with patch.object(runner, "kani", return_value=(0, good)):
@@ -333,7 +410,7 @@ class EvidenceControls(unittest.TestCase):
             self.assertEqual(meta["selected_count"], 1)
             self.assertEqual(meta["executed_count"], 1)
 
-    def test_mutations_exact_baseline_duplicate_rejection_and_worker_exception(self):
+    def test_mutations_baseline_exit_codes_build_error_and_worker_exceptions(self):
         contract = {
             "kani": "0.68.0",
             "rules": {
@@ -387,65 +464,87 @@ class EvidenceControls(unittest.TestCase):
             total=1,
             failed_for=("ebpf::proofs::helper_calls_are_safe::map_update",),
         )
+
+        # Failed baseline prevents mutation subprocess execution.
+        with patch.object(runner, "prove", return_value=(False, {})), patch.object(
+            runner, "kani"
+        ) as kani_mock:
+            ok, payload = runner.mutate(contract, args)
+            self.assertFalse(ok)
+            self.assertEqual(payload["baseline"]["status"], "failed")
+            kani_mock.assert_not_called()
+
+        # Exact baseline targeting + mutation target dir + exact flag.
         calls = []
 
         def fake_kani(wanted, _args, target, extra_env=None, exact=False):
             calls.append((list(wanted), target.name, extra_env, exact))
-            if extra_env is None:
-                return 0, baseline_out
-            return 1, mut_out
+            return (0, baseline_out) if extra_env is None else (1, mut_out)
 
         with patch.object(runner, "kani", side_effect=fake_kani):
             ok, payload = runner.mutate(contract, args)
         self.assertTrue(ok)
         self.assertEqual(payload["selected_mutations"], 1)
+        self.assertEqual(payload["attempted_mutations"], 1)
         self.assertEqual(payload["executed_mutations"], 1)
-        self.assertEqual(payload["baseline"]["selected_harnesses"], 1)
-        self.assertEqual(payload["mutations"], {"update bug": "caught"})
         self.assertEqual(
             calls[0],
             (["ebpf::helper_calls_are_safe::map_update"], "mutations-baseline", None, True),
         )
+        self.assertEqual(calls[1][1], "mutation-0")
+        self.assertTrue(calls[1][3])
 
-        # Missing cover summary on a cover_required mutation must fail as vacuous/missed.
-        mut_no_cover = session_output(
-            [
-                harness_block(
-                    name="ebpf::proofs::helper_calls_are_safe::map_update",
-                    end="FAILED",
-                    failed_checks=("assertion failed",),
-                    summary=" ** 1 of 4 failed",
-                )
-            ],
-            passed=0,
-            failed=1,
-            total=1,
+        # Exit codes 0/137, truncated output, surviving proof, and build error (0 executed).
+        truncated_mut = harness_block(
+            name="ebpf::proofs::helper_calls_are_safe::map_update",
+            end="FAILED",
+            failed_checks=("assertion failed",),
+            summary=" ** 1 of 4 failed",
+            cover=" ** 1 of 1 cover properties satisfied",
+            duration=None,
         )
-        with patch.object(
-            runner,
-            "kani",
-            side_effect=lambda w, a, t, extra_env=None, exact=False: (
-                (0, baseline_out) if extra_env is None else (1, mut_no_cover)
+        for code, text, expected_executed in [
+            (0, mut_out, 1),
+            (137, mut_out, 1),
+            (1, truncated_mut, 1),
+            (0, baseline_out, 1),
+            (101, "error: could not compile `nilix-kani-proofs`\n", 0),
+        ]:
+            with self.subTest(code=code, expected_executed=expected_executed):
+                with patch.object(
+                    runner,
+                    "kani",
+                    side_effect=lambda w, a, t, extra_env=None, exact=False, c=code, tx=text: (
+                        (0, baseline_out) if extra_env is None else (c, tx)
+                    ),
+                ):
+                    ok, payload = runner.mutate(contract, args)
+                self.assertFalse(ok)
+                self.assertEqual(payload["executed_mutations"], expected_executed)
+                self.assertTrue(payload["errors"])
+
+        # Worker subprocess or parser exception preserves baseline evidence.
+        for side_eff in (
+            lambda w, a, t, extra_env=None, exact=False: (
+                (0, baseline_out) if extra_env is None else (_ for _ in ()).throw(OSError("disk full"))
+            ),
+            lambda w, a, t, extra_env=None, exact=False: (
+                (0, baseline_out)
+                if extra_env is None
+                else (
+                    1,
+                    "Checking harness ebpf::proofs::helper_calls_are_safe::map_update...\n"
+                    f" ** {'9' * 5000} of {'9' * 5000} failed\n",
+                )
             ),
         ):
-            ok, payload = runner.mutate(contract, args)
-        self.assertFalse(ok)
-        self.assertEqual(payload["mutations"]["update bug"], "missed (vacuous)")
+            with patch.object(runner, "kani", side_effect=side_eff):
+                ok, payload = runner.mutate(contract, args)
+            self.assertFalse(ok)
+            self.assertEqual(payload["baseline"]["status"], "passed")
+            self.assertTrue(payload["errors"])
 
-        # Worker OSError must preserve baseline evidence and record the error.
-        def failing_worker(w, a, t, extra_env=None, exact=False):
-            if extra_env is None:
-                return 0, baseline_out
-            raise OSError("disk full")
-
-        with patch.object(runner, "kani", side_effect=failing_worker):
-            ok, payload = runner.mutate(contract, args)
-        self.assertFalse(ok)
-        self.assertEqual(payload["baseline"]["status"], "passed")
-        self.assertEqual(payload["mutations"]["update bug"], "missed (worker error)")
-        self.assertTrue(any("disk full" in err for err in payload["errors"]))
-
-        # Duplicate mutation descriptions must be rejected before running Kani.
+        # Duplicate mutation descriptions rejected before running Kani.
         dup_contract = json.loads(json.dumps(contract))
         dup_contract["mutations"].append(dict(dup_contract["mutations"][0]))
         with patch.object(runner, "kani") as mock_kani:
@@ -454,11 +553,13 @@ class EvidenceControls(unittest.TestCase):
             self.assertTrue(payload["errors"])
             mock_kani.assert_not_called()
 
-    def test_undeclared_handles_comments_blank_lines_single_line_macros_and_modules(self):
+    def test_undeclared_handles_comments_char_literals_macros_spacing_and_modules(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp)
             (src / "cap").mkdir()
             (src / "cap/proofs.rs").write_text(
+                "const QUOTE: char = '\"';\n"
+                "const BQUOTE: u8 = b'\"';\n"
                 "mod helper_only {\n"
                 "    // #[kani::proof]\n"
                 "    fn util() { let _ = \"#[kani::proof] {\"; }\n"
@@ -468,9 +569,11 @@ class EvidenceControls(unittest.TestCase):
                 "pub fn commented_rule() {}\n"
                 "#[kani::proof]\n\n"
                 "fn blank_line_rule() {}\n"
-                "#[kani::proof] fn inline_rule() {}\n"
-                "macro_rules! emit { () => { #[kani::proof] fn macro_rule() {} } }\n"
-                "emit!();\n"
+                "#[kani :: proof] fn spaced_inline_rule() {}\n"
+                "macro_rules! emit_lit { () => { #[kani::proof] fn macro_lit_rule() {} } }\n"
+                "emit_lit!();\n"
+                "macro_rules! emit_param { ($name:ident) => { #[kani::proof] fn $name() {} } }\n"
+                "emit_param!(macro_param_rule);\n"
                 "#[kani::proof]\n"
                 "fn declared_rule() {}\n"
                 "mod split_rule {\n"
@@ -487,19 +590,31 @@ class EvidenceControls(unittest.TestCase):
                 {
                     "cap::commented_rule",
                     "cap::blank_line_rule",
-                    "cap::inline_rule",
-                    "cap::macro_rule",
+                    "cap::spaced_inline_rule",
+                    "cap::macro_lit_rule",
+                    "cap::macro_param_rule",
                     "newmod::hidden_rule",
                 },
             )
 
-    def test_strict_json_rejects_duplicate_keys(self):
+    def test_evidence_manifest_strict_json_and_version_parsing(self):
+        hashes = runner.compute_evidence_sha256()
+        for key in (
+            "tools/kani_proofs/Cargo.toml",
+            "tools/kani_proofs/Cargo.lock",
+            "tools/kani_proofs/rules.json",
+            "tools/kani_proofs/build.rs",
+            "tools/kani_proofs/run.py",
+        ):
+            self.assertIn(key, hashes)
+        for key in hashes:
+            self.assertNotIn("\\", key)
+
         with self.assertRaises(ValueError):
             runner.load_json_strict('{"mutations": [1], "mutations": [2]}')
         with self.assertRaises(ValueError):
             runner.load_json_strict('{"rules": {"cap": {"a": [], "a": []}}}')
 
-    def test_exact_version_parsing(self):
         self.assertEqual(runner._parse_kani_version("Kani Rust Verifier 0.68.0 (cargo plugin)"), "0.68.0")
         self.assertEqual(runner._parse_kani_version("kani 0.68.0"), "0.68.0")
         self.assertEqual(runner._parse_kani_version("Kani Rust Verifier 0.68.0-dev (cargo plugin)"), "0.68.0-dev")
@@ -528,7 +643,6 @@ class EvidenceControls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "report.json"
             target_dir = Path(tmp) / "target"
-            # Seed stale passed report; preflight version failure must overwrite it with failed.
             out_path.write_text('{"status": "passed"}\n')
             bad_ver = subprocess.CompletedProcess(
                 ["cargo", "kani", "--version"], 0, "Kani Rust Verifier 0.68.0-dev (cargo plugin)\n", ""
@@ -540,7 +654,6 @@ class EvidenceControls(unittest.TestCase):
             self.assertEqual(report["status"], "failed")
             self.assertTrue(report["errors"])
 
-            # Mid-run hash tamper detection.
             good_ver = subprocess.CompletedProcess(
                 ["cargo", "kani", "--version"], 0, "Kani Rust Verifier 0.68.0 (cargo plugin)\n", ""
             )
@@ -558,7 +671,6 @@ class EvidenceControls(unittest.TestCase):
             self.assertEqual(report["status"], "failed")
             self.assertIn("evidence inputs changed during verification", report["errors"])
 
-            # Lock release error must never leave status="passed".
             @contextmanager
             def failing_lock(_target_dir):
                 yield

@@ -497,13 +497,38 @@ impl RuntimeTest for HeapOwnerWorkflowTest {
         match heap_workflow::run_regressions() {
             Ok(()) => TestResult::Pass,
             Err(err) => {
-                // Avoid a secondary infallible allocation panic under allocator exhaustion.
+                // Format into a bounded stack buffer first so formatting never
+                // triggers an infallible String reallocation under heap exhaustion.
+                struct StackBuf {
+                    bytes: [u8; 384],
+                    len: usize,
+                }
+                impl core::fmt::Write for StackBuf {
+                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                        let avail = self.bytes.len().saturating_sub(self.len);
+                        let mut take = s.len().min(avail);
+                        while take > 0 && !s.is_char_boundary(take) {
+                            take -= 1;
+                        }
+                        self.bytes[self.len..self.len + take]
+                            .copy_from_slice(&s.as_bytes()[..take]);
+                        self.len += take;
+                        Ok(())
+                    }
+                }
+                let mut buf = StackBuf {
+                    bytes: [0u8; 384],
+                    len: 0,
+                };
+                let _ = core::fmt::write(
+                    &mut buf,
+                    format_args!("heap_owner_workflow failed: {:?}", err),
+                );
                 let mut msg = String::new();
-                if msg.try_reserve(160).is_ok() {
-                    let _ = core::fmt::write(
-                        &mut msg,
-                        format_args!("heap_owner_workflow failed: {:?}", err),
-                    );
+                if msg.try_reserve_exact(buf.len).is_ok() {
+                    if let Ok(text) = core::str::from_utf8(&buf.bytes[..buf.len]) {
+                        msg.push_str(text);
+                    }
                 }
                 TestResult::Fail(msg)
             }

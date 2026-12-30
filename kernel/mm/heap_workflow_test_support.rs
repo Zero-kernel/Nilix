@@ -91,6 +91,8 @@ pub fn verify_resize_outcome(
     outcome: Result<(), HeapAdmissionError>,
     before_used: usize,
     after_used: usize,
+    before_rejected: u64,
+    after_rejected: u64,
     handle_bytes: usize,
     stats: &mut WorkflowStats,
 ) -> Result<usize, WorkflowError> {
@@ -103,14 +105,9 @@ pub fn verify_resize_outcome(
                     requested,
                 });
             }
-            Err(err) if !is_socket_payload_limit_error(err, true) => {
-                return Err(WorkflowError::UnexpectedRefusalKind {
-                    seed,
-                    op_index,
-                    err,
-                });
-            }
-            Err(_) => {
+            // Owned SocketPayload oversized resize checks owner budget first and
+            // must reject specifically with HeapAdmissionError::OwnerLimit.
+            Err(HeapAdmissionError::OwnerLimit) => {
                 if after_used != before_used {
                     return Err(WorkflowError::AccountingMismatch {
                         seed,
@@ -118,6 +115,15 @@ pub fn verify_resize_outcome(
                         phase: "refused_resize_owner",
                         expected: before_used,
                         observed: after_used,
+                    });
+                }
+                if after_rejected != before_rejected.saturating_add(1) {
+                    return Err(WorkflowError::AccountingMismatch {
+                        seed,
+                        op_index,
+                        phase: "refused_resize_rejected_counter",
+                        expected: before_rejected.saturating_add(1) as usize,
+                        observed: after_rejected as usize,
                     });
                 }
                 if handle_bytes != from {
@@ -131,6 +137,13 @@ pub fn verify_resize_outcome(
                 }
                 stats.resize_refusals += 1;
                 return Ok(from);
+            }
+            Err(err) => {
+                return Err(WorkflowError::UnexpectedRefusalKind {
+                    seed,
+                    op_index,
+                    err,
+                });
             }
         }
     }
@@ -291,17 +304,19 @@ pub fn heap_owner_sequence_with_seed(
                 if let Some(value) = pending.as_mut() {
                     // Exercise guaranteed refusal as well as bounded growth/shrink/equal.
                     let requested = if op[1] == 255 { usize::MAX } else { size };
-                    let before = owner.snapshot().used_bytes;
+                    let before = owner.snapshot();
                     let outcome = value.resize(requested);
-                    let after = owner.snapshot().used_bytes;
+                    let after = owner.snapshot();
                     reserved = verify_resize_outcome(
                         seed,
                         op_index,
                         reserved,
                         requested,
                         outcome,
-                        before,
-                        after,
+                        before.used_bytes,
+                        after.used_bytes,
+                        before.rejected,
+                        after.rejected,
                         value.bytes(),
                         &mut stats,
                     )?;

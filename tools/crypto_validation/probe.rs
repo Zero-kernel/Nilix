@@ -93,8 +93,8 @@ fn check_hmac(key: &[u8], data: &[u8]) -> ([u8; 32], bool) {
 
 fn check_hmac_batch(items: &[(Vec<u8>, Vec<u8>)]) -> (Vec<[u8; 32]>, usize) {
     assert!(
-        items.len() >= 2,
-        "hmac_batch requires at least two messages to exercise scratch reuse"
+        items.len() >= 12,
+        "hmac_batch requires at least twelve messages to exercise scratch reuse"
     );
     let prepared: Vec<_> = items
         .iter()

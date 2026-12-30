@@ -26,8 +26,10 @@ def _valid_stderr(
 
 class CryptoValidationTests(unittest.TestCase):
     def test_build_and_verify_contract_roundtrip(self):
-        _, expected, meta = cv.build_cases()
-        sha_n, sha_elig, hmac_n, batch_sessions, batch_n = cv.validate_corpus(meta)
+        stdin_lines, expected, meta = cv.build_cases()
+        sha_n, sha_elig, hmac_n, batch_sessions, batch_n = cv.validate_serialized_stream(
+            stdin_lines, meta
+        )
         self.assertEqual(sha_n, 486)
         self.assertEqual(sha_elig, 140)
         self.assertEqual(hmac_n, 623)
@@ -37,15 +39,15 @@ class CryptoValidationTests(unittest.TestCase):
             sha_n, sha_elig, sha_elig, hmac_n, hmac_n, batch_sessions, batch_n, batch_n
         )
         sha_ev, hmac_ev, timings = cv.parse_and_verify(
-            expected, meta, "\n".join(expected) + "\n", stderr
+            expected, meta, "\n".join(expected) + "\n", stderr, stdin_lines=stdin_lines
         )
         self.assertEqual(sha_ev["hardware_cases"], 140)
         self.assertEqual(hmac_ev["reused_scratch_batch_sessions"], 2)
         self.assertEqual(hmac_ev["reused_scratch_batch_cases"], batch_n)
         self.assertEqual(len(timings["0"]["samples_ns_per_digest"]), 9)
 
-    def test_empty_incomplete_singleton_or_missing_pair_corpus_rejected(self):
-        _, expected, meta = cv.build_cases()
+    def test_empty_incomplete_singleton_zero_chunk_or_diverged_stream_rejected(self):
+        stdin_lines, expected, meta = cv.build_cases()
         # Removing all HMAC cases must fail.
         with self.assertRaises(ValueError):
             cv.validate_corpus([m for m in meta if m["kind"] == "sha256"])
@@ -65,6 +67,18 @@ class CryptoValidationTests(unittest.TestCase):
                     if not (m["kind"] == "sha256" and m["chunk"] == 31 and m["size"] > 0)
                 ]
             )
+        # Zero chunk size must raise ValueError immediately (never hang).
+        with self.assertRaises(ValueError):
+            cv.streaming_hw_eligible(4645, 0)
+        bad_chunk_meta = [dict(m) for m in meta]
+        non_boundary_idx = next(
+            i for i, m in enumerate(bad_chunk_meta)
+            if m["kind"] == "sha256" and m["size"] not in cv.REQUIRED_SHA_BOUNDARIES
+        )
+        bad_chunk_meta[non_boundary_idx]["chunk"] = 0
+        with self.assertRaises(ValueError):
+            cv.validate_corpus(bad_chunk_meta)
+
         # Representing 24 batch cases as 24 singleton sessions must fail.
         singleton_meta = [dict(m) for m in meta]
         batch_id = 0
@@ -75,6 +89,25 @@ class CryptoValidationTests(unittest.TestCase):
                 batch_id += 1
         with self.assertRaises(ValueError):
             cv.validate_corpus(singleton_meta)
+
+        # Modifying serialized stream (changing chunk 31 -> 64 or splitting 12+12 -> 2+22)
+        # while keeping metadata and digests untouched must fail.
+        mutated_chunk_lines = [
+            ("64" + line[2:]) if line.startswith("31 ") else line for line in stdin_lines
+        ]
+        with self.assertRaises(ValueError):
+            cv.validate_serialized_stream(mutated_chunk_lines, meta)
+
+        batch_lines = [l for l in stdin_lines if l.startswith("hmac_batch ")]
+        all_batch_entries = []
+        for bl in batch_lines:
+            all_batch_entries.extend(bl.removeprefix("hmac_batch ").split(" | "))
+        skewed_lines = [l for l in stdin_lines if not l.startswith("hmac_batch ")] + [
+            "hmac_batch " + " | ".join(all_batch_entries[:2]),
+            "hmac_batch " + " | ".join(all_batch_entries[2:]),
+        ]
+        with self.assertRaises(ValueError):
+            cv.validate_serialized_stream(skewed_lines, meta)
 
         # Expected/meta cardinality mismatch must fail before zip().
         sha_n, sha_elig, hmac_n, batch_sessions, batch_n = cv.validate_corpus(meta)
@@ -105,44 +138,64 @@ class CryptoValidationTests(unittest.TestCase):
         )
 
         bad_stderrs = [
-            # Missing SHA256 evidence
             "\n".join(l for l in good_stderr.splitlines() if not l.startswith("SHA256 ")),
-            # Wrong/impossible SHA256 eligibility counts (100, 1, 487)
             _valid_stderr(sha_n, 100, 100, hmac_n, hmac_n, batch_sessions, batch_n, batch_n),
             _valid_stderr(sha_n, 1, 1, hmac_n, hmac_n, batch_sessions, batch_n, batch_n),
             _valid_stderr(sha_n, 487, 487, hmac_n, hmac_n, batch_sessions, batch_n, batch_n),
-            # SHA-256 hardware disagrees with HMAC hardware
             _valid_stderr(sha_n, 0, sha_elig, hmac_n, hmac_n, batch_sessions, batch_n, batch_n),
-            # Wrong batch session count
             _valid_stderr(sha_n, sha_elig, sha_elig, hmac_n, hmac_n, 1, batch_n, batch_n),
-            # Single vs batch HMAC hardware disagrees
             _valid_stderr(sha_n, sha_elig, sha_elig, hmac_n, hmac_n, batch_sessions, batch_n, 0),
-            # Duplicate benchmark size
             good_stderr + "BENCH 0 104 100,101,102,103,104,105,106,107,108\n",
-            # Wrong median for samples
             good_stderr.replace("BENCH 0 104 ", "BENCH 0 105 "),
-            # Unsorted samples
             good_stderr.replace(
                 "100,101,102,103,104,105,106,107,108", "108,101,102,103,104,105,106,107,100"
             ),
-            # Wrong sample count
             good_stderr.replace("100,101,102,103,104,105,106,107,108", "100,104,108"),
-            # Missing benchmark size
             "\n".join(l for l in good_stderr.splitlines() if not l.startswith("BENCH 16384 ")),
         ]
         for bad_stderr in bad_stderrs:
             with self.subTest(bad_stderr=bad_stderr[:80]), self.assertRaises(ValueError):
                 cv.parse_and_verify(expected, meta, stdout, bad_stderr)
 
-    def test_subprocess_failure_and_timeout_retain_both_streams_in_report(self):
+    def test_rustc_version_and_probe_failures_retain_both_streams_in_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "crypto.json"
-            err = subprocess.CalledProcessError(
+            # rustc -Vv failure must capture stderr_tail.
+            ver_err = subprocess.CalledProcessError(
+                1, ["rustc", "-Vv"], output="", stderr="error: rustup toolchain missing"
+            )
+            with patch.object(cv.subprocess, "run", side_effect=ver_err):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    cv.main(["--output", str(out)])
+            report = json.loads(out.read_text())
+            self.assertEqual(report["status"], "failed")
+            self.assertIn("toolchain missing", report["stderr_tail"])
+
+            # rustc -Vv timeout must capture both streams.
+            ver_to = subprocess.TimeoutExpired(
+                ["rustc", "-Vv"], 30, output=b"partial ver", stderr=b"rustc hung"
+            )
+            with patch.object(cv.subprocess, "run", side_effect=ver_to):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    cv.main(["--output", str(out)])
+            report = json.loads(out.read_text())
+            self.assertEqual(report["status"], "failed")
+            self.assertIn("partial ver", report["stdout_tail"])
+            self.assertIn("rustc hung", report["stderr_tail"])
+
+            # Probe CalledProcessError and TimeoutExpired retain both streams.
+            probe_err = subprocess.CalledProcessError(
                 101, ["probe"], output="partial stdout", stderr="thread 'main' panicked at probe.rs:88"
             )
-            with patch.object(cv.subprocess, "check_output", return_value="rustc mock"), patch.object(
-                cv.subprocess, "run", side_effect=err
-            ):
+            calls = [subprocess.CompletedProcess(["rustc", "-Vv"], 0, "rustc mock\n", ""), probe_err]
+
+            def seq_run(cmd, **_kwargs):
+                item = calls.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            with patch.object(cv.subprocess, "run", side_effect=seq_run):
                 with self.assertRaises(subprocess.CalledProcessError):
                     cv.main(["--output", str(out)])
             report = json.loads(out.read_text())
@@ -150,13 +203,18 @@ class CryptoValidationTests(unittest.TestCase):
             self.assertIn("panicked at probe.rs:88", report["stderr_tail"])
             self.assertIn("partial stdout", report["stdout_tail"])
 
-            # TimeoutExpired must preserve both partial stdout and stderr.
             timeout_err = subprocess.TimeoutExpired(
                 ["probe"], 120, output=b"partial digest output", stderr=b"stderr trace"
             )
-            with patch.object(cv.subprocess, "check_output", return_value="rustc mock"), patch.object(
-                cv.subprocess, "run", side_effect=timeout_err
-            ):
+            calls2 = [subprocess.CompletedProcess(["rustc", "-Vv"], 0, "rustc mock\n", ""), timeout_err]
+
+            def seq_run2(cmd, **_kwargs):
+                item = calls2.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            with patch.object(cv.subprocess, "run", side_effect=seq_run2):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     cv.main(["--output", str(out)])
             report = json.loads(out.read_text())
@@ -181,14 +239,14 @@ class CryptoValidationTests(unittest.TestCase):
 
         def fake_run(cmd, **_kwargs):
             if cmd[0] == "rustc":
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "rustc mock\n", "")
             return subprocess.CompletedProcess(cmd, 0, good_stdout, good_stderr)
 
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "crypto.json"
-            with patch.object(cv.subprocess, "check_output", return_value="rustc mock"), patch.object(
-                cv.subprocess, "run", side_effect=fake_run
-            ), patch.object(cv.tempfile, "TemporaryDirectory", side_effect=failing_tempdir):
+            with patch.object(cv.subprocess, "run", side_effect=fake_run), patch.object(
+                cv.tempfile, "TemporaryDirectory", side_effect=failing_tempdir
+            ):
                 with self.assertRaises(OSError):
                     cv.main(["--output", str(out)])
             report = json.loads(out.read_text())

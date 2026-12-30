@@ -139,6 +139,21 @@ EXPECTED_SEEDS = (
 
 
 MAX_KCOV_SLOTS = 4096 * 8  # 4 KiB KCOV bitmap = 32,768 distinct slot bits
+CANONICAL_UINT = r"(?:0|[1-9][0-9]*)"
+IDENTITY_RE = r"seq=[0-9a-f]{16} run=[0-9a-f]{32} program=[0-9a-f]{64}"
+
+
+def load_json_strict(text):
+    """Parse JSON while rejecting duplicate keys at every object level."""
+    def reject_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise RuntimeError(f"duplicate JSON key in receipt: {key!r}")
+            obj[key] = value
+        return obj
+
+    return json.loads(text, object_pairs_hook=reject_duplicates)
 
 
 def parse_adapter_markers(output):
@@ -155,7 +170,7 @@ def parse_adapter_markers(output):
             smoke_matches.append(match)
             continue
         parsed_match = re.fullmatch(
-            r"QEMU-FUZZ-(SEED|WORKFLOW|ZERO-SMOKE) PASS name=([A-Za-z0-9_]+) occupied=([0-9]+)",
+            rf"QEMU-FUZZ-(SEED|WORKFLOW|ZERO-SMOKE) PASS name=([A-Za-z0-9_]+) occupied=({CANONICAL_UINT})",
             line,
         )
         if not parsed_match:
@@ -193,7 +208,13 @@ def parse_adapter_markers(output):
 def check_guest_evidence(artifact_root, output, reference=None):
     reference = linux_reference() if reference is None else reference
     runs = sorted(artifact_root.glob("nilix-syz-v2-*"))
-    launched = re.findall(r"^NILIX_SYZ_QEMU_STARTED pid=([1-9][0-9]*) artifacts=(.+)$", output, re.M)
+    launch_lines = re.findall(r"^NILIX_SYZ_QEMU_STARTED\b.*$", output, re.M)
+    launched = []
+    for line in launch_lines:
+        match = re.fullmatch(r"NILIX_SYZ_QEMU_STARTED pid=([1-9][0-9]*) artifacts=(.+)", line)
+        if not match:
+            raise RuntimeError(f"malformed QEMU launch record: {line}")
+        launched.append(match.groups())
     if len(runs) != 4 or len(launched) != 4:
         raise RuntimeError("expected exactly four real QEMU launches and retained runs")
     if {Path(path).resolve() for _, path in launched} != {run.resolve() for run in runs}:
@@ -205,13 +226,17 @@ def check_guest_evidence(artifact_root, output, reference=None):
         run = Path(run_path)
         name, expected_kind = EXPECTED_SEEDS[index]
         serial = (run / "serial.log").read_text(errors="replace")
+        # Validate every reserved NILIX_SYZ_V2_* line so truncated markers cannot hide.
+        v2_lines = re.findall(r"^NILIX_SYZ_V2_\S*.*$", serial, re.M)
+        if len(v2_lines) != 2:
+            raise RuntimeError(f"unexpected or truncated NILIX_SYZ_V2_* records: {run}")
         begin_matches = list(re.finditer(
-            r"^NILIX_SYZ_V2_BEGIN (seq=\w+ run=\w+ program=\w+)\r?\n",
+            rf"^NILIX_SYZ_V2_BEGIN ({IDENTITY_RE})\r?\n",
             serial,
             re.M,
         ))
         pass_matches = list(re.finditer(
-            r"^NILIX_SYZ_V2_PASS (seq=\w+ run=\w+ program=\w+) slots=([0-9]+) tag=[0-9a-f]{64}\r?\n",
+            rf"^NILIX_SYZ_V2_PASS ({IDENTITY_RE}) slots=({CANONICAL_UINT}) tag=[0-9a-f]{{64}}\r?\n",
             serial,
             re.M,
         ))
@@ -234,12 +259,13 @@ def check_guest_evidence(artifact_root, output, reference=None):
             raise RuntimeError(f"missing, conflicting, or truncated PID 1 CI-EXIT teardown: {run}")
         if clean_ci_exits[0].start() < pass_matches[0].end():
             raise RuntimeError(f"PID 1 CI-EXIT teardown preceded PASS: {run}")
-        receipt = json.loads((run / "authenticated-returns.json").read_text())
+        receipt = load_json_strict((run / "authenticated-returns.json").read_text())
         if not isinstance(receipt, dict):
             raise RuntimeError(f"semantic receipt must be a JSON object: {run}")
-        for field in ("sequence", "run", "program"):
-            if not isinstance(receipt.get(field), str) or not receipt[field]:
-                raise RuntimeError(f"semantic receipt missing valid {field}: {run}")
+        for field, hex_len in (("sequence", 16), ("run", 32), ("program", 64)):
+            val = receipt.get(field)
+            if not isinstance(val, str) or not re.fullmatch(rf"[0-9a-f]{{{hex_len}}}", val):
+                raise RuntimeError(f"semantic receipt invalid {field}: {run}")
         identity = f"seq={receipt['sequence']} run={receipt['run']} program={receipt['program']}"
         if identity != begin_matches[0].group(1):
             raise RuntimeError(f"semantic receipt identity mismatch: {run}")
