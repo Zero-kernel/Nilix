@@ -261,16 +261,10 @@ const BOOT_METADATA_RESERVATIONS: usize = 3;
 // error. The static itself is kept in BOTH configs (init_heap_allocator_at and
 // the heap-stats path reference it), so only the global registration is gated.
 // The kernel build never enables `host_harness`, so its allocator is unchanged.
-//
-// R4: the global registration is the `InstrumentedKernelHeap` ZST shim
-// below (not `ALLOCATOR` directly) so every allocation updates the monotone
-// `HEAP_PEAK_USED_BYTES` high-water under the SAME lock it already takes.
 static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
-/// R4: monotone high-water of normal-arena USED bytes
-/// (`early_used + slab_live`), updated on every allocation. Normal arena only;
-/// excludes the emergency arena.
-static HEAP_PEAK_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Peak before the switch to the slab allocator.
+static EARLY_PEAK_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Live used bytes currently held inside the early boot `ALLOCATOR`
 /// (`PML4[511]/PDPT[510]`). Updated inside `ALLOCATOR`'s lock so post-boot
@@ -279,19 +273,28 @@ static EARLY_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg_attr(feature = "host_harness", allow(dead_code))]
 #[inline]
-fn with_early_allocator_lock<R>(f: impl FnOnce(&mut linked_list_allocator::Heap) -> R) -> R {
+fn with_heap_lock<R>(
+    lock: &LockedHeap,
+    f: impl FnOnce(&mut linked_list_allocator::Heap) -> R,
+) -> R {
     #[cfg(feature = "host_harness")]
     {
-        let mut heap = ALLOCATOR.lock();
+        let mut heap = lock.lock();
         f(&mut heap)
     }
     #[cfg(not(feature = "host_harness"))]
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
-            let mut heap = ALLOCATOR.lock();
+            let mut heap = lock.lock();
             f(&mut heap)
         })
     }
+}
+
+#[cfg_attr(feature = "host_harness", allow(dead_code))]
+#[inline]
+fn with_early_allocator_lock<R>(f: impl FnOnce(&mut linked_list_allocator::Heap) -> R) -> R {
+    with_heap_lock(&ALLOCATOR, f)
 }
 
 /// R4 + N3.1b (`HEAP-SCALE`): Global kernel heap dispatcher.
@@ -304,34 +307,79 @@ fn with_early_allocator_lock<R>(f: impl FnOnce(&mut linked_list_allocator::Heap)
 #[cfg_attr(feature = "host_harness", allow(dead_code))]
 struct InstrumentedKernelHeap;
 
+/// Post-activation slab allocation dispatcher shared with unit tests so
+/// regression tests exercise the exact production `GlobalAlloc::alloc` path.
+#[inline]
+fn alloc_from_active_slab<B: crate::slab::PageBackend>(
+    slab: &crate::slab::SlabHeap<B>,
+    layout: Layout,
+    early_used: &AtomicUsize,
+) -> *mut u8 {
+    match slab.alloc_with_early(layout, early_used) {
+        Some(ptr) => ptr.as_ptr(),
+        None => core::ptr::null_mut(),
+    }
+}
+
+/// Shared early-vs-slab kernel allocation dispatcher so hosted tests can
+/// deterministically exercise the activation re-check under `early_lock`.
+#[cfg_attr(feature = "host_harness", allow(dead_code))]
+#[inline]
+fn dispatch_kernel_alloc_with_hook<B: crate::slab::PageBackend>(
+    slab: &crate::slab::SlabHeap<B>,
+    layout: Layout,
+    early_used: &AtomicUsize,
+    early_peak: &AtomicUsize,
+    early_lock: &LockedHeap,
+    before_early_lock: impl FnOnce(),
+) -> *mut u8 {
+    if layout.size() == 0 {
+        return layout.align() as *mut u8;
+    }
+    if slab.is_active() {
+        return alloc_from_active_slab(slab, layout, early_used);
+    }
+    before_early_lock();
+    // Re-check `slab.is_active()` inside `early_lock` (which also serializes
+    // `activate_scaled_slab_heap`) so an in-flight early allocation cannot
+    // mutate `early_used` after slab activation.
+    let early_result = with_heap_lock(early_lock, |heap| {
+        if slab.is_active() {
+            return None;
+        }
+        Some(match heap.allocate_first_fit(layout) {
+            Ok(ptr) => {
+                let used = NORMAL_HEAP_SIZE_BYTES.saturating_sub(heap.free());
+                early_used.store(used, Ordering::Release);
+                early_peak.fetch_max(used, Ordering::Release);
+                ptr.as_ptr()
+            }
+            Err(_) => core::ptr::null_mut(),
+        })
+    });
+    match early_result {
+        Some(ptr) => ptr,
+        None => alloc_from_active_slab(slab, layout, early_used),
+    }
+}
+
+/// Combine the pre-slab early allocator peak and post-activation slab
+/// reservation peak into the monotone normal-arena high-water mark.
+#[inline]
+fn combine_heap_peak_used_bytes(early_peak: usize, slab_peak: usize) -> usize {
+    early_peak.max(slab_peak)
+}
+
 unsafe impl GlobalAlloc for InstrumentedKernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.size() == 0 {
-            return layout.align() as *mut u8;
-        }
-        if crate::slab::is_active() {
-            let early_used = EARLY_USED_BYTES.load(Ordering::Acquire);
-            match crate::slab::alloc(layout, early_used) {
-                Some(ptr) => {
-                    let used = early_used.saturating_add(crate::slab::live_bytes());
-                    if used > HEAP_PEAK_USED_BYTES.load(Ordering::Relaxed) {
-                        HEAP_PEAK_USED_BYTES.fetch_max(used, Ordering::Relaxed);
-                    }
-                    ptr.as_ptr()
-                }
-                None => core::ptr::null_mut(),
-            }
-        } else {
-            with_early_allocator_lock(|heap| match heap.allocate_first_fit(layout) {
-                Ok(ptr) => {
-                    let used = NORMAL_HEAP_SIZE_BYTES.saturating_sub(heap.free());
-                    EARLY_USED_BYTES.store(used, Ordering::Release);
-                    HEAP_PEAK_USED_BYTES.fetch_max(used, Ordering::Relaxed);
-                    ptr.as_ptr()
-                }
-                Err(_) => core::ptr::null_mut(),
-            })
-        }
+        dispatch_kernel_alloc_with_hook(
+            crate::slab::kernel_slab(),
+            layout,
+            &EARLY_USED_BYTES,
+            &EARLY_PEAK_USED_BYTES,
+            &ALLOCATOR,
+            || {},
+        )
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -906,7 +954,11 @@ fn activate_scaled_slab_heap(total_managed_bytes: u64) {
     let runtime_total = runtime_heap_size_bytes();
     let runtime_normal = runtime_normal_heap_size_bytes();
     let runtime_admitted = crate::heap_admission::runtime_admitted_heap_bytes();
-    crate::slab::activate(runtime_normal);
+    // Serialize activation against the early boot allocator lock so no
+    // in-flight early allocation can race past the slab handoff.
+    with_early_allocator_lock(|_heap| {
+        crate::slab::activate(runtime_normal);
+    });
     let pc_max_pages = crate::page_cache::configure_for_ram(total_managed_bytes, scale);
     crate::buddy_allocator::register_low_watermark_reclaim_hook(buddy_low_watermark_reclaim);
     let low_wm = crate::buddy_allocator::low_watermark_pages();
@@ -2640,7 +2692,12 @@ impl FrameAllocator {
 }
 
 /// Live used bytes across the normal kernel heap (early boot arena +
-/// buddy-backed slab and large-page allocations). Lock-free.
+/// buddy-backed slab and large-page allocations), net of unused per-CPU
+/// credits.
+///
+/// Lock-free multi-atomic scan: exact at quiescent checkpoints (as required by
+/// `check_coexistence`) and approximate during concurrent allocations,
+/// deallocations, and credit transfers.
 #[inline]
 pub fn heap_used_bytes() -> usize {
     EARLY_USED_BYTES
@@ -2650,6 +2707,9 @@ pub fn heap_used_bytes() -> usize {
 
 /// Remaining normal-arena heap headroom within the runtime
 /// RAM-scaled heap capacity (`runtime_normal_heap_size_bytes() - heap_used_bytes()`).
+///
+/// Inherits [`heap_used_bytes`]'s lock-free scan semantics (exact when
+/// quiescent, approximate during concurrent mutations).
 #[inline]
 pub fn heap_free_bytes() -> usize {
     runtime_normal_heap_size_bytes().saturating_sub(heap_used_bytes())
@@ -2683,13 +2743,27 @@ pub fn reclaim_slab_caches_budgeted(max_pages: usize) -> usize {
     crate::slab::reclaim_empty_slabs_budgeted(max_pages)
 }
 
-/// R4: monotone peak of normal-arena USED bytes since allocator init.
-/// Normal arena only; excludes the emergency arena. The first real peak evidence
-/// for the boot-path residual (R4) — the integration checkpoint logs it as the
-/// calibration source and asserts it under `BOOT_PEAK_USED_MAX_BYTES`.
+/// Conservative high-water mark for the normal arena, excluding emergency memory.
+///
+/// Before slab activation this tracks the early boot allocator peak. After slab
+/// activation it tracks the monotone maximum of the early peak and the slab
+/// committed-reservation high-water mark (including outstanding per-CPU
+/// credits, excluding uncommitted failed large allocations, and reclaiming idle
+/// per-CPU credits under the slow-path accounting lock before peak-raising
+/// large commits or high-utilization refills so the boot checkpoint stays tight
+/// under `BOOT_PEAK_USED_MAX_BYTES`).
+///
+/// At quiescent checkpoints (no concurrent early deallocation or slab
+/// mutations across the observation), `heap_peak_used_bytes() >= heap_used_bytes()`
+/// holds unconditionally. Use [`heap_used_bytes`] for current live usage net of
+/// unused credits (exact when quiescent, approximate during concurrent
+/// mutations).
 #[inline]
 pub fn heap_peak_used_bytes() -> usize {
-    HEAP_PEAK_USED_BYTES.load(Ordering::Relaxed)
+    combine_heap_peak_used_bytes(
+        EARLY_PEAK_USED_BYTES.load(Ordering::Acquire),
+        crate::slab::peak_reserved_bytes(),
+    )
 }
 
 /// Free bytes in the physically isolated emergency arena.
@@ -3262,5 +3336,199 @@ mod tests {
                 .any(|&(s, l)| s == initramfs_base && l == initramfs_size),
             "initramfs span must be explicitly reserved out of buddy pool"
         );
+    }
+
+    #[test]
+    fn active_slab_dispatch_skips_credit_scans_and_combines_early_peak() {
+        let _cpu0 = crate::slab::TestCpuGuard::new(0);
+        let heap = crate::slab::SlabHeap::new(crate::slab::HostPageBackend::new());
+        heap.activate(512 * 1024);
+
+        let early_peak = 64 * 1024usize;
+        let early_peak_atomic = AtomicUsize::new(early_peak);
+        let early_used = AtomicUsize::new(32 * 1024);
+        let early_lock = LockedHeap::empty();
+        let small = Layout::from_size_align(64, 64).unwrap();
+
+        // Warm up CPU 0's active slab and 16 KiB credit chunk via the EXACT
+        // outer `dispatch_kernel_alloc_with_hook` path used by
+        // `InstrumentedKernelHeap::alloc`, panicking if the early-lock branch
+        // were ever entered while `heap` is active.
+        let first = dispatch_kernel_alloc_with_hook(
+            &heap,
+            small,
+            &early_used,
+            &early_peak_atomic,
+            &early_lock,
+            || panic!("active slab must not enter early-lock path"),
+        );
+        assert!(!first.is_null());
+        let mut ptrs = alloc::vec![first];
+
+        // 62 local fast-path hits through `dispatch_kernel_alloc_with_hook`:
+        // must perform zero credit-bank scans, remote credit ops, drains, peak
+        // atomic ops, global reserves, backend calls, or global `KERNEL_SLAB` scans.
+        let (reads_before, remote_before, drains_before, peak_ops_before, global_before) =
+            heap.diagnostic_counters();
+        let global_scans_before = crate::slab::test_kernel_slab_live_scans();
+        let hits_before = heap.per_cpu_stats().alloc_hits;
+        let no_oom_before = heap.backend().no_oom_calls.load(Ordering::Relaxed);
+        let oom_before = heap.backend().oom_calls.load(Ordering::Relaxed);
+        let credit_before = heap.cpu_credit_bytes(0);
+        for _ in 0..62 {
+            let p = dispatch_kernel_alloc_with_hook(
+                &heap,
+                small,
+                &early_used,
+                &early_peak_atomic,
+                &early_lock,
+                || panic!("active slab must not enter early-lock path"),
+            );
+            assert!(!p.is_null());
+            ptrs.push(p);
+        }
+        let (reads_after, remote_after, drains_after, peak_ops_after, global_after) =
+            heap.diagnostic_counters();
+        assert_eq!(reads_after - reads_before, 0);
+        assert_eq!(remote_after - remote_before, 0);
+        assert_eq!(drains_after - drains_before, 0);
+        assert_eq!(peak_ops_after - peak_ops_before, 0);
+        assert_eq!(global_after - global_before, 0);
+        assert_eq!(
+            crate::slab::test_kernel_slab_live_scans() - global_scans_before,
+            0
+        );
+        assert_eq!(heap.per_cpu_stats().alloc_hits - hits_before, 62);
+        assert_eq!(
+            heap.backend().no_oom_calls.load(Ordering::Relaxed) - no_oom_before,
+            0
+        );
+        assert_eq!(
+            heap.backend().oom_calls.load(Ordering::Relaxed) - oom_before,
+            0
+        );
+        assert_eq!(credit_before - heap.cpu_credit_bytes(0), 62 * small.size());
+
+        // Positive control: explicit `crate::slab::live_bytes()` increments the
+        // thread-local `KERNEL_SLAB` scan observer.
+        let _ = crate::slab::live_bytes();
+        assert_eq!(
+            crate::slab::test_kernel_slab_live_scans() - global_scans_before,
+            1
+        );
+
+        // Early peak (64 KiB) exceeds slab peak (32 KiB early + 16 KiB refill = 48 KiB).
+        assert_eq!(heap.test_peek_peak_reserved_bytes(), 32 * 1024 + 16 * 1024);
+        assert_eq!(
+            combine_heap_peak_used_bytes(early_peak, heap.test_peek_peak_reserved_bytes()),
+            early_peak
+        );
+
+        // Slab peak overtakes early peak on a 64 KiB large allocation, including
+        // `early_used` (32 KiB) exactly once.
+        let large64k = Layout::from_size_align(64 * 1024, 4096).unwrap();
+        let p64 = dispatch_kernel_alloc_with_hook(
+            &heap,
+            large64k,
+            &early_used,
+            &early_peak_atomic,
+            &early_lock,
+            || panic!("active slab must not enter early-lock path"),
+        );
+        assert!(!p64.is_null());
+        let small_live = ptrs.len() * small.size();
+        let expected_slab_peak = 32 * 1024 + small_live + 64 * 1024;
+        assert_eq!(heap.test_peek_peak_reserved_bytes(), expected_slab_peak);
+        assert_eq!(
+            combine_heap_peak_used_bytes(early_peak, heap.test_peek_peak_reserved_bytes()),
+            expected_slab_peak
+        );
+
+        // Freeing early boot allocations reduces `early_used` without lowering peak,
+        // and subsequent slab reservations incorporate the new `early_used` once.
+        early_used.store(8 * 1024, Ordering::Release);
+        assert_eq!(
+            combine_heap_peak_used_bytes(early_peak, heap.test_peek_peak_reserved_bytes()),
+            expected_slab_peak
+        );
+        let large128k = Layout::from_size_align(128 * 1024, 4096).unwrap();
+        let p128 = dispatch_kernel_alloc_with_hook(
+            &heap,
+            large128k,
+            &early_used,
+            &early_peak_atomic,
+            &early_lock,
+            || panic!("active slab must not enter early-lock path"),
+        );
+        assert!(!p128.is_null());
+        let expected_high = 8 * 1024 + small_live + 64 * 1024 + 128 * 1024;
+        assert_eq!(heap.test_peek_peak_reserved_bytes(), expected_high);
+        assert_eq!(
+            combine_heap_peak_used_bytes(early_peak, heap.test_peek_peak_reserved_bytes()),
+            expected_high
+        );
+
+        // Releasing all slab allocations drops current live usage to zero while
+        // preserving the monotone high-water mark.
+        unsafe {
+            heap.dealloc(p128, large128k);
+            heap.dealloc(p64, large64k);
+            for p in ptrs {
+                heap.dealloc(p, small);
+            }
+        }
+        assert_eq!(heap.live_bytes(), 0);
+        assert_eq!(
+            combine_heap_peak_used_bytes(early_peak, heap.test_peek_peak_reserved_bytes()),
+            expected_high
+        );
+        heap.reclaim_empty_slabs();
+        assert_eq!(heap.backing_pages(), 0);
+    }
+
+    #[test]
+    fn early_alloc_rechecks_slab_activation_under_early_lock() {
+        let _cpu0 = crate::slab::TestCpuGuard::new(0);
+        let slab = crate::slab::SlabHeap::new(crate::slab::HostPageBackend::new());
+        assert!(!slab.is_active());
+
+        // Fixture-local early `LockedHeap` backed by an isolated buffer.
+        let mut backing = alloc::vec![0u8; 4096];
+        let early_lock = LockedHeap::empty();
+        unsafe {
+            early_lock.lock().init(backing.as_mut_ptr(), backing.len());
+        }
+        let early_free_before = early_lock.lock().free();
+        let early_used = AtomicUsize::new(128);
+        let early_peak = AtomicUsize::new(128);
+        let layout = Layout::from_size_align(64, 64).unwrap();
+
+        // Simulate `activate_scaled_slab_heap` activating `slab` between the
+        // outer `slab.is_active() == false` check and acquiring `early_lock`.
+        let ptr = dispatch_kernel_alloc_with_hook(
+            &slab,
+            layout,
+            &early_used,
+            &early_peak,
+            &early_lock,
+            || {
+                with_heap_lock(&early_lock, |_heap| {
+                    slab.activate(256 * 1024);
+                });
+            },
+        );
+        assert!(!ptr.is_null());
+        assert_eq!(slab.live_bytes(), 64);
+        assert_eq!(slab.test_peek_peak_reserved_bytes(), 128 + 16 * 1024);
+        assert_eq!(early_used.load(Ordering::Acquire), 128);
+        assert_eq!(early_peak.load(Ordering::Acquire), 128);
+        assert_eq!(early_lock.lock().free(), early_free_before);
+
+        unsafe {
+            slab.dealloc(ptr, layout);
+        }
+        assert_eq!(slab.live_bytes(), 0);
+        slab.reclaim_empty_slabs();
+        assert_eq!(slab.backing_pages(), 0);
     }
 }
