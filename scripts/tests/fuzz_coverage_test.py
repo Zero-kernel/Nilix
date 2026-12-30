@@ -206,6 +206,27 @@ class FuzzCoverageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_contract(temp_root, swapped_regs)
 
+            # Replacing production-parser or guest-e2e targets with model-only implementations
+            # (such as BuddyAllocatorHarness) or empty callbacks must be rejected.
+            buddy_src = (temp_root / "fuzz/fuzz_targets/fuzz_buddy_allocator.rs").read_text()
+            empty_cb = "#![no_main]\nuse libfuzzer_sys::fuzz_target;\nfuzz_target!(|_data: &[u8]| {});\n"
+            for prod_target in (
+                "fuzz_elf_loader.rs",
+                "fuzz_memory_ops.rs",
+                "fuzz_network_packet.rs",
+                "fuzz_vfs_path.rs",
+                "fuzz_syscall_qemu.rs",
+            ):
+                tf = temp_root / "fuzz/fuzz_targets" / prod_target
+                orig_tf = tf.read_text()
+                try:
+                    for mode, replacement_src in (("buddy_model", buddy_src), ("empty_cb", empty_cb)):
+                        tf.write_text(replacement_src)
+                        with self.subTest(prod_target=prod_target, mode=mode), self.assertRaises(ValueError):
+                            validate_contract(temp_root, self.contract)
+                finally:
+                    tf.write_text(orig_tf)
+
             # Swapping Cargo [[bin]] paths between production and model-only targets must be rejected.
             target_file.write_text(original)
             cargo_toml = temp_root / "fuzz/Cargo.toml"

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic evidence fixtures; these tests do not execute a guest."""
+import hashlib
+import hmac
 import json
 import os
 import shutil
@@ -16,7 +18,13 @@ from unittest.mock import patch
 from scripts.gates.qemu.qemu_fuzz_smoke import (
     EXPECTED_PROGRAMS,
     KCOV_BITMAP_SIZE,
+    PROGRAM_DIGEST_END,
+    PROGRAM_DIGEST_OFFSET,
+    PROGRAM_DOMAIN,
+    PROGRAM_HEADER_SIZE,
+    PROGRAM_MAGIC,
     PROTOCOL_VERSION,
+    RESULT_DOMAIN,
     RESULT_HEADER_SIZE,
     RESULT_MAGIC,
     RESULT_TAG_SIZE,
@@ -29,7 +37,22 @@ from scripts.gates.qemu.qemu_fuzz_smoke import (
 )
 
 
-def _build_result_bin(seq_hex, run_hex, prog_hex, returns, slots, tag_hex):
+def _build_program_bin(seq_hex, run_hex, syscall_count, auth_key):
+    buf = bytearray(PROGRAM_HEADER_SIZE)
+    buf[:8] = PROGRAM_MAGIC
+    struct.pack_into("<HH", buf, 8, PROTOCOL_VERSION, PROGRAM_HEADER_SIZE)
+    struct.pack_into("<5I", buf, 12, PROGRAM_HEADER_SIZE, 0, syscall_count, KCOV_BITMAP_SIZE, 0)
+    struct.pack_into("<Q", buf, 32, int(seq_hex, 16))
+    buf[40:56] = bytes.fromhex(run_hex)
+    buf[56:88] = auth_key
+    digest = hashlib.sha256(
+        PROGRAM_DOMAIN + bytes(buf[:PROGRAM_DIGEST_OFFSET]) + (b"\x00" * 32) + bytes(buf[PROGRAM_DIGEST_END:])
+    ).digest()
+    buf[PROGRAM_DIGEST_OFFSET:PROGRAM_DIGEST_END] = digest
+    return bytes(buf), digest.hex()
+
+
+def _build_result_bin(seq_hex, run_hex, prog_hex, returns, slots, auth_key=None, tag_hex=None):
     syscall_count = len(returns)
     returns_offset = RESULT_HEADER_SIZE
     bitmap_offset = returns_offset + syscall_count * 8
@@ -65,8 +88,14 @@ def _build_result_bin(seq_hex, run_hex, prog_hex, returns, slots, tag_hex):
         buf[pos] = (1 << bits) - 1
         rem -= bits
         pos += 1
-    buf[tag_offset:total_len] = bytes.fromhex(tag_hex)
-    return bytes(buf)
+    if tag_hex is None:
+        assert auth_key is not None
+        tag_bytes = hmac.new(auth_key, RESULT_DOMAIN + bytes(buf[:tag_offset]), hashlib.sha256).digest()
+        tag_hex = tag_bytes.hex()
+    else:
+        tag_bytes = bytes.fromhex(tag_hex)
+    buf[tag_offset:total_len] = tag_bytes
+    return bytes(buf), tag_hex
 
 
 class GuestEvidenceTests(unittest.TestCase):
@@ -75,14 +104,21 @@ class GuestEvidenceTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.output = ""
+        self.auth_keys = {}
+        self.prog_ids = {}
         for index, (name, slots) in enumerate((("getpid", 1), ("uname", 1), ("getcwd_recovery", 0), ("sched_yield", 0))):
             run = self.root / f"nilix-syz-v2-{index}"
             run.mkdir()
             run_id = f"{'a' * 31}{index:x}"
-            prog_id = f"{'b' * 63}{index:x}"
-            identity = f"seq={index:016x} run={run_id} program={prog_id}"
+            auth_key = bytes([0x10 + index]) * 32
+            self.auth_keys[index] = auth_key
             returns = [42, 42] if index == 0 else ([-34, 2, -34, 2] if index == 2 else [0])
-            tag_hex = "c" * 64
+            prog_bytes, prog_id = _build_program_bin(f"{index:016x}", run_id, len(returns), auth_key)
+            self.prog_ids[index] = prog_id
+            result_bytes, tag_hex = _build_result_bin(
+                f"{index:016x}", run_id, prog_id, returns, slots, auth_key=auth_key
+            )
+            identity = f"seq={index:016x} run={run_id} program={prog_id}"
             (run / "serial.log").write_text(
                 f"NILIX_SYZ_V2_BEGIN {identity}\n"
                 f"NILIX_SYZ_V2_PASS {identity} slots={slots} tag={tag_hex}\n"
@@ -92,9 +128,8 @@ class GuestEvidenceTests(unittest.TestCase):
                 "sequence": f"{index:016x}", "run": run_id, "program": prog_id,
                 "returns": returns,
             }))
-            (run / "syz-result.host.bin").write_bytes(
-                _build_result_bin(f"{index:016x}", run_id, prog_id, returns, slots, tag_hex)
-            )
+            (run / "syz-program.host.bin").write_bytes(prog_bytes)
+            (run / "syz-result.host.bin").write_bytes(result_bytes)
             (run / "program.json").write_text(json.dumps(EXPECTED_PROGRAMS[name]))
             (run / "syz-disk.img").write_bytes(b"synthetic disk fixture")
             disk_hash = sha256(run / "syz-disk.img")
@@ -108,7 +143,7 @@ class GuestEvidenceTests(unittest.TestCase):
                 self.output += f"QEMU-FUZZ-ZERO-SMOKE PASS name={name} occupied=0\n"
         self.output += "QEMU-FUZZ-SMOKE PASS seeds=4\n"
 
-    def _rewrite_run_evidence(self, index, *, seq_hex=None, run_id=None, prog_id=None, returns=None, slots=None, tag_hex="c" * 64):
+    def _rewrite_run_evidence(self, index, *, seq_hex=None, run_id=None, prog_id=None, returns=None, slots=None, tag_hex=None):
         run = self.root / f"nilix-syz-v2-{index}"
         defaults = (
             ("getpid", 1, [42, 42]),
@@ -119,9 +154,23 @@ class GuestEvidenceTests(unittest.TestCase):
         _, default_slots, default_returns = defaults[index]
         seq_hex = f"{index:016x}" if seq_hex is None else seq_hex
         run_id = f"{'a' * 31}{index:x}" if run_id is None else run_id
-        prog_id = f"{'b' * 63}{index:x}" if prog_id is None else prog_id
         returns = default_returns if returns is None else returns
         slots = default_slots if slots is None else slots
+        auth_key = self.auth_keys[index]
+        valid_returns = isinstance(returns, list) and all(type(v) is int for v in returns)
+        if prog_id is None and valid_returns:
+            prog_bytes, prog_id = _build_program_bin(seq_hex, run_id, len(returns), auth_key)
+            (run / "syz-program.host.bin").write_bytes(prog_bytes)
+        elif prog_id is None:
+            prog_id = self.prog_ids[index]
+        if valid_returns:
+            res_bytes, computed_tag = _build_result_bin(
+                seq_hex, run_id, prog_id, returns, slots, auth_key=auth_key, tag_hex=tag_hex
+            )
+            (run / "syz-result.host.bin").write_bytes(res_bytes)
+            tag_hex = computed_tag
+        elif tag_hex is None:
+            tag_hex = "c" * 64
         identity = f"seq={seq_hex} run={run_id} program={prog_id}"
         (run / "serial.log").write_text(
             f"NILIX_SYZ_V2_BEGIN {identity}\n"
@@ -131,10 +180,6 @@ class GuestEvidenceTests(unittest.TestCase):
         (run / "authenticated-returns.json").write_text(
             json.dumps({"sequence": seq_hex, "run": run_id, "program": prog_id, "returns": returns})
         )
-        if isinstance(returns, list) and all(type(v) is int for v in returns):
-            (run / "syz-result.host.bin").write_bytes(
-                _build_result_bin(seq_hex, run_id, prog_id, returns, slots, tag_hex)
-            )
 
     def test_coverage_success_does_not_hide_wrong_syscall_results(self):
         # Keep serial, receipt, and binary internally consistent so semantic checks are genuinely tested.
@@ -170,23 +215,23 @@ class GuestEvidenceTests(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(RuntimeError):
                 check_guest_evidence(self.root, output)
 
-        # Positive nonzero workflow coverage passes when adapter, serial, and binary result match.
+        # Positive nonzero workflow coverage passes when adapter, serial, and authenticated result match.
         path = self.root / "nilix-syz-v2-2/serial.log"
         bin_path = self.root / "nilix-syz-v2-2/syz-result.host.bin"
         original = path.read_text()
         orig_bin = bin_path.read_bytes()
         try:
-            path.write_text(original.replace("slots=0", "slots=3"))
-            bin_path.write_bytes(
-                _build_result_bin(
-                    f"{2:016x}",
-                    f"{'a' * 31}2",
-                    f"{'b' * 63}2",
-                    [-34, 2, -34, 2],
-                    3,
-                    "c" * 64,
-                )
+            res_bytes, new_tag = _build_result_bin(
+                f"{2:016x}",
+                f"{'a' * 31}2",
+                self.prog_ids[2],
+                [-34, 2, -34, 2],
+                3,
+                auth_key=self.auth_keys[2],
             )
+            old_tag = orig_bin[-RESULT_TAG_SIZE:].hex()
+            path.write_text(original.replace("slots=0", "slots=3").replace(f"tag={old_tag}", f"tag={new_tag}"))
+            bin_path.write_bytes(res_bytes)
             positive_out = self.output.replace(marker, marker.replace("occupied=0", "occupied=3"))
             check_guest_evidence(self.root, positive_out)
         finally:
@@ -203,11 +248,10 @@ class GuestEvidenceTests(unittest.TestCase):
             receipt = json.loads(orig_receipt)
             receipt["run"] = "d" * 32
             (run / "authenticated-returns.json").write_text(json.dumps(receipt))
-            (run / "syz-result.host.bin").write_bytes(
-                _build_result_bin(
-                    receipt["sequence"], "d" * 32, receipt["program"], receipt["returns"], 1, "c" * 64
-                )
+            res_bytes, _ = _build_result_bin(
+                receipt["sequence"], "d" * 32, receipt["program"], receipt["returns"], 1, auth_key=self.auth_keys[0]
             )
+            (run / "syz-result.host.bin").write_bytes(res_bytes)
             with self.assertRaisesRegex(RuntimeError, "semantic receipt identity mismatch"):
                 check_guest_evidence(self.root, self.output)
         finally:
@@ -226,26 +270,41 @@ class GuestEvidenceTests(unittest.TestCase):
             r1_receipt = json.loads(orig_r1_receipt)
             old_prog = r1_receipt["program"]
             r1_receipt["program"] = r0_receipt["program"]
-            (run1 / "serial.log").write_text(
-                orig_r1_serial.replace(f"program={old_prog}", f"program={r0_receipt['program']}")
+            res_bytes, new_tag = _build_result_bin(
+                r1_receipt["sequence"],
+                r1_receipt["run"],
+                r1_receipt["program"],
+                r1_receipt["returns"],
+                1,
+                auth_key=self.auth_keys[1],
             )
-            (run1 / "authenticated-returns.json").write_text(json.dumps(r1_receipt))
-            (run1 / "syz-result.host.bin").write_bytes(
-                _build_result_bin(
-                    r1_receipt["sequence"],
-                    r1_receipt["run"],
-                    r1_receipt["program"],
-                    r1_receipt["returns"],
-                    1,
-                    "c" * 64,
+            old_tag = orig_r1_bin[-RESULT_TAG_SIZE:].hex()
+            (run1 / "serial.log").write_text(
+                orig_r1_serial.replace(f"program={old_prog}", f"program={r0_receipt['program']}").replace(
+                    f"tag={old_tag}", f"tag={new_tag}"
                 )
             )
+            (run1 / "authenticated-returns.json").write_text(json.dumps(r1_receipt))
+            (run1 / "syz-result.host.bin").write_bytes(res_bytes)
             with self.assertRaisesRegex(RuntimeError, "duplicate program digest across runs"):
                 check_guest_evidence(self.root, self.output)
         finally:
             (run1 / "serial.log").write_text(orig_r1_serial)
             (run1 / "authenticated-returns.json").write_text(orig_r1_receipt)
             (run1 / "syz-result.host.bin").write_bytes(orig_r1_bin)
+
+        # Popcount-preserving single-bit corruption in the KCOV bitmap must fail HMAC verification.
+        orig_r0_bin = (run0 / "syz-result.host.bin").read_bytes()
+        try:
+            corrupted = bytearray(orig_r0_bin)
+            bitmap_offset = RESULT_HEADER_SIZE + 2 * 8
+            self.assertEqual(corrupted[bitmap_offset], 0x01)
+            corrupted[bitmap_offset] = 0x02  # same popcount=1, different slot bit!
+            (run0 / "syz-result.host.bin").write_bytes(bytes(corrupted))
+            with self.assertRaisesRegex(RuntimeError, "authentication tag mismatch"):
+                check_guest_evidence(self.root, self.output)
+        finally:
+            (run0 / "syz-result.host.bin").write_bytes(orig_r0_bin)
 
     def test_complete_fixture(self):
         check_guest_evidence(self.root, self.output)
@@ -293,14 +352,23 @@ class GuestEvidenceTests(unittest.TestCase):
     def test_run_adapter_enforces_outer_timeout_and_kills_surviving_descendants(self):
         log_path = self.root / "timeout.log"
         pid_file = self.root / "child.pid"
+        pid_tmp = self.root / "child.pid.tmp"
         # Leader exits cleanly on SIGTERM while child ignores SIGTERM; process-group
         # escalation must still kill the surviving descendant before returning.
+        desc_script = (
+            "import os, signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"open({str(pid_tmp)!r}, 'w').write(str(os.getpid()))\n"
+            f"os.replace({str(pid_tmp)!r}, {str(pid_file)!r})\n"
+            "time.sleep(30)\n"
+        )
         script = (
             "import os, signal, subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', "
-            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
-            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
             "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+            f"subprocess.Popen([sys.executable, '-c', {desc_script!r}])\n"
+            "deadline = time.monotonic() + 5.0\n"
+            f"while not os.path.exists({str(pid_file)!r}) and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
             "time.sleep(30)\n"
         )
         with self.assertRaises(RuntimeError):
@@ -326,32 +394,37 @@ class GuestEvidenceTests(unittest.TestCase):
         for mode, gate_timeout, send_twice, leader_exits_ok, sig_on_inspect in (
             ("single_sigterm", 30, False, False, False),
             ("repeated_sigterm_during_cleanup", 30, True, False, False),
-            ("sigterm_during_timeout_cleanup", 0.25, False, False, False),
+            ("sigterm_during_timeout_cleanup", 0.6, False, False, False),
             ("sigterm_during_finally_inspection", 30, False, True, True),
             ("sigterm_during_successful_leader_cleanup", 30, False, True, False),
         ):
             with self.subTest(mode=mode):
                 child_pid_file = self.root / f"{mode}-child.pid"
+                child_pid_tmp = self.root / f"{mode}-child.pid.tmp"
                 cleanup_marker = self.root / f"{mode}-cleanup-entered"
                 inspect_marker = self.root / f"{mode}-inspect-sigterm-sent"
                 if leader_exits_ok:
                     desc_code = (
                         "import os, signal, time\n"
                         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                        f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                        f"open({str(child_pid_tmp)!r}, 'w').write(str(os.getpid()))\n"
+                        f"os.replace({str(child_pid_tmp)!r}, {str(child_pid_file)!r})\n"
                         "time.sleep(30)\n"
                     )
                     child_code = (
-                        "import subprocess, sys, time\n"
+                        "import os, subprocess, sys, time\n"
                         f"subprocess.Popen([sys.executable, '-c', {desc_code!r}])\n"
-                        "time.sleep(0.2)\n"
+                        "deadline = time.monotonic() + 5.0\n"
+                        f"while not os.path.exists({str(child_pid_file)!r}) and time.monotonic() < deadline:\n"
+                        "    time.sleep(0.01)\n"
                         "sys.exit(0)\n"
                     )
                 else:
                     child_code = (
                         "import os, signal, time\n"
                         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                        f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                        f"open({str(child_pid_tmp)!r}, 'w').write(str(os.getpid()))\n"
+                        f"os.replace({str(child_pid_tmp)!r}, {str(child_pid_file)!r})\n"
                         "time.sleep(30)\n"
                     )
                 gate_script = (

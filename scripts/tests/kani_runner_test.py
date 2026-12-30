@@ -1028,6 +1028,7 @@ class EvidenceControls(unittest.TestCase):
                 "const QUOTE: char = '\"';\n"
                 "const BQUOTE: u8 = b'\"';\n"
                 "const _: &str = stringify!(#[kani::proof] fn ignored_top_stringify() {});\n"
+                "fn helper_with_stringify() { let _ = stringify!(#[kani::proof] fn ignored_fn_stringify() {}); }\n"
                 "fn helper_fn(_x: u32) {}\n"
                 "mod helper_only {\n"
                 "    // #[kani::proof]\n"
@@ -1215,6 +1216,47 @@ class EvidenceControls(unittest.TestCase):
                     "cap::local_mod_cfg_shadow",
                     "cap::stringify_inert_shadow",
                 },
+            ),
+            (
+                "use_alias_impersonates_stringify_and_matches",
+                "const BPF_LDX: u8 = 1;\n"
+                "macro_rules! emit_hidden { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "pub(crate) use emit_hidden as stringify;\n"
+                "stringify!(hidden_via_stringify_alias);\n"
+                "macro_rules! prove_accesses { ($c:ident) => { #[kani::proof] fn case_m() { let _ = $c; } }; }\n"
+                "pub(crate) use prove_accesses;\n"
+                "mod alias_matches_mod {\n"
+                "    use super::BPF_LDX;\n"
+                "    use super::prove_accesses as matches;\n"
+                "    matches!(BPF_LDX);\n"
+                "}\n",
+                {
+                    "cap::<unsupported_macro_invocation:stringify>",
+                    "cap::alias_matches_mod",
+                },
+            ),
+            (
+                "mixed_recognized_and_unclassified_transcriber_proofs",
+                "macro_rules! pair_spaced { ($a:ident, $b:ident) => { #[kani::proof] fn $a() {} #[kani::proof] fn $ b() {} }; }\n"
+                "pair_spaced!(first_a, second_b);\n"
+                "macro_rules! pair_raw { ($a:ident) => { #[kani::proof] fn $a() {} #[kani::proof] fn r#extra_raw() {} }; }\n"
+                "pair_raw!(first_raw);\n",
+                {
+                    "cap::<unsupported_macro_invocation:pair_spaced>",
+                    "cap::<unsupported_macro_invocation:pair_raw>",
+                },
+            ),
+            (
+                "unicode_macro_identifier",
+                "macro_rules! émit { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "émit!(hidden_unicode);\n",
+                {"cap::<unsupported_macro_invocation:émit>"},
+            ),
+            (
+                "cfg_attr_kani_proof",
+                "#[cfg_attr(kani, kani::proof)]\n"
+                "fn conditional_proof() {}\n",
+                {"cap::<unsupported_proof_location>"},
             ),
         )
         for case_name, source_text, expected_drift in fail_closed_cases:

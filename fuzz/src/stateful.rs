@@ -575,6 +575,9 @@ mod tests {
             });
             assert_eq!(leaf.task_count(), 0);
             assert_eq!(sibling.task_count(), 4);
+            assert_eq!(leaf.get_stats().pids_current, 0);
+            assert_eq!(sibling.get_stats().pids_current, 4);
+            assert_eq!(parent.get_stats().pids_current, 4);
             assert_eq!(root.get_stats().pids_current, pids_before + 4);
             for task in 100000..100004 {
                 assert!(!leaf.has_task(task));
@@ -586,6 +589,9 @@ mod tests {
             });
             assert_eq!(leaf.task_count(), 4);
             assert_eq!(sibling.task_count(), 0);
+            assert_eq!(leaf.get_stats().pids_current, 4);
+            assert_eq!(sibling.get_stats().pids_current, 0);
+            assert_eq!(parent.get_stats().pids_current, 4);
             assert_eq!(root.get_stats().pids_current, pids_before + 4);
             for task in 100000..100004 {
                 assert!(leaf.has_task(task));
@@ -594,12 +600,18 @@ mod tests {
         }
         assert_eq!(leaf.task_count(), 4);
         assert_eq!(sibling.task_count(), 0);
+        assert_eq!(leaf.get_stats().pids_current, 4);
+        assert_eq!(sibling.get_stats().pids_current, 0);
+        assert_eq!(parent.get_stats().pids_current, 4);
         assert_eq!(root.get_stats().pids_current, pids_before + 4);
         for task in 100000..100004 {
             assert!(leaf.has_task(task));
             assert!(!sibling.has_task(task));
             leaf.detach_task(task).unwrap();
         }
+        assert_eq!(leaf.get_stats().pids_current, 0);
+        assert_eq!(sibling.get_stats().pids_current, 0);
+        assert_eq!(parent.get_stats().pids_current, 0);
         assert_eq!(root.get_stats().pids_current, pids_before);
         cgroup::delete_cgroup(leaf.id()).unwrap();
         cgroup::delete_cgroup(sibling.id()).unwrap();

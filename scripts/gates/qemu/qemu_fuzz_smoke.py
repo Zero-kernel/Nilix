@@ -5,6 +5,7 @@ import argparse
 import ctypes
 import errno
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -170,11 +171,17 @@ EXPECTED_PROGRAMS = {
 
 MAX_KCOV_SLOTS = 4096 * 8  # 4 KiB KCOV bitmap = 32,768 distinct slot bits
 MAX_ADAPTER_TIMEOUT = 86400  # 24 hours practical upper bound
+PROGRAM_MAGIC = b"NLSYZPG\x00"
 RESULT_MAGIC = b"NLSYZRS\x00"
 PROTOCOL_VERSION = 2
+PROGRAM_HEADER_SIZE = 128
 RESULT_HEADER_SIZE = 128
 KCOV_BITMAP_SIZE = 4096
 RESULT_TAG_SIZE = 32
+PROGRAM_DIGEST_OFFSET = 88
+PROGRAM_DIGEST_END = 120
+PROGRAM_DOMAIN = b"NILIX-SYZ-PROGRAM-V2"
+RESULT_DOMAIN = b"NILIX-SYZ-RESULT-V2"
 CANONICAL_UINT = r"(?:0|[1-9][0-9]*)"
 IDENTITY_RE = r"seq=[0-9a-f]{16} run=[0-9a-f]{32} program=[0-9a-f]{64}"
 
@@ -275,7 +282,43 @@ def parse_adapter_stream(output):
     return launched, adapter_occupancy
 
 
-def _validate_result_binary(path, receipt, values, serial_slots, serial_tag_hex):
+def _validate_program_binary(path, receipt, syscall_count):
+    """Validate retained V2 program binary, verify its SHA-256 digest, and return its 32-byte auth key."""
+    if not path.is_file():
+        raise RuntimeError(f"missing retained program binary artifact: {path.parent}")
+    raw = path.read_bytes()
+    if len(raw) < PROGRAM_HEADER_SIZE:
+        raise RuntimeError(f"program binary shorter than V2 header: {path}")
+    if raw[:8] != PROGRAM_MAGIC:
+        raise RuntimeError(f"invalid program binary magic: {path}")
+    version, header_len = struct.unpack_from("<HH", raw, 8)
+    total_len, flags, bin_syscalls, kcov_len, reserved0 = struct.unpack_from("<5I", raw, 12)
+    if (
+        version != PROTOCOL_VERSION
+        or header_len != PROGRAM_HEADER_SIZE
+        or total_len != len(raw)
+        or flags != 0
+        or reserved0 != 0
+        or raw[120:128] != b"\x00" * 8
+        or bin_syscalls != syscall_count
+        or kcov_len != KCOV_BITMAP_SIZE
+    ):
+        raise RuntimeError(f"non-canonical program binary header: {path}")
+    bin_seq = struct.unpack_from("<Q", raw, 32)[0]
+    expected_digest = hashlib.sha256(
+        PROGRAM_DOMAIN + raw[:PROGRAM_DIGEST_OFFSET] + (b"\x00" * 32) + raw[PROGRAM_DIGEST_END:]
+    ).digest()
+    if (
+        bin_seq != int(receipt["sequence"], 16)
+        or raw[40:56] != bytes.fromhex(receipt["run"])
+        or raw[PROGRAM_DIGEST_OFFSET:PROGRAM_DIGEST_END] != expected_digest
+        or not hmac.compare_digest(expected_digest, bytes.fromhex(receipt["program"]))
+    ):
+        raise RuntimeError(f"program binary identity or digest mismatch: {path}")
+    return raw[56:88]
+
+
+def _validate_result_binary(path, receipt, values, serial_slots, serial_tag_hex, auth_key):
     if not path.is_file():
         raise RuntimeError(f"missing authenticated result artifact: {path.parent}")
     raw = path.read_bytes()
@@ -321,13 +364,15 @@ def _validate_result_binary(path, receipt, values, serial_slots, serial_tag_hex)
     ):
         raise RuntimeError(f"non-canonical result binary header: {path}")
     bin_seq = struct.unpack_from("<Q", raw, 56)[0]
+    expected_tag = hmac.new(auth_key, RESULT_DOMAIN + raw[:tag_offset], hashlib.sha256).digest()
     if (
         bin_seq != int(receipt["sequence"], 16)
         or raw[64:80] != bytes.fromhex(receipt["run"])
         or raw[80:112] != bytes.fromhex(receipt["program"])
-        or raw[tag_offset:expected_total] != bytes.fromhex(serial_tag_hex)
+        or not hmac.compare_digest(raw[tag_offset:expected_total], bytes.fromhex(serial_tag_hex))
+        or not hmac.compare_digest(raw[tag_offset:expected_total], expected_tag)
     ):
-        raise RuntimeError(f"result binary identity or tag mismatch: {path}")
+        raise RuntimeError(f"result binary identity or authentication tag mismatch: {path}")
     bin_returns = list(struct.unpack_from(f"<{syscall_count}q", raw, returns_offset))
     if bin_returns != values:
         raise RuntimeError(f"result binary returns disagree with semantic receipt: {path}")
@@ -449,12 +494,18 @@ def check_guest_evidence(artifact_root, output, reference=None):
             raise RuntimeError(
                 f"retained syscall program mismatch for {name}: {run}"
             )
+        auth_key = _validate_program_binary(
+            run / "syz-program.host.bin",
+            receipt,
+            len(values),
+        )
         _validate_result_binary(
             run / "syz-result.host.bin",
             receipt,
             values,
             serial_slots,
             pass_matches[0].group(3),
+            auth_key,
         )
         disk_evidence = (run / "extraction-disk.sha256").read_text()
         hashes = re.fullmatch(r"before=([0-9a-f]{64})\nafter=([0-9a-f]{64})\n", disk_evidence)

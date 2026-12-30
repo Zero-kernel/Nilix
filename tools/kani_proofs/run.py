@@ -919,6 +919,8 @@ def _scan_braced_body(source, open_brace_end):
 
 
 KANI_PROOF_ATTR_RE = r"#\s*\[\s*kani\s*::\s*proof\s*\]"
+ANY_KANI_PROOF_TOKEN_RE = r"\bkani\s*::\s*proof\b"
+RUST_IDENT_RE = r"(?:r#)?[^\W\d]\w*"
 
 
 def _split_top_level_commas(text):
@@ -1021,23 +1023,46 @@ def _is_kani_cover_call(text, pos, callee):
     return bool(re.search(r"\bkani$", before_sep))
 
 
-def _macro_invocations_in_transcriber(transcriber, defined_macro_names=()):
+def _collect_bound_names(text):
+    """Collect every macro name introduced via `macro_rules!` or `use` imports/aliases."""
+    bound = set()
+    for m in re.finditer(rf"\bmacro_rules\s*!\s*({RUST_IDENT_RE})\s*[(\[{{]", text):
+        bound.add(m.group(1).removeprefix("r#"))
+    for m in re.finditer(r"\buse\b([^;]+);", text):
+        clause = m.group(1)
+        for alias in re.finditer(rf"\bas\s+({RUST_IDENT_RE})\b", clause):
+            bound.add(alias.group(1).removeprefix("r#"))
+        for seg in re.finditer(rf"::\s*({RUST_IDENT_RE})\s*(?:[,}}]|$)", clause):
+            bound.add(seg.group(1).removeprefix("r#"))
+        stripped = clause.strip()
+        if re.fullmatch(RUST_IDENT_RE, stripped):
+            bound.add(stripped.removeprefix("r#"))
+    return bound
+
+
+def _macro_invocations_in_transcriber(transcriber, bound_names=()):
     """Return list of (callee, arg_text, is_qualified) for non-builtin macro invocations."""
-    defined = set(defined_macro_names)
+    defined = set(bound_names)
     calls = []
-    for inv in re.finditer(r"\b([A-Za-z_]\w*)\s*!\s*([(\[{])", transcriber):
+    for inv in re.finditer(rf"(?<![\w#])({RUST_IDENT_RE})\s*!\s*([(\[{{])", transcriber):
         callee = inv.group(1)
+        bare = callee.removeprefix("r#")
         is_qual = _is_qualified_macro_call(transcriber, inv.start())
         if _is_kani_cover_call(transcriber, inv.start(), callee):
             continue
-        if not is_qual and callee in SAFE_EXPR_MACROS and callee not in defined:
+        if (
+            not is_qual
+            and not callee.startswith("r#")
+            and bare in SAFE_EXPR_MACROS
+            and bare not in defined
+        ):
             continue
         arg_text, _ = _scan_delimited(transcriber, inv.end() - 1)
         calls.append((callee, arg_text if arg_text is not None else "", is_qual))
     return calls
 
 
-def _classify_proof_macro(macro_name, body, defined_macro_names=()):
+def _classify_proof_macro(macro_name, body, bound_names=()):
     """Classify a supported proof-generating macro_rules! body; fail closed on all others."""
     arms = _parse_macro_arms(body)
     if not arms:
@@ -1053,6 +1078,7 @@ def _classify_proof_macro(macro_name, body, defined_macro_names=()):
     top_literal_fns = []
     top_param_vars = []
     has_other_mod_proof = False
+    has_unclassified_proof = False
     other_macro_calls = []
     self_macro_calls = []
     for matcher, transcriber in arms:
@@ -1066,20 +1092,23 @@ def _classify_proof_macro(macro_name, body, defined_macro_names=()):
                 "ambiguous": True,
             }
         mod_spans = []
-        for mod_m in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\$?\w+)\s*\{", transcriber):
+        for mod_m in re.finditer(
+            rf"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\$?{RUST_IDENT_RE})\s*\{{",
+            transcriber,
+        ):
             mod_body, end_pos = _scan_delimited(transcriber, mod_m.end() - 1)
             if mod_body is None:
                 continue
             mod_spans.append((mod_m.start(), end_pos))
-            if re.search(KANI_PROOF_ATTR_RE, mod_body):
+            if re.search(ANY_KANI_PROOF_TOKEN_RE, mod_body):
                 mod_name = mod_m.group(1)
-                if mod_name.startswith("$"):
+                if mod_name.startswith("$") and re.fullmatch(r"\$[A-Za-z_]\w*", mod_name):
                     proof_mod_vars.append(mod_name[1:])
                 else:
                     has_other_mod_proof = True
 
         for callee, arg_text, is_qual in _macro_invocations_in_transcriber(
-            transcriber, defined_macro_names
+            transcriber, bound_names
         ):
             if callee == macro_name and not is_qual:
                 self_macro_calls.append((matcher, arg_text))
@@ -1089,23 +1118,35 @@ def _classify_proof_macro(macro_name, body, defined_macro_names=()):
         def _in_mod(pos):
             return any(s <= pos < e for s, e in mod_spans)
 
+        matched_attr_spans = []
         for fn_m in re.finditer(
-            rf"{KANI_PROOF_ATTR_RE}(?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
-            transcriber,
-        ):
-            if not _in_mod(fn_m.start()) and not fn_m.group(1).startswith("$"):
-                top_literal_fns.append(fn_m.group(1))
-        for fn_m in re.finditer(
-            rf"{KANI_PROOF_ATTR_RE}(?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+\$(\w+)\s*\(",
+            rf"({KANI_PROOF_ATTR_RE})(?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+([A-Za-z_]\w*)\s*\(",
             transcriber,
         ):
             if not _in_mod(fn_m.start()):
-                top_param_vars.append(fn_m.group(1))
+                top_literal_fns.append(fn_m.group(2))
+                matched_attr_spans.append(fn_m.span(1))
+        for fn_m in re.finditer(
+            rf"({KANI_PROOF_ATTR_RE})(?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+\$([A-Za-z_]\w*)\s*\(",
+            transcriber,
+        ):
+            if not _in_mod(fn_m.start()):
+                top_param_vars.append(fn_m.group(2))
+                matched_attr_spans.append(fn_m.span(1))
+
+        # Every `kani::proof` token outside recognized proof modules must be accounted for 1-to-1.
+        for tok in re.finditer(ANY_KANI_PROOF_TOKEN_RE, transcriber):
+            if _in_mod(tok.start()):
+                continue
+            if not any(s <= tok.start() < e for s, e in matched_attr_spans):
+                has_unclassified_proof = True
 
     # Reject mixed module-proof + top-level-proof, literal-named proof modules,
+    # unclassified proof attributes (e.g. `fn $ b()`, `fn r#extra()`, `cfg_attr`),
     # or any transcriber calling another non-builtin macro fail-closed.
     if (
         has_other_mod_proof
+        or has_unclassified_proof
         or other_macro_calls
         or (proof_mod_vars and (top_literal_fns or top_param_vars))
     ):
@@ -1243,31 +1284,28 @@ def _has_preceding_cfg_attr(cleaned, pos):
     return False
 
 
-def _module_contains_proof(body, all_defined_macros):
+def _module_contains_proof(body, all_bound_names):
     """Determine conservatively whether a `mod` body generates any proof.
 
-    Skips inert `stringify!(...)` argument token trees and uninvoked `macro_rules!`
-    definitions. Returns True on any direct `#[kani::proof]` or any macro invocation
-    that is not an unqualified built-in expression macro or `kani::cover!`.
+    Skips inert `stringify!(...)` argument token trees (unless `stringify` is
+    bound via `macro_rules!` or `use`) and uninvoked `macro_rules!` definitions.
+    Returns True on any `kani::proof` token (including `#[cfg_attr(..., kani::proof)]`)
+    or any macro invocation that is not an unqualified built-in expression macro
+    or `kani::cover!`.
     """
-    defined = set(all_defined_macros)
-    for m in re.finditer(r"\bmacro_rules\s*!\s*(\w+)\s*[(\[{]", body):
-        defined.add(m.group(1))
+    defined = set(all_bound_names) | _collect_bound_names(body)
 
-    proof_re = re.compile(KANI_PROOF_ATTR_RE)
-    macro_def_re = re.compile(r"macro_rules\s*!\s*(\w+)\s*([(\[{])")
-    macro_inv_re = re.compile(r"([A-Za-z_]\w*)\s*!\s*([(\[{])")
+    proof_tok_re = re.compile(ANY_KANI_PROOF_TOKEN_RE)
+    macro_def_re = re.compile(rf"macro_rules\s*!\s*({RUST_IDENT_RE})\s*([(\[{{])")
+    macro_inv_re = re.compile(rf"({RUST_IDENT_RE})\s*!\s*([(\[{{])")
     pos = 0
     n = len(body)
     while pos < n:
         ch = body[pos]
-        if ch == "#":
-            if proof_re.match(body, pos):
-                return True
-            pos += 1
-            continue
         if ch.isalpha() or ch == "_":
-            if pos == 0 or not (body[pos - 1].isalnum() or body[pos - 1] == "_"):
+            if pos == 0 or not (body[pos - 1].isalnum() or body[pos - 1] in "_#"):
+                if proof_tok_re.match(body, pos):
+                    return True
                 m_def = macro_def_re.match(body, pos)
                 if m_def:
                     m_body, end_pos = _scan_delimited(body, m_def.end() - 1)
@@ -1278,9 +1316,15 @@ def _module_contains_proof(body, all_defined_macros):
                 m_inv = macro_inv_re.match(body, pos)
                 if m_inv:
                     callee = m_inv.group(1)
+                    bare = callee.removeprefix("r#")
                     is_qual = _is_qualified_macro_call(body, pos)
                     # `stringify!` never expands its argument tokens; skip its balanced tree.
-                    if not is_qual and callee == "stringify" and callee not in defined:
+                    if (
+                        not is_qual
+                        and not callee.startswith("r#")
+                        and bare == "stringify"
+                        and bare not in defined
+                    ):
                         inner, end_pos = _scan_delimited(body, m_inv.end() - 1)
                         if inner is None:
                             return True
@@ -1289,10 +1333,15 @@ def _module_contains_proof(body, all_defined_macros):
                     if _is_kani_cover_call(body, pos, callee):
                         pos = m_inv.end() - 1
                         continue
-                    if not is_qual and callee in SAFE_EXPR_MACROS and callee not in defined:
+                    if (
+                        not is_qual
+                        and not callee.startswith("r#")
+                        and bare in SAFE_EXPR_MACROS
+                        and bare not in defined
+                    ):
                         pos = m_inv.end() - 1
                         continue
-                    # Fail closed on every non-builtin, qualified, or locally defined macro call.
+                    # Fail closed on every non-builtin, qualified, or bound/aliased macro call.
                     return True
             while pos < n and (body[pos].isalnum() or body[pos] == "_"):
                 pos += 1
@@ -1305,10 +1354,11 @@ def _extract_proof_rules(source):
     """Extract proof functions and proof-bearing submodules from a proofs.rs file.
 
     Restricts depth-0 macro discovery to single-definition, unconditional,
-    unqualified local proof macros whose expansion shape is statically verified.
-    Every other depth-0 macro invocation (including item-forwarding wrappers,
-    redefined or #[cfg]-gated macros, macro-to-macro forwarders, qualified calls,
-    and imported aliases) fails closed with `<unsupported_macro_invocation:NAME>`.
+    unqualified local ASCII proof macros whose expansion shape is statically
+    verified. Every other depth-0 macro invocation (including item-forwarding
+    wrappers, redefined or #[cfg]-gated macros, macro-to-macro forwarders,
+    qualified calls, imported aliases, and Unicode/raw-ident macros) fails
+    closed with `<unsupported_macro_invocation:NAME>`.
     """
     cleaned = _strip_rust_comments_and_strings(source)
     depths = _delimiter_depths(cleaned)
@@ -1316,17 +1366,15 @@ def _extract_proof_rules(source):
     def _in_span(pos, spans):
         return any(s <= pos < e for s, e in spans)
 
-    # Record every macro name defined anywhere in the file so local definitions
-    # can never hijack built-in expression macro checks (`assert!`, `stringify!`, ...).
-    all_defined_macros = set()
-    for match in re.finditer(r"\bmacro_rules\s*!\s*(\w+)\s*[(\[{]", cleaned):
-        all_defined_macros.add(match.group(1))
+    # Record every macro/imported name bound anywhere in the file so local definitions
+    # or `use ... as ...` aliases can never impersonate built-in macros (`stringify!`, `matches!`, ...).
+    all_bound_names = _collect_bound_names(cleaned)
 
     # Collect depth-0 `macro_rules!` definitions (ignoring anything inside {}, (), [],
     # or nested inside another `macro_rules!` body).
     macro_spans = []
     raw_top_macros = []
-    for match in re.finditer(r"\bmacro_rules\s*!\s*(\w+)\s*([(\[{])", cleaned):
+    for match in re.finditer(rf"(?<![\w#])macro_rules\s*!\s*({RUST_IDENT_RE})\s*([(\[{{])", cleaned):
         if _in_span(match.start(), macro_spans):
             continue
         body, end_pos = _scan_delimited(cleaned, match.end() - 1)
@@ -1341,14 +1389,15 @@ def _extract_proof_rules(source):
     for _, name, _ in raw_top_macros:
         top_def_counts[name] = top_def_counts.get(name, 0) + 1
 
-    # Only a single unconditional depth-0 proof macro definition per name is supported.
+    # Only a single unconditional depth-0 ASCII proof macro definition per name is supported.
     top_macro_defs = {}
     for start, name, body in raw_top_macros:
         has_cfg = _has_preceding_cfg_attr(cleaned, start)
         redefined = top_def_counts[name] > 1
-        direct_proof = bool(re.search(KANI_PROOF_ATTR_RE, body))
-        if direct_proof and not has_cfg and not redefined:
-            info = _classify_proof_macro(name, body, all_defined_macros)
+        ascii_ident = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name))
+        direct_proof = bool(re.search(ANY_KANI_PROOF_TOKEN_RE, body))
+        if direct_proof and ascii_ident and not has_cfg and not redefined:
+            info = _classify_proof_macro(name, body, all_bound_names)
         else:
             info = {
                 "literal": [],
@@ -1368,7 +1417,7 @@ def _extract_proof_rules(source):
     ):
         plain.add("<unsupported_macro_invocation:macro_use>")
 
-    for match in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{", cleaned):
+    for match in re.finditer(rf"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+({RUST_IDENT_RE})\s*\{{", cleaned):
         if depths[match.start()] != 0 or _in_span(match.start(), macro_spans):
             continue
         name = match.group(1)
@@ -1376,28 +1425,27 @@ def _extract_proof_rules(source):
         if body_inner is None:
             continue
         mod_spans.append((match.start(), end_pos))
-        if _module_contains_proof(body_inner, all_defined_macros):
+        if _module_contains_proof(body_inner, all_bound_names):
             split.add(name)
 
-    # Track inert depth-0 `stringify!(...)` spans so stringified tokens cannot trigger
-    # stray `#[kani::proof]` alerts.
+    # Track inert `stringify!(...)` spans at ANY depth (outside macro defs and mods)
+    # whenever `stringify` is neither qualified nor shadowed/aliased in the file.
     stringify_spans = []
-    for match in re.finditer(r"\bstringify\s*!\s*([(\[{])", cleaned):
-        if (
-            depths[match.start()] != 0
-            or _in_span(match.start(), macro_spans)
-            or _in_span(match.start(), mod_spans)
-            or _is_qualified_macro_call(cleaned, match.start())
-            or "stringify" in all_defined_macros
-        ):
-            continue
-        inner, end_pos = _scan_delimited(cleaned, match.end() - 1)
-        if inner is not None:
-            stringify_spans.append((match.start(), end_pos))
+    if "stringify" not in all_bound_names:
+        for match in re.finditer(r"(?<![\w#])stringify\s*!\s*([(\[{])", cleaned):
+            if (
+                _in_span(match.start(), macro_spans)
+                or _in_span(match.start(), mod_spans)
+                or _is_qualified_macro_call(cleaned, match.start())
+            ):
+                continue
+            inner, end_pos = _scan_delimited(cleaned, match.end() - 1)
+            if inner is not None:
+                stringify_spans.append((match.start(), end_pos))
 
-    direct_fn_starts = set()
+    direct_fn_attr_spans = []
     for match in re.finditer(
-        rf"{KANI_PROOF_ATTR_RE}(?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)\s*\(",
+        rf"({KANI_PROOF_ATTR_RE})(?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?fn\s+({RUST_IDENT_RE})\s*\(",
         cleaned,
     ):
         if (
@@ -1406,21 +1454,22 @@ def _extract_proof_rules(source):
             and not _in_span(match.start(), mod_spans)
             and not _in_span(match.start(), stringify_spans)
         ):
-            plain.add(match.group(1))
-            direct_fn_starts.add(match.start())
+            plain.add(match.group(2))
+            direct_fn_attr_spans.append(match.span(1))
 
-    # Reject any `#[kani::proof]` outside supported top-level fns, mods, macro defs, or stringify!.
-    for match in re.finditer(KANI_PROOF_ATTR_RE, cleaned):
+    # Reject any `kani::proof` token (including `#[cfg_attr(..., kani::proof)]` or nested proofs)
+    # outside matched top-level proof fns, mods, macro defs, or genuinely inert `stringify!`.
+    for match in re.finditer(ANY_KANI_PROOF_TOKEN_RE, cleaned):
         if (
-            match.start() not in direct_fn_starts
+            not any(s <= match.start() < e for s, e in direct_fn_attr_spans)
             and not _in_span(match.start(), macro_spans)
             and not _in_span(match.start(), mod_spans)
             and not _in_span(match.start(), stringify_spans)
         ):
             plain.add("<unsupported_proof_location>")
 
-    # Every depth-0 macro invocation must match a single unambiguous preceding local proof macro.
-    for match in re.finditer(r"\b([A-Za-z_]\w*)\s*!\s*([(\[{])", cleaned):
+    # Every depth-0 macro invocation must match a single unambiguous preceding local ASCII proof macro.
+    for match in re.finditer(rf"(?<![\w#])({RUST_IDENT_RE})\s*!\s*([(\[{{])", cleaned):
         if (
             depths[match.start()] != 0
             or _in_span(match.start(), macro_spans)
@@ -1444,7 +1493,7 @@ def _extract_proof_rules(source):
             plain.add(f"<unsupported_macro_invocation:{macro}>")
             continue
         if info["generates_mod"]:
-            mod_match = re.match(r"\s*([A-Za-z_]\w*)\b", arg_text)
+            mod_match = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\b", arg_text)
             if mod_match:
                 split.add(mod_match.group(1))
             else:
@@ -1458,7 +1507,7 @@ def _extract_proof_rules(source):
                 continue
             for idx in info["param_indices"]:
                 candidate = call_args[idx]
-                if re.fullmatch(r"[A-Za-z_]\w*", candidate):
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", candidate):
                     plain.add(candidate)
                 else:
                     plain.add(f"<unsupported_macro_invocation:{macro}>")

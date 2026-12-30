@@ -368,6 +368,71 @@ MANDATORY_PRODUCTION_ORACLES = {
     "fuzz_syscall": {"real:syscall_address"},
 }
 
+MANDATORY_PARSER_CALLS = {
+    "fuzz_elf_loader": (
+        "kernel_core::validate_elf_image",
+    ),
+    "fuzz_memory_ops": (
+        "nilix_fuzz::properties::check_physical_range",
+    ),
+    "fuzz_network_packet": (
+        "net::parse_ethernet",
+        "net::parse_arp",
+        "net::parse_ipv4",
+        "net::parse_tcp_header",
+        "net::parse_udp_header",
+        "net::parse_icmp",
+    ),
+    "fuzz_vfs_path": (
+        "nilix_fuzz::properties::check_path",
+    ),
+}
+
+MANDATORY_GUEST_CALLS = {
+    "fuzz_syscall_qemu": (
+        "configured_executor",
+        "parse_fuzzer_input",
+        "executor.execute",
+    ),
+}
+
+FORBIDDEN_MODEL_TOKENS = ("MockKernelContext", "BuddyAllocatorHarness", "PageTableHarness")
+
+
+def _extract_unconditional_fuzz_target_body(code_text, target_name):
+    """Ensure a target contains exactly one unconditional `fuzz_target!(|...| { ... });`."""
+    if re.search(r"\bmod\s+(?:stateful|properties|qemu_executor|kernel_core|net)\b", code_text):
+        raise ValueError(f"local production module shadow not allowed in {target_name}")
+    matches = list(re.finditer(r"\bfuzz_target\s*!\s*\(\s*\|[^|]+\|\s*\{", code_text))
+    if len(matches) != 1:
+        raise ValueError(
+            f"{target_name} must contain exactly one fuzz_target! callback, found {len(matches)}"
+        )
+    match = matches[0]
+    prefix = code_text[:match.start()].rstrip()
+    if re.search(r"#\s*\[\s*(?:cfg|cfg_attr)\b[^\]]*\]\s*$", prefix):
+        raise ValueError(f"conditional #[cfg] on fuzz_target! not allowed in {target_name}")
+    end_brace = _scan_balanced(code_text, match.end() - 1)
+    if end_brace is None:
+        raise ValueError(f"unbalanced braces in fuzz_target! block of {target_name}")
+    return code_text[match.end():end_brace - 1]
+
+
+def _validate_required_calls_in_body(body, target_name, required_calls):
+    """Verify every required production call appears outside inert/dead constructs."""
+    if re.search(r"\bstringify\s*!", body) or re.search(r"#\s*\[\s*(?:cfg|cfg_attr)\b", body):
+        raise ValueError(f"cfg/stringify not allowed inside fuzz_target! body of {target_name}")
+    if re.search(r"\bif\s+false\b", body):
+        raise ValueError(f"dead `if false` branch not allowed in {target_name}")
+    for call in required_calls:
+        pattern = r"\b" + r"\s*::\s*".join(
+            re.escape(part) for part in call.split("::")
+        ).replace(r"\.", r"\s*\.\s*") + r"\s*\("
+        if not re.search(pattern, body):
+            raise ValueError(
+                f"target {target_name} missing required production call {call!r}"
+            )
+
 MANDATORY_TARGET_REGRESSIONS = {
     "fuzz_cgroup_ops": {"stateful::tests::cgroup_state_machine"},
     "fuzz_futex_ops": {"stateful::tests::futex_arithmetic_differential"},
@@ -426,7 +491,10 @@ def validate_contract(root, contract):
         if entry["level"] not in {"production-component", "production-parser", "guest-e2e", "model-only"}:
             raise ValueError("unknown coverage level")
         code_text = strip_rust_comments_and_strings(source.read_text())
-        if entry["campaign"] and (entry["level"] == "model-only" or "MockKernelContext" in code_text):
+        if entry["campaign"] and (
+            entry["level"] == "model-only"
+            or any(token in code_text for token in FORBIDDEN_MODEL_TOKENS)
+        ):
             raise ValueError("model-only target must not count as a production campaign")
         if entry["level"] == "production-component":
             raw_oracles = entry["oracle"]
@@ -450,7 +518,27 @@ def validate_contract(root, contract):
                 if oracle not in direct_calls:
                     raise ValueError("component target is disconnected from its regression oracle")
             declared_component_oracles[name] = set(oracles)
+        elif entry["level"] == "production-parser":
+            if name not in MANDATORY_PARSER_CALLS:
+                raise ValueError(f"unregistered production-parser target: {name}")
+            body = _extract_unconditional_fuzz_target_body(code_text, name)
+            _validate_required_calls_in_body(body, name, MANDATORY_PARSER_CALLS[name])
+        elif entry["level"] == "guest-e2e":
+            if name not in MANDATORY_GUEST_CALLS:
+                raise ValueError(f"unregistered guest-e2e target: {name}")
+            if not re.search(r"\buse\s+nilix_fuzz\s*::\s*qemu_executor\b", code_text):
+                raise ValueError(f"guest-e2e target {name} must import nilix_fuzz::qemu_executor")
+            body = _extract_unconditional_fuzz_target_body(code_text, name)
+            _validate_required_calls_in_body(body, name, MANDATORY_GUEST_CALLS[name])
         required.update(entry["regressions"])
+    for target_name in MANDATORY_PARSER_CALLS:
+        entry = targets.get(target_name)
+        if not entry or not entry.get("campaign") or entry.get("level") != "production-parser":
+            raise ValueError(f"mandatory production-parser contract drifted for {target_name}")
+    for target_name in MANDATORY_GUEST_CALLS:
+        entry = targets.get(target_name)
+        if not entry or not entry.get("campaign") or entry.get("level") != "guest-e2e":
+            raise ValueError(f"mandatory guest-e2e contract drifted for {target_name}")
     for target_name, mandatory_oracles in MANDATORY_PRODUCTION_ORACLES.items():
         entry = targets.get(target_name)
         if (
