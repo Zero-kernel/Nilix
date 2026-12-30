@@ -1275,6 +1275,9 @@ pub(super) fn sys_packet_setsockopt(
         (PKT_IPPROTO_IP, IPT_SO_SET_REPLACE | IPT_SO_SET_ADD_COUNTERS) => {
             Err(SyscallError::ENOPROTOOPT)
         }
+        (PKT_SOL_SOCKET, SO_BROADCAST) => {
+            set_broadcast_opt(read_i32_opt(), |enabled| sock.set_broadcast(enabled))
+        }
         (PKT_SOL_SOCKET, PKT_SO_RCVBUF) => {
             let val = read_i32_opt()?;
             sock.set_rcvbuf((val.max(0) as u32).saturating_mul(2));
@@ -1303,6 +1306,15 @@ where
     F: FnMut(&[u8]) -> SyscallResult,
 {
     match (level, optname) {
+        (PKT_SOL_SOCKET, SO_BROADCAST) => {
+            // Linux returns as many bytes of the integer as the caller requested.
+            let bytes = i32::from(sock.broadcast()).to_ne_bytes();
+            let len = user_len.min(bytes.len());
+            if len != 0 && optval_is_null {
+                return Err(SyscallError::EFAULT);
+            }
+            write_exact(&bytes[..len])
+        }
         (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) => {
             if optval_is_null {
                 return Err(SyscallError::EFAULT);
@@ -1390,8 +1402,10 @@ pub(super) fn sys_packet_getsockopt(
         provided_len as usize,
         optval.is_null(),
         |data| {
-            validate_user_ptr_mut(optval, data.len())?;
-            copy_to_user(optval, data)?;
+            if !data.is_empty() {
+                validate_user_ptr_mut(optval, data.len())?;
+                copy_to_user(optval, data)?;
+            }
             copy_to_user(optlen as *mut u8, &(data.len() as u32).to_ne_bytes())?;
             Ok(0)
         },
