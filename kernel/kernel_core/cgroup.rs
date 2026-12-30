@@ -17412,6 +17412,12 @@ impl CgroupNode {
         self.parent.as_ref().and_then(|w| w.upgrade())
     }
 
+    /// Copy one direct child ID in the same sorted order as `children()`.
+    /// The position refers to the live set at the time of this call.
+    pub fn child_id_at(&self, index: usize) -> Option<CgroupId> {
+        self.children.lock().get_index(index).copied()
+    }
+
     /// Returns the IDs of direct children.
     pub fn children(&self) -> Result<AdmittedVec<CgroupId>, CgroupError> {
         let mut target = self.children.lock().len();

@@ -34,14 +34,19 @@ use kernel_core::cgroup::{
 };
 use kernel_core::process::ProcessState;
 use kernel_core::{process, FileDescriptor};
-use mm::{arc_charge_bytes, try_reserve_heap, AdmittedString, AdmittedVec, HeapCharge, HeapClass};
+use mm::{
+    arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedString, AdmittedVec, HeapCharge,
+    HeapClass,
+};
 use spin::Mutex;
 
-/// Maximum tracked named cgroup directory mappings (`parent_id -> (child_id, name)`).
+/// Maximum tracked named cgroup directory mappings.
 const MAX_CGROUP_NAMES: usize = 4096;
 
-static CGROUP_NAMES: Mutex<AdmittedVec<(CgroupId, CgroupId, AdmittedString)>> =
-    Mutex::new(AdmittedVec::new(HeapClass::Cgroup));
+// Child IDs are globally unique. Index the existing names by ID so readdir
+// and procfs can resolve one alias without scanning unrelated cgroups.
+static CGROUP_NAMES: Mutex<AdmittedMap<CgroupId, (CgroupId, AdmittedString)>> =
+    Mutex::new(AdmittedMap::new(HeapClass::Cgroup));
 
 fn online_cpu_mask() -> u64 {
     let raw = kernel_core::online_cpu_mask();
@@ -148,52 +153,44 @@ fn register_cgroup_name(
     owned.try_push_str(name).map_err(|_| FsError::NoMem)?;
     let mut map = CGROUP_NAMES.lock();
     // Prune stale entries whose cgroup no longer exists.
-    let mut i = 0;
-    while i < map.len() {
-        let cid = map.as_slice()[i].1;
-        if cgroup::lookup_cgroup(cid).is_none() {
-            map.remove(i);
-        } else {
-            i += 1;
-        }
-    }
+    map.retain(|cid, _| cgroup::lookup_cgroup(*cid).is_some());
     if map.len() >= MAX_CGROUP_NAMES {
         return Err(FsError::NoSpace);
     }
-    map.try_push((parent_id, child_id, owned))
-        .map_err(|_| FsError::NoMem)?;
-    Ok(())
+    map.try_insert(child_id, (parent_id, owned))
+        .map(|_| ())
+        .map_err(|_| FsError::NoMem)
 }
 
 fn unregister_cgroup_name(child_id: CgroupId) {
-    let mut map = CGROUP_NAMES.lock();
-    if let Some(pos) = map
-        .as_slice()
-        .iter()
-        .position(|(_, cid, _)| *cid == child_id)
-    {
-        map.remove(pos);
-    }
+    CGROUP_NAMES.lock().remove(&child_id);
 }
 
 fn find_named_child(parent_id: CgroupId, name: &str) -> Option<CgroupId> {
-    let map = CGROUP_NAMES.lock();
-    map.as_slice()
+    CGROUP_NAMES
+        .lock()
         .iter()
-        .find(|(pid, _, n)| *pid == parent_id && n.as_str() == name)
-        .map(|(_, cid, _)| *cid)
+        .find_map(|(&cid, (pid, n))| (*pid == parent_id && n.as_str() == name).then_some(cid))
 }
 
 /// Look up the registered directory name for `cgroup_id` (if created with a name via `cgroupfs`).
 pub(crate) fn lookup_cgroup_name(cgroup_id: CgroupId) -> Result<Option<AdmittedString>, FsError> {
     let map = CGROUP_NAMES.lock();
-    let Some((_, _, name)) = map.as_slice().iter().find(|(_, cid, _)| *cid == cgroup_id) else {
+    let Some((_, name)) = map.get(&cgroup_id) else {
         return Ok(None);
     };
     let mut copy = AdmittedString::new(HeapClass::Procfs);
     copy.try_push_str(name.as_str())
         .map_err(|_| FsError::NoMem)?;
     Ok(Some(copy))
+}
+
+/// Copy the alias directly into the dirent, without an intermediate procfs string.
+fn child_dirent_name(child_id: CgroupId) -> Result<String, FsError> {
+    if let Some((_, alias)) = CGROUP_NAMES.lock().get(&child_id) {
+        return crate::types::try_dirent_name(alias.as_str());
+    }
+    crate::types::try_dirent_name_from_u64(child_id)
 }
 
 /// Runtime cgroupfs inode construction must participate in the fallible heap
@@ -1027,29 +1024,21 @@ impl Inode for CgroupDirInode {
             )));
         }
 
-        // Then, list child cgroup directories
+        // The cookie is a live ordinal. Reuse the parent's sorted index so a
+        // retry, seek or EOF probe never copies a whole directory. The child
+        // lock is released before taking the name lock or allocating a name.
         let parent = cgroup::lookup_cgroup(self.cgroup_id).ok_or(FsError::NotFound)?;
-        let children = parent.children().map_err(|_| FsError::NoMem)?;
-        let child_offset = offset - ctrl_count;
-
-        if child_offset < children.len() {
-            let child_id = children[child_offset];
-            let entry_name = match lookup_cgroup_name(child_id)? {
-                Some(named) => crate::types::try_dirent_name(named.as_str())?,
-                None => crate::types::try_dirent_name_from_u64(child_id as u64)?,
-            };
-            return Ok(Some((
-                offset + 1,
-                DirEntry {
-                    name: entry_name,
-                    // Deterministic inode
-                    ino: cgroup_dir_ino(child_id),
-                    file_type: FileType::Directory,
-                },
-            )));
-        }
-
-        Ok(None)
+        let Some(child_id) = parent.child_id_at(offset - ctrl_count) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            offset + 1,
+            DirEntry {
+                name: child_dirent_name(child_id)?,
+                ino: cgroup_dir_ino(child_id),
+                file_type: FileType::Directory,
+            },
+        )))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -3523,6 +3512,109 @@ mod tests {
             cgroup::reset_throttle_tracker_on_cpu_for_test(0);
             cgroup::reset_throttle_tracker_on_cpu_for_test(1);
         }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn cgroup_readdir_resumes_and_rewinds_over_live_children() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let mut fx = PidNsCgroupFixture::new();
+        let parent = fx.create_cgroup(0).id();
+        let dir = CgroupDirInode {
+            fs_id: 0,
+            ino: cgroup_dir_ino(parent),
+            cgroup_id: parent,
+            _heap_charge: None,
+        };
+        let mut offset = 0;
+        for kind in CtrlKind::all() {
+            let (next, entry) = dir.readdir(offset).unwrap().unwrap();
+            assert_eq!(next, offset + 1);
+            assert_eq!(entry.name, kind.filename());
+            assert_eq!(entry.ino, cgroup_ctrl_ino(parent, kind.index()));
+            assert_eq!(entry.file_type, FileType::Regular);
+            offset = next;
+        }
+        assert!(dir.readdir(offset).unwrap().is_none());
+
+        let first = fx.create_cgroup(parent).id();
+        let removed = fx.create_cgroup(parent).id();
+        let last = fx.create_cgroup(parent).id();
+        // Registration order need not match publication order.
+        register_cgroup_name(parent, last, "later").unwrap();
+        register_cgroup_name(parent, first, "first").unwrap();
+        let (resume, entry) = dir.readdir(offset).unwrap().unwrap();
+        assert_eq!(resume, offset + 1);
+        assert_eq!(entry.file_type, FileType::Directory);
+        assert_eq!(entry.name, "first");
+        assert_eq!(entry.ino, cgroup_dir_ino(first));
+        assert_eq!(dir.lookup_child(0, "first").unwrap().ino(), entry.ino);
+        assert_eq!(find_named_child(0, "first"), None);
+        // A short buffer retries the same ordinal. No read-ahead is committed.
+        assert_eq!(dir.readdir(offset).unwrap().unwrap().1.ino, entry.ino);
+
+        cgroup::delete_cgroup(removed).unwrap();
+        unregister_cgroup_name(last);
+        register_cgroup_name(parent, last, "updated").unwrap();
+        let appended = fx.create_cgroup(parent).id();
+        let (next, entry) = dir.readdir(resume).unwrap().unwrap();
+        assert_eq!(entry.name, "updated");
+        assert_eq!(entry.ino, cgroup_dir_ino(last));
+        assert_eq!(
+            lookup_cgroup_name(last).unwrap().unwrap().as_str(),
+            "updated"
+        );
+        assert_eq!(find_named_child(parent, "later"), None);
+        let (end, entry) = dir.readdir(next).unwrap().unwrap();
+        assert_eq!(entry.name, appended.to_string());
+        assert_eq!(entry.ino, cgroup_dir_ino(appended));
+        assert!(dir.readdir(end).unwrap().is_none());
+        assert!(dir.readdir(usize::MAX).unwrap().is_none());
+
+        unregister_cgroup_name(first);
+        cgroup::delete_cgroup(first).unwrap();
+        assert_eq!(dir.readdir(0).unwrap().unwrap().1.name, "cgroup.procs");
+        assert_eq!(dir.readdir(offset).unwrap().unwrap().1.name, "updated");
+        unregister_cgroup_name(last);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn cgroup_readdir_allocates_only_returned_names() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let mut fx = PidNsCgroupFixture::new();
+        let parent = fx.create_cgroup(0).id();
+        let dir = CgroupDirInode {
+            fs_id: 0,
+            ino: cgroup_dir_ino(parent),
+            cgroup_id: parent,
+            _heap_charge: None,
+        };
+        let start = CtrlKind::all().len();
+        let named = fx.create_cgroup(parent).id();
+        register_cgroup_name(parent, named, "named").unwrap();
+        let mut count = 1;
+        for size in [1, 2, 4] {
+            while count < size {
+                fx.create_cgroup(parent);
+                count += 1;
+            }
+            // One allocation per name, with no child vector or alias copy.
+            crate::allocation_probe::begin_counting();
+            for index in 0..size {
+                let (next, _) = dir.readdir(start + index).unwrap().unwrap();
+                assert_eq!(next, start + index + 1);
+            }
+            assert!(dir.readdir(start + size).unwrap().is_none());
+            assert_eq!(crate::allocation_probe::end_counting(), size);
+        }
+
+        crate::allocation_probe::fail_allocations_from(0);
+        let result = dir.readdir(start);
+        assert!(crate::allocation_probe::finish_failure());
+        assert!(matches!(result, Err(FsError::NoMem)));
+        assert_eq!(dir.readdir(start).unwrap().unwrap().1.name, "named");
+        unregister_cgroup_name(named);
     }
 
     #[cfg(feature = "host_harness")]
