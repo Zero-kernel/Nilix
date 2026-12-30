@@ -2871,6 +2871,42 @@ fn visit_netns_ifaces(
     Ok(())
 }
 
+/// Inline name for a retained `/sys/class/net` listing. No interface attributes,
+/// peer references or per-name allocations survive a directory read.
+#[derive(Clone, Copy)]
+pub struct SysfsNetIfaceName {
+    bytes: [u8; net::veth::MAX_IFNAME_LEN],
+    len: u8,
+}
+
+impl SysfsNetIfaceName {
+    pub fn as_str(&self) -> &str {
+        // Only complete UTF-8 names are copied below.
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("valid interface name")
+    }
+}
+
+/// Use the same namespace filtering and order as the live interface snapshot.
+/// Retain only the directory names, with admission for their full capacity.
+pub fn list_netns_sysfs_names(ns: &NetNamespace) -> Result<mm::AdmittedVec<SysfsNetIfaceName>, ()> {
+    let mut names = mm::AdmittedVec::new(HeapClass::Vfs);
+    visit_netns_ifaces(ns, |iface, _| {
+        let mut bytes = [0; net::veth::MAX_IFNAME_LEN];
+        let len = iface.name.len();
+        bytes
+            .get_mut(..len)
+            .ok_or(())?
+            .copy_from_slice(iface.name.as_bytes());
+        names
+            .try_push(SysfsNetIfaceName {
+                bytes,
+                len: u8::try_from(len).map_err(|_| ())?,
+            })
+            .map_err(|_| ())
+    })?;
+    Ok(names)
+}
+
 /// List all network interfaces visible inside `ns`.
 pub fn list_netns_sysfs_ifaces(
     ns: &Arc<NetNamespace>,

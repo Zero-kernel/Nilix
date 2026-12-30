@@ -436,6 +436,70 @@ enum NetAttr {
     Type,
 }
 
+/// A readable description and each internal scan get an independent view.
+/// Only path inodes have no persistent parent. Their direct, offset-only
+/// callers use offset zero to start a new scan.
+#[derive(Default)]
+struct NetDirListing {
+    persistent: Option<Arc<dyn Inode>>,
+    state: spin::Mutex<NetDirState>,
+}
+
+#[derive(Default)]
+struct NetDirState {
+    generation: u64,
+    snapshot: Option<(
+        cap::NamespaceId,
+        mm::AdmittedVec<net_namespace::SysfsNetIfaceName>,
+    )>,
+}
+
+impl NetDirListing {
+    fn reset(&self) {
+        let old = {
+            let mut state = self.state.lock();
+            state.generation = state.generation.wrapping_add(1);
+            state.snapshot.take()
+        };
+        drop(old);
+    }
+
+    fn name_at(
+        &self,
+        ns: &net_namespace::NetNamespace,
+        offset: usize,
+    ) -> Result<Option<net_namespace::SysfsNetIfaceName>, FsError> {
+        // Unpinned mounts resolve the caller on every read, including after
+        // setns or fd transfer. Netns IDs are monotonic and never recycled.
+        let generation = {
+            let state = self.state.lock();
+            if let Some((id, names)) = &state.snapshot {
+                if *id == ns.id() {
+                    return Ok(names.get(offset).copied());
+                }
+            }
+            state.generation
+        };
+
+        // Registry walks, heap admission, and retiring the previous backing
+        // must all happen outside the cache lock.
+        let names = net_namespace::list_netns_sysfs_names(ns).map_err(|_| FsError::NoMem)?;
+        let name = names.get(offset).copied();
+        let mut state = self.state.lock();
+        if let Some((id, current)) = &state.snapshot {
+            if *id == ns.id() {
+                return Ok(current.get(offset).copied());
+            }
+        }
+        if state.generation == generation {
+            let old = state.snapshot.replace((ns.id(), names));
+            drop(state);
+            drop(old);
+        }
+        Ok(name)
+    }
+}
+
 #[derive(Clone)]
 enum CpuAttr {
     Online,
@@ -935,6 +999,7 @@ enum SysFsKind {
     DevCharDir,
     ClassNetDir {
         pinned_net_ns: Option<Arc<net_namespace::NetNamespace>>,
+        listing: NetDirListing,
     },
     NetIfaceDir {
         iface: AdmittedString,
@@ -1645,6 +1710,7 @@ impl FileSystem for SysFs {
                     INO_CLASS_NET,
                     SysFsKind::ClassNetDir {
                         pinned_net_ns: self.pinned_net_ns.as_ref().map(Arc::clone),
+                        listing: NetDirListing::default(),
                     },
                 )?,
                 iface.as_str(),
@@ -2203,6 +2269,7 @@ impl FileSystem for SysFs {
                     INO_CLASS_NET,
                     SysFsKind::ClassNetDir {
                         pinned_net_ns: self.pinned_net_ns.as_ref().map(Arc::clone),
+                        listing: NetDirListing::default(),
                     },
                 )?,
                 _ => return Err(FsError::NotFound),
@@ -2277,7 +2344,7 @@ impl FileSystem for SysFs {
                 )?,
                 _ => return Err(FsError::NotFound),
             },
-            SysFsKind::ClassNetDir { pinned_net_ns } => {
+            SysFsKind::ClassNetDir { pinned_net_ns, .. } => {
                 let net_ns = pinned_net_ns
                     .as_ref()
                     .map(Arc::clone)
@@ -3282,23 +3349,24 @@ impl Inode for SysFsInode {
                     dir_entry(name, dynamic_ino(28, "dev_char", name), FileType::Symlink)?,
                 )))
             }
-            SysFsKind::ClassNetDir { pinned_net_ns } => {
+            SysFsKind::ClassNetDir {
+                pinned_net_ns,
+                listing,
+            } => {
                 let net_ns = pinned_net_ns
                     .as_ref()
                     .map(Arc::clone)
                     .unwrap_or_else(net_namespace::current_or_root_net_ns);
-                let ifaces =
-                    net_namespace::list_netns_sysfs_ifaces(&net_ns).map_err(|_| FsError::NoMem)?;
-                let Some(iface) = ifaces.get(offset) else {
+                if offset == 0 && listing.persistent.is_none() {
+                    listing.reset();
+                }
+                let Some(iface) = listing.name_at(&net_ns, offset)? else {
                     return Ok(None);
                 };
+                let name = iface.as_str();
                 Ok(Some((
                     offset + 1,
-                    dir_entry(
-                        &iface.name,
-                        dynamic_ino(7, &iface.name, ""),
-                        FileType::Directory,
-                    )?,
+                    dir_entry(name, dynamic_ino(7, name, ""), FileType::Directory)?,
                 )))
             }
             SysFsKind::NetIfaceDir { iface, .. } => {
@@ -3729,6 +3797,44 @@ impl Inode for SysFsInode {
         }
     }
 
+    fn open_dir_scan(&self, pin: &Arc<dyn Inode>) -> Result<Arc<dyn Inode>, FsError> {
+        let SysFsKind::ClassNetDir {
+            pinned_net_ns,
+            listing,
+        } = &self.kind
+        else {
+            return Ok(Arc::clone(pin));
+        };
+        Ok(alloc_sysfs_inode(
+            self.fs_id,
+            self.ino,
+            SysFsKind::ClassNetDir {
+                pinned_net_ns: pinned_net_ns.clone(),
+                listing: NetDirListing {
+                    persistent: Some(Arc::clone(listing.persistent.as_ref().unwrap_or(pin))),
+                    ..NetDirListing::default()
+                },
+            },
+        )?)
+    }
+
+    fn persistent_inode(&self) -> Option<Arc<dyn Inode>> {
+        match &self.kind {
+            SysFsKind::ClassNetDir { listing, .. } => listing.persistent.clone(),
+            _ => None,
+        }
+    }
+
+    fn has_dir_read_cache(&self) -> bool {
+        matches!(self.kind, SysFsKind::ClassNetDir { .. })
+    }
+
+    fn on_dir_seek(&self) {
+        if let SysFsKind::ClassNetDir { listing, .. } = &self.kind {
+            listing.reset();
+        }
+    }
+
     fn open(
         self: Arc<Self>,
         flags: OpenFlags,
@@ -3745,6 +3851,11 @@ impl Inode for SysFsInode {
             if !crate::dev_ioctls::caller_is_dev_admin() {
                 return Err(FsError::PermDenied);
             }
+        }
+        if flags.allows_readdir() && matches!(self.kind, SysFsKind::ClassNetDir { .. }) {
+            let pin: Arc<dyn Inode> = self;
+            let view = pin.open_dir_scan(&pin)?;
+            return Ok(prepared.finalize(view, flags, false));
         }
         let seekable = !self.is_dir_kind() && !self.is_symlink_kind();
         let inode: Arc<dyn Inode> = self;
@@ -3769,6 +3880,148 @@ mod tests {
         let n = inode.read_at(0, &mut buf).expect("read sysfs file");
         let text = core::str::from_utf8(&buf[..n]).expect("utf8");
         try_copy_str(text).expect("copy test string")
+    }
+
+    fn net_dir(fs: &Arc<SysFs>) -> Arc<dyn Inode> {
+        let class = fs.lookup(&fs.root_inode(), "class").unwrap();
+        fs.lookup(&class, "net").unwrap()
+    }
+
+    fn open_net_dir(fs: &Arc<SysFs>, path: &Arc<dyn Inode>) -> FileDescriptor {
+        let prepared = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(fs.clone());
+        path.clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepared)
+            .unwrap()
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn sysfs_net_reuses_one_listing_across_short_reads_retries_and_eof() {
+        use crate::allocation_probe;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ns = net_namespace::clone_net_namespace(net_namespace::root_net_namespace()).unwrap();
+        let id = ns.id().raw();
+        for i in 0..16 {
+            net::veth::create_veth_pair(id, &alloc::format!("a{i}"), id, &alloc::format!("b{i}"))
+                .unwrap();
+        }
+        net::bridge::create_bridge(id, "br0").unwrap();
+        net::tuntap::attach_or_create_tuntap(id, "tun0", net::tuntap::IFF_TUN).unwrap();
+        let expected = net_namespace::list_netns_sysfs_ifaces(&ns).unwrap();
+        assert_eq!(expected.len(), 35);
+        let fs = SysFs::try_new_for_net_ns(ns).unwrap();
+        let path = net_dir(&fs);
+        let fd = open_net_dir(&fs, &path);
+        let fh = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .unwrap();
+        let view = &fh.inode;
+        assert!(Arc::ptr_eq(&view.persistent_inode().unwrap(), &path));
+
+        // Fail snapshot construction after copying the loopback name. A retry
+        // must see the full listing, never a partially published prefix.
+        allocation_probe::fail_allocations_from(1);
+        let failed = view.readdir(0);
+        assert!(allocation_probe::finish_failure());
+        assert!(matches!(failed, Err(FsError::NoMem)));
+        assert_eq!(view.readdir(0).unwrap().unwrap().1.name, "lo");
+
+        let mut cookie = 0;
+        for iface in &expected {
+            // A short buffer can inspect an entry and retry the same cookie
+            // on the next getdents call, including a failed copyout at zero.
+            for _ in 0..2 {
+                allocation_probe::begin_counting();
+                let result = view.readdir_for_caller(cookie, (0, 0, 0));
+                let allocations = allocation_probe::end_counting();
+                let (next, entry) = result.unwrap().unwrap();
+                assert_eq!(allocations, 1, "only the returned name may allocate");
+                assert_eq!(next, cookie.checked_add(1).unwrap());
+                assert_eq!(entry.name, iface.name);
+                assert_eq!(entry.file_type, FileType::Directory);
+                assert_eq!(entry.ino, fs.lookup(&path, &entry.name).unwrap().ino());
+                view.on_readdir_syscall_done();
+            }
+            cookie = cookie.checked_add(1).unwrap();
+        }
+        for off in [cookie, cookie, usize::MAX] {
+            allocation_probe::begin_counting();
+            let result = view.readdir(off);
+            assert_eq!(allocation_probe::end_counting(), 0);
+            assert!(result.unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn sysfs_net_open_scan_and_seek_isolate_hotplug_and_namespace_changes() {
+        use crate::types::SeekWhence;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ns = net_namespace::clone_net_namespace(net_namespace::root_net_namespace()).unwrap();
+        let other =
+            net_namespace::clone_net_namespace(net_namespace::root_net_namespace()).unwrap();
+        let id = ns.id().raw();
+        let peer_id = other.id().raw();
+        let old_name = "eth0123456789ab";
+        let (a, _) = net::veth::create_veth_pair(id, old_name, peer_id, "peer0").unwrap();
+        let parent = net::veth::lookup_veth_by_index(id, a).unwrap();
+        net::vlan::create_vlan(id, "dev.42", a, 42, parent.mac, parent.mtu).unwrap();
+        let fs = SysFs::try_new_for_net_ns(ns).unwrap();
+        let path = net_dir(&fs);
+        let fd = open_net_dir(&fs, &path);
+        let fh = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .unwrap();
+        let scan = path.open_dir_scan(&path).unwrap();
+        for view in [&fh.inode, &scan] {
+            let (next, lo) = view.readdir(0).unwrap().unwrap();
+            assert_eq!((next, lo.name.as_str()), (1, "lo"));
+        }
+        drop(net::veth::delete_veth_link(id, a).unwrap());
+        net::veth::create_veth_pair(id, "replacement", peer_id, "peer1").unwrap();
+        assert!(matches!(fs.lookup(&path, old_name), Err(FsError::NotFound)));
+        assert!(matches!(fs.lookup(&path, "peer1"), Err(FsError::NotFound)));
+        let reopened = open_net_dir(&fs, &path);
+        let current = &reopened
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .unwrap()
+            .inode;
+        assert_eq!(current.readdir(1).unwrap().unwrap().1.name, "replacement");
+        assert!(current.readdir(2).unwrap().is_none());
+        assert_eq!(fh.seek(0, SeekWhence::Cur), Ok(0));
+        for view in [&fh.inode, &scan] {
+            assert_eq!(view.readdir(1).unwrap().unwrap().1.name, old_name);
+            assert_eq!(view.readdir(2).unwrap().unwrap().1.name, "dev.42");
+            assert!(view.readdir(3).unwrap().is_none());
+        }
+        assert_eq!(fh.seek(0, SeekWhence::Set), Ok(0));
+        assert_eq!(fh.inode.readdir(0).unwrap().unwrap().1.name, "lo");
+        assert_eq!(fh.inode.readdir(1).unwrap().unwrap().1.name, "replacement");
+        assert!(fh.inode.readdir(2).unwrap().is_none());
+        assert_eq!(scan.readdir(1).unwrap().unwrap().1.name, old_name);
+
+        // Simulate a shared description previously read in another namespace
+        // without changing the process-global current task in hosted tests.
+        let dynamic = net_dir(&SysFs::try_new().unwrap());
+        let view = dynamic.open_dir_scan(&dynamic).unwrap();
+        let node = view.as_any().downcast_ref::<SysFsInode>().unwrap();
+        let SysFsKind::ClassNetDir { listing, .. } = &node.kind else {
+            unreachable!()
+        };
+        assert_eq!(
+            listing.name_at(&other, 1).unwrap().unwrap().as_str(),
+            "peer1"
+        );
+        let caller = net_namespace::current_or_root_net_ns();
+        let visible = net_namespace::list_netns_sysfs_ifaces(&caller).unwrap();
+        let resumed = view.readdir(1).unwrap().map(|(_, entry)| entry.name);
+        assert_eq!(resumed.as_deref(), visible.get(1).map(|i| i.name.as_str()));
     }
 
     #[test]
