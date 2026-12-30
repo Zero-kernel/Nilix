@@ -365,6 +365,13 @@ pub fn notify_violation(
     );
 }
 
+/// Cumulative count of non-fatal seccomp audit events suppressed by per-UID
+/// rate limiting and repeat coalescing.
+#[inline]
+pub fn suppressed_audit_count() -> u64 {
+    audit::suppressed_seccomp_count()
+}
+
 /// Emit a seccomp violation audit event with host-mapped `(uid, gid)` and
 /// the caller's `user_ns_id`.
 pub fn notify_violation_in_user_ns(
@@ -376,6 +383,10 @@ pub fn notify_violation_in_user_ns(
     verdict: &SeccompVerdict,
     timestamp: u64,
 ) {
+    if !verdict.should_log {
+        return;
+    }
+
     let subject = AuditSubject::new_in_user_ns(pid, uid, gid, None, user_ns_id);
     let audit_action = action_to_audit(&verdict.action);
 
@@ -735,5 +746,93 @@ mod tests {
         }
         assert!(!stdio.fast_allows(57));
         assert_eq!(stdio.evaluate(57, &[0; 6]), SeccompAction::Kill);
+    }
+
+    #[test]
+    fn allow_all_log_filter_emits_zero_records_and_errno_flood_is_rate_limited() {
+        let _ = audit::init(256);
+        let _ = audit::set_hmac_key(&[0x42u8; 32]);
+        audit::register_snapshot_authorizer(|| Ok(()));
+        audit::enable();
+
+        let allow_prog = [LinuxSockFilter {
+            code: 0x06, // BPF_RET | BPF_K
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        }];
+        let errno_prog = [LinuxSockFilter {
+            code: 0x06, // BPF_RET | BPF_K
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | 1,
+        }];
+
+        // 1. Allow-all filter with SECCOMP_FILTER_FLAG_LOG: 1,000 getpid evaluations must
+        //    produce Allow verdicts and zero seccomp audit records.
+        let mut allow_state = SeccompState::new();
+        allow_state
+            .add_filter(SeccompFilter::new_linux_cbpf(&allow_prog, SeccompFlags::LOG).unwrap())
+            .unwrap();
+        allow_state.log_violations = true;
+        let allow_snap = allow_state.snapshot_chain().unwrap();
+        let before_allow_emitted = audit::total_emitted();
+        let before_allow_suppressed = suppressed_audit_count();
+        for i in 0..1_000u64 {
+            let verdict = allow_snap.evaluate_with_ip(39, &[0; 6], 0, true);
+            assert_eq!(verdict.action, SeccompAction::Allow);
+            assert!(!verdict.should_log);
+            notify_violation_in_user_ns(500, 6001, 6001, 0, 39, &verdict, 1_000 + i);
+        }
+        assert_eq!(
+            audit::total_emitted(),
+            before_allow_emitted,
+            "allow-all filter with LOG flag must emit zero audit records"
+        );
+        assert_eq!(suppressed_audit_count(), before_allow_suppressed);
+
+        // 2. ERRNO filter WITHOUT LOG flag must emit zero audit records.
+        let mut silent_errno = SeccompState::new();
+        silent_errno
+            .add_filter(SeccompFilter::new_linux_cbpf(&errno_prog, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        let silent_snap = silent_errno.snapshot_chain().unwrap();
+        for i in 0..100u64 {
+            let verdict = silent_snap.evaluate_with_ip(39, &[0; 6], 0, false);
+            assert_eq!(verdict.action, SeccompAction::Errno(1));
+            assert!(!verdict.should_log);
+            notify_violation_in_user_ns(501, 6002, 6002, 0, 39, &verdict, 2_000 + i);
+        }
+        assert_eq!(audit::total_emitted(), before_allow_emitted);
+
+        // 3. ERRNO filter WITH LOG flag: 10,000 calls at a fixed millisecond must be
+        //    capped to 1 admitted record and report 9,999 suppressed records.
+        let mut logged_errno = SeccompState::new();
+        logged_errno
+            .add_filter(SeccompFilter::new_linux_cbpf(&errno_prog, SeccompFlags::LOG).unwrap())
+            .unwrap();
+        let logged_snap = logged_errno.snapshot_chain().unwrap();
+        let before_flood_emitted = audit::total_emitted();
+        let before_flood_suppressed = suppressed_audit_count();
+        for _ in 0..10_000 {
+            let verdict = logged_snap.evaluate_with_ip(39, &[0; 6], 0, true);
+            assert_eq!(verdict.action, SeccompAction::Errno(1));
+            assert!(verdict.should_log);
+            notify_violation_in_user_ns(502, 6003, 6003, 0, 39, &verdict, 3_000);
+        }
+        assert_eq!(
+            audit::total_emitted() - before_flood_emitted,
+            1,
+            "10,000 identical ERRNO+LOG calls must be capped to 1 admitted record"
+        );
+        assert_eq!(
+            suppressed_audit_count() - before_flood_suppressed,
+            9_999,
+            "suppressed counter must report the 9,999 throttled seccomp records"
+        );
+        assert_eq!(
+            audit::stats().unwrap().suppressed_seccomp - before_flood_suppressed,
+            9_999
+        );
     }
 }

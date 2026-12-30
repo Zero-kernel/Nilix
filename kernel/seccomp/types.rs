@@ -209,14 +209,17 @@ impl SeccompChainSnapshot {
     /// Evaluate every filter in this immutable chain snapshot against a syscall.
     ///
     /// Returns the most restrictive verdict across all filters (breaking ties
-    /// in favor of newer filters). When `log_violations` is `true`, an `Allow`
-    /// result is converted to `Log`.
+    /// in favor of newer filters). Per Linux `SECCOMP_FILTER_FLAG_LOG`
+    /// semantics, `should_log` is `false` for `Allow`, always `true` for
+    /// `Kill` / `KillProcess` / `Log`, and set for `Errno` / `Trap` / `Trace` /
+    /// `UserNotif` only when the winning filter itself carried
+    /// `SeccompFlags::LOG`.
     pub fn evaluate_with_ip(
         &self,
         syscall_nr: u64,
         args: &[u64; 6],
         ip: u64,
-        log_violations: bool,
+        _log_violations: bool,
     ) -> SeccompVerdict {
         let mut result = SeccompVerdict::allow();
 
@@ -226,6 +229,14 @@ impl SeccompChainSnapshot {
             // Track the most restrictive action seen; break equal-severity ties
             // in favor of the newer (more recently installed) filter, matching Linux.
             if action.severity() >= result.action.severity() {
+                let should_log = match action {
+                    SeccompAction::Allow => false,
+                    SeccompAction::Kill | SeccompAction::KillProcess | SeccompAction::Log => true,
+                    SeccompAction::Errno(_)
+                    | SeccompAction::Trap(_)
+                    | SeccompAction::Trace(_)
+                    | SeccompAction::UserNotif => filter.flags().contains(SeccompFlags::LOG),
+                };
                 result = SeccompVerdict {
                     action,
                     filter_id: filter.id,
@@ -234,6 +245,7 @@ impl SeccompChainSnapshot {
                     } else {
                         None
                     },
+                    should_log,
                 };
             }
 
@@ -243,10 +255,6 @@ impl SeccompChainSnapshot {
             if matches!(result.action, SeccompAction::KillProcess) {
                 break;
             }
-        }
-
-        if log_violations && matches!(result.action, SeccompAction::Allow) {
-            result.action = SeccompAction::Log;
         }
 
         result
@@ -348,6 +356,9 @@ pub struct SeccompVerdict {
     pub filter_id: u64,
     /// Attached user-notification listener ID when `action == SeccompAction::UserNotif`.
     pub notif_id: Option<u64>,
+    /// Whether this verdict should emit an audit record (`Kill`/`KillProcess`/`Log`,
+    /// or non-`Allow` actions produced by a filter with `SeccompFlags::LOG`).
+    pub should_log: bool,
 }
 
 impl SeccompVerdict {
@@ -358,6 +369,7 @@ impl SeccompVerdict {
             action: SeccompAction::Allow,
             filter_id: 0,
             notif_id: None,
+            should_log: false,
         }
     }
 
@@ -368,6 +380,7 @@ impl SeccompVerdict {
             action: SeccompAction::Kill,
             filter_id,
             notif_id: None,
+            should_log: true,
         }
     }
 
@@ -378,6 +391,7 @@ impl SeccompVerdict {
             action: SeccompAction::Errno(errno),
             filter_id,
             notif_id: None,
+            should_log: false,
         }
     }
 }
@@ -3141,5 +3155,66 @@ mod invariant_tests {
             state.add_filter(eighth_exact).is_ok(),
             "8th 4068-insn filter (28700 + 4068 = 32768) must be accepted"
         );
+    }
+
+    #[test]
+    fn filter_flag_log_never_converts_allow_and_tracks_winning_filter() {
+        let allow_prog = [cbpf(CBPF_RET_K, SECCOMP_RET_ALLOW)];
+        let errno_eperm = [cbpf(CBPF_RET_K, SECCOMP_RET_ERRNO | 1)];
+        let errno_eacces = [cbpf(CBPF_RET_K, SECCOMP_RET_ERRNO | 13)];
+        let log_prog = [cbpf(CBPF_RET_K, SECCOMP_RET_LOG)];
+        let kill_prog = [cbpf(CBPF_RET_K, SECCOMP_RET_KILL_THREAD)];
+
+        // 1. Allow-all filter with SECCOMP_FILTER_FLAG_LOG must remain Allow with should_log=false,
+        //    even when caller passes legacy `log_violations = true`.
+        let mut state = SeccompState::new();
+        state
+            .add_filter(SeccompFilter::new_linux_cbpf(&allow_prog, SeccompFlags::LOG).unwrap())
+            .unwrap();
+        state.log_violations = true;
+        let snap = state.snapshot_chain().unwrap();
+        let v = snap.evaluate_with_ip(39, &[0; 6], 0, true);
+        assert_eq!(v.action, SeccompAction::Allow);
+        assert!(!v.should_log);
+
+        // 2. Stacking an ERRNO filter WITHOUT LOG on top of an older filter WITH LOG must
+        //    NOT inherit LOG (per-filter semantics, not chain-sticky).
+        state
+            .add_filter(SeccompFilter::new_linux_cbpf(&errno_eperm, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        let v = state
+            .snapshot_chain()
+            .unwrap()
+            .evaluate_with_ip(39, &[0; 6], 0, true);
+        assert_eq!(v.action, SeccompAction::Errno(1));
+        assert!(!v.should_log);
+
+        // 3. Equal-severity tie breaks to the newer filter and honors THAT filter's LOG bit.
+        state
+            .add_filter(SeccompFilter::new_linux_cbpf(&errno_eacces, SeccompFlags::LOG).unwrap())
+            .unwrap();
+        let v = state
+            .snapshot_chain()
+            .unwrap()
+            .evaluate_with_ip(39, &[0; 6], 0, false);
+        assert_eq!(v.action, SeccompAction::Errno(13));
+        assert!(v.should_log);
+
+        // 4. SECCOMP_RET_LOG and SECCOMP_RET_KILL_THREAD always set should_log even without LOG flag.
+        let mut log_state = SeccompState::new();
+        log_state
+            .add_filter(SeccompFilter::new_linux_cbpf(&log_prog, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        let v = log_state.evaluate(39, &[0; 6]);
+        assert_eq!(v.action, SeccompAction::Log);
+        assert!(v.should_log);
+
+        let mut kill_state = SeccompState::new();
+        kill_state
+            .add_filter(SeccompFilter::new_linux_cbpf(&kill_prog, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        let v = kill_state.evaluate(39, &[0; 6]);
+        assert_eq!(v.action, SeccompAction::Kill);
+        assert!(v.should_log);
     }
 }
