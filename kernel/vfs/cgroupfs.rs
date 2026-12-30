@@ -1261,14 +1261,20 @@ impl CgroupCtrlInode {
         match self.kind {
             CtrlKind::CpuStat => {
                 let stats = cgroup.get_stats();
+                // Export independently accumulated user/system counters directly
+                // so sub-microsecond system growth never makes `user_usec`
+                // decrease (M4-01).
                 let usage_usec = stats.cpu_time_ns / 1_000;
+                let user_usec = stats.cpu_user_ns / 1_000;
+                let system_usec = stats.cpu_system_ns / 1_000;
                 let throttled_usec = stats.cpu_throttled_ns / 1_000;
                 let _ = core::fmt::write(
                     &mut w,
                     format_args!(
-                        "usage_usec {}\nuser_usec {}\nsystem_usec 0\nnr_periods {}\nnr_throttled {}\nthrottled_usec {}\n",
+                        "usage_usec {}\nuser_usec {}\nsystem_usec {}\nnr_periods {}\nnr_throttled {}\nthrottled_usec {}\n",
                         usage_usec,
-                        usage_usec,
+                        user_usec,
+                        system_usec,
                         stats.cpu_nr_periods,
                         stats.cpu_nr_throttled,
                         throttled_usec
@@ -1778,7 +1784,59 @@ impl CgroupCtrlInode {
     }
 
     /// Write control file content
+    #[inline]
+    fn settle_and_flush_source_cgroup_for_procs_locked(
+        proc_guard: &mut kernel_core::process::Process,
+        pid: usize,
+        sample_exec_clock: &mut impl FnMut() -> (u64, u64),
+        sample_flush_clock: &mut impl FnMut() -> u64,
+    ) -> (
+        bool,
+        Option<kernel_core::sched_policy::RemoteSettleOutcome>,
+        Option<u64>,
+    ) {
+        let is_self = kernel_core::process::current_pid() == Some(pid);
+        let (now_mono_ns, now_budget_ns) = sample_exec_clock();
+        let remote_outcome =
+            kernel_core::process::settle_exec_for_cgroup_migrate_locked_at_with_outcome(
+                proc_guard,
+                now_mono_ns,
+                now_budget_ns,
+            );
+        let debts = kernel_core::process::take_cgroup_debts_locked(proc_guard);
+        let flush_now_ns = sample_flush_clock();
+        let source_throttled =
+            kernel_core::process::flush_cgroup_debt_snapshot_with_throttle(debts, flush_now_ns);
+        (is_self, remote_outcome, source_throttled)
+    }
+
     fn write_content(&self, data: &str) -> Result<(), FsError> {
+        self.write_content_with_clock(
+            data,
+            || {
+                (
+                    kernel_core::time::monotonic_ns(),
+                    kernel_core::time::get_ticks().saturating_mul(1_000_000),
+                )
+            },
+            || kernel_core::current_timestamp_ms().saturating_mul(1_000_000),
+        )
+    }
+
+    /// Deterministic-clock core of [`write_content`] so `cgroup.procs`
+    /// active-execution settlement and rollback regressions execute the exact
+    /// production transaction with clocks sampled INSIDE the locked PCB
+    /// critical section after destination precharging (B4-01 / C4-M2).
+    fn write_content_with_clock<FExec, FFlush>(
+        &self,
+        data: &str,
+        mut sample_exec_clock: FExec,
+        mut sample_flush_clock: FFlush,
+    ) -> Result<(), FsError>
+    where
+        FExec: FnMut() -> (u64, u64),
+        FFlush: FnMut() -> u64,
+    {
         if self.kind.is_readonly() {
             return Err(FsError::PermDenied);
         }
@@ -2024,6 +2082,18 @@ impl CgroupCtrlInode {
                     });
                 }
 
+                // Settle any active local or remote execution interval and
+                // synchronously flush deferred source debt BEFORE `migrate_task`
+                // releases `from_id`'s membership freeze so a concurrent rmdir
+                // cannot drop the source cgroup before its cpuacct/quota debt lands.
+                let (is_self, remote_outcome, source_throttled) =
+                    Self::settle_and_flush_source_cgroup_for_procs_locked(
+                        &mut proc_guard,
+                        pid,
+                        &mut sample_exec_clock,
+                        &mut sample_flush_clock,
+                    );
+
                 let task_is_runnable =
                     proc_guard.reconcile_runnable_for_migration_locked(kernel_core::get_ticks());
                 if let Err(error) = cgroup::migrate_task_with_runnable(
@@ -2035,6 +2105,26 @@ impl CgroupCtrlInode {
                     cgroup::uncharge_memory(self.cgroup_id, total_charged_bytes);
                     cgroup::uncharge_fds(self.cgroup_id, fd_count);
                     drop(proc_guard);
+                    // Deliver any already-committed rescheduling obligation from
+                    // pre-migration settlement or source-cgroup debt flush even
+                    // though `migrate_task` failed (A8-MAJOR-05).
+                    if is_self {
+                        if source_throttled.is_some() {
+                            kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                        }
+                    } else if let Some(out) = remote_outcome {
+                        if let Some(until) = source_throttled {
+                            cgroup::note_throttle_expiry_on_cpu(out.owner_cpu, until);
+                        }
+                        if out.need_kick || source_throttled.is_some() {
+                            if out.owner_cpu < 64 {
+                                kernel_core::process::notify_cpuset_kick_cpus(
+                                    1u64 << out.owner_cpu,
+                                );
+                            }
+                            kernel_core::scheduler_hook::notify_sched_param_changed(pid);
+                        }
+                    }
                     return Err(match error {
                         CgroupError::Busy => FsError::Busy,
                         CgroupError::PidsLimitExceeded => FsError::NoSpace,
@@ -2051,30 +2141,23 @@ impl CgroupCtrlInode {
                 cgroup::commit_memory_peak(self.cgroup_id);
                 cgroup::uncharge_fds(from_id, fd_count);
 
-                // This `cgroup.procs` write is the THIRD live
-                // `cgroup_id` re-point (alongside sys_cgroup_attach and exit);
-                // land any contention-deferred CPU-quota debt on the OLD
-                // cgroup BEFORE re-pointing (take under the held proc_guard,
-                // then flush). Without this, the next tick's tag-mismatch
-                // branch would silently discard the source cgroup's deferred
-                // charge — a narrowed re-opening of the R170-3 evasion.
-                let quota_debt = (proc_guard.cpu_quota_debt_cgid, proc_guard.cpu_quota_debt_ns);
-                proc_guard.cpu_quota_debt_ns = 0;
-                cgroup::flush_cpu_quota_debt(
-                    quota_debt.0,
-                    quota_debt.1,
-                    kernel_core::current_timestamp_ms().saturating_mul(1_000_000),
-                );
-
                 // Update process's cgroup_id in PCB to keep state synchronized.
                 // Still under process lock — no window for concurrent memory ops
                 // to charge against the wrong cgroup.
                 proc_guard.set_cgroup_id(self.cgroup_id);
                 drop(proc_guard);
-                cgroup::notify_task_migrated_cpuset(
-                    self.cgroup_id,
-                    process::current_pid() == Some(pid),
-                );
+                if is_self {
+                    // Revalidate the destination cgroup's quota/throttle state
+                    // before returning to userspace, persisting across transient
+                    // scheduler lock contention.
+                    kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                } else if let Some(out) = remote_outcome {
+                    if out.need_kick && out.owner_cpu < 64 {
+                        kernel_core::process::notify_cpuset_kick_cpus(1u64 << out.owner_cpu);
+                    }
+                    kernel_core::scheduler_hook::notify_sched_param_changed(pid);
+                }
+                cgroup::notify_task_migrated_cpuset(self.cgroup_id, is_self);
                 Ok(())
             }
             CtrlKind::SubtreeControl => {
@@ -3299,6 +3382,8 @@ mod tests {
     #[cfg(feature = "host_harness")]
     struct PidNsCgroupFixture {
         saved_pid: Option<usize>,
+        saved_mandatory_desched: bool,
+        saved_need_resched: bool,
         pids: Vec<usize>,
         cgroups: Vec<CgroupId>,
     }
@@ -3310,6 +3395,9 @@ mod tests {
             process::force_init_current_pid();
             Self {
                 saved_pid: process::current_pid(),
+                saved_mandatory_desched: kernel_core::scheduler_hook::is_mandatory_desched_pending(
+                ),
+                saved_need_resched: kernel_core::scheduler_hook::is_need_resched_pending(),
                 pids: Vec::new(),
                 cgroups: Vec::new(),
             }
@@ -3403,6 +3491,12 @@ mod tests {
     impl Drop for PidNsCgroupFixture {
         fn drop(&mut self) {
             process::set_current_pid(self.saved_pid);
+            if self.saved_mandatory_desched {
+                kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+            } else {
+                kernel_core::scheduler_hook::clear_mandatory_desched_retry();
+            }
+            kernel_core::scheduler_hook::restore_need_resched(self.saved_need_resched);
             for &pid in self.pids.iter().rev() {
                 let task = process::PROCESS_TABLE
                     .lock()
@@ -3424,6 +3518,8 @@ mod tests {
             for &cg_id in self.cgroups.iter().rev() {
                 let _ = cgroup::delete_cgroup(cg_id);
             }
+            cgroup::reset_throttle_tracker_on_cpu_for_test(0);
+            cgroup::reset_throttle_tracker_on_cpu_for_test(1);
         }
     }
 
@@ -3508,8 +3604,13 @@ mod tests {
         let n = target_threads.read_at(0, &mut buf).unwrap();
         assert_eq!(&buf[..n], format!("2\n{local}").as_bytes());
 
-        // Writing 0 migrates caller itself into dest.
+        // Writing 0 migrates caller itself into dest and arms mandatory desched retry.
+        kernel_core::scheduler_hook::clear_mandatory_desched_retry();
         assert_eq!(target_procs.write_at(0, b"0\n"), Ok(2));
+        assert!(
+            kernel_core::scheduler_hook::is_mandatory_desched_pending(),
+            "self-migration via cgroup.procs must arm mandatory desched retry"
+        );
         let n = target_procs.read_at(0, &mut buf).unwrap();
         assert_eq!(&buf[..n], format!("1\n{local}").as_bytes());
         let n = target_procs.read_at(2, &mut buf).unwrap();
@@ -4454,5 +4555,268 @@ mod tests {
         drop(cg);
         cgroup::delete_cgroup(cg_id).expect("delete cgroup");
         assert_eq!(cgroup::active_cpuset_override_count(), before);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn cgroup_procs_remote_exec_migration_settles_active_delta_and_separates_usage_debt() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let mut fx = PidNsCgroupFixture::new();
+        let parent = fx.create_cgroup(0);
+        cgroup::delegate_cgroup(parent.id(), Some(65534), true).expect("delegate parent");
+        let src = fx.create_cgroup(parent.id());
+        let dst = fx.create_cgroup(parent.id());
+        // Set a 300 us quota (< 400 us historical usage-only debt): if usage-only
+        // debt were wrongly billed against quota, `src` would immediately throttle!
+        src.set_limit(CgroupLimits {
+            cpu_max: Some((300, 100_000)),
+            ..Default::default()
+        })
+        .expect("set finite source quota");
+
+        let base = fx.reserve_pids(2);
+        let caller = base;
+        let worker = base + 1;
+        fx.spawn_task(
+            caller,
+            Some((kernel_core::ROOT_PID_NAMESPACE.clone(), caller)),
+            Some(&src),
+        );
+        let worker_arc = fx.spawn_task(
+            worker,
+            Some((kernel_core::ROOT_PID_NAMESPACE.clone(), worker)),
+            Some(&src),
+        );
+
+        // Put `worker` in remote active execution on CPU 1 with BOTH historical
+        // usage-only debt (400 us, including 160 us kernel) AND quota-bearing
+        // debt (150 us, including 60 us kernel), plus a deterministic 50 us
+        // active execution interval `[10_000_000, 10_050_000]`.
+        {
+            let mut pcb = worker_arc.lock();
+            pcb.state = ProcessState::Running;
+            pcb.last_cpu = 1;
+            pcb.on_cpu
+                .store(true, core::sync::atomic::Ordering::Release);
+            pcb.cpu_quota_debt_cgid = src.id();
+            {
+                let ext = pcb.exec_ext_mut();
+                ext.cpu_usage_debt_ns = 400_000;
+                ext.cpu_usage_sys_debt_ns = 160_000;
+                ext.cpu_quota_sys_debt_ns = 60_000;
+            }
+            pcb.cpu_quota_debt_ns = 150_000;
+            pcb.eevdf.arm_exec(10_000_000);
+        }
+
+        process::set_current_pid(Some(caller));
+        let dst_procs = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(dst.id(), CtrlKind::Procs.index()),
+            cgroup_id: dst.id(),
+            kind: CtrlKind::Procs,
+            _heap_charge: None,
+        };
+        // Early rejection before PCB lock (non-existent PID): settlement and
+        // flush clocks MUST NOT be sampled (C5-m4).
+        let mut rejected_exec_samples = 0usize;
+        let mut rejected_flush_samples = 0usize;
+        assert!(dst_procs
+            .write_content_with_clock(
+                "9999999\n",
+                || {
+                    rejected_exec_samples += 1;
+                    (10_050_000, 10_000_000)
+                },
+                || {
+                    rejected_flush_samples += 1;
+                    10_000_000
+                },
+            )
+            .is_err());
+        assert_eq!(rejected_exec_samples, 0);
+        assert_eq!(rejected_flush_samples, 0);
+
+        let pid_text = alloc::format!("{worker}\n");
+        let mut exec_samples = 0usize;
+        let mut flush_samples = 0usize;
+        dst_procs
+            .write_content_with_clock(
+                &pid_text,
+                || {
+                    exec_samples += 1;
+                    // Prove settlement clock is sampled STRICTLY INSIDE the
+                    // target PCB lock boundary (C5-m4).
+                    assert!(
+                        worker_arc.try_lock().is_none(),
+                        "settlement clock must be sampled while worker PCB lock is held"
+                    );
+                    (10_050_000, 10_000_000)
+                },
+                || {
+                    flush_samples += 1;
+                    10_000_000
+                },
+            )
+            .expect("remote worker migration via cgroup.procs must succeed");
+        assert_eq!(exec_samples, 1);
+        assert_eq!(flush_samples, 1);
+
+        // Exact accounting check (C-M6): 400 us usage-only + 150 us quota debt
+        // + 50 us active execution == EXACTLY 600,000 ns (fails if remote active
+        // settlement were removed!). Mode split preserves 220 us system + 380 us user.
+        let src_stats = src.get_stats();
+        assert_eq!(
+            src_stats.cpu_time_ns, 600_000,
+            "source cgroup must receive exact 400 us usage + 150 us quota + 50 us active delta"
+        );
+        assert_eq!(src_stats.cpu_system_ns, 220_000);
+        assert_eq!(src_stats.cpu_user_ns, 380_000);
+        assert_eq!(dst.get_stats().cpu_time_ns, 0);
+
+        // Verify `cpu.stat` renders exact `usage_usec`, `user_usec`, and `system_usec` (B-M3-02).
+        let src_stat_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(src.id(), CtrlKind::CpuStat.index()),
+            cgroup_id: src.id(),
+            kind: CtrlKind::CpuStat,
+            _heap_charge: None,
+        };
+        let mut stat_buf = [0u8; 256];
+        let stat_len = src_stat_inode
+            .read_at(0, &mut stat_buf)
+            .expect("read src cpu.stat");
+        let stat_str = core::str::from_utf8(&stat_buf[..stat_len]).expect("utf8 cpu.stat");
+        assert!(
+            stat_str.contains("usage_usec 600\nuser_usec 380\nsystem_usec 220\n"),
+            "cpu.stat must expose exact mode split, got:\n{stat_str}"
+        );
+
+        // Both PCB debt fields are cleared and membership moved to `dst`.
+        {
+            let pcb = worker_arc.lock();
+            assert_eq!(pcb.cgroup_id, dst.id());
+            assert_eq!(pcb.cpu_quota_debt_ns, 0);
+            assert_eq!(pcb.exec_ext().cpu_quota_sys_debt_ns, 0);
+            assert_eq!(pcb.exec_ext().cpu_usage_debt_ns, 0);
+            assert_eq!(pcb.exec_ext().cpu_usage_sys_debt_ns, 0);
+            assert_eq!(pcb.eevdf.exec_start_ns, 10_050_000);
+        }
+        // Historical 400 us usage-only debt must NOT have been charged against
+        // source's 300 us finite quota window: only 150 us + 50 us = 200 us (< 300 us)
+        // hit the finite quota, so `src` remains unthrottled (`cpu_nr_throttled == 0`).
+        assert_eq!(
+            src_stats.cpu_nr_throttled, 0,
+            "400 us usage-only debt must never trip the 300 us finite quota"
+        );
+        // Confirming quota window holds exactly 200 us: charging 150 us more trips 300 us quota!
+        assert!(matches!(
+            cgroup::charge_cgroup_exec(src.id(), 150_000, 10_000_000),
+            cgroup::CpuQuotaStatus::Throttled(_)
+        ));
+        assert_eq!(src.get_stats().cpu_nr_throttled, 1);
+
+        // Migration failure rollback: target `pids.max = 0` rejects moving worker
+        // into `blocked_dst`. Install a tight 20 us finite quota on `dst` so
+        // settling `+30 us` active execution (`10_080_000`) trips `dst`'s quota
+        // BEFORE `migrate_task` fails — verifying BOTH exact stats (`150,000 ns`)
+        // AND failure-path remote throttle-expiry notification on CPU 1 (C9-m2)!
+        dst.set_limit(CgroupLimits {
+            cpu_max: Some((20, 100_000)),
+            ..Default::default()
+        })
+        .expect("set 20us quota on dst for rollback throttle check");
+        let blocked_dst = fx.create_cgroup(parent.id());
+        blocked_dst
+            .set_limit(CgroupLimits {
+                pids_max: Some(0),
+                ..Default::default()
+            })
+            .expect("set pids.max=0");
+        {
+            let mut pcb = worker_arc.lock();
+            pcb.cpu_quota_debt_cgid = dst.id();
+            {
+                let ext = pcb.exec_ext_mut();
+                ext.cpu_usage_debt_ns = 120_000;
+                ext.cpu_usage_sys_debt_ns = 50_000;
+            }
+        }
+        // Clear both CPU 0 and CPU 1 throttle trackers before testing the
+        // rollback notification and verify CPU 1 starts strictly empty (C10-M1).
+        cgroup::reset_throttle_tracker_on_cpu_for_test(0);
+        cgroup::reset_throttle_tracker_on_cpu_for_test(1);
+        assert!(
+            cgroup::earliest_throttle_expiry_ns(1).is_none(),
+            "remote CPU 1 throttle tracker must start empty before rollback check (C10-M1)"
+        );
+        let blocked_procs = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(blocked_dst.id(), CtrlKind::Procs.index()),
+            cgroup_id: blocked_dst.id(),
+            kind: CtrlKind::Procs,
+            _heap_charge: None,
+        };
+        assert_eq!(
+            blocked_procs.write_content_with_clock(
+                &pid_text,
+                || (10_080_000, 10_000_000),
+                || 10_000_000,
+            ),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(worker_arc.lock().cgroup_id, dst.id());
+        assert_eq!(dst.get_stats().cpu_time_ns, 150_000);
+        assert_eq!(dst.get_stats().cpu_system_ns, 50_000);
+        assert_eq!(dst.get_stats().cpu_user_ns, 100_000);
+        assert_eq!(
+            dst.get_stats().cpu_nr_throttled,
+            1,
+            "failed migration must still commit source quota throttle (C9-m2)"
+        );
+        assert!(
+            cgroup::earliest_throttle_expiry_ns(1).is_some(),
+            "failed remote migration must propagate source throttle expiry to remote owner CPU 1 (A8-MAJOR-05 / C9-m2)"
+        );
+        assert_eq!(blocked_dst.get_stats().cpu_time_ns, 0);
+        // Restore dst to unlimited so teardown leaves host clean.
+        dst.set_limit(CgroupLimits {
+            cpu_max: Some((u64::MAX, 100_000)),
+            ..Default::default()
+        })
+        .expect("restore dst unlimited");
+
+        // M4-01: Sub-microsecond system growth MUST NEVER decrease exported `user_usec`!
+        let mono_cg = fx.create_cgroup(parent.id());
+        let mono_stat_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(mono_cg.id(), CtrlKind::CpuStat.index()),
+            cgroup_id: mono_cg.id(),
+            kind: CtrlKind::CpuStat,
+            _heap_charge: None,
+        };
+        assert!(cgroup::try_charge_cgroup_usage_only_split(
+            mono_cg.id(),
+            1_100,
+            200
+        )); // user = 900 ns (0 us), sys = 200 ns (0 us), total = 1100 ns (1 us)
+        let mut sbuf = [0u8; 256];
+        let slen1 = mono_stat_inode.read_at(0, &mut sbuf).expect("cpu.stat 1");
+        let s1 = core::str::from_utf8(&sbuf[..slen1]).expect("utf8 1");
+        assert!(
+            s1.contains("usage_usec 1\nuser_usec 0\nsystem_usec 0\n"),
+            "got:\n{s1}"
+        );
+        assert!(cgroup::try_charge_cgroup_usage_only_split(
+            mono_cg.id(),
+            800,
+            800
+        )); // user = 900 ns (0 us), sys = 1000 ns (1 us), total = 1900 ns (1 us)
+        let slen2 = mono_stat_inode.read_at(0, &mut sbuf).expect("cpu.stat 2");
+        let s2 = core::str::from_utf8(&sbuf[..slen2]).expect("utf8 2");
+        assert!(
+            s2.contains("usage_usec 1\nuser_usec 0\nsystem_usec 1\n"),
+            "got:\n{s2}"
+        );
     }
 }

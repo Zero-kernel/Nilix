@@ -101,38 +101,35 @@ impl ExitPidIdentity {
     }
 }
 
-/// Heap-admitted overflow storage for deeply nested (`depth >= 2`) PID
-/// namespace PGID identities. Sharing one `Arc` across forked/inherited
-/// members charges `HeapClass::CoreProcess` once and releases it automatically
-/// on final drop.
+/// One admitted deep PID path shared by members across fork, group joins and
+/// leader reap. A session and its original group share the same allocation.
 #[derive(Debug)]
 struct AdmittedExitPidIdentity {
     identity: ExitPidIdentity,
     _charge: HeapCharge,
 }
 
-/// Compact preserved PGID identity for `ThreadGroup`.
-///
-/// Stores a single non-root nested PID namespace `(ns_id, local_pgid)` inline
-/// (24 bytes total, zero heap allocation for both root and depth-1 nested
-/// namespaces) and spills to a shared, `HeapClass::CoreProcess`-admitted
-/// `Arc<AdmittedExitPidIdentity>` only for multi-level nesting (depth >= 2).
-/// This preserves `wait4(-pgid)` / `waitid(P_PGID, pgid)` / `setpgid`
-/// resolution after group-leader exit and reap without bypassing heap admission.
+/// Compact non-root PID path for a process group or session. Only one of the
+/// inline mapping and deep allocation is needed. Keeping each at 16 bytes
+/// bounds the cost of retaining both in every job slot.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PgidNsIdentity {
-    inline_ns_id: u64,
-    inline_pgid: u32,
-    extra: Option<Arc<AdmittedExitPidIdentity>>,
+pub(crate) struct PgidNsIdentity(PidPathStorage);
+
+#[derive(Debug, Clone, Default)]
+#[repr(u32)]
+enum PidPathStorage {
+    #[default]
+    Empty,
+    Single {
+        pid: u32,
+        ns_id: u64,
+    },
+    Deep(Arc<AdmittedExitPidIdentity>),
 }
 
 impl PgidNsIdentity {
     pub const fn empty() -> Self {
-        Self {
-            inline_ns_id: 0,
-            inline_pgid: 0,
-            extra: None,
-        }
+        Self(PidPathStorage::Empty)
     }
 
     pub fn try_from_exit_identity(identity: ExitPidIdentity) -> Result<Self, AllocError> {
@@ -150,11 +147,10 @@ impl PgidNsIdentity {
             return Ok(Self::empty());
         }
         if non_root_count == 1 {
-            return Ok(Self {
-                inline_ns_id: last_ns_id,
-                inline_pgid: last_pgid,
-                extra: None,
-            });
+            return Ok(Self(PidPathStorage::Single {
+                pid: last_pgid,
+                ns_id: last_ns_id,
+            }));
         }
         let arc_bytes = arc_charge_bytes::<AdmittedExitPidIdentity>().map_err(|_| AllocError)?;
         let arc_reservation =
@@ -164,11 +160,7 @@ impl PgidNsIdentity {
             identity,
             _charge: charge,
         })?;
-        Ok(Self {
-            inline_ns_id: last_ns_id,
-            inline_pgid: last_pgid,
-            extra: Some(extra),
-        })
+        Ok(Self(PidPathStorage::Deep(extra)))
     }
 
     #[cfg(test)]
@@ -178,7 +170,7 @@ impl PgidNsIdentity {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inline_ns_id == 0 && self.extra.is_none()
+        matches!(self.0, PidPathStorage::Empty)
     }
 
     #[inline]
@@ -186,12 +178,13 @@ impl PgidNsIdentity {
         if namespace_id == 0 {
             return None;
         }
-        if self.inline_ns_id == namespace_id {
-            return Some(self.inline_pgid as ProcessId);
+        match &self.0 {
+            PidPathStorage::Single { ns_id, pid } if *ns_id == namespace_id => {
+                Some(*pid as ProcessId)
+            }
+            PidPathStorage::Deep(full) => full.identity.pid_in(namespace_id),
+            _ => None,
         }
-        self.extra
-            .as_ref()
-            .and_then(|full| full.identity.pid_in(namespace_id))
     }
 }
 
