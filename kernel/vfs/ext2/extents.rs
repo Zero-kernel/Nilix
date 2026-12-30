@@ -1408,10 +1408,6 @@ impl ExtentTxBuilder {
             if needed.is_none_or(|end| end > journal.max_len) {
                 return Err(FsError::NotSupported);
             }
-        } else {
-            fs.pending_checkpoint
-                .lock()
-                .prepare_slots(&self.homes[..self.count])?;
         }
         Ok(())
     }
@@ -2665,17 +2661,6 @@ impl Ext2Fs {
             next_raw.mtime = ts;
             next_raw.ctime = ts;
             let mut tx = ExtentTxBuilder::try_new(block_size_usize)?;
-            if self.nojournal {
-                // Flush pending checkpoint first if full so `prepare_slots`
-                // succeeds cleanly before touching the retained block.
-                if let Err(FsError::Busy) = self
-                    .pending_checkpoint
-                    .lock()
-                    .prepare_slots(&[inode_target.block])
-                {
-                    self.checkpoint_pending_journal(journal, scratch)?;
-                }
-            }
             tx.stage_inode_preflight(self, journal, inode_target, &next_raw, scratch)?;
             Some((tx, next_raw))
         } else {
@@ -2764,7 +2749,9 @@ impl Ext2Fs {
                 self.read_block(phys, scratch.block_mut())?;
                 scratch.block_mut()[head_off..head_end].fill(0);
                 if let Err(error) = self.write_block(phys, scratch.block()) {
-                    self.io_faulted.store(true, Ordering::Release);
+                    if !Self::is_clean_presubmit_error(error) {
+                        self.io_faulted.store(true, Ordering::Release);
+                    }
                     return Err(error);
                 }
                 inode.zero_cached_range(
@@ -2784,7 +2771,9 @@ impl Ext2Fs {
                 self.read_block(phys, scratch.block_mut())?;
                 scratch.block_mut()[..tail_off].fill(0);
                 if let Err(error) = self.write_block(phys, scratch.block()) {
-                    self.io_faulted.store(true, Ordering::Release);
+                    if zeroed_any || !Self::is_clean_presubmit_error(error) {
+                        self.io_faulted.store(true, Ordering::Release);
+                    }
                     return Err(error);
                 }
                 inode.zero_cached_range(

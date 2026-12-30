@@ -4128,6 +4128,9 @@ impl FileHandle {
                 kernel_core::fs_notify::IN_MODIFY,
             );
         }
+        if sync {
+            finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
+        }
         Ok(n)
     }
 
@@ -4256,7 +4259,7 @@ impl FileHandle {
             // blocking disk/device I/O.
             let _pos_guard = self.offset.lock_pos();
             let (n, final_offset) = if direct_align.is_some() {
-                self.inode.append_write_direct(data, sync)?
+                self.inode.append_write_direct(data, false)?
             } else if sync {
                 self.inode.append_write(data)?
             } else {
@@ -4275,6 +4278,9 @@ impl FileHandle {
                     kernel_core::fs_notify::IN_MODIFY,
                 );
             }
+            if sync {
+                finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
+            }
             return Ok(n);
         }
 
@@ -4288,7 +4294,7 @@ impl FileHandle {
             if !data.is_empty() && !write_pos.is_multiple_of(align as u64) {
                 return Err(FsError::Invalid);
             }
-            self.inode.write_direct_at(write_pos, data, sync)?
+            self.inode.write_direct_at(write_pos, data, false)?
         } else if !self.seekable && flags.is_nonblock() {
             self.inode.write_at_nonblock(write_pos, data)?
         } else if sync {
@@ -4310,6 +4316,9 @@ impl FileHandle {
                 self.flags,
                 kernel_core::fs_notify::IN_MODIFY,
             );
+        }
+        if sync {
+            finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
         }
         Ok(n)
     }
@@ -4370,7 +4379,7 @@ impl FileHandle {
                 }
             } else if direct_align.is_some() {
                 self.inode
-                    .append_write_direct(data, sync)
+                    .append_write_direct(data, false)
                     .map(|(count, _)| count)
             } else if sync {
                 self.inode.append_write(data).map(|(count, _)| count)
@@ -4386,7 +4395,7 @@ impl FileHandle {
                 None => self.inode.write_buffered_at(offset, data),
             }
         } else if direct_align.is_some() {
-            self.inode.write_direct_at(offset, data, sync)
+            self.inode.write_direct_at(offset, data, false)
         } else if sync {
             self.inode.write_at(offset, data)
         } else {
@@ -4403,6 +4412,9 @@ impl FileHandle {
                     self.flags,
                     kernel_core::fs_notify::IN_MODIFY,
                 );
+            }
+            if sync {
+                finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
             }
         }
         res
@@ -4548,6 +4560,25 @@ fn sync_open_file_barrier(
     }
 }
 
+/// Complete post-publication durability for `O_SYNC` / `O_DSYNC` writes on an
+/// open file handle after file-offset advancement and I/O byte accounting have
+/// already settled. Never surfaces `FsError::Again` after publication (which
+/// would invite a duplicate `O_APPEND` retry).
+fn finish_open_sync_write_barrier(
+    inode: &Arc<dyn Inode>,
+    offset: &SharedFileOffset,
+    flags: OpenFlags,
+) -> Result<(), FsError> {
+    if !flags.is_sync() {
+        return Ok(());
+    }
+    let data_only = (flags.0 & OpenFlags::O_SYNC) != OpenFlags::O_SYNC;
+    match sync_open_file_barrier(inode, offset, data_only) {
+        Ok(()) | Err(FsError::Invalid | FsError::NotSupported) => Ok(()),
+        Err(_) => Err(FsError::Io),
+    }
+}
+
 fn finish_rwf_sync_barrier(
     inode: &Arc<dyn Inode>,
     offset: &SharedFileOffset,
@@ -4561,7 +4592,7 @@ fn finish_rwf_sync_barrier(
     let data_only = (rwf_flags & RWF_SYNC) == 0;
     match sync_open_file_barrier(inode, offset, data_only) {
         Ok(()) | Err(FsError::Invalid | FsError::NotSupported) => Ok(()),
-        Err(err) => Err(SyscallError::from(err)),
+        Err(_) => Err(SyscallError::EIO),
     }
 }
 
@@ -5379,7 +5410,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         };
         if append && self.seekable {
             let (written, final_offset) = if direct_align.is_some() {
-                self.inode.append_write_direct(buf, sync)
+                self.inode.append_write_direct(buf, false)
             } else if sync {
                 self.inode.append_write(buf)
             } else {
@@ -5401,6 +5432,10 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     kernel_core::fs_notify::IN_MODIFY,
                 );
             }
+            if cur_flags.is_sync() && (rwf_flags & (RWF_DSYNC | RWF_SYNC) == 0) {
+                finish_open_sync_write_barrier(&self.inode, &self.offset, cur_flags)
+                    .map_err(SyscallError::from)?;
+            }
             return Ok(written);
         }
         let write_pos = *self.offset.lock();
@@ -5408,7 +5443,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             if !buf.is_empty() && !write_pos.is_multiple_of(align as u64) {
                 return Err(SyscallError::EINVAL);
             }
-            self.inode.write_direct_at(write_pos, buf, sync)
+            self.inode.write_direct_at(write_pos, buf, false)
         } else if !self.seekable && cur_flags.is_nonblock() {
             self.inode.write_at_nonblock(write_pos, buf)
         } else if sync {
@@ -5431,6 +5466,10 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 self.flags,
                 kernel_core::fs_notify::IN_MODIFY,
             );
+        }
+        if cur_flags.is_sync() && (rwf_flags & (RWF_DSYNC | RWF_SYNC) == 0) {
+            finish_open_sync_write_barrier(&self.inode, &self.offset, cur_flags)
+                .map_err(SyscallError::from)?;
         }
         Ok(written)
     }
@@ -5581,14 +5620,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         .map_err(SyscallError::from)?;
         let count = if append {
             if direct_align.is_some() {
-                self.inode.append_write_direct(data, sync).map(|(c, _)| c)
+                self.inode.append_write_direct(data, false).map(|(c, _)| c)
             } else if sync {
                 self.inode.append_write(data).map(|(c, _)| c)
             } else {
                 self.inode.append_write_buffered(data).map(|(c, _)| c)
             }
         } else if direct_align.is_some() {
-            self.inode.write_direct_at(offset, data, sync)
+            self.inode.write_direct_at(offset, data, false)
         } else if sync {
             self.inode.write_at(offset, data)
         } else {
@@ -5608,6 +5647,10 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 self.flags,
                 kernel_core::fs_notify::IN_MODIFY,
             );
+        }
+        if cur_flags.is_sync() && (rwf_flags & (RWF_DSYNC | RWF_SYNC) == 0) {
+            finish_open_sync_write_barrier(&self.inode, &self.offset, cur_flags)
+                .map_err(SyscallError::from)?;
         }
         Ok(count)
     }

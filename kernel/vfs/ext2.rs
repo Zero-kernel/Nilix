@@ -854,10 +854,8 @@ pub fn run_ext2_mutation_scratch_self_test() {
             superblock_image: Ext2BlockBuf::empty(),
             tx_images: Ext2BlockBuf::empty(),
             checkpoint_buf: Ext2BlockBuf::empty(),
-            checkpoint_order: Vec::new(),
-            checkpoint_runs: Vec::new(),
-            checkpoint_order_charge: None,
-            checkpoint_runs_charge: None,
+            checkpoint_order: AdmittedVec::empty(),
+            checkpoint_runs: AdmittedVec::empty(),
         };
         let entry = JournalOverlayEntry {
             home: 3,
@@ -5460,20 +5458,57 @@ impl PendingCheckpointEntry {
     }
 }
 
-/// Allocate a fixed-length vector charged to `HeapClass::FilesystemIo`.
-fn try_alloc_admitted_vec<T: Copy>(len: usize, fill: T) -> Result<(Vec<T>, HeapCharge), FsError> {
-    let estimated = mm::vec_charge_bytes::<T>(len).map_err(|_| FsError::NoMem)?;
-    let mut reservation =
-        mm::try_reserve_heap(HeapClass::FilesystemIo, estimated).map_err(|_| FsError::NoMem)?;
-    let mut vec = Vec::new();
-    vec.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
-    let actual = mm::vec_charge_bytes::<T>(vec.capacity()).map_err(|_| FsError::NoMem)?;
-    reservation.resize(actual).map_err(|_| FsError::NoMem)?;
-    let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
-    for _ in 0..len {
-        vec.push(fill);
+/// Fixed-capacity `Vec<T>` paired with its `HeapClass::FilesystemIo` charge.
+/// Field order guarantees the backing buffer is always dropped before its heap
+/// charge is released, including during early error returns on construction.
+struct AdmittedVec<T> {
+    data: Vec<T>,
+    _charge: Option<HeapCharge>,
+}
+
+impl<T> AdmittedVec<T> {
+    const fn empty() -> Self {
+        Self {
+            data: Vec::new(),
+            _charge: None,
+        }
     }
-    Ok((vec, charge))
+
+    fn try_new_filled(len: usize, fill: T) -> Result<Self, FsError>
+    where
+        T: Copy,
+    {
+        let estimated = mm::vec_charge_bytes::<T>(len).map_err(|_| FsError::NoMem)?;
+        let mut reservation =
+            mm::try_reserve_heap(HeapClass::FilesystemIo, estimated).map_err(|_| FsError::NoMem)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
+        let actual = mm::vec_charge_bytes::<T>(data.capacity()).map_err(|_| FsError::NoMem)?;
+        reservation.resize(actual).map_err(|_| FsError::NoMem)?;
+        let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
+        for _ in 0..len {
+            data.push(fill);
+        }
+        Ok(Self {
+            data,
+            _charge: Some(charge),
+        })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.data
+    }
 }
 
 /// Leaf-locked buffer of committed-but-uncheckpointed metadata post-images for
@@ -5632,13 +5667,9 @@ struct Ext2Journal {
     /// checkpoint runs on devices with `supports_coalesced_write()`.
     checkpoint_buf: Ext2BlockBuf,
     /// Pre-allocated scratch for sorting delayed-checkpoint homes off the kernel stack.
-    checkpoint_order: Vec<(u32, usize)>,
+    checkpoint_order: AdmittedVec<(u32, usize)>,
     /// Pre-allocated scratch for coalescing contiguous checkpoint runs off the kernel stack.
-    checkpoint_runs: Vec<(u32, usize, usize)>,
-    // Field order is load-bearing: `checkpoint_order` and `checkpoint_runs` are
-    // dropped before their retained filesystem heap charges are released.
-    checkpoint_order_charge: Option<HeapCharge>,
-    checkpoint_runs_charge: Option<HeapCharge>,
+    checkpoint_runs: AdmittedVec<(u32, usize, usize)>,
 }
 
 impl Ext2Journal {
@@ -5662,10 +5693,8 @@ impl Ext2Journal {
             superblock_image: Ext2BlockBuf::empty(),
             tx_images: Ext2BlockBuf::empty(),
             checkpoint_buf: Ext2BlockBuf::empty(),
-            checkpoint_order: Vec::new(),
-            checkpoint_runs: Vec::new(),
-            checkpoint_order_charge: None,
-            checkpoint_runs_charge: None,
+            checkpoint_order: AdmittedVec::empty(),
+            checkpoint_runs: AdmittedVec::empty(),
         }
     }
 
@@ -10386,21 +10415,16 @@ impl Ext2Fs {
         };
 
         let superblock_image = Ext2BlockBuf::try_new_zeroed(block_len)?;
-        let (checkpoint_order, checkpoint_order_charge) = if block_len == PAGE_SIZE {
-            let (vec, charge) =
-                try_alloc_admitted_vec(PENDING_CHECKPOINT_MAX_BLOCKS, (0u32, 0usize))?;
-            (vec, Some(charge))
+        let checkpoint_order = if block_len == PAGE_SIZE {
+            AdmittedVec::try_new_filled(PENDING_CHECKPOINT_MAX_BLOCKS, (0u32, 0usize))?
         } else {
-            (Vec::new(), None)
+            AdmittedVec::empty()
         };
-        let (checkpoint_runs, checkpoint_runs_charge) =
-            if block_len == PAGE_SIZE && self.dev.supports_coalesced_write() {
-                let (vec, charge) =
-                    try_alloc_admitted_vec(PENDING_CHECKPOINT_MAX_BLOCKS, (0u32, 0usize, 0usize))?;
-                (vec, Some(charge))
-            } else {
-                (Vec::new(), None)
-            };
+        let checkpoint_runs = if block_len == PAGE_SIZE && self.dev.supports_coalesced_write() {
+            AdmittedVec::try_new_filled(PENDING_CHECKPOINT_MAX_BLOCKS, (0u32, 0usize, 0usize))?
+        } else {
+            AdmittedVec::empty()
+        };
 
         Ok(Ext2Journal {
             blocks,
@@ -10420,8 +10444,6 @@ impl Ext2Fs {
             checkpoint_buf,
             checkpoint_order,
             checkpoint_runs,
-            checkpoint_order_charge,
-            checkpoint_runs_charge,
         })
     }
 
@@ -15081,6 +15103,56 @@ impl Ext2Fs {
         Ok(())
     }
 
+    /// Preflight any interrupted, rollover, or capacity checkpoint and
+    /// delayed-buffer slot allocation BEFORE modifying an existing mapped data
+    /// block on a non-pipelined path.
+    fn preflight_checkpoint_for_tx(
+        &self,
+        journal: &mut Ext2Journal,
+        metadata_blocks: usize,
+        homes: &[u32],
+        plan_allows_delayed: bool,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        self.finish_retry_checkpoint_if_needed(journal, scratch)?;
+        let block_len = self.block_size as usize;
+        let use_staged_images = journal.tx_images.len() >= (metadata_blocks + 2) * block_len;
+        let tx_blocks = u32::try_from(metadata_blocks)
+            .ok()
+            .and_then(|blocks| blocks.checked_add(2))
+            .ok_or(FsError::Invalid)?;
+        if journal.pending_txs > 0 {
+            let needs_checkpoint = if self.nojournal {
+                let nojournal_delayed =
+                    block_len == PAGE_SIZE && use_staged_images && plan_allows_delayed;
+                !nojournal_delayed || !self.pending_checkpoint.lock().can_accept(homes)
+            } else {
+                let tx_allows_delayed = self.dev.supports_coalesced_write()
+                    && use_staged_images
+                    && block_len == PAGE_SIZE
+                    && plan_allows_delayed;
+                !tx_allows_delayed
+                    || journal.pending_txs >= PENDING_CHECKPOINT_MAX_TXS
+                    || journal
+                        .tail_logical
+                        .checked_add(tx_blocks)
+                        .is_none_or(|end| end > journal.max_len)
+                    || !self.pending_checkpoint.lock().can_accept(homes)
+            };
+            if needs_checkpoint {
+                self.checkpoint_pending_journal(journal, scratch)?;
+            }
+        }
+        let will_buffer = block_len == PAGE_SIZE
+            && use_staged_images
+            && plan_allows_delayed
+            && (self.nojournal || self.dev.supports_coalesced_write());
+        if will_buffer && !homes.is_empty() {
+            self.pending_checkpoint.lock().prepare_slots(homes)?;
+        }
+        Ok(())
+    }
+
     #[inline]
     fn block_error_to_fs_error(error: block::BlockError) -> FsError {
         match error {
@@ -17064,7 +17136,9 @@ impl Ext2Fs {
                     return Err(JournalTxFailure {
                         error,
                         committed: false,
-                        poison: true,
+                        poison: index > 0
+                            || ordered_data.is_some()
+                            || !Self::is_clean_presubmit_error(error),
                     });
                 }
             }
@@ -17304,6 +17378,7 @@ impl Ext2Fs {
                         })
                     }));
             let append_slice = &journal.tx_images[block_len..(1 + append_blocks) * block_len];
+            let mut noncontig_submitted_any = false;
             let precommit_res = if contiguous_append {
                 let base = slot_base.ok_or(JournalTxFailure {
                     error: FsError::Invalid,
@@ -17319,6 +17394,9 @@ impl Ext2Fs {
                 let mut res = Ok(());
                 if let Some((data_block, data_bytes)) = ordered_data {
                     res = self.write_block(data_block, data_bytes);
+                    if res.is_ok() {
+                        noncontig_submitted_any = true;
+                    }
                 }
                 if res.is_ok() {
                     for delta in 0..append_blocks {
@@ -17331,6 +17409,7 @@ impl Ext2Fs {
                         if res.is_err() {
                             break;
                         }
+                        noncontig_submitted_any = true;
                     }
                 }
                 res
@@ -17348,7 +17427,8 @@ impl Ext2Fs {
                 return Err(JournalTxFailure {
                     error,
                     committed: false,
-                    poison: !(contiguous_append && Self::is_clean_presubmit_error(error)),
+                    poison: !((contiguous_append || !noncontig_submitted_any)
+                        && Self::is_clean_presubmit_error(error)),
                 });
             }
             if !coalesce_append_sentinel {
@@ -17594,7 +17674,7 @@ impl Ext2Fs {
                     return Err(JournalTxFailure {
                         error,
                         committed: false,
-                        poison: true,
+                        poison: ordered_data.is_some() || !Self::is_clean_presubmit_error(error),
                     });
                 }
                 journal.start = journal.first;
@@ -18126,15 +18206,16 @@ impl Ext2Fs {
         }
         let count = self.pending_checkpoint.lock().len;
         if journal.checkpoint_order.len() < count {
-            let (order, charge) =
-                try_alloc_admitted_vec(PENDING_CHECKPOINT_MAX_BLOCKS.max(count), (0u32, 0usize))?;
-            journal.checkpoint_order = order;
-            journal.checkpoint_order_charge = Some(charge);
+            journal.checkpoint_order = AdmittedVec::try_new_filled(
+                PENDING_CHECKPOINT_MAX_BLOCKS.max(count),
+                (0u32, 0usize),
+            )?;
         }
         {
             let pending = self.pending_checkpoint.lock();
+            let order = journal.checkpoint_order.as_mut_slice();
             for (idx, entry) in pending.entries[..count].iter().enumerate() {
-                journal.checkpoint_order[idx] = (entry.home, idx);
+                order[idx] = (entry.home, idx);
             }
         }
         if count > 0 {
@@ -18145,14 +18226,17 @@ impl Ext2Fs {
             if (self.async_commit || self.nobarrier) && !self.nojournal {
                 self.flush_device()?;
             }
-            for i in 1..count {
-                let key = journal.checkpoint_order[i];
-                let mut j = i;
-                while j > 0 && journal.checkpoint_order[j - 1].0 > key.0 {
-                    journal.checkpoint_order[j] = journal.checkpoint_order[j - 1];
-                    j -= 1;
+            {
+                let order = journal.checkpoint_order.as_mut_slice();
+                for i in 1..count {
+                    let key = order[i];
+                    let mut j = i;
+                    while j > 0 && order[j - 1].0 > key.0 {
+                        order[j] = order[j - 1];
+                        j -= 1;
+                    }
+                    order[j] = key;
                 }
-                journal.checkpoint_order[j] = key;
             }
             let max_io_bytes =
                 (self.dev.max_sectors_per_bio() as usize).saturating_mul(self.sector_size as usize);
@@ -18162,40 +18246,43 @@ impl Ext2Fs {
 
             if can_pair {
                 if journal.checkpoint_runs.len() < count {
-                    let (runs, charge) = try_alloc_admitted_vec(
+                    journal.checkpoint_runs = AdmittedVec::try_new_filled(
                         PENDING_CHECKPOINT_MAX_BLOCKS.max(count),
                         (0u32, 0usize, 0usize),
                     )?;
-                    journal.checkpoint_runs = runs;
-                    journal.checkpoint_runs_charge = Some(charge);
                 }
                 let mut run_count = 0usize;
                 let mut pos = 0usize;
-                while pos < count {
-                    let base = journal.checkpoint_order[pos].0;
-                    let mut len = 1usize;
-                    while pos + len < count
-                        && len < max_run_blocks
-                        && journal.checkpoint_order[pos + len].0 == base.wrapping_add(len as u32)
-                    {
-                        len += 1;
+                {
+                    let order = journal.checkpoint_order.as_slice();
+                    let runs = journal.checkpoint_runs.as_mut_slice();
+                    while pos < count {
+                        let base = order[pos].0;
+                        let mut len = 1usize;
+                        while pos + len < count
+                            && len < max_run_blocks
+                            && order[pos + len].0 == base.wrapping_add(len as u32)
+                        {
+                            len += 1;
+                        }
+                        runs[run_count] = (base, pos, len);
+                        run_count += 1;
+                        pos += len;
                     }
-                    journal.checkpoint_runs[run_count] = (base, pos, len);
-                    run_count += 1;
-                    pos += len;
                 }
 
                 let mut idx = 0usize;
                 while idx < run_count {
                     if idx + 1 < run_count {
-                        let (b0, p0, n0) = journal.checkpoint_runs[idx];
-                        let (b1, p1, n1) = journal.checkpoint_runs[idx + 1];
+                        let (b0, p0, n0) = journal.checkpoint_runs.as_slice()[idx];
+                        let (b1, p1, n1) = journal.checkpoint_runs.as_slice()[idx + 1];
                         let bytes0 = n0 * block_len;
                         let bytes1 = n1 * block_len;
                         {
                             let pending = self.pending_checkpoint.lock();
+                            let order = journal.checkpoint_order.as_slice();
                             for step in 0..n0 {
-                                let slot = journal.checkpoint_order[p0 + step].1;
+                                let slot = order[p0 + step].1;
                                 let src = pending.entries[slot]
                                     .frame
                                     .as_ref()
@@ -18205,7 +18292,7 @@ impl Ext2Fs {
                                     .copy_from_slice(&src[..block_len]);
                             }
                             for step in 0..n1 {
-                                let slot = journal.checkpoint_order[p1 + step].1;
+                                let slot = order[p1 + step].1;
                                 let src = pending.entries[slot]
                                     .frame
                                     .as_ref()
@@ -18222,12 +18309,13 @@ impl Ext2Fs {
                         )?;
                         idx += 2;
                     } else {
-                        let (b0, p0, n0) = journal.checkpoint_runs[idx];
+                        let (b0, p0, n0) = journal.checkpoint_runs.as_slice()[idx];
                         let bytes0 = n0 * block_len;
                         {
                             let pending = self.pending_checkpoint.lock();
+                            let order = journal.checkpoint_order.as_slice();
                             for step in 0..n0 {
-                                let slot = journal.checkpoint_order[p0 + step].1;
+                                let slot = order[p0 + step].1;
                                 let src = pending.entries[slot]
                                     .frame
                                     .as_ref()
@@ -18249,7 +18337,7 @@ impl Ext2Fs {
                     }
                 }
             } else {
-                for &(home, slot) in &journal.checkpoint_order[..count] {
+                for &(home, slot) in &journal.checkpoint_order.as_slice()[..count] {
                     {
                         let pending = self.pending_checkpoint.lock();
                         let src = pending.entries[slot]
@@ -19040,6 +19128,7 @@ impl Ext2Fs {
         plan: &SparseGapPlan,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), FsError> {
+        let mut mutated_any = false;
         for &physical in &plan.targets {
             let (start, end) =
                 sparse_gap_target_bounds(&plan.boundaries, physical, self.block_size);
@@ -19050,10 +19139,19 @@ impl Ext2Fs {
                 scratch.block_mut().fill(0);
             }
             scratch.block_mut()[start..end].fill(0);
-            self.write_block(physical, scratch.block())?;
+            if let Err(error) = self.write_block(physical, scratch.block()) {
+                if mutated_any || !Self::is_clean_presubmit_error(error) {
+                    self.io_faulted.store(true, Ordering::Release);
+                }
+                return Err(error);
+            }
+            mutated_any = true;
         }
-        if !plan.targets.is_empty() {
-            self.flush_device()?;
+        if mutated_any {
+            if let Err(error) = self.flush_device() {
+                self.io_faulted.store(true, Ordering::Release);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -21693,6 +21791,26 @@ impl Ext2Inode {
         Ok(bytes_read)
     }
 
+    /// Complete post-publication durability for a direct `O_SYNC`/`O_DSYNC`
+    /// write. Because the data/EOF mutation is already published, any
+    /// durability failure is surfaced as `FsError::Io` (never `FsError::Again`,
+    /// which would invite a duplicate `O_APPEND` retry), while transient
+    /// checkpoint pressure keeps its pending epoch healthy for later retry.
+    fn finish_direct_sync_durability(fs: &Ext2Fs) -> Result<(), FsError> {
+        if fs.dev.durability() == block::DurabilityGuarantee::Unsupported {
+            return Err(FsError::Io);
+        }
+        if (fs.nojournal || fs.retry_checkpoint.load(Ordering::Acquire))
+            && fs.pending_checkpoint_count.load(Ordering::Acquire) != 0
+        {
+            fs.checkpoint_pending_journal_locked()
+                .map_err(|_| FsError::Io)?;
+        }
+        fs.flush_with_retry()?;
+        fs.journal_unflushed.store(false, Ordering::Release);
+        fs.ensure_io_healthy()
+    }
+
     /// Direct (`O_DIRECT`) positioned write bypassing `PAGE_CACHE` with
     /// pre/post page-cache invalidation and optional `O_SYNC` flush barrier.
     fn write_direct_at_impl(&self, offset: u64, data: &[u8], sync: bool) -> Result<usize, FsError> {
@@ -21727,15 +21845,7 @@ impl Ext2Inode {
         // Post-invalidate catches any reader that populated cache concurrently.
         let _ = PAGE_CACHE.invalidate_range(self.cache_id, first_page, last_page);
         if sync {
-            if (fs.nojournal || fs.retry_checkpoint.load(Ordering::Acquire))
-                && fs.pending_checkpoint_count.load(Ordering::Acquire) != 0
-            {
-                fs.checkpoint_pending_journal_locked()?;
-            }
-            match fs.dev.flush() {
-                Ok(()) | Err(block::BlockError::NotSupported) => {}
-                Err(_) => return Err(FsError::Io),
-            }
+            Self::finish_direct_sync_durability(&fs)?;
         }
         page_cache::record_direct_io_write();
         Ok(written)
@@ -21768,15 +21878,7 @@ impl Ext2Inode {
             let _ = PAGE_CACHE.invalidate_range(self.cache_id, first_page, last_page);
         }
         if sync {
-            if (fs.nojournal || fs.retry_checkpoint.load(Ordering::Acquire))
-                && fs.pending_checkpoint_count.load(Ordering::Acquire) != 0
-            {
-                fs.checkpoint_pending_journal_locked()?;
-            }
-            match fs.dev.flush() {
-                Ok(()) | Err(block::BlockError::NotSupported) => {}
-                Err(_) => return Err(FsError::Io),
-            }
+            Self::finish_direct_sync_durability(&fs)?;
         }
         page_cache::record_direct_io_write();
         Ok((written, end_offset))
@@ -22335,10 +22437,16 @@ impl Ext2Inode {
                 fs.preflight_sparse_gap(&committed_raw, old_size, new_size, journal, &mut scratch)?;
             if !sparse_gap.targets.is_empty() {
                 let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
-                fs.finish_retry_checkpoint_if_needed(journal, &mut scratch)?;
+                fs.preflight_checkpoint_for_tx(
+                    journal,
+                    1,
+                    &[inode_target.block],
+                    true,
+                    &mut scratch,
+                )?;
             }
-            publication.pending = !sparse_gap.targets.is_empty();
             fs.zero_sparse_gap(&sparse_gap, &mut scratch)?;
+            publication.pending = !sparse_gap.targets.is_empty();
             drop(sparse_gap);
             let next_raw = stamped(&committed_raw, new_size);
             let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
@@ -22375,16 +22483,26 @@ impl Ext2Inode {
                 fs.map_file_block_with_scratch(&committed_raw, file_block, &mut scratch)?
             {
                 {
+                    let will_free = new_size.div_ceil(block_size) * block_size < old_size;
                     let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
-                    fs.finish_retry_checkpoint_if_needed(journal, &mut scratch)?;
+                    fs.preflight_checkpoint_for_tx(
+                        journal,
+                        1,
+                        &[inode_target.block],
+                        !will_free,
+                        &mut scratch,
+                    )?;
                 }
                 fs.read_block(physical, scratch.block_mut())?;
                 scratch.block_mut()[offset_in_block..].fill(0);
+                if let Err(error) = fs.write_block(physical, scratch.block()) {
+                    if !Ext2Fs::is_clean_presubmit_error(error) {
+                        fs.io_faulted.store(true, Ordering::Release);
+                    }
+                    return Err(error);
+                }
                 publication.pending = true;
-                if let Err(error) = fs
-                    .write_block(physical, scratch.block())
-                    .and_then(|()| fs.flush_device())
-                {
+                if let Err(error) = fs.flush_device() {
                     fs.io_faulted.store(true, Ordering::Release);
                     return Err(error);
                 }
@@ -22709,7 +22827,9 @@ impl Ext2Inode {
                 fs.read_block(physical, scratch.block_mut())?;
                 scratch.block_mut()[head_off..head_end].fill(0);
                 if let Err(error) = fs.write_block(physical, scratch.block()) {
-                    fs.io_faulted.store(true, Ordering::Release);
+                    if !Ext2Fs::is_clean_presubmit_error(error) {
+                        fs.io_faulted.store(true, Ordering::Release);
+                    }
                     return Err(error);
                 }
                 self.zero_cached_range(
@@ -22732,7 +22852,9 @@ impl Ext2Inode {
                 fs.read_block(physical, scratch.block_mut())?;
                 scratch.block_mut()[..tail_off].fill(0);
                 if let Err(error) = fs.write_block(physical, scratch.block()) {
-                    fs.io_faulted.store(true, Ordering::Release);
+                    if zeroed_any || !Ext2Fs::is_clean_presubmit_error(error) {
+                        fs.io_faulted.store(true, Ordering::Release);
+                    }
                     return Err(error);
                 }
                 self.zero_cached_range(
@@ -25255,7 +25377,13 @@ impl Ext2Inode {
                 } else {
                     {
                         let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
-                        if let Err(error) = fs.finish_retry_checkpoint_if_needed(journal, scratch) {
+                        if let Err(error) = fs.preflight_checkpoint_for_tx(
+                            journal,
+                            1,
+                            &[inode_target.block],
+                            true,
+                            scratch,
+                        ) {
                             return fail(error, written);
                         }
                     }
@@ -27114,15 +27242,19 @@ mod ext2_fastpath_tests {
     }
 
     fn synthetic_4k_ext3_image() -> Vec<u8> {
+        synthetic_4k_ext3_image_blocks(TOTAL_BLOCKS)
+    }
+
+    fn synthetic_4k_ext3_image_blocks(total_blocks: usize) -> Vec<u8> {
         let mut image = Vec::new();
         image
-            .try_reserve_exact(TOTAL_BLOCKS * BLK)
+            .try_reserve_exact(total_blocks * BLK)
             .expect("4k ext3 test image");
         // lint-fallible: PREALLOCATED(test fixture try_reserve_exact above)
-        image.resize(TOTAL_BLOCKS * BLK, 0u8);
+        image.resize(total_blocks * BLK, 0u8);
 
         let uuid = [0x42u8; 16];
-        let free_blocks = (TOTAL_BLOCKS as u32) - FIRST_FREE_BLOCK;
+        let free_blocks = (total_blocks as u32) - FIRST_FREE_BLOCK;
         // Block layout for 4 KiB ext3 (first_data_block = 0):
         //   0: superblock (at byte 1024)
         //   1: BGDT
@@ -27130,18 +27262,18 @@ mod ext2_fastpath_tests {
         //   3: inode bitmap
         //   4: inode table (32 inodes * 128 B = 4096 B)
         //   5: root dir data block
-        //   8..20: journal (12 contiguous 4 KiB blocks)
-        //   20..64: free data blocks
+        //   6..18: journal (12 contiguous 4 KiB blocks)
+        //   18..total_blocks: free data blocks
         let mut sb: Ext2Superblock = unsafe { core::mem::zeroed() };
         sb.inodes_count = 32;
-        sb.blocks_count = TOTAL_BLOCKS as u32;
+        sb.blocks_count = total_blocks as u32;
         sb.free_blocks_count = free_blocks;
         sb.free_inodes_count = 32 - 11; // 1..=10 + 12 allocated
         sb.first_data_block = 0;
         sb.log_block_size = 2; // 1024 << 2 = 4096
         sb.log_frag_size = 2;
-        sb.blocks_per_group = TOTAL_BLOCKS as u32;
-        sb.frags_per_group = TOTAL_BLOCKS as u32;
+        sb.blocks_per_group = total_blocks as u32;
+        sb.frags_per_group = total_blocks as u32;
         sb.inodes_per_group = 32;
         sb.magic = EXT2_SUPER_MAGIC;
         sb.state = 1;
@@ -28225,6 +28357,7 @@ mod ext2_fastpath_tests {
                 // leave the mount healthy.
                 assert_eq!(file.write_buffered_at(size, &[0x4a; 10]), Ok(10));
                 if rearm_second_exhaustion {
+                    *dev.op_log.lock() = Some(Vec::new());
                     *dev.pressure.lock() = Some((0, 4, error));
                     assert_eq!(
                         file.flush_dirty_to_disk_with_fs(&fs),
@@ -28236,6 +28369,26 @@ mod ext2_fastpath_tests {
                     assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), pending);
                     assert!(!file.dirty.read().is_empty());
                     assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 1);
+                    assert!(
+                        fs.dirty_inodes
+                            .lock()
+                            .iter()
+                            .any(|entry| entry.inode.cache_id == file.cache_id),
+                        "inode must remain registered in dirty_inodes after recoverable writeback error"
+                    );
+                    let retry_ops = dev.op_log.lock().take().unwrap();
+                    let journal_first_sector = u64::from(JOURNAL_FIRST_PHYS) * (BLK as u64 / 512);
+                    assert_eq!(
+                        retry_ops.len(),
+                        4,
+                        "second exhaustion must attempt only the 4 retries on the blocked checkpoint"
+                    );
+                    assert!(
+                        retry_ops
+                            .iter()
+                            .all(|op| !op.ok && op.sector0 < journal_first_sector),
+                        "retry checkpoint must fail before any data or journal write: {retry_ops:?}"
+                    );
                     assert_remount_bytes(dev.durable_snapshot(), size, 0x4a);
                 }
 
@@ -28262,20 +28415,23 @@ mod ext2_fastpath_tests {
                     .iter()
                     .position(|op| op.ok && op.is_journal_clear)
                     .expect("checkpoint must write journal clear J[0]");
-                let home_write_seen = ckpt_ops[..clear_idx].iter().any(|op| {
-                    op.ok && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
-                });
-                let home_barrier_seen = ckpt_ops[..clear_idx]
+                let last_home_idx = ckpt_ops[..clear_idx]
+                    .iter()
+                    .rposition(|op| {
+                        op.ok && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                    })
+                    .expect("checkpoint must write home blocks before journal clear");
+                let home_barrier_after_homes = ckpt_ops[last_home_idx + 1..clear_idx]
                     .iter()
                     .any(|op| op.ok && op.kind == DeviceOpKind::Flush);
-                let clear_barrier_seen = ckpt_ops[clear_idx + 1..]
+                let clear_barrier_after_clear = ckpt_ops[clear_idx + 1..]
                     .iter()
                     .any(|op| op.ok && op.kind == DeviceOpKind::Flush);
                 assert!(
-                    home_write_seen && home_barrier_seen && clear_barrier_seen,
-                    "checkpoint must execute all 4 phases (homes, home barrier, clear, clear barrier)"
+                    home_barrier_after_homes && clear_barrier_after_clear,
+                    "checkpoint must strictly order homes < home barrier < clear < clear barrier"
                 );
-                if failure.is_some() {
+                if let Some((_, attempts, _)) = failure {
                     let mut failed_count = 0usize;
                     for pair in ops.windows(2) {
                         if !pair[0].ok {
@@ -28287,7 +28443,7 @@ mod ext2_fastpath_tests {
                             assert_eq!(pair[1].len1, pair[0].len1);
                         }
                     }
-                    assert_eq!(failed_count, failure.unwrap().1);
+                    assert_eq!(failed_count, attempts);
                 }
             }
         }
@@ -28504,9 +28660,14 @@ mod ext2_fastpath_tests {
 
         // 2) `nojournal` capacity checkpoint runs BEFORE writing `ordered_data`:
         //    exhausting checkpoint retries must leave the existing data block
-        //    untouched on disk and keep the mount healthy for retry.
+        //    untouched on disk and keep the mount healthy for retry without
+        //    mutating retained pending images.
         {
-            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            const BIG_TOTAL_BLOCKS: usize = 192;
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image_blocks(
+                BIG_TOTAL_BLOCKS,
+            )))
+            .unwrap();
             let key = Arc::as_ptr(&dev) as *const () as usize;
             let opts = Ext2MountOptions {
                 nojournal: true,
@@ -28520,15 +28681,20 @@ mod ext2_fastpath_tests {
             let data_phys = file.raw.read().block[0];
             assert!(data_phys >= FIRST_FREE_BLOCK);
 
-            // Fill pending_checkpoint to capacity with valid spare block homes
-            // (excluding inode table block 4) so the next InodeUpdate triggers
-            // the `nojournal` capacity checkpoint.
+            // Fill pending_checkpoint to capacity with 128 UNIQUE unused spare
+            // block numbers (excluding metadata blocks and `data_phys`), so the
+            // next InodeUpdate triggers the `nojournal` capacity checkpoint and
+            // retrying completes against the untouched retained table.
             {
                 let mut pending = fs.pending_checkpoint.lock();
                 pending.ensure_allocated().unwrap();
+                let mut unique_spares =
+                    (FIRST_FREE_BLOCK..BIG_TOTAL_BLOCKS as u32).filter(|&blk| blk != data_phys);
                 for slot in 0..PENDING_CHECKPOINT_MAX_BLOCKS {
                     let frame = Ext2PageFrame::try_new().unwrap();
-                    pending.entries[slot].home = 18 + (slot as u32 % (TOTAL_BLOCKS as u32 - 18));
+                    pending.entries[slot].home = unique_spares
+                        .next()
+                        .expect("192-block image provides >=128 unique spare blocks");
                     pending.entries[slot].frame = Some(frame);
                 }
                 pending.len = PENDING_CHECKPOINT_MAX_BLOCKS;
@@ -28546,34 +28712,30 @@ mod ext2_fastpath_tests {
             assert_eq!(file.flush_dirty_to_disk_with_fs(&fs), Err(FsError::Again));
             assert_eq!(fs.ensure_io_healthy(), Ok(()));
             assert!(fs.retry_checkpoint.load(Ordering::Acquire));
+            assert_eq!(
+                fs.pending_checkpoint_count.load(Ordering::Acquire),
+                PENDING_CHECKPOINT_MAX_BLOCKS
+            );
             // Existing data block on media must still hold 0x33 (NOT 0x44).
             let off = data_phys as usize * BLK;
             assert!(dev.state.lock().live[off..off + BLK]
                 .iter()
                 .all(|&b| b == 0x33));
 
-            // Clear pressure and retry: capacity checkpoint completes and the
-            // overwrite succeeds cleanly.
+            // Clear pressure and retry WITHOUT mutating `pending_checkpoint`:
+            // the 128 retained unique entries checkpoint cleanly and the
+            // overwrite succeeds.
             *dev.pressure.lock() = None;
-            // Point the synthetic entries to an unused spare block so restoring
-            // them during checkpoint doesn't overwrite `data_phys`.
-            {
-                let spare = (FIRST_FREE_BLOCK..TOTAL_BLOCKS as u32)
-                    .find(|&b| b != data_phys)
-                    .unwrap();
-                let mut pending = fs.pending_checkpoint.lock();
-                for slot in 0..pending.len {
-                    pending.entries[slot].home = spare;
-                }
-            }
             assert_eq!(file.flush_dirty_to_disk_with_fs(&fs), Ok(true));
             assert_eq!(file.sync_inode(false), Some(Ok(())));
+            assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), 0);
             assert_remount_bytes(dev.durable_snapshot(), BLK as u64, 0x44);
         }
 
         // 3) `nojournal` block-reuse boundary: freeing an indirect mapping block
-        //    must drain pending_checkpoint first so reallocating that block as
-        //    file data cannot be overwritten by a stale pending image.
+        //    must drain pending_checkpoint first so reallocating that exact
+        //    physical block as another file's data cannot be overwritten by a
+        //    stale pending metadata image.
         {
             let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
             let key = Arc::as_ptr(&dev) as *const () as usize;
@@ -28590,20 +28752,67 @@ mod ext2_fastpath_tests {
             }
             let ind_phys = file.raw.read().block[EXT2_IND_BLOCK];
             assert!(ind_phys >= FIRST_FREE_BLOCK);
-            // Truncate back to 0: freeing blocks must checkpoint pending metadata.
-            assert_eq!(file.truncate(0), Ok(()));
-            assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), 0);
-            // Reallocate data blocks and sync; verify all bytes match new payload.
-            let new_payload = [0x89u8; BLK];
-            for blk in 0..4u64 {
-                assert_eq!(file.write_at(blk * BLK as u64, &new_payload), Ok(BLK));
+            // Queue a delayed `nojournal` InodeUpdate in `pending_checkpoint`,
+            // then truncate back to 12 direct blocks: keeps blocks 0..12
+            // allocated so `ind_phys` and the 13th data block are the lowest
+            // free blocks, and freeing them must drain the prior pending
+            // checkpoint first (issuing a real checkpoint flush) and never
+            // leave `ind_phys` in `pending_checkpoint`.
+            assert_eq!(file.write_buffered_at(0, &[0x52u8; BLK]), Ok(BLK));
+            {
+                let mut dirty = file.dirty.write();
+                dirty.ts = dirty.ts.wrapping_add(10);
             }
+            assert_eq!(file.flush_dirty_to_disk_with_fs(&fs), Ok(true));
+            assert!(fs.pending_checkpoint_count.load(Ordering::Acquire) > 0);
+            let flushes_before_trunc = dev.flushes.load(Ordering::SeqCst);
+            assert_eq!(file.truncate((12 * BLK) as u64), Ok(()));
+            assert!(
+                dev.flushes.load(Ordering::SeqCst) > flushes_before_trunc,
+                "freeing indirect block under nojournal must checkpoint prior pending metadata first"
+            );
+            let mut probe = [0u8; BLK];
+            assert!(
+                !fs.pending_checkpoint.lock().lookup(ind_phys, &mut probe),
+                "freed indirect block {ind_phys} must not remain in pending_checkpoint"
+            );
+
+            // Create a second file and allocate 2 data blocks: one of them must
+            // deterministically reuse `ind_phys`.
+            let root = fs.root_inode();
+            let other = fs
+                .create(
+                    &root,
+                    "other",
+                    FileMode::regular(0o644),
+                    &crate::topology::write().setup(0, 0),
+                )
+                .unwrap();
+            let other_ino = other.ino() as u32;
+            let other_ext2 = fs.load_inode(other_ino).unwrap();
+            let new_payload = [0x89u8; BLK];
+            assert_eq!(other_ext2.write_at(0, &new_payload), Ok(BLK));
+            assert_eq!(other_ext2.write_at(BLK as u64, &new_payload), Ok(BLK));
+            let reused = [
+                other_ext2.raw.read().block[0],
+                other_ext2.raw.read().block[1],
+            ];
+            assert!(
+                reused.contains(&ind_phys),
+                "reallocated data blocks {reused:?} must include freed indirect block {ind_phys}"
+            );
             assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
-            assert_remount_bytes(dev.durable_snapshot(), 4 * BLK as u64, 0x89);
+            let rec_dev = Arc::try_new(CoalescingCrashDevice::new(dev.durable_snapshot())).unwrap();
+            let rec_fs = Ext2Fs::mount(rec_dev).unwrap();
+            let rec_other = rec_fs.load_inode(other_ino).unwrap();
+            let mut verify = [0u8; 2 * BLK];
+            assert_eq!(rec_other.read_at(0, &mut verify), Ok(2 * BLK));
+            assert!(verify.iter().all(|&b| b == 0x89));
         }
 
         // 4) `async_commit` and `nobarrier` (journaled) must execute real
-        //    checkpoint durability barriers and retain pending images on pressure.
+        //    checkpoint durability barriers in strict phase order and retain
+        //    pending images on pressure.
         for opts in [
             Ext2MountOptions {
                 async_commit: true,
@@ -28634,13 +28843,367 @@ mod ext2_fastpath_tests {
             assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), pending);
 
             // Retry with pressure cleared: must issue real device flush barriers
-            // even under `nobarrier` before clearing pending frames.
+            // in strict order (pre-home flush < home writes < post-home flush <
+            // journal clear < post-clear flush) even under `nobarrier`.
             *dev.pressure.lock() = None;
+            *dev.op_log.lock() = Some(Vec::new());
             assert_eq!(fs.checkpoint_pending_journal_locked(), Ok(()));
             assert!(dev.flushes.load(Ordering::SeqCst) >= flushes_before + 3);
+            let ops = dev.op_log.lock().take().unwrap();
+            let clear_idx = ops
+                .iter()
+                .position(|op| op.ok && op.is_journal_clear)
+                .expect("retry checkpoint must write journal clear J[0]");
+            let first_home_idx = ops[..clear_idx]
+                .iter()
+                .position(|op| {
+                    op.ok && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                })
+                .expect("retry checkpoint must write home blocks");
+            let last_home_idx = ops[..clear_idx]
+                .iter()
+                .rposition(|op| {
+                    op.ok && matches!(op.kind, DeviceOpKind::Write | DeviceOpKind::BatchWrite)
+                })
+                .expect("retry checkpoint must write home blocks");
+            assert!(
+                ops[..first_home_idx]
+                    .iter()
+                    .any(|op| op.ok && op.kind == DeviceOpKind::Flush),
+                "async_commit/nobarrier checkpoint must flush journal log BEFORE home writes"
+            );
+            assert!(
+                ops[last_home_idx + 1..clear_idx]
+                    .iter()
+                    .any(|op| op.ok && op.kind == DeviceOpKind::Flush),
+                "checkpoint must flush home writes BEFORE journal clear"
+            );
+            assert!(
+                ops[clear_idx + 1..]
+                    .iter()
+                    .any(|op| op.ok && op.kind == DeviceOpKind::Flush),
+                "checkpoint must flush AFTER journal clear"
+            );
             assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), 0);
             assert!(!fs.retry_checkpoint.load(Ordering::Acquire));
             assert_remount_bytes(dev.durable_snapshot(), 160, 0x5e);
+        }
+    }
+
+    #[test]
+    fn rollover_partial_overwrite_exhaustion_preserves_dirty_and_recovers() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        for error in [BlockError::Busy, BlockError::NoMem] {
+            let expected = if error == BlockError::NoMem {
+                FsError::NoMem
+            } else {
+                FsError::Again
+            };
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).unwrap();
+            let file = fs.load_inode(FILE_INO).unwrap();
+
+            // Allocate block 0, checkpoint cleanly, then shrink to 100 bytes so
+            // 3 consecutive partial-block InodeUpdate commits fill J[1..10]
+            // (`tail_logical == 10`) and the 4th triggers a journal rollover.
+            assert_eq!(file.write_buffered_at(0, &[0x10u8; BLK]), Ok(BLK));
+            assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
+            assert_eq!(file.truncate(100), Ok(()));
+            assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
+            let data_phys = file.raw.read().block[0];
+            assert!(data_phys >= FIRST_FREE_BLOCK);
+
+            for step in 1u64..=3 {
+                let payload = [0x20u8 + step as u8; 100];
+                assert_eq!(file.write_buffered_at(step * 100, &payload), Ok(100));
+                assert_eq!(file.flush_dirty_to_disk_with_fs(&fs), Ok(true));
+            }
+            assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), 1);
+
+            // Buffer the 4th partial overwrite and exhaust the rollover
+            // checkpoint: preflight must fail BEFORE touching `data_phys`, keep
+            // the mount healthy, retain the dirty page + `dirty_inodes` entry,
+            // and arm `retry_checkpoint`.
+            assert_eq!(file.write_buffered_at(400, &[0x44u8; 100]), Ok(100));
+            *dev.op_log.lock() = Some(Vec::new());
+            *dev.pressure.lock() = Some((0, 4, error));
+            assert_eq!(
+                file.flush_dirty_to_disk_with_fs(&fs),
+                Err(expected),
+                "rollover checkpoint exhaustion on partial overwrite must stay recoverable"
+            );
+            assert_eq!(fs.ensure_io_healthy(), Ok(()));
+            assert!(fs.retry_checkpoint.load(Ordering::Acquire));
+            assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), 1);
+            assert!(!file.dirty.read().is_empty());
+            assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 1);
+            assert!(fs
+                .dirty_inodes
+                .lock()
+                .iter()
+                .any(|entry| entry.inode.cache_id == file.cache_id));
+
+            let ops = dev.op_log.lock().take().unwrap();
+            let journal_first_sector = u64::from(JOURNAL_FIRST_PHYS) * (BLK as u64 / 512);
+            assert_eq!(ops.len(), 4);
+            assert!(
+                ops.iter()
+                    .all(|op| !op.ok && op.sector0 < journal_first_sector),
+                "rollover checkpoint must run before overwriting mapped data block: {ops:?}"
+            );
+            let data_off = data_phys as usize * BLK;
+            assert!(
+                dev.state.lock().live[data_off + 400..data_off + 500]
+                    .iter()
+                    .all(|&b| b == 0),
+                "mapped data block must remain untouched after rollover preflight exhaustion"
+            );
+
+            // Clear pressure and recover via filesystem-wide `sync()` (proving
+            // `dirty_inodes` registration survived and drives clean recovery).
+            *dev.pressure.lock() = None;
+            assert_eq!(FileSystem::sync(&*fs), Ok(()));
+            assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), 0);
+            assert!(!fs.retry_checkpoint.load(Ordering::Acquire));
+            assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 0);
+
+            let rec_dev = Arc::try_new(CoalescingCrashDevice::new(dev.durable_snapshot())).unwrap();
+            let rec_fs = Ext2Fs::mount(rec_dev).unwrap();
+            let rec_file = rec_fs.load_inode(FILE_INO).unwrap();
+            assert_eq!(rec_file.stat().unwrap().size, 500);
+            let mut buf = [0u8; 500];
+            assert_eq!(rec_file.read_at(0, &mut buf), Ok(500));
+            assert!(buf[0..100].iter().all(|&b| b == 0x10));
+            assert!(buf[100..200].iter().all(|&b| b == 0x21));
+            assert!(buf[200..300].iter().all(|&b| b == 0x22));
+            assert!(buf[300..400].iter().all(|&b| b == 0x23));
+            assert!(buf[400..500].iter().all(|&b| b == 0x44));
+        }
+    }
+
+    #[test]
+    fn truncate_and_punch_hole_clean_presubmit_pressure_recovers() {
+        const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+        const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        for error in [BlockError::Busy, BlockError::NoMem] {
+            let expected = if error == BlockError::NoMem {
+                FsError::NoMem
+            } else {
+                FsError::Again
+            };
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).unwrap();
+            let file = fs.load_inode(FILE_INO).unwrap();
+            assert_eq!(file.write_at(0, &[0x66u8; BLK]), Ok(BLK));
+            assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
+
+            // 1) Partial tail-block zeroing during `truncate` shrink: clean
+            //    initial pre-submission pressure must NOT poison `io_faulted`.
+            *dev.pressure.lock() = Some((0, 4, error));
+            assert_eq!(file.truncate(1024), Err(expected));
+            assert_eq!(fs.ensure_io_healthy(), Ok(()));
+            *dev.pressure.lock() = None;
+            assert_eq!(file.truncate(1024), Ok(()));
+
+            // 2) Sparse-gap grow (`zero_sparse_gap`): clean initial pressure
+            //    must NOT poison `io_faulted`.
+            *dev.pressure.lock() = Some((0, 4, error));
+            assert_eq!(file.truncate(2048), Err(expected));
+            assert_eq!(fs.ensure_io_healthy(), Ok(()));
+            *dev.pressure.lock() = None;
+            assert_eq!(file.truncate(2048), Ok(()));
+
+            // 3) Non-extent `punch_hole` partial-block zeroing: clean initial
+            //    pressure must NOT poison `io_faulted`.
+            *dev.pressure.lock() = Some((0, 4, error));
+            assert_eq!(
+                file.fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 256, 256),
+                Err(expected)
+            );
+            assert_eq!(fs.ensure_io_healthy(), Ok(()));
+            *dev.pressure.lock() = None;
+            assert_eq!(
+                file.fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 256, 256),
+                Ok(())
+            );
+            assert_eq!(FileSystem::shutdown_sync(&*fs), Ok(()));
+
+            let rec_dev = Arc::try_new(CoalescingCrashDevice::new(dev.durable_snapshot())).unwrap();
+            let rec_fs = Ext2Fs::mount(rec_dev).unwrap();
+            let rec_file = rec_fs.load_inode(FILE_INO).unwrap();
+            assert_eq!(rec_file.stat().unwrap().size, 2048);
+            let mut verify = [0u8; 2048];
+            assert_eq!(rec_file.read_at(0, &mut verify), Ok(2048));
+            assert!(verify[0..256].iter().all(|&b| b == 0x66));
+            assert!(verify[256..512].iter().all(|&b| b == 0x00));
+            assert!(verify[512..1024].iter().all(|&b| b == 0x66));
+            assert!(verify[1024..2048].iter().all(|&b| b == 0x00));
+        }
+    }
+
+    #[test]
+    fn sync_and_direct_sync_writes_nojournal_durability_and_post_pub_error() {
+        struct UnsupportedDurabilityDevice {
+            inner: CoalescingCrashDevice,
+        }
+
+        impl BlockDevice for UnsupportedDurabilityDevice {
+            fn name(&self) -> &str {
+                "ext2-unsupported-durability-test"
+            }
+            fn sector_size(&self) -> u32 {
+                self.inner.sector_size()
+            }
+            fn max_sectors_per_bio(&self) -> u32 {
+                self.inner.max_sectors_per_bio()
+            }
+            fn capacity_sectors(&self) -> u64 {
+                self.inner.capacity_sectors()
+            }
+            fn submit_bio(&self, bio: block::Bio) -> Result<(), BlockError> {
+                self.inner.submit_bio(bio)
+            }
+            fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+                self.inner.read_sync(sector, buf)
+            }
+            fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+                self.inner.write_sync(sector, buf)
+            }
+            fn flush(&self) -> Result<(), BlockError> {
+                self.inner.flush()
+            }
+            fn durability(&self) -> DurabilityGuarantee {
+                DurabilityGuarantee::Unsupported
+            }
+        }
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let nojournal_opts = Ext2MountOptions {
+            nojournal: true,
+            nobarrier: false,
+            async_commit: false,
+        };
+
+        // 1) Positioned and append `O_SYNC`/`O_DSYNC` and `O_DIRECT | O_SYNC`
+        //    writes through `FileHandle` on a `nojournal` mount must be crash-
+        //    durable immediately upon return (without calling fsync/sync).
+        for (flags, payload_len, byte) in [
+            (OpenFlags::O_RDWR | OpenFlags::O_SYNC, 300usize, 0x71u8),
+            (OpenFlags::O_RDWR | OpenFlags::O_DSYNC, 300usize, 0x72u8),
+            (
+                OpenFlags::O_RDWR | OpenFlags::O_APPEND | OpenFlags::O_SYNC,
+                300usize,
+                0x73u8,
+            ),
+            (
+                OpenFlags::O_RDWR | OpenFlags::O_DIRECT | OpenFlags::O_SYNC,
+                BLK,
+                0x74u8,
+            ),
+            (
+                OpenFlags::O_RDWR | OpenFlags::O_DIRECT | OpenFlags::O_APPEND | OpenFlags::O_SYNC,
+                BLK,
+                0x75u8,
+            ),
+        ] {
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            let key = Arc::as_ptr(&dev) as *const () as usize;
+            let fs = Ext2Fs::mount_with_options(dev.clone(), key, 0, nojournal_opts).unwrap();
+            let file: Arc<dyn Inode> = fs.load_inode(FILE_INO).unwrap();
+            let fd = crate::traits::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone())
+                .finalize(file, OpenFlags::new(flags), true);
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .unwrap();
+            let payload = [byte; BLK];
+            assert_eq!(handle.write(&payload[..payload_len]), Ok(payload_len));
+            assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), 0);
+            assert_remount_bytes(dev.durable_snapshot(), payload_len as u64, byte);
+        }
+
+        // 2) Post-publication checkpoint exhaustion on `O_APPEND | O_SYNC` and
+        //    `O_DIRECT | O_APPEND | O_SYNC` under `nojournal` must:
+        //    - return `Err(FsError::Io)` (NEVER `FsError::Again`),
+        //    - already advance the shared file offset past the published append,
+        //    - keep the mount healthy (`retry_checkpoint == true`), and
+        //    - recover cleanly on subsequent `fsync()` with one exact append.
+        for extra_flags in [0u32, OpenFlags::O_DIRECT] {
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            let key = Arc::as_ptr(&dev) as *const () as usize;
+            let fs = Ext2Fs::mount_with_options(dev.clone(), key, 0, nojournal_opts).unwrap();
+            let ext2_file = fs.load_inode(FILE_INO).unwrap();
+            assert_eq!(ext2_file.write_at(0, &[0x31u8; BLK]), Ok(BLK));
+            assert_eq!(ext2_file.sync_inode(false), Some(Ok(())));
+
+            let file_dyn: Arc<dyn Inode> = ext2_file.clone();
+            let fd = crate::traits::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone())
+                .finalize(
+                    file_dyn,
+                    OpenFlags::new(
+                        OpenFlags::O_RDWR | OpenFlags::O_APPEND | OpenFlags::O_SYNC | extra_flags,
+                    ),
+                    true,
+                );
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .unwrap();
+
+            // Under `nojournal`, writing one new 4 KiB block emits 1 data-block
+            // write (op 0) and queues metadata in `pending_checkpoint`; op 1 is
+            // the first home-block write of the post-publication sync barrier.
+            *dev.pressure.lock() = Some((1, 4, BlockError::Busy));
+            assert_eq!(handle.write(&[0x55u8; BLK]), Err(FsError::Io));
+            assert_eq!(
+                handle.current_offset(),
+                (2 * BLK) as u64,
+                "shared file offset must advance past published append even if sync barrier fails"
+            );
+            assert_eq!(ext2_file.stat().unwrap().size, (2 * BLK) as u64);
+            assert_eq!(fs.ensure_io_healthy(), Ok(()));
+            assert!(fs.retry_checkpoint.load(Ordering::Acquire));
+            assert!(fs.pending_checkpoint_count.load(Ordering::Acquire) > 0);
+
+            // Clearing pressure and calling `fsync()` completes the pending
+            // checkpoint cleanly with the single published append intact.
+            *dev.pressure.lock() = None;
+            assert_eq!(handle.fsync(), Ok(()));
+            assert!(!fs.retry_checkpoint.load(Ordering::Acquire));
+            assert_eq!(fs.pending_checkpoint_count.load(Ordering::Acquire), 0);
+
+            let rec_dev = Arc::try_new(CoalescingCrashDevice::new(dev.durable_snapshot())).unwrap();
+            let rec_fs = Ext2Fs::mount(rec_dev).unwrap();
+            let rec_file = rec_fs.load_inode(FILE_INO).unwrap();
+            assert_eq!(rec_file.stat().unwrap().size, (2 * BLK) as u64);
+            let mut verify = [0u8; 2 * BLK];
+            assert_eq!(rec_file.read_at(0, &mut verify), Ok(2 * BLK));
+            assert!(verify[..BLK].iter().all(|&b| b == 0x31));
+            assert!(verify[BLK..].iter().all(|&b| b == 0x55));
+        }
+
+        // 3) Direct `write_direct_at(..., true)` on a device with
+        //    `DurabilityGuarantee::Unsupported` must fail with `FsError::Io`.
+        {
+            let dev = Arc::try_new(UnsupportedDurabilityDevice {
+                inner: CoalescingCrashDevice::new(synthetic_4k_ext3_image()),
+            })
+            .unwrap();
+            let key = Arc::as_ptr(&dev) as *const () as usize;
+            let fs = Ext2Fs::mount_with_options(dev, key, 0, nojournal_opts).unwrap();
+            let file = fs.load_inode(FILE_INO).unwrap();
+            assert_eq!(
+                file.write_direct_at(0, &[0x99u8; BLK], true),
+                Err(FsError::Io)
+            );
         }
     }
 
