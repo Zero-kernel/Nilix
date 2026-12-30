@@ -240,8 +240,12 @@ impl AtomicInterruptStats {
 
     /// 获取当前统计的快照
     fn snapshot(&self) -> InterruptStatsSnapshot {
+        let mut breakpoint = self.breakpoint.load(Ordering::Relaxed);
+        for counter in &PER_CPU_BREAKPOINT_COUNT {
+            breakpoint = breakpoint.saturating_add(counter.0.load(Ordering::Relaxed));
+        }
         InterruptStatsSnapshot {
-            breakpoint: self.breakpoint.load(Ordering::Relaxed),
+            breakpoint,
             page_fault: self.page_fault.load(Ordering::Relaxed),
             double_fault: self.double_fault.load(Ordering::Relaxed),
             general_protection_fault: self.general_protection_fault.load(Ordering::Relaxed),
@@ -261,6 +265,15 @@ impl AtomicInterruptStats {
         }
     }
 }
+
+/// Cache-line aligned per-CPU `#BP` counter to avoid cross-core atomic RMW
+/// contention when multiple CPUs invoke livepatched functions concurrently.
+#[repr(C, align(64))]
+struct PerCpuBreakpointCounter(AtomicU64);
+
+const BREAKPOINT_STAT_CPUS: usize = 64;
+static PER_CPU_BREAKPOINT_COUNT: [PerCpuBreakpointCounter; BREAKPOINT_STAT_CPUS] =
+    [const { PerCpuBreakpointCounter(AtomicU64::new(0)) }; BREAKPOINT_STAT_CPUS];
 
 /// 全局原子中断统计（避免中断处理程序中的锁争用）
 static INTERRUPT_STATS: AtomicInterruptStats = AtomicInterruptStats::new();
@@ -2098,6 +2111,7 @@ extern "C" fn divide_error_handler(
 /// Handles Ring-0 kprobe single-steps, Ring-0 usercopy data-watchpoint hits
 /// (resumed cleanly with `RFLAGS.RF`), and Ring-3 hardware breakpoints /
 /// watchpoints (`DR0..DR3`) and single-step (`RFLAGS.TF`) traps via `ptrace`.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 extern "C" fn debug_handler(
     stack_frame: &mut InterruptStackFrameValue,
     gprs: &mut ParanoidGprFrame,
@@ -2277,6 +2291,7 @@ fn set_ptrace_return(frame: &mut InterruptStackFrameValue, rip: u64, rsp: u64) {
 }
 
 /// #NMI - Non-Maskable Interrupt (不可屏蔽中断)
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 extern "C" fn nmi_handler(stack_frame: &mut InterruptStackFrameValue) {
     // NMI delivery does not reliably clear RFLAGS.IF and bypasses
     // the ordinary IRQ nesting counter. Account it explicitly so KCOV's
@@ -2373,12 +2388,19 @@ fn deliver_approved_handler_on_exception_return(
 }
 
 /// #BP - Breakpoint (断点)
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 extern "C" fn breakpoint_handler(
     stack_frame: &mut InterruptStackFrameValue,
     gprs: &mut ParanoidGprFrame,
 ) {
     clac_if_smap();
-    INTERRUPT_STATS.breakpoint.fetch_add(1, Ordering::Relaxed);
+    let cpu_idx = cpu_local::try_current_cpu_id_gs_fast()
+        .unwrap_or(0)
+        .min(BREAKPOINT_STAT_CPUS - 1);
+    // Pure diagnostic counter. lint-fetch-add: allow
+    PER_CPU_BREAKPOINT_COUNT[cpu_idx]
+        .0
+        .fetch_add(1, Ordering::Relaxed);
     if (stack_frame.code_segment.0 & 3) == 0 {
         // Ring-0 signed livepatch `int3` detour dispatch (mutually exclusive with kprobes).
         if kernel_core::livepatch_ops::has_active_livepatches() {
@@ -2588,43 +2610,28 @@ extern "C" fn breakpoint_handler(
     check_pending_kill_on_exception_return(stack_frame);
 }
 
-/// Register arch IDT naked stubs, syscall entry stub, and critical exception
-/// handlers (`#BP`, `#DB`, `#NMI`, `#PF`, `#DF`, `#MC`, `#GP`, `#UD`) in the
-/// kprobe blacklist so kprobes can never patch trap/entry/exit paths (P0-4).
+/// Register exact linker-bounded arch entry/exception sections (`.kpti.text`
+/// for naked IDT/syscall stubs and `.noprobe.text` for critical exception
+/// handlers `#BP`, `#DB`, `#NMI`, `#PF`, `#DF`, `#MC`, `#GP`, `#UD`) in the
+/// kprobe/livepatch blacklist without guessed 4-16 KiB guard spans (P0-4, livepatch-5).
 pub fn register_arch_kprobe_blacklist() {
-    let entries: [(u64, u64); 17] = [
-        // Naked IDT stubs & LSTAR syscall entry (swapgs / iretq / sysretq paths)
-        (debug_stub as *const () as usize as u64, 4096),
-        (breakpoint_stub as *const () as usize as u64, 4096),
-        (nmi_stub as *const () as usize as u64, 4096),
-        (double_fault_stub as *const () as usize as u64, 4096),
-        (machine_check_stub as *const () as usize as u64, 4096),
-        (page_fault_stub as *const () as usize as u64, 4096),
-        (
-            general_protection_fault_stub as *const () as usize as u64,
-            4096,
-        ),
-        (invalid_opcode_stub as *const () as usize as u64, 4096),
-        (
-            crate::syscall::syscall_entry_stub as *const () as usize as u64,
-            4096,
-        ),
-        // Rust exception handlers with generous size bounds
-        (breakpoint_handler as *const () as usize as u64, 8192),
-        (debug_handler as *const () as usize as u64, 8192),
-        (nmi_handler as *const () as usize as u64, 4096),
-        (page_fault_handler as *const () as usize as u64, 16384),
-        (double_fault_handler as *const () as usize as u64, 4096),
-        (machine_check_handler as *const () as usize as u64, 4096),
-        (
-            general_protection_fault_handler as *const () as usize as u64,
-            8192,
-        ),
-        (invalid_opcode_handler as *const () as usize as u64, 4096),
-    ];
-    for (addr, len) in entries {
-        if addr != 0 {
-            kernel_core::probes::register_kprobe_blacklist_range(addr, addr.saturating_add(len));
+    #[cfg(target_os = "none")]
+    {
+        extern "C" {
+            static kpti_text_start: u8;
+            static kpti_text_end: u8;
+            static __noprobe_text_start: u8;
+            static __noprobe_text_end: u8;
+        }
+        let kpti_start = core::ptr::addr_of!(kpti_text_start) as usize as u64;
+        let kpti_end = core::ptr::addr_of!(kpti_text_end) as usize as u64;
+        if kpti_start != 0 && kpti_end > kpti_start {
+            kernel_core::probes::register_kprobe_blacklist_range(kpti_start, kpti_end);
+        }
+        let noprobe_start = core::ptr::addr_of!(__noprobe_text_start) as usize as u64;
+        let noprobe_end = core::ptr::addr_of!(__noprobe_text_end) as usize as u64;
+        if noprobe_start != 0 && noprobe_end > noprobe_start {
+            kernel_core::probes::register_kprobe_blacklist_range(noprobe_start, noprobe_end);
         }
     }
 }
@@ -2663,6 +2670,7 @@ extern "C" fn bound_range_exceeded_handler(stack_frame: &mut InterruptStackFrame
 /// in Ring 3 (allowing runtime ISA probes in `stress-ng`, OpenSSL, OpenJDK, etc. to
 /// recover via `sigsetjmp`/`siglongjmp`), falling back to group-fatal termination
 /// (exit code 132) when unhandled or blocked.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 extern "C" fn invalid_opcode_handler(
     stack_frame: &mut InterruptStackFrameValue,
     gprs: &mut ParanoidGprFrame,
@@ -2894,6 +2902,7 @@ extern "C" fn device_not_available_handler(stack_frame: &mut InterruptStackFrame
 }
 
 /// #DF - Double Fault (双重错误)
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 extern "C" fn double_fault_handler(
     stack_frame: &mut InterruptStackFrameValue,
     error_code: u64,
@@ -3024,6 +3033,7 @@ extern "C" fn stack_segment_fault_handler(
 /// or UMIP traps) delivers `SIGSEGV` (`SI_KERNEL`) to user handlers when installed,
 /// falling back to fatal group termination (exit code 139).
 /// Serial output guarded by `#[cfg(debug_assertions)]` to prevent KASLR bypass.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 extern "C" fn general_protection_fault_handler(
     stack_frame: &mut InterruptStackFrameValue,
     error_code: u64,
@@ -3222,6 +3232,7 @@ fn trace_unresolved_page_fault(
 /// - USER_MODE 标志表示 CPU 在 Ring 3 时触发
 /// - 内核态访问用户内存的缺页如果在 usercopy 中会被优雅处理
 /// - 其他内核态缺页仍会 panic（内核 bug）
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 extern "C" fn page_fault_handler(
     stack_frame: &mut InterruptStackFrameValue,
     raw_error_code: u64,
@@ -4394,6 +4405,7 @@ extern "C" fn alignment_check_handler(
 }
 
 /// #MC - Machine Check (机器检查)
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 extern "C" fn machine_check_handler(_stack_frame: &mut InterruptStackFrameValue) -> ! {
     clac_if_smap();
     INTERRUPT_STATS

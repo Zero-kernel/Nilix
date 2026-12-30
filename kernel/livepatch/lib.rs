@@ -684,17 +684,19 @@ impl PatchState {
     }
 }
 
+#[repr(C, align(64))]
 struct PatchSlot {
+    // Read-mostly `#BP` dispatch metadata packed on the leading cache line.
+    bp_armed: AtomicU8,
     state: AtomicU8,
-    id: AtomicU64,
+    orig_valid: AtomicU8,
+    orig_byte: AtomicU8,
+    advance_epoch: AtomicU8,
     target: AtomicUsize,
     handler: AtomicUsize,
 
-    // Saved original first byte for rollback.
-    orig_valid: AtomicU8,
-    orig_byte: AtomicU8,
-
-    // Optional allocated handler blob region.
+    // Lifecycle / administrative metadata (cold path only).
+    id: AtomicU64,
     exec_addr: AtomicUsize,
     exec_len: AtomicUsize,
 
@@ -704,41 +706,178 @@ struct PatchSlot {
 
     // Anti-rollback epoch metadata (ZLP3).
     patch_epoch: AtomicU64,
-    advance_epoch: AtomicU8,
-    // Set to 1 ONLY immediately before writing INT3 under TEXT_PATCH_LOCK +
-    // KPROBE_ADMIN_LOCK (after dependencies, epoch floor, kprobe exclusivity,
-    // and original byte are verified). Prevents unclaimed/kprobe breakpoints
-    // from being hijacked by livepatch dispatch during failed or racing enables.
-    bp_armed: AtomicU8,
-
-    // In-flight dispatch counter.
-    //
-    // Incremented by `breakpoint_dispatch` before redirecting RIP into the handler
-    // and optionally decremented by a cooperative return hook.  Unload safety does
-    // not depend on this counter: executable blobs and their slot indices are both
-    // retired permanently, because signed handler code may omit or delay the hook.
-    in_flight: AtomicU32,
 }
 
 impl PatchSlot {
     const fn new() -> Self {
         Self {
+            bp_armed: AtomicU8::new(0),
             state: AtomicU8::new(PatchState::Empty as u8),
-            id: AtomicU64::new(0),
-            target: AtomicUsize::new(0),
-            handler: AtomicUsize::new(0),
             orig_valid: AtomicU8::new(0),
             orig_byte: AtomicU8::new(0),
+            advance_epoch: AtomicU8::new(0),
+            target: AtomicUsize::new(0),
+            handler: AtomicUsize::new(0),
+            id: AtomicU64::new(0),
             exec_addr: AtomicUsize::new(0),
             exec_len: AtomicUsize::new(0),
             enabled_tsc: AtomicU64::new(0),
             patch_epoch: AtomicU64::new(0),
-            advance_epoch: AtomicU8::new(0),
-            bp_armed: AtomicU8::new(0),
-            in_flight: AtomicU32::new(0),
         }
     }
 }
+
+/// Lock-free, read-mostly sorted index of currently armed `#BP` livepatch detours.
+///
+/// Writers serialize under `TEXT_PATCH_LOCK` and bracket mutations with an
+/// even -> odd -> even seqlock (`seq`). Ring-0 `#BP` readers execute pure
+/// `Acquire`/`Relaxed` loads and binary-search `targets[..len]` in O(log K)
+/// without performing any atomic RMW or cache-line invalidation. If a concurrent
+/// enable/disable update is in progress (`seq` odd or changed), readers fall
+/// back to scanning `PATCH_TABLE`.
+#[repr(C, align(64))]
+struct ActiveDetourIndex {
+    seq: AtomicU32,
+    len: AtomicUsize,
+    targets: [AtomicUsize; MAX_PATCHES],
+    handlers: [AtomicUsize; MAX_PATCHES],
+}
+
+impl ActiveDetourIndex {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            len: AtomicUsize::new(0),
+            targets: [const { AtomicUsize::new(0) }; MAX_PATCHES],
+            handlers: [const { AtomicUsize::new(0) }; MAX_PATCHES],
+        }
+    }
+
+    /// Insert or update `(target, handler)` in ascending `target` order.
+    /// Caller MUST hold `TEXT_PATCH_LOCK`.
+    fn insert(&self, target: usize, handler: usize) {
+        if target == 0 || handler == 0 {
+            return;
+        }
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+
+        let len = self.len.load(Ordering::Relaxed).min(MAX_PATCHES);
+        let mut pos = 0usize;
+        while pos < len {
+            let cur = self.targets[pos].load(Ordering::Relaxed);
+            if cur == target {
+                self.handlers[pos].store(handler, Ordering::Relaxed);
+                core::sync::atomic::fence(Ordering::Release);
+                self.seq.store(seq.wrapping_add(2), Ordering::Release);
+                return;
+            }
+            if cur > target {
+                break;
+            }
+            pos += 1;
+        }
+
+        if len < MAX_PATCHES {
+            let mut i = len;
+            while i > pos {
+                let prev_t = self.targets[i - 1].load(Ordering::Relaxed);
+                let prev_h = self.handlers[i - 1].load(Ordering::Relaxed);
+                self.targets[i].store(prev_t, Ordering::Relaxed);
+                self.handlers[i].store(prev_h, Ordering::Relaxed);
+                i -= 1;
+            }
+            self.targets[pos].store(target, Ordering::Relaxed);
+            self.handlers[pos].store(handler, Ordering::Relaxed);
+            self.len.store(len + 1, Ordering::Relaxed);
+        }
+
+        core::sync::atomic::fence(Ordering::Release);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Remove `target` from the sorted index if present.
+    /// Caller MUST hold `TEXT_PATCH_LOCK`.
+    fn remove(&self, target: usize) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+
+        let len = self.len.load(Ordering::Relaxed).min(MAX_PATCHES);
+        let mut pos = 0usize;
+        while pos < len {
+            if self.targets[pos].load(Ordering::Relaxed) == target {
+                let mut i = pos;
+                while i + 1 < len {
+                    let next_t = self.targets[i + 1].load(Ordering::Relaxed);
+                    let next_h = self.handlers[i + 1].load(Ordering::Relaxed);
+                    self.targets[i].store(next_t, Ordering::Relaxed);
+                    self.handlers[i].store(next_h, Ordering::Relaxed);
+                    i += 1;
+                }
+                self.targets[len - 1].store(0, Ordering::Relaxed);
+                self.handlers[len - 1].store(0, Ordering::Relaxed);
+                self.len.store(len - 1, Ordering::Relaxed);
+                break;
+            }
+            pos += 1;
+        }
+
+        core::sync::atomic::fence(Ordering::Release);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        let len = self.len.load(Ordering::Relaxed).min(MAX_PATCHES);
+        for i in 0..len {
+            self.targets[i].store(0, Ordering::Relaxed);
+            self.handlers[i].store(0, Ordering::Relaxed);
+        }
+        self.len.store(0, Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Release);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Lock-free O(log K) `#BP` lookup with zero atomic writes.
+    /// Returns `Err(())` iff a concurrent writer was active during the read.
+    #[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
+    fn lookup(&self, hit: usize) -> Result<Option<u64>, ()> {
+        let seq1 = self.seq.load(Ordering::Acquire);
+        if (seq1 & 1) != 0 {
+            return Err(());
+        }
+        let len = self.len.load(Ordering::Acquire).min(MAX_PATCHES);
+        let mut lo = 0usize;
+        let mut hi = len;
+        let mut found = 0usize;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let cur = self.targets[mid].load(Ordering::Relaxed);
+            if cur == hit {
+                found = self.handlers[mid].load(Ordering::Relaxed);
+                break;
+            }
+            if cur < hit {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        let seq2 = self.seq.load(Ordering::Acquire);
+        if seq1 != seq2 {
+            return Err(());
+        }
+        Ok((found != 0).then_some(found as u64))
+    }
+}
+
+static ACTIVE_DETOURS: ActiveDetourIndex = ActiveDetourIndex::new();
 
 static PATCH_TABLE: Once<&'static [PatchSlot]> = Once::new();
 static NEXT_PATCH_ID: AtomicU64 = AtomicU64::new(1);
@@ -764,7 +903,7 @@ fn dec_active_patch_count() {
 }
 
 /// Fast lock-free predicate checked by the Ring-0 `#BP` handler.
-#[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn has_active_patches() -> bool {
     ACTIVE_PATCH_COUNT.load(Ordering::Acquire) != 0
 }
@@ -793,21 +932,48 @@ pub fn min_patch_epoch() -> u64 {
     MIN_PATCH_EPOCH.load(Ordering::Acquire)
 }
 
+/// Exact linker-bounded `[__noprobe_text_start, __noprobe_text_end)` range
+/// covering all `#BP`/`#DB`/exception/probe/livepatch internals in bare-metal builds.
+#[inline]
+pub fn noprobe_text_bounds() -> (usize, usize) {
+    #[cfg(target_os = "none")]
+    {
+        let start = core::ptr::addr_of!(__noprobe_text_start) as usize;
+        let end = core::ptr::addr_of!(__noprobe_text_end) as usize;
+        (start, end)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        (0, 0)
+    }
+}
+
 /// Protected runtime code spans that neither livepatches nor kprobes may patch.
+///
+/// In bare-metal kernel builds (`target_os = "none"`), all protected exception,
+/// probe, and livepatch dispatch functions are placed in the dedicated
+/// `.noprobe.text` section and bounded byte-accurately by the linker symbols
+/// `__noprobe_text_start..__noprobe_text_end`, avoiding guessed 4-16 KiB guard
+/// spans that can inadvertently block unrelated neighbouring functions.
+#[cfg(target_os = "none")]
+pub fn protected_runtime_ranges() -> [(usize, usize); 1] {
+    let (start, end) = noprobe_text_bounds();
+    [(start, end.saturating_sub(start))]
+}
+
+#[cfg(not(target_os = "none"))]
 pub fn protected_runtime_ranges() -> [(usize, usize); 8] {
-    const GUARD_SPAN: usize = 4096;
+    // Hosted unit tests do not link `kernel/kernel.ld`; return exact 1-byte
+    // entry guards so tests verify self-protection without oversized spans.
     [
-        (breakpoint_dispatch as *const () as usize, GUARD_SPAN),
-        (breakpoint_dispatch_value as *const () as usize, GUARD_SPAN),
-        (dispatch_from_table as *const () as usize, GUARD_SPAN),
-        (patch_table_get as *const () as usize, GUARD_SPAN),
-        (kpatch_handler_return as *const () as usize, GUARD_SPAN),
-        (install_int3_detour as *const () as usize, GUARD_SPAN),
-        (
-            restore_original_byte_inner as *const () as usize,
-            GUARD_SPAN,
-        ),
-        (has_active_patches as *const () as usize, GUARD_SPAN),
+        (breakpoint_dispatch as *const () as usize, 1),
+        (breakpoint_dispatch_value as *const () as usize, 1),
+        (dispatch_from_table as *const () as usize, 1),
+        (patch_table_get as *const () as usize, 1),
+        (kpatch_handler_return as *const () as usize, 1),
+        (install_int3_detour as *const () as usize, 1),
+        (restore_original_byte_inner as *const () as usize, 1),
+        (has_active_patches as *const () as usize, 1),
     ]
 }
 
@@ -877,7 +1043,7 @@ fn patch_table() -> &'static [PatchSlot] {
     PATCH_TABLE.get().copied().unwrap_or(&[])
 }
 
-#[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn patch_table_get() -> Option<&'static [PatchSlot]> {
     #[cfg(test)]
     if let Some(table) = tests::HOSTED_TABLE.get() {
@@ -2253,14 +2419,18 @@ fn kpatch_disable_inner(id: u64) -> Result<(), Errno> {
         Ok(()) => {
             // Clear enable timestamp and disarm `#BP` dispatch AFTER `sync_cores()`
             // in `restore_original_byte` proved no CPU can observe stale `INT3`.
+            let target = slot.target.load(Ordering::Acquire);
             slot.enabled_tsc.store(0, Ordering::Release);
             slot.bp_armed.store(0, Ordering::Release);
+            {
+                let _text_guard = TEXT_PATCH_LOCK.lock();
+                ACTIVE_DETOURS.remove(target);
+            }
             slot.state
                 .store(PatchState::Disabled as u8, Ordering::Release);
             dec_active_patch_count();
             // Avoid raw address in profile-visible output.
             // Gate address detail behind #[cfg(debug_assertions)].
-            let target = slot.target.load(Ordering::Acquire);
             klog!(Info, "livepatch: disabled id={}", id);
             #[cfg(debug_assertions)]
             klog!(Info, "livepatch: disabled id={} target={:#x}", id, target);
@@ -2387,10 +2557,6 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     slot.advance_epoch.store(0, Ordering::Release);
     slot.bp_armed.store(0, Ordering::Release);
 
-    if was_never_enabled {
-        slot.in_flight.store(0, Ordering::Release);
-    }
-
     {
         let _guard = PATCH_REG_LOCK.lock();
         let mut meta_table = PATCH_META_TABLE.lock();
@@ -2430,6 +2596,7 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
 // INT3 detour plumbing
 // ============================================================================
 
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 unsafe fn install_int3_detour(
     slot: &PatchSlot,
     epoch_policy: EnableEpochPolicy<'_>,
@@ -2455,6 +2622,7 @@ unsafe fn install_int3_detour(
     }
 
     let target = slot.target.load(Ordering::Acquire);
+    let handler = slot.handler.load(Ordering::Acquire);
 
     // Validate target is within mapped kernel.text and not blacklisted.
     validate_patch_target(target)?;
@@ -2464,8 +2632,9 @@ unsafe fn install_int3_detour(
     // probe lock, confirmed no kprobe/INT3 collision, and verified the original
     // byte — immediately before the atomic `INT3` store.
     let publish_armed = || {
-        inc_active_patch_count();
         slot.bp_armed.store(1, Ordering::Release);
+        ACTIVE_DETOURS.insert(target, handler);
+        inc_active_patch_count();
     };
 
     // Capture original byte once; on re-enable, verify text hasn't changed unexpectedly.
@@ -2522,6 +2691,7 @@ unsafe fn restore_original_byte(slot: &PatchSlot) -> Result<(), Errno> {
 /// # Safety
 ///
 /// Caller must hold TEXT_PATCH_LOCK.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 unsafe fn restore_original_byte_inner(
     slot: &PatchSlot,
     ops: &dyn KernelOps,
@@ -2585,6 +2755,7 @@ unsafe fn atomic_write_u8(addr: usize, value: u8) {
 /// **Critical**: `kpatch_unload` never frees exec memory and never reuses its
 /// slot, because a concurrent `breakpoint_dispatch` may already have redirected
 /// RIP and the signed handler is not trusted to cooperate with reclamation.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn dispatch_from_table(table: &[PatchSlot], rip: u64) -> Option<u64> {
     if rip == 0 {
         return None;
@@ -2608,15 +2779,6 @@ fn dispatch_from_table(table: &[PatchSlot], rip: u64) -> Option<u64> {
             return None;
         }
 
-        // Track in-flight dispatches with saturating arithmetic. Never refuse
-        // RIP redirection on saturation while `INT3` is installed: returning
-        // `None` would resume `iretq` at `target + 1` (mid-instruction UB).
-        let _ = slot
-            .in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                Some(count.saturating_add(1))
-            });
-
         return Some(handler as u64);
     }
     None
@@ -2626,14 +2788,23 @@ fn dispatch_from_table(table: &[PatchSlot], rip: u64) -> Option<u64> {
 /// matches an active livepatch `INT3` detour.
 ///
 /// Designed for paranoid IDT handlers operating on `&mut InterruptStackFrameValue`.
+/// Uses the read-mostly sorted `ACTIVE_DETOURS` index for O(log K) lookup with
+/// zero atomic RMWs, falling back to `dispatch_from_table` only during a
+/// concurrent enable/disable seqlock update.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn breakpoint_dispatch_value(rip: u64) -> Option<u64> {
     if !has_active_patches() || rip == 0 {
         return None;
+    }
+    let hit = (rip as usize).wrapping_sub(1);
+    if let Ok(found) = ACTIVE_DETOURS.lookup(hit) {
+        return found;
     }
     let table = patch_table_get()?;
     dispatch_from_table(table, rip)
 }
 
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn breakpoint_dispatch(stack_frame: &mut InterruptStackFrame) -> bool {
     let rip = stack_frame.instruction_pointer.as_u64();
     let Some(handler) = breakpoint_dispatch_value(rip) else {
@@ -2647,38 +2818,16 @@ pub fn breakpoint_dispatch(stack_frame: &mut InterruptStackFrame) -> bool {
     true
 }
 
-/// Decrement the in-flight dispatch counter for a patch slot.
+/// Legacy cooperative handler epilogue hook (retained as a no-op for ABI compatibility).
 ///
-/// May be called by cooperative livepatch handler epilogues to signal that the
-/// handler has finished executing. Unload safety does not depend on the hook.
-///
-/// # Arguments
-///
-/// * `slot_index` - Index into the patch table (0-based)
-///
-/// # Safety
-///
-/// Calling with an out-of-bounds index is a no-op (silently ignored).
-pub fn kpatch_handler_return(slot_index: usize) {
-    if let Some(table) = patch_table_get() {
-        if let Some(slot) = table.get(slot_index) {
-            let state = PatchState::from_u8(slot.state.load(Ordering::Acquire));
-            if matches!(state, PatchState::Empty | PatchState::Retired) {
-                // The callback belongs to an unloaded generation.  Retired
-                // slots are never reused, so ignoring it is both safe and
-                // deterministic.
-                return;
-            }
-            let _ = slot
-                .in_flight
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                    count.checked_sub(1)
-                });
-        }
-    }
-}
+/// Unload safety relies exclusively on permanent quarantine (`RETIRED_EXEC` +
+/// `PatchState::Retired`) rather than a per-slot in-flight counter, avoiding
+/// cross-core CAS contention on `#BP` dispatch.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
+pub fn kpatch_handler_return(_slot_index: usize) {}
 
 /// A ready-to-install #BP handler for livepatch.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub extern "x86-interrupt" fn kpatch_breakpoint_handler(mut stack_frame: InterruptStackFrame) {
     let _ = breakpoint_dispatch(&mut stack_frame);
 }
@@ -2873,12 +3022,14 @@ fn is_kernel_canonical_u64(addr: u64) -> bool {
 // Kernel.text bounds validation
 // ============================================================================
 
-// Kernel.text bounds (from linker script) for address validation.
+// Kernel.text and `.noprobe.text` bounds (from linker script) for address validation.
 #[cfg(target_os = "none")]
 extern "C" {
     // Defined by kernel/kernel.ld
     static text_start: u8;
     static text_end: u8;
+    static __noprobe_text_start: u8;
+    static __noprobe_text_end: u8;
 }
 
 // Hosted unit tests do not link the bare-metal kernel linker script.  Provide
@@ -3035,6 +3186,7 @@ mod tests {
             }
             HOSTED_TABLE.set(None);
             PATCH_META_TABLE.lock().fill(None);
+            ACTIVE_DETOURS.clear();
             ACTIVE_PATCH_COUNT.store(0, Ordering::Release);
             MIN_PATCH_EPOCH.store(0, Ordering::Release);
             for byte in &TEXT {
@@ -3840,6 +3992,73 @@ mod tests {
             verify_patch_authenticity_with_keys(&parsed, &keys),
             Err(Errno::ENOSYS)
         );
+    }
+
+    #[test]
+    fn patch_slot_alignment_and_sorted_detour_index_dispatch() {
+        assert_eq!(core::mem::align_of::<PatchSlot>(), 64);
+        assert_eq!(core::mem::align_of::<ActiveDetourIndex>(), 64);
+
+        let batch = HostedBatch::new();
+        // Register and enable patches in non-monotonic target order to exercise
+        // sorted insertion, O(log K) binary search, and removal on disable.
+        let id_hi = batch.register(30, 1, false, None);
+        let id_lo = batch.register(5, 1, false, None);
+        let id_mid = batch.register(17, 1, false, None);
+
+        kpatch_enable(id_hi).unwrap();
+        kpatch_enable(id_lo).unwrap();
+        kpatch_enable(id_mid).unwrap();
+
+        let expected_handler = (TEXT_BASE + MAX_PATCHES) as u64;
+        for uid in [5usize, 17, 30] {
+            let hit_rip = (TEXT_BASE + uid + 1) as u64;
+            assert_eq!(
+                ACTIVE_DETOURS.lookup(TEXT_BASE + uid),
+                Ok(Some(expected_handler))
+            );
+            assert_eq!(breakpoint_dispatch_value(hit_rip), Some(expected_handler));
+        }
+        // Unpatched neighbor right next to an armed target must not match.
+        assert_eq!(ACTIVE_DETOURS.lookup(TEXT_BASE + 16), Ok(None));
+        assert_eq!(breakpoint_dispatch_value((TEXT_BASE + 16 + 1) as u64), None);
+
+        // Simulate an in-progress seqlock write (odd seq) and verify
+        // `breakpoint_dispatch_value` falls back to `dispatch_from_table`.
+        let saved_seq = ACTIVE_DETOURS.seq.load(Ordering::Relaxed);
+        ACTIVE_DETOURS
+            .seq
+            .store(saved_seq.wrapping_add(1), Ordering::Release);
+        assert_eq!(ACTIVE_DETOURS.lookup(TEXT_BASE + 17), Err(()));
+        assert_eq!(
+            breakpoint_dispatch_value((TEXT_BASE + 17 + 1) as u64),
+            Some(expected_handler)
+        );
+        ACTIVE_DETOURS.seq.store(saved_seq, Ordering::Release);
+
+        // Disabling removes the entry from the sorted index without disturbing siblings.
+        kpatch_disable(id_mid).unwrap();
+        assert_eq!(ACTIVE_DETOURS.lookup(TEXT_BASE + 17), Ok(None));
+        assert_eq!(breakpoint_dispatch_value((TEXT_BASE + 17 + 1) as u64), None);
+        assert_eq!(
+            breakpoint_dispatch_value((TEXT_BASE + 5 + 1) as u64),
+            Some(expected_handler)
+        );
+        assert_eq!(
+            breakpoint_dispatch_value((TEXT_BASE + 30 + 1) as u64),
+            Some(expected_handler)
+        );
+
+        // Verify exact-range protection (no 4 KiB spillover onto adjacent addresses).
+        for (base, span) in protected_runtime_ranges() {
+            assert!(
+                span <= 1,
+                "hosted runtime guard must not use 4 KiB guesswork"
+            );
+            assert!(base != 0);
+        }
+        let adjacent_ok = TEXT_BASE + 40;
+        assert_eq!(validate_patch_target(adjacent_ok), Ok(()));
     }
 }
 

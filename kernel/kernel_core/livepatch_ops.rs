@@ -168,26 +168,32 @@ pub fn init_livepatch_subsystem() -> Result<usize, livepatch::Errno> {
 }
 
 /// Fast lock-free check used by the Ring-0 `#BP` exception handler.
-#[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn has_active_livepatches() -> bool {
     livepatch::has_active_patches()
 }
 
 /// Redirect a Ring-0 `#BP` hit to an active livepatch handler if present.
-#[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn handle_livepatch_breakpoint(rip: u64) -> Option<u64> {
     livepatch::breakpoint_dispatch_value(rip)
 }
 
 /// Protected `livepatch_ops` code ranges registered in the kprobe/livepatch
 /// blacklist to prevent recursive `#BP` faults.
+///
+/// On bare-metal builds (`target_os = "none"`), these functions reside in the
+/// linker-bounded `.noprobe.text` section registered via
+/// `livepatch::protected_runtime_ranges()`, so no guessed 4 KiB spans are emitted.
+#[cfg(target_os = "none")]
+pub fn protected_ops_ranges() -> [(usize, usize); 0] {
+    []
+}
+
+#[cfg(not(target_os = "none"))]
 pub fn protected_ops_ranges() -> [(usize, usize); 2] {
-    const GUARD_SPAN: usize = 4096;
     [
-        (
-            handle_livepatch_breakpoint as *const () as usize,
-            GUARD_SPAN,
-        ),
-        (has_active_livepatches as *const () as usize, GUARD_SPAN),
+        (handle_livepatch_breakpoint as *const () as usize, 1),
+        (has_active_livepatches as *const () as usize, 1),
     ]
 }

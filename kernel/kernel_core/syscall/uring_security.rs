@@ -24960,6 +24960,7 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
 /// on `#BP` hits. Executes any attached `BPF_PROG_TYPE_KPROBE` program (under
 /// `enter_bpf_prog_guard` + `try_lock()`) and writes a perf ring sample unless
 /// suppressed by a `0` eBPF return value or paused output.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub(crate) fn dispatch_probe_bpf_and_perf(
     is_uprobe: bool,
     slot_id: u64,
