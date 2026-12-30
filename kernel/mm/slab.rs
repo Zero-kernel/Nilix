@@ -828,6 +828,21 @@ impl AlignedGlobalAccounting {
     }
 }
 
+#[cfg(all(test, feature = "host_harness"))]
+std::thread_local! {
+    static TEST_HELD_ACCOUNTING_LOCK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+struct TestAccountingLockGuard(usize);
+
+#[cfg(all(test, feature = "host_harness"))]
+impl Drop for TestAccountingLockGuard {
+    fn drop(&mut self) {
+        TEST_HELD_ACCOUNTING_LOCK.with(|cell| cell.set(self.0));
+    }
+}
+
 #[inline]
 fn with_accounting_lock<R>(
     lock: &AlignedGlobalAccounting,
@@ -835,6 +850,20 @@ fn with_accounting_lock<R>(
 ) -> R {
     #[cfg(feature = "host_harness")]
     {
+        #[cfg(test)]
+        let _reentry_guard = {
+            let addr = (lock as *const AlignedGlobalAccounting) as usize;
+            let prev = TEST_HELD_ACCOUNTING_LOCK.with(|cell| {
+                let cur = cell.get();
+                assert_ne!(
+                    cur, addr,
+                    "test fail-fast: recursive acquisition of SlabHeap accounting lock"
+                );
+                cell.set(addr);
+                cur
+            });
+            TestAccountingLockGuard(prev)
+        };
         let mut guard = lock.0.lock();
         f(&mut guard)
     }
@@ -1208,10 +1237,10 @@ impl<B: PageBackend> SlabHeap<B> {
             Some(next_committed)
         };
 
+        let current_peak = self.load_peak_reserved_bytes();
         let mut early_now = early_used.load(Ordering::Acquire);
         if let Some(next_committed) = checked(state, early_now) {
             let projected_peak = next_committed.saturating_add(early_now);
-            let current_peak = self.load_peak_reserved_bytes();
             let crossing_boot_ceiling = projected_peak
                 > crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
                 && current_peak <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES;
@@ -1256,12 +1285,23 @@ impl<B: PageBackend> SlabHeap<B> {
 
         // Near capacity: perform up to `SLAB_MAX_CAP_DRAIN_SWEEPS` bounded
         // sweeps so lock-free credit transfers that moved behind the first
-        // scan cursor are still reclaimed.
+        // scan cursor are still reclaimed. If a first-sweep recovery still
+        // crosses `BOOT_PEAK_USED_MAX_BYTES` while sweep budget remains,
+        // consume the remaining bounded sweep to avoid inflating peak on
+        // moving credits.
         while *drain_sweeps < SLAB_MAX_CAP_DRAIN_SWEEPS {
             self.drain_all_cpu_credits_locked(state);
             *drain_sweeps += 1;
             early_now = early_used.load(Ordering::Acquire);
             if let Some(next_committed) = checked(state, early_now) {
+                let projected_peak = next_committed.saturating_add(early_now);
+                let crossing_boot_ceiling = projected_peak
+                    > crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+                    && current_peak <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES;
+                if crossing_boot_ceiling && *drain_sweeps < SLAB_MAX_CAP_DRAIN_SWEEPS {
+                    continue;
+                }
+                state.last_proactive_drain_baseline = projected_peak;
                 return Some((next_committed, early_now));
             }
         }
@@ -2168,7 +2208,7 @@ mod tests {
             if let Some(mut f) = maybe_hook {
                 let ptr = self.heap_ptr.load(Ordering::Acquire);
                 assert!(!ptr.is_null());
-                // SAFETY: `heap` is owned by a `Box<SlabHeap<HookPageBackend>>`
+                // SAFETY: `heap` is owned by an `Arc<SlabHeap<HookPageBackend>>`
                 // constructed via `new_hook_heap()` with a stable heap address
                 // that outlives all synchronous hook invocations; `heap_ptr`
                 // was derived from a shared reference `&SlabHeap<_>` and is
@@ -2190,15 +2230,83 @@ mod tests {
         }
     }
 
-    fn new_hook_heap(cap: usize) -> Box<SlabHeap<HookPageBackend>> {
-        let heap = Box::new(SlabHeap::new(HookPageBackend::new()));
-        let heap_addr = (&*heap as *const SlabHeap<HookPageBackend>) as usize;
-        heap.backend.heap_ptr.store(
-            heap_addr as *mut SlabHeap<HookPageBackend>,
-            Ordering::Release,
-        );
+    fn new_hook_heap(cap: usize) -> std::sync::Arc<SlabHeap<HookPageBackend>> {
+        let heap = std::sync::Arc::new(SlabHeap::new(HookPageBackend::new()));
+        let ptr = std::sync::Arc::as_ptr(&heap) as *mut SlabHeap<HookPageBackend>;
+        heap.backend.heap_ptr.store(ptr, Ordering::Release);
         heap.activate(cap);
         heap
+    }
+
+    struct MovingCreditDrainFixture {
+        _pub_guard: PublishHookGuard,
+        moved: std::sync::Arc<AtomicBool>,
+        cpu3_alloc: std::rc::Rc<std::cell::Cell<Option<NonNull<u8>>>>,
+    }
+
+    fn install_moving_credit_drain_hook<B: PageBackend + 'static>(
+        heap: std::sync::Arc<SlabHeap<B>>,
+        cpu0_ptr: NonNull<u8>,
+        cpu0_layout: Layout,
+        cpu3_layout: Layout,
+        early: usize,
+    ) -> MovingCreditDrainFixture {
+        let moved = std::sync::Arc::new(AtomicBool::new(false));
+        let moved_hook = std::sync::Arc::clone(&moved);
+        let cpu3_alloc = std::rc::Rc::new(std::cell::Cell::new(None));
+        let cpu3_hook = std::rc::Rc::clone(&cpu3_alloc);
+        let mut cpu0_ptr_slot = Some(cpu0_ptr);
+        let pub_guard = PublishHookGuard::install(move |point| {
+            if let PublishPoint::BeforeDrainBankSwap { cpu: 1 } = point {
+                if !moved_hook.swap(true, Ordering::AcqRel) {
+                    // Assert pre-hook credit balances immediately so a credit-path
+                    // regression fails fast before attempting nested operations
+                    // while `accounting` is held (`with_accounting_lock` also
+                    // enforces test-only recursion fail-fast). Both nested
+                    // operations still invoke `PageBackend` independently of
+                    // `accounting` to release/allocate backing pages.
+                    let cpu0_bytes = large_alloc_pages(cpu0_layout)
+                        .map(|(raw_pages, _)| raw_pages * SLAB_PAGE_SIZE)
+                        .unwrap_or_else(|| {
+                            SLAB_CLASSES[slab_class_index(cpu0_layout).unwrap()].slot_size
+                        });
+                    let cpu3_bytes = large_alloc_pages(cpu3_layout)
+                        .map(|(raw_pages, _)| raw_pages * SLAB_PAGE_SIZE)
+                        .unwrap_or_else(|| {
+                            SLAB_CLASSES[slab_class_index(cpu3_layout).unwrap()].slot_size
+                        });
+                    assert!(
+                        heap.cpu_credit_bytes(0).saturating_add(cpu0_bytes) <= SLAB_CPU_CREDIT_MAX,
+                        "CPU 0 free must stay within local credit cap to avoid re-entering accounting"
+                    );
+                    assert!(
+                        heap.cpu_credit_bytes(3) >= cpu3_bytes,
+                        "CPU 3 alloc must be satisfied from local credit to avoid re-entering accounting"
+                    );
+                    let ptr0 = cpu0_ptr_slot
+                        .take()
+                        .expect("moving-credit fixture must fire at most once");
+                    {
+                        let _cpu0 = TestCpuGuard::new(0);
+                        // SAFETY: `ptr0` was allocated on `heap` with `cpu0_layout`
+                        // and `take()` guarantees single-free ownership.
+                        unsafe { heap.dealloc(ptr0.as_ptr(), cpu0_layout) };
+                    }
+                    {
+                        let _cpu3 = TestCpuGuard::new(3);
+                        let p = heap
+                            .alloc(cpu3_layout, early)
+                            .expect("cpu3 consumes local credit without entering accounting");
+                        cpu3_hook.set(Some(p));
+                    }
+                }
+            }
+        });
+        MovingCreditDrainFixture {
+            _pub_guard: pub_guard,
+            moved,
+            cpu3_alloc,
+        }
     }
 
     #[test]
@@ -3512,11 +3620,18 @@ mod tests {
 
             // 1 MiB probe drains all 272 KiB atomically at commit: 1,280 KiB
             // (NOT 1,552 KiB), strictly under BOOT_PEAK_USED_MAX_BYTES (1,536 KiB).
+            // Stationary credits must exit after a single drain sweep.
+            let (_, _, drains_before_probe, _, _) = heap.diagnostic_counters();
             let probe = {
                 let _cpu0 = TestCpuGuard::new(0);
                 heap.alloc(probe_layout, early)
                     .expect("1 MiB contiguity probe")
             };
+            assert_eq!(
+                heap.diagnostic_counters().2 - drains_before_probe,
+                1,
+                "stationary boot-ceiling large commit must exit after 1 sweep"
+            );
             assert_eq!(heap.test_peek_peak_reserved_bytes(), expected_probe_peak);
             assert!(
                 heap.test_peek_peak_reserved_bytes()
@@ -3643,7 +3758,15 @@ mod tests {
 
             for cpu in 0..4 {
                 let _guard = TestCpuGuard::new(cpu);
+                let drains_before_cpu = heap.diagnostic_counters().2;
                 let a = heap.alloc(chunk16k, early_high).unwrap();
+                if cpu == 3 {
+                    assert_eq!(
+                        heap.diagnostic_counters().2 - drains_before_cpu,
+                        1,
+                        "stationary boot-ceiling crossing refill must exit after 1 sweep"
+                    );
+                }
                 let b = heap.alloc(chunk16k, early_high).unwrap();
                 unsafe {
                     heap.dealloc(a.as_ptr(), chunk16k);
@@ -3721,17 +3844,14 @@ mod tests {
         }
 
         // Scenario E (fresh 1x heap): moving-credit interleaving during a first
-        // boot-ceiling crossing drain.
+        // boot-ceiling crossing drain in `try_admit_committed_locked`.
         // 1,504 KiB baseline + CPU 0 16 KiB live + CPU 3 16 KiB idle credit =
         // 1,536 KiB peak. CPU 2 requests 64 B -> mid-sweep CPU 0 frees 16 KiB
         // behind the cursor while CPU 3 consumes its 16 KiB credit ahead of it.
         // Sweep 1 reclaims 0; bounded Sweep 2 reclaims CPU 0's 16 KiB so peak
         // stays at exact 1,536 KiB (`BOOT_PEAK_USED_MAX_BYTES`).
         {
-            use std::sync::Arc;
-
-            let heap = Box::new(SlabHeap::new(HostPageBackend::new()));
-            let heap_addr = (&*heap as *const SlabHeap<HostPageBackend>) as usize;
+            let heap = std::sync::Arc::new(SlabHeap::new(HostPageBackend::new()));
             heap.activate(crate::memory::NORMAL_HEAP_SIZE_BYTES);
             let early_e = 96 * 1024usize;
             let live_base = crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES - 32 * 1024;
@@ -3748,7 +3868,6 @@ mod tests {
                 let _cpu0 = TestCpuGuard::new(0);
                 heap.alloc(chunk16k, early_e).unwrap()
             };
-            let p_cpu0_addr = p_cpu0.as_ptr() as usize;
             {
                 let _cpu3 = TestCpuGuard::new(3);
                 let p3 = heap.alloc(small, early_e).unwrap();
@@ -3760,39 +3879,25 @@ mod tests {
                 crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
             );
 
-            let moved = Arc::new(AtomicBool::new(false));
-            let moved_hook = Arc::clone(&moved);
-            let cpu3_reconsumed = Arc::new(AtomicUsize::new(0));
-            let cpu3_hook = Arc::clone(&cpu3_reconsumed);
-            let _pub_guard = PublishHookGuard::install(move |point| {
-                if let PublishPoint::BeforeDrainBankSwap { cpu: 1 } = point {
-                    if !moved_hook.swap(true, Ordering::AcqRel) {
-                        // SAFETY: `heap` (`Box`) outlives `_pub_guard` on this
-                        // thread and both nested operations are lock-free local
-                        // credit operations that never re-enter `accounting`.
-                        let h = unsafe { &*(heap_addr as *const SlabHeap<HostPageBackend>) };
-                        {
-                            let _cpu0 = TestCpuGuard::new(0);
-                            unsafe { h.dealloc(p_cpu0_addr as *mut u8, chunk16k) };
-                        }
-                        {
-                            let _cpu3 = TestCpuGuard::new(3);
-                            let p = h
-                                .alloc(chunk16k, early_e)
-                                .expect("cpu3 consumes its own local credit lock-free");
-                            cpu3_hook.store(p.as_ptr() as usize, Ordering::Release);
-                        }
-                    }
-                }
-            });
-
+            let fixture = install_moving_credit_drain_hook(
+                std::sync::Arc::clone(&heap),
+                p_cpu0,
+                chunk16k,
+                chunk16k,
+                early_e,
+            );
             let (_, _, drains_before, _, _) = heap.diagnostic_counters();
             let p_cpu2 = {
                 let _cpu2 = TestCpuGuard::new(2);
                 heap.alloc(small, early_e).unwrap()
             };
-            drop(_pub_guard);
-            assert!(moved.load(Ordering::Acquire));
+            let moved = fixture.moved.load(Ordering::Acquire);
+            let p_cpu3_new = fixture
+                .cpu3_alloc
+                .get()
+                .expect("cpu3 hook must allocate during sweep");
+            drop(fixture);
+            assert!(moved);
             assert_eq!(
                 heap.diagnostic_counters().2 - drains_before,
                 SLAB_MAX_CAP_DRAIN_SWEEPS
@@ -3802,12 +3907,10 @@ mod tests {
                 crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES,
                 "second bounded sweep on boot-ceiling crossing must prevent moving-credit overrun"
             );
-            let p_cpu3_new = cpu3_reconsumed.load(Ordering::Acquire) as *mut u8;
-            assert!(!p_cpu3_new.is_null());
 
             unsafe {
                 heap.dealloc(p_cpu2.as_ptr(), small);
-                heap.dealloc(p_cpu3_new, chunk16k);
+                heap.dealloc(p_cpu3_new.as_ptr(), chunk16k);
                 for p in base_ptrs {
                     heap.dealloc(p.as_ptr(), baseline_chunk);
                 }
@@ -3822,10 +3925,7 @@ mod tests {
         // `commit_pending_large` when a large (> 16 KiB) allocation would
         // first cross `BOOT_PEAK_USED_MAX_BYTES`.
         {
-            use std::sync::Arc;
-
-            let heap = Box::new(SlabHeap::new(HostPageBackend::new()));
-            let heap_addr = (&*heap as *const SlabHeap<HostPageBackend>) as usize;
+            let heap = std::sync::Arc::new(SlabHeap::new(HostPageBackend::new()));
             heap.activate(crate::memory::NORMAL_HEAP_SIZE_BYTES);
             let early_f = 96 * 1024usize;
             let large24k = Layout::from_size_align(24 * 1024, 4096).unwrap();
@@ -3848,7 +3948,6 @@ mod tests {
                 let _cpu0 = TestCpuGuard::new(0);
                 heap.alloc(chunk16k, early_f).unwrap()
             };
-            let p_cpu0_addr = p_cpu0.as_ptr() as usize;
             {
                 let _cpu3 = TestCpuGuard::new(3);
                 let p3 = heap.alloc(small, early_f).unwrap();
@@ -3860,36 +3959,25 @@ mod tests {
                 crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES - 16 * 1024
             );
 
-            let moved = Arc::new(AtomicBool::new(false));
-            let moved_hook = Arc::clone(&moved);
-            let cpu3_reconsumed = Arc::new(AtomicUsize::new(0));
-            let cpu3_hook = Arc::clone(&cpu3_reconsumed);
-            let _pub_guard = PublishHookGuard::install(move |point| {
-                if let PublishPoint::BeforeDrainBankSwap { cpu: 1 } = point {
-                    if !moved_hook.swap(true, Ordering::AcqRel) {
-                        let h = unsafe { &*(heap_addr as *const SlabHeap<HostPageBackend>) };
-                        {
-                            let _cpu0 = TestCpuGuard::new(0);
-                            unsafe { h.dealloc(p_cpu0_addr as *mut u8, chunk16k) };
-                        }
-                        {
-                            let _cpu3 = TestCpuGuard::new(3);
-                            let p = h
-                                .alloc(chunk16k, early_f)
-                                .expect("cpu3 consumes its own local credit lock-free");
-                            cpu3_hook.store(p.as_ptr() as usize, Ordering::Release);
-                        }
-                    }
-                }
-            });
-
+            let fixture = install_moving_credit_drain_hook(
+                std::sync::Arc::clone(&heap),
+                p_cpu0,
+                chunk16k,
+                chunk16k,
+                early_f,
+            );
             let (_, _, drains_before, _, _) = heap.diagnostic_counters();
             let p_large = {
                 let _cpu2 = TestCpuGuard::new(2);
                 heap.alloc(large32k, early_f).unwrap()
             };
-            drop(_pub_guard);
-            assert!(moved.load(Ordering::Acquire));
+            let moved = fixture.moved.load(Ordering::Acquire);
+            let p_cpu3_new = fixture
+                .cpu3_alloc
+                .get()
+                .expect("cpu3 hook must allocate during sweep");
+            drop(fixture);
+            assert!(moved);
             assert_eq!(
                 heap.diagnostic_counters().2 - drains_before,
                 SLAB_MAX_CAP_DRAIN_SWEEPS
@@ -3899,12 +3987,10 @@ mod tests {
                 crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES,
                 "commit_pending_large second bounded sweep must prevent moving-credit boot-ceiling overrun"
             );
-            let p_cpu3_new = cpu3_reconsumed.load(Ordering::Acquire) as *mut u8;
-            assert!(!p_cpu3_new.is_null());
 
             unsafe {
                 heap.dealloc(p_large.as_ptr(), large32k);
-                heap.dealloc(p_cpu3_new, chunk16k);
+                heap.dealloc(p_cpu3_new.as_ptr(), chunk16k);
                 for (p, l) in base_ptrs {
                     heap.dealloc(p.as_ptr(), l);
                 }
@@ -3913,6 +3999,130 @@ mod tests {
             heap.reclaim_empty_slabs();
             assert_eq!(heap.backing_pages(), 0);
             assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
+        }
+
+        // Scenario G (near-capacity recovery crossing boot ceiling):
+        // cap = 1,984 KiB, committed+early = 1,536 KiB, pending_large = 440 KiB.
+        // CPU 2 requests 16 KiB (initially 8 KiB over cap -> enters near-capacity
+        // loop). Mid-sweep 1, CPU 0 frees 16 KiB behind cursor while CPU 3
+        // consumes 8 KiB of its 16 KiB idle credit ahead of cursor. Sweep 1
+        // recovers 8 KiB (enough for cap, projected peak 1,544 KiB > 1,536 KiB),
+        // then consumes the second bounded sweep to reclaim CPU 0's 16 KiB and
+        // preserve the exact 1,536 KiB peak.
+        {
+            let cap_g = crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES + 448 * 1024;
+            let heap = new_hook_heap(cap_g);
+            let early_g = 96 * 1024usize;
+            let chunk8k = Layout::from_size_align(8 * 1024, 4096).unwrap();
+            let large440k = Layout::from_size_align(440 * 1024, 4096).unwrap();
+            let live_base = crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES - 32 * 1024;
+            let slab_base = live_base - early_g;
+            assert_eq!(slab_base % (64 * 1024), 0);
+            let mut base_ptrs = Vec::new();
+            {
+                let _cpu1 = TestCpuGuard::new(1);
+                for _ in 0..(slab_base / (64 * 1024)) {
+                    base_ptrs.push(heap.alloc(baseline_chunk, early_g).unwrap());
+                }
+            }
+            let p_cpu0 = {
+                let _cpu0 = TestCpuGuard::new(0);
+                heap.alloc(chunk16k, early_g).unwrap()
+            };
+            {
+                let _cpu3 = TestCpuGuard::new(3);
+                let p3 = heap.alloc(small, early_g).unwrap();
+                unsafe { heap.dealloc(p3.as_ptr(), small) };
+                assert_eq!(heap.cpu_credit_bytes(3), SLAB_CPU_CREDIT_CHUNK);
+            }
+            assert_eq!(
+                heap.test_peek_peak_reserved_bytes(),
+                crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+            );
+
+            struct SendNonNull(NonNull<u8>);
+            impl SendNonNull {
+                fn into_inner(self) -> NonNull<u8> {
+                    self.0
+                }
+            }
+            // SAFETY: `p_cpu0` is an owned heap allocation on `heap` transferred
+            // exclusively into this one-shot synchronous backend hook.
+            unsafe impl Send for SendNonNull {}
+
+            let scenario_g_ran = std::sync::Arc::new(AtomicBool::new(false));
+            let scenario_g_flag = std::sync::Arc::clone(&scenario_g_ran);
+            let heap_for_hook = std::sync::Arc::clone(&heap);
+            let mut p_cpu0_slot = Some(SendNonNull(p_cpu0));
+            *heap.backend.hook.lock() = Some(Box::new(move |_h, pages| {
+                assert_eq!(pages, 128);
+                let fixture = install_moving_credit_drain_hook(
+                    std::sync::Arc::clone(&heap_for_hook),
+                    p_cpu0_slot
+                        .take()
+                        .expect("Scenario G backend hook fires once")
+                        .into_inner(),
+                    chunk16k,
+                    chunk8k,
+                    early_g,
+                );
+                let (_, _, drains_before, _, _) = heap_for_hook.diagnostic_counters();
+                let p_cpu2 = {
+                    let _cpu2 = TestCpuGuard::new(2);
+                    heap_for_hook
+                        .alloc(chunk16k, early_g)
+                        .expect("near-capacity recovery must admit CPU 2 16 KiB alloc")
+                };
+                let moved = fixture.moved.load(Ordering::Acquire);
+                let p_cpu3_new = fixture
+                    .cpu3_alloc
+                    .get()
+                    .expect("cpu3 hook must consume 8 KiB during sweep");
+                drop(fixture);
+                assert!(moved);
+                assert_eq!(
+                    heap_for_hook.diagnostic_counters().2 - drains_before,
+                    SLAB_MAX_CAP_DRAIN_SWEEPS,
+                    "near-capacity boot-ceiling recovery must consume second bounded sweep"
+                );
+                assert_eq!(
+                    heap_for_hook.test_peek_peak_reserved_bytes(),
+                    crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES,
+                    "near-capacity recovery second sweep must preserve 1,536 KiB boot ceiling"
+                );
+                unsafe {
+                    heap_for_hook.dealloc(p_cpu2.as_ptr(), chunk16k);
+                    heap_for_hook.dealloc(p_cpu3_new.as_ptr(), chunk8k);
+                }
+                scenario_g_flag.store(true, Ordering::Release);
+                false
+            }));
+
+            {
+                let _cpu1 = TestCpuGuard::new(1);
+                assert!(
+                    heap.alloc(large440k, early_g).is_none(),
+                    "hook returns false to roll back 440 KiB pending reservation cleanly"
+                );
+            }
+            assert!(scenario_g_ran.load(Ordering::Acquire));
+            assert_eq!(
+                heap.test_peek_peak_reserved_bytes(),
+                crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+            );
+
+            unsafe {
+                for p in base_ptrs {
+                    heap.dealloc(p.as_ptr(), baseline_chunk);
+                }
+            }
+            assert_eq!(heap.live_bytes(), 0);
+            heap.reclaim_empty_slabs();
+            assert_eq!(heap.backing_pages(), 0);
+            assert_eq!(
+                heap.backend.inner.allocated_pages.load(Ordering::Acquire),
+                0
+            );
         }
     }
 
