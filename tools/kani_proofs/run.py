@@ -98,7 +98,6 @@ CBMC_DIAGNOSTIC_RE = re.compile(
     r"appears\s+to\s+have\s+run\s+out\s+of\s+memory|out\s+of\s+memory)\b",
     re.IGNORECASE,
 )
-_ARGPARSE_NEGATIVE_NUMBER_RE = re.compile(r"^-\d+$|^-\d*\.\d+$")
 
 
 class RunnerError(RuntimeError):
@@ -1205,13 +1204,16 @@ def _macro_invocations_in_transcriber(transcriber, macro_bound=(), mod_bound=())
 
 
 def _has_keyword_metavar(transcriber):
-    """Reject metavariables in item/statement-keyword positions without flagging `for $i in ...`."""
+    """Reject metavariables in item/statement-keyword positions without flagging `for $i in ...` or `$m::call()`."""
     return bool(
         re.search(
-            r"(?:\A|[;{}\]]|\$\s*\(|\b(?:pub(?:\s*\([^)]*\))?|unsafe|async)\s+)"
+            r"(?:\A|[;{}\]]|\$\s*\(|\bpub\s*\([^)]*\)\s*|\b(?:pub|unsafe|async)\s+)"
             r"\s*\$\s*[A-Za-z_][A-Za-z0-9_]*"
-            r"(?:\s+(?!(?:as|in|is|where|match|if|else|return|break|continue)\b)"
-            r"[A-Za-z_][A-Za-z0-9_]*|\s*(?:\$|::|\{))",
+            r"(?:"
+            r"\s+(?!(?:as|in|is|where|match|if|else|return|break|continue)\b)[A-Za-z_][A-Za-z0-9_]*"
+            r"|\s*(?:\$|\{)"
+            r"|\s*::(?:\s*\{|\s*[A-Za-z_][A-Za-z0-9_:]*\s*;|[^;()]*?(?:\bas\b|\*))"
+            r")",
             transcriber,
         )
     )
@@ -2003,32 +2005,43 @@ def mutate(contract, args):
 
 
 @contextmanager
-def _acquire_file_lock(target_dir, filename):
+def _acquire_file_lock(target_dir, filename, *, reject_same_as=None, on_release_error=None):
     target_dir.mkdir(parents=True, exist_ok=True)
     lock_path = target_dir / filename
     handle = lock_path.open("a+")
     try:
+        if reject_same_as is not None:
+            lock_stat = os.fstat(handle.fileno())
+            other_stat = os.fstat(reject_same_as.fileno())
+            if (lock_stat.st_dev, lock_stat.st_ino) == (other_stat.st_dev, other_stat.st_ino):
+                raise RunnerError(f"runner lock file aliases another lock: {lock_path}")
         if fcntl is not None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        yield
+        yield handle
     finally:
         try:
             if fcntl is not None:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except Exception as release_err:
+            if on_release_error is not None:
+                on_release_error(release_err)
+            raise
         finally:
             handle.close()
 
 
 @contextmanager
-def _target_lock(target_dir):
-    with _acquire_file_lock(target_dir, LOCK_FILENAME):
-        yield
+def _target_lock(target_dir, *, reject_same_as=None):
+    with _acquire_file_lock(target_dir, LOCK_FILENAME, reject_same_as=reject_same_as) as handle:
+        yield handle
 
 
 @contextmanager
-def _publication_lock(target_dir):
-    with _acquire_file_lock(target_dir, PUBLICATION_LOCK_FILENAME):
-        yield
+def _publication_lock(target_dir, *, on_release_error=None):
+    with _acquire_file_lock(
+        target_dir, PUBLICATION_LOCK_FILENAME, on_release_error=on_release_error
+    ) as handle:
+        yield handle
 
 
 def _write_json_atomic(path, payload):
@@ -2128,64 +2141,57 @@ def _check_output_safety(output_path, target_dir=None):
         return False, f"could not verify output destination safety for {output_path}: {err}"
 
 
-def _extract_unambiguous_output_path(argv):
-    """Best-effort extraction of `--output` when unambiguous and not paired with `--watch`."""
+class _SilentProbeParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def _extract_unambiguous_option_value(argv, option_name, *, default=None, abort_if_flag=None):
+    """Best-effort extraction matching argparse option-value acceptance semantics."""
     tokens = list(sys.argv[1:] if argv is None else argv)
-    if "--watch" in tokens:
+    before_dd = tokens[: tokens.index("--")] if "--" in tokens else tokens
+    if abort_if_flag is not None and abort_if_flag in before_dd:
         return None
-    outputs = []
+    probe = _SilentProbeParser(add_help=False, allow_abbrev=False)
+    probe.add_argument(option_name)
+    values = []
     i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == "--":
-            break
-        if tok == "--output":
-            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
-                outputs.append(tokens[i + 1])
-                i += 2
-                continue
-            return None
-        if tok.startswith("--output="):
+    while i < len(before_dd):
+        tok = before_dd[i]
+        if tok == option_name:
+            if i + 1 >= len(before_dd):
+                return None
+            cand = before_dd[i + 1]
+            if cand in ("-h", "--help"):
+                return None
+            try:
+                probe.parse_args([option_name, cand])
+            except (argparse.ArgumentError, ValueError, SystemExit):
+                return None
+            values.append(cand)
+            i += 2
+            continue
+        if tok.startswith(option_name + "="):
             val = tok.split("=", 1)[1]
             if not val:
                 return None
-            outputs.append(val)
+            values.append(val)
         i += 1
-    if len(outputs) == 1:
-        return Path(outputs[0])
+    if not values:
+        return default
+    if len(values) == 1:
+        return Path(values[0])
     return None
 
 
-def _is_argparse_option_value(tok):
-    return not tok.startswith("-") or tok == "-" or bool(_ARGPARSE_NEGATIVE_NUMBER_RE.match(tok))
+def _extract_unambiguous_output_path(argv):
+    """Best-effort extraction of `--output` when unambiguous and not paired with `--watch`."""
+    return _extract_unambiguous_option_value(argv, "--output", default=None, abort_if_flag="--watch")
 
 
 def _extract_unambiguous_target_dir(argv):
     """Best-effort extraction of `--target-dir` (or default `HERE / 'target'`) for error-report safety."""
-    tokens = list(sys.argv[1:] if argv is None else argv)
-    dirs = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == "--":
-            break
-        if tok == "--target-dir":
-            if i + 1 < len(tokens) and _is_argparse_option_value(tokens[i + 1]):
-                dirs.append(tokens[i + 1])
-                i += 2
-                continue
-            return None
-        if tok.startswith("--target-dir="):
-            val = tok.split("=", 1)[1]
-            if not val:
-                return None
-            dirs.append(val)
-        i += 1
-    if not dirs:
-        return HERE / "target"
-    if len(dirs) == 1:
-        return Path(dirs[0])
-    return None
+    return _extract_unambiguous_option_value(argv, "--target-dir", default=HERE / "target")
 
 
 class _ReportingArgumentParser(argparse.ArgumentParser):
@@ -2227,8 +2233,22 @@ class _ReportingArgumentParser(argparse.ArgumentParser):
                     "errors": [f"argument error: {message}"],
                     "results": {},
                 }
-                try:
+                def _write_error_report():
                     _write_json_atomic(self._output_hint, payload)
+
+                try:
+                    if Path(self._target_dir_hint).is_dir():
+                        try:
+                            with _publication_lock(self._target_dir_hint):
+                                _write_error_report()
+                        except OSError as lock_err:
+                            print(
+                                f"Kani runner warning: failed to acquire publication lock for error report {self._output_hint}: {lock_err}",
+                                file=sys.stderr,
+                            )
+                            _write_error_report()
+                    else:
+                        _write_error_report()
                 except OSError as write_err:
                     print(
                         f"Kani runner warning: failed to write error report {self._output_hint}: {write_err}",
@@ -2337,11 +2357,44 @@ def main(argv=None):
     }
     ok = False
     began = time.monotonic()
+    pub_release_failed = {"done": False}
+
+    def _publish_report():
+        nonlocal ok
+        if not args.output:
+            return
+        safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
+        if not safe:
+            ok = False
+            report["status"] = "failed"
+            report["errors"].append(reason)
+            print(f"Kani runner error: {reason}", file=sys.stderr)
+        else:
+            try:
+                _write_json_atomic(args.output, report)
+            except OSError as write_err:
+                ok = False
+                report["status"] = "failed"
+                report["errors"].append(f"{type(write_err).__name__}: {write_err}")
+                print(
+                    f"Kani runner error: failed to write report {args.output}: {write_err}",
+                    file=sys.stderr,
+                )
+
+    def _on_pub_release_error(release_err):
+        nonlocal ok
+        pub_release_failed["done"] = True
+        ok = False
+        report["status"] = "failed"
+        report["errors"].append(f"{type(release_err).__name__}: {release_err}")
+        print(f"Kani runner error: {release_err}", file=sys.stderr)
+        _publish_report()
+
     try:
         initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
-        with _publication_lock(args.target_dir):
+        with _publication_lock(args.target_dir, on_release_error=_on_pub_release_error) as pub_handle:
             try:
-                with _target_lock(args.target_dir):
+                with _target_lock(args.target_dir, reject_same_as=pub_handle):
                     if args.output is not None:
                         safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
                         if not safe:
@@ -2389,29 +2442,14 @@ def main(argv=None):
                 report["errors"].append(f"{type(error).__name__}: {error}")
                 print(f"Kani runner error: {error}", file=sys.stderr)
             finally:
-                if args.output:
-                    safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
-                    if not safe:
-                        ok = False
-                        report["status"] = "failed"
-                        report["errors"].append(reason)
-                        print(f"Kani runner error: {reason}", file=sys.stderr)
-                    else:
-                        try:
-                            _write_json_atomic(args.output, report)
-                        except OSError as write_err:
-                            ok = False
-                            report["status"] = "failed"
-                            report["errors"].append(f"{type(write_err).__name__}: {write_err}")
-                            print(
-                                f"Kani runner error: failed to write report {args.output}: {write_err}",
-                                file=sys.stderr,
-                            )
+                _publish_report()
     except Exception as error:
         ok = False
         report["status"] = "failed"
-        report["errors"].append(f"{type(error).__name__}: {error}")
-        print(f"Kani runner error: {error}", file=sys.stderr)
+        if not pub_release_failed["done"]:
+            report["errors"].append(f"{type(error).__name__}: {error}")
+            print(f"Kani runner error: {error}", file=sys.stderr)
+            _publish_report()
     finally:
         print(
             f"{'PASSED' if ok else 'FAILED'}: {report['executed_count']}/{report['selected_count']} "

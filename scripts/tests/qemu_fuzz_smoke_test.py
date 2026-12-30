@@ -764,7 +764,7 @@ class GuestEvidenceTests(unittest.TestCase):
             "def trace(frame, event, arg):\n"
             "    if not fired[0] and event == 'line' and frame.f_code is mod.run_adapter.__code__:\n"
             "        line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()\n"
-            "        if line == 'returncode = proc.wait(timeout=timeout_seconds)':\n"
+            "        if line == 'in_critical = False':\n"
             "            fired[0] = True\n"
             "            signal.raise_signal(signal.SIGTERM)\n"
             "    return trace\n"

@@ -1945,6 +1945,18 @@ class EvidenceControls(unittest.TestCase):
                 "emit_kw_adj!(mod, extra);\n",
                 {"cap::<unsupported_macro_invocation:emit_kw_adj>"},
             ),
+            (
+                "macro_generated_keyword_metavar_after_pub_crate",
+                "macro_rules! emit_kw_pub {\n"
+                "    ($kw:ident) => {\n"
+                "        #[kani::proof] fn first_kw_pub() {}\n"
+                "        pub(crate)$kw kani as k;\n"
+                "        #[k::proof] fn hidden_kw_pub() {}\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_pub!(use);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_pub>"},
+            ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
         macro_b, _mod_b = runner._collect_bound_names("use crate::shared::{stringify};")
@@ -1994,9 +2006,10 @@ class EvidenceControls(unittest.TestCase):
             ),
             {"first"},
         )
-        # Ordinary `for $i in ...` loops inside proof macros must NOT be misclassified.
-        self.assertEqual(
-            runner._extract_proof_rules(
+        # Ordinary `for $i in ...` loops and qualified function calls inside proof macros must NOT be misclassified.
+        for label, src_text in (
+            (
+                "for_loop",
                 "macro_rules! emit_for_loop {\n"
                 "    ($i:ident) => {\n"
                 "        #[kani::proof]\n"
@@ -2007,10 +2020,35 @@ class EvidenceControls(unittest.TestCase):
                 "        }\n"
                 "    };\n"
                 "}\n"
-                "emit_for_loop!(i);\n"
+                "emit_for_loop!(i);\n",
             ),
-            {"known"},
-        )
+            (
+                "qualified_call",
+                "macro_rules! emit_qual_call {\n"
+                "    ($m:ident) => {\n"
+                "        #[kani::proof]\n"
+                "        fn known() {\n"
+                "            $m::check();\n"
+                "        }\n"
+                "    };\n"
+                "}\n"
+                "emit_qual_call!(helper);\n",
+            ),
+            (
+                "crate_qualified_call",
+                "macro_rules! emit_crate_call {\n"
+                "    () => {\n"
+                "        #[kani::proof]\n"
+                "        fn known() {\n"
+                "            $crate::check();\n"
+                "        }\n"
+                "    };\n"
+                "}\n"
+                "emit_crate_call!();\n",
+            ),
+        ):
+            with self.subTest(positive_macro=label):
+                self.assertEqual(runner._extract_proof_rules(src_text), {"known"})
         self.assertIn(
             "<unsupported_external_mod:extra>",
             runner._extract_proof_rules("mod helper { mod extra; }\n"),
@@ -2268,7 +2306,7 @@ class EvidenceControls(unittest.TestCase):
                 return orig_read_bytes(self_path)
 
             @contextmanager
-            def mutating_queue_lock(_target_dir):
+            def mutating_queue_lock(_target_dir, **_kwargs):
                 disk_state["bytes"] = b"# updated runner\n"
                 yield
 
@@ -2325,7 +2363,7 @@ class EvidenceControls(unittest.TestCase):
             self.assertNotIn("PASSED:", stdout_buf.getvalue())
 
             @contextmanager
-            def failing_lock(_target_dir):
+            def failing_lock(_target_dir, **_kwargs):
                 yield
                 raise OSError("lock release failed")
 
@@ -2344,8 +2382,15 @@ class EvidenceControls(unittest.TestCase):
             self.assertEqual(report["status"], "failed")
             self.assertTrue(any("lock release failed" in err for err in report["errors"]))
 
-            # Valid argparse target-directory values (`-` and `-1`) must still write argument-error JSON.
-            for td_args in (["--target-dir", "-"], ["--target-dir=-"], ["--target-dir", "-1"]):
+            # Valid argparse target-directory and output values must still write argument-error JSON.
+            for td_args in (
+                ["--target-dir", "-"],
+                ["--target-dir=-"],
+                ["--target-dir", "-1"],
+                ["--target-dir", "-1e3"],
+                ["--target-dir", "-1."],
+                ["--target-dir", "-dir name"],
+            ):
                 with self.subTest(target_dir_args=td_args), patch.object(
                     runner, "_write_json_atomic"
                 ) as mock_write:
@@ -2353,8 +2398,74 @@ class EvidenceControls(unittest.TestCase):
                         runner.main(td_args + ["--output", str(out_path), "--jobs", "0"])
                     self.assertEqual(ctx.exception.code, 2)
                     self.assertTrue(mock_write.called)
+            with self.subTest(output_arg="-1e3"), patch.object(
+                runner, "_write_json_atomic"
+            ) as mock_write:
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main(["--target-dir", str(target_dir), "--output", "-1e3", "--jobs", "0"])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertTrue(mock_write.called)
 
-            # Publication lock serializes report writes across concurrent runs sharing a target dir.
+            # Publication lock acquire and release failures must still write failed JSON.
+            with patch.object(
+                runner, "_publication_lock", side_effect=PermissionError("pub lock denied")
+            ):
+                rc = runner.main(["--target-dir", str(target_dir), "--output", str(out_path)])
+            self.assertEqual(rc, 1)
+            report = json.loads(out_path.read_text())
+            self.assertEqual(report["status"], "failed")
+            self.assertTrue(any("pub lock denied" in err for err in report["errors"]))
+
+            @contextmanager
+            def failing_pub_lock(_target_dir, *, on_release_error=None):
+                yield io.StringIO()
+                err = OSError("pub lock release failed")
+                if on_release_error is not None:
+                    on_release_error(err)
+                raise err
+
+            with patch.object(runner, "_publication_lock", side_effect=failing_pub_lock), patch.object(
+                runner, "_target_lock"
+            ), patch.object(
+                runner, "_load_locked_contract", return_value=(contract, {"a": "1", runner_key: runner_sha})
+            ), patch.object(
+                runner, "compute_evidence_sha256", return_value={"a": "1", runner_key: runner_sha}
+            ), patch.object(runner, "check_cargo_lock"), patch.object(
+                runner.subprocess, "run", return_value=good_ver
+            ), patch.object(
+                runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+            ):
+                rc = runner.main(["--target-dir", str(target_dir), "--output", str(out_path)])
+            self.assertEqual(rc, 1)
+            report = json.loads(out_path.read_text())
+            self.assertEqual(report["status"], "failed")
+            self.assertTrue(any("pub lock release failed" in err for err in report["errors"]))
+
+            # Aliased target/publication lock files (symlink or hardlink) must fail closed without deadlocking.
+            import os
+
+            for alias_kind in ("symlink", "hardlink"):
+                with self.subTest(lock_alias=alias_kind):
+                    alias_dir = Path(tmp) / f"alias-{alias_kind}"
+                    alias_dir.mkdir()
+                    t_lock = alias_dir / runner.LOCK_FILENAME
+                    p_lock = alias_dir / runner.PUBLICATION_LOCK_FILENAME
+                    t_lock.write_text("")
+                    if alias_kind == "symlink":
+                        p_lock.symlink_to(t_lock)
+                    else:
+                        os.link(t_lock, p_lock)
+                    with patch.object(
+                        runner, "_load_locked_contract", return_value=(contract, {"a": "1", runner_key: runner_sha})
+                    ):
+                        rc = runner.main(["--target-dir", str(alias_dir), "--output", str(out_path)])
+                    self.assertEqual(rc, 1)
+                    report = json.loads(out_path.read_text())
+                    self.assertEqual(report["status"], "failed")
+                    self.assertTrue(any("aliases another lock" in err for err in report["errors"]))
+
+            # Publication lock serializes report writes across concurrent runs sharing a target dir,
+            # including argument-error invocations (`--jobs 0`).
             import threading
             import time
 
@@ -2421,6 +2532,45 @@ class EvidenceControls(unittest.TestCase):
             self.assertEqual(pub_order, ["passed", "failed"])
             self.assertEqual(json.loads(out_path.read_text())["status"], "failed")
             self.assertEqual(sorted(results_rc), [0, 1])
+
+            # Argument-error report (`--jobs 0`) must also wait for an in-flight publication lock.
+            pub_order.clear()
+            a_writing.clear()
+            release_a.clear()
+            arg_exit = []
+
+            def run_bad_arg():
+                try:
+                    runner.main(["--target-dir", str(target_dir), "--output", str(out_path), "--jobs", "0"])
+                except SystemExit as exc:
+                    arg_exit.append(exc.code)
+
+            with patch.object(
+                runner, "_load_locked_contract", return_value=(contract, {"a": "1", runner_key: runner_sha})
+            ), patch.object(
+                runner, "compute_evidence_sha256", return_value={"a": "1", runner_key: runner_sha}
+            ), patch.object(runner, "check_cargo_lock"), patch.object(
+                runner.subprocess, "run", return_value=good_ver
+            ), patch.object(
+                runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+            ), patch.object(
+                runner, "_write_json_atomic", side_effect=recording_write
+            ):
+                t_a = threading.Thread(
+                    target=lambda: runner.main(["--target-dir", str(target_dir), "--output", str(out_path)])
+                )
+                t_arg = threading.Thread(target=run_bad_arg)
+                t_a.start()
+                self.assertTrue(a_writing.wait(timeout=5))
+                t_arg.start()
+                time.sleep(0.05)
+                self.assertEqual(pub_order, ["passed"])
+                release_a.set()
+                t_a.join(timeout=5)
+                t_arg.join(timeout=5)
+            self.assertEqual(arg_exit, [2])
+            self.assertEqual(pub_order, ["passed", "failed"])
+            self.assertEqual(json.loads(out_path.read_text())["status"], "failed")
 
 
 if __name__ == "__main__":
