@@ -6657,17 +6657,34 @@ impl MmState {
 
     /// Snapshot total virtual address-space size in KiB for BSD process
     /// accounting (`struct acct_v3.ac_mem`, matching Linux `acct_collect`).
-    ///
+    #[inline]
+    pub fn sample_acct_vsize_kb(&self) -> u64 {
+        self.virtual_size_bytes(true) / 1024
+    }
+
+    /// Virtual size of the committed address space for procfs. During an
+    /// mmap/mremap transaction the PENDING_MAP destination only reserves a
+    /// range. Its PENDING_UNMAP source still counts until the commit.
+    #[inline]
+    pub fn proc_vsize_bytes(&self) -> u64 {
+        self.virtual_size_bytes(false)
+    }
+
     /// Computes pure virtual address-space spans (`mmap_regions`, `brk`,
     /// page-aligned non-overlapping `elf_segments`, committed user stack, and
     /// mapped `vvar`/`vDSO` pages) directly so demand faults for ELF/BSS or
     /// read-only `MAP_SHARED` files never perturb or double-count virtual size.
     #[inline]
-    pub fn sample_acct_vsize_kb(&self) -> u64 {
+    fn virtual_size_bytes(&self, include_pending_maps: bool) -> u64 {
         const PAGE_SIZE: usize = 0x1000;
         const PAGE_MASK: usize = PAGE_SIZE - 1;
         let mut total_bytes = 0u64;
         for (_base, entry) in self.mmap_regions.iter() {
+            if !include_pending_maps
+                && entry.transient_flags() & crate::syscall::MMAP_REGION_FLAG_PENDING_MAP != 0
+            {
+                continue;
+            }
             let len = crate::syscall::mmap_region_len(*entry) as u64;
             total_bytes = total_bytes.saturating_add(len);
         }
@@ -6695,7 +6712,7 @@ impl MmState {
         if self.vdso_va != 0 {
             total_bytes = total_bytes.saturating_add(PAGE_SIZE as u64);
         }
-        total_bytes / 1024
+        total_bytes
     }
 
     /// Install exec's access policy and fresh image generation together.
@@ -42473,6 +42490,27 @@ fn oom_counts_heap_image_and_page_tables() {
         }
     }
     *OOM_EXIT_GRACE.lock() = saved_grace;
+}
+
+#[cfg(test)]
+#[test]
+fn proc_vsize_counts_only_committed_spans_during_mremap() {
+    use crate::syscall::{MmapEntry, MMAP_REGION_FLAG_PENDING_MAP};
+
+    let mut mm = MmState::new(0);
+    let source = MmapEntry::prot_none(3 * 4096).with_pending_unmap();
+    let destination = MmapEntry::from_len_flags(5 * 4096, MMAP_REGION_FLAG_PENDING_MAP);
+    mm.mmap_regions.try_insert(0x400000, source).unwrap();
+    mm.mmap_regions.try_insert(0x800000, destination).unwrap();
+    assert_eq!(mm.proc_vsize_bytes(), 3 * 4096);
+    // Keep the existing BSD accounting snapshot, which includes reservations.
+    assert_eq!(mm.sample_acct_vsize_kb(), 8 * 4);
+
+    mm.mmap_regions.remove(&0x400000);
+    mm.mmap_regions
+        .try_insert(0x800000, MmapEntry::prot_none(5 * 4096))
+        .unwrap();
+    assert_eq!(mm.proc_vsize_bytes(), 5 * 4096);
 }
 
 #[cfg(test)]
