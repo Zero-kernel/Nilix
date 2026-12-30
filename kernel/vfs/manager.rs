@@ -953,7 +953,9 @@ fn finish_open_with_dac(
         return Err(FsError::PermDenied);
     }
     truncate_hook(&context.subject, stat.ino, 0).map_err(|_| FsError::PermDenied)?;
-    file.inode.truncate_unlocked(0)?;
+    if !file.inode.truncate_on_open()? {
+        return Ok(false);
+    }
     crate::traits::maybe_clear_setid_on_modify_with_cap(&file.inode, context.has_root_cap(4));
     operations::invalidate_exec_image_cache_ino(stat.ino);
     Ok(true)
@@ -2736,6 +2738,139 @@ mod open_tests {
         victim.write_at(0, contents).unwrap();
         drop(vfs.open_trusted("/transaction-victim", flags, 0).unwrap());
         assert_eq!(victim.stat().unwrap().size, 0);
+    }
+
+    fn proc_redirect_fixture() -> Vfs {
+        mm::publish_heap_budgets();
+        let vfs = Vfs::new();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", RamFs::try_new().unwrap())
+            .unwrap();
+        vfs.create_trusted("/proc", FileMode::directory(0o555))
+            .unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/proc", ProcFs::try_new().unwrap())
+            .unwrap();
+        vfs
+    }
+
+    #[test]
+    fn proc_control_redirection_preserves_data_and_regular_file_truncation() {
+        let _serial = TEST_LOCK.lock();
+        let vfs = proc_redirect_fixture();
+        let redirect = OpenFlags::O_WRONLY | OpenFlags::O_TRUNC;
+        let open = |name: &str, flags| vfs.open_trusted(name, OpenFlags::new(flags), 0o666);
+        let before = mm::reclaim::swappiness();
+        for path in [
+            "/proc/sys/kernel/hostname",
+            "/proc/sys/vm/swappiness",
+            "/proc/sys/vm/overcommit_memory",
+            "/proc/sys/vm/dirty_ratio",
+            "/proc/sys/net/ipv4/ip_forward",
+            "/proc/pressure/cpu",
+        ] {
+            for flags in [redirect, redirect | OpenFlags::O_CREAT] {
+                let fd = open(path, flags).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+                let file = fd.as_any().downcast_ref::<FileHandle>().unwrap();
+                assert!(file.flags().is_writable());
+                for size in [0, 1, u64::MAX] {
+                    assert_eq!(
+                        file.inode.truncate_unlocked(size),
+                        Err(FsError::NotSupported)
+                    );
+                }
+            }
+        }
+        assert_eq!(mm::reclaim::swappiness(), before);
+        let create = redirect | OpenFlags::O_CREAT;
+        for readonly in ["/proc/meminfo", "/proc/sys/kernel/pid_max"] {
+            assert_eq!(open(readonly, create).err(), Some(FsError::NotSupported));
+        }
+        assert_eq!(
+            open("/proc/sys/vm/swappiness", create | OpenFlags::O_EXCL).err(),
+            Some(FsError::Exists)
+        );
+        let regular = vfs
+            .create_trusted("/ordinary", FileMode::regular(0o644))
+            .unwrap();
+        regular.write_at(0, b"contents").unwrap();
+        drop(open("/ordinary", create).unwrap());
+        assert_eq!(regular.stat().unwrap().size, 0);
+    }
+
+    #[test]
+    fn proc_control_redirection_still_checks_open_and_truncate_permissions() {
+        let _serial = TEST_LOCK.lock();
+        let vfs = proc_redirect_fixture();
+        let prepare = |ctx| {
+            vfs.open_with_resolve_using(
+                "/proc/sys/vm/swappiness",
+                OpenFlags::new(OpenFlags::O_WRONLY | OpenFlags::O_TRUNC),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                ctx,
+            )
+        };
+        let mut user = vfs.trusted_context(&ROOT_MNT_NAMESPACE).unwrap();
+        user.uid = Some(1000);
+        user.gid = Some(1000);
+        user.fsuid = Some(1000);
+        user.fsgid = Some(1000);
+        user.cap_effective = 0;
+        user.has_cap_sys_admin = false;
+        assert_eq!(prepare(user).err(), Some(FsError::PermDenied));
+
+        let root = || vfs.trusted_context(&ROOT_MNT_NAMESPACE).unwrap();
+        let denied = prepare(root()).unwrap();
+        assert_eq!(
+            finish_open_using(denied.as_ref(), |_, _, _| Err(lsm::LsmError::Denied)),
+            Err(FsError::PermDenied)
+        );
+        let allowed = prepare(root()).unwrap();
+        assert_eq!(
+            finish_open_using(allowed.as_ref(), lsm::hook_file_truncate),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn proc_self_control_redirection_waits_for_the_write() {
+        use kernel_core::process::{self, Process, ProcessArc, ProcessNameSnapshot, ProcessState};
+
+        let _serial = TEST_LOCK.lock();
+        let vfs = proc_redirect_fixture();
+        let [pid] = process::reserve_test_pids();
+        let name = ProcessNameSnapshot::from_parts("before", "");
+        let pcb = Process::try_new_pcb(pid, 1, name, 120).unwrap();
+        pcb.lock().state = ProcessState::Ready;
+        struct Restore(usize, Option<usize>, ProcessArc);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                process::remove_process_for_test(self.0, &self.2);
+            }
+        }
+        process::insert_process_for_test(pid, pcb.clone());
+        let _restore = Restore(pid, process::current_pid(), pcb.clone());
+        process::set_current_pid(Some(pid));
+        let open = |path| {
+            let flags = OpenFlags::O_WRONLY | OpenFlags::O_CREAT | OpenFlags::O_TRUNC;
+            vfs.open_trusted(path, OpenFlags::new(flags), 0o666)
+                .unwrap_or_else(|e| panic!("{path}: {e:?}"))
+        };
+        for path in [
+            "/proc/self/uid_map",
+            "/proc/self/gid_map",
+            "/proc/self/setgroups",
+            "/proc/self/oom_score_adj",
+        ] {
+            drop(open(path));
+        }
+        let fd = open("/proc/self/comm");
+        let file = fd.as_any().downcast_ref::<FileHandle>().unwrap();
+        assert_eq!(pcb.lock().name.as_str(), "before");
+        assert_eq!(file.write(b"after\n"), Ok(6));
+        assert_eq!(pcb.lock().name.as_str(), "after");
     }
 
     #[test]

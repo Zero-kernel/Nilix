@@ -2545,6 +2545,9 @@ pub fn cleanup_deleted_ifindex_by_ns_id(ns_id: u64, ifindex: u32) {
     drop(crate::syscall::detach_xdp_for_ifindex(ns_id, ifindex));
 }
 
+pub use net::socket::TCP_SYN_COOKIES_ON_PRESSURE;
+/// Inclusive socket allocator bounds, shared by TCP and UDP in every namespace.
+pub use net::udp::{EPHEMERAL_PORT_END, EPHEMERAL_PORT_START};
 pub use net::FirewallControlError;
 
 /// Maximum total bytes emitted by `/proc/net/firewall` (firewall + NAT status).
