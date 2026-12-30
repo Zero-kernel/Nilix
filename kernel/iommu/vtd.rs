@@ -6681,20 +6681,50 @@ impl VtdUnit {
     /// Allocation-free timer/IRQ capture. Hardware records are acknowledged
     /// only after the source bitmap (and, when available, raw detail slot) has
     /// been published with Release ordering.
+    ///
+    /// On claim contention, records `recapture_needed` for the active claim
+    /// owner and returns `false` so contending CPUs do not trigger redundant
+    /// soft-progress or reschedule requests (`iommu-9`).
     pub(crate) fn capture_faults_irq(&self) -> bool {
-        if !self.pending_faults.try_claim_capture() {
-            self.pending_faults.request_recapture();
-            return true;
+        Self::capture_faults_irq_with(&self.pending_faults, || {
+            self.capture_hardware_faults_claimed()
+        })
+    }
+
+    fn capture_faults_irq_with<F>(queue: &PendingFaultQueue, mut capture_once: F) -> bool
+    where
+        F: FnMut() -> crate::fault::FaultCaptureSummary,
+    {
+        if !queue.try_claim_capture() {
+            queue.request_recapture();
+            return false;
         }
-        let summary = self.capture_hardware_faults_claimed();
-        if summary.incomplete {
-            self.pending_faults.request_recapture();
+        let mut any_captured = false;
+        let mut any_overflow = false;
+        let mut any_incomplete = false;
+        // Bounded second pass services a contender's recapture request that
+        // arrived while we held the claim, without unbounded IRQ looping.
+        for pass in 0..2 {
+            let summary = capture_once();
+            any_captured |= summary.captured != 0;
+            any_overflow |= summary.overflow;
+            any_incomplete |= summary.incomplete;
+            if summary.incomplete {
+                queue.request_recapture();
+                break;
+            }
+            if pass == 0 && queue.recapture_needed.load(Ordering::Acquire) {
+                continue;
+            }
+            break;
         }
-        self.pending_faults.release_capture();
-        summary.captured != 0
-            || summary.overflow
-            || summary.incomplete
-            || self.pending_faults.has_work()
+        queue.release_capture();
+        any_captured
+            || any_overflow
+            || any_incomplete
+            || queue.has_pending_sources()
+            || queue.overflow.load(Ordering::Acquire)
+            || queue.recapture_needed.load(Ordering::Acquire)
     }
 
     /// Bounded process-context drain. A failed consumer keeps the SID claimed
@@ -7181,6 +7211,46 @@ mod tests {
         queue.begin_drain();
         queue.release_drain();
         assert!(!queue.has_work());
+    }
+
+    #[test]
+    fn capture_faults_irq_returns_false_on_contention_and_rescans_for_owner() {
+        let queue = PendingFaultQueue::new();
+        // While another owner holds the pipeline claim, a contending IRQ must
+        // record recapture_needed but return false (no spurious resched/soft-progress).
+        assert!(queue.try_claim_drain());
+        let contended_pending = VtdUnit::capture_faults_irq_with(&queue, || {
+            panic!("contending caller must not access hardware");
+        });
+        assert!(!contended_pending);
+        assert!(queue.recapture_needed.load(Ordering::Acquire));
+        queue.release_drain();
+        assert!(queue.has_work());
+
+        // When a contender arrives during pass 0 of capture, the owner runs
+        // one bounded recapture pass before releasing.
+        let mut passes = 0usize;
+        let idle_queue = PendingFaultQueue::new();
+        let pending = VtdUnit::capture_faults_irq_with(&idle_queue, || {
+            idle_queue.begin_capture();
+            passes += 1;
+            if passes == 1 {
+                // Simulate a contender failing try_claim_capture during pass 0.
+                assert!(!VtdUnit::capture_faults_irq_with(&idle_queue, || {
+                    panic!("nested capture must contend");
+                }));
+            }
+            crate::fault::FaultCaptureSummary {
+                captured: 0,
+                overflow: false,
+                incomplete: false,
+            }
+        });
+        assert_eq!(passes, 2);
+        // Pass 1 re-checked hardware cleanly with zero faults and no further
+        // contender, so no spurious soft-progress/reschedule wake is needed.
+        assert!(!pending);
+        assert!(!idle_queue.recapture_needed.load(Ordering::Acquire));
     }
 
     #[test]
