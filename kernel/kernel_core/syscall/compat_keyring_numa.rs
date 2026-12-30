@@ -11,7 +11,7 @@
 //! - Kernel Key Retention Service (3): `add_key(248)`, `request_key(249)`, `keyctl(250)`
 
 use super::*;
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, Ordering};
 
 const CAP_DAC_READ_SEARCH: u32 = 2;
 const CAP_SYS_RAWIO: u32 = 17;
@@ -823,14 +823,41 @@ pub(super) fn sys_ioprio_get(which: i32, who: i32) -> SyscallResult {
     }
 }
 
-static KCMP_OBFUSCATION_KEY: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+/// Per-boot CSPRNG-seeded bijective key pair `(xor_key, odd_multiplier)` for
+/// `kcmp(2)` pointer ordering (`kc-memory-syscalls-11`).
+static KCMP_OBFUSCATION_KEYS: spin::Once<(u64, u64)> = spin::Once::new();
+
+#[inline]
+fn kcmp_keys() -> (u64, u64) {
+    *KCMP_OBFUSCATION_KEYS.call_once(|| {
+        let mut raw = [0u8; 16];
+        if security::fill_random(&mut raw).is_ok() {
+            let k0 = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+            let k1 = u64::from_le_bytes(raw[8..16].try_into().unwrap()) | 1;
+            return (k0, k1);
+        }
+        // Fallback for early boot / hosted unit tests when the CSPRNG is not
+        // yet initialized: mix stack address + monotonic clock so the keys are
+        // never a compile-time constant literal.
+        let mut seed = (&raw as *const _ as u64)
+            ^ crate::time::monotonic_ns().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        seed ^= seed >> 33;
+        let k0 = seed.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        let k1 = (k0.rotate_left(29) ^ 0xc4ce_b9fe_1a85_ec53) | 1;
+        (k0, k1)
+    })
+}
 
 #[inline]
 fn kcmp_obfuscate(ptr_val: usize) -> u64 {
-    let key = KCMP_OBFUSCATION_KEY.load(Ordering::Relaxed);
-    let mut x = (ptr_val as u64) ^ key;
+    let (k0, k1) = kcmp_keys();
+    // Every step (XOR, right-xorshift, multiplication by an odd 64-bit integer)
+    // is a bijection on `u64`, preserving collision-free strict total ordering.
+    let mut x = (ptr_val as u64) ^ k0;
     x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x = x.wrapping_mul(k1);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     x ^= x >> 33;
     x
 }
@@ -6554,6 +6581,48 @@ mod numa_policy_tests {
             drop(surviving_caller);
             drop(surviving_ns);
             assert_eq!(heap_owner.snapshot().used_bytes, 0);
+        }
+    }
+
+    /// Regression test for #446 (`kc-memory-syscalls-11`): `kcmp_order` must
+    /// use runtime-seeded bijective obfuscation keys (not the legacy compile-time
+    /// literal) and preserve reflexive, antisymmetric, transitive total order.
+    #[test]
+    fn kcmp_obfuscation_uses_runtime_keys_and_preserves_total_order() {
+        let (k0, k1) = kcmp_keys();
+        assert_ne!(
+            k0, 0x9e37_79b9_7f4a_7c15,
+            "kcmp key must not stay at the legacy compile-time constant"
+        );
+        assert_eq!(k1 & 1, 1, "kcmp multiplier must be odd for bijectivity");
+
+        let ptrs = [
+            0x1000usize,
+            0x2000,
+            0x3000,
+            0xffff_8000_0000_1000,
+            usize::MAX,
+        ];
+        for &a in &ptrs {
+            assert_eq!(kcmp_order(a, a), 0);
+            for &b in &ptrs {
+                if a == b {
+                    continue;
+                }
+                let ab = kcmp_order(a, b);
+                let ba = kcmp_order(b, a);
+                assert!(ab == 1 || ab == 2);
+                assert_eq!(
+                    ab + ba,
+                    3,
+                    "kcmp_order must be antisymmetric for {a:#x}, {b:#x}"
+                );
+                for &c in &ptrs {
+                    if a != c && b != c && ab == 1 && kcmp_order(b, c) == 1 {
+                        assert_eq!(kcmp_order(a, c), 1, "kcmp_order must be transitive");
+                    }
+                }
+            }
         }
     }
 }

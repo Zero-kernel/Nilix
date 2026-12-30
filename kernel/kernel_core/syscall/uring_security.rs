@@ -22157,10 +22157,11 @@ pub(super) fn mmap_secretmem_fd(
         Ok(existing) => {
             // Keep `existing` alive on our stack until attachment returns so the
             // backing can never drop its final reference under Process/MmState locks.
-            let res = super::memory::mmap_attach_shared_backing_slice(
+            let res = super::memory::mmap_attach_shared_backing_slice_with_max_prot(
                 addr,
                 length_aligned,
                 prot,
+                PROT_READ | PROT_WRITE,
                 arm,
                 Arc::clone(&existing),
                 page_offset,
@@ -31452,7 +31453,7 @@ pub(super) fn init_bpf_ringbuf_mmap_backing(
     length_aligned: usize,
     is_shared: bool,
     prot: i32,
-) -> Result<(Arc<crate::fork::SharedAnonPages>, usize), SyscallError> {
+) -> Result<(Arc<crate::fork::SharedAnonPages>, usize, i32), SyscallError> {
     if state.map_type != BPF_MAP_TYPE_RINGBUF || !can_read {
         return Err(SyscallError::EPERM);
     }
@@ -31464,26 +31465,28 @@ pub(super) fn init_bpf_ringbuf_mmap_backing(
     let is_write = (prot & PROT_WRITE) != 0;
     let page_offset = (offset / 4096) as usize;
 
-    match (page_offset, length_aligned) {
-        (0, 4096) => {}
+    let max_prot = match (page_offset, length_aligned) {
+        (0, 4096) => PROT_READ | PROT_WRITE,
         (1, len) if len == 4096 + max_entries || len == 4096 + 2 * max_entries => {
             if is_write {
                 return Err(SyscallError::EPERM);
             }
+            PROT_READ
         }
         (0, len) if len == 8192 + max_entries || len == 8192 + 2 * max_entries => {
             if is_write {
                 return Err(SyscallError::EPERM);
             }
+            PROT_READ
         }
         _ => return Err(SyscallError::EINVAL),
-    }
+    };
 
     let rb = state
         .ringbuf
         .try_call_once(|| BpfRingBufBacking::try_new_shared(data_pages, owner_cgroup))?;
     let pages = rb.pages.as_ref().ok_or(SyscallError::EINVAL)?;
-    Ok((Arc::clone(pages), page_offset))
+    Ok((Arc::clone(pages), page_offset, max_prot))
 }
 
 impl crate::process::FileOps for BpfMapFile {

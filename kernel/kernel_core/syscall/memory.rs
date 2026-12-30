@@ -5635,6 +5635,33 @@ pub(super) fn mmap_attach_shared_backing_slice(
         addr_hint,
         length_aligned,
         prot,
+        None,
+        arm,
+        backing,
+        page_offset,
+        attach_token,
+        false,
+    )
+}
+
+/// Attach a page-aligned sub-slice of a `SharedAnonPages` backing with an
+/// immutable `mprotect` ceiling `max_prot` (`kc-memory-syscalls-3`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mmap_attach_shared_backing_slice_with_max_prot(
+    addr_hint: usize,
+    length_aligned: usize,
+    prot: i32,
+    max_prot: i32,
+    arm: MmapArm,
+    backing: Arc<crate::fork::SharedAnonPages>,
+    page_offset: usize,
+    attach_token: Option<crate::ipc_sysv::ShmAttachToken>,
+) -> Result<usize, SyscallError> {
+    mmap_attach_shared_backing_slice_inner(
+        addr_hint,
+        length_aligned,
+        prot,
+        Some(max_prot),
         arm,
         backing,
         page_offset,
@@ -5657,6 +5684,7 @@ pub(super) fn mmap_attach_secret_backing_slice(
         addr_hint,
         length_aligned,
         prot,
+        Some(PROT_READ | PROT_WRITE),
         arm,
         backing,
         page_offset,
@@ -5670,6 +5698,7 @@ fn mmap_attach_shared_backing_slice_inner(
     addr_hint: usize,
     length_aligned: usize,
     prot: i32,
+    max_prot: Option<i32>,
     arm: MmapArm,
     backing: Arc<crate::fork::SharedAnonPages>,
     page_offset: usize,
@@ -5758,20 +5787,22 @@ fn mmap_attach_shared_backing_slice_inner(
             }
 
             let page_count = length_aligned / 0x1000;
-            let region = match crate::fork::SharedAnonRegion::try_new_from_backing_slice(
-                base,
-                page_offset,
-                page_count,
-                prot,
-                backing,
-                shm_id,
-            ) {
-                Ok(r) => r,
-                Err(_) => {
-                    mm.reclaim_empty_shared_fault_pt_capacity();
-                    return Err(SyscallError::ENOMEM);
-                }
-            };
+            let region =
+                match crate::fork::SharedAnonRegion::try_new_from_backing_slice_with_max_prot(
+                    base,
+                    page_offset,
+                    page_count,
+                    prot,
+                    max_prot,
+                    backing,
+                    shm_id,
+                ) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        mm.reclaim_empty_shared_fault_pt_capacity();
+                        return Err(SyscallError::ENOMEM);
+                    }
+                };
             // Transfer single nattch ownership from `attach_token` to `region`: any
             // subsequent failure drops `region` outside locks and calls `shm_on_detach`
             // exactly once.
@@ -6486,7 +6517,16 @@ pub(super) fn sys_mmap(
                 is_shared,
                 prot,
                 |backing| {
-                    mmap_attach_shared_backing(addr, length_aligned, prot, arm, backing, None)
+                    mmap_attach_shared_backing_slice_with_max_prot(
+                        addr,
+                        length_aligned,
+                        prot,
+                        PROT_READ | PROT_WRITE,
+                        arm,
+                        backing,
+                        0,
+                        None,
+                    )
                 },
             );
         }
@@ -6497,20 +6537,22 @@ pub(super) fn sys_mmap(
         };
         if let Some((map_state, can_read, owner_cgroup)) = bpf_rb_extract {
             drop(held_proc);
-            let (backing, page_offset) = super::uring_security::init_bpf_ringbuf_mmap_backing(
-                &map_state,
-                can_read,
-                owner_cgroup,
-                offset as u64,
-                length_aligned,
-                is_shared,
-                prot,
-            )?;
+            let (backing, page_offset, max_prot) =
+                super::uring_security::init_bpf_ringbuf_mmap_backing(
+                    &map_state,
+                    can_read,
+                    owner_cgroup,
+                    offset as u64,
+                    length_aligned,
+                    is_shared,
+                    prot,
+                )?;
             drop(map_state);
-            return mmap_attach_shared_backing_slice(
+            return mmap_attach_shared_backing_slice_with_max_prot(
                 addr,
                 length_aligned,
                 prot,
+                max_prot,
                 arm,
                 backing,
                 page_offset,
@@ -9280,6 +9322,71 @@ mod shared_anon_mprotect_tests {
             SharedAnonRegion::try_new_from_backing(0x4000, PROT_READ, backing, None).unwrap();
         let slice = ordinary.try_slice(0x5000, 1, 1).unwrap();
         assert_eq!(check_shared_anon_mprotect(&slice, rw), Ok(()));
+    }
+
+    /// Regression test for #446 (`kc-memory-syscalls-3`): restricted non-SysV
+    /// `SharedAnonRegion` attachments (BPF ring-buffer read-only pages,
+    /// `memfd_secret`, and `perf_event` rings) must enforce `max_prot` across
+    /// `mprotect`, `try_slice` (partial `munmap`/`mprotect` split), and `fork`.
+    #[test]
+    fn restricted_shared_anon_max_prot_survives_slice_prot_none_and_fork() {
+        mm::publish_heap_budgets();
+        let backing = SharedAnonPages::try_new(0x2000).unwrap();
+        let rw = PROT_READ | PROT_WRITE;
+        let rx = PROT_READ | PROT_EXEC;
+
+        // Read-only BPF ringbuf producer/data ring: cannot upgrade to WRITE or EXEC,
+        // even after partial split (`try_slice`), `PROT_NONE`, or `fork()`.
+        let ro_ring = SharedAnonRegion::try_new_from_backing_slice_with_max_prot(
+            0x4000,
+            0,
+            2,
+            PROT_READ,
+            Some(PROT_READ),
+            Arc::clone(&backing),
+            None,
+        )
+        .unwrap();
+        let ro_slice = ro_ring.try_slice(0x5000, 1, 1).unwrap();
+        ro_slice.set_prot(PROT_NONE);
+        let ro_fork = ro_slice.try_clone_for_fork().unwrap();
+        for region in [&ro_ring, &ro_slice, &ro_fork] {
+            assert_eq!(check_shared_anon_mprotect(region, PROT_READ), Ok(()));
+            assert_eq!(
+                check_shared_anon_mprotect(region, rw),
+                Err(SyscallError::EACCES)
+            );
+            assert_eq!(
+                check_shared_anon_mprotect(region, rx),
+                Err(SyscallError::EACCES)
+            );
+        }
+
+        // `memfd_secret` / `perf_event` non-executable ring: allows RW, rejects EXEC
+        // even across `try_slice` and `fork()`.
+        let noexec = SharedAnonRegion::try_new_from_backing_slice_with_max_prot(
+            0x8000,
+            0,
+            2,
+            PROT_READ,
+            Some(rw),
+            backing,
+            None,
+        )
+        .unwrap();
+        let noexec_slice = noexec.try_slice(0x9000, 1, 1).unwrap();
+        let noexec_fork = noexec_slice.try_clone_for_fork().unwrap();
+        for region in [&noexec, &noexec_slice, &noexec_fork] {
+            assert_eq!(check_shared_anon_mprotect(region, rw), Ok(()));
+            assert_eq!(
+                check_shared_anon_mprotect(region, rx),
+                Err(SyscallError::EACCES)
+            );
+            assert_eq!(
+                check_shared_anon_mprotect(region, PROT_EXEC),
+                Err(SyscallError::EACCES)
+            );
+        }
     }
 
     #[test]
