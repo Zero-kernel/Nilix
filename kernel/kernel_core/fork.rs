@@ -4049,6 +4049,8 @@ fn fork_prepare_child_state(
     child.rseq_len = 0;
     child.rseq_sig = 0;
     child.rseq_last_cpu = u32::MAX;
+    child.rseq_preempt_seq = 0;
+    child.rseq_handled_preempt_seq = 0;
     child.socket_timeout_marker.store(0, Ordering::Relaxed);
     child.wq_timeout_marker.store(0, Ordering::Relaxed);
     child.active_wait_seq.store(0, Ordering::Relaxed);

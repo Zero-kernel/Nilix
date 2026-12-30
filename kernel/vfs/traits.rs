@@ -1206,6 +1206,14 @@ pub trait Inode: Send + Sync {
         self.truncate(len)
     }
 
+    /// Apply an authorized O_TRUNC after open preparation. Return false for
+    /// controls that accept redirection without changing their backing state.
+    /// Explicit truncate and ftruncate still use their own inode operations.
+    fn truncate_on_open(&self) -> Result<bool, FsError> {
+        self.truncate_unlocked(0)?;
+        Ok(true)
+    }
+
     /// Linux `fallocate(2)` inode-level serialized allocation / hole-punch / zero-range.
     ///
     /// Implementations must serialize size checks against concurrent writers so
@@ -3618,7 +3626,7 @@ impl FileHandle {
         if self.flags.is_path() {
             return Err(FsError::BadFd);
         }
-        sync_open_file_barrier(&self.inode, &self.offset, data_only)
+        sync_open_file_barrier(&self.inode, &self.offset, data_only, false)
     }
 
     /// sync_file_range admission after argument validation.
@@ -4073,17 +4081,17 @@ impl FileHandle {
 
     /// Write to current offset (or end if append mode)
     pub fn write(&self, data: &[u8]) -> Result<usize, FsError> {
-        self.write_with_atomicity_and_throttle(data, true, true)
+        self.write_with_atomicity_and_throttle(data, true, true, true)
     }
 
     pub fn write_nonatomic(&self, data: &[u8]) -> Result<usize, FsError> {
-        self.write_with_atomicity_and_throttle(data, false, true)
+        self.write_with_atomicity_and_throttle(data, false, true, true)
     }
 
     /// Internal kernel write path that preserves full `FileHandle` VFS
     /// semantics without entering cgroup `io.max` sleep.
     pub fn write_unthrottled(&self, data: &[u8]) -> Result<usize, FsError> {
-        self.write_with_atomicity_and_throttle(data, true, false)
+        self.write_with_atomicity_and_throttle(data, true, false, true)
     }
 
     /// Atomically verify `eof % align == 0` and append `data` under the
@@ -4128,6 +4136,9 @@ impl FileHandle {
                 kernel_core::fs_notify::IN_MODIFY,
             );
         }
+        if sync && n > 0 {
+            finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
+        }
         Ok(n)
     }
 
@@ -4136,6 +4147,7 @@ impl FileHandle {
         data: &[u8],
         atomic_small: bool,
         throttle: bool,
+        run_sync_barrier: bool,
     ) -> Result<usize, FsError> {
         let flags = self.flags();
         if !flags.is_writable() {
@@ -4208,6 +4220,9 @@ impl FileHandle {
                     kernel_core::fs_notify::IN_MODIFY,
                 );
             }
+            if run_sync_barrier && sync && n > 0 {
+                finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
+            }
             return Ok(n);
         }
 
@@ -4256,7 +4271,7 @@ impl FileHandle {
             // blocking disk/device I/O.
             let _pos_guard = self.offset.lock_pos();
             let (n, final_offset) = if direct_align.is_some() {
-                self.inode.append_write_direct(data, sync)?
+                self.inode.append_write_direct(data, false)?
             } else if sync {
                 self.inode.append_write(data)?
             } else {
@@ -4275,6 +4290,9 @@ impl FileHandle {
                     kernel_core::fs_notify::IN_MODIFY,
                 );
             }
+            if run_sync_barrier && sync && n > 0 {
+                finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
+            }
             return Ok(n);
         }
 
@@ -4288,7 +4306,7 @@ impl FileHandle {
             if !data.is_empty() && !write_pos.is_multiple_of(align as u64) {
                 return Err(FsError::Invalid);
             }
-            self.inode.write_direct_at(write_pos, data, sync)?
+            self.inode.write_direct_at(write_pos, data, false)?
         } else if !self.seekable && flags.is_nonblock() {
             self.inode.write_at_nonblock(write_pos, data)?
         } else if sync {
@@ -4311,11 +4329,23 @@ impl FileHandle {
                 kernel_core::fs_notify::IN_MODIFY,
             );
         }
+        if run_sync_barrier && sync && n > 0 {
+            finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
+        }
         Ok(n)
     }
 
     /// Linux pwrite preserves the shared offset even when O_APPEND selects EOF.
     pub fn pwrite(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.pwrite_inner(offset, data, true)
+    }
+
+    fn pwrite_inner(
+        &self,
+        offset: u64,
+        data: &[u8],
+        run_sync_barrier: bool,
+    ) -> Result<usize, FsError> {
         let flags = self.flags();
         if !flags.is_writable() {
             return Err(FsError::BadFd);
@@ -4370,7 +4400,7 @@ impl FileHandle {
                 }
             } else if direct_align.is_some() {
                 self.inode
-                    .append_write_direct(data, sync)
+                    .append_write_direct(data, false)
                     .map(|(count, _)| count)
             } else if sync {
                 self.inode.append_write(data).map(|(count, _)| count)
@@ -4386,7 +4416,7 @@ impl FileHandle {
                 None => self.inode.write_buffered_at(offset, data),
             }
         } else if direct_align.is_some() {
-            self.inode.write_direct_at(offset, data, sync)
+            self.inode.write_direct_at(offset, data, false)
         } else if sync {
             self.inode.write_at(offset, data)
         } else {
@@ -4403,6 +4433,9 @@ impl FileHandle {
                     self.flags,
                     kernel_core::fs_notify::IN_MODIFY,
                 );
+            }
+            if run_sync_barrier && sync && n > 0 {
+                finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
             }
         }
         res
@@ -4513,6 +4546,7 @@ fn sync_open_file_barrier(
     inode: &Arc<dyn Inode>,
     offset: &SharedFileOffset,
     data_only: bool,
+    strict_sync: bool,
 ) -> Result<(), FsError> {
     match inode.stat()?.mode.file_type {
         FileType::Regular | FileType::Directory | FileType::Symlink => {
@@ -4523,12 +4557,23 @@ fn sync_open_file_barrier(
                 return res;
             }
             if let Some((fh, open_id)) = offset.fuse_open().map(|s| (s.fh(), s.open_id())) {
-                if let Some(res) = crate::fuse::fuse_inode_fsync_fh(inode.as_ref(), fh, open_id) {
+                let fuse_res = if strict_sync {
+                    crate::fuse::fuse_inode_fsync_fh_strict(inode.as_ref(), fh, open_id)
+                } else {
+                    crate::fuse::fuse_inode_fsync_fh(inode.as_ref(), fh, open_id)
+                };
+                if let Some(res) = fuse_res {
                     res?;
                 } else {
                     inode.flush_buffered()?;
                 }
                 return offset.owner().filesystem().sync();
+            }
+            if strict_sync {
+                if let Some(res) = crate::fuse::fuse_inode_fsync_fh_strict(inode.as_ref(), 0, 0) {
+                    res?;
+                    return offset.owner().filesystem().sync();
+                }
             }
             if let Some(res) = inode.sync_inode(data_only) {
                 return res;
@@ -4548,21 +4593,59 @@ fn sync_open_file_barrier(
     }
 }
 
-fn finish_rwf_sync_barrier(
+/// Complete post-publication durability for synchronous writes (`O_SYNC`,
+/// `O_DSYNC`, `RWF_SYNC`, `RWF_DSYNC`). Only special non-storage object types
+/// where POSIX/Linux sync is inapplicable return `Ok(())`; every failure on a
+/// regular file, directory, symlink, or real block device is mapped to
+/// `FsError::Io` so a failed checkpoint or unimplemented filesystem sync can
+/// never be reported as a successful synchronous write (and never surfaces
+/// `FsError::Again` after publication).
+fn sync_write_barrier(
     inode: &Arc<dyn Inode>,
     offset: &SharedFileOffset,
+    data_only: bool,
+) -> Result<(), FsError> {
+    match inode.stat().map_err(|_| FsError::Io)?.mode.file_type {
+        FileType::Regular | FileType::Directory | FileType::Symlink | FileType::BlockDevice => {
+            sync_open_file_barrier(inode, offset, data_only, true).map_err(|_| FsError::Io)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Complete post-publication durability for `O_SYNC` / `O_DSYNC` writes on an
+/// open file handle after file-offset advancement and I/O byte accounting have
+/// already settled.
+fn finish_open_sync_write_barrier(
+    inode: &Arc<dyn Inode>,
+    offset: &SharedFileOffset,
+    flags: OpenFlags,
+) -> Result<(), FsError> {
+    if !flags.is_sync() {
+        return Ok(());
+    }
+    let data_only = (flags.0 & OpenFlags::O_SYNC) != OpenFlags::O_SYNC;
+    sync_write_barrier(inode, offset, data_only)
+}
+
+/// Combine open-file `O_SYNC`/`O_DSYNC` flags with per-call `RWF_SYNC`/`RWF_DSYNC`
+/// flags so full synchronization always wins whenever either requests it.
+fn finish_combined_sync_barrier(
+    inode: &Arc<dyn Inode>,
+    offset: &SharedFileOffset,
+    open_flags: OpenFlags,
     rwf_flags: u32,
 ) -> Result<(), SyscallError> {
     const RWF_DSYNC: u32 = 0x0000_0002;
     const RWF_SYNC: u32 = 0x0000_0004;
-    if rwf_flags & (RWF_DSYNC | RWF_SYNC) == 0 {
+    let open_sync = open_flags.is_sync();
+    let rwf_sync = rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0;
+    if !open_sync && !rwf_sync {
         return Ok(());
     }
-    let data_only = (rwf_flags & RWF_SYNC) == 0;
-    match sync_open_file_barrier(inode, offset, data_only) {
-        Ok(()) | Err(FsError::Invalid | FsError::NotSupported) => Ok(()),
-        Err(err) => Err(SyscallError::from(err)),
-    }
+    let full_sync =
+        (open_flags.0 & OpenFlags::O_SYNC) == OpenFlags::O_SYNC || (rwf_flags & RWF_SYNC) != 0;
+    sync_write_barrier(inode, offset, !full_sync).map_err(|_| SyscallError::EIO)
 }
 
 struct FileDirectRw {
@@ -5304,7 +5387,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, SyscallError> {
-        self.write_flags(buf, 0)
+        let written = self.write_flags(buf, 0)?;
+        if written > 0 {
+            self.sync_barrier(0)?;
+        }
+        Ok(written)
     }
 
     fn write_flags(&self, buf: &[u8], rwf_flags: u32) -> Result<usize, SyscallError> {
@@ -5379,7 +5466,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         };
         if append && self.seekable {
             let (written, final_offset) = if direct_align.is_some() {
-                self.inode.append_write_direct(buf, sync)
+                self.inode.append_write_direct(buf, false)
             } else if sync {
                 self.inode.append_write(buf)
             } else {
@@ -5408,7 +5495,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             if !buf.is_empty() && !write_pos.is_multiple_of(align as u64) {
                 return Err(SyscallError::EINVAL);
             }
-            self.inode.write_direct_at(write_pos, buf, sync)
+            self.inode.write_direct_at(write_pos, buf, false)
         } else if !self.seekable && cur_flags.is_nonblock() {
             self.inode.write_at_nonblock(write_pos, buf)
         } else if sync {
@@ -5514,7 +5601,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
     }
 
     fn pwrite(&self, offset: u64, data: &[u8]) -> Result<usize, SyscallError> {
-        self.pwrite_flags(offset, data, 0)
+        let written = self.pwrite_flags(offset, data, 0)?;
+        if written > 0 {
+            self.sync_barrier(0)?;
+        }
+        Ok(written)
     }
 
     fn pwrite_flags(
@@ -5581,14 +5672,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         .map_err(SyscallError::from)?;
         let count = if append {
             if direct_align.is_some() {
-                self.inode.append_write_direct(data, sync).map(|(c, _)| c)
+                self.inode.append_write_direct(data, false).map(|(c, _)| c)
             } else if sync {
                 self.inode.append_write(data).map(|(c, _)| c)
             } else {
                 self.inode.append_write_buffered(data).map(|(c, _)| c)
             }
         } else if direct_align.is_some() {
-            self.inode.write_direct_at(offset, data, sync)
+            self.inode.write_direct_at(offset, data, false)
         } else if sync {
             self.inode.write_at(offset, data)
         } else {
@@ -5613,7 +5704,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
     }
 
     fn sync_barrier(&self, rwf_flags: u32) -> Result<(), SyscallError> {
-        finish_rwf_sync_barrier(&self.inode, &self.offset, rwf_flags)
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        finish_combined_sync_barrier(&self.inode, &self.offset, cur_flags, rwf_flags)
     }
 }
 
@@ -5804,6 +5897,11 @@ impl FileOps for FileHandle {
         self.fsync_mode(data_only).map_err(SyscallError::from)
     }
 
+    fn sync_write_barrier(&self, rwf_flags: u32) -> Result<(), SyscallError> {
+        let cur_flags = self.flags();
+        finish_combined_sync_barrier(&self.inode, &self.offset, cur_flags, rwf_flags)
+    }
+
     fn pwrite_file(&self, offset: u64, data: &[u8]) -> Option<Result<usize, SyscallError>> {
         let status = self.offset.status().load(Ordering::Relaxed);
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
@@ -5814,6 +5912,22 @@ impl FileOps for FileHandle {
             return Some(Err(SyscallError::ESPIPE));
         }
         match self.pwrite(offset, data) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
+    }
+
+    fn pwrite_file_chunk(&self, offset: u64, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_writable() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.seekable {
+            return Some(Err(SyscallError::ESPIPE));
+        }
+        match self.pwrite_inner(offset, data, false) {
             Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
             Ok(count) => Some(Ok(count)),
             Err(err) => Some(Err(SyscallError::from(err))),
@@ -5841,8 +5955,24 @@ impl FileOps for FileHandle {
         }
     }
 
+    fn write_file_chunk(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        match self.write_with_atomicity_and_throttle(data, true, true, false) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
+    }
+
     fn write_file_nonatomic(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
         match self.write_nonatomic(data) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
+    }
+
+    fn write_file_nonatomic_chunk(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        match self.write_with_atomicity_and_throttle(data, false, true, false) {
             Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
             Ok(count) => Some(Ok(count)),
             Err(err) => Some(Err(SyscallError::from(err))),
@@ -7959,6 +8089,168 @@ mod durability_tests {
         let (fs, descriptor) = open(FileType::Regular, OpenFlags::O_PATH);
         assert_eq!(handle(&descriptor).fsync(), Err(FsError::BadFd));
         assert_eq!(fs.syncs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn sync_barrier_combines_open_and_rwf_flags_and_fails_closed_on_regular_files() {
+        struct RecordingSyncInode {
+            file_type: FileType,
+            calls: spin::Mutex<alloc::vec::Vec<bool>>,
+            err: spin::Mutex<Option<FsError>>,
+        }
+
+        impl Inode for RecordingSyncInode {
+            fn ino(&self) -> u64 {
+                9001
+            }
+            fn fs_id(&self) -> u64 {
+                7
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                Ok(Stat {
+                    ino: 9001,
+                    mode: FileMode::new(self.file_type, 0o600),
+                    nlink: 1,
+                    size: 0,
+                    ..Stat::default()
+                })
+            }
+            fn open(
+                self: Arc<Self>,
+                _flags: OpenFlags,
+                _prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Err(FsError::NotSupported)
+            }
+            fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+                Ok(0)
+            }
+            fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+                Ok(buf.len())
+            }
+            fn append_write(&self, buf: &[u8]) -> Result<(usize, u64), FsError> {
+                Ok((buf.len(), buf.len() as u64))
+            }
+            fn sync_inode(&self, data_only: bool) -> Option<Result<(), FsError>> {
+                {
+                    let mut log = self.calls.lock();
+                    log.try_reserve(1).unwrap();
+                    // lint-fallible: PREALLOCATED(one test sync call entry)
+                    log.push(data_only);
+                }
+                if let Some(err) = *self.err.lock() {
+                    Some(Err(err))
+                } else {
+                    Some(Ok(()))
+                }
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // lint-fallible: BOUNDED(test-only fixture)
+        let rec = Arc::new(RecordingSyncInode {
+            file_type: FileType::Regular,
+            calls: spin::Mutex::new(alloc::vec::Vec::new()),
+            err: spin::Mutex::new(None),
+        });
+        let inode: Arc<dyn Inode> = rec.clone();
+        // lint-fallible: BOUNDED(test-only fixture)
+        let fs = Arc::new(CountingFs {
+            inode: inode.clone(),
+            syncs: AtomicUsize::new(0),
+            unhealthy: AtomicBool::new(false),
+        });
+
+        // 1) `O_SYNC` + `RWF_DSYNC` must NOT downgrade full sync to data-only;
+        //    `O_DSYNC` + `RWF_SYNC` upgrades to full sync; `O_DSYNC` alone uses data_only.
+        {
+            let fd = PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone())
+                .finalize(
+                    inode.clone(),
+                    OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_SYNC),
+                    true,
+                );
+            // Zero-length write must NOT invoke a durability barrier.
+            assert_eq!(handle(&fd).write(&[]), Ok(0));
+            assert!(rec.calls.lock().is_empty());
+
+            let direct = fd.direct_rw_arm().unwrap();
+            assert_eq!(direct.write_flags(b"x", 0x02), Ok(1)); // RWF_DSYNC on O_SYNC fd
+            assert!(rec.calls.lock().is_empty());
+            assert_eq!(direct.sync_barrier(0x02), Ok(()));
+            assert_eq!(rec.calls.lock().as_slice(), &[false]);
+
+            rec.calls.lock().clear();
+            assert_eq!(direct.sync_barrier(0), Ok(()));
+            assert_eq!(rec.calls.lock().as_slice(), &[false]);
+        }
+        {
+            rec.calls.lock().clear();
+            let fd = PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone())
+                .finalize(
+                    inode.clone(),
+                    OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_DSYNC),
+                    true,
+                );
+            let direct = fd.direct_rw_arm().unwrap();
+            assert_eq!(direct.sync_barrier(0), Ok(()));
+            assert_eq!(direct.sync_barrier(0x02), Ok(()));
+            assert_eq!(direct.sync_barrier(0x04), Ok(())); // RWF_SYNC upgrades O_DSYNC
+            assert_eq!(rec.calls.lock().as_slice(), &[true, true, false]);
+        }
+
+        // 2) Permanent regular-file sync failures (`Invalid`, `NotSupported`, `Again`)
+        //    must NEVER be swallowed as success; they must fail closed as EIO/Io.
+        for injected in [FsError::Invalid, FsError::NotSupported, FsError::Again] {
+            *rec.err.lock() = Some(injected);
+            let fd = PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone())
+                .finalize(
+                    inode.clone(),
+                    OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_SYNC),
+                    true,
+                );
+            assert_eq!(handle(&fd).write(b"y"), Err(FsError::Io));
+            let direct = fd.direct_rw_arm().unwrap();
+            assert_eq!(direct.sync_barrier(0), Err(SyscallError::EIO));
+            assert_eq!(direct.sync_barrier(0x04), Err(SyscallError::EIO));
+        }
+
+        // 3) A writable block-device inode without a recognized devfs sync backend
+        //    MUST fail closed with Io/EIO on synchronous-write barriers instead of succeeding.
+        {
+            // lint-fallible: BOUNDED(test-only fixture)
+            let blk_inode: Arc<dyn Inode> = Arc::new(RecordingSyncInode {
+                file_type: FileType::BlockDevice,
+                calls: spin::Mutex::new(alloc::vec::Vec::new()),
+                err: spin::Mutex::new(None),
+            });
+            let blk_fd = PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone())
+                .finalize(
+                    blk_inode,
+                    OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_SYNC),
+                    true,
+                );
+            assert_eq!(handle(&blk_fd).write(b"z"), Err(FsError::Io));
+            let direct = blk_fd.direct_rw_arm().unwrap();
+            assert_eq!(direct.sync_barrier(0), Err(SyscallError::EIO));
+            assert_eq!(direct.sync_barrier(0x04), Err(SyscallError::EIO));
+        }
     }
 
     #[test]
