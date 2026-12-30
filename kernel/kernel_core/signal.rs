@@ -2028,13 +2028,10 @@ fn pending_fatal_signal_in_mask(
     None
 }
 
-/// Return the signal number of a pending unblocked fatal signal (`SIGKILL` or
-/// any signal resolving to `Terminate` / `CoreDump`), or `None` if no fatal
-/// signal is pending. Used by blocking `#PF` waits (`userfaultfd`) to terminate
-/// promptly on fatal signals without livelocking on catchable signals.
-pub fn pending_fatal_signal(pid: ProcessId) -> Option<u8> {
-    let arc = process::get_process(pid)?;
-    let proc = arc.lock();
+/// Return the signal number of a pending unblocked fatal signal (`SIGKILL`,
+/// `pending_kill`, or any signal resolving to `Terminate` / `CoreDump`) through
+/// an already-held PCB guard (`Process -> SignalTable` leaf lock order).
+pub fn pending_fatal_signal_locked(proc: &crate::process::Process) -> Option<u8> {
     if proc
         .pending_kill
         .load(core::sync::atomic::Ordering::Acquire)
@@ -2043,6 +2040,16 @@ pub fn pending_fatal_signal(pid: ProcessId) -> Option<u8> {
     }
     let actions = proc.sigactions.lock();
     pending_fatal_signal_in_mask(proc.wait_pending_bits(), proc.blocked, &actions)
+}
+
+/// Return the signal number of a pending unblocked fatal signal (`SIGKILL` or
+/// any signal resolving to `Terminate` / `CoreDump`), or `None` if no fatal
+/// signal is pending. Used by blocking `#PF` waits (`userfaultfd`) to terminate
+/// promptly on fatal signals without livelocking on catchable signals.
+pub fn pending_fatal_signal(pid: ProcessId) -> Option<u8> {
+    let arc = process::get_process(pid)?;
+    let proc = arc.lock();
+    pending_fatal_signal_locked(&proc)
 }
 
 /// Returns `true` iff `SIGKILL` (or `pending_kill` fatal-abort) is pending for
