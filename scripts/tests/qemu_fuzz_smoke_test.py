@@ -605,6 +605,73 @@ class GuestEvidenceTests(unittest.TestCase):
         self.assertIn("adapter.status", manifest)
         self.assertIn("status", manifest)
 
+        # Second SIGTERM delivered during main() artifact hashing must NOT interrupt finalization.
+        main_sig2_out = self.root / "gate-main-sigterm-twice"
+        main_sig2_pid = self.root / "main-sig2-child.pid"
+        main_sig2_tmp = self.root / "main-sig2-child.pid.tmp"
+        main_sig2_child = (
+            "import os, signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"open({str(main_sig2_tmp)!r}, 'w').write(str(os.getpid()))\n"
+            f"os.replace({str(main_sig2_tmp)!r}, {str(main_sig2_pid)!r})\n"
+            "time.sleep(30)\n"
+        )
+        main_sig2_driver = (
+            "import os, pathlib, signal, sys\n"
+            f"sys.path.insert(0, {repo_root_early!r})\n"
+            "import scripts.gates.qemu.qemu_fuzz_smoke as mod\n"
+            "mod.source_identity = lambda *a, **kw: {'revision': 'deadbeef'}\n"
+            "real_ra = mod.run_adapter\n"
+            f"child_cmd = [sys.executable, '-c', {main_sig2_child!r}]\n"
+            "mod.run_adapter = lambda cmd, cwd, env, log, timeout, defer_signal=False: "
+            "real_ra(child_cmd, cwd, None, log, 30, grace_seconds=0.3, defer_signal=defer_signal)\n"
+            "real_sha = mod.sha256\n"
+            "sent_second = [False]\n"
+            "def wrapped_sha(path):\n"
+            "    if not sent_second[0] and pathlib.Path(path).name == 'adapter.log':\n"
+            "        sent_second[0] = True\n"
+            "        signal.raise_signal(signal.SIGTERM)\n"
+            "    return real_sha(path)\n"
+            "mod.sha256 = wrapped_sha\n"
+            f"raise SystemExit(mod.main(['--kernel', {str(fake_esp / 'kernel.elf')!r}, '--artifacts', {str(main_sig2_out)!r}, '--timeout', '30']))\n"
+        )
+        main_sig2_proc = subprocess.Popen([sys.executable, "-c", main_sig2_driver])
+        ms2_dl = time.monotonic() + 5.0
+        while not main_sig2_pid.exists() and time.monotonic() < ms2_dl:
+            time.sleep(0.02)
+        self.assertTrue(main_sig2_pid.exists(), "main() second-SIGTERM child did not start")
+        main_sig2_proc.send_signal(signal.SIGTERM)
+        self.assertEqual(main_sig2_proc.wait(timeout=10), -signal.SIGTERM)
+        ms2_dirs = list(main_sig2_out.glob("gate-*"))
+        self.assertEqual(len(ms2_dirs), 1)
+        self.assertEqual((ms2_dirs[0] / "adapter.status").read_text(), f"signal-{int(signal.SIGTERM)}\n")
+        self.assertEqual((ms2_dirs[0] / "status").read_text(), f"{128 + int(signal.SIGTERM)}\n")
+        self.assertTrue((ms2_dirs[0] / "artifacts.sha256.json").is_file())
+        manifest2 = json.loads((ms2_dirs[0] / "artifacts.sha256.json").read_text())
+        self.assertIn("adapter.log", manifest2)
+        self.assertIn("status", manifest2)
+
+        # SIGTERM arriving during a failing subprocess.Popen() must still record signal-15 and propagate SIGTERM.
+        spawn_sig_out = self.root / "gate-spawn-sigterm"
+        spawn_sig_driver = (
+            "import signal, sys\n"
+            f"sys.path.insert(0, {repo_root_early!r})\n"
+            "import scripts.gates.qemu.qemu_fuzz_smoke as mod\n"
+            "mod.source_identity = lambda *a, **kw: {'revision': 'deadbeef'}\n"
+            "def failing_popen(*args, **kwargs):\n"
+            "    signal.raise_signal(signal.SIGTERM)\n"
+            "    raise OSError('spawn failure')\n"
+            "mod.subprocess.Popen = failing_popen\n"
+            f"raise SystemExit(mod.main(['--kernel', {str(fake_esp / 'kernel.elf')!r}, '--artifacts', {str(spawn_sig_out)!r}, '--timeout', '30']))\n"
+        )
+        spawn_sig_proc = subprocess.Popen([sys.executable, "-c", spawn_sig_driver])
+        self.assertEqual(spawn_sig_proc.wait(timeout=10), -signal.SIGTERM)
+        sp_dirs = list(spawn_sig_out.glob("gate-*"))
+        self.assertEqual(len(sp_dirs), 1)
+        self.assertEqual((sp_dirs[0] / "adapter.status").read_text(), f"signal-{int(signal.SIGTERM)}\n")
+        self.assertEqual((sp_dirs[0] / "status").read_text(), f"{128 + int(signal.SIGTERM)}\n")
+        self.assertTrue((sp_dirs[0] / "artifacts.sha256.json").is_file())
+
         # Synchronized external SIGTERM regressions:
         # 1. Ordinary SIGTERM
         # 2. Repeated SIGTERM delivered explicitly during cleanup
@@ -959,6 +1026,14 @@ class GuestEvidenceTests(unittest.TestCase):
                     check_guest_evidence(self.root, self.output)
             finally:
                 path.write_text(original)
+        # Standalone CR at EOF (truncated CRLF) must NOT satisfy the `\r?\n` teardown terminator.
+        orig_bytes = path.read_bytes()
+        path.write_bytes(orig_bytes[:-1] + b"\r")
+        try:
+            with self.subTest(case="bare_cr_terminator"), self.assertRaises(RuntimeError):
+                check_guest_evidence(self.root, self.output)
+        finally:
+            path.write_bytes(orig_bytes)
 
     def test_missing_result_cannot_pass(self):
         (self.root / "nilix-syz-v2-1/syz-result.host.bin").unlink()

@@ -472,7 +472,8 @@ def check_guest_evidence(artifact_root, output, reference=None):
     for index, (_, run_path) in enumerate(launched):
         run = Path(run_path)
         name, expected_kind = EXPECTED_SEEDS[index]
-        serial = (run / "serial.log").read_text(errors="replace")
+        # Preserve raw newline bytes (no universal-newline translation) so standalone CR cannot satisfy `\r?\n`.
+        serial = (run / "serial.log").read_bytes().decode("utf-8", errors="replace")
         # Validate every reserved NILIX_SYZ_V2_* line so truncated markers cannot hide.
         v2_lines = re.findall(r"^NILIX_SYZ_V2_\S*.*$", serial, re.M)
         if len(v2_lines) != 2:
@@ -606,14 +607,17 @@ class AdapterCleanupError(RuntimeError):
 class AdapterSignalError(RuntimeError):
     """Raised after adapter cleanup when the gate receives a termination signal."""
 
-    def __init__(self, signum, prev_handler=None, cleanup_error=None):
+    def __init__(self, signum, prev_handler=None, cleanup_error=None, cause=None):
         detail = f"adapter terminated by signal {signum}"
+        if cause is not None:
+            detail += f" (during: {cause})"
         if cleanup_error is not None:
             detail += f" (cleanup failed: {cleanup_error})"
         super().__init__(detail)
         self.signum = signum
         self.prev_handler = prev_handler
         self.cleanup_error = cleanup_error
+        self.cause = cause
 
 
 def _terminate_process_group(proc, grace_seconds=5.0, kill_grace_seconds=5.0):
@@ -687,6 +691,7 @@ def run_adapter(
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
     returncode = None
+    run_error = None
     try:
         with log_path.open("w") as log:
             in_critical = True
@@ -706,6 +711,8 @@ def run_adapter(
         timed_out = True
     except _AdapterTerminated:
         pass
+    except Exception as err:
+        run_error = err
     finally:
         in_critical = True
         try:
@@ -725,7 +732,10 @@ def run_adapter(
     if terminated_by_signal:
         if defer_signal:
             raise AdapterSignalError(
-                signal.SIGTERM, prev_handler=prev_sigterm, cleanup_error=cleanup_error
+                signal.SIGTERM,
+                prev_handler=prev_sigterm,
+                cleanup_error=cleanup_error,
+                cause=run_error,
             )
         if prev_sigterm == signal.SIG_DFL:
             os.kill(os.getpid(), signal.SIGTERM)
@@ -734,6 +744,8 @@ def run_adapter(
         raise SystemExit(128 + signal.SIGTERM)
     if cleanup_error is not None:
         raise cleanup_error
+    if run_error is not None:
+        raise run_error
     if timed_out:
         raise AdapterTimeoutError(f"adapter timed out after {timeout_seconds}s")
     return returncode
@@ -789,68 +801,85 @@ def main(argv=None):
     artifact_root.mkdir(parents=True, exist_ok=True)
     run_root = Path(tempfile.mkdtemp(prefix="gate-", dir=artifact_root))
     status = 1
-    pending_signal = None
+    pending_sigterm = False
+    prev_main_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        def _on_main_sigterm(_signum, _frame):
+            nonlocal pending_sigterm
+            pending_sigterm = True
+
+        prev_main_sigterm = signal.signal(signal.SIGTERM, _on_main_sigterm)
+
     start = time.monotonic()
     try:
-        if args.input_manifest and not args.revision:
-            raise RuntimeError("--input-manifest requires its source --revision")
-        identity = source_identity(root, args.input_manifest, args.revision)
-        kernel = (args.kernel or root / "esp-syz/kernel.elf").resolve()
-        bootloader = kernel.parent / "EFI/BOOT/BOOTX64.EFI"
-        identity["kernel_sha256"] = sha256(kernel)
-        identity["bootloader_sha256"] = sha256(bootloader)
-        (run_root / "inputs.json").write_text(json.dumps(identity, indent=2) + "\n")
-        env = build_adapter_env(kernel, run_root / "guests")
-        command = ["cargo", "+nightly-2025-12-08", "run", "--manifest-path", str(root / "fuzz/Cargo.toml"),
-                   "--target", "x86_64-unknown-linux-gnu", "--locked", "--features", "qemu-executor", "--example", "qemu_smoke"]
-        if args.timeout <= 0:
-            raise RuntimeError("--timeout must be positive")
-        (run_root / "command.json").write_text(json.dumps(command) + "\n")
         try:
-            returncode = run_adapter(
-                command, root, env, run_root / "adapter.log", args.timeout, defer_signal=True
-            )
-        except AdapterTimeoutError:
-            (run_root / "adapter.status").write_text("timeout\n")
-            raise
-        except AdapterCleanupError:
-            (run_root / "adapter.status").write_text("cleanup-failed\n")
-            raise
-        except AdapterSignalError as sig_err:
-            pending_signal = sig_err
-            status = 128 + sig_err.signum
-            (run_root / "adapter.status").write_text(
-                "cleanup-failed\n" if sig_err.cleanup_error else f"signal-{sig_err.signum}\n"
-            )
-            raise
-        (run_root / "adapter.status").write_text(f"{returncode}\n")
-        if returncode != 0:
-            raise RuntimeError(f"adapter exited {returncode}; see adapter.log")
-        output = (run_root / "adapter.log").read_text(errors="replace")
-        reference = linux_reference()
-        (run_root / "linux-reference.json").write_text(json.dumps(reference, indent=2) + "\n")
-        check_guest_evidence(run_root / "guests", output, reference)
-        for run in (run_root / "guests").glob("nilix-syz-v2-*"):
-            if sha256(run / "esp/kernel.elf") != identity["kernel_sha256"]:
-                raise RuntimeError("executed kernel identity changed")
-            if sha256(run / "esp/EFI/BOOT/BOOTX64.EFI") != identity["bootloader_sha256"]:
-                raise RuntimeError("executed bootloader identity changed")
-        status = 0
-        print("QEMU-FUZZ-GATE PASS: 4 process launches, 4 authenticated guest completions")
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        print(f"QEMU-FUZZ-GATE FAIL: {error}")
+            if args.input_manifest and not args.revision:
+                raise RuntimeError("--input-manifest requires its source --revision")
+            identity = source_identity(root, args.input_manifest, args.revision)
+            kernel = (args.kernel or root / "esp-syz/kernel.elf").resolve()
+            bootloader = kernel.parent / "EFI/BOOT/BOOTX64.EFI"
+            identity["kernel_sha256"] = sha256(kernel)
+            identity["bootloader_sha256"] = sha256(bootloader)
+            (run_root / "inputs.json").write_text(json.dumps(identity, indent=2) + "\n")
+            env = build_adapter_env(kernel, run_root / "guests")
+            command = ["cargo", "+nightly-2025-12-08", "run", "--manifest-path", str(root / "fuzz/Cargo.toml"),
+                       "--target", "x86_64-unknown-linux-gnu", "--locked", "--features", "qemu-executor", "--example", "qemu_smoke"]
+            if args.timeout <= 0:
+                raise RuntimeError("--timeout must be positive")
+            (run_root / "command.json").write_text(json.dumps(command) + "\n")
+            if pending_sigterm:
+                status = 128 + int(signal.SIGTERM)
+                (run_root / "adapter.status").write_text(f"signal-{int(signal.SIGTERM)}\n")
+                raise RuntimeError(f"gate terminated by signal {int(signal.SIGTERM)} before adapter launch")
+            try:
+                returncode = run_adapter(
+                    command, root, env, run_root / "adapter.log", args.timeout, defer_signal=True
+                )
+            except AdapterTimeoutError:
+                (run_root / "adapter.status").write_text("timeout\n")
+                raise
+            except AdapterCleanupError:
+                (run_root / "adapter.status").write_text("cleanup-failed\n")
+                raise
+            except AdapterSignalError as sig_err:
+                pending_sigterm = True
+                status = 128 + sig_err.signum
+                (run_root / "adapter.status").write_text(
+                    "cleanup-failed\n" if sig_err.cleanup_error else f"signal-{sig_err.signum}\n"
+                )
+                raise
+            (run_root / "adapter.status").write_text(f"{returncode}\n")
+            if returncode != 0:
+                raise RuntimeError(f"adapter exited {returncode}; see adapter.log")
+            output = (run_root / "adapter.log").read_bytes().decode("utf-8", errors="replace")
+            reference = linux_reference()
+            (run_root / "linux-reference.json").write_text(json.dumps(reference, indent=2) + "\n")
+            check_guest_evidence(run_root / "guests", output, reference)
+            for run in (run_root / "guests").glob("nilix-syz-v2-*"):
+                if sha256(run / "esp/kernel.elf") != identity["kernel_sha256"]:
+                    raise RuntimeError("executed kernel identity changed")
+                if sha256(run / "esp/EFI/BOOT/BOOTX64.EFI") != identity["bootloader_sha256"]:
+                    raise RuntimeError("executed bootloader identity changed")
+            status = 0
+            print("QEMU-FUZZ-GATE PASS: 4 process launches, 4 authenticated guest completions")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"QEMU-FUZZ-GATE FAIL: {error}")
+        finally:
+            (run_root / "status").write_text(f"{status}\n")
+            (run_root / "elapsed-seconds").write_text(f"{time.monotonic() - start:.3f}\n")
+            hashes = {str(path.relative_to(run_root)): sha256(path)
+                      for path in sorted(run_root.rglob("*")) if path.is_file()}
+            (run_root / "artifacts.sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
+            print(f"QEMU-FUZZ-GATE ARTIFACTS: {run_root}")
     finally:
-        (run_root / "status").write_text(f"{status}\n")
-        (run_root / "elapsed-seconds").write_text(f"{time.monotonic() - start:.3f}\n")
-        hashes = {str(path.relative_to(run_root)): sha256(path)
-                  for path in sorted(run_root.rglob("*")) if path.is_file()}
-        (run_root / "artifacts.sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
-        print(f"QEMU-FUZZ-GATE ARTIFACTS: {run_root}")
-    if pending_signal is not None:
-        if pending_signal.prev_handler == signal.SIG_DFL:
-            os.kill(os.getpid(), pending_signal.signum)
-        elif callable(pending_signal.prev_handler):
-            pending_signal.prev_handler(pending_signal.signum, None)
+        if prev_main_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_main_sigterm)
+    if pending_sigterm:
+        if prev_main_sigterm == signal.SIG_DFL:
+            os.kill(os.getpid(), signal.SIGTERM)
+        elif callable(prev_main_sigterm):
+            prev_main_sigterm(signal.SIGTERM, None)
+        return 128 + int(signal.SIGTERM)
     return status
 
 

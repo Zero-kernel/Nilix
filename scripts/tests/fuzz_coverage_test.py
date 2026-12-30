@@ -257,6 +257,10 @@ class FuzzCoverageTests(unittest.TestCase):
                         "#[cfg(not(any()))]\n"
                         "fuzz_target!(|_data| ());\n",
                     ),
+                    (
+                        "elf_keyword_callback_param",
+                        orig_elf.replace("data", "return"),
+                    ),
                 ):
                     elf_path.write_text(bad_elf)
                     with self.subTest(mode=mode), self.assertRaises(ValueError):
@@ -273,7 +277,17 @@ class FuzzCoverageTests(unittest.TestCase):
             finally:
                 elf_path.write_text(orig_elf)
 
-            # cgroup_sequence must pass zero initial count and an input-derived limit (not constants like 1000, 0).
+            # Component target with Rust keyword as callback parameter must be rejected.
+            sig_path = temp_root / "fuzz/fuzz_targets/fuzz_signal_delivery.rs"
+            orig_sig = sig_path.read_text()
+            try:
+                sig_path.write_text(orig_sig.replace("data", "fn"))
+                with self.subTest(mode="signal_keyword_param"), self.assertRaises(ValueError):
+                    validate_contract(temp_root, self.contract)
+            finally:
+                sig_path.write_text(orig_sig)
+
+            # cgroup_sequence must pass zero initial count and an input-derived u64 limit.
             cgroup_path = temp_root / "fuzz/fuzz_targets/fuzz_cgroup_ops.rs"
             orig_cgroup = cgroup_path.read_text()
             try:
@@ -290,6 +304,13 @@ class FuzzCoverageTests(unittest.TestCase):
                         orig_cgroup.replace(
                             "data.first().copied().unwrap_or(0) as u64",
                             "0",
+                        ),
+                    ),
+                    (
+                        "cgroup_missing_u64_cast",
+                        orig_cgroup.replace(
+                            "data.first().copied().unwrap_or(0) as u64",
+                            "data.first().copied().unwrap_or(0)",
                         ),
                     ),
                 ):
@@ -452,6 +473,16 @@ class FuzzCoverageTests(unittest.TestCase):
                             'eprintln!("{:?}", return);',
                             1,
                         ),
+                    ),
+                    (
+                        "qemu_keyword_callback_param",
+                        orig_qemu.replace("|data: &[u8]|", "|return: &[u8]|").replace(
+                            "parse_fuzzer_input(data)", "parse_fuzzer_input(return)"
+                        ),
+                    ),
+                    (
+                        "qemu_reserved_abstract_binding",
+                        orig_qemu.replace("Success(_coverage)", "Success(abstract)"),
                     ),
                 ):
                     qemu_path.write_text(bad_qemu)

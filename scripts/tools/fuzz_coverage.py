@@ -257,23 +257,21 @@ def _normalize_ws(expr):
 PURE_INT_RE = re.compile(r"^\d+(?:_\d+)*(?:u8|u16|u32|u64|usize)?$")
 RUST_KEYWORDS = frozenset(
     {
-        "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
-        "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "if",
-        "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override",
-        "priv", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
-        "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual",
-        "where", "while", "yield",
+        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+        "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for",
+        "gen", "if", "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut",
+        "override", "priv", "pub", "ref", "return", "self", "Self", "static", "struct",
+        "super", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use",
+        "virtual", "where", "while", "yield",
     }
 )
 
 
-def _is_safe_first_byte_expr(norm_expr, param_name, allow_u64_cast=False):
+def _is_safe_first_byte_expr(norm_expr, param_name, require_u64_cast=False):
     base = rf"{re.escape(param_name)}\.first\(\)\.copied\(\)\.unwrap_or\(\d+(?:_\d+)*\)"
-    if re.fullmatch(base, norm_expr):
-        return True
-    if allow_u64_cast and re.fullmatch(base + r"asu64", norm_expr):
-        return True
-    return False
+    if require_u64_cast:
+        return bool(re.fullmatch(base + r"asu64", norm_expr))
+    return bool(re.fullmatch(base, norm_expr))
 
 
 EXPECTED_ORACLE_INPUT_TYPES = {
@@ -305,7 +303,7 @@ def _validate_oracle_call_args(oracle_name, args_text, param_name, norm_param_ty
     elif oracle_name == "pipe_sequence":
         if (
             len(norm) != 2
-            or not _is_safe_first_byte_expr(norm[0], param_name, allow_u64_cast=False)
+            or not _is_safe_first_byte_expr(norm[0], param_name, require_u64_cast=False)
             or norm[1] != param_name
         ):
             raise ValueError(
@@ -315,11 +313,11 @@ def _validate_oracle_call_args(oracle_name, args_text, param_name, norm_param_ty
         if (
             len(norm) != 3
             or not re.fullmatch(r"0(?:u64)?", norm[0])
-            or not _is_safe_first_byte_expr(norm[1], param_name, allow_u64_cast=True)
+            or not _is_safe_first_byte_expr(norm[1], param_name, require_u64_cast=True)
             or norm[2] != param_name
         ):
             raise ValueError(
-                f"oracle 'cgroup_sequence' must pass zero initial count, input-derived limit, and {param_name!r}, got {args!r}"
+                f"oracle 'cgroup_sequence' must pass zero initial count, input-derived u64 limit, and {param_name!r}, got {args!r}"
             )
     elif oracle_name in ("futex_word", "syscall_address"):
         if norm != [f"{param_name}.0", f"{param_name}.1"]:
@@ -352,6 +350,10 @@ def _extract_direct_oracle_calls(code_text):
             "(#![no_main], use libfuzzer_sys::fuzz_target;, single unconditional typed fuzz_target!)"
         )
     param_name = head.group(1)
+    if param_name in RUST_KEYWORDS:
+        raise ValueError(
+            f"production-component callback parameter must not be a Rust keyword: {param_name!r}"
+        )
     norm_param_type = _normalize_ws(head.group(2))
     end_brace = _scan_balanced(code_text, head.end() - 1)
     if end_brace is None:
@@ -462,7 +464,12 @@ def _extract_unconditional_fuzz_target(code_text, target_name):
         raise ValueError(f"cfg/stringify not allowed inside fuzz_target! body of {target_name}")
     if re.search(r"\bif\s+false\b", body):
         raise ValueError(f"dead `if false` branch not allowed in {target_name}")
-    return prefix.strip(), match.group(1), _normalize_ws(match.group(2)), body, after_ft
+    param_name = match.group(1)
+    if param_name in RUST_KEYWORDS:
+        raise ValueError(
+            f"{target_name} callback parameter must not be a Rust keyword: {param_name!r}"
+        )
+    return prefix.strip(), param_name, _normalize_ws(match.group(2)), body, after_ft
 
 
 def _validate_derive_arbitrary_struct(prefix, struct_name, expected_fields, target_name):
@@ -545,6 +552,8 @@ def _validate_parser_target(code_text, target_name):
             if not m_bind:
                 raise ValueError(f"{target_name} unexpected tuple destructuring: {stmts[0]!r}")
             a, b, c = m_bind.groups()
+            if any(var in RUST_KEYWORDS for var in (a, b, c)):
+                raise ValueError(f"{target_name} tuple destructuring binds Rust keyword: {(a, b, c)!r}")
             expected = f"nilix_fuzz::properties::check_physical_range({a},{b},{c})"
             if _normalize_ws(stmts[1]) != expected:
                 raise ValueError(f"{target_name} must call {expected}, got {stmts[1]!r}")
@@ -632,8 +641,8 @@ def _validate_guest_target(code_text, target_name):
     if norm_type != "&[u8]":
         raise ValueError(f"{target_name} requires callback input type '&[u8]', got {norm_type!r}")
     # Validate complete trailing helper: ONLY `fn fail_boot(...) -> ! { ... }` with no extra items after it.
-    m_fail = re.match(r"^fn\s+fail_boot\s*\(\s*[A-Za-z_]\w*\s*:\s*&\s*str\s*\)\s*->\s*!\s*\{", after_ft)
-    if not m_fail:
+    m_fail = re.match(r"^fn\s+fail_boot\s*\(\s*([A-Za-z_]\w*)\s*:\s*&\s*str\s*\)\s*->\s*!\s*\{", after_ft)
+    if not m_fail or m_fail.group(1) in RUST_KEYWORDS:
         raise ValueError(f"{target_name} must define only `fn fail_boot(reason: &str) -> !` after fuzz_target!")
     fail_end = _scan_balanced(after_ft, m_fail.end() - 1)
     if fail_end is None or after_ft[fail_end:].strip():

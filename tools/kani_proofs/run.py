@@ -1223,17 +1223,12 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
                 "arity": None,
                 "ambiguous": True,
             }
-        # Reject metavariable-driven `use`/`extern crate` imports, any import/alias of `kani`,
-        # `macro_use` attributes, and external `mod name;` declarations inside a proof transcriber.
-        if (
-            re.search(r"\buse\b[^;]*\$", raw_transcriber)
-            or re.search(r"\buse\b[^;]*\bkani\b", raw_transcriber)
-            or re.search(r"\bextern\s+crate\b[^;]*(?:\$|\bkani\b)", raw_transcriber)
-            or re.search(
-                r"\bmod(?:\s+[A-Za-z_][A-Za-z0-9_]*|\s*\$\s*[A-Za-z_][A-Za-z0-9_]*)\s*;",
-                raw_transcriber,
-            )
-            or _has_macro_use_attr(raw_transcriber)
+        # Reject metavariable-driven `use`/`extern crate` imports outside candidate `stringify!`,
+        # then resolve transcriber-local bindings and mask genuinely inert `stringify!(...)` spans.
+        cand_stringify = _find_candidate_stringify_spans(raw_transcriber)
+        pre_mask_transcriber = _mask_spans(raw_transcriber, cand_stringify)
+        if re.search(r"\buse\b[^;]*\$", pre_mask_transcriber) or re.search(
+            r"\bextern\s+crate\b[^;]*\$", pre_mask_transcriber
         ):
             return {
                 "literal": [],
@@ -1242,14 +1237,36 @@ def _classify_proof_macro(macro_name, body, macro_bound=(), mod_bound=()):
                 "arity": None,
                 "ambiguous": True,
             }
-        # Resolve transcriber-local bindings (`use ... as ...`, nested `macro_rules!`, `mod`)
-        # and mask genuinely inert `stringify!(...)` spans before scanning attributes or calls.
         t_stringify_spans, t_macro_bound, t_mod_bound = _resolve_inert_stringify_and_bindings(
             raw_transcriber,
             inherited_macro_bound=macro_bound,
             inherited_mod_bound=mod_bound,
         )
         transcriber = _mask_spans(raw_transcriber, t_stringify_spans)
+
+        # Reject any active `kani` import/alias, external `mod name;` (literal or metavariable),
+        # `macro_use` attributes, or metavariables in keyword/item-introducing positions
+        # (e.g. `$kw $n;`, `$kw kani as k;`) after masking genuinely inert `stringify!`.
+        if (
+            re.search(r"\buse\b[^;]*\bkani\b", transcriber)
+            or re.search(r"\bextern\s+crate\b[^;]*\bkani\b", transcriber)
+            or re.search(
+                r"\bmod(?:\s+[A-Za-z_][A-Za-z0-9_]*|\s*\$\s*[A-Za-z_][A-Za-z0-9_]*)\s*;",
+                transcriber,
+            )
+            or re.search(
+                r"\$\s*[A-Za-z_][A-Za-z0-9_]*\s+(?:(?!as\b)[A-Za-z_][A-Za-z0-9_]*|\$)",
+                transcriber,
+            )
+            or _has_macro_use_attr(transcriber)
+        ):
+            return {
+                "literal": [],
+                "generates_mod": False,
+                "param_indices": [],
+                "arity": None,
+                "ambiguous": True,
+            }
 
         # Reject any `#` that is not a direct `#[...]` attribute (e.g. `# $([kani::$attr])?`)
         # and any `$` inside `#[...]` attributes except literal `#[kani::unwind($var)]`
@@ -1546,8 +1563,7 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound, unsupported_out
         found_unsupported = True
         if unsupported_out is not None:
             unsupported_out.add(f"<unsupported_external_mod:{ext_mod.group(1)}>")
-    if found_unsupported:
-        return True
+    has_proof = found_unsupported
 
     proof_tok_re = re.compile(ANY_KANI_PROOF_TOKEN_RE)
     macro_def_re = re.compile(r"macro_rules\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*([(\[{])")
@@ -1563,7 +1579,7 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound, unsupported_out
         if ch.isalpha() or ch == "_":
             if pos == 0 or not (body[pos - 1].isalnum() or body[pos - 1] == "_"):
                 if proof_tok_re.match(body, pos):
-                    return True
+                    has_proof = True
                 m_def = macro_def_re.match(body, pos)
                 if m_def:
                     m_body, end_pos = _scan_delimited(body, m_def.end() - 1)
@@ -1590,19 +1606,20 @@ def _module_contains_proof(body, all_macro_bound, all_mod_bound, unsupported_out
                         pos = m_inv.end() - 1
                         continue
                     # Fail closed on every non-builtin, qualified, or bound/aliased macro call.
-                    return True
+                    has_proof = True
             while pos < n and (body[pos].isalnum() or body[pos] == "_"):
                 pos += 1
             continue
         pos += 1
 
-    has_nested_proof = False
+    # Always recurse into nested modules even when this module already contains a proof,
+    # so nested unsupported declarations (e.g. `use kani as k;`, `mod extra;`) are recorded.
     for nested_body in nested_mod_bodies:
         if _module_contains_proof(
             nested_body, macro_bound, mod_bound, unsupported_out=unsupported_out
         ):
-            has_nested_proof = True
-    return has_nested_proof
+            has_proof = True
+    return has_proof
 
 
 def _extract_proof_rules(source):
@@ -2101,14 +2118,51 @@ def _extract_unambiguous_output_path(argv):
     return None
 
 
+def _extract_unambiguous_target_dir(argv):
+    """Best-effort extraction of `--target-dir` (or default `HERE / 'target'`) for error-report safety."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    dirs = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "--target-dir":
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                dirs.append(tokens[i + 1])
+                i += 2
+                continue
+            return None
+        if tok.startswith("--target-dir="):
+            val = tok.split("=", 1)[1]
+            if not val:
+                return None
+            dirs.append(val)
+        i += 1
+    if not dirs:
+        return HERE / "target"
+    if len(dirs) == 1:
+        return Path(dirs[0])
+    return None
+
+
 class _ReportingArgumentParser(argparse.ArgumentParser):
-    def __init__(self, *args, output_hint=None, **kwargs):
+    def __init__(self, *args, output_hint=None, target_dir_hint=None, **kwargs):
         super().__init__(*args, allow_abbrev=False, **kwargs)
         self._output_hint = output_hint
+        self._target_dir_hint = target_dir_hint
 
     def error(self, message):
         if self._output_hint is not None:
-            safe, reason = _check_output_safety(self._output_hint)
+            if self._target_dir_hint is None:
+                safe, reason = (
+                    False,
+                    f"refusing to write argument-error report with ambiguous --target-dir: {self._output_hint}",
+                )
+            else:
+                safe, reason = _check_output_safety(
+                    self._output_hint, target_dir=self._target_dir_hint
+                )
             if not safe:
                 print(f"Kani runner error: {reason}", file=sys.stderr)
             else:
@@ -2146,6 +2200,7 @@ def main(argv=None):
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         output_hint=_extract_unambiguous_output_path(argv),
+        target_dir_hint=_extract_unambiguous_target_dir(argv),
     )
     parser.add_argument("--rule", action="append", help="may be repeated; an empty value means every rule")
     parser.add_argument("--mutations", action="store_true")
@@ -2167,6 +2222,7 @@ def main(argv=None):
         args.target_dir = args.target_dir.resolve()
     except (OSError, ValueError, RuntimeError) as err:
         parser.error(f"invalid --target-dir {args.target_dir}: {err}")
+    parser._target_dir_hint = args.target_dir
     if args.output is not None:
         safe, reason = _check_output_safety(args.output, target_dir=args.target_dir)
         if not safe:

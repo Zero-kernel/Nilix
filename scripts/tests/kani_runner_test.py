@@ -1872,6 +1872,29 @@ class EvidenceControls(unittest.TestCase):
                 "emit_ext_cp!(extra);\n",
                 {"cap::<unsupported_macro_invocation:emit_ext_cp>"},
             ),
+            (
+                "macro_generated_keyword_metavar_mod",
+                "macro_rules! emit_kw_mod {\n"
+                "    ($kw:ident, $n:ident) => {\n"
+                "        #[kani::proof] fn first_kw_mod() {}\n"
+                "        $kw $n;\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_mod!(mod, extra);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_mod>"},
+            ),
+            (
+                "macro_generated_keyword_metavar_use_kani",
+                "macro_rules! emit_kw_use {\n"
+                "    ($kw:ident) => {\n"
+                "        #[kani::proof] fn first_kw_use() {}\n"
+                "        $kw kani as k;\n"
+                "        #[k::proof] fn hidden_kw_use() {}\n"
+                "    };\n"
+                "}\n"
+                "emit_kw_use!(use);\n",
+                {"cap::<unsupported_macro_invocation:emit_kw_use>"},
+            ),
         )
         # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
         macro_b, _mod_b = runner._collect_bound_names("use crate::shared::{stringify};")
@@ -1881,7 +1904,7 @@ class EvidenceControls(unittest.TestCase):
             {"<unsupported_macro_invocation:stringify>"},
         )
         # Sibling modules must not leak local macro bindings across one another,
-        # and inert stringify! inside inline modules must not cause false drift.
+        # and inert stringify! inside inline modules or proof macros must not cause false drift.
         self.assertEqual(
             runner._extract_proof_rules(
                 "mod a { macro_rules! assert { () => {} } }\n"
@@ -1907,10 +1930,49 @@ class EvidenceControls(unittest.TestCase):
             ),
             set(),
         )
+        self.assertEqual(
+            runner._extract_proof_rules(
+                "macro_rules! emit_inert_str {\n"
+                "    ($n:ident) => {\n"
+                "        #[kani::proof]\n"
+                "        fn $n() {\n"
+                "            let _ = stringify!(mod $ n;);\n"
+                "        }\n"
+                "    };\n"
+                "}\n"
+                "emit_inert_str!(first);\n"
+            ),
+            {"first"},
+        )
         self.assertIn(
             "<unsupported_external_mod:extra>",
             runner._extract_proof_rules("mod helper { mod extra; }\n"),
         )
+        # A declared split proof module containing BOTH a direct proof AND an unsupported
+        # nested declaration (e.g. `use kani as k;`, `mod extra;`) must still report drift.
+        for nested_decl, expected_sentinel in (
+            ("use kani as k; #[k::proof] fn hidden() {}", "<unsupported_kani_import>"),
+            ("extern crate kani as k; #[k::proof] fn hidden() {}", "<unsupported_kani_import>"),
+            ("mod extra;", "<unsupported_external_mod:extra>"),
+            ("#[cfg_attr(all(), macro_use)] mod inner {}", "<unsupported_macro_invocation:macro_use>"),
+        ):
+            with self.subTest(nested_decl=nested_decl), tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp)
+                (src / "cap").mkdir()
+                (src / "cap/proofs.rs").write_text(
+                    "mod rule {\n"
+                    "    #[kani::proof]\n"
+                    "    fn known() {}\n"
+                    "    mod nested {\n"
+                    f"        {nested_decl}\n"
+                    "    }\n"
+                    "}\n"
+                )
+                contract = {"rules": {"cap": {"rule": ["known"]}}}
+                self.assertEqual(
+                    runner.undeclared(contract, src_root=src),
+                    {f"cap::{expected_sentinel}"},
+                )
         for case_name, source_text, expected_drift in fail_closed_cases:
             with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
                 src = Path(tmp)
@@ -2008,10 +2070,14 @@ class EvidenceControls(unittest.TestCase):
                 safe_sym, sym_reason = runner._check_output_safety(candidate, target_dir=sym_target_dir)
                 self.assertFalse(safe_sym)
                 self.assertIn("lock file", sym_reason)
-            with self.assertRaises(SystemExit) as sym_ctx:
-                runner.main(["--target-dir", str(sym_target_dir), "--output", str(sym_lock), "--jobs", "0"])
-            self.assertEqual(sym_ctx.exception.code, 2)
-            self.assertEqual(shared_lock.read_text(), "lock-sentinel\n")
+                for cli_args in (
+                    ["--target-dir", str(sym_target_dir), "--output", str(candidate)],
+                    ["--target-dir", str(sym_target_dir), "--output", str(candidate), "--jobs", "0"],
+                ):
+                    with self.subTest(lock_cli=cli_args), self.assertRaises(SystemExit) as sym_ctx:
+                        runner.main(cli_args)
+                    self.assertEqual(sym_ctx.exception.code, 2)
+                    self.assertEqual(shared_lock.read_text(), "lock-sentinel\n")
 
             # Invalid CLI arguments with an unambiguous --output must overwrite any stale passed report.
             for cli_err_args in (
