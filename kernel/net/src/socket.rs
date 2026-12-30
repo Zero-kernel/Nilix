@@ -3129,6 +3129,8 @@ pub struct SocketState {
     active_tcp_conn_gen: AtomicU64,
     /// Listen state (only for listening TCP sockets)
     listen: Mutex<Option<TcpListenState>>,
+    /// SO_BROADCAST is shared by all descriptors for this socket.
+    opt_broadcast: AtomicBool,
     /// Socket option: SO_REUSEADDR
     opt_reuseaddr: AtomicBool,
     /// Socket option: SO_REUSEPORT
@@ -3340,6 +3342,7 @@ impl SocketState {
             tcp: Mutex::new(None),
             active_tcp_conn_gen: AtomicU64::new(0),
             listen: Mutex::new(None),
+            opt_broadcast: AtomicBool::new(false),
             opt_reuseaddr: AtomicBool::new(false),
             opt_reuseport: AtomicBool::new(false),
             opt_keepalive: AtomicBool::new(false),
@@ -3995,6 +3998,16 @@ impl SocketState {
         } else {
             self.build_tcp_info_close()
         }
+    }
+
+    #[inline]
+    pub fn broadcast(&self) -> bool {
+        self.opt_broadcast.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_broadcast(&self, enabled: bool) {
+        self.opt_broadcast.store(enabled, Ordering::Relaxed);
     }
 
     /// SO_REUSEADDR option.

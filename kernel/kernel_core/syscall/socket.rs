@@ -9515,6 +9515,17 @@ pub(super) fn sys_getpeername(
     Ok(0)
 }
 
+/// Both INET paths and the separate IPv4 raw handler use the same signed
+/// integer ABI. A failed copy must leave the socket's flag unchanged.
+#[inline]
+pub(super) fn set_broadcast_opt(
+    value: Result<i32, SyscallError>,
+    set: impl FnOnce(bool),
+) -> SyscallResult {
+    set(value? != 0);
+    Ok(0)
+}
+
 #[inline]
 fn is_fast_setsockopt_option(level: i32, optname: i32) -> bool {
     matches!(
@@ -9522,6 +9533,7 @@ fn is_fast_setsockopt_option(level: i32, optname: i32) -> bool {
         (
             SOL_SOCKET,
             SO_REUSEADDR
+                | SO_BROADCAST
                 | SO_REUSEPORT
                 | SO_KEEPALIVE
                 | SO_ZEROCOPY
@@ -9650,6 +9662,9 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
     };
 
     let res = match (level, optname) {
+        (SOL_SOCKET, SO_BROADCAST) => {
+            set_broadcast_opt(read_i32_opt(), |enabled| socket.set_broadcast(enabled))
+        }
         (SOL_SOCKET, SO_REUSEADDR) => read_i32_opt().map(|val| {
             socket.set_reuseaddr(val != 0);
             0
@@ -9806,7 +9821,7 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
 /// sys_setsockopt - Set options on a socket (syscall 54).
 ///
 /// Mediated by `lsm::hook_net_setsockopt`. Supports:
-/// - `SOL_SOCKET`: `SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_RCVBUF`, `SO_SNDBUF`,
+/// - `SOL_SOCKET`: `SO_REUSEADDR`, `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_RCVBUF`, `SO_SNDBUF`,
 ///   `SO_RCVTIMEO`, `SO_SNDTIMEO`
 /// - `IPPROTO_TCP`: `TCP_NODELAY` (TCP sockets only)
 /// - `IPPROTO_IP`: `IP_TTL` (1..=255, or -1 to reset to default 64)
@@ -9899,6 +9914,9 @@ pub(super) fn sys_setsockopt(
     };
 
     match (level, optname) {
+        (SOL_SOCKET, SO_BROADCAST) => {
+            set_broadcast_opt(read_i32_opt(), |enabled| socket.set_broadcast(enabled))
+        }
         (SOL_SOCKET, SO_REUSEADDR) => {
             let val = read_i32_opt()?;
             socket.set_reuseaddr(val != 0);
@@ -10579,6 +10597,7 @@ fn is_fast_getsockopt_option(level: i32, optname: i32) -> bool {
         (
             SOL_SOCKET,
             SO_REUSEADDR
+                | SO_BROADCAST
                 | SO_REUSEPORT
                 | SO_KEEPALIVE
                 | SO_ZEROCOPY
@@ -10696,6 +10715,7 @@ pub(super) fn sys_getsockopt_fast_on_cpu(
     let write_i32 = |v: i32| -> SyscallResult { write_bytes(&v.to_ne_bytes()) };
 
     let res = match (level, optname) {
+        (SOL_SOCKET, SO_BROADCAST) => write_i32(i32::from(socket.broadcast())),
         (SOL_SOCKET, SO_REUSEADDR) => write_i32(i32::from(socket.reuseaddr())),
         (SOL_SOCKET, SO_REUSEPORT) => write_i32(i32::from(socket.reuseport())),
         (SOL_SOCKET, SO_KEEPALIVE) => write_i32(i32::from(socket.keepalive())),
@@ -10783,6 +10803,7 @@ where
     }
 
     match (level, optname) {
+        (SOL_SOCKET, SO_BROADCAST) => write_i32!(i32::from(socket.broadcast())),
         (SOL_SOCKET, SO_REUSEADDR) => write_i32!(i32::from(socket.reuseaddr())),
         (SOL_SOCKET, SO_REUSEPORT) => write_i32!(i32::from(socket.reuseport())),
         (SOL_SOCKET, SO_KEEPALIVE) => write_i32!(i32::from(socket.keepalive())),
@@ -12252,6 +12273,152 @@ pub(super) fn encode_zerocopy_errqueue_cmsg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn so_broadcast_roundtrips_on_shared_inet_and_raw_sockets() {
+        use crate::process::{self, Process, ProcessNameSnapshot};
+        use SyscallError::{EFAULT, EINVAL};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let [pid] = process::reserve_test_pids();
+        let name = ProcessNameSnapshot::from_parts("so-broadcast", "");
+        let proc = Process::try_new_pcb(pid, 0, name, 120).expect("test process");
+        struct RestorePid(ProcessId, Option<ProcessId>, ProcessArc);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                process::remove_process_for_test(self.0, &self.2);
+            }
+        }
+        process::insert_process_for_test(pid, proc.clone());
+        let _restore = RestorePid(pid, current_pid(), proc.clone());
+        process::set_current_pid(Some(pid));
+
+        assert_eq!(SO_BROADCAST, 6);
+        assert!(is_fast_setsockopt_option(SOL_SOCKET, SO_BROADCAST));
+        assert!(is_fast_getsockopt_option(SOL_SOCKET, SO_BROADCAST));
+        let udp =
+            || sys_socket(AF_INET as i32, net::SocketType::SOCK_DGRAM as i32, 0).unwrap() as i32;
+        let fd = udp();
+        let dup = sys_dup(fd, Some(&proc)).unwrap() as i32;
+        let other = udp();
+        let inet = |fd| match resolve_socket_meta_fd(fd, Some(&proc), false).unwrap() {
+            ResolvedSocketMeta::Inet { socket, .. } => socket,
+            _ => unreachable!(),
+        };
+        let socket = inet(fd);
+        let alias = inet(dup);
+        let unrelated = inet(other);
+        let check = |sock: &net::SocketState, expected: i32| {
+            let mut output = None;
+            dispatch_inet_getsockopt(sock, SOL_SOCKET, SO_BROADCAST, 4, |data| {
+                output = Some(i32::from_ne_bytes(data.try_into().unwrap()));
+                Ok(0)
+            })
+            .unwrap();
+            assert_eq!(output, Some(expected));
+        };
+        check(&socket, 0);
+        // Hosted tests have no guest address space. Supply the decoded integer
+        // after the copy, and use the real syscall for pre-copy size errors.
+        let invalid_set = |fd| {
+            let bytes = 0i32.to_ne_bytes();
+            for len in [0, 1, 3, u32::MAX] {
+                assert_eq!(
+                    sys_setsockopt(
+                        fd,
+                        SOL_SOCKET,
+                        SO_BROADCAST,
+                        bytes.as_ptr(),
+                        len,
+                        Some(&proc)
+                    ),
+                    Err(EINVAL)
+                );
+            }
+            assert_eq!(
+                sys_setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_BROADCAST,
+                    core::ptr::null(),
+                    4,
+                    Some(&proc)
+                ),
+                Err(EFAULT)
+            );
+        };
+        for (value, expected) in [(1, 1), (0, 0), (i32::MIN, 1)] {
+            set_broadcast_opt(Ok(value), |v| alias.set_broadcast(v)).unwrap();
+            check(&socket, expected);
+            check(&unrelated, 0);
+        }
+        invalid_set(fd);
+        assert_eq!(
+            set_broadcast_opt(Err(EFAULT), |v| socket.set_broadcast(v)),
+            Err(EFAULT)
+        );
+        check(&alias, 1);
+        assert!(!socket.reuseaddr());
+
+        // IPv4 raw sockets use the packet option dispatcher, including on dup.
+        proc.lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| {
+                c.cap_effective = 1u64 << process::CAP_NET_RAW;
+                c.cap_permitted = c.cap_effective;
+            });
+        let raw =
+            sys_socket(AF_INET as i32, 3, net::packet_sock::IPPROTO_RAW as i32).unwrap() as i32;
+        let raw_dup = sys_dup(raw, Some(&proc)).unwrap() as i32;
+        let packet = |fd| {
+            let (cap, id, _) = try_packet_handle_from_fd(fd).unwrap().unwrap();
+            resolve_packet_socket(cap, id).unwrap().1
+        };
+        let raw_sock = packet(raw);
+        let raw_alias = packet(raw_dup);
+        assert!(!raw_sock.broadcast());
+        set_broadcast_opt(Ok(-1), |v| raw_alias.set_broadcast(v)).unwrap();
+        invalid_set(raw);
+        for len in [0, 1, 3, 4, 8] {
+            let mut written = None;
+            dispatch_packet_getsockopt(
+                &raw_sock,
+                SOL_SOCKET,
+                SO_BROADCAST,
+                len,
+                len == 0,
+                |data| {
+                    assert_eq!(data, &1i32.to_ne_bytes()[..len.min(4)]);
+                    written = Some(data.len());
+                    Ok(0)
+                },
+            )
+            .unwrap();
+            assert_eq!(written, Some(len.min(4)));
+        }
+        assert_eq!(
+            dispatch_packet_getsockopt(
+                &raw_sock,
+                SOL_SOCKET,
+                SO_BROADCAST,
+                1,
+                true,
+                |_| unreachable!()
+            ),
+            Err(EFAULT)
+        );
+        set_broadcast_opt(Ok(0), |v| raw_sock.set_broadcast(v)).unwrap();
+        assert!(!raw_alias.broadcast());
+        check(&socket, 1);
+
+        for fd in [dup, fd, other, raw_dup, raw] {
+            let desc = proc.lock().remove_fd(fd);
+            drop(desc);
+        }
+    }
 
     #[test]
     #[cfg(all(feature = "host_harness", not(target_os = "none")))]
