@@ -2037,6 +2037,13 @@ fn other_online_cpu(this: usize) -> Option<usize> {
     (others != 0).then(|| others.trailing_zeros() as usize)
 }
 
+static WAIT_KICK_IDLE_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WAIT_KICK_NOMINAL_TICK: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static WAIT_KICK_BOUND_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WAIT_KICK_WAKE_CYCLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WAIT_KICK_ATTEMPT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// C3 repair 3 (#90): a wake for a task in a halted CPU's queue kicks that
 /// CPU at this CPU's next safe point, and the kick ends its halt well before
 /// its next tick would have.
@@ -2113,6 +2120,18 @@ impl WaitKickHaltedCpuTest {
         .ok_or_else(|| {
             String::from("could not observe four clean halt intervals within the wait")
         })?;
+        // Anchor the half-tick wake-latency check to the calibrated nominal
+        // 1 ms tick whenever tickless NO_HZ_IDLE extends observed `idle_tick`
+        // beyond 1 ms, so enabling NO_HZ_IDLE never relaxes wake strictness.
+        // Fail closed if no independent nominal calibration is available rather
+        // than falling back to half of a stretched tickless idle interval.
+        let nominal_tick = arch::apic::tsc_ticks_per_ms();
+        if nominal_tick == 0 {
+            return Err(String::from(
+                "missing calibrated nominal 1 ms TSC tick for strict wake bound",
+            ));
+        }
+        let bound_tick = tick.min(nominal_tick);
 
         let mut samples = [Sample::HaltTimeout; Self::ATTEMPTS];
         let mut attempted = 0;
@@ -2177,7 +2196,14 @@ impl WaitKickHaltedCpuTest {
                     .is_some()
                 },
             );
-            if sample.within_half_tick(tick) {
+            if sample.within_half_tick(bound_tick) {
+                if let Sample::Latency(cycles) = *sample {
+                    WAIT_KICK_IDLE_TICK.store(tick, Ordering::Relaxed);
+                    WAIT_KICK_NOMINAL_TICK.store(nominal_tick, Ordering::Relaxed);
+                    WAIT_KICK_BOUND_TICK.store(bound_tick, Ordering::Relaxed);
+                    WAIT_KICK_WAKE_CYCLES.store(cycles, Ordering::Relaxed);
+                    WAIT_KICK_ATTEMPT.store(attempted as u64, Ordering::Relaxed);
+                }
                 return Ok(());
             }
             if !matches!(
@@ -2188,10 +2214,12 @@ impl WaitKickHaltedCpuTest {
             }
         }
         Err(alloc::format!(
-            "CPU {} -> CPU {}: idle tick {} TSC cycles, wake attempts {:?}",
+            "CPU {} -> CPU {}: idle tick {} (nominal {}, bound {}) TSC cycles, wake attempts {:?}",
             this,
             target,
             tick,
+            nominal_tick,
+            bound_tick,
             &samples[..attempted]
         ))
     }
@@ -4222,6 +4250,18 @@ pub fn run_all_runtime_tests() -> TestReport {
             name: test.name(),
             result,
         });
+    }
+
+    let wake_attempt = WAIT_KICK_ATTEMPT.swap(0, Ordering::Relaxed);
+    if wake_attempt > 0 {
+        klog_always!(
+            "[SMP] wait_kick_halted_cpu: idle_tick={} nominal_tick={} bound_tick={} wake_cycles={} attempt={}",
+            WAIT_KICK_IDLE_TICK.load(Ordering::Relaxed),
+            WAIT_KICK_NOMINAL_TICK.load(Ordering::Relaxed),
+            WAIT_KICK_BOUND_TICK.load(Ordering::Relaxed),
+            WAIT_KICK_WAKE_CYCLES.load(Ordering::Relaxed),
+            wake_attempt
+        );
     }
 
     klog_always!();

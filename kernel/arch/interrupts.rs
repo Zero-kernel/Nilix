@@ -4857,6 +4857,18 @@ unsafe fn capture_exception_sigframe_fpu_and_enable_irqs(pid: usize, out: &mut A
     kernel_core::syscall::sanitize_fxsave_for_export(&mut out.0);
 }
 
+/// Per-CPU tick counter pacing hardware HPET refreshes for the 1 Hz / 10 s
+/// watchdog checks in `timer_hardirq_body` (32 ticks = ~32 ms per CPU).
+/// Cache-line aligned so timer ticks on sibling CPUs never false-share.
+#[repr(align(64))]
+struct PerCpuWatchdogTick(AtomicU32);
+
+const WATCHDOG_HPET_REFRESH_TICKS: u32 = 32;
+const _: () = assert!(WATCHDOG_HPET_REFRESH_TICKS.is_power_of_two());
+
+static PER_CPU_WATCHDOG_TICK: [PerCpuWatchdogTick; cpu_local::MAX_CPUS] =
+    [const { PerCpuWatchdogTick(AtomicU32::new(0)) }; cpu_local::MAX_CPUS];
+
 /// Phase 1 of timer IRQ: pure hard-IRQ tick accounting + EOI, executed on this
 /// CPU's dedicated 16 KiB `HARDIRQ_STACK`. Always returns cleanly without
 /// switching tasks or terminating processes.
@@ -4885,14 +4897,25 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
     let is_bsp = cpu_id == 0;
 
     let uses_tsc_deadline = apic::cpu_uses_tsc_deadline(cpu_id);
+    let uses_lapic_oneshot = !uses_tsc_deadline && apic::cpu_uses_lapic_oneshot(cpu_id);
     // Expire any due per-CPU nanosecond hrtimers BEFORE re-arming the LAPIC
-    // TSC-deadline one-shot timer; compute remaining delta against a fresh
-    // `monotonic_ns()` read so time spent inside callbacks is accounted for.
-    let next_hrtimer_delta_ns =
-        kernel_core::hrtimer::hrtimer_interrupt(cpu_id, kernel_core::time::monotonic_ns())
-            .map(|next_abs_ns| next_abs_ns.saturating_sub(kernel_core::time::monotonic_ns()));
+    // timer; skip reading `monotonic_ns()` when no hrtimer is armed on this
+    // CPU (`next_expiry_ns == u64::MAX`).
+    let mut cached_mono_ns: Option<u64> = None;
+    let next_hrtimer_delta_ns = if kernel_core::hrtimer::next_expiry_ns(cpu_id) != u64::MAX {
+        let now_ns = kernel_core::time::monotonic_ns();
+        kernel_core::hrtimer::hrtimer_interrupt(cpu_id, now_ns).map(|next_abs_ns| {
+            let post_ns = kernel_core::time::monotonic_ns();
+            cached_mono_ns = Some(post_ns);
+            next_abs_ns.saturating_sub(post_ns)
+        })
+    } else {
+        None
+    };
     let delta_ticks = if uses_tsc_deadline {
         apic::on_tsc_deadline_timer_irq_with_hrtimer(cpu_id, next_hrtimer_delta_ns)
+    } else if uses_lapic_oneshot {
+        apic::on_lapic_oneshot_timer_irq(cpu_id)
     } else {
         1
     };
@@ -4917,13 +4940,42 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         // soft lockups are detected by the online neighbour CPU; `execute_switch`,
         // `cond_resched`, and `wait_kick` idle/halt record Ring-0 progress).
         // Run the 1 Hz online-neighbour lockup check and globally rate-limited
-        // 1 Hz hung-task scan using hardware-backed monotonic ms on all CPUs.
+        // 1 Hz hung-task scan using hardware-backed monotonic ms on all CPUs,
+        // refreshing HPET at most once per 32 ticks (~32 ms) per CPU to avoid
+        // saturating the HPET MMIO / global monotonicity floor on high core counts.
         let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
-        let mono_ms = kernel_core::time::monotonic_ns() / 1_000_000;
+        let tick_phase = if cpu_id < cpu_local::MAX_CPUS {
+            let slot = &PER_CPU_WATCHDOG_TICK[cpu_id].0;
+            let prev = slot.load(Ordering::Relaxed);
+            slot.store(prev.wrapping_add(1), Ordering::Relaxed);
+            prev
+        } else {
+            0
+        };
+        let (mono_ns, fresh_mono_ns) = if let Some(ns) = cached_mono_ns {
+            (ns, Some(ns))
+        } else if delta_ticks > 1 || (tick_phase & (WATCHDOG_HPET_REFRESH_TICKS - 1)) == 0 {
+            let ns = kernel_core::time::monotonic_ns();
+            (ns, Some(ns))
+        } else {
+            let cached = kernel_core::time::last_monotonic_ns();
+            if cached != 0 {
+                (cached, None)
+            } else {
+                let ns = kernel_core::time::monotonic_ns();
+                (ns, Some(ns))
+            }
+        };
+        let mono_ms = mono_ns / 1_000_000;
         if in_user_mode {
             trace::watchdog::cpu_heartbeat(cpu_id, mono_ms);
         } else {
-            trace::watchdog::cpu_exit_idle_on_tick(cpu_id, mono_ms);
+            // Retire `CPU_IDLE_BIT` with a fresh hardware timestamp (zero HPET
+            // reads when busy, and reuses `fresh_mono_ns` on tickless/refresh
+            // ticks) so a >10 s VM pause never stamps a stale idle-exit time.
+            trace::watchdog::cpu_exit_idle_on_irq(cpu_id, || {
+                fresh_mono_ns.unwrap_or_else(kernel_core::time::monotonic_ns) / 1_000_000
+            });
         }
         let _ = trace::watchdog::poll_neighbor_cpu_lockup(
             cpu_id,
@@ -4966,7 +5018,7 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
     // EOI handling: legacy BSP PIT IRQ0 sends to both PIC and LAPIC;
     // LAPIC TSC-deadline (BSP or AP) and AP periodic timers send only LAPIC EOI.
     unsafe {
-        if is_bsp && !uses_tsc_deadline {
+        if is_bsp && !uses_tsc_deadline && !uses_lapic_oneshot {
             // BSP (PIT IRQ0): Send EOI to 8259 PIC
             core::arch::asm!("mov al, 0x20; out 0x20, al", options(nostack, nomem));
         }
@@ -6246,10 +6298,13 @@ pub unsafe fn pic_init() {
     core::arch::asm!("out dx, al", in("dx") PIC2_DATA, in("al") 0x01u8, options(nostack, nomem));
     io_wait();
 
-    // 恢复中断掩码（或设置新掩码）
-    // 启用 IRQ0 (定时器), IRQ1 (键盘), IRQ2 (从 PIC 级联), IRQ4 (串口 COM1) 和 IRQ12 (PS/2 鼠标)
-    let new_mask1: u8 = 0xE8; // 11101000 - 启用 IRQ0, IRQ1, IRQ2(cascade), IRQ4
-    let new_mask2: u8 = 0xEF; // 11101111 - 启用 IRQ12 (PS/2 mouse)
+    // Keep all 8259 PIC IRQ lines masked while early boot and self-tests run
+    // with IF=0 on the BSP. Otherwise firmware/boot PIT ticks or i8042 probe
+    // edges latch an external pending IRQ on BSP LINT0 before `sti`. Runtime
+    // lines are unmasked by `unmask_boot_pic_irqs()` and `apic::init_bsp_tick()`
+    // right before `sti`.
+    let new_mask1: u8 = 0xFF;
+    let new_mask2: u8 = 0xFF;
     core::arch::asm!("out dx, al", in("dx") PIC1_DATA, in("al") new_mask1, options(nostack, nomem));
     core::arch::asm!("out dx, al", in("dx") PIC2_DATA, in("al") new_mask2, options(nostack, nomem));
 
@@ -6260,6 +6315,21 @@ pub unsafe fn pic_init() {
         PIC2_OFFSET,
         PIC2_OFFSET + 7
     );
+}
+
+/// Unmask the legacy 8259 PIC lines used at runtime (IRQ1 keyboard, IRQ2 slave
+/// cascade, IRQ4 COM1, IRQ12 PS/2 mouse) while keeping IRQ0 (PIT) masked until
+/// `apic::init_bsp_tick()` explicitly enables PIT fallback or keeps it masked
+/// for LAPIC TSC-deadline mode.
+///
+/// # Safety
+///
+/// Must be called on the BSP with interrupts disabled right before `sti`.
+pub unsafe fn unmask_boot_pic_irqs() {
+    let new_mask1: u8 = 0xE9; // 11101001 - 启用 IRQ1, IRQ2(cascade), IRQ4 (IRQ0 由 init_bsp_tick 控制)
+    let new_mask2: u8 = 0xEF; // 11101111 - 启用 IRQ12 (PS/2 mouse)
+    core::arch::asm!("out dx, al", in("dx") PIC1_DATA, in("al") new_mask1, options(nostack, nomem));
+    core::arch::asm!("out dx, al", in("dx") PIC2_DATA, in("al") new_mask2, options(nostack, nomem));
 }
 
 /// OCW3 command: read 8259 PIC In-Service Register (ISR).
@@ -6518,13 +6588,37 @@ extern "C" fn reschedule_ipi_handler(_stack_frame: &mut InterruptStackFrameValue
 
     // Reprogram local LAPIC TSC-deadline if a remote CPU armed an earlier
     // nanosecond hrtimer targeting this CPU and kicked us via Reschedule IPI.
-    let now_ns = kernel_core::time::monotonic_ns();
-    let _ = kernel_core::hrtimer::reprogram_local_cpu(cpu_id, now_ns);
+    // Skip HPET MMIO when no hrtimer is queued on this CPU.
+    let mut cached_now_ns: Option<u64> = None;
+    if kernel_core::hrtimer::next_expiry_ns(cpu_id) != u64::MAX {
+        let now_ns = kernel_core::time::monotonic_ns();
+        cached_now_ns = Some(now_ns);
+        let _ = kernel_core::hrtimer::reprogram_local_cpu(cpu_id, now_ns);
+    }
     if probed {
         // A late kick can wake the *next* halt. Retire that announcement
         // before irq_exit so the BSP cannot arm it again while HLT cleanup
-        // is still pending. Reuse the hrtimer clock sample.
-        trace::watchdog::cpu_exit_idle_on_irq(cpu_id, || now_ns / 1_000_000);
+        // is still pending. Reuse the hrtimer or cached clock sample without
+        // blocking on HPET MMIO inside the timed reschedule path; if a cached
+        // sample was used, schedule a fresh heartbeat in `after_halt_exit()`
+        // outside the timed wake interval so a long VM pause never leaves a
+        // stale watchdog timestamp.
+        let mut used_cached = false;
+        trace::watchdog::cpu_exit_idle_on_irq(cpu_id, || {
+            let now_ns = cached_now_ns.unwrap_or_else(|| {
+                let cached = kernel_core::time::last_monotonic_ns();
+                if cached != 0 {
+                    used_cached = true;
+                    cached
+                } else {
+                    kernel_core::time::monotonic_ns()
+                }
+            });
+            now_ns / 1_000_000
+        });
+        if used_cached {
+            kernel_core::wait_kick::mark_deferred_watchdog_heartbeat(cpu_id);
+        }
     }
 
     // Mark this CPU as needing a reschedule

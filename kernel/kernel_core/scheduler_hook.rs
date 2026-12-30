@@ -4,7 +4,7 @@
 //! - arch 模块通过此钩子调用调度器的定时器处理
 //! - syscall 模块通过此钩子触发重调度检查
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use cpu_local::{current_cpu, current_cpu_id, CpuLocal, MAX_CPUS};
 use spin::{Mutex, Once};
 
@@ -55,6 +55,62 @@ impl<const N: usize> CallbackSlots<N> {
     }
 }
 
+/// Lock-free append-only callback table for hot hard-IRQ dispatch paths.
+///
+/// Registrations are rare (boot-time) and serialized by `write_lock`. Each slot
+/// address is stored with `Release` before `len` increments with `Release`, so
+/// `invoke_all()` reads `len` and each slot lock-free with `Acquire` and zero
+/// shared cache-line writes across CPUs.
+struct AtomicCallbackSlots<const N: usize> {
+    write_lock: Mutex<()>,
+    slots: [AtomicUsize; N],
+    len: AtomicUsize,
+}
+
+impl<const N: usize> AtomicCallbackSlots<N> {
+    const fn new() -> Self {
+        Self {
+            write_lock: Mutex::new(()),
+            slots: [const { AtomicUsize::new(0) }; N],
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    fn register(&self, callback: fn()) -> Result<(), CallbackRegistrationError> {
+        let _guard = self.write_lock.lock();
+        let addr = callback as usize;
+        let len = self.len.load(Ordering::Relaxed);
+        for slot in &self.slots[..len] {
+            if slot.load(Ordering::Relaxed) == addr {
+                return Ok(());
+            }
+        }
+        if len >= N {
+            return Err(CallbackRegistrationError::Full);
+        }
+        self.slots[len].store(addr, Ordering::Release);
+        self.len.store(len + 1, Ordering::Release);
+        Ok(())
+    }
+
+    #[inline]
+    fn invoke_all(&self) {
+        let len = self.len.load(Ordering::Acquire).min(N);
+        for slot in &self.slots[..len] {
+            let addr = slot.load(Ordering::Acquire);
+            if addr != 0 {
+                // SAFETY: Every non-zero slot address was written from a valid
+                // permanently resident kernel `fn()` before `self.len` was
+                // published with `Release`, slots are append-only (never removed
+                // or mutated once published), and bare `fn()` pointers share
+                // size/representation with `usize` on x86_64.
+                let cb: fn() = unsafe { core::mem::transmute::<usize, fn()>(addr) };
+                cb();
+            }
+        }
+    }
+}
+
 /// Distinguish a normal process-context scheduling point from the
 /// timer IRQ-return fast path and voluntary `sched_yield()`. The IRQ-return
 /// path remains strictly bounded, while voluntary yields rotate only among
@@ -72,7 +128,7 @@ pub type ReschedCallback = fn(force: bool, origin: ReschedOrigin);
 /// 全局定时器回调列表（支持多个回调，按注册顺序依次调用）
 const MAX_TIMER_CALLBACKS: usize = 8;
 const MAX_DEFERRED_CALLBACKS: usize = 8;
-static TIMER_CBS: Mutex<CallbackSlots<MAX_TIMER_CALLBACKS>> = Mutex::new(CallbackSlots::new());
+static TIMER_CBS: AtomicCallbackSlots<MAX_TIMER_CALLBACKS> = AtomicCallbackSlots::new();
 static SOFT_PROGRESS_CBS: Mutex<CallbackSlots<MAX_DEFERRED_CALLBACKS>> =
     Mutex::new(CallbackSlots::new());
 
@@ -397,11 +453,10 @@ pub fn force_init_resched_locals() {
 /// 支持多个回调注册，调度器和超时处理可以同时注册
 /// 调度器在初始化时调用此函数注册 on_clock_tick 处理器
 ///
-/// Disable interrupts while holding TIMER_CBS lock to prevent
-/// deadlock if a timer IRQ fires during registration and on_scheduler_tick()
-/// tries to acquire the same lock.
+/// Disable interrupts while serializing `TIMER_CBS` registration; timer-IRQ
+/// invocation (`TIMER_CBS.invoke_all()`) is lock-free.
 pub fn register_timer_callback(cb: TimerCallback) -> Result<(), CallbackRegistrationError> {
-    x86_64::instructions::interrupts::without_interrupts(|| TIMER_CBS.lock().register(cb))
+    x86_64::instructions::interrupts::without_interrupts(|| TIMER_CBS.register(cb))
 }
 
 /// Register fixed-capacity process-context deferred work. Registration is
@@ -613,19 +668,9 @@ pub fn on_scheduler_tick_with_mode_and_delta(in_user_mode: bool, delta_ticks: u6
 
 #[inline]
 pub fn on_scheduler_tick() {
-    // Copy callbacks to fixed stack array (no heap allocation in IRQ context)
-    // Blocking lock() is safe here because register_timer_callback()
-    // now wraps its lock acquisition in without_interrupts(), preventing timer IRQ
-    // from firing while the registration lock is held.  Using try_lock() here would
-    // skip ticks and break per-CPU scheduler time-slice accounting and timeout progress.
-    let callbacks = TIMER_CBS.lock().snapshot();
-
-    // Call callbacks outside of lock
-    for cb in callbacks.iter() {
-        if let Some(f) = cb {
-            f();
-        }
-    }
+    // Lock-free invocation of append-only registered timer callbacks (no heap
+    // allocation and no global spinlock contention across 1 kHz per-CPU ticks).
+    TIMER_CBS.invoke_all();
 
     // Use rcu_timer_tick() instead of just rcu_quiescent_state().
     // This not only marks quiescent state but also tries to advance
@@ -1443,5 +1488,36 @@ mod tests {
         assert!(!idle.periodic);
         assert!(!idle.run_orphan_dispatch);
         assert!(!idle.run_loop_autoclear);
+    }
+
+    #[test]
+    fn atomic_callback_slots_deduplicates_orders_and_enforces_capacity() {
+        static TRACE: AtomicU32 = AtomicU32::new(0);
+        fn first() {
+            let _ = TRACE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.wrapping_mul(10).wrapping_add(1))
+            });
+        }
+        fn second() {
+            let _ = TRACE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.wrapping_mul(10).wrapping_add(2))
+            });
+        }
+        fn third() {
+            let _ = TRACE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.wrapping_mul(10).wrapping_add(3))
+            });
+        }
+
+        let slots = AtomicCallbackSlots::<2>::new();
+        assert_eq!(slots.register(first), Ok(()));
+        assert_eq!(slots.register(first), Ok(()));
+        assert_eq!(slots.register(second), Ok(()));
+        assert_eq!(slots.register(second), Ok(()));
+        assert_eq!(slots.register(third), Err(CallbackRegistrationError::Full));
+
+        TRACE.store(0, Ordering::Relaxed);
+        slots.invoke_all();
+        assert_eq!(TRACE.load(Ordering::Relaxed), 12);
     }
 }

@@ -850,15 +850,19 @@ pub fn init_ps2_mouse() {
             unsafe {
                 Port::<u8>::new(0x64).write(0xA8);
             }
-            // 2. Read Compaq status byte, enable IRQ12 (bit 1) & clear mouse clock disable (bit 5)
+            // 2. Clear mouse clock disable (bit 5) while keeping AUX IRQ12 (bit 1)
+            // disabled during setup so probe ACKs do not latch a spurious IRQ12 edge.
+            // Save the clean controller config byte before enabling mouse streaming
+            // (0xF4) so step 4 never races a live mouse packet on port 0x60.
+            let mut saved_status: Option<u8> = None;
             wait_input_clear();
             unsafe {
                 Port::<u8>::new(0x64).write(0x20);
             }
             if wait_output_full() {
                 let mut status = unsafe { Port::<u8>::new(0x60).read() };
-                status |= 0x02;
-                status &= !0x20;
+                status &= !(0x02 | 0x20);
+                saved_status = Some(status);
                 wait_input_clear();
                 unsafe {
                     Port::<u8>::new(0x64).write(0x60);
@@ -868,9 +872,21 @@ pub fn init_ps2_mouse() {
                     Port::<u8>::new(0x60).write(status);
                 }
             }
-            // 3. Set defaults (0xF6) and enable data reporting (0xF4)
+            // 3. Set defaults (0xF6) and enable data reporting (0xF4), then drain ACKs.
             send_aux(0xF6);
             send_aux(0xF4);
+            drain_output();
+            // 4. Enable AUX IRQ12 (bit 1) using the pre-streaming config byte.
+            if let Some(status) = saved_status {
+                wait_input_clear();
+                unsafe {
+                    Port::<u8>::new(0x64).write(0x60);
+                }
+                wait_input_clear();
+                unsafe {
+                    Port::<u8>::new(0x60).write(status | 0x02);
+                }
+            }
             drain_output();
             MOUSE_RING.lock().phase = 0;
         });

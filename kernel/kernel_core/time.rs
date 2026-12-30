@@ -570,6 +570,13 @@ pub fn monotonic_ns() -> u64 {
     enforce_monotonic(raw)
 }
 
+/// Lock-free read of the most recently observed global monotonic timestamp
+/// (nanoseconds) without performing HPET MMIO or writing `LAST_MONOTONIC_NS`.
+#[inline]
+pub fn last_monotonic_ns() -> u64 {
+    LAST_MONOTONIC_NS.load(Ordering::Relaxed)
+}
+
 /// Current boot-time uptime in nanoseconds (`CLOCK_BOOTTIME` / `bpf_ktime_get_boot_ns`).
 #[inline]
 pub fn boottime_ns() -> u64 {
@@ -804,7 +811,8 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
     };
 
     let now_tick = get_ticks();
-    let now_ns = monotonic_ns();
+    let mut cached_now_ns: Option<u64> = None;
+    let mut get_now_ns = || *cached_now_ns.get_or_insert_with(monotonic_ns);
 
     // When BSP sleeps ticklessly (all CPUs idle), scan sleep & cgroup throttle
     // deadlines across EVERY online CPU so `TICK_COUNT` advances in time for
@@ -838,7 +846,7 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
             // `throttle_until_ns` is compared against `get_ticks() * 1_000_000`
             // on timer ticks as well as monotonic_ns; bound by the tighter of both.
             let tick_ns = now_tick.saturating_mul(1_000_000);
-            let ref_ns = now_ns.min(tick_ns);
+            let ref_ns = get_now_ns().min(tick_ns);
             if throttle_until_ns == 0 || throttle_until_ns <= ref_ns {
                 return MIN_IDLE_NS;
             }
@@ -854,6 +862,7 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
         }
 
         if let Some(rt_until_ns) = crate::sched_policy::rt_bandwidth_throttled_until_ns(c) {
+            let now_ns = get_now_ns();
             if rt_until_ns <= now_ns {
                 return MIN_IDLE_NS;
             }
@@ -862,6 +871,7 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
 
         let hr_expiry_ns = crate::hrtimer::next_expiry_ns(c);
         if hr_expiry_ns != u64::MAX {
+            let now_ns = get_now_ns();
             if hr_expiry_ns <= now_ns {
                 return MIN_IDLE_NS;
             }
@@ -876,6 +886,7 @@ pub fn next_idle_wake_delta_ns(cpu: usize) -> u64 {
         let next_fq = net::fq_tx_next_wakeup_ns().unwrap_or(u64::MAX);
         let earliest_ns = next_proc.min(next_tfd).min(next_fq);
         if earliest_ns != u64::MAX {
+            let now_ns = get_now_ns();
             if earliest_ns <= now_ns {
                 return MIN_IDLE_NS;
             }
@@ -2218,5 +2229,17 @@ mod tsc_timekeeper_tests {
             !TCP_TIMER_DEFERRED.load(Ordering::Acquire),
             "FQ-only timer wakeup must not arm TCP_TIMER_DEFERRED"
         );
+    }
+
+    #[test]
+    fn last_monotonic_ns_tracks_monotonic_reads_without_advancing_clock() {
+        let observed = monotonic_ns();
+        let cached = last_monotonic_ns();
+        assert!(
+            cached >= observed,
+            "cached monotonic floor ({cached}) must be at least the observed read ({observed})"
+        );
+        let cached_again = last_monotonic_ns();
+        assert!(cached_again >= cached);
     }
 }

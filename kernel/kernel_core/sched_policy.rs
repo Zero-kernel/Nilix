@@ -1755,6 +1755,26 @@ pub fn rt_bandwidth_throttled_until_ns(cpu: usize) -> Option<u64> {
     (eff_until != 0).then_some(eff_until)
 }
 
+/// Lock-free pre-check for whether `cpu` has any pending RT bandwidth
+/// replenishment, reset, or unthrottle-notification state that requires
+/// consulting the monotonic clock during `Scheduler::on_clock_tick`.
+#[inline]
+pub fn rt_bandwidth_has_pending_activity(cpu: usize) -> bool {
+    if cpu >= cpu_local::MAX_CPUS {
+        return false;
+    }
+    let cfg = read_rt_cfg_snapshot();
+    if cfg.runtime_us == 0 {
+        return false;
+    }
+    let window = &RT_BW_WINDOWS[cpu];
+    window
+        .unthrottle_notify_pending
+        .load(AtomicOrdering::Acquire)
+        || window.reset_pending.load(AtomicOrdering::Acquire)
+        || rt_bandwidth_effective_live_until(cpu, &cfg) != 0
+}
+
 /// Read-only check for whether `cpu` has a due RT replenishment transition
 /// (including runtime re-enablement / unlimited transition / in-flight
 /// positive runtime increase) that must publish a wakeup once the interrupted
@@ -43087,5 +43107,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rt_bandwidth_has_pending_activity_matches_replenish_predicates() {
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                reset_rt_bandwidth_for_test();
+            }
+        }
+        reset_rt_bandwidth_for_test();
+        let _reset = ResetGuard;
+
+        // Out-of-bounds CPU never reports pending activity.
+        assert!(!rt_bandwidth_has_pending_activity(cpu_local::MAX_CPUS));
+        assert!(!rt_bandwidth_has_pending_activity(usize::MAX));
+
+        // `reset_rt_bandwidth_for_test()` arms `reset_pending = true`, so
+        // pending activity is reported until the first poll clears it.
+        assert!(rt_bandwidth_has_pending_activity(0));
+        assert!(!rt_bandwidth_replenish_due(0, 100_000_000));
+        assert!(!rt_bandwidth_poll_replenish(0, 100_000_000));
+        // Once `reset_pending` is cleared, an idle CPU reports no pending activity.
+        assert!(!rt_bandwidth_has_pending_activity(0));
+
+        // Live finite throttle activates pending activity until replenished.
+        assert!(rt_bandwidth_account(
+            0,
+            100_000_000,
+            SchedClass::RealTime,
+            960_000_000
+        ));
+        assert!(rt_bandwidth_has_pending_activity(0));
+        assert!(!rt_bandwidth_replenish_due(0, 500_000_000));
+        assert!(rt_bandwidth_replenish_due(0, 1_100_000_000));
+
+        // `runtime_us == 0` suppresses replenishment/pending activity.
+        set_rt_runtime_us(0).expect("set runtime_us=0");
+        assert!(!rt_bandwidth_has_pending_activity(0));
+        assert!(!rt_bandwidth_replenish_due(0, 2_000_000_000));
+
+        // Re-enabling positive runtime (`0 -> positive`) arms `reset_pending` /
+        // `unthrottle_notify_pending` and restores pending activity.
+        set_rt_runtime_us(50_000).expect("re-enable positive runtime");
+        assert!(rt_bandwidth_has_pending_activity(0));
+        assert!(rt_bandwidth_replenish_due(0, 2_000_000_000));
+        assert!(rt_bandwidth_poll_replenish(0, 2_000_000_000));
+        assert!(!rt_bandwidth_has_pending_activity(0));
+
+        // Finite throttle -> unlimited (`-1`) preserves `unthrottle_notify_pending`
+        // until polled, then clears back to false.
+        reset_rt_bandwidth_for_test();
+        assert!(rt_bandwidth_account(
+            0,
+            100_000_000,
+            SchedClass::RealTime,
+            960_000_000
+        ));
+        assert!(rt_bandwidth_has_pending_activity(0));
+        set_rt_runtime_us(-1).expect("unlimited RT runtime");
+        assert!(rt_bandwidth_has_pending_activity(0));
+        assert!(rt_bandwidth_replenish_due(0, 150_000_000));
+        assert!(rt_bandwidth_poll_replenish(0, 150_000_000));
+        assert!(!rt_bandwidth_has_pending_activity(0));
+        assert!(!rt_bandwidth_replenish_due(0, 150_000_000));
     }
 }

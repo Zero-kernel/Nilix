@@ -376,12 +376,22 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
     /// store. No lock and no allocation.
     #[inline]
     pub fn tick(&self, cpu: usize, period: u64) {
+        self.tick_delta(cpu, 1, period);
+    }
+
+    /// Advance `cpu`'s cadence counter by `delta` elapsed millisecond ticks
+    /// (e.g. after a tickless `NO_HZ_IDLE` sleep) and mark a full steal pass
+    /// due whenever at least one `period` boundary is crossed.
+    #[inline]
+    pub fn tick_delta(&self, cpu: usize, delta: u64, period: u64) {
         let Some(ticks) = self.ticks.get(cpu) else {
             return;
         };
+        let step = delta.max(1);
         // lint-fetch-add: allow (per-CPU cadence, wrap is harmless)
-        let elapsed = ticks.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        if period != 0 && elapsed % period == 0 {
+        let prev = ticks.fetch_add(step, Ordering::Relaxed);
+        let elapsed = prev.wrapping_add(step);
+        if period != 0 && (step >= period || elapsed / period != prev / period) {
             self.full_due[cpu].store(true, Ordering::Release);
         }
     }
@@ -431,6 +441,10 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
     }
 }
 
+/// Default cadence (in millisecond ticks) for forcing a full work-stealing
+/// pass across all online CPUs (`LOAD_BALANCE_INTERVAL_TICKS`).
+pub const FULL_PASS_PERIOD_TICKS: u64 = 64;
+
 /// One record past the PID range [1, PID_MAX], so no task can ever hold it.
 /// The scheduler's runtime probe queues a bare PCB under this PID.
 pub const PROBE_PID: usize = crate::process::PID_MAX + 1;
@@ -459,7 +473,7 @@ mod tests {
     type SmallHint = StealHint<4, 64>;
 
     /// The scheduler's period (`LOAD_BALANCE_INTERVAL_TICKS`).
-    const PERIOD: u64 = 64;
+    const PERIOD: u64 = FULL_PASS_PERIOD_TICKS;
 
     #[test]
     fn steal_hint_a_first_look_is_never_skipped() {
@@ -991,5 +1005,27 @@ mod tests {
         assert_eq!(h.wake_seq(2), seq_before);
         assert_eq!(h.drain_wake_hints(2, &mut out), 1);
         assert_eq!(out[0], 42);
+    }
+
+    #[test]
+    fn tick_delta_triggers_full_pass_across_nohz_boundaries() {
+        let h = StealHint::<4, 64>::new();
+        // Sub-period steps do not trigger early.
+        h.tick_delta(1, 30, 64);
+        assert!(!h.full_pass_due(1));
+        // Crossing the 64-tick boundary marks full pass due.
+        h.tick_delta(1, 35, 64);
+        assert!(h.full_pass_due(1));
+        h.complete_full_pass(1);
+        assert!(!h.full_pass_due(1));
+        // A multi-period tickless sleep (>= period) marks full pass due immediately.
+        h.tick_delta(1, 100, 64);
+        assert!(h.full_pass_due(1));
+        h.complete_full_pass(1);
+        // Zero delta is clamped to 1 tick so progress never stalls.
+        for _ in 0..64 {
+            h.tick_delta(2, 0, 64);
+        }
+        assert!(h.full_pass_due(2));
     }
 }
