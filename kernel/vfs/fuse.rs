@@ -2295,28 +2295,40 @@ impl FuseInode {
             return Err(FsError::ReadOnly);
         }
         let max_chunk = fs.channel.max_write().clamp(4096, 64 * 1024);
-        let mut total = 0usize;
-        while total < data.len() {
+        let write_chunk = |total: usize, chunk: &[u8]| -> Result<usize, FsError> {
             let cur_off = offset.checked_add(total as u64).ok_or(FsError::Invalid)?;
-            let chunk = (data.len() - total).min(max_chunk);
+            // An acknowledged append must always have a representable end offset.
+            cur_off
+                .checked_add(chunk.len() as u64)
+                .ok_or(FsError::Invalid)?;
             let mut req = Vec::new();
-            req.try_reserve_exact(40 + chunk)
+            req.try_reserve_exact(40 + chunk.len())
                 .map_err(|_| FsError::NoMem)?;
             let mut hdr = [0u8; 40];
             hdr[0..8].copy_from_slice(&fh.to_le_bytes());
             hdr[8..16].copy_from_slice(&cur_off.to_le_bytes());
-            hdr[16..20].copy_from_slice(&(chunk as u32).to_le_bytes());
+            hdr[16..20].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
             req.extend_from_slice(&hdr);
-            req.extend_from_slice(&data[total..total + chunk]);
+            req.extend_from_slice(chunk);
 
             let reply = fs.call_daemon_for_open(FUSE_WRITE, self.nodeid, &req, open_id)?;
             if reply.len() < 4 {
                 return Err(FsError::Io);
             }
             let written = u32::from_le_bytes(reply[0..4].try_into().unwrap()) as usize;
-            let clamped = written.min(chunk);
-            total += clamped;
-            if clamped < chunk || clamped == 0 {
+            Ok(written.min(chunk.len()))
+        };
+
+        let mut total = 0usize;
+        for chunk in data.chunks(max_chunk) {
+            // Only an error before the first acknowledgement can fail the whole write.
+            let written = match write_chunk(total, chunk) {
+                Ok(n) => n,
+                Err(_) if total != 0 => break,
+                Err(err) => return Err(err),
+            };
+            total += written;
+            if written < chunk.len() {
                 break;
             }
         }
@@ -2957,6 +2969,179 @@ mod tests {
         a[64..68].copy_from_slice(&1u32.to_le_bytes());
         a[80..84].copy_from_slice(&4096u32.to_le_bytes());
         a
+    }
+
+    #[cfg(feature = "host_harness")]
+    mod chunked_write {
+        extern crate std;
+
+        use super::*;
+        use kernel_core::fs_notify;
+        use std::time::{Duration, Instant};
+
+        const CHUNK: usize = 4096;
+        const FH: u64 = 97;
+
+        enum Operation {
+            Write,
+            Append(u64),
+            Pwrite(u64),
+        }
+
+        enum Reply {
+            Count(u32),
+            NoSpace,
+            Truncated,
+        }
+
+        use Operation::*;
+        use Reply::*;
+
+        // lint-fallible-fn: INFALLIBLE-OK(hosted mock daemon records at most 8 KiB and joins its thread)
+        fn check(op: Operation, script: &'static [Reply], expected: Result<usize, FsError>) {
+            let _lock = crate::HEAP_TEST_LOCK.lock();
+            mm::publish_heap_budgets();
+            let dev = FuseDevEndpoint::open_new().unwrap();
+            let fs = FuseFs::mount(dev.channel(), FuseMountOptions::default()).unwrap();
+            let inode = fs.get_or_create_inode(42, FileType::Regular).unwrap();
+            let start = match op {
+                Write => 0,
+                Append(size) | Pwrite(size) => size,
+            };
+            let daemon = std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let mut accepted = Vec::new();
+                let mut replies = script.iter();
+                loop {
+                    let until = Instant::now() + Duration::from_secs(5);
+                    let n = loop {
+                        match dev.read(&mut buf, true) {
+                            Ok(n) => break n,
+                            Err(SyscallError::EAGAIN) if Instant::now() < until => {
+                                std::thread::yield_now();
+                            }
+                            Err(err) => panic!("waiting for FUSE request: {err:?}"),
+                        }
+                    };
+                    let opcode = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    let id = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+                    let body = &buf[FUSE_IN_HEADER_LEN..n];
+                    let reply = match opcode {
+                        FUSE_INIT => {
+                            let mut init = [0u8; 64];
+                            init[..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+                            init[4..8].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+                            init[20..24].copy_from_slice(&(CHUNK as u32).to_le_bytes());
+                            make_test_reply(id, 0, &init)
+                        }
+                        FUSE_OPEN => {
+                            let mut out = [0u8; FUSE_OPEN_OUT_LEN];
+                            out[..8].copy_from_slice(&FH.to_le_bytes());
+                            make_test_reply(id, 0, &out)
+                        }
+                        FUSE_GETATTR => {
+                            let mut out = [0u8; FUSE_ATTR_OUT_LEN];
+                            let size = start + accepted.len() as u64;
+                            out[16..].copy_from_slice(&make_fuse_attr(42, size, 0o100644));
+                            make_test_reply(id, 0, &out)
+                        }
+                        FUSE_WRITE => {
+                            assert_eq!(&body[..8], &FH.to_le_bytes());
+                            let offset = u64::from_le_bytes(body[8..16].try_into().unwrap());
+                            assert_eq!(offset, start + accepted.len() as u64);
+                            assert_eq!(&body[16..20], &(CHUNK as u32).to_le_bytes());
+                            assert_eq!(body.len(), 40 + CHUNK);
+                            match replies.next().expect("unexpected extra FUSE_WRITE") {
+                                Count(n) => {
+                                    accepted.extend_from_slice(&body[40..40 + *n as usize]);
+                                    make_test_reply(id, 0, &u64::from(*n).to_le_bytes())
+                                }
+                                NoSpace => make_test_reply(id, -28, &[]),
+                                Truncated => make_test_reply(id, 0, &[0; 3]),
+                            }
+                        }
+                        FUSE_RELEASE => {
+                            assert!(replies.next().is_none(), "missing FUSE_WRITE");
+                            dev.write(&make_test_reply(id, 0, &[])).unwrap();
+                            return accepted;
+                        }
+                        _ => panic!("unexpected FUSE opcode {opcode}"),
+                    };
+                    dev.write(&reply).unwrap();
+                }
+            });
+
+            let prepared = PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone());
+            let mut flags = OpenFlags::O_WRONLY;
+            if matches!(op, Append(_)) {
+                flags |= OpenFlags::O_APPEND;
+            }
+            let fd = inode.open(OpenFlags(flags), prepared).unwrap();
+            let file = fd.as_any().downcast_ref::<FileHandle>().unwrap();
+            let id = fs_notify::create_inotify(fs_notify::IN_NONBLOCK).unwrap();
+            let watch = fs_notify::get_inotify(id).unwrap();
+            watch
+                .add_watch(fs.fs_id(), 42, fs_notify::IN_MODIFY)
+                .unwrap();
+
+            let mut input = [1u8; 2 * CHUNK];
+            input[CHUNK..].fill(2);
+            let result = match op {
+                Pwrite(offset) => file.pwrite(offset, &input),
+                _ => file.write(&input),
+            };
+            let position = file.current_offset();
+            let events = watch.read_with_commit(64, |wire| {
+                assert_eq!(&wire[4..8], &fs_notify::IN_MODIFY.to_ne_bytes());
+                Ok(())
+            });
+            fs_notify::close_inotify(id);
+            drop(fd);
+            let accepted = daemon.join().unwrap();
+
+            assert_eq!(result, expected);
+            let count = expected.unwrap_or(0);
+            assert_eq!(accepted, &input[..count]);
+            if count == 0 {
+                assert_eq!(events, Err(SyscallError::EAGAIN));
+            } else {
+                assert_eq!(events, Ok(fs_notify::INOTIFY_EVENT_HDR_SIZE));
+            }
+            let end = match (op, expected) {
+                (Pwrite(_), _) | (_, Err(_)) => 0,
+                _ => start + count as u64,
+            };
+            assert_eq!(position, end);
+        }
+
+        #[test]
+        fn later_error_preserves_progress() {
+            check(Write, &[Count(4096), NoSpace], Ok(4096));
+            check(Pwrite(37), &[Count(4096), Truncated], Ok(4096));
+        }
+
+        #[test]
+        fn first_error_preserves_errno() {
+            check(Write, &[NoSpace], Err(FsError::NoSpace));
+            check(Write, &[Truncated], Err(FsError::Io));
+        }
+
+        #[test]
+        fn short_reply_stops_at_acknowledged_bytes() {
+            check(Write, &[Count(4096), Count(1024)], Ok(5120));
+            check(Write, &[Count(4096), Count(0)], Ok(4096));
+            check(Write, &[Count(1024)], Ok(1024));
+            check(Write, &[Count(0)], Ok(0));
+        }
+
+        #[test]
+        fn append_offset_tracks_progress() {
+            check(Append(123), &[NoSpace], Err(FsError::NoSpace));
+            check(Append(123), &[Count(4096), NoSpace], Ok(4096));
+            check(Append(u64::MAX - 4096), &[Count(4096)], Ok(4096));
+        }
     }
 
     #[test]
