@@ -1029,6 +1029,13 @@ pub fn observed_idle_sequence(cpu_id: usize) -> Option<u64> {
 /// IRQs masked), so no concurrent local writer can race on `slot.state`.
 #[inline]
 pub fn cpu_exit_idle_on_tick(cpu_id: usize, now_ms: u64) {
+    cpu_exit_idle_on_timer(cpu_id, || now_ms);
+}
+
+/// A timer IRQ ends idle even if no full millisecond elapsed. Only read
+/// the clock for an actual idle exit, never refresh an active kernel loop.
+#[inline]
+pub fn cpu_exit_idle_on_timer(cpu_id: usize, now_ms: impl FnOnce() -> u64) {
     let st = state();
     let Some(slot) = st.cpu_slots.get(cpu_id) else {
         return;
@@ -1037,7 +1044,7 @@ pub fn cpu_exit_idle_on_tick(cpu_id: usize, now_ms: u64) {
     if (raw & CPU_IDLE_BIT) != 0 {
         // lint-fetch-add: allow (64-bit monotonic per-CPU transition sequence)
         slot.idle_seq.fetch_add(1, Ordering::AcqRel);
-        let encoded = now_ms.min(CPU_TS_MASK - 1).saturating_add(1);
+        let encoded = now_ms().min(CPU_TS_MASK - 1).saturating_add(1);
         let _ = slot
             .state
             .compare_exchange(raw, encoded, Ordering::AcqRel, Ordering::Relaxed);
@@ -1543,6 +1550,25 @@ mod tests {
         assert_ne!(observed_idle_sequence(cpu).unwrap(), first);
         cpu_heartbeat(cpu, 42);
         assert_eq!(observed_idle_sequence(cpu), None);
+        reset_watchdog_state_for_test();
+    }
+
+    #[test]
+    fn sub_tick_timer_retires_idle_before_irq_exit_without_refreshing_busy_cpus() {
+        let _lock = WATCHDOG_TEST_LOCK.lock();
+        reset_watchdog_state_for_test();
+        let cpu = cpu_local::current_cpu_id();
+        cpu_enter_idle(cpu, 42);
+        assert!(observed_idle_sequence(cpu).is_some());
+        cpu_local::current_cpu().irq_enter();
+        cpu_exit_idle_on_timer(cpu, || 42);
+        cpu_local::current_cpu().irq_exit();
+        // Still the same millisecond and HLT has not published its exit.
+        assert_eq!(observed_idle_sequence(cpu), None);
+        let slot = &state().cpu_slots[cpu];
+        let seq = slot.idle_seq.load(Ordering::Acquire);
+        cpu_exit_idle_on_timer(cpu, || panic!("busy CPU must not refresh"));
+        assert_eq!(slot.idle_seq.load(Ordering::Acquire), seq);
         reset_watchdog_state_for_test();
     }
 

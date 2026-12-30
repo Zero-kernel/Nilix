@@ -1,5 +1,109 @@
-//! Sender-side timing for the halted-CPU runtime test. The callbacks let
+//! BSP timing and AP reschedule attribution for the halted-CPU test. Callbacks let
 //! hosted tests control the order of observations without scheduling an AP.
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// One BSP probe at a time. The low three bits of state describe the phase.
+/// Each reservation gets a fresh epoch so a delayed IRQ cannot publish into
+/// another attempt, even if the timer and halt generation are unchanged.
+#[repr(align(64))]
+pub struct RescheduleProbe {
+    state: AtomicU64,
+    target: AtomicUsize,
+    generation: AtomicU64,
+    timer: AtomicU64,
+}
+
+const PREPARED: u64 = 1;
+const ARMED: u64 = 2;
+const MATCHED: u64 = 3;
+const RACED: u64 = 4;
+const STRIDE: u64 = 8;
+pub static RESCHEDULE_PROBE: RescheduleProbe = RescheduleProbe::new();
+
+pub struct Attempt<'a> {
+    probe: &'a RescheduleProbe,
+    epoch: u64,
+}
+
+impl RescheduleProbe {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            target: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
+            timer: AtomicU64::new(0),
+        }
+    }
+
+    pub fn prepare(&self, cpu: usize, generation: u64, timer: u64) -> Option<Attempt<'_>> {
+        let idle = self.state.load(Ordering::Acquire);
+        if idle & (STRIDE - 1) != 0 {
+            return None;
+        }
+        let epoch = idle.checked_add(STRIDE)?;
+        self.state
+            .compare_exchange(idle, epoch | PREPARED, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()?;
+        self.target.store(cpu, Ordering::Relaxed);
+        self.generation.store(generation, Ordering::Relaxed);
+        self.timer.store(timer, Ordering::Relaxed);
+        Some(Attempt { probe: self, epoch })
+    }
+
+    /// Capture the active epoch at reschedule entry. Publish after recording
+    /// the handled count. Local IRQs stay masked throughout, so neither the
+    /// timer nor the interrupted halt can advance during the snapshot.
+    #[inline]
+    pub fn reschedule_entry(&self, cpu: usize) -> Option<impl FnOnce(bool, u64, u64) + '_> {
+        let armed = self.state.load(Ordering::Acquire);
+        if armed & (STRIDE - 1) != ARMED || self.target.load(Ordering::Relaxed) != cpu {
+            return None;
+        }
+        Some(move |halted, generation, timer| {
+            let phase = if halted
+                && self.generation.load(Ordering::Relaxed) == generation
+                && self.timer.load(Ordering::Relaxed) == timer
+            {
+                MATCHED
+            } else {
+                RACED
+            };
+            // Even a mismatch consumes the first reschedule on this CPU.
+            let result = (armed & !(STRIDE - 1)) | phase;
+            let _ =
+                self.state
+                    .compare_exchange(armed, result, Ordering::Release, Ordering::Relaxed);
+        })
+    }
+}
+
+impl Attempt<'_> {
+    /// Arm inside the BSP's timed flush. A repeated arm cannot erase a receipt.
+    pub fn arm(&self) {
+        let _ = self.probe.state.compare_exchange(
+            self.epoch | PREPARED,
+            self.epoch | ARMED,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn matched(&self) -> bool {
+        self.probe.state.load(Ordering::Acquire) == (self.epoch | MATCHED)
+    }
+
+    pub fn received(&self) -> bool {
+        let state = self.probe.state.load(Ordering::Acquire);
+        state == (self.epoch | MATCHED) || state == (self.epoch | RACED)
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        self.probe.state.store(self.epoch, Ordering::Release);
+    }
+}
 
 /// The AP reserves `halted` before it finishes preparing to halt. Require
 /// the same late idle announcement on both sides of the counter snapshot.
@@ -10,14 +114,14 @@ pub fn armed_halt<T>(
     exits: impl Fn() -> u64,
     halted: impl Fn() -> bool,
     idle_sequence: impl Fn() -> Option<u64>,
-    snapshot: impl FnOnce() -> T,
+    snapshot: impl FnOnce(u64) -> T,
 ) -> Option<(u64, T)> {
     let generation = exits();
     if !halted() {
         return None;
     }
     let idle = idle_sequence()?;
-    let counters = snapshot();
+    let counters = snapshot(generation);
     if !halted() || idle_sequence() != Some(idle) || exits() != generation {
         return None;
     }
@@ -109,42 +213,32 @@ impl Sample {
     }
 }
 
-/// Record a handler seen before any timer while waiting for the AP to
-/// publish its exit. A timer can interrupt the AP *after* the IPI but before
-/// that publication. An acquire of the handled counter must precede the
-/// timer read so an earlier timer cannot be mistaken for a later one.
-/// Never reuse this witness across attempts, or credit a late handler.
+/// Return a deferred check on the first generation change. The BSP timestamps
+/// that change before reading any other counters. On the target, a matching
+/// receipt can only be published while halted in the old generation, with
+/// IRQs masked. It therefore precedes the target's SeqCst exit publication.
+/// Recheck the observed generation after the timestamp and all accounting.
 #[inline]
 pub fn exit_observation(
-    ipi_first: &mut bool,
     generation: u64,
     exits: impl Fn() -> u64,
-    no_timer: impl FnOnce() -> bool,
+    matched: impl FnOnce() -> bool,
     acknowledged: impl FnOnce() -> bool,
-) -> Option<bool> {
+) -> Option<impl FnOnce() -> bool> {
     let seen = exits();
-    if seen == generation {
-        if !*ipi_first && acknowledged() && no_timer() {
-            *ipi_first = true;
-        }
-        return None;
-    }
-    Some(
-        seen.wrapping_sub(generation) == 1
-            && acknowledged()
-            && (*ipi_first || no_timer())
-            && exits() == seen,
-    )
+    (seen != generation).then_some(move || {
+        seen.wrapping_sub(generation) == 1 && matched() && acknowledged() && exits() == seen
+    })
 }
 
 /// Time the real flush through the first observed halt exit on the same BSP
 /// clock. Only an exit already observed at the flush can excuse a missing
 /// kick. A later tick while waiting must never turn a missing send into a retry.
 #[inline]
-pub fn measure(
+pub fn measure<Validate: FnOnce() -> bool>(
     now: impl Fn() -> u64,
     flush: impl FnOnce(),
-    mut exit: impl FnMut() -> Option<bool>,
+    mut exit: impl FnMut() -> Option<Validate>,
     clock: impl FnMut() -> u64,
     limit: u64,
     sent: impl FnOnce() -> u64,
@@ -157,7 +251,7 @@ pub fn measure(
         || {
             let immediate = first;
             first = false;
-            exit().map(|valid| (immediate, valid))
+            exit().map(|validate| (immediate, validate))
         },
         now,
         clock,
@@ -170,10 +264,12 @@ pub fn measure(
         1 => {}
         n => return Sample::WrongKickCount(n),
     }
-    let Some(((_, valid), at)) = woke else {
+    let Some(((_, validate), at)) = woke else {
         return Sample::ExitTimeout;
     };
     let latency = at.wrapping_sub(start);
+    // Freeze the verdict before waiting for a possibly late handler.
+    let valid = validate();
     if !wait_for_handler() {
         return Sample::HandlerTimeout { latency };
     }
@@ -269,7 +365,7 @@ mod tests {
         let exits = Cell::new(7);
         let halted = Cell::new(true);
         let idle = Cell::new(None);
-        let observe = || armed_halt(|| exits.get(), || halted.get(), || idle.get(), || (3, 5));
+        let observe = || armed_halt(|| exits.get(), || halted.get(), || idle.get(), |_| (3, 5));
         // An early reservation alone cannot launch an attempt.
         assert_eq!(observe(), None);
         idle.set(Some(12));
@@ -280,7 +376,7 @@ mod tests {
         for next in [None, Some(14)] {
             idle.set(Some(12));
             assert_eq!(
-                armed_halt(|| 7, || true, || idle.get(), || idle.set(next)),
+                armed_halt(|| 7, || true, || idle.get(), |_| idle.set(next)),
                 None
             );
         }
@@ -294,60 +390,157 @@ mod tests {
                 true
             },
             || Some(14),
-            || (3, 5),
+            |_| (3, 5),
         );
         assert_eq!(raced, None);
         assert_eq!(observe(), Some((8, (3, 5))));
     }
 
     #[test]
+    fn wait_kick_probe_drops_a_reservation_if_the_halt_ends_during_setup() {
+        let probe = RescheduleProbe::new();
+        let generation = Cell::new(7);
+        let observed = armed_halt(
+            || generation.get(),
+            || true,
+            || Some(12),
+            |g| {
+                assert_eq!(g, 7);
+                let reservation = probe.prepare(1, g, 20).unwrap();
+                assert!(probe.reschedule_entry(1).is_none());
+                generation.set(8);
+                reservation
+            },
+        );
+        assert!(observed.is_none());
+        // The failed observation did not send a kick or strand the slot.
+        let current = probe.prepare(1, 8, 21).unwrap();
+        current.arm();
+        probe.reschedule_entry(1).unwrap()(true, 8, 21);
+        assert!(current.matched());
+    }
+
+    #[test]
     fn wait_kick_probe_distinguishes_timer_order_before_exit() {
-        // IPI seen first, timer arrives while the AP is still cleaning up.
-        // The completion timestamp must still be the actual halt exit.
-        for (early_ack, early_timer, final_ack, expected) in [
-            (true, false, true, Sample::Latency(51)),
-            (true, true, true, Sample::RacedExit),
-            (false, false, true, Sample::RacedExit),
-            (true, false, false, Sample::RacedExit),
+        let probe = RescheduleProbe::new();
+        // The BSP first runs again *after* both interrupts. Only an IPI
+        // before the tick and before cleanup may validate that exit.
+        for (halted, generation, timer, ack, expected) in [
+            (true, 7, 11, true, Sample::Latency(51)),
+            (true, 7, 12, true, Sample::RacedExit),
+            (true, 8, 11, true, Sample::RacedExit),
+            (false, 7, 11, true, Sample::RacedExit),
+            (true, 7, 11, false, Sample::RacedExit),
         ] {
-            let mut ipi_first = false;
+            let attempt = probe.prepare(1, 7, 11).unwrap();
             let at = Cell::new(0);
-            let result = measure(
+            let ticks = Cell::new(timer);
+            let sample = measure(
                 || at.get(),
-                || at.set(3),
                 || {
-                    let early = at.get() == 3;
-                    exit_observation(
-                        &mut ipi_first,
-                        7,
-                        || if early { 7 } else { 8 },
-                        || early && !early_timer,
-                        || if early { early_ack } else { final_ack },
-                    )
-                },
-                || {
+                    attempt.arm();
+                    at.set(3);
+                    probe.reschedule_entry(1).unwrap()(halted, generation, ticks.get());
+                    ticks.set(12);
                     at.set(51);
-                    51
                 },
+                || exit_observation(7, || 8, || attempt.matched(), || ack),
+                || unreachable!(),
                 100,
                 || 1,
-                || true,
+                || attempt.received(),
             );
-            assert_eq!(result, expected);
-            assert!(!result.within_half_tick(100));
+            assert_eq!(ticks.get(), 12);
+            assert_eq!(sample, expected);
+            assert!(!sample.within_half_tick(100));
+            assert_eq!(
+                exit_observation(7, || 9, || attempt.matched(), || true).map(|check| check()),
+                Some(false)
+            );
         }
+    }
 
-        let mut first = false;
-        assert_eq!(
-            exit_observation(&mut first, 7, || 7, || true, || true),
-            None
-        );
-        assert!(first);
-        // Even a known early IPI cannot validate a skipped exit.
-        assert_eq!(
-            exit_observation(&mut first, 7, || 9, || false, || true),
-            Some(false)
-        );
+    #[test]
+    fn wait_kick_probe_only_first_target_reschedule_can_latch() {
+        let probe = RescheduleProbe::new();
+        assert!(probe.reschedule_entry(1).is_none());
+        let attempt = probe.prepare(1, 7, 11).unwrap();
+        assert!(probe.prepare(2, 7, 11).is_none());
+        assert!(probe.reschedule_entry(1).is_none());
+        attempt.arm();
+        assert!(probe.reschedule_entry(2).is_none());
+        assert!(!attempt.received());
+        probe.reschedule_entry(1).unwrap()(true, 7, 12);
+        attempt.arm();
+        assert!(probe.reschedule_entry(1).is_none());
+        assert!(attempt.received());
+        assert!(!attempt.matched());
+    }
+
+    #[test]
+    fn wait_kick_probe_delayed_handler_cannot_overwrite_a_new_attempt() {
+        let probe = RescheduleProbe::new();
+        let old = probe.prepare(1, 7, 11).unwrap();
+        old.arm();
+        let delayed = probe.reschedule_entry(1).unwrap();
+        drop(old);
+        let next = probe.prepare(1, 7, 11).unwrap();
+        next.arm();
+        delayed(true, 7, 11);
+        assert!(!next.received());
+        probe.reschedule_entry(1).unwrap()(true, 7, 11);
+        assert!(next.matched());
+        drop(next);
+        probe
+            .state
+            .store(u64::MAX - (STRIDE - 1), Ordering::Relaxed);
+        assert!(probe.prepare(1, 7, 11).is_none());
+    }
+
+    #[test]
+    fn wait_kick_probe_rejects_tlb_only_late_or_duplicate_acknowledgements() {
+        let probe = RescheduleProbe::new();
+        // A TLB handler moves the aggregate count but confers no receipt.
+        // A reschedule after the first observed exit cannot backdate it.
+        for (immediate, late, sent, handled, expected) in [
+            (false, false, 1, 1, Sample::HandlerTimeout { latency: 5 }),
+            (false, true, 1, 1, Sample::RacedExit),
+            (true, false, 2, 1, Sample::RacedExit),
+            (true, false, 1, 2, Sample::RacedExit),
+            (true, false, 1, 1, Sample::Latency(5)),
+        ] {
+            let attempt = probe.prepare(1, u64::MAX, u64::MAX).unwrap();
+            let at = Cell::new(20);
+            let sample = measure(
+                || at.get(),
+                || {
+                    attempt.arm();
+                    if immediate {
+                        probe.reschedule_entry(1).unwrap()(true, u64::MAX, u64::MAX);
+                    }
+                    at.set(25);
+                },
+                || {
+                    exit_observation(
+                        u64::MAX,
+                        || 0,
+                        || attempt.matched(),
+                        || sent == 1 && handled == 1,
+                    )
+                },
+                || unreachable!(),
+                100,
+                || 1,
+                || {
+                    if late {
+                        at.set(70);
+                        probe.reschedule_entry(1).unwrap()(false, 0, u64::MAX);
+                    }
+                    attempt.received()
+                },
+            );
+            assert_eq!(sample, expected);
+        }
     }
 
     #[test]
@@ -359,7 +552,7 @@ mod tests {
         let result = measure(
             || time.get(),
             || time.set(5),
-            || exit_observation(&mut false, 7, || generation.get(), || false, || false),
+            || exit_observation(7, || generation.get(), || false, || false),
             || unreachable!(),
             1000,
             || 1,
@@ -372,21 +565,21 @@ mod tests {
         assert_eq!(result, Sample::RacedExit);
         assert!(!result.within_half_tick(100));
         assert_eq!(generation.get(), 9);
-        let classify =
-            |seen, timer: bool, ack| exit_observation(&mut false, 7, || seen, || !timer, || ack);
+        let classify = |seen, timer: bool, ack| {
+            exit_observation(7, || seen, || !timer, || ack).map(|check| check())
+        };
         assert_eq!(classify(7, false, false), None);
         assert_eq!(classify(8, false, false), Some(false));
         assert_eq!(classify(8, true, true), Some(false));
         assert_eq!(classify(9, false, true), Some(false));
         assert_eq!(classify(8, false, true), Some(true));
         assert_eq!(
-            exit_observation(&mut false, u64::MAX, || 0, || true, || true),
+            exit_observation(u64::MAX, || 0, || true, || true).map(|check| check()),
             Some(true)
         );
         generation.set(8);
         assert_eq!(
             exit_observation(
-                &mut false,
                 7,
                 || generation.get(),
                 || true,
@@ -394,9 +587,149 @@ mod tests {
                     generation.set(9);
                     true
                 }
-            ),
+            )
+            .map(|check| check()),
             Some(false)
         );
+    }
+
+    #[test]
+    fn wait_kick_probe_times_the_first_change_and_rechecks_after_validation() {
+        // A second exit during the ordered clock, sender accounting or
+        // acknowledgement invalidates the whole sample. None may be hidden
+        // by the first exit's short timestamp.
+        for change_at in ["never", "timestamp", "sender", "ack"] {
+            let probe = RescheduleProbe::new();
+            let attempt = probe.prepare(1, 7, 11).unwrap();
+            let time = Cell::new(100);
+            let generation = Cell::new(7);
+            let stamped = Cell::new(false);
+            let result = measure(
+                || {
+                    if time.get() > 100 {
+                        assert_eq!(time.get(), 105);
+                        stamped.set(true);
+                        if change_at == "timestamp" {
+                            generation.set(9);
+                        }
+                    }
+                    time.get()
+                },
+                || {
+                    attempt.arm();
+                    probe.reschedule_entry(1).unwrap()(true, 7, 11);
+                    generation.set(8);
+                    time.set(105);
+                },
+                || {
+                    exit_observation(
+                        7,
+                        || generation.get(),
+                        || {
+                            assert!(stamped.get());
+                            attempt.matched()
+                        },
+                        || {
+                            if change_at == "ack" {
+                                generation.set(9);
+                            }
+                            time.set(180);
+                            true
+                        },
+                    )
+                },
+                || unreachable!(),
+                100,
+                || {
+                    assert!(stamped.get());
+                    if change_at == "sender" {
+                        generation.set(9);
+                    }
+                    1
+                },
+                || attempt.received(),
+            );
+            let expected = if change_at == "never" {
+                Sample::Latency(5)
+            } else {
+                Sample::RacedExit
+            };
+            assert_eq!(result, expected, "{change_at}");
+        }
+    }
+
+    #[test]
+    fn wait_kick_probe_rejects_a_stale_or_late_receipt_during_the_timestamp() {
+        let probe = RescheduleProbe::new();
+        for late in [false, true] {
+            let old = probe.prepare(1, 7, 11).unwrap();
+            old.arm();
+            let delayed = Cell::new(Some(probe.reschedule_entry(1).unwrap()));
+            drop(old);
+            let attempt = probe.prepare(1, 7, 11).unwrap();
+            let at = Cell::new(100);
+            let sample = measure(
+                || {
+                    if at.get() > 100 {
+                        delayed.take().unwrap()(true, 7, 11);
+                        if late {
+                            // A reschedule during the next halt sees G+1,
+                            // even if the timer has not advanced.
+                            probe.reschedule_entry(1).unwrap()(true, 8, 11);
+                        }
+                    }
+                    at.get()
+                },
+                || {
+                    attempt.arm();
+                    at.set(105);
+                },
+                || exit_observation(7, || 8, || attempt.matched(), || true),
+                || unreachable!(),
+                100,
+                || 1,
+                || attempt.received(),
+            );
+            assert_eq!(
+                sample,
+                if late {
+                    Sample::RacedExit
+                } else {
+                    Sample::HandlerTimeout { latency: 5 }
+                }
+            );
+            assert!(!sample.within_half_tick(100));
+        }
+    }
+
+    #[test]
+    fn wait_kick_probe_bounds_halt_readiness_and_never_substitutes_a_receipt_for_exit() {
+        let limit = 10_000_000_000;
+        let missed = observe(
+            || armed_halt(|| 7, || false, || Some(11), |_| panic!("not halted")),
+            || unreachable!(),
+            || limit + 1,
+            0,
+            limit,
+        );
+        assert!(missed.is_none());
+        let probe = RescheduleProbe::new();
+        let attempt = probe.prepare(1, 7, 11).unwrap();
+        let sample = measure(
+            || 0,
+            || {
+                attempt.arm();
+                probe.reschedule_entry(1).unwrap()(true, 7, 11);
+            },
+            || exit_observation(7, || 7, || attempt.matched(), || true),
+            || limit + 1,
+            limit,
+            || 1,
+            || unreachable!(),
+        );
+        assert!(attempt.matched());
+        assert_eq!(sample, Sample::ExitTimeout);
+        assert!(!Sample::HaltTimeout.within_half_tick(100));
     }
 
     #[test]
@@ -407,7 +740,7 @@ mod tests {
             let sample = measure(
                 || now.get(),
                 || now.set(latency),
-                || Some(true),
+                || Some(|| true),
                 || unreachable!(),
                 10_000_000_000,
                 || 1,
@@ -425,7 +758,7 @@ mod tests {
             let sample = measure(
                 || clock.get(),
                 || clock.set(107),
-                || (immediate || clock.get() == 111).then_some(true),
+                || (immediate || clock.get() == 111).then_some(|| true),
                 || {
                     assert!(!immediate);
                     clock.set(111);
@@ -453,7 +786,7 @@ mod tests {
             measure(
                 || clock.get(),
                 || clock.set(if immediate { at } else { 41 }),
-                || (immediate || clock.get() == at).then_some(true),
+                || (immediate || clock.get() == at).then_some(|| true),
                 || {
                     clock.set(at);
                     41
@@ -470,7 +803,15 @@ mod tests {
             assert_eq!(attempt(1, immediate, 50, true), Sample::Latency(10));
             assert_eq!(attempt(1, immediate, 51, true), Sample::ExitTimeout);
         }
-        let stalled = measure(|| 40, || {}, || None, || 51, 10, || 1, || unreachable!());
+        let stalled = measure(
+            || 40,
+            || {},
+            || None::<fn() -> bool>,
+            || 51,
+            10,
+            || 1,
+            || unreachable!(),
+        );
         assert_eq!(stalled, Sample::ExitTimeout);
         let missed = attempt(1, false, 50, false);
         assert_eq!(missed, Sample::HandlerTimeout { latency: 10 });

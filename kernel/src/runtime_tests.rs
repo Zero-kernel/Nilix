@@ -2095,7 +2095,7 @@ impl WaitKickHaltedCpuTest {
     fn probe(this: usize, target: usize) -> Result<(), String> {
         use kernel_core::process::{cpu_interrupts, cpu_ipi_counters};
         use kernel_core::wait_kick::probe::{
-            armed_halt, exit_observation, idle_tick, measure, observe, Sample,
+            armed_halt, exit_observation, idle_tick, measure, observe, Sample, RESCHEDULE_PROBE,
         };
         use kernel_core::wait_kick::{flush_wake_kicks, kicks, note_ready_on};
         let kicks = kicks();
@@ -2122,17 +2122,20 @@ impl WaitKickHaltedCpuTest {
             // generation that surrounded both the arm and the counter reads.
             // As with calibration, a PAUSE here can yield an entire halt to
             // the VMM. Poll only up to the original readiness deadline.
-            let Some(((exits, (before, (sent, handled), interrupts)), _)) = observe(
+            let Some(((exits, (before, (sent, handled), attempt)), _)) = observe(
                 || {
                     armed_halt(
                         || kicks.halt_exits(target),
                         || kicks.is_halted(target),
                         || trace::watchdog::observed_idle_sequence(target),
-                        || {
+                        |generation| {
+                            // Reserve before the last idle and generation checks.
+                            // A raced snapshot drops its unarmed reservation.
+                            let timer = cpu_interrupts(target);
                             (
                                 kicks.flush_kicks_from(this),
                                 cpu_ipi_counters(target),
-                                cpu_interrupts(target),
+                                RESCHEDULE_PROBE.prepare(target, generation, timer),
                             )
                         },
                     )
@@ -2144,17 +2147,20 @@ impl WaitKickHaltedCpuTest {
             ) else {
                 break;
             };
-            let mut ipi_first = false;
+            let attempt =
+                attempt.ok_or_else(|| String::from("could not reserve the reschedule probe"))?;
             note_ready_on(target);
             *sample = measure(
                 Self::timestamp,
-                flush_wake_kicks,
+                || {
+                    attempt.arm();
+                    flush_wake_kicks();
+                },
                 || {
                     exit_observation(
-                        &mut ipi_first,
                         exits,
                         || kicks.halt_exits(target),
-                        || cpu_interrupts(target) == interrupts,
+                        || attempt.matched(),
                         || {
                             let (s, h) = cpu_ipi_counters(target);
                             s.wrapping_sub(sent) == 1 && h.wrapping_sub(handled) == 1
@@ -2165,8 +2171,10 @@ impl WaitKickHaltedCpuTest {
                 Self::WAIT_TSC,
                 || kicks.flush_kicks_from(this).wrapping_sub(before),
                 || {
-                    Self::wait_for_value(|| (cpu_ipi_counters(target).1 != handled).then_some(()))
-                        .is_some()
+                    Self::wait_for_value(|| {
+                        (attempt.received() && cpu_ipi_counters(target).1 != handled).then_some(())
+                    })
+                    .is_some()
                 },
             );
             if sample.within_half_tick(tick) {
