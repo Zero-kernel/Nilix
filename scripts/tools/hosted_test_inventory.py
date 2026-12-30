@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,9 @@ RETIREMENTS = Path('scripts/tools/hosted_test_retirements.json')
 BASELINE_STATUS = 'hosted-baseline-status.json'
 SUITE_INVENTORY_DIR = 'hosted-suites'
 PROFILES = ('debug', 'release')
+KERNEL_COVERAGE_SUITE = 'kernel-coverage'
+KERNEL_COVERAGE_ARGS = ('kernel', 'tests/test_coverage.rs')
+RUNTIME_TEST_MANIFEST = 'test_registry_validation.rs'
 
 
 class InventoryError(ValueError):
@@ -143,7 +147,116 @@ def parse_execution(output, selected, total):
     return passed
 
 
-def compile_suite(root, target, logs, profile, name, kind, args, *, inventory_only=False):
+def is_kernel_coverage_suite(name, kind, args):
+    if kind != 'run_standalone_rust_suite':
+        return False
+    if name == KERNEL_COVERAGE_SUITE:
+        if tuple(args) != KERNEL_COVERAGE_ARGS:
+            raise InventoryError(
+                f'{name}: expected standalone target {list(KERNEL_COVERAGE_ARGS)}, got {list(args)}')
+        return True
+    return tuple(args) == KERNEL_COVERAGE_ARGS
+
+
+def validate_runtime_tests(suite, value):
+    if not isinstance(value, list) or not value:
+        raise InventoryError(f'{suite}: invalid or empty runtime_tests inventory')
+    seen = set()
+    for name in value:
+        if (not isinstance(name, str) or not name or name != name.strip() or
+                any(ord(ch) < 32 or ord(ch) == 127 for ch in name)):
+            raise InventoryError(f'{suite}: invalid runtime test name: {name!r}')
+        if name in seen:
+            raise InventoryError(f'{suite}: duplicate runtime test name: {name!r}')
+        seen.add(name)
+    return sorted(seen)
+
+
+def parse_runtime_test_discovery(stdout, manifest_text):
+    """Parse NILIX_TEST_TOTAL and DISCOVERED_RUNTIME_TEST_NAMES from kernel/build.rs."""
+    totals = []
+    prefix = 'cargo:rustc-env=NILIX_TEST_TOTAL='
+    for line in stdout.splitlines():
+        if line.startswith(prefix):
+            raw = line[len(prefix):]
+            if not re.fullmatch(r'[1-9]\d*', raw):
+                raise InventoryError(f'invalid NILIX_TEST_TOTAL emitted by kernel/build.rs: {raw!r}')
+            totals.append(int(raw))
+    if len(totals) != 1:
+        raise InventoryError(f'expected exactly one NILIX_TEST_TOTAL from kernel/build.rs, got {totals}')
+    total = totals[0]
+
+    in_names = False
+    saw_names = False
+    closed_names = False
+    names = []
+    counts = []
+    for raw_line in manifest_text.splitlines():
+        line = raw_line.strip()
+        if in_names:
+            if line == '];':
+                in_names = False
+                closed_names = True
+                continue
+            if not line.endswith(','):
+                raise InventoryError(f'malformed runtime test manifest entry: {raw_line!r}')
+            try:
+                name = json.loads(line[:-1])
+            except json.JSONDecodeError as exc:
+                raise InventoryError(
+                    f'invalid runtime test string literal in manifest: {raw_line!r}') from exc
+            names.append(name)
+            continue
+        if line == 'pub const DISCOVERED_RUNTIME_TEST_NAMES: &[&str] = &[':
+            if saw_names:
+                raise InventoryError('duplicate DISCOVERED_RUNTIME_TEST_NAMES in manifest')
+            saw_names = True
+            in_names = True
+            continue
+        count_match = re.fullmatch(
+            r'pub const DISCOVERED_RUNTIME_TEST_COUNT:\s*usize\s*=\s*([1-9]\d*);', line)
+        if count_match:
+            counts.append(int(count_match.group(1)))
+
+    if not saw_names or not closed_names or in_names:
+        raise InventoryError('missing or unterminated DISCOVERED_RUNTIME_TEST_NAMES in manifest')
+    if len(counts) != 1:
+        raise InventoryError(f'expected one DISCOVERED_RUNTIME_TEST_COUNT in manifest, got {counts}')
+    validated = validate_runtime_tests(KERNEL_COVERAGE_SUITE, names)
+    if counts[0] != total or len(validated) != total:
+        raise InventoryError(
+            f'kernel/build.rs runtime test mismatch: NILIX_TEST_TOTAL={total}, '
+            f'DISCOVERED_RUNTIME_TEST_COUNT={counts[0]}, names={len(validated)}')
+    return total, validated
+
+
+def discover_runtime_tests(kernel_dir, build_dir, logs):
+    """Compile and run kernel/build.rs to dynamically discover RuntimeTest inventory."""
+    build_rs = kernel_dir / 'build.rs'
+    if not build_rs.is_file():
+        raise InventoryError(f'missing kernel build script: {build_rs}')
+    build_dir.mkdir(parents=True, exist_ok=True)
+    build_script = build_dir / 'build-script'
+    out_dir = build_dir / 'build-script-out'
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.pop('RUST_TEST_NOCAPTURE', None)
+    env.pop('NILIX_TEST_TOTAL', None)
+    command(['rustc', TOOLCHAIN, '--edition=2021', str(build_rs), '-o', str(build_script)],
+            kernel_dir, env, logs / f'{KERNEL_COVERAGE_SUITE}.build-script.build.log')
+    run_env = dict(env, CARGO_MANIFEST_DIR=str(kernel_dir), OUT_DIR=str(out_dir))
+    stdout = command([str(build_script)], kernel_dir, run_env,
+                     logs / f'{KERNEL_COVERAGE_SUITE}.build-script.run.log')
+    manifest = out_dir / RUNTIME_TEST_MANIFEST
+    if not manifest.is_file():
+        raise InventoryError(f'kernel/build.rs did not emit {RUNTIME_TEST_MANIFEST}')
+    return parse_runtime_test_discovery(stdout, manifest.read_text())
+
+
+def compile_suite(root, target, logs, profile, name, kind, args, *,
+                  inventory_only=False, runtime_test_total=None):
     # Base discovery never executes test bodies. Share its *private* Cargo
     # build directory across suites so common dependency artifacts are reused.
     # Cargo still resolves each suite's exact features/profile/target and we
@@ -163,9 +276,14 @@ def compile_suite(root, target, logs, profile, name, kind, args, *, inventory_on
         cwd = root / source_dir
         binary = target / name / name
         binary.parent.mkdir(parents=True, exist_ok=True)
-        # This is the independent RuntimeTest source-discovery oracle, not the
-        # number of libtest functions in this suite. Preserve its existing gate.
-        env['NILIX_TEST_TOTAL'] = '87'
+        env.pop('NILIX_TEST_TOTAL', None)
+        if is_kernel_coverage_suite(name, kind, args):
+            # Dynamically derive NILIX_TEST_TOTAL from kernel/build.rs so
+            # kernel/tests/test_coverage.rs cross-checks its own scanner against
+            # build-time RuntimeTest discovery without hardcoded counts.
+            if runtime_test_total is None:
+                runtime_test_total, _ = discover_runtime_tests(cwd, target / name, logs)
+            env['NILIX_TEST_TOTAL'] = str(runtime_test_total)
         command(['rustc', TOOLCHAIN, '--edition=2021', *(['-O'] if flags else []),
                  '--test', source_file, '-o', str(binary)], cwd, env, logs / f'{name}.build.log')
         return binary, cwd, env, [], []
@@ -195,8 +313,15 @@ def compile_suite(root, target, logs, profile, name, kind, args, *, inventory_on
 def collect_suite(root, target, logs, profile, name, kind, args, execute, state_dir=None):
     print(f'=== hosted sub-crate: {name} ({profile}; {"run" if execute else "inventory only"}) ===',
           flush=True)
+    runtime_tests = None
+    compile_kwargs = {'inventory_only': not execute}
+    if is_kernel_coverage_suite(name, kind, args):
+        runtime_total, runtime_tests = discover_runtime_tests(root / args[0], target / name, logs)
+        compile_kwargs['runtime_test_total'] = runtime_total
+        print(f'Discovered {runtime_total} kernel RuntimeTest implementations via {args[0]}/build.rs.',
+              flush=True)
     binary, cwd, env, filters, run_filters = compile_suite(
-        root, target, logs, profile, name, kind, args, inventory_only=not execute)
+        root, target, logs, profile, name, kind, args, **compile_kwargs)
     total = parse_list(command([str(binary), '--list'], cwd, env, logs / f'{name}.all.log'))
     selected = parse_list(command([str(binary), '--list', *filters], cwd, env,
                                   logs / f'{name}.selected.log'))
@@ -204,6 +329,8 @@ def collect_suite(root, target, logs, profile, name, kind, args, execute, state_
     if selected != expected:
         raise InventoryError(f'{name}: harness selection differs from declared filters')
     record = {'all': sorted(total), 'selected': sorted(selected)}
+    if runtime_tests is not None:
+        record['runtime_tests'] = runtime_tests
     suite_dir = (logs / SUITE_INVENTORY_DIR) if state_dir is None else state_dir
     suite_dir.mkdir(parents=True, exist_ok=True)
     state_record = {**record, 'kind': kind, 'args': list(args)}
@@ -262,7 +389,14 @@ def read_current_inventory(logs, specs, state_dir=None):
             raise InventoryError(f'{name}: no complete passing execution inventory')
         if rows[name] != (len(selected), len(all_names) - len(selected)):
             raise InventoryError(f'{name}: hosted summary differs from execution inventory')
-        current[name] = {'all': all_names, 'selected': selected, 'passed': value['passed']}
+        entry = {'all': all_names, 'selected': selected, 'passed': value['passed']}
+        if is_kernel_coverage_suite(name, declared_kind, declared_args):
+            if 'runtime_tests' not in value:
+                raise InventoryError(f'{name}: missing runtime_tests inventory')
+            entry['runtime_tests'] = validate_runtime_tests(name, value['runtime_tests'])
+        elif 'runtime_tests' in value:
+            raise InventoryError(f'{name}: unexpected runtime_tests inventory')
+        current[name] = entry
     return current
 
 
@@ -316,6 +450,11 @@ def compare(base, current, retirements, profile=None):
         missing.update(f'{suite}::{name}' for name in
                        (set(old['all']) - set(new['all'])) |
                        (set(old['selected']) - set(new['selected'])))
+        if 'runtime_tests' in old:
+            old_runtime = set(validate_runtime_tests(suite, old['runtime_tests']))
+            new_runtime = (set(validate_runtime_tests(suite, new['runtime_tests']))
+                           if 'runtime_tests' in new else set())
+            missing.update(f'{suite}::runtime::{name}' for name in old_runtime - new_runtime)
     if missing - scoped.keys():
         raise InventoryError('hosted test inventory regressed:\n  ' +
                              '\n  '.join(sorted(missing - scoped.keys())))
