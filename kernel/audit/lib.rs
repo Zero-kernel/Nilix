@@ -2160,6 +2160,7 @@ impl AuditRing {
             buffered_events: self.len as u64,
             dropped_events: self.dropped_total,
             suppressed_syscalls: SUPPRESSED_SYSCALLS.load(Ordering::Relaxed),
+            suppressed_seccomp: SUPPRESSED_SECCOMP.load(Ordering::Relaxed),
             capacity: self.buf.len() as u64,
             tail_hash: self.prev_hash,
         }
@@ -2195,6 +2196,9 @@ pub struct AuditStats {
     /// Cumulative routine syscall throttles and coalesced repeats since boot.
     /// These have no acceptance sequence and never enter the signed loss count.
     pub suppressed_syscalls: u64,
+    /// Cumulative rate-limited or coalesced non-fatal seccomp audit records since boot.
+    /// Fatal `Kill` verdicts are never rate-limited or suppressed.
+    pub suppressed_seccomp: u64,
     /// Buffer capacity
     pub capacity: u64,
     /// Current tail hash (SHA-256)
@@ -4618,6 +4622,15 @@ impl AlignedUidShard {
 static SYSCALL_BUCKETS: [AlignedUidShard; UID_SHARDS] =
     [const { AlignedUidShard(Mutex::new([None; UID_WAYS])) }; UID_SHARDS];
 static SUPPRESSED_SYSCALLS: AtomicU64 = AtomicU64::new(0);
+static SECCOMP_BUCKETS: [AlignedUidShard; UID_SHARDS] =
+    [const { AlignedUidShard(Mutex::new([None; UID_WAYS])) }; UID_SHARDS];
+static SUPPRESSED_SECCOMP: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative count of rate-limited or coalesced non-fatal seccomp audit events.
+#[inline]
+pub fn suppressed_seccomp_count() -> u64 {
+    SUPPRESSED_SECCOMP.load(Ordering::Relaxed)
+}
 
 fn admit_in_shard(shard: &mut UidShard, event: PendingAuditEvent) -> bool {
     let now = event.timestamp;
@@ -4725,6 +4738,48 @@ fn admit_syscall_and_resolve_ts(
     } else {
         // Timer callback unset or returned 0 during early boot: stamp record
         // with monotonic TSC fallback without feeding cycles into refill math.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    };
+    Some(resolved_ts)
+}
+
+/// Apply the per-UID seccomp audit budget once before staging for non-fatal
+/// seccomp verdicts (`Errno`, `Trap`, `Trace`, `UserNotif`, `Log`).
+///
+/// Fatal `AuditSeccompAction::Kill` events bypass this gate completely.
+fn admit_seccomp_and_resolve_ts(
+    subject: AuditSubject,
+    object: AuditObject,
+    args: &[u64],
+    outcome: AuditOutcome,
+    errno: i32,
+    timestamp: u64,
+) -> Option<u64> {
+    let now_ms = if timestamp == 0 {
+        AUDIT_TIMESTAMP_CB.get().map_or(0, |cb| cb())
+    } else {
+        timestamp
+    };
+    let event = PendingAuditEvent::from_parts(
+        now_ms,
+        AuditKind::Security,
+        outcome,
+        subject,
+        object,
+        args,
+        errno,
+    );
+    let shard = &SECCOMP_BUCKETS[subject.uid as usize % UID_SHARDS];
+    let admitted = without_interrupts_if_bare_metal(|| admit_in_shard(&mut shard.lock(), event));
+    if !admitted {
+        let _ = SUPPRESSED_SECCOMP.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_add(1))
+        });
+        return None;
+    }
+    let resolved_ts = if now_ms != 0 {
+        now_ms
+    } else {
         unsafe { core::arch::x86_64::_rdtsc() }
     };
     Some(resolved_ts)
@@ -4953,8 +5008,17 @@ pub fn emit(
         return Err(AuditError::Uninitialized);
     }
 
+    let is_non_fatal_seccomp = kind == AuditKind::Security
+        && args.first().copied() == Some(AuditSecurityClass::Seccomp as u64)
+        && args.get(3).copied() != Some(AuditSeccompAction::Kill as u64);
+
     let resolved_ts = if kind == AuditKind::Syscall {
         match admit_syscall_and_resolve_ts(subject, object, args, outcome, errno, timestamp) {
+            Some(ts) => ts,
+            None => return Ok(()),
+        }
+    } else if is_non_fatal_seccomp {
+        match admit_seccomp_and_resolve_ts(subject, object, args, outcome, errno, timestamp) {
             Some(ts) => ts,
             None => return Ok(()),
         }
@@ -4965,18 +5029,20 @@ pub fn emit(
         timestamp
     };
 
-    // Fast path: stage syscall successes and errors, plus successful
-    // capability allocations/revocations (e.g. open/close FD lifecycle) into
-    // the current CPU's cache-line-isolated circular buffer (zero global
-    // AUDIT_RING lock contention, zero CR0.TS/XMM churn on 63/64 events) while
-    // stamping a global `SeqCst` acceptance sequence so cross-CPU drains
-    // preserve exact happens-before ordering in the HMAC chain.
-    // Denied syscalls, security errors, delegations and LSM/seccomp/cgroup/control
-    // events bypass staging and flush immediately, and every ring reader
-    // (`snapshot`/`export`/`verify`/`stats`/`tail_hash`) drains first.
+    // Fast path: stage syscall successes and errors, non-fatal seccomp verdicts
+    // (already per-UID rate-limited above), and successful capability
+    // allocations/revocations (e.g. open/close FD lifecycle) into the current
+    // CPU's cache-line-isolated circular buffer (zero global AUDIT_RING lock
+    // contention, zero CR0.TS/XMM churn on 63/64 events) while stamping a global
+    // `SeqCst` acceptance sequence so cross-CPU drains preserve exact
+    // happens-before ordering in the HMAC chain.
+    // Denied syscalls, fatal seccomp kills, security errors, delegations and
+    // LSM/cgroup/control events bypass staging and flush immediately, and every
+    // ring reader (`snapshot`/`export`/`verify`/`stats`/`tail_hash`) drains first.
     let cpu = current_audit_cpu();
     let stageable = (kind == AuditKind::Syscall
         && matches!(outcome, AuditOutcome::Success | AuditOutcome::Error))
+        || is_non_fatal_seccomp
         || (kind == AuditKind::Security
             && outcome == AuditOutcome::Success
             && matches!(object, AuditObject::Capability { .. })

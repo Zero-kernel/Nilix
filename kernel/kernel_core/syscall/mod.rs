@@ -6342,26 +6342,48 @@ fn syscall_dispatcher_full(
         seccomp::SeccompAction::Trap(trap_data) => {
             increment_counter(TraceCounter::SyscallDenied, 1);
 
-            let (audit_uid, audit_gid, audit_user_ns_id) = entry_audit_ids.unwrap_or_else(|| {
-                crate::process::audit_ids_for_pid(pid).unwrap_or((
-                    AuditSubject::UNKNOWN_ID,
-                    AuditSubject::UNKNOWN_ID,
-                    AuditSubject::ROOT_USER_NS_ID,
-                ))
-            });
-            seccomp::notify_violation_in_user_ns(
-                pid as u32,
-                audit_uid,
-                audit_gid,
-                audit_user_ns_id,
-                syscall_num,
-                &verdict,
-                crate::time::get_ticks(),
-            );
+            if verdict.should_log {
+                let (audit_uid, audit_gid, audit_user_ns_id) =
+                    entry_audit_ids.unwrap_or_else(|| {
+                        crate::process::audit_ids_for_pid(pid).unwrap_or((
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::ROOT_USER_NS_ID,
+                        ))
+                    });
+                seccomp::notify_violation_in_user_ns(
+                    pid as u32,
+                    audit_uid,
+                    audit_gid,
+                    audit_user_ns_id,
+                    syscall_num,
+                    &verdict,
+                    crate::time::get_ticks(),
+                );
+            }
 
             return signal::deliver_seccomp_trap_signal(pid, entry_proc, trap_data, syscall_num);
         }
         seccomp::SeccompAction::UserNotif => {
+            if verdict.should_log {
+                let (audit_uid, audit_gid, audit_user_ns_id) =
+                    entry_audit_ids.unwrap_or_else(|| {
+                        crate::process::audit_ids_for_pid(pid).unwrap_or((
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::ROOT_USER_NS_ID,
+                        ))
+                    });
+                seccomp::notify_violation_in_user_ns(
+                    pid as u32,
+                    audit_uid,
+                    audit_gid,
+                    audit_user_ns_id,
+                    syscall_num,
+                    &verdict,
+                    crate::time::get_ticks(),
+                );
+            }
             // Drop cached ProcessArc before blocking on supervisor notification.
             drop(entry_proc.take());
             match crate::seccomp_notif::handle_seccomp_user_notif(
@@ -6404,22 +6426,25 @@ fn syscall_dispatcher_full(
             // Without a `PTRACE_O_TRACESECCOMP` tracer, Linux fails SECCOMP_RET_TRACE
             // with -ENOSYS (-38).
             increment_counter(TraceCounter::SyscallDenied, 1);
-            let (audit_uid, audit_gid, audit_user_ns_id) = entry_audit_ids.unwrap_or_else(|| {
-                crate::process::audit_ids_for_pid(pid).unwrap_or((
-                    AuditSubject::UNKNOWN_ID,
-                    AuditSubject::UNKNOWN_ID,
-                    AuditSubject::ROOT_USER_NS_ID,
-                ))
-            });
-            seccomp::notify_violation_in_user_ns(
-                pid as u32,
-                audit_uid,
-                audit_gid,
-                audit_user_ns_id,
-                syscall_num,
-                &verdict,
-                crate::time::get_ticks(),
-            );
+            if verdict.should_log {
+                let (audit_uid, audit_gid, audit_user_ns_id) =
+                    entry_audit_ids.unwrap_or_else(|| {
+                        crate::process::audit_ids_for_pid(pid).unwrap_or((
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::ROOT_USER_NS_ID,
+                        ))
+                    });
+                seccomp::notify_violation_in_user_ns(
+                    pid as u32,
+                    audit_uid,
+                    audit_gid,
+                    audit_user_ns_id,
+                    syscall_num,
+                    &verdict,
+                    crate::time::get_ticks(),
+                );
+            }
             return finish_syscall_tail_raw(
                 SyscallError::ENOSYS.as_i64(),
                 false,
@@ -6431,23 +6456,26 @@ fn syscall_dispatcher_full(
         }
         seccomp::SeccompAction::Errno(e) => {
             increment_counter(TraceCounter::SyscallDenied, 1);
-            // Return the error code - audit the violation
-            let (audit_uid, audit_gid, audit_user_ns_id) = entry_audit_ids.unwrap_or_else(|| {
-                crate::process::audit_ids_for_pid(pid).unwrap_or((
-                    AuditSubject::UNKNOWN_ID,
-                    AuditSubject::UNKNOWN_ID,
-                    AuditSubject::ROOT_USER_NS_ID,
-                ))
-            });
-            seccomp::notify_violation_in_user_ns(
-                pid as u32,
-                audit_uid,
-                audit_gid,
-                audit_user_ns_id,
-                syscall_num,
-                &verdict,
-                crate::time::get_ticks(),
-            );
+            // Return the error code - audit only if winning filter requested logging
+            if verdict.should_log {
+                let (audit_uid, audit_gid, audit_user_ns_id) =
+                    entry_audit_ids.unwrap_or_else(|| {
+                        crate::process::audit_ids_for_pid(pid).unwrap_or((
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::ROOT_USER_NS_ID,
+                        ))
+                    });
+                seccomp::notify_violation_in_user_ns(
+                    pid as u32,
+                    audit_uid,
+                    audit_gid,
+                    audit_user_ns_id,
+                    syscall_num,
+                    &verdict,
+                    crate::time::get_ticks(),
+                );
+            }
             let ret = -(e as i64);
             return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
         }

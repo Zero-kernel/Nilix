@@ -26,6 +26,7 @@ fn with_test_ring(run: impl FnOnce(u64)) {
         initialized: bool,
         enabled: bool,
         shard: UidShard,
+        seccomp_shard: UidShard,
         mode: u8,
     }
     impl Drop for Restore {
@@ -38,6 +39,7 @@ fn with_test_ring(run: impl FnOnce(u64)) {
             *SNAPSHOT_AUTHORIZER.lock() = self.authorizer;
             *AUDIT_RING.lock() = self.ring.take();
             *SYSCALL_BUCKETS[ACTOR.uid as usize % UID_SHARDS].lock() = self.shard;
+            *SECCOMP_BUCKETS[ACTOR.uid as usize % UID_SHARDS].lock() = self.seccomp_shard;
         }
     }
     let mut ring = AuditRing::with_capacity(64).unwrap();
@@ -51,6 +53,10 @@ fn with_test_ring(run: impl FnOnce(u64)) {
         initialized: AUDIT_INITIALIZED.swap(true, Ordering::SeqCst),
         shard: core::mem::replace(
             &mut *SYSCALL_BUCKETS[ACTOR.uid as usize % UID_SHARDS].lock(),
+            [None; UID_WAYS],
+        ),
+        seccomp_shard: core::mem::replace(
+            &mut *SECCOMP_BUCKETS[ACTOR.uid as usize % UID_SHARDS].lock(),
             [None; UID_WAYS],
         ),
     };
@@ -781,5 +787,64 @@ fn audit_syscall_macro_prepends_syscall_number_for_classification() {
         assert!(batch.events[0].is_routine());
         assert_eq!(stats().unwrap().suppressed_syscalls - baseline, 1);
         assert!(verify_chain_hmac(&batch.events, &KEY));
+    });
+}
+
+#[test]
+fn seccomp_non_fatal_is_staged_and_rate_limited_per_uid_while_kill_commits_directly() {
+    with_test_ring(|_| {
+        let base_suppressed = stats().unwrap().suppressed_seccomp;
+        let victim = AuditSubject::new(99, ACTOR.uid + 1, ACTOR.uid + 1, None);
+        let prev_victim_shard = core::mem::replace(
+            &mut *SECCOMP_BUCKETS[victim.uid as usize % UID_SHARDS].lock(),
+            [None; UID_WAYS],
+        );
+
+        // 1. 10,000 identical ERRNO seccomp alerts from ACTOR at t=100 must coalesce/throttle
+        //    to 1 staged record, keeping the global ring untouched until drain/export.
+        for _ in 0..10_000 {
+            emit_seccomp_violation(ACTOR, 39, 77, AuditSeccompAction::Errno, 1, 100).unwrap();
+        }
+        assert_ne!(
+            PENDING_CPU_MASK.load(Ordering::Acquire),
+            0,
+            "non-fatal seccomp event must stage per-CPU instead of hitting AUDIT_RING directly"
+        );
+        assert_eq!(stats().unwrap().suppressed_seccomp - base_suppressed, 9_999);
+
+        // 2. Distinct syscalls from the same UID at the same timestamp are still capped by
+        //    the UID token bucket (UID_BURST = 32, 1 already spent -> 31 more admitted).
+        for nr in 100u64..200 {
+            emit_seccomp_violation(ACTOR, nr, 77, AuditSeccompAction::Log, 0, 100).unwrap();
+        }
+        assert_eq!(
+            stats().unwrap().suppressed_seccomp - base_suppressed,
+            9_999 + (100 - (UID_BURST - 1))
+        );
+
+        // 3. Another UID's non-fatal seccomp event is not starved by ACTOR's flood.
+        emit_seccomp_violation(victim, 39, 88, AuditSeccompAction::Errno, 1, 100).unwrap();
+
+        // 4. Fatal Kill verdicts bypass both rate-limiting and per-CPU staging.
+        let sup_before_kills = stats().unwrap().suppressed_seccomp;
+        for _ in 0..5 {
+            emit_seccomp_violation(ACTOR, 59, 99, AuditSeccompAction::Kill, 9, 100).unwrap();
+        }
+        assert_eq!(
+            PENDING_CPU_MASK.load(Ordering::Acquire),
+            0,
+            "Kill commits directly and drains pending staged events"
+        );
+        assert_eq!(stats().unwrap().suppressed_seccomp, sup_before_kills);
+
+        let batch = export(0, 64).unwrap();
+        assert_eq!(
+            batch.events.len(),
+            (UID_BURST as usize) + 1 + 5,
+            "expected UID_BURST (ACTOR) + 1 (victim) + 5 (Kill) records"
+        );
+        assert!(verify_chain_hmac(&batch.events, &KEY));
+
+        *SECCOMP_BUCKETS[victim.uid as usize % UID_SHARDS].lock() = prev_victim_shard;
     });
 }
