@@ -1191,30 +1191,90 @@ class EvidenceControls(unittest.TestCase):
                         self.assertNotIn("stale", final_pre)
                         self.assertEqual(runner._DEFER_DEPTH, 0)
 
-                # Repeated SIGTERM (first during proof execution, second right as
-                # `_publish_under_lock` enters deferral) must STILL overwrite any stale
-                # `passed` report under lock rather than returning with 0 writes.
-                pub_out.write_text('{"status": "passed", "stale": true}\n')
-                rep_events = []
-                rep_state = {"second_sent": False}
+                # Repeated SIGTERM (first during proof execution, second both at entry to
+                # `_publish_under_lock` AND at entry to `_defer_cancellation` inside it)
+                # must STILL overwrite any stale `passed` report under lock rather than
+                # returning with 0 writes.
+                for second_point in ("publish_entry", "defer_entry"):
+                    with self.subTest(repeated_sigterm=second_point):
+                        pub_out.write_text('{"status": "passed", "stale": true}\n')
+                        rep_events = []
+                        rep_state = {"in_pub": False, "second_sent": False}
 
-                def prove_sigterm(_contract, _args, meta_out=None):
-                    signal.raise_signal(signal.SIGTERM)
-                    return True, {}
+                        def prove_sigterm(_contract, _args, meta_out=None):
+                            signal.raise_signal(signal.SIGTERM)
+                            return True, {}
 
-                def rep_write(path, payload):
-                    rep_events.append((payload["status"], lock_held["value"]))
+                        def rep_write(path, payload):
+                            rep_events.append((payload["status"], lock_held["value"]))
+                            orig_write_atomic(path, payload)
+
+                        def rep_trace(frame, event, _arg):
+                            if event == "call" and frame.f_code.co_name == "_publish_under_lock":
+                                rep_state["in_pub"] = True
+                                if second_point == "publish_entry" and not rep_state["second_sent"]:
+                                    rep_state["second_sent"] = True
+                                    signal.raise_signal(signal.SIGTERM)
+                            elif (
+                                second_point == "defer_entry"
+                                and rep_state["in_pub"]
+                                and not rep_state["second_sent"]
+                                and event == "call"
+                                and frame.f_code.co_name == "_defer_cancellation"
+                            ):
+                                rep_state["second_sent"] = True
+                                signal.raise_signal(signal.SIGTERM)
+                            return rep_trace
+
+                        with patch.object(runner, "_publication_lock", tracked_pub_lock), patch.object(
+                            runner, "_target_lock"
+                        ), patch.object(
+                            runner,
+                            "_load_locked_contract",
+                            return_value=(contract_pub, {"a": "1", runner_key: runner_sha}),
+                        ), patch.object(
+                            runner,
+                            "compute_evidence_sha256",
+                            return_value={"a": "1", runner_key: runner_sha},
+                        ), patch.object(runner, "check_cargo_lock"), patch.object(
+                            runner, "_run_command_with_process_group", return_value=good_ver_pub
+                        ), patch.object(
+                            runner, "prove", side_effect=prove_sigterm
+                        ), patch.object(
+                            runner, "_write_json_atomic", side_effect=rep_write
+                        ), _with_trace(rep_trace):
+                            rc_rep = runner.main(
+                                ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                            )
+                        self.assertTrue(rep_state["second_sent"])
+                        self.assertEqual(rc_rep, 128 + int(signal.SIGTERM))
+                        self.assertEqual(rep_events, [("failed", True)])
+                        final_rep = json.loads(pub_out.read_text())
+                        self.assertEqual(final_rep["status"], "failed")
+                        self.assertNotIn("stale", final_rep)
+                        self.assertEqual(runner._DEFER_DEPTH, 0)
+
+                # SIGTERM injected immediately after `_publish_report()` returns inside
+                # `_publish_under_lock()` (when `_defer_cancellation` is still active and
+                # right after exiting it) must keep exit code, console, and JSON consistent.
+                post_write_events = []
+                post_write_state = {"fired": False}
+                post_write_stdout = io.StringIO()
+
+                def post_write_fn(path, payload):
+                    post_write_events.append((payload["status"], lock_held["value"]))
                     orig_write_atomic(path, payload)
 
-                def rep_trace(frame, event, _arg):
+                def post_write_trace(frame, event, _arg):
                     if (
-                        not rep_state["second_sent"]
-                        and event == "call"
+                        not post_write_state["fired"]
+                        and len(post_write_events) == 1
+                        and event == "line"
                         and frame.f_code.co_name == "_publish_under_lock"
                     ):
-                        rep_state["second_sent"] = True
+                        post_write_state["fired"] = True
                         signal.raise_signal(signal.SIGTERM)
-                    return rep_trace
+                    return post_write_trace
 
                 with patch.object(runner, "_publication_lock", tracked_pub_lock), patch.object(
                     runner, "_target_lock"
@@ -1229,19 +1289,18 @@ class EvidenceControls(unittest.TestCase):
                 ), patch.object(runner, "check_cargo_lock"), patch.object(
                     runner, "_run_command_with_process_group", return_value=good_ver_pub
                 ), patch.object(
-                    runner, "prove", side_effect=prove_sigterm
+                    runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
                 ), patch.object(
-                    runner, "_write_json_atomic", side_effect=rep_write
-                ), _with_trace(rep_trace):
-                    rc_rep = runner.main(
+                    runner, "_write_json_atomic", side_effect=post_write_fn
+                ), redirect_stdout(post_write_stdout), _with_trace(post_write_trace):
+                    rc_pw = runner.main(
                         ["--target-dir", str(pub_target), "--output", str(pub_out)]
                     )
-                self.assertTrue(rep_state["second_sent"])
-                self.assertEqual(rc_rep, 128 + int(signal.SIGTERM))
-                self.assertEqual(rep_events, [("failed", True)])
-                final_rep = json.loads(pub_out.read_text())
-                self.assertEqual(final_rep["status"], "failed")
-                self.assertNotIn("stale", final_rep)
+                self.assertTrue(post_write_state["fired"])
+                self.assertEqual(rc_pw, 128 + int(signal.SIGTERM))
+                self.assertIn("FAILED:", post_write_stdout.getvalue())
+                self.assertEqual(post_write_events, [("passed", True), ("failed", True)])
+                self.assertEqual(json.loads(pub_out.read_text())["status"], "failed")
                 self.assertEqual(runner._DEFER_DEPTH, 0)
 
                 # Close failure AFTER unlock must NOT trigger an unlocked report rewrite (MINOR 2).

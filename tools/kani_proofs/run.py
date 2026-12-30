@@ -3019,10 +3019,9 @@ def main(argv=None):
                 with _defer_cancellation(raise_on_exit=False):
                     _publish_report()
                     published_under_lock = True
-                # Enter post-commit deferral BEFORE leaving the lock-protected commit
-                # section, then perform one final cancellation check while still owning
-                # _publication_lock so there is zero gap between commit and unlock/exit.
-                _enter_post_commit_deferral()
+                    # Enter post-commit deferral INSIDE _defer_cancellation so there is
+                    # zero unprotected interval between publishing and final commit/unlock.
+                    _enter_post_commit_deferral()
                 if (
                     threading.current_thread() is threading.main_thread()
                     and _CANCEL_SIGNAL is not None
@@ -3048,6 +3047,7 @@ def main(argv=None):
                 _terminate_active_subprocesses(signum=signum)
                 if interrupted_exit is None:
                     _record_interruption(signum, f"{type(pub_err).__name__}: {pub_err}")
+                    published_under_lock = False
                 _enter_post_commit_deferral()
                 if not published_under_lock:
                     continue
