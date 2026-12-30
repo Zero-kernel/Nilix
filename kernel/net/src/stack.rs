@@ -5489,12 +5489,7 @@ pub fn root_del_v4_route_scoped(
     gateway: Option<Ipv4Addr>,
     ifindex: Option<u32>,
 ) -> Result<(), RouteError> {
-    let mut rt = net_state().routes.lock();
-    let res = rt.del_v4_scoped(dst, prefix_len, gateway, ifindex);
-    if res.is_ok() {
-        ROOT_FIB_RCU.publish(&rt);
-    }
-    res
+    root_del_v4_route_filtered(dst, prefix_len, gateway, ifindex, None, false)
 }
 
 /// Delete an IPv4 route from the root routing table while excluding hidden
@@ -5505,8 +5500,20 @@ pub fn root_del_v4_route_scoped_excluding_eth0(
     gateway: Option<Ipv4Addr>,
     ifindex: Option<u32>,
 ) -> Result<(), RouteError> {
+    root_del_v4_route_filtered(dst, prefix_len, gateway, ifindex, None, true)
+}
+
+/// Apply all IPv4 deletion filters under the root route lock before publishing the FIB.
+pub fn root_del_v4_route_filtered(
+    dst: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv4Addr>,
+    ifindex: Option<u32>,
+    metric: Option<u32>,
+    exclude_eth0: bool,
+) -> Result<(), RouteError> {
     let mut rt = net_state().routes.lock();
-    let res = rt.del_v4_scoped_excluding_eth0(dst, prefix_len, gateway, ifindex);
+    let res = rt.del_v4_filtered(dst, prefix_len, gateway, ifindex, metric, exclude_eth0);
     if res.is_ok() {
         ROOT_FIB_RCU.publish(&rt);
     }
