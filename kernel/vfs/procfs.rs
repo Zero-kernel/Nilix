@@ -13600,9 +13600,16 @@ mod thread_listing_tests {
 
         let fs = ProcFs::try_new().unwrap();
         let root = fs.root_inode();
-        let dir = fs.lookup(&root, &pid.to_string()).unwrap();
+        let mut id_buf = [0; 12];
+        let pid = u32::try_from(pid).unwrap();
+        let tid = u32::try_from(tid).unwrap();
+        let dir = fs
+            .lookup(&root, format_u32_decimal(pid, &mut id_buf))
+            .unwrap();
         let tasks = fs.lookup(&dir, "task").unwrap();
-        let thread = fs.lookup(&tasks, &tid.to_string()).unwrap();
+        let thread = fs
+            .lookup(&tasks, format_u32_decimal(tid, &mut id_buf))
+            .unwrap();
         let file = fs.lookup(&thread, "status").unwrap();
         let leader_text = read_all(&fs.lookup(&dir, "status").unwrap());
         assert!(
@@ -13611,7 +13618,9 @@ mod thread_listing_tests {
             ),
             "{leader_text}"
         );
-        let direct = fs.lookup(&root, &tid.to_string()).unwrap();
+        let direct = fs
+            .lookup(&root, format_u32_decimal(tid, &mut id_buf))
+            .unwrap();
         let text = read_all(&file);
         assert_eq!(text, read_all(&fs.lookup(&direct, "status").unwrap()));
         assert!(
