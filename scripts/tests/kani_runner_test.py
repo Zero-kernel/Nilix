@@ -782,6 +782,154 @@ class EvidenceControls(unittest.TestCase):
                     "mutation worker survived SIGINT cancellation",
                 )
 
+                # Deterministic startup-cancellation regression: SIGTERM delivered
+                # immediately after Popen() returns (before registration) must still
+                # terminate and reap the child without leaking it into _ACTIVE_PROCS.
+                startup_marker = Path(tmp) / "startup_survived.marker"
+                launched = []
+                fired = {"done": False}
+                target_code = runner._run_command_with_process_group.__code__
+
+                def startup_trace(frame, event, _arg):
+                    if (
+                        event == "line"
+                        and frame.f_code is target_code
+                        and not fired["done"]
+                        and frame.f_locals.get("proc") is not None
+                    ):
+                        launched.append(frame.f_locals["proc"])
+                        fired["done"] = True
+                        signal.raise_signal(signal.SIGTERM)
+                    return startup_trace
+
+                with runner._install_signal_handlers():
+                    sys.settrace(startup_trace)
+                    try:
+                        with self.assertRaises(runner.RunnerInterruptedError):
+                            runner._run_command_with_process_group(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    (
+                                        "import pathlib, time; time.sleep(0.6); "
+                                        f"pathlib.Path({str(startup_marker)!r}).write_text('alive\\n')"
+                                    ),
+                                ],
+                                cwd=runner.HERE,
+                                env=runner._subprocess_env(),
+                                timeout=5,
+                                merge_stderr=True,
+                            )
+                    finally:
+                        sys.settrace(None)
+                self.assertEqual(len(launched), 1)
+                self.assertIsNotNone(launched[0].poll())
+                self.assertEqual(len(runner._ACTIVE_PROCS), 0)
+                time.sleep(0.8)
+                self.assertFalse(
+                    startup_marker.exists(),
+                    "subprocess spawned before registration survived startup SIGTERM",
+                )
+
+                # Nested cancellation signal regression: SIGINT delivered inside the
+                # SIGTERM handler must never deadlock (signal handlers take no locks).
+                nested_fired = {"done": False}
+
+                def nested_trace(frame, event, _arg):
+                    if (
+                        event == "line"
+                        and frame.f_code.co_name == "_on_sigterm"
+                        and not nested_fired["done"]
+                    ):
+                        nested_fired["done"] = True
+                        signal.raise_signal(signal.SIGINT)
+                    return nested_trace
+
+                with runner._install_signal_handlers():
+                    sys.settrace(nested_trace)
+                    try:
+                        with self.assertRaises((KeyboardInterrupt, runner.RunnerInterruptedError)):
+                            signal.raise_signal(signal.SIGTERM)
+                    finally:
+                        sys.settrace(None)
+                self.assertTrue(nested_fired["done"])
+
+                # Interrupted report publication regression: SIGINT during a locked
+                # write must keep all report writes inside _publication_lock, and
+                # SIGINT while waiting for _publication_lock must never write unlocked.
+                pub_events = []
+                lock_held = {"value": False}
+                orig_write_atomic = runner._write_json_atomic
+                contract_pub = runner.load_json_strict((runner.HERE / "rules.json").read_text())
+                runner_file = Path(runner.__file__).resolve()
+                runner_key = runner_file.relative_to(runner.REPO_ROOT).as_posix()
+                runner_sha = hashlib.sha256(runner_file.read_bytes()).hexdigest()
+                good_ver_pub = subprocess.CompletedProcess(
+                    ["cargo", "kani", "--version"],
+                    0,
+                    "Kani Rust Verifier 0.68.0 (cargo plugin)\n",
+                    "",
+                )
+                pub_target = Path(tmp) / "pub_int_target"
+                pub_out = Path(tmp) / "pub_int_report.json"
+
+                @contextmanager
+                def tracked_pub_lock(_td, *, on_release_error=None):
+                    lock_held["value"] = True
+                    try:
+                        yield io.StringIO()
+                    finally:
+                        lock_held["value"] = False
+
+                def interrupting_write(path, payload):
+                    pub_events.append((payload["status"], lock_held["value"]))
+                    if payload["status"] == "passed":
+                        signal.raise_signal(signal.SIGINT)
+                    orig_write_atomic(path, payload)
+
+                with patch.object(runner, "_publication_lock", tracked_pub_lock), patch.object(
+                    runner, "_target_lock"
+                ), patch.object(
+                    runner,
+                    "_load_locked_contract",
+                    return_value=(contract_pub, {"a": "1", runner_key: runner_sha}),
+                ), patch.object(
+                    runner,
+                    "compute_evidence_sha256",
+                    return_value={"a": "1", runner_key: runner_sha},
+                ), patch.object(runner, "check_cargo_lock"), patch.object(
+                    runner, "_run_command_with_process_group", return_value=good_ver_pub
+                ), patch.object(
+                    runner, "prove", return_value=(True, {"cap::rule": ("proven", 0.1)})
+                ), patch.object(
+                    runner, "_write_json_atomic", side_effect=interrupting_write
+                ):
+                    rc_pub_int = runner.main(
+                        ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                    )
+                self.assertEqual(rc_pub_int, 128 + int(signal.SIGINT))
+                self.assertEqual(pub_events, [("passed", True), ("failed", True)])
+                self.assertEqual(json.loads(pub_out.read_text())["status"], "failed")
+
+                # Interruption while waiting to acquire _publication_lock must NOT write unlocked.
+                unlocked_writes = []
+
+                @contextmanager
+                def interrupted_pub_lock(_td, *, on_release_error=None):
+                    signal.raise_signal(signal.SIGINT)
+                    yield io.StringIO()
+
+                with patch.object(
+                    runner, "_publication_lock", interrupted_pub_lock
+                ), patch.object(
+                    runner, "_write_json_atomic", side_effect=lambda *a: unlocked_writes.append(a)
+                ):
+                    rc_wait_int = runner.main(
+                        ["--target-dir", str(pub_target), "--output", str(pub_out)]
+                    )
+                self.assertEqual(rc_wait_int, 128 + int(signal.SIGINT))
+                self.assertEqual(unlocked_writes, [])
+
         # Real Cargo lockfile validation on a temporary crate without Cargo.lock must fail
         # and must not create a lockfile.
         if shutil.which("cargo"):

@@ -139,7 +139,9 @@ class RunnerInterruptedError(BaseException):
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS = set()
-_CANCELLING = threading.Event()
+_CANCEL_SIGNAL = None
+_DEFER_DEPTH = 0
+_SIGNAL_HANDLERS_DEPTH = 0
 
 
 def evidence_files():
@@ -808,30 +810,84 @@ def _wait_process_group_gone(pgid, timeout_seconds=0.5):
         time.sleep(0.01)
 
 
-def _terminate_active_subprocesses():
-    """Kill every tracked subprocess group and wait for kernel teardown."""
-    _CANCELLING.set()
-    with _ACTIVE_PROCS_LOCK:
-        procs = list(_ACTIVE_PROCS)
-    for proc in procs:
-        _kill_process_group(proc)
-    for proc in procs:
-        _wait_process_group_gone(proc.pid)
+def _cleanup_process_group(proc, pgid):
+    """Force-terminate proc's process group, close pipes, reap proc, and wait for group teardown."""
+    _kill_process_group(proc)
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+    _wait_process_group_gone(pgid)
+
+
+def _raise_pending_cancel():
+    """Raise the deferred cancellation exception if a cancellation signal was recorded."""
+    signum = _CANCEL_SIGNAL
+    if signum is None:
+        return
+    if hasattr(signal, "SIGINT") and signum == int(signal.SIGINT):
+        raise KeyboardInterrupt(f"interrupted by signal {signum}")
+    raise RunnerInterruptedError(signum)
+
+
+@contextmanager
+def _defer_cancellation(*, raise_on_exit=True):
+    """Defer main-thread signal exceptions across atomic spawn/register, cleanup, or report publication."""
+    global _DEFER_DEPTH
+    is_main = threading.current_thread() is threading.main_thread()
+    if is_main:
+        _DEFER_DEPTH += 1
+    try:
+        yield
+    finally:
+        if is_main:
+            _DEFER_DEPTH -= 1
+            if raise_on_exit and _DEFER_DEPTH == 0 and _CANCEL_SIGNAL is not None:
+                _raise_pending_cancel()
+
+
+def _terminate_active_subprocesses(signum=None):
+    """Kill every tracked subprocess group and wait for kernel teardown (deferring nested interrupts)."""
+    global _CANCEL_SIGNAL
+    if _CANCEL_SIGNAL is None:
+        _CANCEL_SIGNAL = signum if signum is not None else int(getattr(signal, "SIGTERM", 15))
+    with _defer_cancellation(raise_on_exit=False):
+        with _ACTIVE_PROCS_LOCK:
+            procs = list(_ACTIVE_PROCS)
+        for proc in procs:
+            _kill_process_group(proc)
+        for proc in procs:
+            _wait_process_group_gone(proc.pid)
 
 
 @contextmanager
 def _install_signal_handlers():
-    """Install SIGTERM/SIGINT handlers on the main thread for clean process-group cancellation."""
+    """Install lock-free SIGTERM/SIGINT handlers on the main thread for clean process-group cancellation."""
+    global _CANCEL_SIGNAL, _SIGNAL_HANDLERS_DEPTH
     if threading.current_thread() is not threading.main_thread():
         yield
         return
 
     def _on_sigterm(signum, _frame):
-        _CANCELLING.set()
+        global _CANCEL_SIGNAL
+        if _CANCEL_SIGNAL is None:
+            _CANCEL_SIGNAL = signum
+        if _DEFER_DEPTH > 0:
+            return
         raise RunnerInterruptedError(signum)
 
     def _on_sigint(signum, _frame):
-        _CANCELLING.set()
+        global _CANCEL_SIGNAL
+        if _CANCEL_SIGNAL is None:
+            _CANCEL_SIGNAL = signum
+        if _DEFER_DEPTH > 0:
+            return
         raise KeyboardInterrupt(f"interrupted by signal {signum}")
 
     prev_term = None
@@ -846,49 +902,48 @@ def _install_signal_handlers():
     except ValueError:
         yield
         return
+    _SIGNAL_HANDLERS_DEPTH += 1
     try:
         yield
     finally:
+        _SIGNAL_HANDLERS_DEPTH -= 1
         if has_sigterm and prev_term is not None:
             signal.signal(signal.SIGTERM, prev_term)
         if has_sigint and prev_int is not None:
             signal.signal(signal.SIGINT, prev_int)
-        _CANCELLING.clear()
+        if _SIGNAL_HANDLERS_DEPTH == 0:
+            _CANCEL_SIGNAL = None
 
 
 def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=False):
     """Run command in its own POSIX process group so timeouts/cancellation terminate all descendants."""
-    if _CANCELLING.is_set():
+    if _CANCEL_SIGNAL is not None:
         raise RunnerError("subprocess cancelled before start")
-    proc = subprocess.Popen(
-        command,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
-        start_new_session=(os.name == "posix"),
-    )
-    pgid = proc.pid
-    with _ACTIVE_PROCS_LOCK:
-        if _CANCELLING.is_set():
-            _kill_process_group(proc)
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-            _wait_process_group_gone(pgid)
-            raise RunnerError("subprocess cancelled during start")
-        _ACTIVE_PROCS.add(proc)
+    proc = None
+    pgid = None
+    registered = False
     try:
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
+        with _defer_cancellation(raise_on_exit=False):
+            proc = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+                start_new_session=(os.name == "posix"),
+            )
+            pgid = proc.pid
+            with _ACTIVE_PROCS_LOCK:
+                if _CANCEL_SIGNAL is not None:
+                    _cleanup_process_group(proc, pgid)
+                    _raise_pending_cancel()
+                _ACTIVE_PROCS.add(proc)
+                registered = True
+        if _CANCEL_SIGNAL is not None:
+            _raise_pending_cancel()
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        with _defer_cancellation(raise_on_exit=False):
             _kill_process_group(proc)
             try:
                 stdout, stderr = proc.communicate(timeout=_PROCESS_GROUP_DRAIN_GRACE_SECONDS)
@@ -906,29 +961,23 @@ def _run_command_with_process_group(command, *, cwd, env, timeout, merge_stderr=
                 except subprocess.TimeoutExpired:
                     pass
             _wait_process_group_gone(pgid)
-            raise subprocess.TimeoutExpired(
-                command,
-                timeout,
-                output=_decode_subprocess_output(stdout),
-                stderr=None if merge_stderr else _decode_subprocess_output(stderr),
-            ) from exc
-        except BaseException:
-            _kill_process_group(proc)
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-            _wait_process_group_gone(pgid)
-            raise
+        if _CANCEL_SIGNAL is not None and threading.current_thread() is threading.main_thread():
+            _raise_pending_cancel()
+        raise subprocess.TimeoutExpired(
+            command,
+            timeout,
+            output=_decode_subprocess_output(stdout),
+            stderr=None if merge_stderr else _decode_subprocess_output(stderr),
+        ) from exc
+    except BaseException:
+        if proc is not None:
+            with _defer_cancellation(raise_on_exit=False):
+                _cleanup_process_group(proc, pgid)
+        raise
     finally:
-        with _ACTIVE_PROCS_LOCK:
-            _ACTIVE_PROCS.discard(proc)
+        if registered and proc is not None:
+            with _ACTIVE_PROCS_LOCK:
+                _ACTIVE_PROCS.discard(proc)
     return subprocess.CompletedProcess(
         command,
         proc.returncode,
@@ -2277,10 +2326,18 @@ def mutate(contract, args):
                     break
                 except FuturesTimeoutError:
                     continue
-    except BaseException:
-        _terminate_active_subprocesses()
-        pool.shutdown(wait=True, cancel_futures=True)
-        _CANCELLING.clear()
+    except BaseException as exc:
+        global _CANCEL_SIGNAL
+        signum = (
+            exc.signum
+            if isinstance(exc, RunnerInterruptedError)
+            else (int(signal.SIGINT) if isinstance(exc, KeyboardInterrupt) else None)
+        )
+        _terminate_active_subprocesses(signum=signum)
+        with _defer_cancellation(raise_on_exit=False):
+            pool.shutdown(wait=True, cancel_futures=True)
+        if _SIGNAL_HANDLERS_DEPTH == 0:
+            _CANCEL_SIGNAL = None
         raise
     else:
         pool.shutdown(wait=True)
@@ -2673,13 +2730,12 @@ def main(argv=None):
                             print(f"Kani watch error: {error}", file=sys.stderr)
                     time.sleep(1)
             except (RunnerInterruptedError, KeyboardInterrupt) as error:
-                _terminate_active_subprocesses()
-                _CANCELLING.clear()
                 signum = (
                     error.signum
                     if isinstance(error, RunnerInterruptedError)
                     else int(signal.SIGINT)
                 )
+                _terminate_active_subprocesses(signum=signum)
                 return 128 + signum
 
     report = {
@@ -2750,6 +2806,45 @@ def main(argv=None):
         _publish_report()
 
     interrupted_exit = None
+
+    def _record_interruption(signum, error_text):
+        nonlocal ok, interrupted_exit
+        ok = False
+        report["status"] = "failed"
+        report["errors"].append(error_text)
+        print(f"Kani runner error: {error_text}", file=sys.stderr)
+        interrupted_exit = 128 + signum
+
+    def _publish_under_lock():
+        """Publish report while holding _publication_lock; never allow interruption to fall back unlocked."""
+        with _defer_cancellation(raise_on_exit=False):
+            try:
+                _publish_report()
+            except (RunnerInterruptedError, KeyboardInterrupt) as pub_err:
+                signum = (
+                    pub_err.signum
+                    if isinstance(pub_err, RunnerInterruptedError)
+                    else int(signal.SIGINT)
+                )
+                _terminate_active_subprocesses(signum=signum)
+                _record_interruption(signum, f"{type(pub_err).__name__}: {pub_err}")
+                _publish_report()
+            else:
+                if (
+                    threading.current_thread() is threading.main_thread()
+                    and _CANCEL_SIGNAL is not None
+                    and interrupted_exit is None
+                ):
+                    signum = _CANCEL_SIGNAL
+                    label = (
+                        f"KeyboardInterrupt: interrupted by signal {signum}"
+                        if hasattr(signal, "SIGINT") and signum == int(signal.SIGINT)
+                        else f"RunnerInterruptedError: terminated by signal {signum}"
+                    )
+                    _terminate_active_subprocesses(signum=signum)
+                    _record_interruption(signum, label)
+                    _publish_report()
+
     with _install_signal_handlers():
         try:
             initial_runner_hash = hashlib.sha256(runner_path.read_bytes()).hexdigest()
@@ -2798,36 +2893,31 @@ def main(argv=None):
                     if ok:
                         report["status"] = "passed"
                 except (RunnerInterruptedError, KeyboardInterrupt) as error:
-                    _terminate_active_subprocesses()
-                    ok = False
-                    report["status"] = "failed"
-                    report["errors"].append(f"{type(error).__name__}: {error}")
-                    print(f"Kani runner error: {error}", file=sys.stderr)
-                    interrupted_exit = 128 + (
+                    signum = (
                         error.signum
                         if isinstance(error, RunnerInterruptedError)
                         else int(signal.SIGINT)
                     )
+                    _terminate_active_subprocesses(signum=signum)
+                    _record_interruption(signum, f"{type(error).__name__}: {error}")
                 except Exception as error:
                     ok = False
                     report["status"] = "failed"
                     report["errors"].append(f"{type(error).__name__}: {error}")
                     print(f"Kani runner error: {error}", file=sys.stderr)
                 finally:
-                    _publish_report()
+                    _publish_under_lock()
         except (RunnerInterruptedError, KeyboardInterrupt) as error:
-            _terminate_active_subprocesses()
-            ok = False
-            report["status"] = "failed"
-            interrupted_exit = 128 + (
+            # Interrupted outside _publication_lock (e.g. while waiting to acquire it or during unlock):
+            # terminate active subprocesses and exit cleanly WITHOUT writing an unlocked report.
+            signum = (
                 error.signum
                 if isinstance(error, RunnerInterruptedError)
                 else int(signal.SIGINT)
             )
-            if not pub_release_failed["done"]:
-                report["errors"].append(f"{type(error).__name__}: {error}")
-                print(f"Kani runner error: {error}", file=sys.stderr)
-                _publish_report()
+            _terminate_active_subprocesses(signum=signum)
+            if interrupted_exit is None:
+                _record_interruption(signum, f"{type(error).__name__}: {error}")
         except Exception as error:
             ok = False
             report["status"] = "failed"
@@ -2836,8 +2926,6 @@ def main(argv=None):
                 print(f"Kani runner error: {error}", file=sys.stderr)
                 _publish_report()
         finally:
-            if interrupted_exit is not None:
-                _CANCELLING.clear()
             print(
                 f"{'PASSED' if ok else 'FAILED'}: {report['executed_count']}/{report['selected_count']} "
                 f"checks in {time.monotonic() - began:.0f}s"
