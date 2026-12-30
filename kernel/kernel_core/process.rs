@@ -6632,6 +6632,14 @@ impl MmState {
     /// repeated `mmap_regions` scans while shrinking/unmapping fragmented arenas.
     #[inline]
     pub fn sample_hiwater_rss(&mut self) -> u32 {
+        if !self.rss_below_hiwater() {
+            self.record_resident_pages(oom_resident_pages(self));
+        }
+        self.hiwater_rss_kb
+    }
+
+    #[inline]
+    fn rss_below_hiwater(&self) -> bool {
         if self.hiwater_rss_kb > 0
             && self.shared_regions.is_empty()
             && self.file_regions.is_empty()
@@ -6648,17 +6656,15 @@ impl MmState {
                 .saturating_add(self.elf_charged_bytes)
                 .saturating_add(self.pt_charged_bytes)
                 / 1024;
-            if upper_kb <= self.hiwater_rss_kb as u64 {
-                return self.hiwater_rss_kb;
-            }
+            return upper_kb <= self.hiwater_rss_kb as u64;
         }
-        let cur_kb = oom_resident_pages(self)
-            .saturating_mul(4)
-            .min(u32::MAX as u64) as u32;
-        if cur_kb > self.hiwater_rss_kb {
-            self.hiwater_rss_kb = cur_kb;
-        }
-        self.hiwater_rss_kb
+        false
+    }
+
+    #[inline]
+    fn record_resident_pages(&mut self, pages: u64) {
+        let cur_kb = pages.saturating_mul(4).min(u32::MAX as u64) as u32;
+        self.hiwater_rss_kb = self.hiwater_rss_kb.max(cur_kb);
     }
 
     /// Snapshot total virtual address-space size in KiB for BSD process
@@ -42299,9 +42305,117 @@ impl ProcessStats {
 
 // ========== OOM Killer 回调实现 ==========
 
+/// Only an exact mapping total can raise the peak. A ceiling can prove
+/// another walk unnecessary, even if a peer has since faulted shared pages.
+#[derive(Clone, Copy)]
+enum MappingRss {
+    Exact(usize),
+    Ceiling(usize),
+}
+
+/// One mprotect invocation on one pinned MmLock. Only the mapping fold is
+/// reusable. Fault, heap, PT and reservation counters are read at each commit.
+#[derive(Default)]
+pub(crate) struct MprotectRss {
+    next_generation: u32,
+    mappings: Option<MappingRss>,
+    #[cfg(test)]
+    pub(crate) slow_samples: usize,
+}
+
+impl MprotectRss {
+    /// Called once under each claim and commit guard. Any other mutable
+    /// guard, including a sibling replacing a VMA with one of the same size,
+    /// invalidates the fold. Quiescing also folds concurrent lazy faults and
+    /// guarantees that dropping this guard advances the generation.
+    pub(crate) fn observe_write(&mut self, mm: &mut MmLockGuard<'_>) {
+        mm.quiesce_vma_readers();
+        let generation = mm.write_generation();
+        // Never reuse an old snapshot once the per-MM generation saturates.
+        if generation != self.next_generation || generation == u32::MAX {
+            self.mappings = None;
+        }
+        self.next_generation = generation.saturating_add(1);
+    }
+
+    fn sample(&mut self, mm: &mut MmLockGuard<'_>) {
+        self.observe_write(mm);
+        if mm.hiwater_rss_kb == u32::MAX || mm.rss_below_hiwater() {
+            return;
+        }
+        match self.mappings {
+            Some(MappingRss::Exact(bytes)) => {
+                let pages = resident_pages_with_mappings(mm, bytes);
+                mm.record_resident_pages(pages);
+                return;
+            }
+            Some(MappingRss::Ceiling(bytes))
+                if resident_pages_with_mappings(mm, bytes).saturating_mul(4)
+                    <= u64::from(mm.hiwater_rss_kb) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+
+        #[cfg(test)]
+        {
+            self.slow_samples += 1;
+        }
+        let mut spare = 0usize;
+        let mut variable = false;
+        let bytes = mapping_resident_bytes(mm, |pages, capacity| {
+            variable |= capacity != 0;
+            spare = spare.saturating_add(capacity.saturating_sub(pages).saturating_mul(4096));
+        });
+        let pages = resident_pages_with_mappings(mm, bytes);
+        mm.record_resident_pages(pages);
+        self.mappings = Some(if variable {
+            MappingRss::Ceiling(bytes.saturating_add(spare))
+        } else {
+            MappingRss::Exact(bytes)
+        });
+    }
+
+    /// A demotion cannot increase the mapping term. The previous value
+    /// remains a ceiling, but must never be published as an exact sample.
+    pub(crate) fn before_demotion(&mut self, mm: &mut MmLockGuard<'_>) {
+        self.sample(mm);
+        if let Some(MappingRss::Exact(bytes)) = self.mappings {
+            self.mappings = Some(MappingRss::Ceiling(bytes));
+        }
+    }
+
+    /// Keep sampling before the infallible replacement, even on a later
+    /// partial failure. Only eager private pages add to the mapping fold.
+    pub(crate) fn before_promotion(
+        &mut self,
+        mm: &mut MmLockGuard<'_>,
+        entry: crate::syscall::MmapEntry,
+        demand_file: bool,
+    ) {
+        self.sample(mm);
+        if entry.is_shared() {
+            // The new shared backing is installed after this sample.
+            self.mappings = None;
+        } else if !entry.is_lazy_anon() && !demand_file {
+            self.mappings = self.mappings.map(|value| match value {
+                MappingRss::Exact(n) => MappingRss::Exact(n.saturating_add(entry.len())),
+                MappingRss::Ceiling(n) => MappingRss::Ceiling(n.saturating_add(entry.len())),
+            });
+        }
+    }
+}
+
 /// Committed resident footprint used by the allocation-free OOM scan.
 fn oom_resident_pages(state: &MmState) -> u64 {
-    let rss_bytes = state
+    resident_pages_with_mappings(state, mapping_resident_bytes(state, |_, _| {}))
+}
+
+/// Report both occupancy and capacity for backings which can change without
+/// taking this address space's lock. The OOM scan only needs occupancy.
+fn mapping_resident_bytes(state: &MmState, mut shared: impl FnMut(usize, usize)) -> usize {
+    state
         .mmap_regions
         .iter()
         .fold(0usize, |total, (&base, &entry)| {
@@ -42318,12 +42432,18 @@ fn oom_resident_pages(state: &MmState) -> u64 {
                 // demand-paged `MAP_SHARED` file pages (`shared_pages == None`) are
                 // accounted in `state.elf_charged_bytes` upon fault.
                 let resident = if let Some(region) = state.shared_regions.get(&base) {
-                    region.resident_pages()
+                    let pages = region.resident_pages();
+                    shared(pages, region.backing_page_count());
+                    pages
                 } else if let Some(fr) = state.file_regions.get(&base) {
                     fr.shared_pages
                         .as_ref()
                         .filter(|sfp| !sfp.fault_on_access)
-                        .map(|sfp| sfp.resident_pages_for_range(fr.file_offset, fr.len))
+                        .map(|sfp| {
+                            let pages = sfp.resident_pages_for_range(fr.file_offset, fr.len);
+                            shared(pages, (fr.len / 4096).min(sfp.pages.len()));
+                            pages
+                        })
                         .unwrap_or(0)
                 } else {
                     0
@@ -42345,7 +42465,10 @@ fn oom_resident_pages(state: &MmState) -> u64 {
             } else {
                 total.saturating_add(crate::syscall::mmap_region_len(entry))
             }
-        });
+        })
+}
+
+fn resident_pages_with_mappings(state: &MmState, rss_bytes: usize) -> u64 {
     // Match the committed charge model without counting in-flight reservations.
     // brk_start may be unaligned; count the same page interval as sys_brk.
     let ceil_pages = |bytes: usize| (bytes / 4096) as u64 + u64::from(bytes % 4096 != 0);
@@ -44044,6 +44167,7 @@ mod process_hotpath_tests {
 
     #[test]
     fn shared_cache_faults_keep_sparse_slots_across_protection_changes() {
+        mm::publish_heap_budgets();
         let _serial = DEMAND_REGION_TEST_LOCK.lock();
         struct Sparse(spin::Mutex<()>);
         impl MmapFileBacking for Sparse {
@@ -44102,6 +44226,50 @@ mod process_hotpath_tests {
         child_mm.shared_fault_resident_pages = 2;
         assert_eq!(oom_resident_pages(&parent_mm), 0);
         assert_eq!(oom_resident_pages(&child_mm), 2);
+
+        // Demand-file activation changes neither the eager mapping term
+        // nor the two faulted shared pages counted only in this process.
+        use crate::syscall::{MmapEntry, MMAP_REGION_FLAG_FILE, MMAP_REGION_FLAG_PROT_READ};
+        let bases = [0x2000_2000, 0x2000_3000];
+        for base in bases {
+            let fr = FileMmapRegion::new(
+                Arc::clone(&pages.backing),
+                0,
+                4096,
+                false,
+                8192,
+                None,
+                false,
+            );
+            child_mm.file_regions.try_insert(base, fr).unwrap();
+            child_mm
+                .mmap_regions
+                .try_insert(base, MmapEntry::prot_none_file(4096))
+                .unwrap();
+        }
+        let lock = MmLock::new(child_mm);
+        let mut rss = MprotectRss::default();
+        for base in bases {
+            let mut mm = lock.lock();
+            mm.mmap_regions
+                .get_mut(&base)
+                .unwrap()
+                .set_pending_mprotect();
+            rss.observe_write(&mut mm);
+            drop(mm);
+            let mut mm = lock.lock();
+            let entry =
+                MmapEntry::from_len_flags(4096, MMAP_REGION_FLAG_FILE | MMAP_REGION_FLAG_PROT_READ);
+            rss.before_promotion(&mut mm, entry, true);
+            *mm.mmap_regions.get_mut(&base).unwrap() = entry;
+            mm.file_regions
+                .get_mut(&base)
+                .unwrap()
+                .set_demand_paged(true);
+            assert_eq!(mm.hiwater_rss_kb, 8);
+            assert_eq!(oom_resident_pages(&mm), 2);
+        }
+        assert_eq!(rss.slow_samples, 1);
     }
 
     #[test]
@@ -44550,6 +44718,16 @@ mod process_hotpath_tests {
             core::mem::size_of::<MmState>() <= 888,
             "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
         );
+        const {
+            assert!(
+                core::mem::size_of::<MmLock>() <= 920,
+                "MmLock size must stay within the 920-byte 1x boot CoreProcess budget"
+            );
+            assert!(
+                core::mem::size_of::<OwnerCpuMutex<Process>>() <= 3840,
+                "The guarded PCB must stay within the 3840-byte 1x boot CoreProcess budget"
+            );
+        }
     }
 
     #[test]

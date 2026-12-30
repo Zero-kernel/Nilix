@@ -1019,6 +1019,13 @@ pub struct MmLockGuard<'a> {
 }
 
 impl MmLockGuard<'_> {
+    /// Generation before this guard commits. Read-only guards can still fold
+    /// pending anonymous fault bytes, so this covers only the VMA maps.
+    #[inline]
+    pub(crate) fn write_generation(&self) -> u32 {
+        self.guard.write_generation()
+    }
+
     /// Explicitly quiesce all concurrent per-VMA fault readers and fold any
     /// pending lockless resident-page deltas into `lazy_anon_resident_bytes`
     /// BEFORE reading placement-sensitive state (such as `MPOL_MF_STRICT`
@@ -1074,6 +1081,7 @@ impl Drop for MmLockGuard<'_> {
         if !self.write_active {
             return;
         }
+        self.guard.advance_write_generation();
         self.mm
             .exec_gen
             .store(self.guard.mm_exec_gen, Ordering::Release);
