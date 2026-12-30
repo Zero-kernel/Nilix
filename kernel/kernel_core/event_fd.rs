@@ -999,7 +999,9 @@ impl TimerFdInner {
     }
 
     fn observe_wall_clock(&mut self, wall: crate::time::WallClockSnapshot) -> bool {
-        if self.expiry_ns.is_none() || self.realtime.is_none_or(|prev| prev == wall) {
+        if (self.expiry_ns.is_none() && !self.cancel_on_set)
+            || self.realtime.is_none_or(|prev| prev == wall)
+        {
             return false;
         }
         self.realtime = Some(wall);
@@ -1048,7 +1050,7 @@ impl TimerFdInner {
 
     fn advance(&mut self, now_mono: u64) -> bool {
         let crossed = self.realtime.is_some()
-            && self.expiry_ns.is_some()
+            && (self.expiry_ns.is_some() || self.cancel_on_set)
             && self.observe_wall_clock(crate::time::wall_clock_snapshot());
         let offset = self.realtime.map_or(0, |wall| wall.offset_ns);
         let fired = self.expire_at(now_mono.saturating_add(offset)) || crossed;

@@ -11913,11 +11913,13 @@ pub(super) fn sys_getcwd_fast(buf: *mut u8, size: usize) -> Option<SyscallResult
 
 #[cfg(test)]
 mod vfs_abi_tests {
+    extern crate std;
+
     use super::*;
 
     #[test]
     fn syncfs_dispatches_the_fd_only_to_the_filesystem_callback() {
-        register_vfs_durability_callbacks(
+        let _durability = ScopedVfsDurabilityCallbacks::install(
             |_| Err(SyscallError::ENOSYS),
             |_| Err(SyscallError::ENOSYS),
             || Err(SyscallError::EIO),
@@ -11932,6 +11934,70 @@ mod vfs_abi_tests {
         assert_eq!(sys_syncfs(41), Ok(0));
         assert_eq!(sys_syncfs(42), Err(SyscallError::ENOSPC));
         assert_eq!(sys_sync(), Err(SyscallError::EIO));
+
+        // Thread-local isolation: a sibling test thread must not observe this
+        // thread's scoped override while it is active.
+        let sibling_saw_override = std::thread::spawn(|| sys_syncfs(41) == Ok(0))
+            .join()
+            .expect("sibling thread");
+        assert!(!sibling_saw_override);
+    }
+
+    #[derive(Clone, Copy)]
+    struct SyncfsFastProbe(Option<Result<(), SyscallError>>);
+
+    impl crate::process::FileOps for SyncfsFastProbe {
+        fn clone_box(&self) -> Result<crate::process::FileDescriptor, ()> {
+            crate::process::FileDescriptor::try_new(*self, mm::HeapClass::Vfs)
+        }
+
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+            self
+        }
+
+        fn type_name(&self) -> &'static str {
+            "SyncfsFastProbe"
+        }
+
+        fn try_fsync_fast(&self) -> Option<Result<(), SyscallError>> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn syncfs_fast_on_cpu_matches_fsync_fast_path_for_volatile_opath_bad_and_slow_fds() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let process = write_test_process();
+        let install = |probe: SyncfsFastProbe| {
+            let desc = FileDescriptor::try_new(probe, mm::HeapClass::Vfs).unwrap();
+            process.lock().allocate_fd(desc).unwrap()
+        };
+        let volatile_fd = install(SyncfsFastProbe(Some(Ok(()))));
+        let opath_fd = install(SyncfsFastProbe(Some(Err(SyscallError::EBADF))));
+        let slow_fd = install(SyncfsFastProbe(None));
+        let files_arc = Arc::clone(&process.lock().files);
+        let files_ptr = Arc::as_ptr(&files_arc) as usize;
+
+        assert_eq!(
+            sys_syncfs_fast_on_cpu(files_ptr, -1),
+            Some(Err(SyscallError::EBADF))
+        );
+        assert_eq!(sys_syncfs_fast_on_cpu(0, volatile_fd), None);
+        assert_eq!(
+            sys_syncfs_fast_on_cpu(files_ptr, 999),
+            Some(Err(SyscallError::EBADF))
+        );
+        assert_eq!(sys_syncfs_fast_on_cpu(files_ptr, volatile_fd), Some(Ok(0)));
+        assert_eq!(
+            sys_syncfs_fast_on_cpu(files_ptr, opath_fd),
+            Some(Err(SyscallError::EBADF))
+        );
+        assert_eq!(sys_syncfs_fast_on_cpu(files_ptr, slow_fd), None);
     }
 
     #[derive(Clone)]

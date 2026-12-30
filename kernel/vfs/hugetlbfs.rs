@@ -162,6 +162,11 @@ impl FileSystem for HugeTlbFs {
         true
     }
 
+    fn sync(&self) -> Result<(), FsError> {
+        // Volatile in-memory hugepage filesystem; no backing storage to flush.
+        Ok(())
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root.clone()
     }
@@ -734,6 +739,8 @@ mod tests {
         );
         let before = mm::hugetlb::pool_stats(HugePageSize::Size2M);
         let fs = HugeTlbFs::try_new(HugePageSize::Size2M).expect("create hugetlbfs");
+        assert_eq!(fs.sync(), Ok(()));
+        assert_eq!(fs.shutdown_sync(), Ok(()));
         let root = fs.root_inode();
         let guard = crate::topology::write();
         let ctx = guard.setup(0, 0);

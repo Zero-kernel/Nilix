@@ -2893,8 +2893,69 @@ pub(super) fn get_vfs_lseek_callback() -> Option<VfsLseekCallback> {
 
 #[inline]
 pub(super) fn get_vfs_durability_callbacks() -> Option<VfsDurabilityCallbacks> {
+    #[cfg(test)]
+    if let Some(cb) = test_durability_override::get() {
+        return Some(cb);
+    }
     VFS_DURABILITY_CALLBACKS.get().copied()
 }
+
+#[cfg(test)]
+mod test_durability_override {
+    extern crate std;
+
+    use super::VfsDurabilityCallbacks;
+    use crate::SyscallError;
+    use core::cell::Cell;
+    use core::marker::PhantomData;
+
+    std::thread_local! {
+        static OVERRIDE: Cell<Option<VfsDurabilityCallbacks>> = const { Cell::new(None) };
+    }
+
+    #[inline]
+    pub(super) fn get() -> Option<VfsDurabilityCallbacks> {
+        OVERRIDE.with(Cell::get)
+    }
+
+    pub(in crate::syscall) struct ScopedVfsDurabilityCallbacks {
+        prev: Option<VfsDurabilityCallbacks>,
+        _not_send: PhantomData<*const ()>,
+    }
+
+    impl ScopedVfsDurabilityCallbacks {
+        pub(in crate::syscall) fn install(
+            fsync: fn(i32) -> Result<(), SyscallError>,
+            fdatasync: fn(i32) -> Result<(), SyscallError>,
+            sync: fn() -> Result<(), SyscallError>,
+            syncfs: fn(i32) -> Result<(), SyscallError>,
+            sync_file_range: fn(i32, i64, i64, u32) -> Result<(), SyscallError>,
+        ) -> Self {
+            let prev = OVERRIDE.with(|slot| {
+                slot.replace(Some(VfsDurabilityCallbacks {
+                    fsync,
+                    fdatasync,
+                    sync,
+                    syncfs,
+                    sync_file_range,
+                }))
+            });
+            Self {
+                prev,
+                _not_send: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for ScopedVfsDurabilityCallbacks {
+        fn drop(&mut self) {
+            OVERRIDE.with(|slot| slot.set(self.prev));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) use test_durability_override::ScopedVfsDurabilityCallbacks;
 
 #[inline]
 pub(super) fn get_vfs_pread_callback() -> Option<VfsPreadCallback> {

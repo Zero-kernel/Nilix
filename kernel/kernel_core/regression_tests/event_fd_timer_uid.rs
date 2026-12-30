@@ -169,6 +169,82 @@ fn timerfd_cancel_on_set_is_readable_once_and_rearm_installs_before_error() {
 }
 
 #[test]
+fn timerfd_cancel_on_set_stays_active_after_oneshot_expiry() {
+    struct CloseTimerFd(u64);
+    impl Drop for CloseTimerFd {
+        fn drop(&mut self) {
+            close_timerfd(self.0);
+        }
+    }
+
+    let _guard = super::tests::TIMERFD_DRAIN_TEST_LOCK.lock();
+    let _clock = RestoreWallClock::start();
+
+    // 1. Standard Linux `{0, {0, 1}}` clock-change monitor idiom: one-shot
+    // expires immediately (`expiry_ns = None`), yet remains cancelable on all
+    // subsequent wall-clock changes until disarmed or closed.
+    let tfd = create_timerfd(CLOCK_REALTIME, true).unwrap();
+    let _close_tfd = CloseTimerFd(tfd.id);
+    tfd.settime(CANCEL, 0, 1).unwrap();
+    assert_eq!(indexed_deadline(&tfd), None);
+    assert_eq!(read_ticks(&tfd), Ok(1));
+    assert!(!tfd.poll_readiness().readable);
+    assert_eq!(read_ticks(&tfd), Err(SyscallError::EAGAIN));
+
+    let key = WaitKey::TimerFd(tfd.id);
+    let poll_epoch = wait_key::current_epoch(key);
+    let wait_epoch = tfd.wait_q.wake_epoch();
+    crate::time::set_wall_clock_ns(WALL_BASE + 5 * NS_PER_SEC).unwrap();
+    assert_ne!(wait_key::current_epoch(key), poll_epoch);
+    assert_ne!(tfd.wait_q.wake_epoch(), wait_epoch);
+    assert!(tfd.poll_readiness().readable);
+    assert_eq!(read_ticks(&tfd), Err(SyscallError::ECANCELED));
+    assert!(!tfd.poll_readiness().readable);
+    assert_eq!(read_ticks(&tfd), Err(SyscallError::EAGAIN));
+
+    // A second wall-clock step must trigger ECANCELED again.
+    let poll_epoch2 = wait_key::current_epoch(key);
+    crate::time::set_wall_clock_ns(WALL_BASE - 5 * NS_PER_SEC).unwrap();
+    assert_ne!(wait_key::current_epoch(key), poll_epoch2);
+    assert!(tfd.poll_readiness().readable);
+    assert_eq!(read_ticks(&tfd), Err(SyscallError::ECANCELED));
+    assert_eq!(read_ticks(&tfd), Err(SyscallError::EAGAIN));
+
+    // 2. An unread expired one-shot superseded by a wall-clock step must report
+    // ECANCELED and discard the stale expiration count.
+    tfd.settime(CANCEL, 0, 1).unwrap();
+    assert!(tfd.poll_readiness().readable);
+    crate::time::set_wall_clock_ns(WALL_BASE + 10 * NS_PER_SEC).unwrap();
+    assert_eq!(read_ticks(&tfd), Err(SyscallError::ECANCELED));
+    assert_eq!(read_ticks(&tfd), Err(SyscallError::EAGAIN));
+
+    // 3. Rearming with CANCEL after a wall-clock step on an expired one-shot
+    // installs the replacement deadline before returning ECANCELED.
+    tfd.settime(CANCEL, 0, 1).unwrap();
+    assert_eq!(read_ticks(&tfd), Ok(1));
+    crate::time::set_wall_clock_ns(WALL_BASE + 15 * NS_PER_SEC).unwrap();
+    let replacement = WALL_BASE + 75 * NS_PER_SEC;
+    assert_eq!(
+        tfd.settime(CANCEL, 0, replacement),
+        Err(SyscallError::ECANCELED)
+    );
+    assert_eq!(
+        indexed_deadline(&tfd),
+        Some(replacement - crate::time::wall_clock_offset_ns())
+    );
+    assert_eq!(read_ticks(&tfd), Err(SyscallError::EAGAIN));
+
+    // 4. Non-cancelable expired one-shots must remain unaffected by later steps.
+    let plain = create_timerfd(CLOCK_REALTIME, true).unwrap();
+    let _close_plain = CloseTimerFd(plain.id);
+    plain.settime(TFD_TIMER_ABSTIME, 0, 1).unwrap();
+    assert_eq!(read_ticks(&plain), Ok(1));
+    crate::time::set_wall_clock_ns(WALL_BASE + 20 * NS_PER_SEC).unwrap();
+    assert!(!plain.poll_readiness().readable);
+    assert_eq!(read_ticks(&plain), Err(SyscallError::EAGAIN));
+}
+
+#[test]
 fn timerfd_namespace_periodic_reload_preserves_host_deadline_and_order() {
     use crate::time_namespace::{TimeNamespace, ROOT_TIME_NAMESPACE};
 
