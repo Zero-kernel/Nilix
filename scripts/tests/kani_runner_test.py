@@ -1061,8 +1061,20 @@ class EvidenceControls(unittest.TestCase):
                 "macro_rules! emit_shadow { ($first:ident, $second:ident) => { #[kani::proof] fn $first() {} } }\n"
                 "emit_shadow!(shadow_first_rule, declared_rule);\n"
                 "mod inner_shadow {\n"
-                "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { fn nope() {} } }\n"
+                "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { 1 } }\n"
                 "    fn helper() { let _ = emit_shadow!(a, b); }\n"
+                "}\n"
+                "mod helper_fn_local_shadow {\n"
+                "    fn helper() {\n"
+                "        macro_rules! emit_shadow { ($first:ident, $second:ident) => { 1 } }\n"
+                "        let _ = emit_shadow!(a, b);\n"
+                "    }\n"
+                "}\n"
+                "mod helper_nested_mod_shadow {\n"
+                "    mod deep {\n"
+                "        macro_rules! emit_shadow { ($first:ident, $second:ident) => { 1 } }\n"
+                "        fn helper() { let _ = emit_shadow!(a, b); }\n"
+                "    }\n"
                 "}\n"
                 "fn fn_local_shadow() {\n"
                 "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { 1 } }\n"
@@ -1072,6 +1084,8 @@ class EvidenceControls(unittest.TestCase):
                 "    macro_rules! emit_shadow { ($first:ident, $second:ident) => { 2 } }\n"
                 "};\n"
                 "macro_rules! unexpanded_outer { () => { macro_rules! emit_shadow { ($first:ident, $second:ident) => { 3 } } } }\n"
+                "macro_rules! unexpanded_paren ( () => ( macro_rules! emit_shadow { ($first:ident, $second:ident) => { 4 } } ) );\n"
+                "macro_rules! unexpanded_bracket [ () => [ macro_rules! emit_shadow { ($first:ident, $second:ident) => { 5 } } ] ];\n"
                 "emit_shadow!(shadow_still_first_rule, declared_rule);\n"
                 "macro_rules! emit_shadow { ($first:ident, $second:ident) => { #[kani::proof] fn $second() {} } }\n"
                 "emit_shadow!(unused_arg, shadow_second_rule);\n"
@@ -1082,6 +1096,23 @@ class EvidenceControls(unittest.TestCase):
                 "macro_rules! prove_for_free_slots { ($r:ident: $($c:ident = $n:literal),+) => { mod $r { $(#[kani::proof] fn $c() {})+ } } }\n"
                 "macro_rules! prove_for_one { ($r:ident) => { prove_for_free_slots!($r: free0 = 0); } }\n"
                 "prove_for_one!(forwarded_rule);\n"
+                "macro_rules! wrapper_before_def { ($n:ident) => { emit_defined_later!($n); } }\n"
+                "macro_rules! emit_defined_later { ($n:ident) => { #[kani::proof] fn $n() {} } }\n"
+                "wrapper_before_def!(hidden_after_wrapper);\n"
+                "macro_rules! pair_direct_and_fwd { ($a:ident, $b:ident) => { #[kani::proof] fn $a() {} emit_param!($b); } }\n"
+                "pair_direct_and_fwd!(declared_rule, hidden_second);\n"
+                "macro_rules! prove_for_local_fn { ($a:ident) => { #[kani::proof] fn $a() {} } }\n"
+                "macro_rules! fwd_local_prove_for { ($a:ident) => { prove_for_local_fn!($a); } }\n"
+                "fwd_local_prove_for!(declared_rule);\n"
+                "mod local_mod_forward {\n"
+                "    macro_rules! loads { () => { prove_accesses!(BPF_LDX); } }\n"
+                "    loads!();\n"
+                "}\n"
+                "mod local_mod_cfg_shadow {\n"
+                "    #[cfg(any())]\n"
+                "    macro_rules! prove_accesses { ($c:ident) => {} }\n"
+                "    prove_accesses!(BPF_LDX);\n"
+                "}\n"
                 "#[kani::proof]\n"
                 "fn declared_rule() {}\n"
                 "mod split_rule {\n"
@@ -1113,10 +1144,15 @@ class EvidenceControls(unittest.TestCase):
                     "cap::<unsupported_macro_invocation:emit_mixed_proof_mod>",
                     "cap::<unsupported_macro_invocation:emit_rep>",
                     "cap::<unsupported_macro_invocation:emit_cfg_shadow>",
+                    "cap::<unsupported_macro_invocation:wrapper_before_def>",
+                    "cap::<unsupported_macro_invocation:pair_direct_and_fwd>",
+                    "cap::<unsupported_macro_invocation:fwd_local_prove_for>",
                     "cap::shadow_first_rule",
                     "cap::shadow_still_first_rule",
                     "cap::shadow_second_rule",
                     "cap::forwarded_rule",
+                    "cap::local_mod_forward",
+                    "cap::local_mod_cfg_shadow",
                     "newmod::hidden_rule",
                 },
             )

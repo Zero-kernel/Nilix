@@ -350,6 +350,7 @@ def check_guest_evidence(artifact_root, output, reference=None):
     # The adapter launches getpid, uname, getcwd_recovery, then sched_yield.
     # Do not associate semantic expectations with lexicographic tempdir order.
     seen_runs = set()
+    seen_programs = set()
     prev_seq = None
     for index, (_, run_path) in enumerate(launched):
         run = Path(run_path)
@@ -402,6 +403,9 @@ def check_guest_evidence(artifact_root, output, reference=None):
         if receipt["run"] in seen_runs:
             raise RuntimeError(f"duplicate run identity across runs: {receipt['run']}")
         seen_runs.add(receipt["run"])
+        if receipt["program"] in seen_programs:
+            raise RuntimeError(f"duplicate program digest across runs: {receipt['program']}")
+        seen_programs.add(receipt["program"])
         identity = f"seq={receipt['sequence']} run={receipt['run']} program={receipt['program']}"
         if identity != begin_matches[0].group(1):
             raise RuntimeError(f"semantic receipt identity mismatch: {run}")

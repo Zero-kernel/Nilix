@@ -983,7 +983,45 @@ def _parse_macro_arms(body):
     return arms
 
 
-def _classify_proof_macro(body):
+SAFE_EXPR_MACROS = frozenset({
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "matches",
+    "unreachable",
+    "unimplemented",
+    "todo",
+    "panic",
+    "vec",
+    "format",
+    "cfg",
+    "stringify",
+    "concat",
+})
+
+
+def _macro_invocations_in_transcriber(transcriber, defined_macro_names=()):
+    """Return list of (callee, arg_text) for non-builtin macro invocations in a transcriber."""
+    defined = set(defined_macro_names)
+    calls = []
+    for inv in re.finditer(r"\b([A-Za-z_]\w*)\s*!\s*([(\[{])", transcriber):
+        callee = inv.group(1)
+        prefix = transcriber[:inv.start()].rstrip()
+        if prefix.endswith("::") and callee == "cover":
+            before_sep = prefix[:-2].rstrip()
+            if before_sep.endswith("kani"):
+                continue
+        if callee in SAFE_EXPR_MACROS and callee not in defined and not prefix.endswith("::"):
+            continue
+        arg_text, _ = _scan_delimited(transcriber, inv.end() - 1)
+        calls.append((callee, arg_text if arg_text is not None else ""))
+    return calls
+
+
+def _classify_proof_macro(macro_name, body, defined_macro_names=()):
     """Classify a proof-generating macro_rules! body with metavariable binding resolution."""
     arms = _parse_macro_arms(body)
     if not arms:
@@ -999,7 +1037,9 @@ def _classify_proof_macro(body):
     top_literal_fns = []
     top_param_vars = []
     has_other_mod_proof = False
-    for _, transcriber in arms:
+    other_macro_calls = []
+    self_macro_calls = []
+    for matcher, transcriber in arms:
         mod_spans = []
         for mod_m in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\$?\w+)\s*\{", transcriber):
             mod_body, end_pos = _scan_delimited(transcriber, mod_m.end() - 1)
@@ -1012,6 +1052,12 @@ def _classify_proof_macro(body):
                     proof_mod_vars.append(mod_name[1:])
                 else:
                     has_other_mod_proof = True
+
+        for callee, arg_text in _macro_invocations_in_transcriber(transcriber, defined_macro_names):
+            if callee == macro_name:
+                self_macro_calls.append((matcher, arg_text))
+            else:
+                other_macro_calls.append((callee, arg_text))
 
         def _in_mod(pos):
             return any(s <= pos < e for s, e in mod_spans)
@@ -1029,8 +1075,13 @@ def _classify_proof_macro(body):
             if not _in_mod(fn_m.start()):
                 top_param_vars.append(fn_m.group(1))
 
-    # Reject mixed module-proof + top-level-proof or literal-named proof modules fail-closed.
-    if has_other_mod_proof or (proof_mod_vars and (top_literal_fns or top_param_vars)):
+    # Reject mixed module-proof + top-level-proof, literal-named proof modules,
+    # or any transcriber calling another non-builtin macro fail-closed.
+    if (
+        has_other_mod_proof
+        or other_macro_calls
+        or (proof_mod_vars and (top_literal_fns or top_param_vars))
+    ):
         return {
             "literal": [],
             "generates_mod": False,
@@ -1041,7 +1092,8 @@ def _classify_proof_macro(body):
 
     if proof_mod_vars:
         # Proof-bearing module-generating macros (e.g. prove_for_free_slots!($rule:ident: ...)):
-        # verify the module metavariable is the leading matcher ident in every arm.
+        # verify the module metavariable is the leading matcher ident in every arm,
+        # and any self-recursive arm forwards that same leading ident directly.
         mod_ok = len(set(proof_mod_vars)) == 1
         if mod_ok:
             target_var = proof_mod_vars[0]
@@ -1050,12 +1102,27 @@ def _classify_proof_macro(body):
                 if not first_bind or first_bind.group(1) != target_var:
                     mod_ok = False
                     break
+            if mod_ok:
+                for _, arg_text in self_macro_calls:
+                    forwarded = re.match(r"\s*\$(\w+)\b", arg_text)
+                    if not forwarded or forwarded.group(1) != target_var:
+                        mod_ok = False
+                        break
         return {
             "literal": [],
             "generates_mod": mod_ok,
             "param_indices": [],
             "arity": None,
             "ambiguous": not mod_ok,
+        }
+
+    if self_macro_calls:
+        return {
+            "literal": [],
+            "generates_mod": False,
+            "param_indices": [],
+            "arity": None,
+            "ambiguous": True,
         }
 
     if top_param_vars:
@@ -1110,15 +1177,15 @@ def _classify_proof_macro(body):
     }
 
 
-def _top_level_brace_depths(text):
-    """Return a list mapping each character index to its brace nesting depth before that character."""
+def _delimiter_depths(text):
+    """Return a list mapping each character index to its combined (), {}, [] nesting depth."""
     depths = [0] * len(text)
     depth = 0
     for idx, ch in enumerate(text):
         depths[idx] = depth
-        if ch == "{":
+        if ch in "([{":
             depth += 1
-        elif ch == "}":
+        elif ch in ")]}":
             depth = max(0, depth - 1)
     return depths
 
@@ -1149,40 +1216,51 @@ def _has_preceding_cfg_attr(cleaned, pos):
     return False
 
 
-def _classify_forwarding_macro(body, known_proof_macros):
-    """Detect macros whose transcriber forwards to a known proof macro or `prove_for_*!`."""
+def _classify_forwarding_macro(body, known_proof_macros, defined_local_macros, all_defined_macros):
+    """Classify non-direct macros whose transcriber calls any non-builtin macro (fail-closed)."""
     arms = _parse_macro_arms(body)
     if not arms:
-        return None
-    forwarded_targets = []
+        return {
+            "literal": [],
+            "generates_mod": False,
+            "param_indices": [],
+            "arity": None,
+            "ambiguous": True,
+        }
+    all_calls = []
     for matcher, transcriber in arms:
-        for inv in re.finditer(r"\b([A-Za-z_]\w*)\s*!\s*([(\[{])", transcriber):
-            callee = inv.group(1)
-            if callee in known_proof_macros or re.match(r"^prove_for_\w+$", callee):
-                arg_text, _ = _scan_delimited(transcriber, inv.end() - 1)
-                forwarded_targets.append((matcher, callee, arg_text or ""))
-    if not forwarded_targets:
+        for callee, arg_text in _macro_invocations_in_transcriber(transcriber, all_defined_macros):
+            all_calls.append((matcher, transcriber, callee, arg_text))
+    if not all_calls:
         return None
     # Support clean single-target mod-forwarding wrappers like:
     # `macro_rules! prove_for_one { ($r:ident) => { prove_for_free_slots!($r: free0 = 0); } }`
-    if len(arms) == 1 and len(forwarded_targets) == 1:
-        matcher, callee, arg_text = forwarded_targets[0]
-        callee_info = known_proof_macros.get(callee)
-        is_mod_callee = (
-            callee_info is not None and callee_info.get("generates_mod") and not callee_info.get("ambiguous")
-        ) or bool(re.match(r"^prove_for_\w+$", callee))
-        if is_mod_callee:
-            first_bind = re.match(r"\s*\$(\w+)\s*:\s*ident\b", matcher)
-            forwarded_arg = re.match(r"\s*\$(\w+)\b", arg_text)
-            if first_bind and forwarded_arg and first_bind.group(1) == forwarded_arg.group(1):
-                return {
-                    "literal": [],
-                    "generates_mod": True,
-                    "param_indices": [],
-                    "arity": None,
-                    "ambiguous": False,
-                }
-    # Any other macro forwarding to a proof macro fails closed via unsupported-invocation sentinel.
+    # Never let a `prove_for_*` name prefix override a locally defined macro's actual classification.
+    if len(arms) == 1 and len(all_calls) == 1:
+        matcher, transcriber, callee, arg_text = all_calls[0]
+        if not re.search(r"\bmod\b", transcriber):
+            callee_info = known_proof_macros.get(callee)
+            is_mod_callee = (
+                callee_info is not None
+                and callee_info.get("generates_mod")
+                and not callee_info.get("ambiguous")
+            ) or (
+                callee not in defined_local_macros
+                and callee not in all_defined_macros
+                and bool(re.match(r"^prove_for_\w+$", callee))
+            )
+            if is_mod_callee:
+                first_bind = re.match(r"\s*\$(\w+)\s*:\s*ident\b", matcher)
+                forwarded_arg = re.match(r"\s*\$(\w+)\b", arg_text)
+                if first_bind and forwarded_arg and first_bind.group(1) == forwarded_arg.group(1):
+                    return {
+                        "literal": [],
+                        "generates_mod": True,
+                        "param_indices": [],
+                        "arity": None,
+                        "ambiguous": False,
+                    }
+    # Any other macro invoking a non-builtin macro fails closed via unsupported-invocation sentinel.
     return {
         "literal": [],
         "generates_mod": False,
@@ -1192,84 +1270,125 @@ def _classify_forwarding_macro(body, known_proof_macros):
     }
 
 
-def _module_contains_proof(body, outer_macro_defs_before_mod):
-    """Determine whether a `mod` body generates any proof under Rust lexical macro scoping."""
-    depths = _top_level_brace_depths(body)
-    local_macros = {}
-    local_macro_spans = []
-    for m in re.finditer(r"\bmacro_rules\s*!\s*(\w+)\s*([(\[{])", body):
-        m_body, end_pos = _scan_delimited(body, m.end() - 1)
-        if m_body is None:
-            continue
-        local_macro_spans.append((m.start(), end_pos))
-        if depths[m.start()] == 0:
-            is_proof = bool(re.search(KANI_PROOF_ATTR_RE, m_body))
-            local_macros.setdefault(m.group(1), []).append((m.start(), is_proof))
+def _scope_lookup(scope_stack, name):
+    for frame in reversed(scope_stack):
+        if name in frame:
+            return frame[name]
+    return None
 
-    def _in_local_macro(pos):
-        return any(s <= pos < e for s, e in local_macro_spans)
 
-    # Direct #[kani::proof] inside the module (outside macro definitions).
-    for m in re.finditer(KANI_PROOF_ATTR_RE, body):
-        if not _in_local_macro(m.start()):
-            return True
+def _module_contains_proof(body, outer_macro_defs_before_mod, all_defined_macros):
+    """Determine whether a `mod` body generates any proof under Rust lexical block macro scoping."""
+    scope_stack = [
+        {name: bool(entry[0]) for name, entry in outer_macro_defs_before_mod.items()}
+    ]
+    local_defined = set(all_defined_macros)
+    for m in re.finditer(r"\bmacro_rules\s*!\s*(\w+)\s*[(\[{]", body):
+        local_defined.add(m.group(1))
 
-    # Macro invocations inside the module resolved against local shadowing first, then outer defs.
-    for m in re.finditer(r"\b([A-Za-z_]\w*)\s*!\s*[(\[{]", body):
-        if _in_local_macro(m.start()):
+    proof_re = re.compile(KANI_PROOF_ATTR_RE)
+    macro_def_re = re.compile(r"macro_rules\s*!\s*(\w+)\s*([(\[{])")
+    macro_inv_re = re.compile(r"([A-Za-z_]\w*)\s*!\s*([(\[{])")
+    pos = 0
+    n = len(body)
+    while pos < n:
+        ch = body[pos]
+        if ch == "{":
+            scope_stack.append({})
+            pos += 1
             continue
-        name = m.group(1)
-        if name == "macro_rules":
+        if ch == "}":
+            if len(scope_stack) > 1:
+                scope_stack.pop()
+            pos += 1
             continue
-        local_prec = [is_p for pos, is_p in local_macros.get(name, ()) if pos < m.start()]
-        if local_prec:
-            if local_prec[-1]:
+        if ch == "#":
+            if proof_re.match(body, pos):
                 return True
+            pos += 1
             continue
-        if name in outer_macro_defs_before_mod:
-            if outer_macro_defs_before_mod[name][0]:
-                return True
+        if ch.isalpha() or ch == "_":
+            if pos == 0 or not (body[pos - 1].isalnum() or body[pos - 1] == "_"):
+                m_def = macro_def_re.match(body, pos)
+                if m_def:
+                    m_name = m_def.group(1)
+                    m_body, end_pos = _scan_delimited(body, m_def.end() - 1)
+                    if m_body is None:
+                        return True
+                    has_cfg = _has_preceding_cfg_attr(body, pos)
+                    direct_proof = bool(proof_re.search(m_body))
+                    arms = _parse_macro_arms(m_body)
+                    calls_macro = arms is None or any(
+                        _macro_invocations_in_transcriber(transcriber, local_defined)
+                        for _, transcriber in arms
+                    )
+                    if direct_proof or calls_macro:
+                        scope_stack[-1][m_name] = True
+                    elif not has_cfg:
+                        # Only an unconditional pure non-proof macro may shadow an active proof macro.
+                        scope_stack[-1][m_name] = False
+                    pos = end_pos
+                    continue
+                m_inv = macro_inv_re.match(body, pos)
+                if m_inv:
+                    callee = m_inv.group(1)
+                    resolved = _scope_lookup(scope_stack, callee)
+                    if resolved is True:
+                        return True
+                    if resolved is None and re.match(r"^prove_\w+$", callee):
+                        return True
+                    pos = m_inv.end() - 1
+                    continue
+            while pos < n and (body[pos].isalnum() or body[pos] == "_"):
+                pos += 1
             continue
-        if re.match(r"^prove_\w+$", name):
-            return True
+        pos += 1
     return False
 
 
 def _extract_proof_rules(source):
     """Extract proof functions and proof-bearing submodules from a proofs.rs file."""
     cleaned = _strip_rust_comments_and_strings(source)
-    depths = _top_level_brace_depths(cleaned)
+    depths = _delimiter_depths(cleaned)
 
-    # Only `macro_rules!` at brace depth 0 define top-level textual-scope macros.
-    # Definitions inside fn bodies, const blocks, mod blocks, or other macros never pollute depth 0.
-    top_macro_defs = {}
+    def _in_span(pos, spans):
+        return any(s <= pos < e for s, e in spans)
+
+    # Collect all depth-0 `macro_rules!` definitions (ignoring anything inside {}, (), [],
+    # or nested inside another `macro_rules!` body).
     macro_spans = []
-    ordered_top_macros = []
+    raw_top_macros = []
     for match in re.finditer(r"\bmacro_rules\s*!\s*(\w+)\s*([(\[{])", cleaned):
+        if _in_span(match.start(), macro_spans):
+            continue
         body, end_pos = _scan_delimited(cleaned, match.end() - 1)
         if body is None:
             continue
         macro_spans.append((match.start(), end_pos))
         if depths[match.start()] != 0:
             continue
-        name = match.group(1)
-        has_cfg = _has_preceding_cfg_attr(cleaned, match.start())
+        raw_top_macros.append((match.start(), match.group(1), body))
+
+    all_defined_macros = {name for _, name, _ in raw_top_macros}
+    ordered_top_macros = []
+    for start, name, body in raw_top_macros:
+        has_cfg = _has_preceding_cfg_attr(cleaned, start)
         direct_proof = bool(re.search(KANI_PROOF_ATTR_RE, body))
-        info = _classify_proof_macro(body) if direct_proof else None
+        info = _classify_proof_macro(name, body, all_defined_macros) if direct_proof else None
         if has_cfg and info is not None:
             info = {**info, "ambiguous": True}
-        entry = {
-            "start": match.start(),
+        ordered_top_macros.append({
+            "start": start,
             "name": name,
             "body": body,
             "has_cfg": has_cfg,
             "is_proof": direct_proof,
             "info": info,
-        }
-        ordered_top_macros.append(entry)
+        })
 
-    # Propagate forwarding dependencies (e.g. `prove_for_one!` calling `prove_for_free_slots!`)
-    # and mark conditional non-proof redefinitions of an active proof macro as ambiguous.
+    # Propagate forwarding dependencies (e.g. `prove_for_one!` calling `prove_for_free_slots!`),
+    # fail closed on any other macro calling non-builtin macros, and mark conditional
+    # non-proof redefinitions of an active proof macro as ambiguous.
     changed = True
     while changed:
         changed = False
@@ -1291,20 +1410,23 @@ def _extract_proof_rules(source):
                     known_proof = {
                         k: v[1] for k, v in active_by_name.items() if v[0] and v[1] is not None
                     }
-                    fwd = _classify_forwarding_macro(entry["body"], known_proof)
+                    fwd = _classify_forwarding_macro(
+                        entry["body"],
+                        known_proof,
+                        set(active_by_name),
+                        all_defined_macros,
+                    )
                     if fwd is not None:
                         entry["is_proof"] = True
                         entry["info"] = {**fwd, "ambiguous": True} if entry["has_cfg"] else fwd
                         changed = True
             active_by_name[name] = (entry["is_proof"], entry["info"])
 
+    top_macro_defs = {}
     for entry in ordered_top_macros:
         top_macro_defs.setdefault(entry["name"], []).append(
             (entry["start"], entry["is_proof"], entry["info"])
         )
-
-    def _in_span(pos, spans):
-        return any(s <= pos < e for s, e in spans)
 
     mod_spans = []
     split = set()
@@ -1328,7 +1450,7 @@ def _extract_proof_rules(source):
             prec = [d for d in defs if d[0] < match.start()]
             if prec:
                 outer_before_mod[mname] = (prec[-1][1], prec[-1][2])
-        if _module_contains_proof(body_inner, outer_before_mod):
+        if _module_contains_proof(body_inner, outer_before_mod, all_defined_macros):
             split.add(name)
 
     for match in re.finditer(
@@ -1340,54 +1462,56 @@ def _extract_proof_rules(source):
         ):
             plain.add(match.group(1))
 
-    # Top-level invocations (brace depth 0) resolved against their latest preceding depth-0 def.
-    for macro, defs in top_macro_defs.items():
-        if not any(is_proof for _, is_proof, _ in defs):
+    # Resolve every depth-0 macro invocation fail-closed against preceding depth-0 definitions.
+    for match in re.finditer(r"\b([A-Za-z_]\w*)\s*!\s*([(\[{])", cleaned):
+        if (
+            depths[match.start()] != 0
+            or _in_span(match.start(), macro_spans)
+            or _in_span(match.start(), mod_spans)
+        ):
             continue
-        for match in re.finditer(rf"\b{re.escape(macro)}\s*!\s*([(\[{{])", cleaned):
-            if depths[match.start()] != 0 or _in_span(match.start(), macro_spans) or _in_span(
-                match.start(), mod_spans
-            ):
-                continue
-            preceding = [entry for entry in defs if entry[0] < match.start()]
-            if not preceding:
-                plain.add(f"<unsupported_macro_invocation:{macro}>")
-                continue
-            _, is_proof, info = preceding[-1]
-            if not is_proof:
-                continue
-            arg_text, _ = _scan_delimited(cleaned, match.end() - 1)
-            if arg_text is None or info["ambiguous"]:
-                plain.add(f"<unsupported_macro_invocation:{macro}>")
-                continue
-            if info["generates_mod"]:
+        macro = match.group(1)
+        if macro == "macro_rules":
+            continue
+        arg_text, _ = _scan_delimited(cleaned, match.end() - 1)
+        defs = top_macro_defs.get(macro)
+        if defs is None:
+            if re.match(r"^prove_for_\w+$", macro) and arg_text is not None:
                 mod_match = re.match(r"\s*([A-Za-z_]\w*)\b", arg_text)
                 if mod_match:
                     split.add(mod_match.group(1))
+                    continue
+            plain.add(f"<unsupported_macro_invocation:{macro}>")
+            continue
+        preceding = [entry for entry in defs if entry[0] < match.start()]
+        if not preceding:
+            plain.add(f"<unsupported_macro_invocation:{macro}>")
+            continue
+        _, is_proof, info = preceding[-1]
+        if not is_proof:
+            continue
+        if arg_text is None or info["ambiguous"]:
+            plain.add(f"<unsupported_macro_invocation:{macro}>")
+            continue
+        if info["generates_mod"]:
+            mod_match = re.match(r"\s*([A-Za-z_]\w*)\b", arg_text)
+            if mod_match:
+                split.add(mod_match.group(1))
+            else:
+                plain.add(f"<unsupported_macro_invocation:{macro}>")
+            continue
+        plain.update(info["literal"])
+        if info["param_indices"]:
+            call_args = [a for a in _split_top_level_commas(arg_text) if a]
+            if len(call_args) != info["arity"]:
+                plain.add(f"<unsupported_macro_invocation:{macro}>")
+                continue
+            for idx in info["param_indices"]:
+                candidate = call_args[idx]
+                if re.fullmatch(r"[A-Za-z_]\w*", candidate):
+                    plain.add(candidate)
                 else:
                     plain.add(f"<unsupported_macro_invocation:{macro}>")
-                continue
-            plain.update(info["literal"])
-            if info["param_indices"]:
-                call_args = [a for a in _split_top_level_commas(arg_text) if a]
-                if len(call_args) != info["arity"]:
-                    plain.add(f"<unsupported_macro_invocation:{macro}>")
-                    continue
-                for idx in info["param_indices"]:
-                    candidate = call_args[idx]
-                    if re.fullmatch(r"[A-Za-z_]\w*", candidate):
-                        plain.add(candidate)
-                    else:
-                        plain.add(f"<unsupported_macro_invocation:{macro}>")
-
-    # Preserve discovery of external/imported `prove_for_*!` invocations at depth 0.
-    for match in re.finditer(r"\b(prove_for_\w+)\s*!\s*[(\[{]\s*(\w+)", cleaned):
-        if depths[match.start()] != 0 or _in_span(match.start(), macro_spans) or _in_span(
-            match.start(), mod_spans
-        ):
-            continue
-        if match.group(1) not in top_macro_defs:
-            split.add(match.group(2))
 
     return plain | split
 

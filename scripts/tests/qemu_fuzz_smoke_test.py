@@ -214,6 +214,39 @@ class GuestEvidenceTests(unittest.TestCase):
             (run / "authenticated-returns.json").write_text(orig_receipt)
             (run / "syz-result.host.bin").write_bytes(orig_bin)
 
+        # Duplicate program digest across two distinct seeds (even when each run's
+        # serial, receipt, and result binary mutually agree) must fail closed.
+        run0 = self.root / "nilix-syz-v2-0"
+        run1 = self.root / "nilix-syz-v2-1"
+        r0_receipt = json.loads((run0 / "authenticated-returns.json").read_text())
+        orig_r1_serial = (run1 / "serial.log").read_text()
+        orig_r1_receipt = (run1 / "authenticated-returns.json").read_text()
+        orig_r1_bin = (run1 / "syz-result.host.bin").read_bytes()
+        try:
+            r1_receipt = json.loads(orig_r1_receipt)
+            old_prog = r1_receipt["program"]
+            r1_receipt["program"] = r0_receipt["program"]
+            (run1 / "serial.log").write_text(
+                orig_r1_serial.replace(f"program={old_prog}", f"program={r0_receipt['program']}")
+            )
+            (run1 / "authenticated-returns.json").write_text(json.dumps(r1_receipt))
+            (run1 / "syz-result.host.bin").write_bytes(
+                _build_result_bin(
+                    r1_receipt["sequence"],
+                    r1_receipt["run"],
+                    r1_receipt["program"],
+                    r1_receipt["returns"],
+                    1,
+                    "c" * 64,
+                )
+            )
+            with self.assertRaisesRegex(RuntimeError, "duplicate program digest across runs"):
+                check_guest_evidence(self.root, self.output)
+        finally:
+            (run1 / "serial.log").write_text(orig_r1_serial)
+            (run1 / "authenticated-returns.json").write_text(orig_r1_receipt)
+            (run1 / "syz-result.host.bin").write_bytes(orig_r1_bin)
+
     def test_complete_fixture(self):
         check_guest_evidence(self.root, self.output)
 
@@ -294,12 +327,13 @@ class GuestEvidenceTests(unittest.TestCase):
             ("single_sigterm", 30, False, False, False),
             ("repeated_sigterm_during_cleanup", 30, True, False, False),
             ("sigterm_during_timeout_cleanup", 0.25, False, False, False),
-            ("sigterm_during_finally_inspection", 0.25, False, False, True),
+            ("sigterm_during_finally_inspection", 30, False, True, True),
             ("sigterm_during_successful_leader_cleanup", 30, False, True, False),
         ):
             with self.subTest(mode=mode):
                 child_pid_file = self.root / f"{mode}-child.pid"
                 cleanup_marker = self.root / f"{mode}-cleanup-entered"
+                inspect_marker = self.root / f"{mode}-inspect-sigterm-sent"
                 if leader_exits_ok:
                     desc_code = (
                         "import os, signal, time\n"
@@ -335,6 +369,8 @@ class GuestEvidenceTests(unittest.TestCase):
                         "def wrapped_alive(pgid):\n"
                         "    if not sent[0]:\n"
                         "        sent[0] = True\n"
+                        f"        assert not pathlib.Path({str(cleanup_marker)!r}).exists()\n"
+                        f"        pathlib.Path({str(inspect_marker)!r}).write_text('1')\n"
                         "        os.kill(os.getpid(), signal.SIGTERM)\n"
                         "    return real_alive(pgid)\n"
                         "mod._pgrp_alive = wrapped_alive\n"
@@ -376,6 +412,15 @@ class GuestEvidenceTests(unittest.TestCase):
                 rc = gate_proc.wait(timeout=5)
                 elapsed = time.monotonic() - began_wait
                 self.assertEqual(rc, -signal.SIGTERM, f"{mode}: expected -SIGTERM, got {rc}")
+                if sig_on_inspect:
+                    self.assertTrue(
+                        inspect_marker.exists(),
+                        f"{mode}: SIGTERM was not delivered during initial finally _pgrp_alive inspection",
+                    )
+                    self.assertTrue(
+                        cleanup_marker.exists(),
+                        f"{mode}: teardown did not run after inspection-time SIGTERM",
+                    )
                 # Fast post-SIGKILL leader reaping must not stall for the full 5s kill window.
                 self.assertLess(elapsed, 3.0)
                 with self.assertRaises(ProcessLookupError):

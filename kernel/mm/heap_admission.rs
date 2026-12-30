@@ -769,7 +769,6 @@ impl HeapOwner {
         self.total.snapshot().used_bytes == 0
     }
 
-    #[cfg(any(test, feature = "host_harness"))]
     #[inline]
     pub fn class_used_bytes(&self, class: HeapClass) -> usize {
         let (committed, reserved) = unpack(self.classes[class.index()].load(Ordering::Acquire));

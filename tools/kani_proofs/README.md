@@ -34,7 +34,10 @@ make kani-mutations                        # plant known bugs; each must be caug
 ## What is proven
 
 Rules are in `src/*/proofs.rs`; `rules.json` lists every rule and case that
-must run. The runner fails if one is missing, unlisted, fails or times out.
+must run. The runner's static source check fails if a supported proof
+declaration is missing, unlisted, or uses an unsupported macro form, and
+execution fails if any selected harness fails or times out (see *Evidence
+controls* below).
 
 ### Capability table (`cap`)
 

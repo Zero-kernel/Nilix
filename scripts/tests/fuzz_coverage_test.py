@@ -144,10 +144,67 @@ class FuzzCoverageTests(unittest.TestCase):
                     "    stateful::pipe_sequence(data.first().copied().unwrap_or(0), data);\n"
                     "});\n",
                 ),
+                (
+                    "oversized_slice_input_type",
+                    "#![no_main]\n"
+                    "use libfuzzer_sys::fuzz_target;\n"
+                    "fuzz_target!(|data: [u8; 8192]| {\n"
+                    "    nilix_fuzz::stateful::heap_owner_sequence(data);\n"
+                    "    nilix_fuzz::stateful::pipe_sequence(data.first().copied().unwrap_or(0), data);\n"
+                    "});\n",
+                ),
+                (
+                    "untyped_callback_param",
+                    "#![no_main]\n"
+                    "use libfuzzer_sys::fuzz_target;\n"
+                    "fuzz_target!(|data| {\n"
+                    "    nilix_fuzz::stateful::heap_owner_sequence(data);\n"
+                    "    nilix_fuzz::stateful::pipe_sequence(data.first().copied().unwrap_or(0), data);\n"
+                    "});\n",
+                ),
             ):
                 target_file.write_text(fake_src)
                 with self.subTest(mode=whole_mode), self.assertRaises(ValueError):
                     validate_contract(temp_root, self.contract)
+
+            # Oversized or extra tuple fields on tuple-typed targets (e.g. fuzz_syscall, fuzz_futex_ops)
+            # must be rejected so Arbitrary decoding cannot silently starve the production oracle.
+            target_file.write_text(original)
+            for tuple_target, bad_src in (
+                (
+                    "fuzz_syscall.rs",
+                    "#![no_main]\n"
+                    "use libfuzzer_sys::fuzz_target;\n"
+                    "fuzz_target!(|input: (u64, u64, [u8; 8192])| {\n"
+                    "    nilix_fuzz::stateful::syscall_address(input.0, input.1);\n"
+                    "});\n",
+                ),
+                (
+                    "fuzz_futex_ops.rs",
+                    "#![no_main]\n"
+                    "use libfuzzer_sys::fuzz_target;\n"
+                    "fuzz_target!(|input: (u32, u32, u8)| {\n"
+                    "    nilix_fuzz::stateful::futex_word(input.0, input.1);\n"
+                    "});\n",
+                ),
+            ):
+                tf = temp_root / "fuzz/fuzz_targets" / tuple_target
+                orig_tf = tf.read_text()
+                try:
+                    tf.write_text(bad_src)
+                    with self.subTest(tuple_target=tuple_target), self.assertRaises(ValueError):
+                        validate_contract(temp_root, self.contract)
+                finally:
+                    tf.write_text(orig_tf)
+
+            # Swapping regression lists between targets must be rejected even when global test set matches.
+            swapped_regs = copy.deepcopy(self.contract)
+            swapped_regs["targets"]["fuzz_ipc_message"]["regressions"], swapped_regs["targets"]["fuzz_syscall"]["regressions"] = (
+                swapped_regs["targets"]["fuzz_syscall"]["regressions"],
+                swapped_regs["targets"]["fuzz_ipc_message"]["regressions"],
+            )
+            with self.assertRaises(ValueError):
+                validate_contract(temp_root, swapped_regs)
 
             # Swapping Cargo [[bin]] paths between production and model-only targets must be rejected.
             target_file.write_text(original)

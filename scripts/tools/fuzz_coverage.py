@@ -195,7 +195,7 @@ DIRECT_ORACLE_CALL_RE = re.compile(
 WHOLE_COMPONENT_FILE_RE = re.compile(
     r"^\s*#\s*!\s*\[\s*no_main\s*\]\s*"
     r"use\s+libfuzzer_sys\s*::\s*fuzz_target\s*;\s*"
-    r"fuzz_target\s*!\s*\(\s*\|\s*(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:[^|]*)?\|\s*\{",
+    r"fuzz_target\s*!\s*\(\s*\|\s*(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*([^|]+)\|\s*\{",
     re.S,
 )
 
@@ -250,8 +250,25 @@ def _is_safe_first_byte_expr(norm_expr, param_name, allow_u64_cast=False):
     return False
 
 
-def _validate_oracle_call_args(oracle_name, args_text, param_name):
-    """Enforce per-oracle argument shapes for EVERY argument so no call can diverge or drop input."""
+EXPECTED_ORACLE_INPUT_TYPES = {
+    "heap_owner_sequence": "&[u8]",
+    "scheduler_sequence": "&[u8]",
+    "signal_sequence": "&[u8]",
+    "pipe_sequence": "&[u8]",
+    "cgroup_sequence": "&[u8]",
+    "futex_word": "(u32,u32)",
+    "syscall_address": "(u64,u64)",
+}
+
+
+def _validate_oracle_call_args(oracle_name, args_text, param_name, norm_param_type):
+    """Enforce per-oracle callback input type and argument shapes so no call can drop input."""
+    expected_type = EXPECTED_ORACLE_INPUT_TYPES.get(oracle_name)
+    if expected_type is not None and norm_param_type != expected_type:
+        raise ValueError(
+            f"oracle {oracle_name!r} requires callback input type {expected_type!r}, "
+            f"got {norm_param_type!r}"
+        )
     args = [a for a in _split_top_level_commas(args_text) if a]
     norm = [_normalize_ws(a) for a in args]
     if oracle_name in ("heap_owner_sequence", "scheduler_sequence", "signal_sequence"):
@@ -296,18 +313,20 @@ def _extract_direct_oracle_calls(code_text):
     Enforces a strict whole-file grammar for `production-component` targets:
     the entire file must contain only `#![no_main]`,
     `use libfuzzer_sys::fuzz_target;`, and a single unconditional
-    `fuzz_target!(|<param>: ...| { ... });` whose body consists exclusively of
-    direct, unattributed `nilix_fuzz::stateful::<oracle>(...)` calls with the
-    expected per-oracle fuzz input arguments. Rejects conditional callbacks,
-    local `mod stateful` substitutions, alternate imports, and extra items.
+    `fuzz_target!(|<param>: <expected_type>| { ... });` whose body consists
+    exclusively of direct, unattributed `nilix_fuzz::stateful::<oracle>(...)`
+    calls with the expected per-oracle fuzz input type and arguments. Rejects
+    conditional callbacks, local `mod stateful` substitutions, alternate
+    imports, oversized/extra tuple fields, and extra items.
     """
     head = WHOLE_COMPONENT_FILE_RE.match(code_text)
     if not head:
         raise ValueError(
             "production-component target must match strict whole-file grammar "
-            "(#![no_main], use libfuzzer_sys::fuzz_target;, single unconditional fuzz_target!)"
+            "(#![no_main], use libfuzzer_sys::fuzz_target;, single unconditional typed fuzz_target!)"
         )
     param_name = head.group(1)
+    norm_param_type = _normalize_ws(head.group(2))
     end_brace = _scan_balanced(code_text, head.end() - 1)
     if end_brace is None:
         raise ValueError("unbalanced braces in fuzz_target! block")
@@ -335,7 +354,7 @@ def _extract_direct_oracle_calls(code_text):
             raise ValueError(
                 f"oracle call {match.group(1)!r} contains forbidden control-flow/closure/macro token"
             )
-        _validate_oracle_call_args(match.group(1), args_text, param_name)
+        _validate_oracle_call_args(match.group(1), args_text, param_name, norm_param_type)
         called.add(match.group(1))
     return called
 
@@ -349,20 +368,25 @@ MANDATORY_PRODUCTION_ORACLES = {
     "fuzz_syscall": {"real:syscall_address"},
 }
 
-MANDATORY_REQUIRED_TESTS = {
-    "properties::tests::path_properties_regression",
-    "properties::tests::physical_range_properties_regression",
+MANDATORY_TARGET_REGRESSIONS = {
+    "fuzz_cgroup_ops": {"stateful::tests::cgroup_state_machine"},
+    "fuzz_futex_ops": {"stateful::tests::futex_arithmetic_differential"},
+    "fuzz_ipc_message": {
+        "stateful::tests::pipe_state_machine",
+        "stateful::tests::heap_owner_state_machine",
+    },
+    "fuzz_memory_ops": {"properties::tests::physical_range_properties_regression"},
+    "fuzz_scheduler": {"stateful::tests::scheduler_state_machine"},
+    "fuzz_signal_delivery": {"stateful::tests::signal_state_machine"},
+    "fuzz_syscall": {"stateful::tests::syscall_address_differential"},
+    "fuzz_vfs_path": {"properties::tests::path_properties_regression"},
+}
+
+MANDATORY_ADDITIONAL_REQUIRED_TESTS = {
     "stateful::tests::cgroup_hierarchy_rejection_rolls_back",
-    "stateful::tests::cgroup_state_machine",
     "stateful::tests::concurrent_pid_admission_never_exceeds_limit",
     "stateful::tests::failed_heap_growth_preserves_owner_ledger",
-    "stateful::tests::futex_arithmetic_differential",
-    "stateful::tests::heap_owner_state_machine",
     "stateful::tests::hostile_signal_context_properties",
-    "stateful::tests::pipe_state_machine",
-    "stateful::tests::scheduler_state_machine",
-    "stateful::tests::signal_state_machine",
-    "stateful::tests::syscall_address_differential",
 }
 
 
@@ -441,9 +465,20 @@ def validate_contract(root, contract):
             )
     if not required or any(name.startswith("mock_kernel::") for name in required):
         raise ValueError("required tests must exercise production oracles")
-    missing_mandatory = MANDATORY_REQUIRED_TESTS - required
-    if missing_mandatory:
-        raise ValueError(f"mandatory regression tests missing from contract: {sorted(missing_mandatory)}")
+    for target_name, mandatory_regs in MANDATORY_TARGET_REGRESSIONS.items():
+        entry = targets.get(target_name)
+        target_regs = set(entry["regressions"]) if entry else set()
+        if not entry or not mandatory_regs <= target_regs:
+            raise ValueError(
+                f"mandatory target regressions drifted for {target_name}: "
+                f"expected {sorted(mandatory_regs)}, got {sorted(target_regs)}"
+            )
+    additional_regs = set(contract["additional_required_tests"])
+    missing_additional = MANDATORY_ADDITIONAL_REQUIRED_TESTS - additional_regs
+    if missing_additional:
+        raise ValueError(
+            f"mandatory additional required tests missing from contract: {sorted(missing_additional)}"
+        )
     return required
 
 
