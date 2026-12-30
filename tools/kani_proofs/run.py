@@ -1031,6 +1031,9 @@ def _is_kani_cover_call(text, pos, callee, bound_names=()):
         if not seg_m:
             leading_sep = True
             break
+        # Reject metavariable-qualified path segments like `$kani::cover!`.
+        if before_sep[:seg_m.start()].rstrip().endswith("$"):
+            return False
         segments.append(seg_m.group(1))
         cursor = seg_m.start()
     segments.reverse()
@@ -1068,10 +1071,12 @@ def _mask_spans(text, spans):
 
 
 def _collect_bound_names(text, excluded_spans=()):
-    """Collect every name introduced via `macro_rules!` or any `use` item (including grouped imports)."""
+    """Collect every name introduced via `macro_rules!`, `mod`, or any `use` item."""
     scan_text = _mask_spans(text, excluded_spans)
     bound = set()
     for m in re.finditer(r"\bmacro_rules\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*[(\[{]", scan_text):
+        bound.add(m.group(1))
+    for m in re.finditer(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\b", scan_text):
         bound.add(m.group(1))
     for m in re.finditer(r"\buse\b([^;]+);", scan_text):
         for ident in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", m.group(1)):
@@ -1138,6 +1143,27 @@ def _classify_proof_macro(macro_name, body, bound_names=()):
                 "arity": None,
                 "ambiguous": True,
             }
+        # Reject any metavariable-dependent attribute path (e.g. `#[kani::$attr]`, `#[$tool::proof]`),
+        # while still permitting metavariables inside literal attribute arguments like `#[kani::unwind($bound)]`.
+        for attr_m in re.finditer(r"#\s*\[", transcriber):
+            attr_inner, _ = _scan_delimited(transcriber, attr_m.end() - 1)
+            if attr_inner is None:
+                return {
+                    "literal": [],
+                    "generates_mod": False,
+                    "param_indices": [],
+                    "arity": None,
+                    "ambiguous": True,
+                }
+            attr_path = re.split(r"[(=]", attr_inner, maxsplit=1)[0]
+            if "$" in attr_path:
+                return {
+                    "literal": [],
+                    "generates_mod": False,
+                    "param_indices": [],
+                    "arity": None,
+                    "ambiguous": True,
+                }
         mod_spans = []
         for mod_m in re.finditer(
             r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(\$?[A-Za-z_][A-Za-z0-9_]*)\s*\{",
@@ -1341,6 +1367,7 @@ def _module_contains_proof(body, all_bound_names):
     not an unqualified built-in expression macro or exact `kani::cover!`.
     """
     local_macro_spans = []
+    local_macro_body_spans = []
     for m in re.finditer(r"\bmacro_rules\s*!\s*[A-Za-z_][A-Za-z0-9_]*\s*([(\[{])", body):
         if any(s <= m.start() < e for s, e in local_macro_spans):
             continue
@@ -1348,9 +1375,11 @@ def _module_contains_proof(body, all_bound_names):
         if m_body is None:
             return True
         local_macro_spans.append((m.start(), end_pos))
+        # Mask ONLY the interior of the macro body so `macro_rules! NAME {` headers remain visible.
+        local_macro_body_spans.append((m.end(), end_pos - 1))
 
     inert_stringify_spans, defined = _resolve_inert_stringify_and_bindings(
-        body, excluded_spans=local_macro_spans, inherited_bound=all_bound_names
+        body, excluded_spans=local_macro_body_spans, inherited_bound=all_bound_names
     )
 
     proof_tok_re = re.compile(ANY_KANI_PROOF_TOKEN_RE)
@@ -1422,6 +1451,7 @@ def _extract_proof_rules(source):
     # Collect depth-0 `macro_rules!` definitions (ignoring anything inside {}, (), [],
     # or nested inside another `macro_rules!` body).
     macro_spans = []
+    macro_body_spans = []
     raw_top_macros = []
     for match in re.finditer(r"\bmacro_rules\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*([(\[{])", cleaned):
         if _in_span(match.start(), macro_spans):
@@ -1430,14 +1460,17 @@ def _extract_proof_rules(source):
         if body is None:
             continue
         macro_spans.append((match.start(), end_pos))
+        # Mask ONLY the interior of the macro body so `macro_rules! NAME {` headers remain visible.
+        macro_body_spans.append((match.end(), end_pos - 1))
         if depths[match.start()] != 0:
             continue
         raw_top_macros.append((match.start(), match.group(1), body))
 
     # Resolve inert `stringify!(...)` spans and active bound names across the file
-    # (excluding inert `stringify!` token trees from creating fictitious bindings).
+    # (excluding macro bodies and inert `stringify!` token trees, while keeping
+    # `macro_rules! NAME` headers visible so local definitions like `macro_rules! stringify` bind!).
     stringify_spans, all_bound_names = _resolve_inert_stringify_and_bindings(
-        cleaned, excluded_spans=macro_spans
+        cleaned, excluded_spans=macro_body_spans
     )
 
     top_def_counts = {}
@@ -1468,7 +1501,7 @@ def _extract_proof_rules(source):
     plain = set()
     if re.search(
         r"#\s*\[\s*macro_use\s*\](?:\s|#\s*\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?mod\b",
-        cleaned,
+        _mask_spans(cleaned, macro_spans + stringify_spans),
     ):
         plain.add("<unsupported_macro_invocation:macro_use>")
 

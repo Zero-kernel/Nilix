@@ -403,6 +403,12 @@ def _extract_unconditional_fuzz_target(code_text, target_name):
     """Ensure a target contains exactly one unconditional `fuzz_target!(|<p>: <ty>| { ... });`."""
     if re.search(r"\bmod\s+(?:stateful|properties|qemu_executor|kernel_core|net)\b", code_text):
         raise ValueError(f"local production module shadow not allowed in {target_name}")
+    # Count EVERY `fuzz_target!` invocation in the file (including untyped or expression-form callbacks).
+    all_ft = re.findall(r"\bfuzz_target\s*!", code_text)
+    if len(all_ft) != 1:
+        raise ValueError(
+            f"{target_name} must contain exactly one fuzz_target! invocation, found {len(all_ft)}"
+        )
     matches = list(
         re.finditer(
             r"\bfuzz_target\s*!\s*\(\s*\|\s*(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*([^|]+)\|\s*\{",
@@ -411,31 +417,83 @@ def _extract_unconditional_fuzz_target(code_text, target_name):
     )
     if len(matches) != 1:
         raise ValueError(
-            f"{target_name} must contain exactly one typed fuzz_target! callback, found {len(matches)}"
+            f"{target_name} must contain a typed block-form fuzz_target! callback"
         )
     match = matches[0]
-    prefix = code_text[:match.start()].rstrip()
-    if re.search(r"#\s*\[\s*(?:cfg|cfg_attr)\b[^\]]*\]\s*$", prefix):
-        raise ValueError(f"conditional #[cfg] on fuzz_target! not allowed in {target_name}")
+    prefix = code_text[:match.start()]
+    if re.search(r"#\s*\[\s*(?:cfg|cfg_attr)\b", prefix):
+        raise ValueError(f"conditional #[cfg] not allowed in {target_name}")
     end_brace = _scan_balanced(code_text, match.end() - 1)
     if end_brace is None:
         raise ValueError(f"unbalanced braces in fuzz_target! block of {target_name}")
+    trailing = code_text[end_brace:]
+    close_m = re.match(r"\s*\)\s*;", trailing)
+    if not close_m:
+        raise ValueError(f"malformed fuzz_target! terminator in {target_name}")
+    after_ft = trailing[close_m.end():].strip()
     body = code_text[match.end():end_brace - 1]
     if re.search(r"\bstringify\s*!", body) or re.search(r"#\s*\[\s*(?:cfg|cfg_attr)\b", body):
         raise ValueError(f"cfg/stringify not allowed inside fuzz_target! body of {target_name}")
     if re.search(r"\bif\s+false\b", body):
         raise ValueError(f"dead `if false` branch not allowed in {target_name}")
-    return match.group(1), _normalize_ws(match.group(2)), body
+    return prefix.strip(), match.group(1), _normalize_ws(match.group(2)), body, after_ft
+
+
+def _validate_derive_arbitrary_struct(prefix, struct_name, expected_fields, target_name):
+    """Validate whole-file header and unattributed `#[derive(Arbitrary, ...)] struct` fields."""
+    header_re = re.compile(
+        r"^#\s*!\s*\[\s*no_main\s*\]\s*"
+        r"(?:use\s+arbitrary\s*::\s*Arbitrary\s*;\s*use\s+libfuzzer_sys\s*::\s*fuzz_target\s*;"
+        r"|use\s+libfuzzer_sys\s*::\s*fuzz_target\s*;\s*use\s+arbitrary\s*::\s*Arbitrary\s*;)\s*"
+        r"#\s*\[\s*derive\s*\(([^)]*)\)\s*\]\s*"
+        rf"struct\s+{re.escape(struct_name)}\s*\{{",
+        re.S,
+    )
+    hm = header_re.match(prefix)
+    if not hm or not re.search(r"\bArbitrary\b", hm.group(1)):
+        raise ValueError(f"{target_name} header must declare #[derive(Arbitrary, ...)] struct {struct_name}")
+    end_struct = _scan_balanced(prefix, hm.end() - 1)
+    if end_struct is None or prefix[end_struct:].strip():
+        raise ValueError(f"{target_name} has unexpected items around struct {struct_name}")
+    struct_body = prefix[hm.end():end_struct - 1]
+    # Reject field-level attributes like `#[arbitrary(default)]` or `#[arbitrary(with = ...)]`.
+    if "#" in struct_body:
+        raise ValueError(
+            f"{target_name} struct {struct_name} must not use field attributes (e.g. #[arbitrary(default)])"
+        )
+    fields = []
+    for raw_field in _split_top_level_commas(struct_body):
+        if not raw_field:
+            continue
+        fm = re.fullmatch(r"(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_]\w*)\s*:\s*(.+)", raw_field, re.S)
+        if not fm:
+            raise ValueError(f"{target_name} invalid struct field {raw_field!r}")
+        fields.append((fm.group(1), _normalize_ws(fm.group(2))))
+    if fields != expected_fields:
+        raise ValueError(
+            f"{target_name} struct {struct_name} fields {fields!r} != expected {expected_fields!r}"
+        )
 
 
 def _validate_parser_target(code_text, target_name):
-    """Enforce target-specific callback structure and fuzz-input flow for production-parser targets."""
-    param_name, norm_type, body = _extract_unconditional_fuzz_target(code_text, target_name)
+    """Enforce whole-file callback structure and fuzz-input flow for production-parser targets."""
+    prefix, param_name, norm_type, body, after_ft = _extract_unconditional_fuzz_target(
+        code_text, target_name
+    )
+    if after_ft:
+        raise ValueError(f"unexpected trailing items after fuzz_target! in {target_name}: {after_ft!r}")
     stmts = _split_top_level_statements(body)
     if not stmts:
         raise ValueError(f"{target_name} fuzz_target! body must not be empty")
 
+    simple_header_re = re.compile(
+        r"^#\s*!\s*\[\s*no_main\s*\]\s*use\s+libfuzzer_sys\s*::\s*fuzz_target\s*;$",
+        re.S,
+    )
+
     if target_name == "fuzz_elf_loader":
+        if not simple_header_re.fullmatch(prefix):
+            raise ValueError(f"{target_name} has unexpected top-level header items")
         if norm_type != "&[u8]":
             raise ValueError(f"{target_name} requires callback input type '&[u8]', got {norm_type!r}")
         expected = f"let_=kernel_core::validate_elf_image({param_name})"
@@ -444,6 +502,8 @@ def _validate_parser_target(code_text, target_name):
                 f"{target_name} must unconditionally call kernel_core::validate_elf_image({param_name}), got {stmts!r}"
             )
     elif target_name == "fuzz_memory_ops":
+        if not simple_header_re.fullmatch(prefix):
+            raise ValueError(f"{target_name} has unexpected top-level header items")
         if norm_type != "(u64,u64,u8)":
             raise ValueError(f"{target_name} requires callback input type '(u64,u64,u8)', got {norm_type!r}")
         if len(stmts) == 1:
@@ -465,12 +525,9 @@ def _validate_parser_target(code_text, target_name):
         else:
             raise ValueError(f"{target_name} has unexpected statements: {stmts!r}")
     elif target_name == "fuzz_vfs_path":
-        if not re.search(
-            rf"#\s*\[\s*derive\s*\([^)]*\bArbitrary\b[^)]*\)\s*\]\s*struct\s+{re.escape(norm_type)}\s*\{{[^}}]*\bpath\s*:\s*String\b[^}}]*\bsecond\s*:\s*String\b",
-            code_text,
-            re.S,
-        ):
-            raise ValueError(f"{target_name} input struct {norm_type!r} missing Arbitrary String fields")
+        _validate_derive_arbitrary_struct(
+            prefix, norm_type, [("path", "String"), ("second", "String")], target_name
+        )
         expected_stmts = [
             f"nilix_fuzz::properties::check_path(&{param_name}.path)",
             f"nilix_fuzz::properties::check_path(&{param_name}.second)",
@@ -478,48 +535,81 @@ def _validate_parser_target(code_text, target_name):
         if [_normalize_ws(s) for s in stmts] != expected_stmts:
             raise ValueError(f"{target_name} must call check_path on both input strings, got {stmts!r}")
     elif target_name == "fuzz_network_packet":
-        if not re.search(
-            rf"#\s*\[\s*derive\s*\([^)]*\bArbitrary\b[^)]*\)\s*\]\s*struct\s+{re.escape(norm_type)}\s*\{{[^}}]*\bprotocol\s*:\s*u8\b[^}}]*\bdata\s*:\s*Vec\s*<\s*u8\s*>",
-            code_text,
-            re.S,
-        ):
-            raise ValueError(f"{target_name} input struct {norm_type!r} missing Arbitrary protocol/data fields")
+        _validate_derive_arbitrary_struct(
+            prefix, norm_type, [("protocol", "u8"), ("data", "Vec<u8>")], target_name
+        )
         if re.search(r"\breturn\b|\|\|", body):
             raise ValueError(f"{target_name} must not contain early returns or closures")
+        if len(stmts) != 5:
+            raise ValueError(
+                f"{target_name} must contain exactly 5 canonical parser statements, got {len(stmts)}"
+            )
         norm_stmts = [_normalize_ws(s) for s in stmts]
         if not re.fullmatch(
             rf"let\s+data\s*=\s*&\s*{re.escape(param_name)}\s*\.\s*data\s*\[\s*\.\.\s*\]",
             stmts[0],
         ):
-            raise ValueError(f"{target_name} must bind `let data = &{param_name}.data[..];` first")
-        for required_top in ("let_=net::parse_ethernet(data)", "let_=net::parse_arp(data)"):
-            if required_top not in norm_stmts:
-                raise ValueError(f"{target_name} missing unconditional top-level call {required_top!r}")
-        for call in ("net::parse_ipv4(data)", "net::parse_tcp_header(", "net::parse_udp_header(", "net::parse_icmp("):
-            if call not in _normalize_ws(body):
-                raise ValueError(f"{target_name} missing required parser call {call!r}")
+            raise ValueError(f"{target_name} statement 0 must bind `let data = &{param_name}.data[..];`")
+        if norm_stmts[1] != "let_=net::parse_ethernet(data)":
+            raise ValueError(f"{target_name} statement 1 must call net::parse_ethernet(data)")
+        if norm_stmts[2] != "let_=net::parse_arp(data)":
+            raise ValueError(f"{target_name} statement 2 must call net::parse_arp(data)")
+        expected_ipv4 = (
+            "ifletOk((_hdr,_opts,payload))=net::parse_ipv4(data){"
+            "let_=net::parse_tcp_header(payload);"
+            "let_=net::parse_udp_header(payload);"
+            "let_=net::parse_icmp(payload);"
+            "}"
+        )
+        if norm_stmts[3] != expected_ipv4:
+            raise ValueError(f"{target_name} statement 3 IPv4 transport parse chain drifted: {stmts[3]!r}")
+        expected_match = (
+            f"match{param_name}.protocol{{"
+            "6=>{ifletOk(hdr)=net::parse_tcp_header(data){let_=net::parse_tcp_options(data,&hdr);}}"
+            "17=>{let_=net::parse_udp_header(data);}"
+            "1=>{let_=net::parse_icmp(data);let_=net::icmp::parse_icmp_unchecked(data);}"
+            "_=>{}"
+            "}"
+        )
+        if norm_stmts[4] != expected_match:
+            raise ValueError(f"{target_name} statement 4 protocol dispatch drifted: {stmts[4]!r}")
     else:
         raise ValueError(f"unregistered production-parser target: {target_name}")
 
 
 def _validate_guest_target(code_text, target_name):
-    """Enforce target-specific callback structure and input flow for guest-e2e targets."""
+    """Enforce whole-file callback structure and input flow for guest-e2e targets."""
     if target_name != "fuzz_syscall_qemu":
         raise ValueError(f"unregistered guest-e2e target: {target_name}")
-    if not re.search(r"\buse\s+nilix_fuzz\s*::\s*qemu_executor\b", code_text):
+    prefix, param_name, norm_type, body, after_ft = _extract_unconditional_fuzz_target(
+        code_text, target_name
+    )
+    if not re.search(r"\buse\s+nilix_fuzz\s*::\s*qemu_executor\b", prefix):
         raise ValueError(f"guest-e2e target {target_name} must import nilix_fuzz::qemu_executor")
-    param_name, norm_type, body = _extract_unconditional_fuzz_target(code_text, target_name)
+    if not re.search(r"\bstatic\s+EXECUTOR\s*:\s*OnceLock\s*<\s*QemuExecutor\s*>", prefix):
+        raise ValueError(f"guest-e2e target {target_name} missing OnceLock<QemuExecutor> static")
     if norm_type != "&[u8]":
         raise ValueError(f"{target_name} requires callback input type '&[u8]', got {norm_type!r}")
+    if after_ft and not re.match(r"^fn\s+fail_boot\s*\(", after_ft):
+        raise ValueError(f"{target_name} has unexpected trailing items after fuzz_target!")
     stmts = _split_top_level_statements(body)
     if len(stmts) != 3:
         raise ValueError(
             f"{target_name} must have exactly 3 top-level statements (init executor, parse input, match execute), got {len(stmts)}"
         )
-    # Statement 0: initialize EXECUTOR via configured_executor()
-    if "configured_executor()" not in _normalize_ws(stmts[0]) or not re.match(r"let\s+([A-Za-z_]\w*)\s*=", stmts[0]):
-        raise ValueError(f"{target_name} statement 0 must initialize executor via configured_executor()")
-    exec_var = re.match(r"let\s+([A-Za-z_]\w*)\s*=", stmts[0]).group(1)
+    # Statement 0: strict OnceLock::get_or_init -> configured_executor() with NO early return or input inspection.
+    if re.search(r"\breturn\b", stmts[0]) or re.search(rf"\b{re.escape(param_name)}\b", stmts[0]):
+        raise ValueError(f"{target_name} statement 0 must not return early or inspect {param_name!r}")
+    m_exec = re.fullmatch(
+        r"let\s+([A-Za-z_]\w*)\s*=\s*EXECUTOR\s*\.\s*get_or_init\s*\(\s*\|\|\s*\{\s*"
+        r"configured_executor\s*\(\s*\)\s*\.\s*unwrap_or_else\s*\(\s*\|[^|]+\|\s*\{\s*"
+        r"fail_boot\s*\([^;]+\)\s*;\s*\}\s*\)\s*\}\s*\)",
+        stmts[0],
+        re.S,
+    )
+    if not m_exec:
+        raise ValueError(f"{target_name} statement 0 must strictly initialize EXECUTOR via configured_executor()")
+    exec_var = m_exec.group(1)
     # Statement 1: decode fuzz input parameter directly (rejecting `&[]` or other constants)
     m_parse = re.fullmatch(
         rf"let\s+Ok\(\s*([A-Za-z_]\w*)\s*\)\s*=\s*parse_fuzzer_input\(\s*{re.escape(param_name)}\s*\)\s*else\s*\{{\s*return\s*;\s*\}}",

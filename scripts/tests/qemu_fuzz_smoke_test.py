@@ -350,9 +350,11 @@ class GuestEvidenceTests(unittest.TestCase):
         orig_r1_bin = (run1 / "syz-result.host.bin").read_bytes()
         try:
             wrong_uname = {"syscalls": [{"number": 63, "args": [{"Output": {"capacity": 391}}]}]}
+            oversized_cap = {"syscalls": [{"number": 63, "args": [{"Output": {"capacity": 4097}}]}]}
             for bad_case, bad_prog_bytes, bad_prog_id in (
                 ("header_only_no_records", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", EXPECTED_PROGRAMS["uname"], self.auth_keys[1], include_payload=False)),
                 ("wrong_syscall_arg", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", wrong_uname, self.auth_keys[1])),
+                ("oversized_buffer_capacity_4097", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", oversized_cap, self.auth_keys[1])),
                 ("trailing_payload_bytes", *_build_program_bin(f"{1:016x}", f"{'a' * 31}1", EXPECTED_PROGRAMS["uname"], self.auth_keys[1], trailing_bytes=b"\x00" * 8)),
             ):
                 with self.subTest(bad_program_bin=bad_case):
@@ -456,8 +458,10 @@ class GuestEvidenceTests(unittest.TestCase):
                     return super().wait(timeout=0.1)
                 return super().wait(timeout=None)
 
+        import scripts.gates.qemu.qemu_fuzz_smoke as smoke_mod
+
         with patch("scripts.gates.qemu.qemu_fuzz_smoke.subprocess.Popen", ReadyTimedPopen):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(smoke_mod.AdapterTimeoutError):
                 run_adapter(
                     ["python3", "-c", script],
                     self.root,
@@ -470,8 +474,8 @@ class GuestEvidenceTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid, 0)
 
-        # Unkillable/persistent process group must raise an explicit cleanup error instead of returning 0.
-        import scripts.gates.qemu.qemu_fuzz_smoke as smoke_mod
+        # Unkillable/persistent process group must raise AdapterCleanupError (never AdapterTimeoutError or 0),
+        # and main() must record `cleanup-failed` rather than `timeout` in adapter.status.
 
         real_term_pg = smoke_mod._terminate_process_group
         with patch.object(smoke_mod, "_pgrp_alive", return_value=True), patch.object(
@@ -481,7 +485,7 @@ class GuestEvidenceTests(unittest.TestCase):
                 proc, grace_seconds=0.05, kill_grace_seconds=0.05
             ),
         ):
-            with self.assertRaisesRegex(RuntimeError, "failed to terminate adapter process group"):
+            with self.assertRaises(smoke_mod.AdapterCleanupError) as ctx:
                 run_adapter(
                     [sys.executable, "-c", "pass"],
                     self.root,
@@ -490,6 +494,23 @@ class GuestEvidenceTests(unittest.TestCase):
                     timeout_seconds=5,
                     grace_seconds=0.05,
                 )
+            self.assertNotIsInstance(ctx.exception, smoke_mod.AdapterTimeoutError)
+            self.assertIn("failed to terminate adapter process group", str(ctx.exception))
+
+        # Verify main() writes `cleanup-failed` (not `timeout`) when run_adapter raises AdapterCleanupError.
+        fake_esp = self.root / "fake-esp"
+        (fake_esp / "EFI/BOOT").mkdir(parents=True)
+        (fake_esp / "kernel.elf").write_bytes(b"k")
+        (fake_esp / "EFI/BOOT/BOOTX64.EFI").write_bytes(b"b")
+        gate_out = self.root / "gate-cleanup-test"
+        with patch.object(smoke_mod, "source_identity", return_value={"revision": "deadbeef"}), patch.object(
+            smoke_mod, "run_adapter", side_effect=smoke_mod.AdapterCleanupError("stuck pgrp")
+        ):
+            rc = smoke_mod.main(["--kernel", str(fake_esp / "kernel.elf"), "--artifacts", str(gate_out), "--timeout", "10"])
+        self.assertEqual(rc, 1)
+        gate_dirs = list(gate_out.glob("gate-*"))
+        self.assertEqual(len(gate_dirs), 1)
+        self.assertEqual((gate_dirs[0] / "adapter.status").read_text(), "cleanup-failed\n")
 
         # Synchronized external SIGTERM regressions:
         # 1. Ordinary SIGTERM

@@ -178,9 +178,10 @@ PROGRAM_HEADER_SIZE = 128
 RESULT_HEADER_SIZE = 128
 CALL_HEADER_SIZE = 16
 ARG_HEADER_SIZE = 24
-MAX_PROGRAM_SYSCALLS = 64
+MAX_PROGRAM_SIZE = 256 * 1024
+MAX_PROGRAM_SYSCALLS = 100
 MAX_SYSCALL_ARGS = 6
-MAX_BUFFER_CAPACITY = 65536
+MAX_BUFFER_CAPACITY = 4096
 KCOV_BITMAP_SIZE = 4096
 RESULT_TAG_SIZE = 32
 PROGRAM_DIGEST_OFFSET = 88
@@ -352,8 +353,10 @@ def _validate_program_binary(path, receipt, expected_program):
         raise RuntimeError(f"missing retained program binary artifact: {path.parent}")
     raw = path.read_bytes()
     syscall_count = len(expected_program["syscalls"])
-    if len(raw) < PROGRAM_HEADER_SIZE:
-        raise RuntimeError(f"program binary shorter than V2 header: {path}")
+    if len(raw) < PROGRAM_HEADER_SIZE or len(raw) > MAX_PROGRAM_SIZE:
+        raise RuntimeError(
+            f"program binary length {len(raw)} outside {PROGRAM_HEADER_SIZE}..={MAX_PROGRAM_SIZE}: {path}"
+        )
     if raw[:8] != PROGRAM_MAGIC:
         raise RuntimeError(f"invalid program binary magic: {path}")
     version, header_len = struct.unpack_from("<HH", raw, 8)
@@ -365,6 +368,7 @@ def _validate_program_binary(path, receipt, expected_program):
         or flags != 0
         or reserved0 != 0
         or raw[120:128] != b"\x00" * 8
+        or not (1 <= bin_syscalls <= MAX_PROGRAM_SYSCALLS)
         or bin_syscalls != syscall_count
         or kcov_len != KCOV_BITMAP_SIZE
     ):
@@ -591,6 +595,14 @@ def _pgrp_alive(pgid):
         return True
 
 
+class AdapterTimeoutError(RuntimeError):
+    """Raised when the outer adapter deadline expires."""
+
+
+class AdapterCleanupError(RuntimeError):
+    """Raised when adapter process-group termination cannot be confirmed."""
+
+
 def _terminate_process_group(proc, grace_seconds=5.0, kill_grace_seconds=5.0):
     pgid = proc.pid
     try:
@@ -617,7 +629,9 @@ def _terminate_process_group(proc, grace_seconds=5.0, kill_grace_seconds=5.0):
     except subprocess.TimeoutExpired:
         pass
     if proc.poll() is None or _pgrp_alive(pgid):
-        raise RuntimeError(f"failed to terminate adapter process group {pgid} after SIGKILL")
+        raise AdapterCleanupError(
+            f"failed to terminate adapter process group {pgid} after SIGKILL"
+        )
 
 
 class _AdapterTerminated(BaseException):
@@ -690,7 +704,7 @@ def run_adapter(command, cwd, env, log_path, timeout_seconds, grace_seconds=5.0)
     if cleanup_error is not None:
         raise cleanup_error
     if timed_out:
-        raise RuntimeError(f"adapter timed out after {timeout_seconds}s")
+        raise AdapterTimeoutError(f"adapter timed out after {timeout_seconds}s")
     return returncode
 
 
@@ -762,8 +776,11 @@ def main(argv=None):
         (run_root / "command.json").write_text(json.dumps(command) + "\n")
         try:
             returncode = run_adapter(command, root, env, run_root / "adapter.log", args.timeout)
-        except RuntimeError:
+        except AdapterTimeoutError:
             (run_root / "adapter.status").write_text("timeout\n")
+            raise
+        except AdapterCleanupError:
+            (run_root / "adapter.status").write_text("cleanup-failed\n")
             raise
         (run_root / "adapter.status").write_text(f"{returncode}\n")
         if returncode != 0:

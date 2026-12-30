@@ -1030,7 +1030,10 @@ class EvidenceControls(unittest.TestCase):
                 "const _: &str = stringify!(#[kani::proof] fn ignored_top_stringify() {});\n"
                 "const _: &str = stringify!(use other::emit as stringify;);\n"
                 "const _: &str = stringify!(macro_rules! assert { () => {} });\n"
-                "fn helper_with_stringify() { let _ = stringify!(#[kani::proof] fn ignored_fn_stringify() {}); }\n"
+                "fn helper_with_stringify() {\n"
+                "    let _ = stringify!(#[kani::proof] fn ignored_fn_stringify() {});\n"
+                "    let _ = stringify!(#[macro_use] mod ignored_macro_use;);\n"
+                "}\n"
                 "fn helper_fn(_x: u32) {}\n"
                 "mod helper_only {\n"
                 "    // #[kani::proof]\n"
@@ -1311,6 +1314,53 @@ class EvidenceControls(unittest.TestCase):
                 "macro_rules!(hidden_mr);\n",
                 {"cap::<unsupported_macro_invocation:macro_rules>"},
             ),
+            (
+                "local_stringify_and_mod_local_matches_macros",
+                "const BPF_LDX: u8 = 1;\n"
+                "macro_rules! prove_accesses { ($c:ident) => { #[kani::proof] fn case_lm() { let _ = $c; } }; }\n"
+                "macro_rules! stringify { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "stringify!(hidden_local_stringify);\n"
+                "mod local_matches_mod {\n"
+                "    use super::BPF_LDX;\n"
+                "    macro_rules! matches { () => { prove_accesses!(BPF_LDX); }; }\n"
+                "    matches!();\n"
+                "}\n",
+                {"cap::hidden_local_stringify", "cap::local_matches_mod"},
+            ),
+            (
+                "metavar_qualified_and_local_mod_kani_cover",
+                "mod foo {\n"
+                "    macro_rules! cover { ($n:ident) => { #[kani::proof] fn $n() {} }; }\n"
+                "    pub(crate) use cover;\n"
+                "}\n"
+                "macro_rules! pair_kv { ($a:ident, $kani:ident) => { #[kani::proof] fn $a() {} $kani::cover!(hidden_kv); }; }\n"
+                "pair_kv!(first_kv, foo);\n"
+                "mod local_kani_cover_mod {\n"
+                "    mod kani {\n"
+                "        macro_rules! cover { ($n:ident) => { fn $n() {} }; }\n"
+                "        pub(crate) use cover;\n"
+                "    }\n"
+                "    kani::cover!(hidden_lkc);\n"
+                "}\n",
+                {"cap::<unsupported_macro_invocation:pair_kv>", "cap::local_kani_cover_mod"},
+            ),
+            (
+                "dynamic_metavar_proof_attr",
+                "macro_rules! pair_attr { ($a:ident, $attr:ident) => { #[kani::proof] fn $a() {} #[kani::$attr] fn hidden_da() {} }; }\n"
+                "pair_attr!(first_da, proof);\n"
+                "macro_rules! pair_tool { ($a:ident, $tool:ident) => { #[kani::proof] fn $a() {} #[$tool::proof] fn hidden_dt() {} }; }\n"
+                "pair_tool!(first_dt, kani);\n",
+                {
+                    "cap::<unsupported_macro_invocation:pair_attr>",
+                    "cap::<unsupported_macro_invocation:pair_tool>",
+                },
+            ),
+        )
+        # Direct grouped-import unit check (isolated from any explicit `as` alias in the same file).
+        self.assertIn("stringify", runner._collect_bound_names("use crate::shared::{stringify};"))
+        self.assertEqual(
+            runner._extract_proof_rules("use crate::shared::{stringify};\nstringify!(extra);\n"),
+            {"<unsupported_macro_invocation:stringify>"},
         )
         for case_name, source_text, expected_drift in fail_closed_cases:
             with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:

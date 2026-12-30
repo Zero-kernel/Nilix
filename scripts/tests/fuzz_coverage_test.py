@@ -247,12 +247,68 @@ class FuzzCoverageTests(unittest.TestCase):
                         "    let _ = kernel_core::validate_elf_image(&[]);\n"
                         "});\n",
                     ),
+                    (
+                        "elf_inactive_plus_expr_callback",
+                        "#![no_main]\nuse libfuzzer_sys::fuzz_target;\n"
+                        "#[cfg(any())]\n"
+                        "fuzz_target!(|data: &[u8]| {\n"
+                        "    let _ = kernel_core::validate_elf_image(data);\n"
+                        "});\n"
+                        "#[cfg(not(any()))]\n"
+                        "fuzz_target!(|_data| ());\n",
+                    ),
                 ):
                     elf_path.write_text(bad_elf)
                     with self.subTest(mode=mode), self.assertRaises(ValueError):
                         validate_contract(temp_root, self.contract)
             finally:
                 elf_path.write_text(orig_elf)
+
+            net_path = temp_root / "fuzz/fuzz_targets/fuzz_network_packet.rs"
+            orig_net = net_path.read_text()
+            try:
+                for mode, bad_net in (
+                    (
+                        "net_rebind_empty_slice",
+                        orig_net.replace(
+                            "let data = &input.data[..];",
+                            "let data = &input.data[..];\n    let data: &[u8] = &[];",
+                        ),
+                    ),
+                    (
+                        "net_tcp_empty_slice",
+                        orig_net.replace(
+                            "net::parse_tcp_header(payload)",
+                            "net::parse_tcp_header(&[])",
+                        ).replace(
+                            "net::parse_tcp_header(data)",
+                            "net::parse_tcp_header(&[])",
+                        ),
+                    ),
+                    (
+                        "net_arbitrary_default_field",
+                        orig_net.replace(
+                            "data: Vec<u8>,",
+                            "#[arbitrary(default)]\n    data: Vec<u8>,",
+                        ),
+                    ),
+                ):
+                    net_path.write_text(bad_net)
+                    with self.subTest(mode=mode), self.assertRaises(ValueError):
+                        validate_contract(temp_root, self.contract)
+            finally:
+                net_path.write_text(orig_net)
+
+            vfs_path = temp_root / "fuzz/fuzz_targets/fuzz_vfs_path.rs"
+            orig_vfs = vfs_path.read_text()
+            try:
+                vfs_path.write_text(
+                    orig_vfs.replace("path: String,", "#[arbitrary(default)]\n    path: String,")
+                )
+                with self.subTest(mode="vfs_arbitrary_default_field"), self.assertRaises(ValueError):
+                    validate_contract(temp_root, self.contract)
+            finally:
+                vfs_path.write_text(orig_vfs)
 
             qemu_path = temp_root / "fuzz/fuzz_targets/fuzz_syscall_qemu.rs"
             orig_qemu = qemu_path.read_text()
@@ -265,6 +321,17 @@ class FuzzCoverageTests(unittest.TestCase):
                     (
                         "qemu_early_return_before_execute",
                         orig_qemu.replace("match executor.execute(&program) {", "return;\n    match executor.execute(&program) {"),
+                    ),
+                    (
+                        "qemu_early_return_in_init",
+                        orig_qemu.replace(
+                            "let executor = EXECUTOR.get_or_init(|| {",
+                            "let executor = { if !data.is_empty() { return; } EXECUTOR.get_or_init(|| {",
+                        ).replace(
+                            "    });",
+                            "    }) };",
+                            1,
+                        ),
                     ),
                 ):
                     qemu_path.write_text(bad_qemu)
