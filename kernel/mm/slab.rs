@@ -16,7 +16,11 @@
 //! Strict lock hierarchy (all acquired with interrupts disabled on bare-metal):
 //! 1. `PerCpuSlabBank[cpu][class]` (at most one CPU slot at a time)
 //! 2. `SlabBin[class]` (never acquires any `PerCpuSlabBank`)
-//! 3. `PageBackend` / `BuddyAllocator` (ALWAYS called outside both locks)
+//! 3. `AlignedGlobalAccounting` (independent strict leaf lock: NEVER nests with
+//!    `PerCpuSlabBank`, `SlabBin`, or `PageBackend`; acquired only on slow-path
+//!    global refills, credit drains/flushes, and large-page pending/commit/abort
+//!    transitions — never on local credit hits or fast-path local frees)
+//! 4. `PageBackend` / `BuddyAllocator` (ALWAYS called outside all slab locks)
 //!
 //! # Memory Safety Invariants
 //!
@@ -25,7 +29,11 @@
 //! - `dealloc` validates the magic, class index, slot alignment, slot bounds,
 //!   and bitmap occupancy bit (fail-closed double-free and cross-class guard).
 //! - Live allocations are bounded by a runtime RAM-scaled capacity ceiling
-//!   (`capacity_bytes`), enforced lock-free before allocating backing pages.
+//!   (`capacity_bytes`): fast-path local credit hits and local frees stay
+//!   lock-free on `PerCpuSlabBank[cpu].credit_bytes`, while slow-path global
+//!   admission, credit drains/flushes, and large-page pending->committed
+//!   transitions serialize under the leaf IRQ-safe `AlignedGlobalAccounting`
+//!   lock before allocating backing pages.
 //! - Empty slabs above [`MAX_CACHED_EMPTY_SLABS`] are immediately returned to
 //!   the buddy allocator, and [`reclaim_empty_slabs`] flushes all cached empty
 //!   slabs on demand under memory pressure.
@@ -576,6 +584,9 @@ enum PublishPoint {
     /// Fires immediately after `pending_large_bytes` is decremented on large
     /// allocation OOM rollback.
     AfterLargeRollback { bytes: usize },
+    /// Fires inside `drain_all_cpu_credits_locked` right before swapping `cpu`'s
+    /// credit bank, allowing deterministic moving-credit interleaving tests.
+    BeforeDrainBankSwap { cpu: usize },
 }
 
 #[cfg(all(test, feature = "host_harness"))]
@@ -734,9 +745,23 @@ impl CpuSlab {
 
 /// Per-CPU pre-reserved live-byte refill quantum (16 KiB) and flush ceiling
 /// (32 KiB) so small slab alloc/dealloc hits stay strictly on the local CPU's
-/// cache line without bouncing global `SlabHeap::live_bytes` on SMP.
+/// cache line without bouncing global `SlabHeap` accounting on SMP.
 const SLAB_CPU_CREDIT_CHUNK: usize = 16 * 1024;
 const SLAB_CPU_CREDIT_MAX: usize = 32 * 1024;
+
+/// Scale-independent proactive idle-credit drain watermark (half of
+/// `BOOT_PEAK_USED_MAX_BYTES`) so multi-CPU idle credits cannot accumulate
+/// above the fixed boot checkpoint ceiling even on RAM-scaled (`2x+`) heaps.
+const SLAB_PROACTIVE_DRAIN_WATERMARK: usize = crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES / 2;
+
+/// Minimum net growth above the post-drain baseline required before another
+/// proactive high-utilization drain runs (prevents alternating-CPU credit
+/// ping-pong when running above the watermark).
+const SLAB_PROACTIVE_DRAIN_HYSTERESIS: usize = 4 * SLAB_CPU_CREDIT_MAX;
+
+/// Bounded number of drain sweeps attempted on near-cap admission failure to
+/// catch lock-free credit transfers that moved behind the first scan cursor.
+const SLAB_MAX_CAP_DRAIN_SWEEPS: usize = 2;
 
 /// Diagnostics can read a credit without invalidating the local hit counters.
 #[repr(align(64))]
@@ -777,6 +802,10 @@ struct GlobalAccountingState {
     /// `committed_reserved_bytes`, and transferred to `committed_reserved_bytes`
     /// only when backing pages are successfully allocated.
     pending_large_bytes: usize,
+    /// Post-drain committed+early baseline from the last proactive
+    /// high-utilization drain, providing hysteresis so alternating CPUs above
+    /// the watermark retain local credit locality.
+    last_proactive_drain_baseline: usize,
 }
 
 impl GlobalAccountingState {
@@ -784,6 +813,7 @@ impl GlobalAccountingState {
         Self {
             committed_reserved_bytes: 0,
             pending_large_bytes: 0,
+            last_proactive_drain_baseline: 0,
         }
     }
 }
@@ -1080,12 +1110,19 @@ impl<B: PageBackend> SlabHeap<B> {
     /// Reclaim all unspent per-CPU byte credits back into `committed_reserved_bytes`
     /// while holding the leaf `accounting` lock so competing drainers never
     /// observe zeroed credit banks against stale global totals.
+    ///
+    /// Note: lock-free local frees (`release_live`) and local credit hits run
+    /// outside `accounting`, so near-cap callers perform up to
+    /// [`SLAB_MAX_CAP_DRAIN_SWEEPS`] bounded sweeps to catch credits moved
+    /// behind the first scan cursor.
     fn drain_all_cpu_credits_locked(&self, state: &mut GlobalAccountingState) {
         #[cfg(all(test, feature = "host_harness"))]
         self.diagnostic_credit_drains
             .fetch_add(1, Ordering::Relaxed);
         let mut reclaimed = 0usize;
         for cpu in 0..MAX_SLAB_CPUS {
+            #[cfg(all(test, feature = "host_harness"))]
+            notify_publish_point(PublishPoint::BeforeDrainBankSwap { cpu });
             reclaimed = reclaimed.saturating_add(self.swap_credit_bank(cpu));
         }
         if reclaimed > 0 {
@@ -1134,44 +1171,63 @@ impl<B: PageBackend> SlabHeap<B> {
         &self,
         state: &mut GlobalAccountingState,
         bytes: usize,
-        early_used_bytes: usize,
+        early_used: &AtomicUsize,
         cap: usize,
-        drain_watermark: usize,
-        drained: &mut bool,
-    ) -> Option<usize> {
-        let checked = |s: &GlobalAccountingState| -> Option<usize> {
+        cap_drain_sweeps: &mut usize,
+    ) -> Option<(usize, usize)> {
+        let drain_watermark = (cap / 2).min(SLAB_PROACTIVE_DRAIN_WATERMARK);
+        let drain_hysteresis = (cap / 4).min(SLAB_PROACTIVE_DRAIN_HYSTERESIS);
+        let checked = |s: &GlobalAccountingState, early_now: usize| -> Option<usize> {
             let next_committed = s.committed_reserved_bytes.checked_add(bytes)?;
             let cap_total = next_committed
                 .checked_add(s.pending_large_bytes)?
-                .checked_add(early_used_bytes)?;
+                .checked_add(early_now)?;
             if cap_total > cap {
                 return None;
             }
             Some(next_committed)
         };
 
-        let needs_drain = match checked(state) {
-            None => true,
-            Some(next_committed) => {
-                let projected_peak = next_committed.saturating_add(early_used_bytes);
-                projected_peak > drain_watermark && projected_peak > self.load_peak_reserved_bytes()
+        let mut early_now = early_used.load(Ordering::Acquire);
+        if let Some(next_committed) = checked(state, early_now) {
+            let projected_peak = next_committed.saturating_add(early_now);
+            if projected_peak > drain_watermark
+                && projected_peak > self.load_peak_reserved_bytes()
+                && projected_peak.saturating_sub(state.last_proactive_drain_baseline)
+                    >= drain_hysteresis
+            {
+                self.drain_all_cpu_credits_locked(state);
+                early_now = early_used.load(Ordering::Acquire);
+                let next_after_drain = checked(state, early_now)?;
+                state.last_proactive_drain_baseline = next_after_drain.saturating_add(early_now);
+                return Some((next_after_drain, early_now));
             }
-        };
-        if needs_drain && !*drained {
-            self.drain_all_cpu_credits_locked(state);
-            *drained = true;
+            return Some((next_committed, early_now));
         }
-        checked(state)
+
+        // Near capacity: perform up to `SLAB_MAX_CAP_DRAIN_SWEEPS` bounded
+        // sweeps so lock-free credit transfers that moved behind the first
+        // scan cursor are still reclaimed.
+        while *cap_drain_sweeps < SLAB_MAX_CAP_DRAIN_SWEEPS {
+            self.drain_all_cpu_credits_locked(state);
+            *cap_drain_sweeps += 1;
+            early_now = early_used.load(Ordering::Acquire);
+            if let Some(next_committed) = checked(state, early_now) {
+                return Some((next_committed, early_now));
+            }
+        }
+        None
     }
 
     /// Reserve `bytes <= SLAB_CPU_CREDIT_CHUNK` against the runtime normal-heap
-    /// cap (accounting for `early_used_bytes`), drawing from this CPU's local
-    /// pre-reserved credit on the lock-free fast path.
+    /// cap (refreshing `early_used` inside `accounting`), drawing from this
+    /// CPU's local pre-reserved credit on the lock-free fast path without
+    /// touching `early_used` or any global accounting state.
     ///
     /// On a global refill/reservation, `peak_reserved_bytes` is published with
     /// `Ordering::Release` BEFORE surplus credit is added to this CPU's credit
     /// bank and BEFORE `committed_reserved_atomic` is raised.
-    fn try_reserve_small_or_chunk(&self, bytes: usize, early_used_bytes: usize) -> bool {
+    fn try_reserve_small_or_chunk(&self, bytes: usize, early_used: &AtomicUsize) -> bool {
         debug_assert!(bytes <= SLAB_CPU_CREDIT_CHUNK);
         let cpu = current_slab_cpu();
         let credit = self.local_credit(cpu);
@@ -1195,21 +1251,19 @@ impl<B: PageBackend> SlabHeap<B> {
                 .fetch_add(1, Ordering::Relaxed);
 
             let cap = self.config.capacity_bytes.load(Ordering::Acquire);
-            let half_cap = cap / 2;
-            let mut drained = false;
+            let mut cap_drain_sweeps = 0usize;
 
             // Refill a batch credit chunk from global committed bytes when possible.
             if bytes < SLAB_CPU_CREDIT_CHUNK {
-                if let Some(next_committed) = self.try_admit_committed_locked(
+                if let Some((next_committed, early_now)) = self.try_admit_committed_locked(
                     state,
                     SLAB_CPU_CREDIT_CHUNK,
-                    early_used_bytes,
+                    early_used,
                     cap,
-                    half_cap,
-                    &mut drained,
+                    &mut cap_drain_sweeps,
                 ) {
                     state.committed_reserved_bytes = next_committed;
-                    let peak_total = next_committed.saturating_add(early_used_bytes);
+                    let peak_total = next_committed.saturating_add(early_now).min(cap);
                     self.record_peak_total(peak_total);
                     let surplus = SLAB_CPU_CREDIT_CHUNK - bytes;
                     #[cfg(all(test, feature = "host_harness"))]
@@ -1234,18 +1288,17 @@ impl<B: PageBackend> SlabHeap<B> {
 
             // Exact fallback (`bytes == SLAB_CPU_CREDIT_CHUNK`, or near cap where
             // a full 16 KiB batch chunk did not fit).
-            let Some(next_committed) = self.try_admit_committed_locked(
+            let Some((next_committed, early_now)) = self.try_admit_committed_locked(
                 state,
                 bytes,
-                early_used_bytes,
+                early_used,
                 cap,
-                half_cap,
-                &mut drained,
+                &mut cap_drain_sweeps,
             ) else {
                 return false;
             };
             state.committed_reserved_bytes = next_committed;
-            let peak_total = next_committed.saturating_add(early_used_bytes);
+            let peak_total = next_committed.saturating_add(early_now).min(cap);
             self.record_peak_total(peak_total);
             #[cfg(all(test, feature = "host_harness"))]
             notify_publish_point(PublishPoint::BeforeCommittedStore {
@@ -1261,7 +1314,7 @@ impl<B: PageBackend> SlabHeap<B> {
     /// Reserve capacity for an uncommitted large (`> SLAB_CPU_CREDIT_CHUNK`)
     /// allocation into `pending_large_bytes`. Excluded from `live_bytes()` and
     /// `peak_reserved_bytes` until [`Self::commit_pending_large`].
-    fn reserve_pending_large(&self, bytes: usize, early_used_bytes: usize) -> bool {
+    fn reserve_pending_large(&self, bytes: usize, early_used: &AtomicUsize) -> bool {
         debug_assert!(bytes > SLAB_CPU_CREDIT_CHUNK);
         with_accounting_lock(&self.accounting, |state| {
             #[cfg(all(test, feature = "host_harness"))]
@@ -1270,15 +1323,23 @@ impl<B: PageBackend> SlabHeap<B> {
 
             let cap = self.config.capacity_bytes.load(Ordering::Acquire);
             let fits = |s: &GlobalAccountingState| -> bool {
+                let early_now = early_used.load(Ordering::Acquire);
                 s.committed_reserved_bytes
                     .checked_add(s.pending_large_bytes)
                     .and_then(|v| v.checked_add(bytes))
-                    .and_then(|v| v.checked_add(early_used_bytes))
+                    .and_then(|v| v.checked_add(early_now))
                     .is_some_and(|total| total <= cap)
             };
             if !fits(state) {
-                self.drain_all_cpu_credits_locked(state);
-                if !fits(state) {
+                let mut admitted = false;
+                for _ in 0..SLAB_MAX_CAP_DRAIN_SWEEPS {
+                    self.drain_all_cpu_credits_locked(state);
+                    if fits(state) {
+                        admitted = true;
+                        break;
+                    }
+                }
+                if !admitted {
                     return false;
                 }
             }
@@ -1304,10 +1365,10 @@ impl<B: PageBackend> SlabHeap<B> {
     }
 
     /// Commit a large (`> SLAB_CPU_CREDIT_CHUNK`) allocation after
-    /// `backend.alloc_pages` succeeds, draining idle CPU credits atomically
-    /// under `accounting` before raising `peak_reserved_bytes` and publishing
-    /// `committed_reserved_atomic`.
-    fn commit_pending_large(&self, bytes: usize, early_used_bytes: usize) {
+    /// `backend.alloc_pages` succeeds, refreshing `early_used` inside
+    /// `accounting`, draining idle CPU credits atomically before raising
+    /// `peak_reserved_bytes`, and publishing `committed_reserved_atomic`.
+    fn commit_pending_large(&self, bytes: usize, early_used: &AtomicUsize) {
         with_accounting_lock(&self.accounting, |state| {
             assert!(
                 state.pending_large_bytes >= bytes,
@@ -1317,12 +1378,15 @@ impl<B: PageBackend> SlabHeap<B> {
             );
             state.pending_large_bytes -= bytes;
 
+            let cap = self.config.capacity_bytes.load(Ordering::Acquire);
+            let mut early_now = early_used.load(Ordering::Acquire);
             let projected_peak = state
                 .committed_reserved_bytes
                 .saturating_add(bytes)
-                .saturating_add(early_used_bytes);
+                .saturating_add(early_now);
             if projected_peak > self.load_peak_reserved_bytes() {
                 self.drain_all_cpu_credits_locked(state);
+                early_now = early_used.load(Ordering::Acquire);
             }
 
             let next_committed = state
@@ -1330,7 +1394,7 @@ impl<B: PageBackend> SlabHeap<B> {
                 .checked_add(bytes)
                 .expect("N3.1b slab committed_reserved_bytes overflow on commit");
             state.committed_reserved_bytes = next_committed;
-            let peak_total = next_committed.saturating_add(early_used_bytes);
+            let peak_total = next_committed.saturating_add(early_now).min(cap);
             self.record_peak_total(peak_total);
             #[cfg(all(test, feature = "host_harness"))]
             notify_publish_point(PublishPoint::BeforeCommittedStore {
@@ -1462,8 +1526,13 @@ impl<B: PageBackend> SlabHeap<B> {
     }
 
     /// Allocate `layout` from either a slab class (per-CPU active slab fast
-    /// path -> global bin -> buddy refill) or the large-page buddy path.
-    pub fn alloc(&self, layout: Layout, early_used_bytes: usize) -> Option<NonNull<u8>> {
+    /// path -> global bin -> buddy refill) or the large-page buddy path,
+    /// refreshing `early_used` inside the serialized slow accounting path.
+    pub fn alloc_with_early(
+        &self,
+        layout: Layout,
+        early_used: &AtomicUsize,
+    ) -> Option<NonNull<u8>> {
         if layout.size() == 0 {
             return NonNull::new(layout.align() as *mut u8);
         }
@@ -1476,7 +1545,7 @@ impl<B: PageBackend> SlabHeap<B> {
             // Small reservations survive a failed refill as local credit and
             // publish their peak inside `try_reserve_small_or_chunk` before any
             // surplus credit or committed total is exposed.
-            if !self.try_reserve_small_or_chunk(spec.slot_size, early_used_bytes) {
+            if !self.try_reserve_small_or_chunk(spec.slot_size, early_used) {
                 return None;
             }
 
@@ -1537,7 +1606,7 @@ impl<B: PageBackend> SlabHeap<B> {
             let (raw_pages, buddy_pages) = large_alloc_pages(layout)?;
             let logical_bytes = raw_pages * SLAB_PAGE_SIZE;
             if logical_bytes <= SLAB_CPU_CREDIT_CHUNK {
-                if !self.try_reserve_small_or_chunk(logical_bytes, early_used_bytes) {
+                if !self.try_reserve_small_or_chunk(logical_bytes, early_used) {
                     return None;
                 }
                 let Some(ptr) = self.backend.alloc_pages(buddy_pages) else {
@@ -1550,7 +1619,7 @@ impl<B: PageBackend> SlabHeap<B> {
                 return Some(ptr);
             }
 
-            if !self.reserve_pending_large(logical_bytes, early_used_bytes) {
+            if !self.reserve_pending_large(logical_bytes, early_used) {
                 return None;
             }
             let Some(ptr) = self.backend.alloc_pages(buddy_pages) else {
@@ -1561,12 +1630,19 @@ impl<B: PageBackend> SlabHeap<B> {
                 self.abort_pending_large(logical_bytes);
                 return None;
             };
-            self.commit_pending_large(logical_bytes, early_used_bytes);
+            self.commit_pending_large(logical_bytes, early_used);
             self.backing_pages.fetch_add(buddy_pages, Ordering::Relaxed);
             self.large_live_bytes
                 .fetch_add(logical_bytes, Ordering::Relaxed);
             Some(ptr)
         }
+    }
+
+    /// Allocate `layout` using a fixed `early_used_bytes` snapshot.
+    #[inline]
+    pub fn alloc(&self, layout: Layout, early_used_bytes: usize) -> Option<NonNull<u8>> {
+        let early = AtomicUsize::new(early_used_bytes);
+        self.alloc_with_early(layout, &early)
     }
 
     /// Free `ptr` previously returned by [`Self::alloc`] with identical `layout`.
@@ -2850,6 +2926,7 @@ mod tests {
                     assert!(bytes > SLAB_CPU_CREDIT_CHUNK);
                     s_rollback.fetch_add(1, Ordering::Relaxed);
                 }
+                PublishPoint::BeforeDrainBankSwap { .. } => {}
             }
         });
 
@@ -2993,99 +3070,481 @@ mod tests {
     }
 
     #[test]
-    fn slab_large_peak_drains_idle_cpu_credits_preserving_boot_ceiling() {
-        let heap = SlabHeap::new(HostPageBackend::new());
-        // Baseline normal-heap capacity (1,984 KiB), matching 1x boot scale.
-        let cap = crate::memory::NORMAL_HEAP_SIZE_BYTES;
-        heap.activate(cap);
+    fn slab_pending_large_refreshes_early_used_and_enforces_capacity_rejection() {
+        use core::sync::atomic::AtomicPtr;
+        use std::boxed::Box;
+        use std::sync::Arc;
 
-        // Reproduce both:
-        // (a) 17-CPU idle-credit + 1 MiB contiguity probe, and
-        // (b) 41-CPU × 32 KiB accumulated historical idle-credit churn before
-        //     the 1 MiB probe (verifying the high-water idle-credit drain keeps
-        //     peak strictly below BOOT_PEAK_USED_MAX_BYTES = 1,536 KiB).
-        let early = 64 * 1024;
-        let baseline_chunk = Layout::from_size_align(64 * 1024, 4096).unwrap();
-        let mut baseline = Vec::new();
+        type HookFn = Box<dyn FnMut(&SlabHeap<HookPageBackend>, usize) -> bool + Send>;
+
+        struct HookPageBackend {
+            inner: HostPageBackend,
+            heap_ptr: AtomicPtr<SlabHeap<HookPageBackend>>,
+            hook: Mutex<Option<HookFn>>,
+        }
+
+        impl HookPageBackend {
+            const fn new() -> Self {
+                Self {
+                    inner: HostPageBackend::new(),
+                    heap_ptr: AtomicPtr::new(core::ptr::null_mut()),
+                    hook: Mutex::new(None),
+                }
+            }
+        }
+
+        impl PageBackend for HookPageBackend {
+            fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
+                let maybe_hook = self.hook.lock().take();
+                if let Some(mut f) = maybe_hook {
+                    let ptr = self.heap_ptr.load(Ordering::Acquire);
+                    assert!(!ptr.is_null());
+                    // SAFETY: `heap` is owned by a `Box<SlabHeap<HookPageBackend>>`
+                    // with a stable heap address that outlives all synchronous
+                    // hook invocations; `heap_ptr` was derived from a shared
+                    // reference `&SlabHeap<_>` and is dereferenced only as a
+                    // shared reference.
+                    let allow = f(unsafe { &*ptr }, pages);
+                    if !allow {
+                        return None;
+                    }
+                }
+                self.inner.alloc_pages(pages)
+            }
+
+            fn alloc_pages_no_oom(&self, pages: usize) -> Option<NonNull<u8>> {
+                self.inner.alloc_pages_no_oom(pages)
+            }
+
+            unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize) {
+                self.inner.free_pages(ptr, pages);
+            }
+        }
+
+        // Subcase 1: Concurrent early deallocation + new slab allocation while a
+        // 64 KiB pending large allocation is inside `backend.alloc_pages`.
+        // `commit_pending_large` must refresh `early_used` inside `accounting`
+        // so peak stays exact `112 KiB <= 128 KiB` (never stale `144 KiB`).
         {
             let _cpu0 = TestCpuGuard::new(0);
-            for _ in 0..3 {
-                baseline.push(heap.alloc(baseline_chunk, early).unwrap());
-            }
-        }
-        assert_eq!(heap.live_bytes(), 192 * 1024);
+            let cap = 128 * 1024usize;
+            let early_used = Arc::new(AtomicUsize::new(64 * 1024));
+            let heap = Box::new(SlabHeap::new(HookPageBackend::new()));
+            let heap_addr = (&*heap as *const SlabHeap<HookPageBackend>) as usize;
+            heap.backend.heap_ptr.store(
+                heap_addr as *mut SlabHeap<HookPageBackend>,
+                Ordering::Release,
+            );
+            heap.activate(cap);
 
-        // 41 CPUs each allocate & free two 16 KiB blocks (32 KiB each if
-        // undrained = 1,312 KiB idle credits). High-water drain at `cap / 2`
-        // prevents accumulated historical credits from exceeding the ceiling.
-        let chunk16k = Layout::from_size_align(SLAB_CPU_CREDIT_CHUNK, 4096).unwrap();
-        for cpu in 0..41 {
-            let _guard = TestCpuGuard::new(cpu);
-            let a = heap.alloc(chunk16k, early).unwrap();
-            let b = heap.alloc(chunk16k, early).unwrap();
+            let large64k = Layout::from_size_align(64 * 1024, 4096).unwrap();
+            let chunk16k = Layout::from_size_align(SLAB_CPU_CREDIT_CHUNK, 4096).unwrap();
+            let early_hook = Arc::clone(&early_used);
+            let cpu1_ptr = Arc::new(AtomicUsize::new(0));
+            let cpu1_ptr_hook = Arc::clone(&cpu1_ptr);
+
+            *heap.backend.hook.lock() = Some(Box::new(move |h, pages| {
+                assert_eq!(pages, 16);
+                assert_eq!(h.test_pending_large_bytes(), 64 * 1024);
+                // Early allocator frees 32 KiB (64 KiB -> 32 KiB).
+                early_hook.store(32 * 1024, Ordering::Release);
+                // CPU 1 allocates 16 KiB using the newly freed headroom.
+                let _cpu1 = TestCpuGuard::new(1);
+                let p16 = h
+                    .alloc_with_early(chunk16k, &early_hook)
+                    .expect("cpu1 16 KiB fits after early free");
+                cpu1_ptr_hook.store(p16.as_ptr() as usize, Ordering::Release);
+                true
+            }));
+
+            let p64 = heap
+                .alloc_with_early(large64k, &early_used)
+                .expect("cpu0 64 KiB commits");
+            let p16 = cpu1_ptr.load(Ordering::Acquire) as *mut u8;
+            assert!(!p16.is_null());
+            assert_eq!(heap.test_pending_large_bytes(), 0);
+            assert_eq!(heap.live_bytes(), 80 * 1024);
+            assert_eq!(heap.test_peek_peak_reserved_bytes(), 112 * 1024);
+            assert!(heap.test_peek_peak_reserved_bytes() <= cap);
+
             unsafe {
-                heap.dealloc(a.as_ptr(), chunk16k);
-                heap.dealloc(b.as_ptr(), chunk16k);
+                heap.dealloc(p16, chunk16k);
+                heap.dealloc(p64.as_ptr(), large64k);
             }
-        }
-        assert!(
-            heap.test_peek_peak_reserved_bytes() <= cap / 2 + SLAB_CPU_CREDIT_MAX,
-            "high-water idle-credit drain must bound pre-probe credit peak ({} <= {})",
-            heap.test_peek_peak_reserved_bytes(),
-            cap / 2 + SLAB_CPU_CREDIT_MAX
-        );
-
-        // 17 CPUs each allocate & free one 64 B object so 272 KiB of idle credit
-        // sits live across CPUs immediately before the 1 MiB contiguity probe.
-        let small = Layout::from_size_align(64, 64).unwrap();
-        for cpu in 0..17 {
-            let _guard = TestCpuGuard::new(cpu);
-            let p = heap.alloc(small, early).unwrap();
-            unsafe { heap.dealloc(p.as_ptr(), small) };
+            assert_eq!(heap.live_bytes(), 0);
+            assert_eq!(heap.backing_pages(), 0);
+            assert_eq!(
+                heap.backend.inner.allocated_pages.load(Ordering::Acquire),
+                0
+            );
         }
 
-        // 1 MiB boot contiguity probe drains idle per-CPU credits atomically at
-        // commit: 256 KiB + 1,024 KiB = 1,280 KiB (NOT 1,552 KiB), strictly
-        // under BOOT_PEAK_USED_MAX_BYTES (1,536 KiB).
-        let probe_layout = Layout::from_size_align(1024 * 1024, 4096).unwrap();
-        let probe = {
+        // Subcase 2: Pending large reservation is the DECISIVE reason for
+        // capacity rejection of BOTH a fresh small allocation and a second
+        // large allocation on another CPU (0 backend calls, clean recovery).
+        {
             let _cpu0 = TestCpuGuard::new(0);
-            heap.alloc(probe_layout, early)
-                .expect("1 MiB contiguity probe")
-        };
-        let expected_probe_peak = 256 * 1024 + 1024 * 1024;
-        assert_eq!(heap.test_peek_peak_reserved_bytes(), expected_probe_peak);
-        assert!(
-            heap.test_peek_peak_reserved_bytes() <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES,
-            "drained large-probe peak {} must stay under BOOT_PEAK_USED_MAX_BYTES {}",
-            heap.test_peek_peak_reserved_bytes(),
-            crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
-        );
+            let early_used = AtomicUsize::new(8 * 1024);
+            let cap = 8 * 1024 + 64 * 1024;
+            let heap = Box::new(SlabHeap::new(HookPageBackend::new()));
+            let heap_addr = (&*heap as *const SlabHeap<HookPageBackend>) as usize;
+            heap.backend.heap_ptr.store(
+                heap_addr as *mut SlabHeap<HookPageBackend>,
+                Ordering::Release,
+            );
+            heap.activate(cap);
 
-        // Because CPU 1's idle credit was genuinely drained, allocating 64 B on
-        // CPU 1 while the 1 MiB probe is still live forces a global refill and
-        // advances peak above true live usage.
-        let p_while_probe_live = {
-            let _cpu1 = TestCpuGuard::new(1);
-            heap.alloc(small, early).unwrap()
-        };
-        assert_eq!(
-            heap.test_peek_peak_reserved_bytes(),
-            expected_probe_peak + SLAB_CPU_CREDIT_CHUNK
-        );
-        assert!(heap.test_peek_peak_reserved_bytes() >= early + heap.live_bytes());
+            let small = Layout::from_size_align(64, 64).unwrap();
+            let large64k = Layout::from_size_align(64 * 1024, 4096).unwrap();
+            let large32k = Layout::from_size_align(32 * 1024, 4096).unwrap();
 
-        unsafe {
-            heap.dealloc(p_while_probe_live.as_ptr(), small);
-            heap.dealloc(probe.as_ptr(), probe_layout);
-            for p in baseline {
-                heap.dealloc(p.as_ptr(), baseline_chunk);
+            *heap.backend.hook.lock() = Some(Box::new(move |h, pages| {
+                assert_eq!(pages, 16);
+                assert_eq!(h.test_pending_large_bytes(), 64 * 1024);
+                let no_oom_before = h.backend.inner.no_oom_calls.load(Ordering::Relaxed);
+                let oom_before = h.backend.inner.oom_calls.load(Ordering::Relaxed);
+                let _cpu1 = TestCpuGuard::new(1);
+                // 1) Small allocation rejected decisively by `pending_large_bytes`.
+                assert!(h.alloc(small, 8 * 1024).is_none());
+                // 2) Additional large allocation rejected decisively by `pending_large_bytes`.
+                assert!(h.alloc(large32k, 8 * 1024).is_none());
+                // 3) Neither rejected allocation invoked the backend.
+                assert_eq!(
+                    h.backend.inner.no_oom_calls.load(Ordering::Relaxed),
+                    no_oom_before
+                );
+                assert_eq!(
+                    h.backend.inner.oom_calls.load(Ordering::Relaxed),
+                    oom_before
+                );
+                // 4) Pending, committed, and peak state remain intact.
+                assert_eq!(h.test_pending_large_bytes(), 64 * 1024);
+                assert_eq!(h.committed_reserved_atomic.load(Ordering::Acquire), 0);
+                assert_eq!(h.test_peek_peak_reserved_bytes(), 0);
+                // Abort CPU 0's pending allocation so capacity becomes available.
+                false
+            }));
+
+            assert!(heap.alloc_with_early(large64k, &early_used).is_none());
+            assert_eq!(heap.test_pending_large_bytes(), 0);
+            assert_eq!(heap.test_peek_peak_reserved_bytes(), 0);
+
+            // 5) Once aborted, both small and 64 KiB large requests succeed.
+            {
+                let _cpu1 = TestCpuGuard::new(1);
+                let ps = heap
+                    .alloc_with_early(small, &early_used)
+                    .expect("small alloc succeeds after pending abort");
+                unsafe { heap.dealloc(ps.as_ptr(), small) };
             }
+            let pl = heap
+                .alloc_with_early(large64k, &early_used)
+                .expect("64 KiB large alloc succeeds after pending abort");
+            assert_eq!(heap.live_bytes(), 64 * 1024);
+            assert_eq!(heap.test_peek_peak_reserved_bytes(), cap);
+            unsafe { heap.dealloc(pl.as_ptr(), large64k) };
+            heap.reclaim_empty_slabs();
+            assert_eq!(heap.backing_pages(), 0);
+            assert_eq!(
+                heap.backend.inner.allocated_pages.load(Ordering::Acquire),
+                0
+            );
         }
-        assert_eq!(heap.live_bytes(), 0);
-        heap.reclaim_empty_slabs();
-        assert_eq!(heap.backing_pages(), 0);
-        assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn slab_near_cap_drain_second_sweep_reclaims_moved_credits_and_hysteresis_avoids_ping_pong() {
+        use std::boxed::Box;
+        use std::sync::Arc;
+
+        // Subcase 1: Moving-credit interleaving during a near-cap drain.
+        // Capacity = 64 KiB, committed = 64 KiB, live = 48 KiB:
+        //   CPU 0 holds live 16 KiB (credit 0), CPU 1 holds live 32 KiB,
+        //   CPU 63 holds 16 KiB idle credit.
+        // During CPU 2's first drain sweep, right after scanning CPU 0 and
+        // before scanning CPU 63, CPU 0 frees its 16 KiB (lock-free into
+        // CPU 0 credit) and CPU 63 consumes its 16 KiB credit (lock-free CAS).
+        // Sweep 1 reclaims 0; sweep 2 reclaims CPU 0's 16 KiB so CPU 2 succeeds.
+        {
+            let heap = Box::new(SlabHeap::new(HostPageBackend::new()));
+            let heap_addr = (&*heap as *const SlabHeap<HostPageBackend>) as usize;
+            heap.activate(64 * 1024);
+            let chunk16k = Layout::from_size_align(SLAB_CPU_CREDIT_CHUNK, 4096).unwrap();
+
+            let p0 = {
+                let _cpu0 = TestCpuGuard::new(0);
+                heap.alloc(chunk16k, 0).unwrap()
+            };
+            let p0_addr = p0.as_ptr() as usize;
+            let (p1a, p1b) = {
+                let _cpu1 = TestCpuGuard::new(1);
+                (
+                    heap.alloc(chunk16k, 0).unwrap(),
+                    heap.alloc(chunk16k, 0).unwrap(),
+                )
+            };
+            {
+                let _cpu63 = TestCpuGuard::new(63);
+                let p63 = heap.alloc(chunk16k, 0).unwrap();
+                unsafe { heap.dealloc(p63.as_ptr(), chunk16k) };
+                assert_eq!(heap.cpu_credit_bytes(63), SLAB_CPU_CREDIT_CHUNK);
+            }
+            assert_eq!(heap.live_bytes(), 48 * 1024);
+            assert_eq!(
+                heap.committed_reserved_atomic.load(Ordering::Acquire),
+                64 * 1024
+            );
+
+            let moved_once = Arc::new(AtomicBool::new(false));
+            let moved_hook = Arc::clone(&moved_once);
+            let p63_reconsumed = Arc::new(AtomicUsize::new(0));
+            let p63_hook = Arc::clone(&p63_reconsumed);
+            let _pub_guard = PublishHookGuard::install(move |point| {
+                if let PublishPoint::BeforeDrainBankSwap { cpu: 1 } = point {
+                    if !moved_hook.swap(true, Ordering::AcqRel) {
+                        // SAFETY: `heap` (`Box`) outlives `_pub_guard` on this
+                        // thread and we perform only lock-free local credit ops
+                        // (`dealloc` into CPU 0 credit and local CAS on CPU 63)
+                        // which never re-enter `accounting`.
+                        let h = unsafe { &*(heap_addr as *const SlabHeap<HostPageBackend>) };
+                        {
+                            let _cpu0 = TestCpuGuard::new(0);
+                            unsafe { h.dealloc(p0_addr as *mut u8, chunk16k) };
+                        }
+                        {
+                            let _cpu63 = TestCpuGuard::new(63);
+                            let p = h
+                                .alloc(chunk16k, 0)
+                                .expect("cpu63 consumes its own local credit lock-free");
+                            p63_hook.store(p.as_ptr() as usize, Ordering::Release);
+                        }
+                    }
+                }
+            });
+
+            let (_, _, drains_before, _, _) = heap.diagnostic_counters();
+            let p2 = {
+                let _cpu2 = TestCpuGuard::new(2);
+                heap.alloc(chunk16k, 0)
+                    .expect("bounded second drain sweep must reclaim moved credit without OOM")
+            };
+            drop(_pub_guard);
+            assert!(moved_once.load(Ordering::Acquire));
+            assert_eq!(heap.diagnostic_counters().2 - drains_before, 2);
+            assert_eq!(heap.live_bytes(), 64 * 1024);
+            let p63_new = p63_reconsumed.load(Ordering::Acquire) as *mut u8;
+            assert!(!p63_new.is_null());
+
+            unsafe {
+                heap.dealloc(p2.as_ptr(), chunk16k);
+                heap.dealloc(p63_new, chunk16k);
+                heap.dealloc(p1a.as_ptr(), chunk16k);
+                heap.dealloc(p1b.as_ptr(), chunk16k);
+            }
+            assert_eq!(heap.live_bytes(), 0);
+            assert_eq!(heap.backing_pages(), 0);
+        }
+
+        // Subcase 2: Alternating-CPU allocations above `cap / 2` retain local
+        // credit locality thanks to proactive drain hysteresis (no drain
+        // ping-pong).
+        {
+            let heap = SlabHeap::new(HostPageBackend::new());
+            heap.activate(128 * 1024);
+            let base64k = Layout::from_size_align(64 * 1024, 4096).unwrap();
+            let p_base = {
+                let _cpu0 = TestCpuGuard::new(0);
+                heap.alloc(base64k, 0).unwrap()
+            };
+            assert_eq!(heap.test_peek_peak_reserved_bytes(), 64 * 1024);
+
+            let small = Layout::from_size_align(64, 64).unwrap();
+            let (_, _, drains_before, _, global_before) = heap.diagnostic_counters();
+            let hits_before = heap.per_cpu_stats().alloc_hits;
+            let mut ptrs = Vec::with_capacity(126);
+            for i in 0..126usize {
+                let _cpu = TestCpuGuard::new(i % 2);
+                ptrs.push(heap.alloc(small, 0).unwrap());
+            }
+            let (_, _, drains_after, _, global_after) = heap.diagnostic_counters();
+            assert!(
+                drains_after - drains_before <= 1,
+                "hysteresis must avoid drain ping-pong above cap/2 (saw {} drains)",
+                drains_after - drains_before
+            );
+            assert_eq!(
+                global_after - global_before,
+                2,
+                "only one refill per alternating CPU across 126 allocations"
+            );
+            assert_eq!(
+                heap.per_cpu_stats().alloc_hits - hits_before,
+                124,
+                "all 124 post-warmup alternating allocations must hit local active slab & credit"
+            );
+
+            unsafe {
+                for p in ptrs {
+                    heap.dealloc(p.as_ptr(), small);
+                }
+                heap.dealloc(p_base.as_ptr(), base64k);
+            }
+            heap.reclaim_empty_slabs();
+            assert_eq!(heap.backing_pages(), 0);
+        }
+    }
+
+    #[test]
+    fn slab_large_peak_drains_idle_cpu_credits_preserving_boot_ceiling() {
+        let early = 64 * 1024usize;
+        let baseline_chunk = Layout::from_size_align(64 * 1024, 4096).unwrap();
+        let small = Layout::from_size_align(64, 64).unwrap();
+        let chunk16k = Layout::from_size_align(SLAB_CPU_CREDIT_CHUNK, 4096).unwrap();
+        let probe_layout = Layout::from_size_align(1024 * 1024, 4096).unwrap();
+        let expected_probe_peak = 256 * 1024 + 1024 * 1024;
+
+        // Scenario A (isolated fresh heap at 1x scale): exact 17-CPU 272 KiB
+        // pre-probe idle credit balance + 1 MiB boot contiguity probe.
+        {
+            let heap = SlabHeap::new(HostPageBackend::new());
+            heap.activate(crate::memory::NORMAL_HEAP_SIZE_BYTES);
+            let mut baseline = Vec::new();
+            {
+                let _cpu0 = TestCpuGuard::new(0);
+                for _ in 0..3 {
+                    baseline.push(heap.alloc(baseline_chunk, early).unwrap());
+                }
+            }
+            assert_eq!(heap.live_bytes(), 192 * 1024);
+
+            // 17 CPUs each allocate & free one 64 B object, leaving an exact
+            // 17 × 16 KiB = 272 KiB aggregate idle-credit balance immediately
+            // before the 1 MiB contiguity probe (no premature watermark drain).
+            for cpu in 0..17 {
+                let _guard = TestCpuGuard::new(cpu);
+                let p = heap.alloc(small, early).unwrap();
+                unsafe { heap.dealloc(p.as_ptr(), small) };
+                assert_eq!(heap.cpu_credit_bytes(cpu), SLAB_CPU_CREDIT_CHUNK);
+            }
+            let total_idle_credits: usize =
+                (0..MAX_SLAB_CPUS).map(|c| heap.cpu_credit_bytes(c)).sum();
+            assert_eq!(
+                total_idle_credits,
+                17 * SLAB_CPU_CREDIT_CHUNK,
+                "pre-probe fixture must hold exact 272 KiB aggregate idle credit"
+            );
+            assert_eq!(
+                heap.test_peek_peak_reserved_bytes(),
+                early + 192 * 1024 + 17 * SLAB_CPU_CREDIT_CHUNK
+            );
+
+            // 1 MiB probe drains all 272 KiB atomically at commit: 1,280 KiB
+            // (NOT 1,552 KiB), strictly under BOOT_PEAK_USED_MAX_BYTES (1,536 KiB).
+            let probe = {
+                let _cpu0 = TestCpuGuard::new(0);
+                heap.alloc(probe_layout, early)
+                    .expect("1 MiB contiguity probe")
+            };
+            assert_eq!(heap.test_peek_peak_reserved_bytes(), expected_probe_peak);
+            assert!(
+                heap.test_peek_peak_reserved_bytes()
+                    <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+            );
+
+            // Because CPU 1's idle credit was genuinely drained, allocating 64 B
+            // on CPU 1 while the 1 MiB probe is live forces a global refill and
+            // advances peak above true live usage.
+            let p_while_probe_live = {
+                let _cpu1 = TestCpuGuard::new(1);
+                heap.alloc(small, early).unwrap()
+            };
+            assert_eq!(
+                heap.test_peek_peak_reserved_bytes(),
+                expected_probe_peak + SLAB_CPU_CREDIT_CHUNK
+            );
+            assert!(heap.test_peek_peak_reserved_bytes() >= early + heap.live_bytes());
+
+            unsafe {
+                heap.dealloc(p_while_probe_live.as_ptr(), small);
+                heap.dealloc(probe.as_ptr(), probe_layout);
+                for p in baseline {
+                    heap.dealloc(p.as_ptr(), baseline_chunk);
+                }
+            }
+            assert_eq!(heap.live_bytes(), 0);
+            heap.reclaim_empty_slabs();
+            assert_eq!(heap.backing_pages(), 0);
+            assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
+        }
+
+        // Scenario B (independent fresh heaps across 1x, 2x, and 3x RAM scales):
+        // 41-CPU × 32 KiB accumulated historical idle-credit churn followed by
+        // the 1 MiB boot contiguity probe must stay under the fixed
+        // BOOT_PEAK_USED_MAX_BYTES ceiling at every heap scale.
+        for scale in [1usize, 2, 3] {
+            let scaled_normal_cap =
+                scale * crate::memory::HEAP_SIZE_BYTES - crate::memory::EMERGENCY_HEAP_SIZE_BYTES;
+            let heap = SlabHeap::new(HostPageBackend::new());
+            heap.activate(scaled_normal_cap);
+
+            let mut baseline = Vec::new();
+            {
+                let _cpu0 = TestCpuGuard::new(0);
+                for _ in 0..3 {
+                    baseline.push(heap.alloc(baseline_chunk, early).unwrap());
+                }
+            }
+            assert_eq!(heap.live_bytes(), 192 * 1024);
+
+            for cpu in 0..41 {
+                let _guard = TestCpuGuard::new(cpu);
+                let a = heap.alloc(chunk16k, early).unwrap();
+                let b = heap.alloc(chunk16k, early).unwrap();
+                unsafe {
+                    heap.dealloc(a.as_ptr(), chunk16k);
+                    heap.dealloc(b.as_ptr(), chunk16k);
+                }
+            }
+            assert!(
+                heap.test_peek_peak_reserved_bytes()
+                    <= SLAB_PROACTIVE_DRAIN_WATERMARK + SLAB_CPU_CREDIT_MAX,
+                "scale={}x: scale-independent proactive drain must bound pre-probe peak ({} <= {})",
+                scale,
+                heap.test_peek_peak_reserved_bytes(),
+                SLAB_PROACTIVE_DRAIN_WATERMARK + SLAB_CPU_CREDIT_MAX
+            );
+
+            let probe = {
+                let _cpu0 = TestCpuGuard::new(0);
+                heap.alloc(probe_layout, early)
+                    .expect("1 MiB contiguity probe")
+            };
+            assert_eq!(
+                heap.test_peek_peak_reserved_bytes(),
+                expected_probe_peak,
+                "scale={}x: post-probe peak must equal exact 1,280 KiB",
+                scale
+            );
+            assert!(
+                heap.test_peek_peak_reserved_bytes()
+                    <= crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES,
+                "scale={}x: peak {} exceeds BOOT_PEAK_USED_MAX_BYTES {}",
+                scale,
+                heap.test_peek_peak_reserved_bytes(),
+                crate::heap_admission::BOOT_PEAK_USED_MAX_BYTES
+            );
+
+            unsafe {
+                heap.dealloc(probe.as_ptr(), probe_layout);
+                for p in baseline {
+                    heap.dealloc(p.as_ptr(), baseline_chunk);
+                }
+            }
+            assert_eq!(heap.live_bytes(), 0);
+            heap.reclaim_empty_slabs();
+            assert_eq!(heap.backing_pages(), 0);
+            assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
+        }
     }
 
     #[test]

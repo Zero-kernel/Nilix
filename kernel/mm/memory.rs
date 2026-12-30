@@ -273,19 +273,28 @@ static EARLY_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg_attr(feature = "host_harness", allow(dead_code))]
 #[inline]
-fn with_early_allocator_lock<R>(f: impl FnOnce(&mut linked_list_allocator::Heap) -> R) -> R {
+fn with_heap_lock<R>(
+    lock: &LockedHeap,
+    f: impl FnOnce(&mut linked_list_allocator::Heap) -> R,
+) -> R {
     #[cfg(feature = "host_harness")]
     {
-        let mut heap = ALLOCATOR.lock();
+        let mut heap = lock.lock();
         f(&mut heap)
     }
     #[cfg(not(feature = "host_harness"))]
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
-            let mut heap = ALLOCATOR.lock();
+            let mut heap = lock.lock();
             f(&mut heap)
         })
     }
+}
+
+#[cfg_attr(feature = "host_harness", allow(dead_code))]
+#[inline]
+fn with_early_allocator_lock<R>(f: impl FnOnce(&mut linked_list_allocator::Heap) -> R) -> R {
+    with_heap_lock(&ALLOCATOR, f)
 }
 
 /// R4 + N3.1b (`HEAP-SCALE`): Global kernel heap dispatcher.
@@ -306,10 +315,51 @@ fn alloc_from_active_slab<B: crate::slab::PageBackend>(
     layout: Layout,
     early_used: &AtomicUsize,
 ) -> *mut u8 {
-    let early = early_used.load(Ordering::Acquire);
-    match slab.alloc(layout, early) {
+    match slab.alloc_with_early(layout, early_used) {
         Some(ptr) => ptr.as_ptr(),
         None => core::ptr::null_mut(),
+    }
+}
+
+/// Shared early-vs-slab kernel allocation dispatcher so hosted tests can
+/// deterministically exercise the activation re-check under `early_lock`.
+#[cfg_attr(feature = "host_harness", allow(dead_code))]
+#[inline]
+fn dispatch_kernel_alloc_with_hook<B: crate::slab::PageBackend>(
+    slab: &crate::slab::SlabHeap<B>,
+    layout: Layout,
+    early_used: &AtomicUsize,
+    early_peak: &AtomicUsize,
+    early_lock: &LockedHeap,
+    before_early_lock: impl FnOnce(),
+) -> *mut u8 {
+    if layout.size() == 0 {
+        return layout.align() as *mut u8;
+    }
+    if slab.is_active() {
+        return alloc_from_active_slab(slab, layout, early_used);
+    }
+    before_early_lock();
+    // Re-check `slab.is_active()` inside `early_lock` (which also serializes
+    // `activate_scaled_slab_heap`) so an in-flight early allocation cannot
+    // mutate `early_used` after slab activation.
+    let early_result = with_heap_lock(early_lock, |heap| {
+        if slab.is_active() {
+            return None;
+        }
+        Some(match heap.allocate_first_fit(layout) {
+            Ok(ptr) => {
+                let used = NORMAL_HEAP_SIZE_BYTES.saturating_sub(heap.free());
+                early_used.store(used, Ordering::Release);
+                early_peak.fetch_max(used, Ordering::Release);
+                ptr.as_ptr()
+            }
+            Err(_) => core::ptr::null_mut(),
+        })
+    });
+    match early_result {
+        Some(ptr) => ptr,
+        None => alloc_from_active_slab(slab, layout, early_used),
     }
 }
 
@@ -322,37 +372,14 @@ fn combine_heap_peak_used_bytes(early_peak: usize, slab_peak: usize) -> usize {
 
 unsafe impl GlobalAlloc for InstrumentedKernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.size() == 0 {
-            return layout.align() as *mut u8;
-        }
-        if crate::slab::is_active() {
-            alloc_from_active_slab(crate::slab::kernel_slab(), layout, &EARLY_USED_BYTES)
-        } else {
-            // Re-check `slab::is_active()` inside `with_early_allocator_lock`
-            // (which also serializes `activate_scaled_slab_heap`) so an
-            // in-flight early allocation cannot mutate `EARLY_USED_BYTES` after
-            // slab activation.
-            let early_result = with_early_allocator_lock(|heap| {
-                if crate::slab::is_active() {
-                    return None;
-                }
-                Some(match heap.allocate_first_fit(layout) {
-                    Ok(ptr) => {
-                        let used = NORMAL_HEAP_SIZE_BYTES.saturating_sub(heap.free());
-                        EARLY_USED_BYTES.store(used, Ordering::Release);
-                        EARLY_PEAK_USED_BYTES.fetch_max(used, Ordering::Release);
-                        ptr.as_ptr()
-                    }
-                    Err(_) => core::ptr::null_mut(),
-                })
-            });
-            match early_result {
-                Some(ptr) => ptr,
-                None => {
-                    alloc_from_active_slab(crate::slab::kernel_slab(), layout, &EARLY_USED_BYTES)
-                }
-            }
-        }
+        dispatch_kernel_alloc_with_hook(
+            crate::slab::kernel_slab(),
+            layout,
+            &EARLY_USED_BYTES,
+            &EARLY_PEAK_USED_BYTES,
+            &ALLOCATOR,
+            || {},
+        )
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -2726,10 +2753,11 @@ pub fn reclaim_slab_caches_budgeted(max_pages: usize) -> usize {
 /// large commits or high-utilization refills so the boot checkpoint stays tight
 /// under `BOOT_PEAK_USED_MAX_BYTES`).
 ///
-/// For quiescent checkpoints and observers synchronized with completed
-/// allocations, `heap_peak_used_bytes() >= heap_used_bytes()` holds. Use
-/// [`heap_used_bytes`] for current live usage net of unused credits (exact when
-/// quiescent, approximate during concurrent mutations).
+/// At quiescent checkpoints (no concurrent early deallocation or slab
+/// mutations across the observation), `heap_peak_used_bytes() >= heap_used_bytes()`
+/// holds unconditionally. Use [`heap_used_bytes`] for current live usage net of
+/// unused credits (exact when quiescent, approximate during concurrent
+/// mutations).
 #[inline]
 pub fn heap_peak_used_bytes() -> usize {
     combine_heap_peak_used_bytes(
@@ -3424,5 +3452,51 @@ mod tests {
         );
         heap.reclaim_empty_slabs();
         assert_eq!(heap.backing_pages(), 0);
+    }
+
+    #[test]
+    fn early_alloc_rechecks_slab_activation_under_early_lock() {
+        let _cpu0 = crate::slab::TestCpuGuard::new(0);
+        let slab = crate::slab::SlabHeap::new(crate::slab::HostPageBackend::new());
+        assert!(!slab.is_active());
+
+        // Fixture-local early `LockedHeap` backed by an isolated buffer.
+        let mut backing = alloc::vec![0u8; 4096];
+        let early_lock = LockedHeap::empty();
+        unsafe {
+            early_lock.lock().init(backing.as_mut_ptr(), backing.len());
+        }
+        let early_free_before = early_lock.lock().free();
+        let early_used = AtomicUsize::new(128);
+        let early_peak = AtomicUsize::new(128);
+        let layout = Layout::from_size_align(64, 64).unwrap();
+
+        // Simulate `activate_scaled_slab_heap` activating `slab` between the
+        // outer `slab.is_active() == false` check and acquiring `early_lock`.
+        let ptr = dispatch_kernel_alloc_with_hook(
+            &slab,
+            layout,
+            &early_used,
+            &early_peak,
+            &early_lock,
+            || {
+                with_heap_lock(&early_lock, |_heap| {
+                    slab.activate(256 * 1024);
+                });
+            },
+        );
+        assert!(!ptr.is_null());
+        assert_eq!(slab.live_bytes(), 64);
+        assert_eq!(slab.test_peek_peak_reserved_bytes(), 128 + 16 * 1024);
+        assert_eq!(early_used.load(Ordering::Acquire), 128);
+        assert_eq!(early_peak.load(Ordering::Acquire), 128);
+        assert_eq!(early_lock.lock().free(), early_free_before);
+
+        unsafe {
+            slab.dealloc(ptr, layout);
+        }
+        assert_eq!(slab.live_bytes(), 0);
+        slab.reclaim_empty_slabs();
+        assert_eq!(slab.backing_pages(), 0);
     }
 }
