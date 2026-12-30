@@ -932,6 +932,8 @@ fn check_dependencies_locked(
     let mut len = 1;
     while len != 0 {
         len -= 1;
+        #[cfg(test)]
+        tests::DEPENDENCY_VISITS.set(tests::DEPENDENCY_VISITS.get() + 1);
         let meta = meta_table[pending[len]].as_ref().ok_or(Errno::EINVAL)?;
         for uid in meta.deps.iter().take(meta.dep_count as usize) {
             let idx = meta_table
@@ -961,6 +963,15 @@ fn check_dependencies_locked(
     Ok(())
 }
 
+/// Successful dependency walks for one preflight under PATCH_REG_LOCK.
+/// The lock fixes slot identities, metadata, epochs and prerequisite presence.
+/// Only preflight can reuse these walks: it does not require enabled dependencies.
+struct BatchClosureChecks<'a> {
+    ids: &'a [u64],
+    floor: u64,
+    checked: u64,
+}
+
 /// Verify that advancing the anti-rollback floor to `new_floor` does not strand
 /// `candidate_slot` or any active/planned patch whose own epoch is `>= new_floor`
 /// by leaving a direct or transitive prerequisite below `new_floor`.
@@ -970,33 +981,44 @@ fn check_epoch_advance_closure_locked(
     table: &[PatchSlot],
     candidate_slot: usize,
     new_floor: u64,
-    require_candidate_enabled: bool,
-    batch_ids: Option<&[u64]>,
+    batch: Option<&mut BatchClosureChecks<'_>>,
 ) -> Result<(), Errno> {
-    check_dependencies_locked(
-        table,
-        candidate_slot,
-        Some(new_floor),
-        require_candidate_enabled,
-    )?;
+    let mut checked = batch
+        .as_ref()
+        .filter(|b| b.floor == new_floor)
+        .map_or(0, |b| b.checked);
+    let candidate_bit = 1u64 << candidate_slot;
+    if checked & candidate_bit == 0 {
+        check_dependencies_locked(table, candidate_slot, Some(new_floor), batch.is_none())?;
+        checked |= candidate_bit;
+    }
     for (idx, slot) in table.iter().enumerate() {
-        if idx == candidate_slot {
+        let bit = 1u64 << idx;
+        if checked & bit != 0 {
             continue;
         }
+        // Re-evaluate scope for unchecked slots, including ones previously
+        // skipped during a panic-time transition through Disabling.
         let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
         let in_scope = matches!(st, PatchState::Enabled | PatchState::Enabling)
-            || batch_ids.is_some_and(|ids| {
+            || batch.as_ref().is_some_and(|b| {
                 !matches!(
                     st,
                     PatchState::Empty | PatchState::Retired | PatchState::Failed
-                ) && ids.contains(&slot.id.load(Ordering::Acquire))
+                ) && b.ids.contains(&slot.id.load(Ordering::Acquire))
             });
         if in_scope && slot.patch_epoch.load(Ordering::Acquire) >= new_floor {
             check_dependencies_locked(table, idx, Some(new_floor), false)?;
+            checked |= bit;
         }
+    }
+    if let Some(batch) = batch {
+        batch.floor = new_floor;
+        batch.checked = checked;
     }
     Ok(())
 }
+
 /// Verify that no active (`Enabled`/`Enabling`/`Disabling`) patch depends on
 /// `slot_index` in the given tables.
 fn check_no_dependents_in_tables(
@@ -1301,13 +1323,17 @@ fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
         }
         // Verify that any epoch advance in this batch does not strand any
         // already-enabled or batch-planned patch whose own epoch meets the new floor.
+        let mut checks = BatchClosureChecks {
+            ids: &to_enable[..to_enable_len],
+            floor: initial_floor,
+            checked: 0,
+        };
         for i in 0..advancing_len {
             check_epoch_advance_closure_locked(
                 table,
                 advancing_slots[i],
                 advancing_floors[i],
-                false,
-                Some(&to_enable[..to_enable_len]),
+                Some(&mut checks),
             )?;
         }
     }
@@ -2110,13 +2136,7 @@ fn kpatch_enable_inner(id: u64, epoch_policy: EnableEpochPolicy<'_>) -> Result<(
                     if slot.advance_epoch.load(Ordering::Acquire) != 0 {
                         let target_floor =
                             current_floor.max(slot.patch_epoch.load(Ordering::Acquire));
-                        check_epoch_advance_closure_locked(
-                            table,
-                            slot_index,
-                            target_floor,
-                            true,
-                            None,
-                        )?;
+                        check_epoch_advance_closure_locked(table, slot_index, target_floor, None)?;
                     } else if current_floor > 0 {
                         check_dependencies_locked(table, slot_index, Some(current_floor), true)?;
                     } else {
@@ -2874,7 +2894,7 @@ static text_end: u8 = 0;
 fn kernel_text_bounds() -> (usize, usize) {
     #[cfg(test)]
     if tests::HOSTED_TABLE.get().is_some() {
-        return (tests::TEXT_BASE, tests::TEXT_BASE + MAX_PATCHES);
+        return (tests::TEXT_BASE, tests::TEXT_BASE + tests::TEXT.len());
     }
     let start = core::ptr::addr_of!(text_start) as usize;
     let end = core::ptr::addr_of!(text_end) as usize;
@@ -2892,10 +2912,14 @@ mod tests {
     std::thread_local! {
         pub(super) static HOSTED_TABLE: core::cell::Cell<Option<&'static [PatchSlot]>> =
             const { core::cell::Cell::new(None) };
+        pub(super) static DEPENDENCY_VISITS: core::cell::Cell<usize> =
+            const { core::cell::Cell::new(0) };
     }
     static LIFECYCLE_TEST: Mutex<()> = Mutex::new(());
     pub(super) const TEXT_BASE: usize = 0xffff_ffff_8000_0000;
-    static TEXT: [AtomicU8; MAX_PATCHES] = [const { AtomicU8::new(0x90) }; MAX_PATCHES];
+    // Reserve a separate handler byte so all MAX_PATCHES targets can be used.
+    pub(super) static TEXT: [AtomicU8; MAX_PATCHES + 1] =
+        [const { AtomicU8::new(0x90) }; MAX_PATCHES + 1];
 
     pub(super) struct HostedOps;
     impl KernelOps for HostedOps {
@@ -2982,7 +3006,7 @@ mod tests {
             }
             register_loaded_patch(&LoadedPatch {
                 target: TEXT_BASE + uid as usize,
-                handler: TEXT_BASE + MAX_PATCHES - 1,
+                handler: TEXT_BASE + MAX_PATCHES,
                 exec_addr: 0,
                 exec_len: 0,
                 meta: PatchMeta {
@@ -3017,6 +3041,85 @@ mod tests {
                 byte.store(0x90, Ordering::Release);
             }
         }
+    }
+
+    #[test]
+    fn batch_checks_a_full_chain_once_per_preflight_floor() {
+        let batch = HostedBatch::new();
+        for uid in 0..MAX_PATCHES as u8 {
+            batch.register(uid, 1, true, uid.checked_sub(1));
+        }
+        DEPENDENCY_VISITS.set(0);
+        assert_eq!(sys_kpatch_enable_all(), 0);
+
+        // Each root walks the chain back to the first slot. Preflight used
+        // to repeat the complete sweep for every advancing patch.
+        let n = MAX_PATCHES;
+        let sweep = n * (n + 1) / 2;
+        let old_preflight = sweep + n * sweep;
+        let preflight = sweep + sweep;
+        // Mutation must still recheck each successively longer active prefix.
+        let live = n * (n + 1) * (n + 2) / 6;
+        let visits = DEPENDENCY_VISITS.get();
+        assert_eq!(visits, preflight + live);
+        assert!(visits < old_preflight + live);
+        assert_eq!(ACTIVE_PATCH_COUNT.load(Ordering::Acquire) as usize, n);
+        assert_eq!(min_patch_epoch(), 1);
+    }
+
+    #[test]
+    fn batch_rechecks_active_and_planned_roots_at_each_distinct_floor() {
+        let batch = HostedBatch::new();
+        let active = batch.register(0, 3, false, None);
+        kpatch_enable(active).unwrap();
+        batch.register(1, 1, true, Some(0));
+        let child = batch.register(2, 1, true, Some(1));
+        batch.register(3, 2, true, Some(0));
+        batch.register(4, 2, true, Some(3));
+
+        // Actual enable still requires the immediate parent to be enabled.
+        assert_eq!(kpatch_enable(child), Err(Errno::EBUSY));
+        DEPENDENCY_VISITS.set(0);
+        assert_eq!(sys_kpatch_enable_all(), 0);
+        let projection = 2 + 3 + 2 + 3;
+        let low = 1 + 2 + 3 + 2 + 3; // Both chains and the active root.
+        let high = 1 + 2 + 3; // Only the second chain and the active root.
+        let old_preflight = projection + 2 * (low + high);
+        let preflight = projection + low + high;
+        let live = (1 + 2) + (1 + 2 + 3) + (1 + 2) + (1 + 2 + 3);
+        let visits = DEPENDENCY_VISITS.get();
+        assert_eq!(visits, preflight + live);
+        assert!(visits < old_preflight + live);
+        assert_eq!(ACTIVE_PATCH_COUNT.load(Ordering::Acquire), 5);
+        assert_eq!(min_patch_epoch(), 2);
+    }
+
+    #[test]
+    fn higher_batch_floor_can_invalidate_a_previously_checked_active_chain() {
+        let batch = HostedBatch::new();
+        let parent = batch.register(0, 1, false, None);
+        let child = batch.register(1, 2, false, Some(0));
+        kpatch_enable(parent).unwrap();
+        kpatch_enable(child).unwrap();
+        let first = batch.register(2, 1, true, None);
+        let second = batch.register(3, 1, true, None);
+        let higher = batch.register(4, 2, true, None);
+
+        assert_eq!(sys_kpatch_enable_all(), Errno::EINVAL.as_i64());
+        for id in [first, second, higher] {
+            assert_eq!(patch_state(id), Some(PatchState::Registered));
+        }
+        assert_eq!(patch_state(parent), Some(PatchState::Enabled));
+        assert_eq!(patch_state(child), Some(PatchState::Enabled));
+        assert_eq!(ACTIVE_PATCH_COUNT.load(Ordering::Acquire), 2);
+        assert_eq!(min_patch_epoch(), 0);
+
+        // A later projection error must still precede the closure error above.
+        let stale = batch.register(5, 1, false, Some(4));
+        assert_eq!(sys_kpatch_enable_all(), Errno::EACCES.as_i64());
+        assert_eq!(patch_state(stale), Some(PatchState::Registered));
+        assert_eq!(ACTIVE_PATCH_COUNT.load(Ordering::Acquire), 2);
+        assert_eq!(min_patch_epoch(), 0);
     }
 
     #[test]
