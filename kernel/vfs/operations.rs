@@ -17048,7 +17048,7 @@ impl Vfs {
         drop(mutation);
         drop(topology);
         foreign_detach.finish_with_vfs(self);
-        bc_cleanup.finish(self.shared_if_init());
+        bc_cleanup.finish(self.shared_if_init().map(Arc::as_ref));
         Ok(Some(()))
     }
 
@@ -23357,7 +23357,7 @@ impl Vfs {
                 drop(mutation);
                 drop(topology);
                 foreign_detach.finish_with_vfs(self);
-                bc_cleanup.finish(self.shared_if_init());
+                bc_cleanup.finish(self.shared_if_init().map(Arc::as_ref));
                 if err_outcome.rename_committed {
                     let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
                     let dir_bit = if src_is_dir {
@@ -23520,7 +23520,7 @@ impl Vfs {
             drop(mutation);
             drop(topology);
             foreign_detach.finish_with_vfs(self);
-            bc_cleanup.finish(self.shared_if_init());
+            bc_cleanup.finish(self.shared_if_init().map(Arc::as_ref));
             if !effective_noop {
                 let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
                 let dir_bit = if src_is_dir {
@@ -28115,7 +28115,7 @@ impl Vfs {
             drop(mutation);
             drop(topology);
             foreign_detach.finish_with_vfs(self);
-            bc_cleanup.finish(self.shared_if_init());
+            bc_cleanup.finish(self.shared_if_init().map(Arc::as_ref));
             Self::emit_rename_exchange_notify(
                 fs_id,
                 src_ino,
@@ -28731,7 +28731,7 @@ impl Vfs {
                 drop(mutation);
                 drop(topology);
                 foreign_detach.finish_with_vfs(self);
-                bc_cleanup.finish(self.shared_if_init());
+                bc_cleanup.finish(self.shared_if_init().map(Arc::as_ref));
                 if err_outcome.rename_committed {
                     let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
                     let dir_bit = if src_is_dir {
@@ -28894,7 +28894,7 @@ impl Vfs {
             drop(mutation);
             drop(topology);
             foreign_detach.finish_with_vfs(self);
-            bc_cleanup.finish(self.shared_if_init());
+            bc_cleanup.finish(self.shared_if_init().map(Arc::as_ref));
             if !effective_noop {
                 let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
                 let dir_bit = if src_is_dir {
