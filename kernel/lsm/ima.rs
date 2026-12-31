@@ -151,6 +151,11 @@ impl LsmPolicy for StackedLsmPolicy {
     }
 
     fn has_path_hash_hooks(&self) -> bool {
+        // An empty stack fails closed in `eval_all()` (`Err(LsmError::Denied)`),
+        // so it must keep `file_lookup` active rather than skipping hooks.
+        if self.count == 0 {
+            return true;
+        }
         for i in 0..self.count {
             if let Some(p) = self.policies[i] {
                 if p.has_path_hash_hooks() {
@@ -932,6 +937,10 @@ impl LsmPolicy for ImaPolicy {
     }
 
     fn has_syscall_hooks(&self) -> bool {
+        false
+    }
+
+    fn has_path_hash_hooks(&self) -> bool {
         false
     }
 

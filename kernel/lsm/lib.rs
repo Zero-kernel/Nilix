@@ -241,67 +241,6 @@ pub mod syscall_test {
             }
             assert_eq!(policy.priority(), PermissivePolicy.priority());
         }
-
-        #[test]
-        fn path_hash_hooks_flag_and_lazy_mediation_skip_hashing_for_baseline_policy() {
-            use crate::ima::StackedLsmPolicy;
-            use crate::policy::{DENY_ALL_POLICY, PERMISSIVE_POLICY, SECURE_BASELINE_POLICY};
-            use core::sync::atomic::{AtomicUsize, Ordering};
-
-            assert!(!PERMISSIVE_POLICY.has_path_hash_hooks());
-            assert!(!SECURE_BASELINE_POLICY.has_path_hash_hooks());
-            assert!(DENY_ALL_POLICY.has_path_hash_hooks());
-
-            let stacked_no_hash =
-                StackedLsmPolicy::new(&[&PERMISSIVE_POLICY, &SECURE_BASELINE_POLICY]);
-            assert!(!stacked_no_hash.has_path_hash_hooks());
-            let stacked_with_hash =
-                StackedLsmPolicy::new(&[&SECURE_BASELINE_POLICY, &DENY_ALL_POLICY]);
-            assert!(stacked_with_hash.has_path_hash_hooks());
-
-            struct RestorePermissive;
-            impl Drop for RestorePermissive {
-                fn drop(&mut self) {
-                    let _ = crate::set_policy(&PERMISSIVE_POLICY);
-                }
-            }
-            let _marks = MARKS.lock();
-            let _restore = RestorePermissive;
-
-            let _ = crate::set_policy(&SECURE_BASELINE_POLICY);
-            assert!(!crate::has_path_hash_hooks());
-            let subject = ProcessCtx::new(99, 99, 1000, 1000, 0, 0);
-            let hash_calls = AtomicUsize::new(0);
-            assert!(crate::mediate_file_open_lazy_hash(&subject, 42, 0, 0, || {
-                hash_calls.fetch_add(1, Ordering::Relaxed);
-                0xdead_beef
-            })
-            .is_ok());
-            assert!(
-                crate::mediate_file_create_lazy_hash(&subject, 42, 0o644, || {
-                    hash_calls.fetch_add(1, Ordering::Relaxed);
-                    0xdead_beef
-                })
-                .is_ok()
-            );
-            assert_eq!(
-                hash_calls.load(Ordering::Relaxed),
-                0,
-                "SecureBaselinePolicy must not eagerly invoke path hashing on allow"
-            );
-
-            let _ = crate::set_policy(&DENY_ALL_POLICY);
-            assert!(crate::has_path_hash_hooks());
-            assert!(crate::mediate_file_open_lazy_hash(&subject, 42, 0, 0, || {
-                hash_calls.fetch_add(1, Ordering::Relaxed);
-                0x1234_5678
-            })
-            .is_err());
-            assert!(
-                hash_calls.load(Ordering::Relaxed) >= 1,
-                "policy with has_path_hash_hooks() == true must compute path hash"
-            );
-        }
     }
 }
 
@@ -1724,9 +1663,10 @@ pub fn hook_file_open(task: &ProcessCtx, inode: u64, flags: OpenFlags, ctx: &Fil
     }
 }
 
-/// Mediates `file_open` for policies with `has_path_hash_hooks() == false`,
-/// computing the path hash lazily only if the policy actually denies the open
-/// and needs a denial audit record.
+/// Mediates `file_open` against a single atomic snapshot of the active LSM
+/// policy, computing the path hash eagerly when that policy reports
+/// `has_path_hash_hooks() == true` and lazily (only on denial for audit)
+/// otherwise.
 #[inline]
 pub fn mediate_file_open_lazy_hash(
     task: &ProcessCtx,
@@ -1737,14 +1677,23 @@ pub fn mediate_file_open_lazy_hash(
 ) -> LsmResult {
     #[cfg(feature = "lsm")]
     {
-        let ctx = FileCtx::new(inode, mode, 0);
-        let res = policy().file_open(task, inode, flags, &ctx);
+        let p = policy();
+        let mut computed_hash: Option<u64> = None;
+        let path_hash = if p.has_path_hash_hooks() {
+            let h = compute_hash();
+            computed_hash = Some(h);
+            h
+        } else {
+            0
+        };
+        let ctx = FileCtx::new(inode, mode, path_hash);
+        let res = p.file_open(task, inode, flags, &ctx);
         if let Err(ref err) = res {
             let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: ctx.inode,
                 mode: ctx.mode,
-                path_hash: compute_hash(),
+                path_hash: computed_hash.unwrap_or_else(compute_hash),
             };
             emit_denial_audit(subject, object, "file_open", err);
         }
@@ -1757,9 +1706,10 @@ pub fn mediate_file_open_lazy_hash(
     }
 }
 
-/// Mediates `file_create` for policies with `has_path_hash_hooks() == false`,
-/// computing the name hash lazily only if the policy actually denies the
-/// creation and needs a denial audit record.
+/// Mediates `file_create` against a single atomic snapshot of the active LSM
+/// policy, computing the name hash eagerly when that policy reports
+/// `has_path_hash_hooks() == true` and lazily (only on denial for audit)
+/// otherwise.
 #[inline]
 pub fn mediate_file_create_lazy_hash(
     task: &ProcessCtx,
@@ -1769,13 +1719,22 @@ pub fn mediate_file_create_lazy_hash(
 ) -> LsmResult {
     #[cfg(feature = "lsm")]
     {
-        let res = policy().file_create(task, parent_inode, 0, mode);
+        let p = policy();
+        let mut computed_hash: Option<u64> = None;
+        let name_hash = if p.has_path_hash_hooks() {
+            let h = compute_hash();
+            computed_hash = Some(h);
+            h
+        } else {
+            0
+        };
+        let res = p.file_create(task, parent_inode, name_hash, mode);
         if let Err(ref err) = res {
             let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: parent_inode,
                 mode,
-                path_hash: compute_hash(),
+                path_hash: computed_hash.unwrap_or_else(compute_hash),
             };
             emit_denial_audit(subject, object, "file_create", err);
         }
@@ -2943,6 +2902,83 @@ mod syscall_fastpath_tests {
         assert_eq!(hook_syscall_enter(&ctx), Ok(()));
         assert_eq!(hook_syscall_exit(&ctx, 0), Ok(()));
         assert_eq!(hook_file_mmap(&subject, 42, 4, 2), Ok(()));
+    }
+
+    #[test]
+    fn path_hash_hooks_flag_and_lazy_mediation_skip_hashing_for_baseline_policy() {
+        use crate::ima::StackedLsmPolicy;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = POLICY_LOCK.lock();
+        struct RestoreInit;
+        impl Drop for RestoreInit {
+            fn drop(&mut self) {
+                init();
+            }
+        }
+        let _restore = RestoreInit;
+
+        assert!(!PermissivePolicy.has_path_hash_hooks());
+        assert!(!SECURE_BASELINE.has_path_hash_hooks());
+        assert!(!crate::ima::IMA_POLICY.has_path_hash_hooks());
+        #[cfg(feature = "syscall_test")]
+        assert!(!crate::policy::SYSCALL_TEST_POLICY.has_path_hash_hooks());
+        assert!(DENY_ALL.has_path_hash_hooks());
+        assert!(
+            DefaultCustomPolicy.has_path_hash_hooks(),
+            "trait default must fail closed (true)"
+        );
+
+        let empty_stack = StackedLsmPolicy::new();
+        assert!(
+            empty_stack.has_path_hash_hooks(),
+            "empty StackedLsmPolicy fails closed and must not skip file_lookup"
+        );
+        let stacked_no_hash =
+            StackedLsmPolicy::from_policies(&[&PERMISSIVE, &SECURE_BASELINE]).unwrap();
+        assert!(!stacked_no_hash.has_path_hash_hooks());
+        let stacked_with_hash =
+            StackedLsmPolicy::from_policies(&[&SECURE_BASELINE, &DENY_ALL]).unwrap();
+        assert!(stacked_with_hash.has_path_hash_hooks());
+
+        set_policy(&SECURE_BASELINE);
+        assert!(!has_path_hash_hooks());
+        let subject = ProcessCtx::new(99, 99, 1000, 1000, 0, 0);
+        let hash_calls = AtomicUsize::new(0);
+        assert!(
+            mediate_file_open_lazy_hash(&subject, 42, OpenFlags::from_raw(0), 0, || {
+                hash_calls.fetch_add(1, Ordering::Relaxed);
+                0xdead_beef
+            })
+            .is_ok()
+        );
+        assert!(
+            mediate_file_create_lazy_hash(&subject, 42, 0o644, || {
+                hash_calls.fetch_add(1, Ordering::Relaxed);
+                0xdead_beef
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            hash_calls.load(Ordering::Relaxed),
+            0,
+            "SecureBaselinePolicy must not eagerly invoke path hashing on allow"
+        );
+
+        set_policy(&DENY_ALL);
+        assert!(has_path_hash_hooks());
+        assert!(
+            mediate_file_open_lazy_hash(&subject, 42, OpenFlags::from_raw(0), 0, || {
+                hash_calls.fetch_add(1, Ordering::Relaxed);
+                0x1234_5678
+            })
+            .is_err()
+        );
+        assert_eq!(
+            hash_calls.load(Ordering::Relaxed),
+            1,
+            "policy with has_path_hash_hooks() == true must compute path hash exactly once"
+        );
     }
 }
 

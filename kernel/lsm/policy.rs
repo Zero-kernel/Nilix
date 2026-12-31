@@ -102,13 +102,14 @@ pub trait LsmPolicy: Send + Sync {
     /// Whether this policy overrides `file_lookup` or inspects path-component
     /// hashes (`FileCtx::path_hash` / `file_create` `name_hash`).
     ///
-    /// Defaults to `false` (matching the default no-op implementations of
-    /// `file_lookup`, `file_open`, and `file_create`) so policies such as
-    /// `SecureBaselinePolicy` do not pay a SHA-256 per path component whose
-    /// result is discarded. Any policy that overrides `file_lookup` or reads
-    /// `FileCtx::path_hash` / `file_create` `name_hash` MUST return `true`.
+    /// Defaults to `true` (fail-closed, matching [`Self::has_syscall_hooks`])
+    /// so custom or future policies always run `file_lookup` and receive real
+    /// path hashes unless they explicitly opt out. Built-in policies that leave
+    /// `file_lookup` as a no-op and ignore path/name hashes on allow
+    /// (`PermissivePolicy`, `SecureBaselinePolicy`, `SyscallTestPolicy`,
+    /// `ImaPolicy`) explicitly override this to `false`.
     fn has_path_hash_hooks(&self) -> bool {
-        false
+        true
     }
 
     // ========================================================================
@@ -595,6 +596,10 @@ impl LsmPolicy for PermissivePolicy {
         false
     }
 
+    fn has_path_hash_hooks(&self) -> bool {
+        false
+    }
+
     fn kpatch_load(&self, _task: &ProcessCtx, _patch_len: usize) -> LsmResult {
         Ok(())
     }
@@ -1001,6 +1006,10 @@ impl LsmPolicy for SecureBaselinePolicy {
         false
     }
 
+    fn has_path_hash_hooks(&self) -> bool {
+        false
+    }
+
     fn memory_mmap(
         &self,
         _task: &ProcessCtx,
@@ -1186,6 +1195,10 @@ impl LsmPolicy for SyscallTestPolicy {
     }
 
     fn has_syscall_hooks(&self) -> bool {
+        false
+    }
+
+    fn has_path_hash_hooks(&self) -> bool {
         false
     }
 

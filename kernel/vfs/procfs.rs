@@ -716,13 +716,18 @@ struct ProcRootInode {
 impl ProcRootInode {
     fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
         if self.subset_pid && !matches!(name, "self" | "thread-self") {
-            if let Ok(ns_pid) = name.parse::<u32>() {
-                let identity = bind_named_proc_identity_in(ns_pid, self.pid_ns.clone())?;
-                return Ok(try_new_procfs_arc(|charge| ProcPidDirInode {
-                    fs_id: self.fs_id,
-                    identity,
-                    _heap_charge: Some(charge),
-                })?);
+            if !name.is_empty()
+                && !name.starts_with('0')
+                && name.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(ns_pid) = name.parse::<u32>() {
+                    let identity = bind_named_proc_identity_in(ns_pid, self.pid_ns.clone())?;
+                    return Ok(try_new_procfs_arc(|charge| ProcPidDirInode {
+                        fs_id: self.fs_id,
+                        identity,
+                        _heap_charge: Some(charge),
+                    })?);
+                }
             }
             return Err(FsError::NotFound);
         }

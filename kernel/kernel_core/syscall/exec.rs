@@ -863,6 +863,16 @@ fn appraise_and_bind_script_arg(
     if mode == lsm::ImaMode::Disabled {
         return Ok((default_script_arg, false));
     }
+    if image.setid().non_readable {
+        // Never stage a user-readable `/dev/fd/<memfd>` copy of a non-readable
+        // (`0711`) script under IMA, which would expose its contents to an
+        // unprivileged interpreter. Fail closed with `EACCES` in Enforce mode.
+        return if mode == lsm::ImaMode::Enforce {
+            Err(SyscallError::EACCES)
+        } else {
+            Ok((default_script_arg, false))
+        };
+    }
     if let Some((process, pending_scripts)) = stage_ctx {
         let arg = stage_appraised_script_memfd(process, image, pending_scripts)?;
         Ok((arg, true))

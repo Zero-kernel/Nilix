@@ -1543,7 +1543,7 @@ fn crypto_compliance_4_path_hashing_skipped_unless_lsm_policy_requests_it() {
     struct RestorePolicy;
     impl Drop for RestorePolicy {
         fn drop(&mut self) {
-            lsm::set_policy(&TEST_PERMISSIVE);
+            lsm::init();
         }
     }
     let _restore = RestorePolicy;

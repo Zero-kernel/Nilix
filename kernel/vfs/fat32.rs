@@ -4525,6 +4525,10 @@ impl FileSystem for Fat32Fs {
         true
     }
 
+    fn retires_watches_and_handles_on_unlink(&self) -> bool {
+        true
+    }
+
     fn fs_id(&self) -> u64 {
         self.fs_id
     }
@@ -4907,6 +4911,7 @@ impl FileSystem for Fat32Fs {
             .is_some_and(|w| w.strong_count() > 0);
         let mut post_err = del_res.err();
         let fault_after_cleanup = post_err.is_some();
+        let mut sync_retire_ino: Option<u64> = None;
         if still_live {
             if let Some(meta) = st.metas.get_mut(&live_ino) {
                 meta.unlinked = true;
@@ -4919,11 +4924,12 @@ impl FileSystem for Fat32Fs {
             }
         } else {
             st.inodes.remove(&live_ino);
-            removed_meta = st.metas.remove(&live_ino);
-            let cluster_to_free = removed_meta
-                .as_ref()
-                .map(|m| m.first_cluster)
-                .unwrap_or(entry.first_cluster);
+            let cluster_to_free = if let Some(meta) = st.metas.get_mut(&live_ino) {
+                meta.unlinked = true;
+                meta.first_cluster
+            } else {
+                entry.first_cluster
+            };
             if cluster_to_free != 0 {
                 if let Err(e) = self.free_chain_noalloc(&mut st, cluster_to_free) {
                     self.pending_reclaim_err.store(true, Ordering::Release);
@@ -4932,6 +4938,7 @@ impl FileSystem for Fat32Fs {
                     }
                 }
             }
+            sync_retire_ino = Some(live_ino);
         }
         if fault_after_cleanup {
             // Preceding LFN cleanup failed after confirmed short-slot deletion;
@@ -4940,6 +4947,19 @@ impl FileSystem for Fat32Fs {
             self.mark_lfn_cleanup_faulted();
         }
         drop(st);
+        if let Some(retire_ino) = sync_retire_ino {
+            kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, retire_ino);
+            let mut st = self.state.lock();
+            if st
+                .inodes
+                .get(&retire_ino)
+                .map(|w| w.strong_count() == 0)
+                .unwrap_or(true)
+            {
+                st.inodes.remove(&retire_ino);
+                removed_meta = st.metas.remove(&retire_ino);
+            }
+        }
         drop(removed_meta);
         drop(saved_deleted_parent);
         if let Some(e) = post_err {
@@ -4969,6 +4989,7 @@ impl FileSystem for Fat32Fs {
         // reference drops outside `self.state.lock()`.
         let mut saved_dst_deleted_parent: Option<Arc<Fat32Inode>> = None;
         let mut removed_dst_meta: Option<Fat32InodeMeta> = None;
+        let mut sync_retire_dst_ino: Option<u64> = None;
         let mut st = self.state.lock();
         let old_dir_cluster = self.require_dir_cluster_locked(&st, old_parent)?;
         let new_dir_cluster = self.require_dir_cluster_locked(&st, new_parent)?;
@@ -5422,11 +5443,12 @@ impl FileSystem for Fat32Fs {
                     }
                 } else {
                     st.inodes.remove(&dst_ino);
-                    removed_dst_meta = st.metas.remove(&dst_ino);
-                    let to_free = removed_dst_meta
-                        .as_ref()
-                        .map(|m| m.first_cluster)
-                        .unwrap_or(dst_first_cluster);
+                    let to_free = if let Some(meta) = st.metas.get_mut(&dst_ino) {
+                        meta.unlinked = true;
+                        meta.first_cluster
+                    } else {
+                        dst_first_cluster
+                    };
                     if to_free != 0 {
                         if let Err(e) = self.free_chain_noalloc(&mut st, to_free) {
                             self.pending_reclaim_err.store(true, Ordering::Release);
@@ -5435,6 +5457,7 @@ impl FileSystem for Fat32Fs {
                             }
                         }
                     }
+                    sync_retire_dst_ino = Some(dst_ino);
                 }
             } else {
                 // Source entry was already deleted while the previous destination
@@ -5473,6 +5496,19 @@ impl FileSystem for Fat32Fs {
         }
 
         drop(st);
+        if let Some(retire_ino) = sync_retire_dst_ino {
+            kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, retire_ino);
+            let mut st = self.state.lock();
+            if st
+                .inodes
+                .get(&retire_ino)
+                .map(|w| w.strong_count() == 0)
+                .unwrap_or(true)
+            {
+                st.inodes.remove(&retire_ino);
+                removed_dst_meta = st.metas.remove(&retire_ino);
+            }
+        }
         drop(removed_dst_meta);
         drop(saved_dst_deleted_parent);
 
@@ -5684,6 +5720,10 @@ impl Inode for Fat32Inode {
     }
 
     fn is_disk_backed(&self) -> bool {
+        true
+    }
+
+    fn mark_unlinked_for_watch_retire(&self) -> bool {
         true
     }
 

@@ -270,6 +270,17 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether this filesystem handles exported file-handle invalidation and
+    /// `notify_inode_destroyed` watch retirement internally during `unlink` /
+    /// overwrite `rename` / final inode `Drop` (before inode-number reuse).
+    ///
+    /// Disk-backed filesystems (`Ext2Fs`, `Fat32Fs`) return `true` so
+    /// `commit_unlocked_plan` does not fire duplicate watch destruction or
+    /// race post-unlink handle eviction against a concurrently recycled inode.
+    fn retires_watches_and_handles_on_unlink(&self) -> bool {
+        false
+    }
+
     /// True iff this is a `proc` mount configured with `subset=pid` (exposing
     /// only process directories, `self`, and `thread-self`).
     fn is_proc_subset_pid(&self) -> bool {
