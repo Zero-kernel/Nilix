@@ -3009,10 +3009,16 @@ impl NamespaceMountTable {
                 let src_mg = src_mount.master_group();
                 // Linux `copy_mnt_ns` (`CL_SLAVE`): mounts cloned across a user
                 // namespace boundary cannot propagate events back to the
-                // more-privileged parent peer group; downgrade SHARED -> SLAVE.
+                // more-privileged parent peer group; downgrade SHARED -> SLAVE
+                // (or PRIVATE if no master peer group exists).
                 let downgrade_to_slave = lock_inherited && src_prop == MOUNT_PROP_SHARED;
+                let slave_master = if src_pg != 0 { src_pg } else { src_mg };
                 let effective_prop = if downgrade_to_slave {
-                    MOUNT_PROP_SLAVE
+                    if slave_master != 0 {
+                        MOUNT_PROP_SLAVE
+                    } else {
+                        MOUNT_PROP_PRIVATE
+                    }
                 } else {
                     src_prop
                 };
@@ -3031,9 +3037,11 @@ impl NamespaceMountTable {
                 )?;
                 if downgrade_to_slave {
                     cloned.state.peer_group.store(0, Ordering::Release);
-                    let master = if src_pg != 0 { src_pg } else { src_mg };
-                    if master != 0 {
-                        cloned.state.master_group.store(master, Ordering::Release);
+                    if slave_master != 0 {
+                        cloned
+                            .state
+                            .master_group
+                            .store(slave_master, Ordering::Release);
                     }
                 } else {
                     if src_pg != 0 {

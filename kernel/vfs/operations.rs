@@ -6938,10 +6938,11 @@ impl Vfs {
     }
 
     /// Linux `mnt_already_visible` (`fs/namespace.c`): verify that an
-    /// unprivileged user namespace already has a root-mounted, unmasked
+    /// unprivileged user namespace already has a live, root-mounted, unmasked
     /// instance of `fs_name` (`"proc"` or `"sysfs"`) with no `MNT_LOCKED`
     /// child mounts hiding any subpath, and return its restrictive mount flags
-    /// (`MS_RDONLY | MS_NOSUID | MS_NOEXEC | MS_NODEV`) to inherit.
+    /// (`MS_RDONLY | MS_NOSUID | MS_NOEXEC | MS_NODEV | MS_NOSYMFOLLOW |
+    /// MS_NOATIME | MS_NODIRATIME`) to inherit.
     fn fs_fully_visible_in_ns(
         &self,
         context: &OperationContext,
@@ -6951,24 +6952,44 @@ impl Vfs {
         const MS_NOSUID: u64 = 2;
         const MS_NODEV: u64 = 4;
         const MS_NOEXEC: u64 = 8;
-        const RESTRICTIVE_MASK: u64 = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC;
+        const MS_NOSYMFOLLOW: u64 = 256;
+        const MS_NOATIME: u64 = 1024;
+        const MS_NODIRATIME: u64 = 2048;
+        const RESTRICTIVE_MASK: u64 = MS_RDONLY
+            | MS_NOSUID
+            | MS_NODEV
+            | MS_NOEXEC
+            | MS_NOSYMFOLLOW
+            | MS_NOATIME
+            | MS_NODIRATIME;
 
+        let _topology = topology::read();
         let table = self
             .ensure_namespace_table(context.mount_namespace())
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let view = table.read_view();
+        let view = table.view.read();
+        // Collect locked-child parent mount IDs in one O(M log M) pass so
+        // checking every candidate mount avoids O(M^2) scans.
+        let mut locked_parents: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        for c in view.mounts.values() {
+            if c.is_locked() && !c.is_unmounting() && !c.is_detached() && !c.is_retired() {
+                locked_parents
+                    .try_push(c.parent_id)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+        locked_parents.as_mut_slice().sort_unstable();
         for m in view.mounts.values() {
+            if m.is_unmounting() || m.is_detached() || m.is_retired() {
+                continue;
+            }
             if m.fs.fs_type() != fs_name {
                 continue;
             }
             if m.root_inode().ino() != m.fs.root_inode().ino() {
                 continue;
             }
-            let has_locked_child = view
-                .mounts
-                .values()
-                .any(|c| c.parent_id == m.id && c.is_locked());
-            if !has_locked_child {
+            if locked_parents.as_slice().binary_search(&m.id).is_err() {
                 return Ok(m.flags() & RESTRICTIVE_MASK);
             }
         }
@@ -12564,9 +12585,11 @@ impl Vfs {
                 // `MNT_LOCKED` child-mount bypass: when a non-root userns
                 // detaches an unlocked mount whose subtree contains `MNT_LOCKED`
                 // descendants, reject with `EBUSY` before mutating any mount
-                // table if any ancestor of a locked child has external live
-                // references (open dirfd/cwd/root) that could otherwise read
-                // through the uncovered mount point.
+                // table if ANY mount in that detached component (ancestor,
+                // unlocked sibling that can climb `..` into the detached
+                // ancestor, or locked child retaining `parent: Edge(ancestor)`)
+                // has external live references (`Arc::strong_count(m) > expected`
+                // or shared `MountState` after `pivot_root`).
                 if !is_root_userns_priv && detach_plan.as_slice().iter().any(|e| e.is_locked) {
                     let mut has_locked_sub: mm::AdmittedVec<bool> =
                         mm::AdmittedVec::new(mm::HeapClass::Vfs);
@@ -12578,6 +12601,7 @@ impl Vfs {
                             .push_reserved(e.is_locked)
                             .map_err(|_| SyscallError::ENOMEM)?;
                     }
+                    // Bottom-up: mark every ancestor of a locked descendant.
                     for &u in topo_order.as_slice() {
                         if has_locked_sub.as_slice()[u] {
                             if let Some(p_idx) = parent_plan_idx.as_slice()[u] {
@@ -12585,11 +12609,35 @@ impl Vfs {
                             }
                         }
                     }
+                    // Top-down: mark every descendant of a marked component
+                    // (unlocked siblings & locked children keep `parent` edges
+                    // inside the detached subtree and could climb `..` into an
+                    // uncovered ancestor).
+                    for &u in topo_order.as_slice().iter().rev() {
+                        if let Some(p_idx) = parent_plan_idx.as_slice()[u] {
+                            if has_locked_sub.as_slice()[p_idx] {
+                                has_locked_sub.as_mut_slice()[u] = true;
+                            }
+                        }
+                    }
+                    // Account for surviving root-overmount splice parent refs
+                    // that are still attached to `vview.mounts` pre-mutation.
+                    let mut splice_extra: mm::AdmittedVec<usize> =
+                        mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                    splice_extra
+                        .try_reserve(plan_len)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    for _ in 0..plan_len {
+                        splice_extra
+                            .push_reserved(0)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                    let mut pre_splice_idx = 0usize;
                     let mut check_idx = 0usize;
                     while check_idx < commit_order.len() {
-                        let cur_ns_id =
-                            detach_plan.as_slice()[commit_order.as_slice()[check_idx]].ns_id;
-                        let dtbl = &detach_plan.as_slice()[commit_order.as_slice()[check_idx]].table;
+                        let first = &detach_plan.as_slice()[commit_order.as_slice()[check_idx]];
+                        let cur_ns_id = first.ns_id;
+                        let dtbl = &first.table;
                         let run_start = check_idx;
                         while check_idx < commit_order.len()
                             && detach_plan.as_slice()[commit_order.as_slice()[check_idx]].ns_id
@@ -12597,7 +12645,22 @@ impl Vfs {
                         {
                             check_idx += 1;
                         }
-                        let vview = dtbl.read_view();
+                        let vview = dtbl.view.read();
+                        while pre_splice_idx < overmount_splices.len()
+                            && Arc::ptr_eq(&overmount_splices.as_slice()[pre_splice_idx].table, dtbl)
+                        {
+                            let splice = &overmount_splices.as_slice()[pre_splice_idx];
+                            if let Some(prev) = vview.mounts.get(&splice.mount_id) {
+                                if let Ok(p_pos) = plan_index
+                                    .as_slice()
+                                    .binary_search_by_key(&(cur_ns_id, prev.parent_id), |&(k, _)| k)
+                                {
+                                    let p_orig = plan_index.as_slice()[p_pos].1;
+                                    splice_extra.as_mut_slice()[p_orig] += 1;
+                                }
+                            }
+                            pre_splice_idx += 1;
+                        }
                         for &orig_idx in &commit_order.as_slice()[run_start..check_idx] {
                             if !has_locked_sub.as_slice()[orig_idx] {
                                 continue;
@@ -12605,8 +12668,11 @@ impl Vfs {
                             let mid = detach_plan.as_slice()[orig_idx].mount_id;
                             if let Some(m) = vview.mounts.get(&mid) {
                                 let expected = expected_refs.as_slice()[orig_idx]
+                                    + splice_extra.as_slice()[orig_idx]
                                     + usize::from(Arc::ptr_eq(&target.mount, m));
-                                if Arc::strong_count(m) > expected {
+                                if Arc::strong_count(m) > expected
+                                    || Arc::strong_count(&m.state) > 1
+                                {
                                     return Err(SyscallError::EBUSY);
                                 }
                             }
@@ -69500,10 +69566,11 @@ mod tests {
     fn unpriv_userns_clone_locks_only_children_downgrades_shared_and_blocks_cgroup2() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         let vfs = fixture();
-        assert!(!Vfs::mount_allowed_in_unpriv_userns(Some("cgroup2"), 0));
-        assert!(Vfs::mount_allowed_in_unpriv_userns(Some("tmpfs"), 0));
-        assert!(Vfs::mount_allowed_in_unpriv_userns(Some("proc"), 0));
-        assert!(Vfs::mount_allowed_in_unpriv_userns(Some("sysfs"), 0));
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+        assert!(!Vfs::mount_allowed_in_unpriv_userns(0, Some("cgroup2")));
+        assert!(Vfs::mount_allowed_in_unpriv_userns(0, Some("tmpfs")));
+        assert!(Vfs::mount_allowed_in_unpriv_userns(0, Some("proc")));
+        assert!(Vfs::mount_allowed_in_unpriv_userns(0, Some("sysfs")));
 
         vfs.create_trusted("/u_child", FileMode::directory(0o755))
             .expect("mkdir /u_child");
@@ -69583,6 +69650,7 @@ mod tests {
             assert_eq!(cloned_child.peer_group(), 0);
             assert_eq!(cloned_child.master_group(), orig_pg);
         }
+        drop(cloned_table);
         vfs.drain_pending_fs_shutdowns();
     }
 }
