@@ -20,6 +20,19 @@ pub(super) fn suppress_exec_setid(
     no_new_privs || unprivileged_tracer || Arc::strong_count(fs) > 1
 }
 
+/// Returns `true` when an `execve` must clear `mm.dumpable` (`dumpable = false`)
+/// and revoke unprivileged perf observers: either a credential/setid transition
+/// set `AT_SECURE`, or the executed binary / any shebang hop / `PT_INTERP`
+/// loader was non-readable by the caller (`ExecSetid::non_readable`).
+#[inline]
+pub(super) fn exec_nondumpable_for_images(
+    at_secure: bool,
+    elf_setid: crate::elf_loader::ExecSetid,
+    interp_setid: Option<crate::elf_loader::ExecSetid>,
+) -> bool {
+    at_secure || elf_setid.non_readable || interp_setid.is_some_and(|interp| interp.non_readable)
+}
+
 /// Pure POSIX/Linux setuid/setgid exec transition policy.
 ///
 /// Honors suppression of both S_ISUID and S_ISGID changes, computes
@@ -1463,8 +1476,8 @@ pub(super) fn exec_from_bytes(
             _ => SyscallError::ENOEXEC,
         }
     })?;
-    let exec_non_readable = elf_data.setid().non_readable
-        || interp_data.as_ref().is_some_and(|i| i.setid().non_readable);
+    let elf_setid = elf_data.setid();
+    let interp_setid = interp_data.as_ref().map(|i| i.setid());
     // load_elf has consumed every byte it needs. Release the image
     // allocations before building argv/envp/auxv staging so the admitted peak is
     // a conservative bound rather than an unnecessarily simultaneous footprint.
@@ -1669,7 +1682,8 @@ pub(super) fn exec_from_bytes(
     // Apply BOTH `dumpable` (`!exec_nondumpable`) and `user_ns` here so a
     // secure or unreadable (`0711`) exec gets its own nondumpable state while
     // preserving a vfork parent's state.
-    let exec_nondumpable = stack_creds.at_secure || exec_non_readable;
+    let exec_nondumpable =
+        exec_nondumpable_for_images(stack_creds.at_secure, elf_setid, interp_setid);
     let detached_mm_to_publish = if let Some((new_mm, new_mm_res)) = prepared_detached_mm {
         let exec_user_ns = Arc::clone(&process.lock().user_ns);
         {
@@ -3681,5 +3695,244 @@ mod exec_exe_path_tests {
             check_combined_arg_env_budget(&argv, &envp),
             Err(SyscallError::E2BIG)
         );
+    }
+
+    /// Regression test for `vfs-core-19` (`audit-464`): `ExecSetid::non_readable`
+    /// propagates across `#!` shebang / interpreter hops and causes
+    /// `apply_exec_access` + `commit_exec_memory_space_swap` to mark the
+    /// post-exec process non-dumpable (`dumpable == false`) even when there is
+    /// no setuid/setgid transition (`AT_SECURE == false`).
+    #[test]
+    fn exec_non_readable_propagates_across_shebang_and_marks_mm_nondumpable() {
+        use super::{compute_exec_setid_transition, exec_nondumpable_for_images};
+        use crate::elf_loader::ExecSetid;
+        use crate::process::{
+            commit_exec_memory_space_swap, insert_process_for_test, remove_process_for_test,
+            reserve_test_pids, MmLock, MmState, Process, ProcessArc, ProcessId,
+            ProcessNameSnapshot, DEFAULT_MMAP_BASE,
+        };
+        use alloc::sync::Arc;
+
+        let _ima_serial = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let make_image = |bytes: &[u8], non_readable: bool| {
+            let mut img = ExecImage::from_vec(bytes.to_vec());
+            img.set_setid(ExecSetid {
+                setuid: None,
+                setgid: None,
+                non_readable,
+            });
+            img
+        };
+
+        // 1. Single-hop `#!` script with `non_readable == true` (e.g. mode 0711)
+        //    invoking a world-readable ELF interpreter propagates `non_readable`
+        //    onto the resolved ELF image.
+        let read_nonreadable_script = |p: &str| -> Result<ExecReadResult, SyscallError> {
+            match p {
+                "/usr/bin/secret.sh" => Ok(ExecReadResult {
+                    image: make_image(b"#!/usr/bin/sh\n", true),
+                    canonical_path: Some(String::from("/usr/bin/secret.sh")),
+                    file_handle: None,
+                }),
+                "/usr/bin/sh" => Ok(ExecReadResult {
+                    image: make_image(b"\x7FELF\x02\x01\x01\x00", false),
+                    canonical_path: Some(String::from("/usr/bin/sh")),
+                    file_handle: None,
+                }),
+                _ => Err(SyscallError::ENOENT),
+            }
+        };
+        let (resolved_from_script, _, _, _) = resolve_exec_chain(
+            String::from("/usr/bin/secret.sh"),
+            alloc::vec![b"secret.sh".to_vec()],
+            read_nonreadable_script,
+        )
+        .expect("shebang chain with non-readable script resolves");
+        assert!(
+            resolved_from_script.setid().non_readable,
+            "non_readable must propagate from 0711 shebang script to resolved ELF interpreter"
+        );
+
+        // 2. Multi-hop `#!` chain with a non-readable intermediate hop also
+        //    propagates `non_readable == true` to the final readable ELF leaf.
+        let read_multi_hop = |p: &str| -> Result<ExecReadResult, SyscallError> {
+            match p {
+                "/s0" => Ok(ExecReadResult {
+                    image: make_image(b"#!/s1\n", false),
+                    canonical_path: Some(String::from("/s0")),
+                    file_handle: None,
+                }),
+                "/s1" => Ok(ExecReadResult {
+                    image: make_image(b"#!/elf\n", true),
+                    canonical_path: Some(String::from("/s1")),
+                    file_handle: None,
+                }),
+                "/elf" => Ok(ExecReadResult {
+                    image: make_image(b"\x7FELF\x02\x01\x01\x00", false),
+                    canonical_path: Some(String::from("/elf")),
+                    file_handle: None,
+                }),
+                _ => Err(SyscallError::ENOENT),
+            }
+        };
+        let (resolved_multi, _, _, _) = resolve_exec_chain(
+            String::from("/s0"),
+            alloc::vec![b"s0".to_vec()],
+            read_multi_hop,
+        )
+        .expect("multi-hop shebang chain resolves");
+        assert!(
+            resolved_multi.setid().non_readable,
+            "non_readable must propagate across intermediate shebang hops"
+        );
+
+        // 3. Control: all-readable shebang chain keeps `non_readable == false`.
+        let read_all_readable = |p: &str| -> Result<ExecReadResult, SyscallError> {
+            match p {
+                "/pub.sh" => Ok(ExecReadResult {
+                    image: make_image(b"#!/usr/bin/sh\n", false),
+                    canonical_path: Some(String::from("/pub.sh")),
+                    file_handle: None,
+                }),
+                "/usr/bin/sh" => Ok(ExecReadResult {
+                    image: make_image(b"\x7FELF\x02\x01\x01\x00", false),
+                    canonical_path: Some(String::from("/usr/bin/sh")),
+                    file_handle: None,
+                }),
+                _ => Err(SyscallError::ENOENT),
+            }
+        };
+        let (resolved_readable, _, _, _) = resolve_exec_chain(
+            String::from("/pub.sh"),
+            alloc::vec![b"pub.sh".to_vec()],
+            read_all_readable,
+        )
+        .expect("all-readable shebang chain resolves");
+        assert!(!resolved_readable.setid().non_readable);
+
+        // 4. Non-setid exec (`at_secure == false`): `exec_nondumpable_for_images`
+        //    must return `true` when either the resolved ELF (including propagated
+        //    shebang `non_readable`) or its `PT_INTERP` dynamic linker is
+        //    non-readable, and `false` when both are readable.
+        let (stack_creds, pending_creds) =
+            compute_exec_setid_transition(1000, 1000, 1000, 1000, None, None, false);
+        assert!(!stack_creds.at_secure);
+        assert!(pending_creds.is_none());
+
+        let nondumpable_from_shebang =
+            exec_nondumpable_for_images(stack_creds.at_secure, resolved_from_script.setid(), None);
+        assert!(nondumpable_from_shebang);
+
+        let nonreadable_pt_interp = ExecSetid {
+            setuid: None,
+            setgid: None,
+            non_readable: true,
+        };
+        assert!(
+            exec_nondumpable_for_images(
+                stack_creds.at_secure,
+                resolved_readable.setid(),
+                Some(nonreadable_pt_interp),
+            ),
+            "non-readable PT_INTERP must also mark exec non-dumpable"
+        );
+        assert!(!exec_nondumpable_for_images(
+            stack_creds.at_secure,
+            resolved_readable.setid(),
+            Some(ExecSetid::default()),
+        ));
+
+        // 5. Commit through `commit_exec_memory_space_swap` (standalone path)
+        //    and `MmState::apply_exec_access` + `commit_exec_memory_space_swap`
+        //    (detached vfork path), verifying `dumpable == false`.
+        let [pid] = reserve_test_pids::<1>();
+        let proc_arc =
+            Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("exec-nr", ""), 10)
+                .expect("test PCB");
+        insert_process_for_test(pid, Arc::clone(&proc_arc));
+        struct Cleanup(ProcessId, ProcessArc);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                remove_process_for_test(self.0, &self.1);
+            }
+        }
+        let _cleanup = Cleanup(pid, Arc::clone(&proc_arc));
+
+        assert!(
+            proc_arc.lock().mm.lock().dumpable,
+            "fresh PCB must start dumpable"
+        );
+        let rev_before = proc_arc.lock().thread_group.perf_exec_revocation_gen();
+
+        // 5a. Standalone exec commit with `nondumpable_from_shebang == true`.
+        let (_, _, _, _, _, perf_detach) = commit_exec_memory_space_swap(
+            pid,
+            &proc_arc,
+            0x0000_0000_0010_0000,
+            0,
+            nondumpable_from_shebang,
+            None,
+        );
+        assert!(
+            !proc_arc.lock().mm.lock().dumpable,
+            "standalone exec commit with ExecSetid::non_readable must clear mm.dumpable"
+        );
+        assert!(perf_detach.revoked_unpriv);
+        assert!(proc_arc.lock().thread_group.perf_exec_revocation_gen() > rev_before);
+
+        // 5b. Control: subsequent readable exec restores `dumpable == true`.
+        let readable_nondumpable =
+            exec_nondumpable_for_images(stack_creds.at_secure, resolved_readable.setid(), None);
+        assert!(!readable_nondumpable);
+        let (_, _, _, _, _, perf_detach_readable) = commit_exec_memory_space_swap(
+            pid,
+            &proc_arc,
+            0x0000_0000_0020_0000,
+            0,
+            readable_nondumpable,
+            None,
+        );
+        assert!(
+            proc_arc.lock().mm.lock().dumpable,
+            "readable non-setid exec must restore mm.dumpable == true"
+        );
+        assert!(!perf_detach_readable.revoked_unpriv);
+
+        // 5c. Detached vfork path: `apply_exec_access` on the detached private
+        //     `MmState` marks the child non-dumpable while preserving the
+        //     shared vfork parent `MmState` as dumpable.
+        let parent_mm = Arc::clone(&proc_arc.lock().mm);
+        assert!(parent_mm.lock().dumpable);
+        let mm_bytes = mm::arc_charge_bytes::<MmLock>().expect("arc charge bytes");
+        let mm_res =
+            mm::try_reserve_heap(mm::HeapClass::CoreProcess, mm_bytes).expect("reserve mm");
+        let new_mm = Arc::try_new(MmLock::new(MmState::new(DEFAULT_MMAP_BASE))).expect("new mm");
+        {
+            let exec_user_ns = Arc::clone(&proc_arc.lock().user_ns);
+            new_mm
+                .lock()
+                .apply_exec_access(nondumpable_from_shebang, &exec_user_ns);
+        }
+        let (_, _, _, owned_old_mm, _, perf_detach_vfork) = commit_exec_memory_space_swap(
+            pid,
+            &proc_arc,
+            0x0000_0000_0030_0000,
+            0,
+            nondumpable_from_shebang,
+            Some((new_mm, mm_res)),
+        );
+        drop(owned_old_mm);
+        assert!(
+            !proc_arc.lock().mm.lock().dumpable,
+            "vfork-detached exec with ExecSetid::non_readable must mark child mm non-dumpable"
+        );
+        assert!(
+            parent_mm.lock().dumpable,
+            "vfork parent mm must remain dumpable after child non-readable exec"
+        );
+        assert!(perf_detach_vfork.revoked_unpriv);
     }
 }

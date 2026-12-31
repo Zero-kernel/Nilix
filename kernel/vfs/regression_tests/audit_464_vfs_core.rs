@@ -678,6 +678,29 @@ impl FileSystem for MockDiskFs {
         self.wait_in_backend();
         self.inner.create(parent, name, mode, ctx)
     }
+    fn supports_tmpfile(&self) -> bool {
+        self.inner.supports_tmpfile()
+    }
+    fn create_tmpfile(
+        &self,
+        parent: &Arc<dyn Inode>,
+        mode: FileMode,
+        linkable: bool,
+        ctx: &topology::MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        self.wait_in_backend();
+        self.inner.create_tmpfile(parent, mode, linkable, ctx)
+    }
+    fn symlink(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        target: &str,
+        ctx: &topology::MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        self.wait_in_backend();
+        self.inner.symlink(parent, name, target, ctx)
+    }
     fn unlink(
         &self,
         parent: &Arc<dyn Inode>,
@@ -839,11 +862,68 @@ fn vfs_core_13_disk_backed_mutations_run_without_holding_topology_write_lock() {
         Some(FsError::NotFound)
     );
 
+    // 6. symlink
+    run_concurrent_check(
+        "symlink",
+        std::boxed::Box::new(|v| {
+            v.symlink_trusted("/disk/b_sym", "/disk/b")
+                .expect("disk symlink");
+        }),
+    );
+    {
+        let sym_nofollow = vfs
+            .lookup_using(
+                "/disk/b_sym",
+                ResolveFlags::empty(),
+                FinalLink::Return,
+                &ctx,
+            )
+            .expect("lookup /disk/b_sym without following");
+        assert!(sym_nofollow.inode.is_symlink());
+        let target_b = lookup(&vfs, "/disk/b", &ctx).expect("lookup /disk/b");
+        let sym_followed = lookup(&vfs, "/disk/b_sym", &ctx).expect("follow /disk/b_sym");
+        assert_eq!(sym_followed.inode.ino(), target_b.inode.ino());
+    }
+
+    // 7. open(O_TMPFILE)
+    run_concurrent_check(
+        "o_tmpfile",
+        std::boxed::Box::new(|v| {
+            let tmp_fd = v
+                .open_with_resolve_using(
+                    "/disk",
+                    OpenFlags::new(OpenFlags::O_TMPFILE | OpenFlags::O_RDWR),
+                    0o644,
+                    ResolveFlags::empty(),
+                    PreparedFileHandle::try_new,
+                    context_at(v, "/", "/", 0),
+                )
+                .expect("disk O_TMPFILE");
+            let handle = tmp_fd
+                .as_any()
+                .downcast_ref::<FileHandle>()
+                .expect("O_TMPFILE FileHandle");
+            assert_eq!(
+                handle
+                    .inode()
+                    .write_at(0, b"tmpdata")
+                    .expect("write O_TMPFILE"),
+                7
+            );
+            let mut buf = [0u8; 7];
+            assert_eq!(
+                handle.inode().read_at(0, &mut buf).expect("read O_TMPFILE"),
+                7
+            );
+            assert_eq!(&buf, b"tmpdata");
+        }),
+    );
+
     assert!(
         !disk.observed_write_locked.load(Ordering::SeqCst),
         "MockDiskFs observed TOPOLOGY write-locked during a disk mutation"
     );
-    assert_eq!(disk.ops_count.load(Ordering::SeqCst), 5);
+    assert_eq!(disk.ops_count.load(Ordering::SeqCst), 7);
 
     vfs.umount2_syscall_with_context("/disk", 0, true, Some(context_at(&vfs, "/", "/", 0)))
         .expect("umount /disk");
