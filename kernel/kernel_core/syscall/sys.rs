@@ -2219,7 +2219,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
             // setuid/exec/setpriority transitions between Pass 1 and Pass 2.
             let (t_uid, t_euid) = {
                 let creds = p.shared_credentials();
-                match creds.try_read() {
+                let ids = match creds.try_read() {
                     Some(c) => (
                         p.user_ns.map_uid_from_ns(c.uid),
                         p.user_ns.map_uid_from_ns(c.euid),
@@ -2230,7 +2230,8 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
                         }
                         return Err(SyscallError::EAGAIN);
                     }
-                }
+                };
+                ids
             };
             if let Err(e) = check_setpriority_permission(
                 ctx.caller_host_euid,

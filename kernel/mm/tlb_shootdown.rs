@@ -258,11 +258,12 @@ static STATS_SHOOTDOWN_IPIS: AtomicU64 = AtomicU64::new(0);
 struct AlignedMembarrierSlot {
     request_gen: AtomicU64,
     ack_gen: AtomicU64,
-    /// Generation watermark requiring an architectural core-serializing
-    /// instruction (`CPUID`) in `handle_membarrier_ipi_for_cpu` so cooperative
-    /// mailbox drains (without `IRETQ`) and non-KPTI `SYSRETQ` satisfy
-    /// `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE`.
-    sync_core_gen: AtomicU64,
+    /// Independent request/ACK generation pair for
+    /// `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE`. Keeping `SYNC_CORE` on its
+    /// own generation pair prevents a concurrent plain membarrier drain from
+    /// ever acknowledging a `SYNC_CORE` ticket before executing `CPUID`.
+    sync_core_request_gen: AtomicU64,
+    sync_core_ack_gen: AtomicU64,
     /// `true` while the address space active on this CPU has registered
     /// `MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED`.
     global_registered: AtomicBool,
@@ -273,7 +274,8 @@ impl AlignedMembarrierSlot {
         Self {
             request_gen: AtomicU64::new(0),
             ack_gen: AtomicU64::new(0),
-            sync_core_gen: AtomicU64::new(0),
+            sync_core_request_gen: AtomicU64::new(0),
+            sync_core_ack_gen: AtomicU64::new(0),
             global_registered: AtomicBool::new(false),
         }
     }
@@ -285,10 +287,15 @@ static CPU_MEMBARRIER_SLOTS: [AlignedMembarrierSlot; cpu_local::max_cpus()] =
 /// Registered function used to send the dedicated barrier-only membarrier IPI.
 static MEMBARRIER_IPI_SENDER: AtomicUsize = AtomicUsize::new(0);
 
-/// Monotonic epoch bumped whenever any address space completes
-/// `MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED` (Dekker synchronization with
-/// context switches that sample `mm.membarrier_state` before `track_cr3_switch`).
+/// Monotonic epoch bumped on entry and exit of
+/// `note_current_mm_membarrier_global_registered` (Dekker synchronization with
+/// context switches and temporary CR3 scopes that snapshot `global_registered`).
 static MEMBARRIER_GLOBAL_REG_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Active count of in-flight `note_current_mm_membarrier_global_registered`
+/// calls so concurrent snapshotters fail closed to `global_registered = true`
+/// even when sampling mid-registration between the entry and exit epoch bumps.
+static MEMBARRIER_GLOBAL_REG_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// Dedicated barrier-only membarrier statistics (never touch `STATS_FULL_FLUSHES`).
 static STATS_MEMBARRIER_BARRIERS: AtomicU64 = AtomicU64::new(0);
@@ -828,10 +835,12 @@ pub unsafe fn with_temporary_address_space<R>(
         // Declared FIRST so it drops LAST — strictly AFTER CR3 is restored and
         // `handle_shootdown_ipi()` has drained any queued shootdowns.
         let _temp_guard = TempAsCountGuard::enter();
-        let saved_mb_global = CPU_MEMBARRIER_SLOTS
-            .get(current_cpu_id())
-            .is_some_and(|s| s.global_registered.load(Ordering::Acquire));
         let saved_mb_epoch = membarrier_global_reg_epoch();
+        let saved_mb_in_flight = membarrier_global_reg_in_flight();
+        let saved_mb_global = saved_mb_in_flight
+            || CPU_MEMBARRIER_SLOTS
+                .get(current_cpu_id())
+                .is_some_and(|s| s.global_registered.load(Ordering::SeqCst));
         if kpti_pcid_active() {
             struct RestoreRootPcid(u64, u16, bool, u64);
             impl Drop for RestoreRootPcid {
@@ -844,7 +853,7 @@ pub unsafe fn with_temporary_address_space<R>(
                         // stale foreign-AS entries in any PCID.
                         invpcid_all_nonglobal();
                     }
-                    if self.2 || membarrier_global_reg_epoch() != self.3 {
+                    if should_restore_membarrier_global_registered(self.2, self.3) {
                         if let Some(slot) = CPU_MEMBARRIER_SLOTS.get(current_cpu_id()) {
                             slot.global_registered.store(true, Ordering::SeqCst);
                         }
@@ -868,6 +877,7 @@ pub unsafe fn with_temporary_address_space<R>(
                 invpcid_single_context(KPTI_USER_PCID);
             }
             handle_shootdown_ipi();
+            handle_membarrier_ipi();
             return f();
         }
         struct RestoreRoot(x86_64::structures::paging::PhysFrame, Cr3Flags, bool, u64);
@@ -877,7 +887,7 @@ pub unsafe fn with_temporary_address_space<R>(
                 unsafe {
                     Cr3::write(self.0, self.1);
                 }
-                if self.2 || membarrier_global_reg_epoch() != self.3 {
+                if should_restore_membarrier_global_registered(self.2, self.3) {
                     if let Some(slot) = CPU_MEMBARRIER_SLOTS.get(current_cpu_id()) {
                         slot.global_registered.store(true, Ordering::SeqCst);
                     }
@@ -897,6 +907,7 @@ pub unsafe fn with_temporary_address_space<R>(
             Cr3::write(target, flags);
         }
         handle_shootdown_ipi();
+        handle_membarrier_ipi();
         f()
     })
 }
@@ -945,7 +956,26 @@ fn membarrier_ipi_sender() -> Option<TlbIpiSender> {
 /// Read the global `MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED` registration epoch.
 #[inline]
 pub fn membarrier_global_reg_epoch() -> u64 {
-    MEMBARRIER_GLOBAL_REG_EPOCH.load(Ordering::Acquire)
+    MEMBARRIER_GLOBAL_REG_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Return `true` while any CPU is inside `note_current_mm_membarrier_global_registered`.
+#[inline]
+pub fn membarrier_global_reg_in_flight() -> bool {
+    MEMBARRIER_GLOBAL_REG_IN_FLIGHT.load(Ordering::SeqCst) != 0
+}
+
+/// Return `true` when restoring a user address space must mark this CPU
+/// `global_registered = true` (either already registered or a concurrent
+/// global registration ran/is running since `saved_epoch`).
+#[inline]
+pub fn should_restore_membarrier_global_registered(
+    saved_registered: bool,
+    saved_epoch: u64,
+) -> bool {
+    saved_registered
+        || membarrier_global_reg_in_flight()
+        || membarrier_global_reg_epoch() != saved_epoch
 }
 
 /// Publish whether the address space currently running on this CPU has
@@ -2452,6 +2482,8 @@ pub fn has_pending_membarrier() -> bool {
     let cpu_id = current_cpu_id();
     CPU_MEMBARRIER_SLOTS.get(cpu_id).is_some_and(|slot| {
         slot.ack_gen.load(Ordering::Acquire) < slot.request_gen.load(Ordering::Acquire)
+            || slot.sync_core_ack_gen.load(Ordering::Acquire)
+                < slot.sync_core_request_gen.load(Ordering::Acquire)
     })
 }
 
@@ -2468,19 +2500,23 @@ fn execute_core_serializing_barrier() {
 #[inline]
 fn handle_membarrier_ipi_for_cpu(cpu_id: usize) {
     if let Some(slot) = CPU_MEMBARRIER_SLOTS.get(cpu_id) {
+        let sc_req = slot.sync_core_request_gen.load(Ordering::Acquire);
+        let sc_ack = slot.sync_core_ack_gen.load(Ordering::Relaxed);
         let req = slot.request_gen.load(Ordering::Acquire);
         let ack = slot.ack_gen.load(Ordering::Relaxed);
-        if req > ack {
+        if sc_req > sc_ack {
             // Execute an architectural core-serializing instruction (`CPUID`)
             // whenever a `SYNC_CORE` barrier is pending so both hardware IPIs
             // and cooperative Ring-0 mailbox drains (without `IRETQ`) satisfy
             // `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE` with zero CR3 reload
             // and zero TLB invalidation.
-            if slot.sync_core_gen.load(Ordering::Acquire) > ack {
-                execute_core_serializing_barrier();
-            } else {
-                core::sync::atomic::fence(Ordering::SeqCst);
+            execute_core_serializing_barrier();
+            slot.sync_core_ack_gen.store(sc_req, Ordering::Release);
+            if req > ack {
+                slot.ack_gen.store(req, Ordering::Release);
             }
+        } else if req > ack {
+            core::sync::atomic::fence(Ordering::SeqCst);
             slot.ack_gen.store(req, Ordering::Release);
         }
     }
@@ -2495,20 +2531,30 @@ pub fn handle_membarrier_ipi() {
     handle_membarrier_ipi_for_cpu(current_cpu_id());
 }
 
-fn membarrier_targets_acked(targets: CpuMask, tickets: &[u64; 64]) -> bool {
+fn membarrier_targets_acked(targets: CpuMask, tickets: &[u64; 64], sync_core: bool) -> bool {
     targets.iter().all(|cpu| {
-        CPU_MEMBARRIER_SLOTS
-            .get(cpu)
-            .is_some_and(|slot| slot.ack_gen.load(Ordering::Acquire) >= tickets[cpu])
+        CPU_MEMBARRIER_SLOTS.get(cpu).is_some_and(|slot| {
+            let ack = if sync_core {
+                slot.sync_core_ack_gen.load(Ordering::Acquire)
+            } else {
+                slot.ack_gen.load(Ordering::Acquire)
+            };
+            ack >= tickets[cpu]
+        })
     })
 }
 
-fn membarrier_unacked_cpus(targets: CpuMask, tickets: &[u64; 64]) -> CpuMask {
+fn membarrier_unacked_cpus(targets: CpuMask, tickets: &[u64; 64], sync_core: bool) -> CpuMask {
     let mut unacked = CpuMask::empty();
     for cpu in targets.iter() {
-        let done = CPU_MEMBARRIER_SLOTS
-            .get(cpu)
-            .is_some_and(|slot| slot.ack_gen.load(Ordering::Acquire) >= tickets[cpu]);
+        let done = CPU_MEMBARRIER_SLOTS.get(cpu).is_some_and(|slot| {
+            let ack = if sync_core {
+                slot.sync_core_ack_gen.load(Ordering::Acquire)
+            } else {
+                slot.ack_gen.load(Ordering::Acquire)
+            };
+            ack >= tickets[cpu]
+        });
         if !done {
             unacked.insert(cpu);
         }
@@ -2544,16 +2590,17 @@ fn execute_membarrier_targets(targets: CpuMask, sync_core: bool) -> bool {
     let mut tickets = [0u64; 64];
     for cpu in targets.iter() {
         let slot = &CPU_MEMBARRIER_SLOTS[cpu];
-        let ticket = slot
-            .request_gen
+        let req_gen = if sync_core {
+            &slot.sync_core_request_gen
+        } else {
+            &slot.request_gen
+        };
+        let ticket = req_gen
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 cur.checked_add(1)
             })
             .expect("membarrier generation overflow")
             + 1;
-        if sync_core {
-            let _ = slot.sync_core_gen.fetch_max(ticket, Ordering::Release);
-        }
         tickets[cpu] = ticket;
     }
 
@@ -2567,16 +2614,16 @@ fn execute_membarrier_targets(targets: CpuMask, sync_core: bool) -> bool {
         IPI_ACK_TIMEOUT_MS,
         MAX_FROZEN_TSC_SPINS,
         read_tsc,
-        || membarrier_targets_acked(targets, &tickets),
+        || membarrier_targets_acked(targets, &tickets, sync_core),
         drain_local_mailbox_while_waiting,
         |_elapsed_ms| {
-            let unacked = membarrier_unacked_cpus(targets, &tickets);
+            let unacked = membarrier_unacked_cpus(targets, &tickets, sync_core);
             if !unacked.is_empty() {
                 send_membarrier_ipis(unacked, sender);
             }
         },
         |elapsed_ms| {
-            let unacked = membarrier_unacked_cpus(targets, &tickets);
+            let unacked = membarrier_unacked_cpus(targets, &tickets, sync_core);
             if !unacked.is_empty() {
                 klog::ring_only_print(format_args!(
                     "[MEMBARRIER] slow barrier IPI ({}ms elapsed), unacked CPUs: {:?}\n",
@@ -2586,9 +2633,9 @@ fn execute_membarrier_targets(targets: CpuMask, sync_core: bool) -> bool {
         },
     );
 
-    let all_acked = outcome.acked || membarrier_targets_acked(targets, &tickets);
+    let all_acked = outcome.acked || membarrier_targets_acked(targets, &tickets, sync_core);
     if !all_acked {
-        let unacked = membarrier_unacked_cpus(targets, &tickets);
+        let unacked = membarrier_unacked_cpus(targets, &tickets, sync_core);
         klog::ring_only_print(format_args!(
             "[CRITICAL] membarrier IPI timed out after {}ms ({} resends), unacked CPUs: {:?}\n",
             outcome.elapsed_ms, outcome.resends, unacked
@@ -2720,9 +2767,30 @@ pub fn membarrier_global_expedited() -> bool {
 /// same CR3 (plus issuing a barrier-only IPI to synchronize sibling threads).
 /// Returns `false` if any remote sibling CPU failed to acknowledge within the timeout.
 pub fn note_current_mm_membarrier_global_registered(has_other_holders: bool) -> bool {
-    let _ = MEMBARRIER_GLOBAL_REG_EPOCH.fetch_update(Ordering::SeqCst, Ordering::Acquire, |v| {
-        Some(v.wrapping_add(1))
-    });
+    struct GlobalRegInFlightGuard;
+    impl GlobalRegInFlightGuard {
+        #[inline]
+        fn enter() -> Self {
+            // lint-fetch-add: allow (paired membarrier global registration refcount, bounded by live tasks)
+            MEMBARRIER_GLOBAL_REG_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+            let _ =
+                MEMBARRIER_GLOBAL_REG_EPOCH.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    Some(v.wrapping_add(1))
+                });
+            Self
+        }
+    }
+    impl Drop for GlobalRegInFlightGuard {
+        #[inline]
+        fn drop(&mut self) {
+            let _ =
+                MEMBARRIER_GLOBAL_REG_EPOCH.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    Some(v.wrapping_add(1))
+                });
+            MEMBARRIER_GLOBAL_REG_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _in_flight = GlobalRegInFlightGuard::enter();
     #[cfg(any(test, feature = "host_harness"))]
     {
         let _ = has_other_holders;
@@ -3283,19 +3351,21 @@ mod tests {
         let stats_before = get_stats();
         let (barriers_before, _) = membarrier_stats();
 
-        // Direct membarrier invocations must never bump STATS_FULL_FLUSHES or shootdown_ipis.
-        membarrier_global();
-        membarrier_global_expedited();
-        membarrier_current_as();
+        // Direct membarrier invocations must succeed and never bump STATS_FULL_FLUSHES
+        // or shootdown_ipis.
+        assert!(membarrier_global());
+        assert!(membarrier_global_expedited());
+        assert!(membarrier_current_as());
+        assert!(membarrier_current_as_with_sync_core(true));
 
         let stats_after = get_stats();
         let (barriers_after, _) = membarrier_stats();
         assert_eq!(stats_after.full_flushes, stats_before.full_flushes);
         assert_eq!(stats_after.shootdown_ipis, stats_before.shootdown_ipis);
-        assert!(barriers_after >= barriers_before + 3);
+        assert!(barriers_after >= barriers_before + 4);
 
-        // Exercise the dedicated barrier-only IPI request/ACK handshake on a remote slot.
-        // Use a dedicated test CPU slot (slot 3) to avoid interfering with CPU 0.
+        // Exercise both plain and SYNC_CORE barrier-only IPI request/ACK handshakes
+        // on a dedicated test CPU slot (slot 3) to avoid interfering with CPU 0.
         let test_cpu = 3usize;
         if test_cpu < CPU_MEMBARRIER_SLOTS.len() {
             let slot = &CPU_MEMBARRIER_SLOTS[test_cpu];
@@ -3304,14 +3374,30 @@ mod tests {
             tickets[test_cpu] = ticket;
             let mut mask = CpuMask::empty();
             mask.insert(test_cpu);
-            assert!(!membarrier_targets_acked(mask, &tickets));
+            assert!(!membarrier_targets_acked(mask, &tickets, false));
 
-            // Receiver handles the barrier-only IPI cleanly without flushing TLBs.
+            // Receiver handles the plain barrier-only IPI cleanly without flushing TLBs.
             let handled = AtomicUsize::new(0);
             handle_membarrier_ipi_for_cpu(test_cpu);
             handled.fetch_add(1, Ordering::SeqCst);
             assert_eq!(handled.load(Ordering::Acquire), 1);
-            assert!(membarrier_targets_acked(mask, &tickets));
+            assert!(membarrier_targets_acked(mask, &tickets, false));
+            assert_eq!(get_stats().full_flushes, stats_before.full_flushes);
+
+            // SYNC_CORE uses its own request/ACK generation pair so a plain drain
+            // cannot acknowledge a SYNC_CORE ticket without executing CPUID.
+            let sc_ticket = slot.sync_core_request_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let plain_ticket = slot.request_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut sc_tickets = [0u64; 64];
+            sc_tickets[test_cpu] = sc_ticket;
+            let mut plain_tickets = [0u64; 64];
+            plain_tickets[test_cpu] = plain_ticket;
+            assert!(!membarrier_targets_acked(mask, &sc_tickets, true));
+            assert!(!membarrier_targets_acked(mask, &plain_tickets, false));
+
+            handle_membarrier_ipi_for_cpu(test_cpu);
+            assert!(membarrier_targets_acked(mask, &sc_tickets, true));
+            assert!(membarrier_targets_acked(mask, &plain_tickets, false));
             assert_eq!(get_stats().full_flushes, stats_before.full_flushes);
         }
     }

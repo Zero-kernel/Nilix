@@ -16611,10 +16611,12 @@ impl Process {
     #[inline]
     pub fn membarrier_global_registered_hint(&self) -> (bool, u64) {
         let epoch = mm::tlb_shootdown::membarrier_global_reg_epoch();
-        let registered = match self.mm.try_lock() {
-            Some(mm) => (mm.membarrier_state & MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY) != 0,
-            None => true,
-        };
+        let in_flight = mm::tlb_shootdown::membarrier_global_reg_in_flight();
+        let registered = in_flight
+            || match self.mm.try_lock() {
+                Some(mm) => (mm.membarrier_state & MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY) != 0,
+                None => true,
+            };
         (registered, epoch)
     }
 
@@ -28737,7 +28739,7 @@ impl ThreadGroup {
     #[inline]
     pub fn try_rlimit(&self, resource: usize) -> Option<RLimit> {
         if resource == RLIMIT_NPROC {
-            self.nproc().try_lock().map(|s| s.rlimit_nproc)
+            with_nproc_irq_disabled(|| self.nproc().try_lock().map(|s| s.rlimit_nproc))
         } else {
             self.job.rlimits().try_lock().map(|s| s.limits[resource])
         }
@@ -32570,7 +32572,9 @@ pub fn activate_memory_space_with_membarrier(
             }
             if let Some((mb_global, mb_epoch)) = membarrier_hint {
                 if memory_space != 0
-                    && (mb_global || mm::tlb_shootdown::membarrier_global_reg_epoch() != mb_epoch)
+                    && mm::tlb_shootdown::should_restore_membarrier_global_registered(
+                        mb_global, mb_epoch,
+                    )
                 {
                     mm::tlb_shootdown::set_current_cpu_membarrier_global_registered(true);
                 }
@@ -32581,7 +32585,9 @@ pub fn activate_memory_space_with_membarrier(
         x86_64::instructions::interrupts::without_interrupts(|| {
             if let Some((mb_global, mb_epoch)) = membarrier_hint {
                 if memory_space != 0
-                    && (mb_global || mm::tlb_shootdown::membarrier_global_reg_epoch() != mb_epoch)
+                    && mm::tlb_shootdown::should_restore_membarrier_global_registered(
+                        mb_global, mb_epoch,
+                    )
                 {
                     mm::tlb_shootdown::set_current_cpu_membarrier_global_registered(true);
                 }

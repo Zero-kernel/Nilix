@@ -7503,18 +7503,15 @@ impl Scheduler {
             let _ = try_heartbeat(handle, now_mono_ms);
         }
 
-        process::activate_memory_space_exclusive(
+        process::activate_memory_space_with_membarrier(
             prepared.next_space,
             Some(prepared.next_user_space),
             prepared.next_single_mm,
+            Some((
+                prepared.next_membarrier_global,
+                prepared.next_membarrier_reg_epoch,
+            )),
         );
-        if prepared.next_space != 0
-            && (prepared.next_membarrier_global
-                || mm::tlb_shootdown::membarrier_global_reg_epoch()
-                    != prepared.next_membarrier_reg_epoch)
-        {
-            mm::tlb_shootdown::set_current_cpu_membarrier_global_registered(true);
-        }
         // KSA SMP TLS: stage_pending_tls_bases atomically updates both staged
         // pending_* and live IA32_FS_BASE/IA32_KERNEL_GS_BASE MSRs (skipping
         // redundant wrmsr writes when the incoming task's bases already match).
