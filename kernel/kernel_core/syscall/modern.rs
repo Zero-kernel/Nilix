@@ -133,8 +133,8 @@ pub(super) fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> SyscallResul
             // visible to any already-running sibling thread sharing this MM
             // using a dedicated barrier-only IPI (no TLB flush / CR3 reload).
             fence(Ordering::SeqCst);
-            if cmd == MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED {
-                mm::tlb_shootdown::note_current_mm_membarrier_global_registered(has_other_holders);
+            let ok = if cmd == MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED {
+                mm::tlb_shootdown::note_current_mm_membarrier_global_registered(has_other_holders)
             } else if has_other_holders
                 && matches!(
                     cmd,
@@ -142,29 +142,47 @@ pub(super) fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> SyscallResul
                         | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
                 )
             {
-                mm::tlb_shootdown::membarrier_current_as();
-            }
+                let sync_core = cmd == MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+                mm::tlb_shootdown::membarrier_current_as_with_sync_core(sync_core)
+            } else {
+                true
+            };
             fence(Ordering::SeqCst);
+            if !ok {
+                return Err(SyscallError::EAGAIN);
+            }
             Ok(0)
         }
         MembarrierAction::BarrierPrivate => {
+            let sync_core = cmd == MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE;
             fence(Ordering::SeqCst);
-            if has_other_holders {
-                mm::tlb_shootdown::membarrier_current_as();
+            let ok = if has_other_holders || sync_core {
+                mm::tlb_shootdown::membarrier_current_as_with_sync_core(sync_core)
+            } else {
+                true
+            };
+            fence(Ordering::SeqCst);
+            if !ok {
+                return Err(SyscallError::EAGAIN);
             }
-            fence(Ordering::SeqCst);
             Ok(0)
         }
         MembarrierAction::BarrierGlobal => {
             fence(Ordering::SeqCst);
-            mm::tlb_shootdown::membarrier_global();
+            let ok = mm::tlb_shootdown::membarrier_global();
             fence(Ordering::SeqCst);
+            if !ok {
+                return Err(SyscallError::EAGAIN);
+            }
             Ok(0)
         }
         MembarrierAction::BarrierGlobalExpedited => {
             fence(Ordering::SeqCst);
-            mm::tlb_shootdown::membarrier_global_expedited();
+            let ok = mm::tlb_shootdown::membarrier_global_expedited();
             fence(Ordering::SeqCst);
+            if !ok {
+                return Err(SyscallError::EAGAIN);
+            }
             Ok(0)
         }
     }

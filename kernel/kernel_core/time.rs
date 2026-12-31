@@ -2724,6 +2724,7 @@ mod tsc_timekeeper_tests {
 
     #[test]
     fn kc_syscall_core_6_expiry_heap_tracks_min_expiry_accurately_across_many_timers() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let mut reg = TimerRegistry::new();
 
@@ -3029,6 +3030,7 @@ mod tsc_timekeeper_tests {
 
     #[test]
     fn last_monotonic_ns_tracks_monotonic_reads_without_advancing_clock() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let observed = monotonic_ns();
         let cached = last_monotonic_ns();
         assert!(

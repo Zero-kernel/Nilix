@@ -6406,9 +6406,10 @@ where
         if let crate::process::MemberPidSnapshot::NeedHeap(n) =
             group.try_snapshot_member_pids_inline()
         {
-            heap_member_pids
-                .try_reserve_exact(n.saturating_add(4))
-                .map_err(|_| SyscallError::ENOMEM)?;
+            // Fall back to the zero-allocation `PROCESS_TABLE.read()` scan if
+            // the temporary PID scratch buffer cannot be reserved under memory
+            // pressure rather than failing `wait4`/`waitid` with `ENOMEM`.
+            let _ = heap_member_pids.try_reserve_exact(n.saturating_add(4));
         }
         let mut candidate_children: Vec<ProcessId> = Vec::new();
         candidate_children

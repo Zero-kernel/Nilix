@@ -1386,7 +1386,7 @@ pub(super) fn exec_from_bytes(
                 // the current (post-migration) cgroup_id, not the stale one.
                 // Clear exec_loading_space BEFORE restoring the old CR3 so any
                 // subsequent reschedule resumes on `self.old_space`.
-                {
+                let mb_hint = {
                     let proc = self.process.lock();
                     proc.clear_exec_loading_space();
                     if self.charged_bytes > 0 {
@@ -1395,10 +1395,17 @@ pub(super) fn exec_from_bytes(
                         }
                         self.cgroup_id = proc.cgroup_id;
                     }
-                }
+                    proc.membarrier_global_registered_hint()
+                };
 
-                // Rollback: restore old address space and free new one
-                crate::process::activate_memory_space(self.old_space, Some(self.old_user_space));
+                // Rollback: restore old address space (including per-CPU
+                // GLOBAL_EXPEDITED membarrier targeting) and free new one.
+                crate::process::activate_memory_space_with_membarrier(
+                    self.old_space,
+                    Some(self.old_user_space),
+                    false,
+                    Some(mb_hint),
+                );
                 // Free KPTI user PML4 before kernel PML4
                 // (user PML4 contains shared sub-table pointers)
                 if self.new_user_space != 0 {

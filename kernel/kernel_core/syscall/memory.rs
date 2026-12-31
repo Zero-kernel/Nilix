@@ -3799,7 +3799,10 @@ fn try_demand_grow_user_stack_inner(
     }
 
     let cgroup_id = proc.cgroup_id;
-    let rlim_cur = proc.effective_rlimit(crate::process::RLIMIT_STACK).rlim_cur;
+    let rlim_cur = proc
+        .try_effective_rlimit(crate::process::RLIMIT_STACK)
+        .ok_or_else(|| map_err(SyscallError::EAGAIN))?
+        .rlim_cur;
     let mm_arc = Arc::clone(&proc.mm);
     let mut mm = mm_arc
         .try_lock_mut_for_fault()

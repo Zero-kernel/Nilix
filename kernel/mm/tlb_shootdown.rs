@@ -258,6 +258,11 @@ static STATS_SHOOTDOWN_IPIS: AtomicU64 = AtomicU64::new(0);
 struct AlignedMembarrierSlot {
     request_gen: AtomicU64,
     ack_gen: AtomicU64,
+    /// Generation watermark requiring an architectural core-serializing
+    /// instruction (`CPUID`) in `handle_membarrier_ipi_for_cpu` so cooperative
+    /// mailbox drains (without `IRETQ`) and non-KPTI `SYSRETQ` satisfy
+    /// `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE`.
+    sync_core_gen: AtomicU64,
     /// `true` while the address space active on this CPU has registered
     /// `MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED`.
     global_registered: AtomicBool,
@@ -268,6 +273,7 @@ impl AlignedMembarrierSlot {
         Self {
             request_gen: AtomicU64::new(0),
             ack_gen: AtomicU64::new(0),
+            sync_core_gen: AtomicU64::new(0),
             global_registered: AtomicBool::new(false),
         }
     }
@@ -822,8 +828,12 @@ pub unsafe fn with_temporary_address_space<R>(
         // Declared FIRST so it drops LAST — strictly AFTER CR3 is restored and
         // `handle_shootdown_ipi()` has drained any queued shootdowns.
         let _temp_guard = TempAsCountGuard::enter();
+        let saved_mb_global = CPU_MEMBARRIER_SLOTS
+            .get(current_cpu_id())
+            .is_some_and(|s| s.global_registered.load(Ordering::Acquire));
+        let saved_mb_epoch = membarrier_global_reg_epoch();
         if kpti_pcid_active() {
-            struct RestoreRootPcid(u64, u16);
+            struct RestoreRootPcid(u64, u16, bool, u64);
             impl Drop for RestoreRootPcid {
                 fn drop(&mut self) {
                     track_cr3_switch(self.0);
@@ -834,15 +844,21 @@ pub unsafe fn with_temporary_address_space<R>(
                         // stale foreign-AS entries in any PCID.
                         invpcid_all_nonglobal();
                     }
+                    if self.2 || membarrier_global_reg_epoch() != self.3 {
+                        if let Some(slot) = CPU_MEMBARRIER_SLOTS.get(current_cpu_id()) {
+                            slot.global_registered.store(true, Ordering::SeqCst);
+                        }
+                    }
                     // A request queued while IF=0 must be acknowledged before the
                     // caller resumes; this also handles foreign-root COW faults.
                     handle_shootdown_ipi();
+                    handle_membarrier_ipi();
                 }
             }
             let (saved_frame, saved_raw) = Cr3::read_raw();
             let saved_phys = saved_frame.start_address().as_u64();
             let saved_pcid = saved_raw & 0x0FFF;
-            let _restore = RestoreRootPcid(saved_phys, saved_pcid);
+            let _restore = RestoreRootPcid(saved_phys, saved_pcid, saved_mb_global, saved_mb_epoch);
             let target_phys = target.start_address().as_u64();
             track_cr3_switch(target_phys);
             // Flush even for an equal root: a previously untracked CPU must not
@@ -854,20 +870,26 @@ pub unsafe fn with_temporary_address_space<R>(
             handle_shootdown_ipi();
             return f();
         }
-        struct RestoreRoot(x86_64::structures::paging::PhysFrame, Cr3Flags);
+        struct RestoreRoot(x86_64::structures::paging::PhysFrame, Cr3Flags, bool, u64);
         impl Drop for RestoreRoot {
             fn drop(&mut self) {
                 track_cr3_switch(self.0.start_address().as_u64());
                 unsafe {
                     Cr3::write(self.0, self.1);
                 }
+                if self.2 || membarrier_global_reg_epoch() != self.3 {
+                    if let Some(slot) = CPU_MEMBARRIER_SLOTS.get(current_cpu_id()) {
+                        slot.global_registered.store(true, Ordering::SeqCst);
+                    }
+                }
                 // A request queued while IF=0 must be acknowledged before the
                 // caller resumes; this also handles foreign-root COW faults.
                 handle_shootdown_ipi();
+                handle_membarrier_ipi();
             }
         }
         let (saved, flags) = Cr3::read();
-        let _restore = RestoreRoot(saved, flags);
+        let _restore = RestoreRoot(saved, flags, saved_mb_global, saved_mb_epoch);
         track_cr3_switch(target.start_address().as_u64());
         // Flush even for an equal root: a previously untracked CPU must not
         // carry translations from before its publication into the callback.
@@ -2434,15 +2456,31 @@ pub fn has_pending_membarrier() -> bool {
 }
 
 #[inline]
+fn execute_core_serializing_barrier() {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = unsafe { core::arch::x86_64::__cpuid(0) };
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+#[inline]
 fn handle_membarrier_ipi_for_cpu(cpu_id: usize) {
     if let Some(slot) = CPU_MEMBARRIER_SLOTS.get(cpu_id) {
         let req = slot.request_gen.load(Ordering::Acquire);
         let ack = slot.ack_gen.load(Ordering::Relaxed);
         if req > ack {
-            // Hardware interrupt entry + SeqCst fence + IRETQ guarantees both a
-            // full cross-CPU memory barrier and core serialization with zero
-            // CR3 reload and zero TLB invalidation.
-            core::sync::atomic::fence(Ordering::SeqCst);
+            // Execute an architectural core-serializing instruction (`CPUID`)
+            // whenever a `SYNC_CORE` barrier is pending so both hardware IPIs
+            // and cooperative Ring-0 mailbox drains (without `IRETQ`) satisfy
+            // `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE` with zero CR3 reload
+            // and zero TLB invalidation.
+            if slot.sync_core_gen.load(Ordering::Acquire) > ack {
+                execute_core_serializing_barrier();
+            } else {
+                core::sync::atomic::fence(Ordering::SeqCst);
+            }
             slot.ack_gen.store(req, Ordering::Release);
         }
     }
@@ -2485,11 +2523,15 @@ fn send_membarrier_ipis(targets: CpuMask, sender: TlbIpiSender) {
     }
 }
 
-fn execute_membarrier_targets(targets: CpuMask) {
-    core::sync::atomic::fence(Ordering::SeqCst);
+fn execute_membarrier_targets(targets: CpuMask, sync_core: bool) -> bool {
+    if sync_core {
+        execute_core_serializing_barrier();
+    } else {
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
     STATS_MEMBARRIER_BARRIERS.fetch_add(1, Ordering::Relaxed);
     if targets.is_empty() {
-        return;
+        return true;
     }
 
     let sender = membarrier_ipi_sender().unwrap_or_else(|| {
@@ -2509,6 +2551,9 @@ fn execute_membarrier_targets(targets: CpuMask) {
             })
             .expect("membarrier generation overflow")
             + 1;
+        if sync_core {
+            let _ = slot.sync_core_gen.fetch_max(ticket, Ordering::Release);
+        }
         tickets[cpu] = ticket;
     }
 
@@ -2541,35 +2586,43 @@ fn execute_membarrier_targets(targets: CpuMask) {
         },
     );
 
-    if !outcome.acked && !membarrier_targets_acked(targets, &tickets) {
+    let all_acked = outcome.acked || membarrier_targets_acked(targets, &tickets);
+    if !all_acked {
         let unacked = membarrier_unacked_cpus(targets, &tickets);
         klog::ring_only_print(format_args!(
             "[CRITICAL] membarrier IPI timed out after {}ms ({} resends), unacked CPUs: {:?}\n",
             outcome.elapsed_ms, outcome.resends, unacked
         ));
     }
-    core::sync::atomic::fence(Ordering::SeqCst);
+    if sync_core {
+        execute_core_serializing_barrier();
+    } else {
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+    all_acked
 }
 
 /// Issue a barrier-only IPI to all remote online CPUs currently running the
 /// caller's address space (`MEMBARRIER_CMD_PRIVATE_EXPEDITED*`).
 ///
+/// When `sync_core` is `true`, both the calling CPU and every targeted remote
+/// CPU execute an architectural core-serializing instruction (`CPUID`).
+/// Returns `false` if any target CPU failed to acknowledge within the timeout.
+///
 /// Never flushes TLBs, never reloads CR3, and never increments `STATS_FULL_FLUSHES`.
-pub fn membarrier_current_as() {
+pub fn membarrier_current_as_with_sync_core(sync_core: bool) -> bool {
     #[cfg(any(test, feature = "host_harness"))]
     {
-        execute_membarrier_targets(CpuMask::empty());
+        execute_membarrier_targets(CpuMask::empty(), sync_core)
     }
     #[cfg(not(any(test, feature = "host_harness")))]
     {
         if cpu_local::num_online_cpus() <= 1 {
-            execute_membarrier_targets(CpuMask::empty());
-            return;
+            return execute_membarrier_targets(CpuMask::empty(), sync_core);
         }
         let pin = ShootdownCpuPin::new();
         if can_use_single_mm_local_flush(pin.cpu_id()) {
-            execute_membarrier_targets(CpuMask::empty());
-            return;
+            return execute_membarrier_targets(CpuMask::empty(), sync_core);
         }
         core::sync::atomic::fence(Ordering::SeqCst);
         let self_id = pin.cpu_id();
@@ -2585,23 +2638,29 @@ pub fn membarrier_current_as() {
             |cpu| lapic_id_for_cpu(cpu).is_some(),
             |cpu| CPU_ACTIVE_CR3[cpu].0.load(Ordering::SeqCst),
         );
-        execute_membarrier_targets(sel.targets);
+        execute_membarrier_targets(sel.targets, sync_core)
     }
+}
+
+/// Issue a barrier-only IPI to all remote online CPUs currently running the
+/// caller's address space (`MEMBARRIER_CMD_PRIVATE_EXPEDITED`).
+pub fn membarrier_current_as() -> bool {
+    membarrier_current_as_with_sync_core(false)
 }
 
 /// Issue a barrier-only IPI to all remote online CPUs (`MEMBARRIER_CMD_GLOBAL`).
 ///
+/// Returns `false` if any target CPU failed to acknowledge within the timeout.
 /// Never flushes TLBs, never reloads CR3, and never increments `STATS_FULL_FLUSHES`.
-pub fn membarrier_global() {
+pub fn membarrier_global() -> bool {
     #[cfg(any(test, feature = "host_harness"))]
     {
-        execute_membarrier_targets(CpuMask::empty());
+        execute_membarrier_targets(CpuMask::empty(), false)
     }
     #[cfg(not(any(test, feature = "host_harness")))]
     {
         if cpu_local::num_online_cpus() <= 1 {
-            execute_membarrier_targets(CpuMask::empty());
-            return;
+            return execute_membarrier_targets(CpuMask::empty(), false);
         }
         let pin = ShootdownCpuPin::new();
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -2617,24 +2676,24 @@ pub fn membarrier_global() {
             |cpu| lapic_id_for_cpu(cpu).is_some(),
             |_| 0,
         );
-        execute_membarrier_targets(sel.targets);
+        execute_membarrier_targets(sel.targets, false)
     }
 }
 
 /// Issue a barrier-only IPI ONLY to remote online CPUs whose active address space
 /// has registered `MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED`.
 ///
+/// Returns `false` if any target CPU failed to acknowledge within the timeout.
 /// Never flushes TLBs, never reloads CR3, and never increments `STATS_FULL_FLUSHES`.
-pub fn membarrier_global_expedited() {
+pub fn membarrier_global_expedited() -> bool {
     #[cfg(any(test, feature = "host_harness"))]
     {
-        execute_membarrier_targets(CpuMask::empty());
+        execute_membarrier_targets(CpuMask::empty(), false)
     }
     #[cfg(not(any(test, feature = "host_harness")))]
     {
         if cpu_local::num_online_cpus() <= 1 {
-            execute_membarrier_targets(CpuMask::empty());
-            return;
+            return execute_membarrier_targets(CpuMask::empty(), false);
         }
         let pin = ShootdownCpuPin::new();
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -2652,14 +2711,15 @@ pub fn membarrier_global_expedited() {
                     .load(Ordering::SeqCst)
             },
         );
-        execute_membarrier_targets(targets);
+        execute_membarrier_targets(targets, false)
     }
 }
 
 /// Publish `MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED` for the caller's current
 /// address space, updating this CPU and any remote CPU currently executing the
 /// same CR3 (plus issuing a barrier-only IPI to synchronize sibling threads).
-pub fn note_current_mm_membarrier_global_registered(has_other_holders: bool) {
+/// Returns `false` if any remote sibling CPU failed to acknowledge within the timeout.
+pub fn note_current_mm_membarrier_global_registered(has_other_holders: bool) -> bool {
     let _ = MEMBARRIER_GLOBAL_REG_EPOCH.fetch_update(Ordering::SeqCst, Ordering::Acquire, |v| {
         Some(v.wrapping_add(1))
     });
@@ -2668,6 +2728,7 @@ pub fn note_current_mm_membarrier_global_registered(has_other_holders: bool) {
         let _ = has_other_holders;
         set_current_cpu_membarrier_global_registered(true);
         core::sync::atomic::fence(Ordering::SeqCst);
+        true
     }
     #[cfg(not(any(test, feature = "host_harness")))]
     {
@@ -2678,7 +2739,7 @@ pub fn note_current_mm_membarrier_global_registered(has_other_holders: bool) {
         }
         if !has_other_holders || cpu_local::num_online_cpus() <= 1 {
             core::sync::atomic::fence(Ordering::SeqCst);
-            return;
+            return true;
         }
         core::sync::atomic::fence(Ordering::SeqCst);
         let my_cr3 = canonical_shootdown_cr3(self_id);
@@ -2698,7 +2759,7 @@ pub fn note_current_mm_membarrier_global_registered(has_other_holders: bool) {
                 slot.global_registered.store(true, Ordering::SeqCst);
             }
         }
-        execute_membarrier_targets(sel.targets);
+        execute_membarrier_targets(sel.targets, false)
     }
 }
 

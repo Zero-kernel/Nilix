@@ -12147,7 +12147,7 @@ impl ThreadGroup {
                 v.len().saturating_add(min_free).next_power_of_two().max(8)
             } else {
                 let len = m.inline_len as usize;
-                if len.saturating_add(additional) <= GROUP_MEMBERS_INLINE_CAP && len < 2 {
+                if len.saturating_add(additional) <= GROUP_MEMBERS_INLINE_CAP {
                     return;
                 }
                 len.saturating_add(min_free).next_power_of_two().max(8)
@@ -22869,10 +22869,13 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         }
         let old_rt_sigqueue = core::mem::replace(&mut proc.rt_sigqueue, thread.rt_sigqueue);
         proc.debug_regs = None;
+        // Read `RLIMIT_NPROC` strictly BEFORE locking `RLIMIT_GROUP_SLOTS` so
+        // `RLIMIT_GROUP_SLOTS` remains a pure leaf lock (never nested over `NPROC_GROUP_SLOTS`).
+        let live_nproc = proc.thread_group.rlimit_nproc();
         {
             let mut tg_rlimits = proc.thread_group.job.rlimits().lock();
             tg_rlimits.limits = thread.rlimits;
-            tg_rlimits.limits[RLIMIT_NPROC] = proc.thread_group.rlimit_nproc();
+            tg_rlimits.limits[RLIMIT_NPROC] = live_nproc;
         }
         proc.set_nproc_handoff_state_locked(thread.nproc_observed_epoch, thread.nproc_exceeded);
         let kick = proc.allowed_cpus != thread.allowed_cpus;
@@ -25044,7 +25047,7 @@ pub fn syscall_entry_prepare(
                     c.cap_permitted,
                     c.cap_inheritable,
                     c.supplementary_groups.is_empty(),
-                    !c.setgroups_denied && !proc.user_ns.is_setgroups_denied(),
+                    !c.setgroups_denied && proc.user_ns.is_setgroups_allowed(),
                     fsuid == euid && c.dac_origins.uid().fs_matches_effective(),
                     fsgid == egid && c.dac_origins.gid().fs_matches_effective(),
                 )),
@@ -28729,6 +28732,17 @@ impl ThreadGroup {
         }
     }
 
+    /// Non-blocking try-read of `resource` safe to call from `#PF` (`IF=0`),
+    /// returning `None` on lock contention so callers can retry outside `#PF`.
+    #[inline]
+    pub fn try_rlimit(&self, resource: usize) -> Option<RLimit> {
+        if resource == RLIMIT_NPROC {
+            self.nproc().try_lock().map(|s| s.rlimit_nproc)
+        } else {
+            self.job.rlimits().try_lock().map(|s| s.limits[resource])
+        }
+    }
+
     /// Snapshot all thread-group-shared POSIX resource limits with the
     /// authoritative `RLIMIT_NPROC` pair installed in slot `RLIMIT_NPROC`.
     #[inline]
@@ -28936,6 +28950,12 @@ impl Process {
     #[inline]
     pub fn effective_rlimit(&self, resource: usize) -> RLimit {
         self.thread_group.rlimit(resource)
+    }
+
+    /// Non-blocking try-read of the thread-group-shared resource limit for `#PF`.
+    #[inline]
+    pub fn try_effective_rlimit(&self, resource: usize) -> Option<RLimit> {
+        self.thread_group.try_rlimit(resource)
     }
 
     /// Snapshot all thread-group-shared POSIX resource limits.
@@ -32412,6 +32432,18 @@ pub fn activate_memory_space_exclusive(
     user_memory_space: Option<usize>,
     single_mm: bool,
 ) {
+    activate_memory_space_with_membarrier(memory_space, user_memory_space, single_mm, None);
+}
+
+/// Activate `memory_space` / `user_memory_space`, publish `single_mm`, and
+/// atomically restore this CPU's `GLOBAL_EXPEDITED` membarrier registration
+/// flag inside the same `IF=0` section when `membarrier_hint` is supplied.
+pub fn activate_memory_space_with_membarrier(
+    memory_space: usize,
+    user_memory_space: Option<usize>,
+    single_mm: bool,
+    membarrier_hint: Option<(bool, u64)>,
+) {
     let single_mm = single_mm && memory_space != 0;
     let (boot_frame, boot_flags) = *BOOT_CR3;
     let kpti_pcid = mm::tlb_shootdown::kpti_pcid_active();
@@ -32536,10 +32568,26 @@ pub fn activate_memory_space_exclusive(
                     notify_kpti_cr3_update(user_cr3_val, target_cr3_phys);
                 }
             }
+            if let Some((mb_global, mb_epoch)) = membarrier_hint {
+                if memory_space != 0
+                    && (mb_global || mm::tlb_shootdown::membarrier_global_reg_epoch() != mb_epoch)
+                {
+                    mm::tlb_shootdown::set_current_cpu_membarrier_global_registered(true);
+                }
+            }
             mm::tlb_shootdown::set_current_cpu_single_mm(single_mm);
         });
     } else {
-        mm::tlb_shootdown::set_current_cpu_single_mm(single_mm);
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            if let Some((mb_global, mb_epoch)) = membarrier_hint {
+                if memory_space != 0
+                    && (mb_global || mm::tlb_shootdown::membarrier_global_reg_epoch() != mb_epoch)
+                {
+                    mm::tlb_shootdown::set_current_cpu_membarrier_global_registered(true);
+                }
+            }
+            mm::tlb_shootdown::set_current_cpu_single_mm(single_mm);
+        });
     }
 }
 
@@ -32590,6 +32638,7 @@ pub fn enter_lazy_kernel_cr3() -> bool {
         notify_kpti_cr3_update(boot_cr3_phys, boot_cr3_phys);
 
         mm::tlb_shootdown::handle_shootdown_ipi();
+        mm::tlb_shootdown::handle_membarrier_ipi();
         true
     })
 }
@@ -32618,7 +32667,7 @@ pub fn leave_lazy_kernel_cr3(pid: ProcessId) {
     let Some(proc_arc) = get_process(pid) else {
         return;
     };
-    let (memory_space, user_memory_space, single_mm) = {
+    let (memory_space, user_memory_space, single_mm, mb_hint) = {
         let proc = proc_arc.lock();
         if proc.state == ProcessState::Zombie || proc.memory_space == 0 {
             return;
@@ -32627,12 +32676,19 @@ pub fn leave_lazy_kernel_cr3(pid: ProcessId) {
             proc.memory_space,
             proc.user_memory_space,
             Arc::strong_count(&proc.mm) == 1,
+            proc.membarrier_global_registered_hint(),
         )
     };
     // Re-entering a user address space publishes `memory_space` to
     // `CPU_ACTIVE_CR3` (`SeqCst`) BEFORE writing CR3, serializing against any
-    // concurrent remote shootdown and restoring dual KPTI metadata under IF=0.
-    activate_memory_space_exclusive(memory_space, Some(user_memory_space), single_mm);
+    // concurrent remote shootdown, restoring dual KPTI metadata, and restoring
+    // `GLOBAL_EXPEDITED` membarrier targeting atomically under IF=0.
+    activate_memory_space_with_membarrier(
+        memory_space,
+        Some(user_memory_space),
+        single_mm,
+        Some(mb_hint),
+    );
 }
 
 #[cfg(not(target_os = "none"))]

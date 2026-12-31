@@ -2214,6 +2214,37 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
             if !process_matches_priority_target(&p, &ctx, &target) {
                 continue;
             }
+            // Re-validate credentials and nice-lowering authorization under the
+            // target's PCB lock because `PROCESS_TABLE.read()` allows concurrent
+            // setuid/exec/setpriority transitions between Pass 1 and Pass 2.
+            let (t_uid, t_euid) = {
+                let creds = p.shared_credentials();
+                match creds.try_read() {
+                    Some(c) => (
+                        p.user_ns.map_uid_from_ns(c.uid),
+                        p.user_ns.map_uid_from_ns(c.euid),
+                    ),
+                    None => {
+                        if any_changed {
+                            continue;
+                        }
+                        return Err(SyscallError::EAGAIN);
+                    }
+                }
+            };
+            if let Err(e) = check_setpriority_permission(
+                ctx.caller_host_euid,
+                ctx.privileged,
+                t_uid,
+                t_euid,
+                p.nice,
+                new_nice,
+            ) {
+                if any_changed {
+                    continue;
+                }
+                return Err(e);
+            }
             if p.nice != new_nice {
                 // Sample both clocks INSIDE each changed task's PCB guard
                 // immediately before settlement so earlier tasks in the batch
