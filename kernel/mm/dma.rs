@@ -519,30 +519,59 @@ fn scrub_range(phys: u64, bytes: usize) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Allocate a DMA buffer of at least `size` bytes.
+/// DMA transfer direction for IOMMU page-table permissions (`iommu-5`).
 ///
-/// The returned buffer:
-/// - Has its size rounded up to 4KiB alignment
-/// - Is zeroed (defense-in-depth)
-/// - Is mapped into the kernel IOMMU domain (if IOMMU is enabled)
-/// - Uses identity IOVA mapping (iova == phys) for simplicity
+/// Maps device-read-only (`ToDevice`) buffers without the VT-d second-level
+/// `WRITE` permission bit so a compromised PCI device cannot alter outbound
+/// payloads, command tables, or submission queues in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmaDirection {
+    /// Host writes memory, device only reads (mapped read-only in IOMMU SLPT).
+    ToDevice,
+    /// Device writes memory, host reads (mapped read-write in IOMMU SLPT).
+    FromDevice,
+    /// Both host and device read/write (e.g. shared descriptor rings).
+    Bidirectional,
+}
+
+impl DmaDirection {
+    /// Returns `true` iff the device requires write access to the DMA buffer.
+    #[inline]
+    pub const fn device_writable(self) -> bool {
+        !matches!(self, DmaDirection::ToDevice)
+    }
+}
+
+/// Allocate a DMA buffer of at least `size` bytes in the default kernel domain.
 ///
-/// # Arguments
-///
-/// * `size` - Minimum buffer size in bytes (must be > 0)
-///
-/// # Returns
-///
-/// * `Ok(DmaBuffer)` - Successfully allocated and mapped buffer
-/// * `Err(DmaError)` - Allocation or mapping failed
-///
-/// # Security
-///
-/// - On-demand mapping: Only this buffer is accessible to devices, not all
-///   of the 0-1GiB region.
-/// - Fail-safe: On mapping failure, memory is scrubbed and leaked (not reused).
-/// - Scrubbed: Buffer is always zeroed before returning.
+/// Prefer [`alloc_dma_buffer_for_domain`] for PCI device drivers so each device
+/// maps buffers strictly in its own isolated IOMMU domain with least-privilege
+/// transfer direction permissions.
 pub fn alloc_dma_buffer(size: usize) -> Result<DmaBuffer, DmaError> {
+    alloc_dma_buffer_inner(None, size, DmaDirection::Bidirectional)
+}
+
+/// Allocate a DMA buffer of at least `size` bytes mapped strictly into
+/// `domain_id` with permissions determined by `direction`.
+///
+/// In Legacy mode (no IOMMU hardware), `domain_id` and `direction` are ignored
+/// and an unmapped physical buffer (`domain_id == 0`) is returned. In Active
+/// IOMMU mode, the buffer is mapped exclusively into `domain_id` with
+/// `write = direction.device_writable()` and unmapped strictly from `domain_id`
+/// on `Drop`.
+pub fn alloc_dma_buffer_for_domain(
+    domain_id: DomainId,
+    size: usize,
+    direction: DmaDirection,
+) -> Result<DmaBuffer, DmaError> {
+    alloc_dma_buffer_inner(Some(domain_id), size, direction)
+}
+
+fn alloc_dma_buffer_inner(
+    explicit_domain: Option<DomainId>,
+    size: usize,
+    direction: DmaDirection,
+) -> Result<DmaBuffer, DmaError> {
     if size == 0 {
         return Err(DmaError::InvalidSize);
     }
@@ -645,11 +674,12 @@ pub fn alloc_dma_buffer(size: usize) -> Result<DmaBuffer, DmaError> {
             },
         }
     };
-    let domain_id = active_ops.kernel_domain_id;
+    let domain_id = explicit_domain.unwrap_or(active_ops.kernel_domain_id);
+    let writable = direction.device_writable();
 
     // Active mode requires an on-demand IOMMU mapping. Only a successful map
     // sets the buffer's ownership bit used by Drop.
-    if let Err(e) = (active_ops.map_range)(domain_id, iova, phys, size, true) {
+    if let Err(e) = (active_ops.map_range)(domain_id, iova, phys, size, writable) {
         // Always scrub before handling error
         scrub_range(phys, alloc_bytes);
 
@@ -789,5 +819,12 @@ mod tests {
         // Default hosted state starts in Legacy with no IOMMU hooks installed.
         assert!(super::is_iommu_legacy());
         assert!(!super::is_iommu_enabled());
+    }
+
+    #[test]
+    fn dma_direction_enforces_read_only_for_to_device() {
+        assert!(!DmaDirection::ToDevice.device_writable());
+        assert!(DmaDirection::FromDevice.device_writable());
+        assert!(DmaDirection::Bidirectional.device_writable());
     }
 }

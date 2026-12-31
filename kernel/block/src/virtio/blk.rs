@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use spin::Mutex;
 
 use iommu::PciDeviceId;
-use mm::dma::{alloc_dma_buffer, DmaBuffer};
+use mm::dma::{alloc_dma_buffer_for_domain, DmaBuffer, DmaDirection, DomainId};
 use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass};
 
 use super::{
@@ -555,6 +555,8 @@ pub struct VirtioBlkDevice {
     /// Whether this PCI device was attached to the IOMMU during discovery so
     /// unacknowledged reset / stuck-BME containment can retire its context entry.
     iommu_attached: bool,
+    /// Per-device isolated IOMMU DMA domain ID (`0` in Legacy / MMIO mode).
+    dma_domain: DomainId,
     /// Owned DMA buffer for virtqueue memory.
     /// Keeps the IOMMU mapping alive for the device's lifetime without mem::forget,
     /// and can be permanently quarantined on unacknowledged runtime reset so a
@@ -727,6 +729,7 @@ impl VirtioBlkDevice {
             VirtioTransport::Mmio(transport),
             None,
             false,
+            0,
             virt_offset,
             name,
         )
@@ -746,6 +749,7 @@ impl VirtioBlkDevice {
     pub unsafe fn probe_pci(
         pci_id: PciDeviceId,
         iommu_attached: bool,
+        dma_domain: DomainId,
         pci_addrs: VirtioPciAddrs,
         virt_offset: u64,
         name: &str,
@@ -756,6 +760,7 @@ impl VirtioBlkDevice {
             VirtioTransport::Pci(transport),
             Some(pci_id),
             iommu_attached,
+            dma_domain,
             virt_offset,
             name,
         )
@@ -766,6 +771,7 @@ impl VirtioBlkDevice {
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
         iommu_attached: bool,
+        dma_domain: DomainId,
         virt_offset: u64,
         name: &str,
     ) -> Result<Arc<Self>, BlockError> {
@@ -781,7 +787,14 @@ impl VirtioBlkDevice {
             return Err(BlockError::NotSupported);
         }
 
-        Self::init_device(transport, pci_id, iommu_attached, virt_offset, name)
+        Self::init_device(
+            transport,
+            pci_id,
+            iommu_attached,
+            dma_domain,
+            virt_offset,
+            name,
+        )
     }
 
     /// Initialize the device.
@@ -789,6 +802,7 @@ impl VirtioBlkDevice {
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
         iommu_attached: bool,
+        dma_domain: DomainId,
         virt_offset: u64,
         name: &str,
     ) -> Result<Arc<Self>, BlockError> {
@@ -963,18 +977,19 @@ impl VirtioBlkDevice {
         // In a real implementation, this would use a proper DMA allocator
         let queue_mem_size = VirtQueue::calc_size(queue_size);
         // Keep DmaBuffer ownership instead of extracting phys + forget.
-        let virtqueue_dma = match Self::alloc_dma_memory(queue_mem_size) {
-            Ok(dma) => dma,
-            Err(error) => {
-                Self::reset_probe_transport(
-                    transport,
-                    pci_id,
-                    iommu_attached,
-                    "queue DMA allocation failure",
-                )?;
-                return Err(error);
-            }
-        };
+        let virtqueue_dma =
+            match Self::alloc_dma_memory(dma_domain, queue_mem_size, DmaDirection::Bidirectional) {
+                Ok(dma) => dma,
+                Err(error) => {
+                    Self::reset_probe_transport(
+                        transport,
+                        pci_id,
+                        iommu_attached,
+                        "queue DMA allocation failure",
+                    )?;
+                    return Err(error);
+                }
+            };
         // Program DMA/IOMMU bus address (IOVA) for virtqueue rings.
         let queue_phys = virtqueue_dma.iova();
 
@@ -1062,6 +1077,7 @@ impl VirtioBlkDevice {
             transport,
             pci_id,
             iommu_attached,
+            dma_domain,
             virtqueue_dma: Mutex::new(Some(virtqueue_dma)),
             queue,
             geometry,
@@ -1216,8 +1232,12 @@ impl VirtioBlkDevice {
     /// Returns the `DmaBuffer` directly so ownership can be retained
     /// by the caller, avoiding `core::mem::forget` and ensuring the IOMMU mapping
     /// is automatically cleaned up when the device is dropped.
-    fn alloc_dma_memory(size: usize) -> Result<DmaBuffer, BlockError> {
-        alloc_dma_buffer(size).map_err(|_| BlockError::NoMem)
+    fn alloc_dma_memory(
+        dma_domain: DomainId,
+        size: usize,
+        direction: DmaDirection,
+    ) -> Result<DmaBuffer, BlockError> {
+        alloc_dma_buffer_for_domain(dma_domain, size, direction).map_err(|_| BlockError::NoMem)
     }
 
     /// Notify the device of new available descriptors.
@@ -1661,6 +1681,7 @@ impl VirtioBlkDevice {
         &self,
         size: usize,
         is_header: bool,
+        direction: DmaDirection,
     ) -> Result<DmaBuffer, mm::dma::DmaError> {
         const LARGE_POOL_BYTES: usize = 64 * 1024;
         if mm::dma::is_iommu_legacy() {
@@ -1694,12 +1715,12 @@ impl VirtioBlkDevice {
                 // Allocate the full 64 KiB pool size so coalesced multi-block
                 // journal/checkpoint writes up to 16 blocks (including 9-10
                 // block FileCreate/unlink precommits) hit the cached slot.
-                return alloc_dma_buffer(LARGE_POOL_BYTES);
+                return alloc_dma_buffer_for_domain(self.dma_domain, LARGE_POOL_BYTES, direction);
             }
         } else {
             self.legacy_dma_pool.lock().clear();
         }
-        alloc_dma_buffer(size)
+        alloc_dma_buffer_for_domain(self.dma_domain, size, direction)
     }
 
     /// Return a cleanly retired Legacy-mode 4 KiB or 64 KiB DMA buffer to the
@@ -1795,7 +1816,11 @@ impl VirtioBlkDevice {
         } else {
             header_size + 1
         };
-        let header_status_dma = match self.acquire_dma_buffer(header_status_dma_size, true) {
+        let header_status_dma = match self.acquire_dma_buffer(
+            header_status_dma_size,
+            true,
+            DmaDirection::Bidirectional,
+        ) {
             Ok(buf) => buf,
             Err(_) => {
                 self.req_buffers.lock()[buf_idx].in_use = false;
@@ -1823,8 +1848,14 @@ impl VirtioBlkDevice {
         let header_phys = header_status_dma.iova();
         let status_phys = header_status_dma.iova() + header_size as u64;
 
-        // DMA bounce buffer for data with on-demand IOMMU mapping
-        let data_dma = match self.acquire_dma_buffer(buf_len, false) {
+        // DMA bounce buffer for data with per-device IOMMU domain & direction
+        // (writes are read-only `ToDevice`, reads are `FromDevice`).
+        let data_dir = if is_write {
+            DmaDirection::ToDevice
+        } else {
+            DmaDirection::FromDevice
+        };
+        let data_dma = match self.acquire_dma_buffer(buf_len, false, data_dir) {
             Ok(dma) => dma,
             Err(_) => {
                 // header_status_dma is dropped automatically here, unmapping from IOMMU
@@ -2147,7 +2178,11 @@ impl VirtioBlkDevice {
             };
 
         for i in 0..2 {
-            let hdr = match self.acquire_dma_buffer(header_status_dma_size, true) {
+            let hdr = match self.acquire_dma_buffer(
+                header_status_dma_size,
+                true,
+                DmaDirection::Bidirectional,
+            ) {
                 Ok(b) => b,
                 Err(_) => {
                     release_pre_submit(buf_indices, descs, desc_allocated);
@@ -2155,7 +2190,8 @@ impl VirtioBlkDevice {
                 }
             };
             let data_buf = reqs[i].1;
-            let data = match self.acquire_dma_buffer(data_buf.len(), false) {
+            let data = match self.acquire_dma_buffer(data_buf.len(), false, DmaDirection::ToDevice)
+            {
                 Ok(b) => b,
                 Err(_) => {
                     drop(hdr);
@@ -2585,7 +2621,11 @@ impl BlockDevice for VirtioBlkDevice {
         } else {
             header_size + 1
         };
-        let header_status_dma = match self.acquire_dma_buffer(header_status_dma_size, true) {
+        let header_status_dma = match self.acquire_dma_buffer(
+            header_status_dma_size,
+            true,
+            DmaDirection::Bidirectional,
+        ) {
             Ok(buf) => buf,
             Err(_) => {
                 self.req_buffers.lock()[buf_idx].in_use = false;

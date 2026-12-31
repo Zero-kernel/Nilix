@@ -269,6 +269,16 @@ static NEXT_DOMAIN_ID: AtomicU32 = AtomicU32::new(1);
 static VM_DOMAINS: Lazy<Mutex<AdmittedMap<DomainId, u64>>> =
     Lazy::new(|| Mutex::new(AdmittedMap::new(HeapClass::Device)));
 
+/// Per-device / alias-group isolated host DMA domain registry (`iommu-5`).
+/// Maps each attached host PCI device key to its dedicated domain ID (`!= KERNEL_DOMAIN_ID`).
+static HOST_DEVICE_DOMAINS: Lazy<Mutex<AdmittedMap<DeviceKey, DomainId>>> =
+    Lazy::new(|| Mutex::new(AdmittedMap::new(HeapClass::Device)));
+
+/// Shared alias-group domains for endpoints behind a conventional PCI-to-PCI
+/// bridge or non-ACS switch that alias requester IDs (`iommu-5`).
+static HOST_ALIAS_GROUPS: Lazy<Mutex<AdmittedMap<u32, DomainId>>> =
+    Lazy::new(|| Mutex::new(AdmittedMap::new(HeapClass::Device)));
+
 /// Maximum bytes permitted for a single firmware RMRR mapping (256 MiB sanity
 /// cap so malformed firmware tables cannot exhaust page-table memory at boot).
 const MAX_RMRR_RANGE_BYTES: u64 = 256 * 1024 * 1024;
@@ -1303,14 +1313,186 @@ fn ensure_iommu_ready() -> IommuResult<()> {
 /// Callers should handle `NotAvailable` specially:
 /// - For security-critical systems: reject the device
 /// - For legacy/development systems: log a warning and proceed
-pub fn attach_device(device: PciDeviceId) -> IommuResult<()> {
+/// Resolve the PCIe requester-ID alias group key for `device`, if it sits
+/// behind a conventional PCI-to-PCI bridge or a non-ACS PCIe-to-PCI bridge
+/// that aliases requester IDs. Root-bus endpoints (`bus == 0`) always return
+/// `None` and receive their own dedicated domain.
+fn resolve_host_alias_group_key(device: &PciDeviceId) -> Option<u32> {
+    if device.bus == 0 || device.segment != 0 {
+        return None;
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let _pci_lock = PCI_CONFIG_LOCK.lock();
+        let read32 = |bus: u8, dev: u8, func: u8, off: u8| -> u32 {
+            let addr = (1u32 << 31)
+                | ((bus as u32) << 16)
+                | ((dev as u32) << 11)
+                | ((func as u32) << 8)
+                | ((off as u32) & 0xFC);
+            unsafe {
+                let mut a = x86_64::instructions::port::Port::<u32>::new(PCI_CONFIG_ADDRESS);
+                let mut d = x86_64::instructions::port::Port::<u32>::new(PCI_CONFIG_DATA);
+                a.write(addr);
+                d.read()
+            }
+        };
+        for b in 0..device.bus {
+            for d in 0u8..32 {
+                let hdr0 = ((read32(b, d, 0, 0x0C) >> 16) & 0xFF) as u8;
+                let max_f = if (hdr0 & 0x80) != 0 { 8 } else { 1 };
+                for f in 0u8..max_f {
+                    let vid = (read32(b, d, f, 0x00) & 0xFFFF) as u16;
+                    if vid == PCI_VENDOR_INVALID {
+                        if f == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    let hdr = ((read32(b, d, f, 0x0C) >> 16) & 0x7F) as u8;
+                    let class_rev = read32(b, d, f, 0x08);
+                    let class_code = ((class_rev >> 24) & 0xFF) as u8;
+                    let subclass = ((class_rev >> 16) & 0xFF) as u8;
+                    if hdr != 0x01 || class_code != 0x06 || subclass != 0x04 {
+                        continue;
+                    }
+                    let buses = read32(b, d, f, 0x18);
+                    let sec_bus = ((buses >> 8) & 0xFF) as u8;
+                    let sub_bus = ((buses >> 16) & 0xFF) as u8;
+                    if device.bus < sec_bus || device.bus > sub_bus {
+                        continue;
+                    }
+                    let status = ((read32(b, d, f, 0x04) >> 16) & 0xFFFF) as u16;
+                    let mut pcie_root_port = false;
+                    if (status & (1 << 4)) != 0 {
+                        let mut ptr = (read32(b, d, f, 0x34) & 0xFC) as u8;
+                        for _ in 0..48 {
+                            if ptr < 0x40 {
+                                break;
+                            }
+                            let cap = read32(b, d, f, ptr);
+                            if (cap & 0xFF) as u8 == 0x10 {
+                                let port_type = ((cap >> 20) & 0x0F) as u8;
+                                // PCIe Root Port (4) preserves distinct endpoint requester IDs;
+                                // conventional / PCIe-to-PCI bridges & non-ACS switches share a group.
+                                pcie_root_port = port_type == 4;
+                                break;
+                            }
+                            ptr = ((cap >> 8) & 0xFC) as u8;
+                        }
+                    }
+                    if !pcie_root_port {
+                        let key = ((device.segment as u32) << 16)
+                            | ((b as u32) << 8)
+                            | ((d as u32) << 3)
+                            | (f as u32);
+                        return Some(key);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Return the isolated IOMMU DMA domain ID currently assigned to `device`, if any.
+pub fn device_domain_id(device: PciDeviceId) -> Option<DomainId> {
+    HOST_DEVICE_DOMAINS
+        .lock()
+        .get(&device_key(&device))
+        .copied()
+}
+
+/// Attach a host PCI device to a dedicated per-device (or non-ACS bridge
+/// alias-group) isolated IOMMU DMA domain (`iommu-5`) and return its `DomainId`.
+///
+/// # Locking
+/// Do NOT hold `PCI_CONFIG_LOCK` across this call (secondary-bus alias group
+/// discovery may inspect bridge config headers under `PCI_CONFIG_LOCK`).
+pub fn attach_device_isolated(device: PciDeviceId) -> IommuResult<DomainId> {
     ensure_iommu_ready()?;
+    if is_rmrr_reserved_device(&device) {
+        return Err(IommuError::PermissionDenied);
+    }
 
-    // Removed silent Ok(()) bypass when IOMMU_UNIT_COUNT == 0.
-    // ensure_iommu_ready() now returns NotAvailable in that case, so we only
-    // reach here if IOMMU is actually enabled and ready.
+    let key = device_key(&device);
+    if HOST_DEVICE_DOMAINS.lock().contains_key(&key) {
+        return Err(IommuError::DeviceAlreadyAttached);
+    }
 
-    attach_device_to_domain(device, KERNEL_DOMAIN_ID)
+    let unit = resolve_unit(&device)?;
+    let alias_key = resolve_host_alias_group_key(&device);
+    let existing_alias_domain = alias_key.and_then(|ak| HOST_ALIAS_GROUPS.lock().get(&ak).copied());
+
+    let (domain_id, domain, created_new) = if let Some(did) = existing_alias_domain {
+        let dom = DOMAINS
+            .read()
+            .iter()
+            .find(|d| d.id() == did)
+            .cloned()
+            .ok_or(IommuError::DomainNotFound)?;
+        (did, dom, false)
+    } else {
+        let mut domains = DOMAINS.write();
+        if domains.len() >= MAX_DOMAINS {
+            return Err(IommuError::TooManyDomains);
+        }
+        domains
+            .try_reserve(1)
+            .map_err(|_| IommuError::PageTableAllocFailed)?;
+        let id = NEXT_DOMAIN_ID.fetch_add(1, Ordering::SeqCst) as DomainId;
+        if id == KERNEL_DOMAIN_ID || domains.iter().any(|d| d.id() == id) {
+            return Err(IommuError::TooManyDomains);
+        }
+        let agaw = COMMON_DOMAIN_AGAW.load(Ordering::Acquire);
+        let dom = Domain::new_paged_with_agaw(id, agaw)?.try_into_arc()?;
+        dom.ensure_page_table_root()?;
+        domains
+            .push_reserved(Arc::clone(&dom))
+            .map_err(|_| IommuError::HardwareInitFailed)?;
+        (id, dom, true)
+    };
+
+    if let Err(err) = unit.attach_device(&device, &domain) {
+        if created_new {
+            DOMAINS.write().retain(|d| d.id() != domain_id);
+        }
+        return Err(err);
+    }
+
+    {
+        let mut map = HOST_DEVICE_DOMAINS.lock();
+        if map.try_insert(key, domain_id).is_err() {
+            drop(map);
+            let _ = unit.detach_device(&device, domain_id);
+            if created_new {
+                DOMAINS.write().retain(|d| d.id() != domain_id);
+            }
+            return Err(IommuError::PageTableAllocFailed);
+        }
+    }
+    if created_new {
+        if let Some(ak) = alias_key {
+            let _ = HOST_ALIAS_GROUPS.lock().try_insert(ak, domain_id);
+        }
+    }
+
+    kprintln!(
+        "[IOMMU] Attached device {:02x}:{:02x}.{} to isolated domain {}",
+        device.bus,
+        device.device,
+        device.function,
+        domain_id
+    );
+    Ok(domain_id)
+}
+
+/// Attach a PCI device to an isolated per-device IOMMU domain (`iommu-5`).
+///
+/// Prefer [`attach_device_isolated`] so callers receive the assigned `DomainId`
+/// for `mm::dma::alloc_dma_buffer_for_domain`.
+pub fn attach_device(device: PciDeviceId) -> IommuResult<()> {
+    attach_device_isolated(device).map(|_| ())
 }
 
 /// Attach a PCI device to a specific domain.
@@ -1388,10 +1570,33 @@ pub fn attach_device_to_domain(device: PciDeviceId, domain_id: DomainId) -> Iomm
 pub fn detach_device(device: PciDeviceId) -> IommuResult<()> {
     ensure_iommu_ready()?;
 
-    // Removed dead code - ensure_iommu_ready() already returns
-    // Err(NotAvailable) when IOMMU_UNIT_COUNT == 0
+    let key = device_key(&device);
+    let assigned_domain = HOST_DEVICE_DOMAINS.lock().get(&key).copied();
+    let domain_id = assigned_domain.unwrap_or(KERNEL_DOMAIN_ID);
 
-    detach_device_from_domain(device, KERNEL_DOMAIN_ID)
+    detach_device_from_domain(device, domain_id)?;
+
+    if assigned_domain.is_some() {
+        let mut map = HOST_DEVICE_DOMAINS.lock();
+        map.remove(&key);
+        let still_referenced = map.values().any(|&did| did == domain_id);
+        drop(map);
+        if !still_referenced && domain_id != KERNEL_DOMAIN_ID {
+            let mut alias_groups = HOST_ALIAS_GROUPS.lock();
+            alias_groups.retain(|_, did| *did != domain_id);
+            drop(alias_groups);
+            let mut domains = DOMAINS.write();
+            if domains
+                .iter()
+                .find(|d| d.id() == domain_id)
+                .is_some_and(|d| d.mapping_count() == 0)
+            {
+                domains.retain(|d| d.id() != domain_id);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// True iff `device` is covered by an active VT-d unit with DMA translation

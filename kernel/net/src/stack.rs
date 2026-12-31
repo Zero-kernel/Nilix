@@ -93,7 +93,7 @@ use crate::udp::{
 use crate::WirePacket;
 use crate::{DEFAULT_MTU, ETH_HEADER_SIZE};
 use cap::NamespaceId;
-use mm::dma::{alloc_dma_buffer, DMA_PAGE_SIZE};
+use mm::dma::{alloc_dma_buffer_for_domain, DmaDirection, DomainId, DMA_PAGE_SIZE};
 
 // ============================================================================
 // Statistics
@@ -1416,7 +1416,9 @@ fn xdp_transmit_eth_frame_pinned_gen(
                 return Err(TxError::FirewallDenied);
             }
         }
-        let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+        let dma =
+            alloc_dma_buffer_for_domain(dev.dma_domain_id(), DMA_PAGE_SIZE, DmaDirection::ToDevice)
+                .map_err(|_| TxError::NoBuffers)?;
         let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
         let data = buf
             .push_tail(tx_frame.len())
@@ -6149,6 +6151,10 @@ mod tx_auth {
             self.dev.lock().capabilities()
         }
 
+        pub(super) fn dma_domain_id(&self) -> mm::dma::DomainId {
+            self.dev.lock().dma_domain_id()
+        }
+
         /// Return `(device_index, ownership_gen)` for pinning deferred frames
         /// across ARP resolution.
         #[inline]
@@ -6201,12 +6207,13 @@ mod tx_auth {
             {
                 return Err((TxError::FirewallDenied, buf));
             }
+            let dma_domain = device.dma_domain_id();
             if !super::flush_rx_boundary_under_device_lock(
                 &mut **device,
                 self.device_index as usize,
                 self.owner_ns_id,
                 self.ownership_gen,
-                super::rx_ingress_pool_if_ready(),
+                super::rx_ingress_pool_if_ready_for_device(self.device_index as usize, dma_domain),
             ) {
                 return Err((TxError::LinkDown, buf));
             }
@@ -6832,7 +6839,12 @@ fn dispatch_ipv4_out_virtual(
                 // Forwarded packets already passed firewall + NF_INET_FORWARD +
                 // NF_INET_POST_ROUTING in `route_forwarded_ipv4_step`; transmit
                 // directly on `eth0` using the pinned token acquired above.
-                let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoMemory)?;
+                let dma = alloc_dma_buffer_for_domain(
+                    dev.dma_domain_id(),
+                    DMA_PAGE_SIZE,
+                    DmaDirection::ToDevice,
+                )
+                .map_err(|_| TxError::NoMemory)?;
                 let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoMemory)?;
                 let data = buf.push_tail(frame.len()).ok_or(TxError::InvalidBuffer)?;
                 data.copy_from_slice(frame.as_slice());
@@ -7198,7 +7210,9 @@ fn forward_ipv4_out_eth0(net_ns_id: u64, ip_pkt: &[u8]) -> Result<(), TxError> {
         crate::packet_sock::PACKET_OUTGOING,
         &frame,
     );
-    let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+    let dma =
+        alloc_dma_buffer_for_domain(dev.dma_domain_id(), DMA_PAGE_SIZE, DmaDirection::ToDevice)
+            .map_err(|_| TxError::NoBuffers)?;
     let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
     let data = buf.push_tail(frame.len()).ok_or(TxError::InvalidBuffer)?;
     data.copy_from_slice(&frame);
@@ -11310,7 +11324,12 @@ fn transmit_eth0_with_offload_on_accept(
             );
         },
         |seg_bytes, offload| {
-            let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+            let dma = alloc_dma_buffer_for_domain(
+                dev.dma_domain_id(),
+                DMA_PAGE_SIZE,
+                DmaDirection::ToDevice,
+            )
+            .map_err(|_| TxError::NoBuffers)?;
             let mut seg_buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
             let dst = seg_buf
                 .push_tail(seg_bytes.len())
@@ -12016,9 +12035,12 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned_inner(
     )
     .map_err(|_| TxError::NoMemory)?;
 
-    // Allocate NetBuf via DMA buffer (IOMMU-mapped); size explicitly for coalesced GSO frames
-    // because `NetBuf::with_defaults` caps `push_tail` at 1,564 bytes.
-    let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+    // Allocate NetBuf via DMA buffer mapped read-only in this NIC's isolated domain;
+    // size explicitly for coalesced GSO frames because `NetBuf::with_defaults` caps
+    // `push_tail` at 1,564 bytes.
+    let dev_dma_domain = dev.dma_domain_id();
+    let dma = alloc_dma_buffer_for_domain(dev_dma_domain, DMA_PAGE_SIZE, DmaDirection::ToDevice)
+        .map_err(|_| TxError::NoBuffers)?;
     let mut buf = if gso_mss.is_some() && frame.len() > DEFAULT_MTU + ETH_HEADER_SIZE {
         NetBuf::new(dma, frame.len(), crate::DEFAULT_HEADROOM, 0).ok_or(TxError::InvalidBuffer)?
     } else {
@@ -12067,7 +12089,12 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned_inner(
                 gso_mss,
                 ct_now_ms,
                 || {
-                    let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+                    let dma = alloc_dma_buffer_for_domain(
+                        dev_dma_domain,
+                        DMA_PAGE_SIZE,
+                        DmaDirection::ToDevice,
+                    )
+                    .map_err(|_| TxError::NoBuffers)?;
                     NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)
                 },
                 |seg_buf, on_accept| dev.transmit_ref_on_accept(seg_buf, on_accept),
@@ -12372,10 +12399,12 @@ pub fn transmit_prepared_reply(
             ));
         }
     }
+    let dma_domain = dev.dma_domain_id();
     transmit_prepared_reply_with_queue_on_accept(
         reply,
         now_ms,
         net_ns_id,
+        dma_domain,
         stats,
         move |buf, on_accept| dev.transmit_ref_on_accept(buf, on_accept),
     )
@@ -12812,6 +12841,7 @@ where
         reply,
         now_ms,
         net_ns_id,
+        0,
         stats,
         move |buf, on_accept| {
             let res = queue(buf);
@@ -12827,13 +12857,14 @@ fn transmit_prepared_reply_with_queue_on_accept<F>(
     reply: PreparedReply,
     now_ms: u64,
     net_ns_id: u64,
+    dma_domain: DomainId,
     stats: &NetStats,
     queue: F,
 ) -> Result<(), PreparedReplyTxError>
 where
     F: FnOnce(NetBuf, &mut dyn FnMut()) -> Result<(), (TxError, NetBuf)>,
 {
-    let dma = match alloc_dma_buffer(DMA_PAGE_SIZE) {
+    let dma = match alloc_dma_buffer_for_domain(dma_domain, DMA_PAGE_SIZE, DmaDirection::ToDevice) {
         Ok(dma) => dma,
         Err(_) => {
             return Err(PreparedReplyTxError::Retryable(TxError::NoBuffers, reply));
@@ -15899,7 +15930,12 @@ fn transmit_ipv6_eth_frame_step_gen(
                     && caps.tx_checksum
                     && raw.len() <= DMA_PAGE_SIZE - crate::DEFAULT_HEADROOM
                 {
-                    let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+                    let dma = alloc_dma_buffer_for_domain(
+                        dev.dma_domain_id(),
+                        DMA_PAGE_SIZE,
+                        DmaDirection::ToDevice,
+                    )
+                    .map_err(|_| TxError::NoBuffers)?;
                     let mut buf = NetBuf::new(dma, raw.len(), crate::DEFAULT_HEADROOM, 0)
                         .ok_or(TxError::InvalidBuffer)?;
                     let data = buf.push_tail(raw.len()).ok_or(TxError::InvalidBuffer)?;
@@ -15944,7 +15980,11 @@ fn transmit_ipv6_eth_frame_step_gen(
                         crate::packet_sock::PACKET_OUTGOING,
                         seg_frame,
                     );
-                    let dma = match alloc_dma_buffer(DMA_PAGE_SIZE) {
+                    let dma = match alloc_dma_buffer_for_domain(
+                        dev.dma_domain_id(),
+                        DMA_PAGE_SIZE,
+                        DmaDirection::ToDevice,
+                    ) {
                         Ok(d) => d,
                         Err(_) => {
                             tx_err = Some(TxError::NoBuffers);
@@ -15978,7 +16018,9 @@ fn transmit_ipv6_eth_frame_step_gen(
         if l3_payload.len() > eth0_mtu {
             return Err(TxError::InvalidBuffer);
         }
-        let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+        let dma =
+            alloc_dma_buffer_for_domain(dev.dma_domain_id(), DMA_PAGE_SIZE, DmaDirection::ToDevice)
+                .map_err(|_| TxError::NoBuffers)?;
         let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
         let data = buf.push_tail(raw.len()).ok_or(TxError::InvalidBuffer)?;
         data.copy_from_slice(raw);
@@ -17564,7 +17606,12 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                 return Err(TxError::MessageTooLarge);
             }
             let dev = resolve_authorized_tx_device(ns_id)?;
-            let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+            let dma = alloc_dma_buffer_for_domain(
+                dev.dma_domain_id(),
+                DMA_PAGE_SIZE,
+                DmaDirection::ToDevice,
+            )
+            .map_err(|_| TxError::NoBuffers)?;
             let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
             let data = buf.push_tail(tagged_len).ok_or(TxError::InvalidBuffer)?;
             data.copy_from_slice(tagged.as_slice());
@@ -18383,10 +18430,25 @@ impl Drop for RxIngressQuiesceGuard {
     }
 }
 
-/// The shared production RX buffer pool (bound: [`RX_BUF_POOL_SIZE`]).
-/// Installed FULL-OR-NEVER by [`ensure_rx_ingress_pool`]; absent until the
-/// first successful construction.
-static RX_INGRESS_POOL: Once<BufPool> = Once::new();
+/// Per-NIC production RX buffer pools (`iommu-5`).
+///
+/// Legacy / synthetic devices (`dma_domain == 0`) share slot `0` (preserving the
+/// exact single-pool footprint and `RX_BUF_POOL_SIZE` accounting), while each
+/// IOMMU-isolated physical NIC (`dma_domain != 0`) installs its own pool mapped
+/// strictly into its isolated DMA domain with `DmaDirection::FromDevice`.
+static RX_INGRESS_POOLS: [Once<BufPool>; crate::MAX_NET_DEVICES] =
+    [const { Once::new() }; crate::MAX_NET_DEVICES];
+
+#[inline]
+fn rx_pool_slot(device_idx: usize, dma_domain: DomainId) -> Option<usize> {
+    if dma_domain == 0 {
+        Some(0)
+    } else if device_idx < crate::MAX_NET_DEVICES {
+        Some(device_idx)
+    } else {
+        None
+    }
+}
 
 /// One coherent snapshot of the shared RX pool (test/diagnostic
 /// observability). `dma_bytes` reports ACTUAL mapped bytes — which the
@@ -18400,59 +18462,63 @@ pub struct RxPoolStats {
     pub pool_empty_allocs: u64,
 }
 
-/// Snapshot the shared RX pool, or `None` while no pool is installed
+/// Snapshot the installed RX ingress pool(s), or `None` while no pool is installed
 /// (construction not yet attempted, or every attempt so far fell short and
 /// rolled back — `pool_init_failures` counts those).
 pub fn rx_ingress_pool_stats() -> Option<RxPoolStats> {
-    let pool = RX_INGRESS_POOL.get()?;
-    // ONE `available` read keeps the (available, in_use) pair coherent
-    // (`BufPool::in_use` would re-take the lock and could tear the pair).
-    let available = pool.available();
+    let mut found = false;
+    let mut total = 0usize;
+    let mut available = 0usize;
+    let mut pool_empty_allocs = 0u64;
+    for slot in &RX_INGRESS_POOLS {
+        if let Some(pool) = slot.get() {
+            found = true;
+            let avail = pool.available();
+            total += pool.total();
+            available += avail;
+            pool_empty_allocs += pool.pool_empty_allocs();
+        }
+    }
+    if !found {
+        return None;
+    }
     Some(RxPoolStats {
-        total: pool.total(),
+        total,
         available,
-        in_use: pool.total() - available,
-        dma_bytes: pool.total() * DMA_PAGE_SIZE,
-        pool_empty_allocs: pool.pool_empty_allocs(),
+        in_use: total.saturating_sub(available),
+        dma_bytes: total * DMA_PAGE_SIZE,
+        pool_empty_allocs,
     })
 }
 
-/// Get-or-construct the shared RX pool, FULL-OR-RETRY (Codex round-22 R1):
-/// a construction attempt that cannot allocate every buffer is dropped whole
-/// (its pages free immediately), counted in `pool_init_failures`, and the
-/// next poll retries — the 10 ms background throttle is the natural bounded
-/// backoff, so no extra retry state exists. Only an exact-size pool is ever
-/// installed: sizing, tests, and the starvation bound all reason about ONE
-/// capacity, and an empty or partial pool is unrepresentable.
-///
-/// Caller MUST hold `RX_INGRESS_ACTIVE` — the non-reentrant drain guard
-/// doubles as the construction lock, so concurrent double-construction
-/// (and a racing double `call_once`) is structurally impossible.
-/// Serializes first-time construction of [`RX_INGRESS_POOL`] so concurrent
-/// multi-CPU polls cannot double-allocate 256 DMA pages on cold start.
+/// Serializes first-time construction of [`RX_INGRESS_POOLS`] slots so concurrent
+/// multi-CPU polls cannot double-allocate DMA pages on cold start.
 static RX_INGRESS_POOL_INIT: Mutex<()> = Mutex::new(());
 
-fn ensure_rx_ingress_pool() -> Option<&'static BufPool> {
-    if let Some(pool) = RX_INGRESS_POOL.get() {
+fn ensure_rx_ingress_pool_for_device(
+    device_idx: usize,
+    dma_domain: DomainId,
+) -> Option<&'static BufPool> {
+    let slot_idx = rx_pool_slot(device_idx, dma_domain)?;
+    let slot = &RX_INGRESS_POOLS[slot_idx];
+    if let Some(pool) = slot.get() {
         return Some(pool);
     }
     let _init_guard = RX_INGRESS_POOL_INIT.lock();
-    if let Some(pool) = RX_INGRESS_POOL.get() {
+    if let Some(pool) = slot.get() {
         return Some(pool);
     }
-    // `with_layout` directly, NOT `BufPool::new`: metadata allocation is
-    // fallible and `new()` would panic the drain site on heap pressure
-    // (round-23 finding 2). None (metadata OOM) and a DMA-page shortfall are
-    // the same outcome here: count, drop the candidate, retry next poll.
-    let candidate = BufPool::with_layout(
+    let candidate = BufPool::with_layout_for_domain(
         RX_BUF_POOL_SIZE,
         crate::DEFAULT_MTU,
         crate::DEFAULT_HEADROOM,
         crate::DEFAULT_TAILROOM,
+        dma_domain,
+        DmaDirection::FromDevice,
     );
     match candidate {
         Some(candidate) if candidate.total() == RX_BUF_POOL_SIZE => {
-            Some(RX_INGRESS_POOL.call_once(|| candidate))
+            Some(slot.call_once(|| candidate))
         }
         _ => {
             RX_INGRESS_STATS
@@ -18541,6 +18607,10 @@ mod rx_auth {
         /// snapshots.
         pub(super) fn mac_address(&self) -> [u8; 6] {
             self.dev.lock().mac_address()
+        }
+
+        pub(super) fn dma_domain_id(&self) -> mm::dma::DomainId {
+            self.dev.lock().dma_domain_id()
         }
 
         pub(super) fn flush_rx_boundary_if_needed(
@@ -18800,10 +18870,14 @@ impl RxIngressScratch {
 static LAST_RX_OWNER_GEN: [AtomicU64; crate::MAX_NET_DEVICES] =
     [const { AtomicU64::new(1) }; crate::MAX_NET_DEVICES];
 
-/// Return the shared RX ingress `BufPool` if already initialized (never allocates).
+/// Return the RX ingress `BufPool` for `(device_idx, dma_domain)` if already initialized (never allocates).
 #[inline]
-pub(crate) fn rx_ingress_pool_if_ready() -> Option<&'static BufPool> {
-    RX_INGRESS_POOL.get()
+pub(crate) fn rx_ingress_pool_if_ready_for_device(
+    device_idx: usize,
+    dma_domain: DomainId,
+) -> Option<&'static BufPool> {
+    let slot_idx = rx_pool_slot(device_idx, dma_domain)?;
+    RX_INGRESS_POOLS[slot_idx].get()
 }
 
 /// Restock a single device's RX ring up to the fair per-device cap while the
@@ -18915,10 +18989,9 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
     // packet PROCESSING, not pool setup. This fixes netns_rx_pool_lifecycle
     // which filters to synthetic devices and expects pool installation even
     // when eth0 MAC autodetect hasn't run yet.
-    let pool = ensure_rx_ingress_pool();
-
     let (devices, device_count) = rx_auth::resolve_rx_devices(filter);
     if device_count == 0 {
+        let _ = ensure_rx_ingress_pool_for_device(0, 0);
         let root_ready = tx_net_config(0).is_ok_and(|cfg| cfg.our_mac.0 != [0u8; 6]);
         if !root_ready {
             RX_INGRESS_STATS
@@ -18939,6 +19012,7 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
             continue;
         };
         let dev_idx = dev.registry_index();
+        let pool = ensure_rx_ingress_pool_for_device(dev_idx, dev.dma_domain_id());
         let Ok(dev_idx_u32) = u32::try_from(dev_idx) else {
             RX_INGRESS_STATS
                 .owner_unavailable_skips

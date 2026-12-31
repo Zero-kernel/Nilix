@@ -2392,7 +2392,9 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
 
     // Then, try PCI transport (virtio-pci modern)
     klog_always!("[BLOCK-PROBE] pci scan begin");
-    if let Some((pci_id, pci_addrs, name, iommu_attached)) = pci::probe_virtio_blk(iommu_required) {
+    if let Some((pci_id, pci_addrs, name, iommu_attached, dma_domain)) =
+        pci::probe_virtio_blk(iommu_required)
+    {
         klog_always!("[BLOCK-PROBE] pci capabilities ready; map begin");
         let mapping = match unsafe { map_block_pci_mmio(&pci_addrs) } {
             Ok(mapping) => mapping,
@@ -2419,7 +2421,14 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
         klog_always!("[BLOCK-PROBE] pci windows mapped; device init begin");
 
         match unsafe {
-            virtio::VirtioBlkDevice::probe_pci(pci_id, iommu_attached, pci_addrs, virt_offset, name)
+            virtio::VirtioBlkDevice::probe_pci(
+                pci_id,
+                iommu_attached,
+                dma_domain,
+                pci_addrs,
+                virt_offset,
+                name,
+            )
         } {
             Ok(device) => {
                 let capacity = device.capacity_sectors();

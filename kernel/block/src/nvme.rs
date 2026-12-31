@@ -13,7 +13,7 @@ use core::mem::size_of;
 use core::ptr::{self, read_volatile, write_volatile};
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use iommu::IommuError;
-use mm::dma::{alloc_dma_buffer, DmaBuffer};
+use mm::dma::{alloc_dma_buffer_for_domain, DmaBuffer, DmaDirection, DomainId};
 use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::Mutex;
 
@@ -417,7 +417,7 @@ struct NvmeQueuePair {
 }
 
 impl NvmeQueuePair {
-    fn try_new(qid: u16, depth: u16) -> Result<Self, BlockError> {
+    fn try_new(qid: u16, depth: u16, dma_domain: DomainId) -> Result<Self, BlockError> {
         let sq_bytes = (depth as usize)
             .checked_mul(size_of::<NvmeSubmissionEntry>())
             .ok_or(BlockError::Invalid)?;
@@ -427,8 +427,14 @@ impl NvmeQueuePair {
         if depth < 2 || sq_bytes > NVME_PAGE_SIZE || cq_bytes > NVME_PAGE_SIZE {
             return Err(BlockError::Invalid);
         }
-        let sq_dma = alloc_dma_buffer(NVME_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
-        let cq_dma = alloc_dma_buffer(NVME_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
+        // SQ: host writes commands, controller only reads -> ToDevice (RO in IOMMU).
+        // CQ: controller writes completion entries -> FromDevice.
+        let sq_dma =
+            alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::ToDevice)
+                .map_err(|_| BlockError::NoMem)?;
+        let cq_dma =
+            alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::FromDevice)
+                .map_err(|_| BlockError::NoMem)?;
         Ok(Self {
             qid,
             depth,
@@ -1340,12 +1346,12 @@ fn init_nvme_controller(
         return Err(BlockError::PermissionDenied);
     }
 
-    // 2. Unconditionally attach to IOMMU; continue ONLY on `Ok(())` or
-    // (`Err(NotAvailable)` when `!iommu_required`), failing closed on all
-    // IOMMU failures (including `NotInitialized` when DMAR init failed).
-    let iommu_attached = match iommu::attach_device(bdf.to_iommu_id()) {
-        Ok(()) => true,
-        Err(IommuError::NotAvailable) if !iommu_required => false,
+    // 2. Unconditionally attach to an isolated per-device IOMMU domain; continue
+    // ONLY on `Ok(domain_id)` or (`Err(NotAvailable)` when `!iommu_required`),
+    // failing closed on all IOMMU failures (including `NotInitialized` when DMAR init failed).
+    let (iommu_attached, dma_domain) = match iommu::attach_device_isolated(bdf.to_iommu_id()) {
+        Ok(domain_id) => (true, domain_id),
+        Err(IommuError::NotAvailable) if !iommu_required => (false, 0),
         Err(err) => {
             klog!(
                 Error,
@@ -1426,13 +1432,25 @@ fn init_nvme_controller(
     // 5. Reset controller (`CC.EN = 0`, wait `CSTS.RDY == 0`).
     NvmeNamespaceDevice::disable_controller(bar0_virt)?;
 
-    // 6. Allocate Admin + I/O queue pairs and DMA staging buffers.
-    guard.admin_q = Some(NvmeQueuePair::try_new(0, qdepth as u16)?);
-    guard.io_q = Some(NvmeQueuePair::try_new(1, qdepth as u16)?);
-    guard.prp_list_dma = Some(alloc_dma_buffer(NVME_PAGE_SIZE).map_err(|_| BlockError::NoMem)?);
-    guard.io_bounce_dma =
-        Some(alloc_dma_buffer(NVME_IO_BOUNCE_BYTES).map_err(|_| BlockError::NoMem)?);
-    guard.identify_dma = Some(alloc_dma_buffer(NVME_PAGE_SIZE).map_err(|_| BlockError::NoMem)?);
+    // 6. Allocate Admin + I/O queue pairs and DMA staging buffers in this device's domain.
+    guard.admin_q = Some(NvmeQueuePair::try_new(0, qdepth as u16, dma_domain)?);
+    guard.io_q = Some(NvmeQueuePair::try_new(1, qdepth as u16, dma_domain)?);
+    guard.prp_list_dma = Some(
+        alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::ToDevice)
+            .map_err(|_| BlockError::NoMem)?,
+    );
+    guard.io_bounce_dma = Some(
+        alloc_dma_buffer_for_domain(
+            dma_domain,
+            NVME_IO_BOUNCE_BYTES,
+            DmaDirection::Bidirectional,
+        )
+        .map_err(|_| BlockError::NoMem)?,
+    );
+    guard.identify_dma = Some(
+        alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::FromDevice)
+            .map_err(|_| BlockError::NoMem)?,
+    );
 
     // 7. Program Admin Queue attributes & base addresses, then enable Bus Master
     // and controller (`CC.EN = 1`) only after `CSTS.RDY == 0` and fresh ASQ/ACQ

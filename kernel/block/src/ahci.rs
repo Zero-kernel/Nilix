@@ -16,7 +16,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use iommu::IommuError;
-use mm::dma::{alloc_dma_buffer, DmaBuffer};
+use mm::dma::{alloc_dma_buffer_for_domain, DmaBuffer, DmaDirection, DomainId};
 
 use crate::pcie::{self, PciBdf};
 use crate::{
@@ -1901,11 +1901,27 @@ impl Drop for PendingPorts {
     }
 }
 
-fn alloc_port_dma_state(supports_64bit: bool) -> Result<AhciPortState, BlockError> {
-    let clb_dma = alloc_dma_buffer(AHCI_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
-    let fb_dma = alloc_dma_buffer(AHCI_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
-    let ctba_dma = alloc_dma_buffer(AHCI_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
-    let io_bounce_dma = alloc_dma_buffer(AHCI_IO_BOUNCE_BYTES).map_err(|_| BlockError::NoMem)?;
+fn alloc_port_dma_state(
+    supports_64bit: bool,
+    dma_domain: DomainId,
+) -> Result<AhciPortState, BlockError> {
+    // CLB: device reads command headers and writes `prdbc` -> Bidirectional.
+    // FB: device writes received FIS structures -> FromDevice.
+    // CTBA: device only reads command FIS + PRDT -> ToDevice (read-only in IOMMU).
+    // Bounce: shared staging buffer for sector reads/writes -> Bidirectional.
+    let clb_dma =
+        alloc_dma_buffer_for_domain(dma_domain, AHCI_PAGE_SIZE, DmaDirection::Bidirectional)
+            .map_err(|_| BlockError::NoMem)?;
+    let fb_dma = alloc_dma_buffer_for_domain(dma_domain, AHCI_PAGE_SIZE, DmaDirection::FromDevice)
+        .map_err(|_| BlockError::NoMem)?;
+    let ctba_dma = alloc_dma_buffer_for_domain(dma_domain, AHCI_PAGE_SIZE, DmaDirection::ToDevice)
+        .map_err(|_| BlockError::NoMem)?;
+    let io_bounce_dma = alloc_dma_buffer_for_domain(
+        dma_domain,
+        AHCI_IO_BOUNCE_BYTES,
+        DmaDirection::Bidirectional,
+    )
+    .map_err(|_| BlockError::NoMem)?;
 
     for dma in [&clb_dma, &fb_dma, &ctba_dma, &io_bounce_dma] {
         let base = dma.iova();
@@ -2225,10 +2241,10 @@ fn init_ahci_controller(
         return Err(BlockError::PermissionDenied);
     }
 
-    // 2. Fail-closed IOMMU attachment.
-    let iommu_attached = match iommu::attach_device(bdf.to_iommu_id()) {
-        Ok(()) => true,
-        Err(IommuError::NotAvailable) if !iommu_required => false,
+    // 2. Fail-closed per-device isolated IOMMU attachment.
+    let (iommu_attached, dma_domain) = match iommu::attach_device_isolated(bdf.to_iommu_id()) {
+        Ok(domain_id) => (true, domain_id),
+        Err(IommuError::NotAvailable) if !iommu_required => (false, 0),
         Err(err) => {
             klog!(
                 Error,
@@ -2398,7 +2414,7 @@ fn init_ahci_controller(
     // 6 & 7. Allocate DMA rings and program `PxCLB`/`PxFB` for every candidate
     // port while `BME == 0` and all ports are stopped.
     for (slot_idx, &(port, kind)) in candidates[..cand_count].iter().enumerate() {
-        let state = match alloc_port_dma_state(supports_64bit) {
+        let state = match alloc_port_dma_state(supports_64bit, dma_domain) {
             Ok(s) => s,
             Err(_) => continue,
         };

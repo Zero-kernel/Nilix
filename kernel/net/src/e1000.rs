@@ -10,7 +10,7 @@ use alloc::string::String;
 use core::ptr::{addr_of, read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
-use mm::dma::{alloc_dma_buffer, DmaBuffer};
+use mm::dma::{alloc_dma_buffer_for_domain, DmaBuffer, DmaDirection, DomainId};
 
 use crate::buffer::{BufPool, NetBuf};
 use crate::device::{
@@ -283,6 +283,7 @@ pub fn decode_e1000_status(status: u32) -> LinkStatus {
 pub struct E1000Device {
     name: String,
     device_id: u16,
+    dma_domain: DomainId,
     mmio_virt: u64,
     mmio_len: usize,
     mac: MacAddress,
@@ -477,13 +478,18 @@ impl E1000Device {
         mmio_virt: u64,
         mmio_len: usize,
         device_id: u16,
+        dma_domain: DomainId,
         name: &str,
     ) -> Result<Self, NetError> {
         if mmio_virt == 0 || mmio_len < E1000_MIN_MMIO_LEN {
             return Err(NetError::InvalidConfig);
         }
-        let tx_ring_dma = alloc_dma_buffer(4096).map_err(|_| NetError::NoMemory)?;
-        let rx_ring_dma = alloc_dma_buffer(4096).map_err(|_| NetError::NoMemory)?;
+        let tx_ring_dma =
+            alloc_dma_buffer_for_domain(dma_domain, 4096, DmaDirection::Bidirectional)
+                .map_err(|_| NetError::NoMemory)?;
+        let rx_ring_dma =
+            alloc_dma_buffer_for_domain(dma_domain, 4096, DmaDirection::Bidirectional)
+                .map_err(|_| NetError::NoMemory)?;
         // Zero both descriptor rings cleanly.
         core::ptr::write_bytes(tx_ring_dma.virt_ptr(), 0, 4096);
         core::ptr::write_bytes(rx_ring_dma.virt_ptr(), 0, 4096);
@@ -508,6 +514,7 @@ impl E1000Device {
         let mut dev = Self {
             name: dev_name,
             device_id,
+            dma_domain,
             mmio_virt,
             mmio_len,
             mac: [0u8; 6],
@@ -705,6 +712,10 @@ impl NetDevice for E1000Device {
         fence(Ordering::SeqCst);
         self.activated = true;
         Ok(())
+    }
+
+    fn dma_domain_id(&self) -> DomainId {
+        self.dma_domain
     }
 
     fn rollback_unpublished(&mut self) -> bool {
