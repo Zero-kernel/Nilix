@@ -41,7 +41,13 @@ EM_X86_64 = 62
 SHT_SYMTAB = 2
 SHT_RELA = 4
 SHT_NOBITS = 8
+SHN_UNDEF = 0
+SHF_WRITE = 0x1
+SHF_ALLOC = 0x2
 SHF_EXECINSTR = 0x4
+STT_NOTYPE = 0
+STT_OBJECT = 1
+STT_FUNC = 2
 R_X86_64_RELATIVE = 8
 
 # Global runtime single-function frame cap (bytes). Nilix per-task kernel
@@ -689,18 +695,37 @@ def verify_stack_protector_elf(elf_path: Path, disasm_text: str) -> dict:
         for off in range(sh_offset, sh_offset + sh_size, 24):
             if off + 24 > len(data):
                 break
-            st_name, _st_info, _st_other, _st_shndx, st_value, _st_size = struct.unpack_from(
+            st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from(
                 "<IBBHQQ", data, off
             )
+            if st_shndx == SHN_UNDEF or st_shndx >= len(shdrs) or st_value == 0:
+                continue
             sym = read_cstr(strtab, st_name)
-            if sym == "__stack_chk_guard" and st_value != 0:
-                guard_addr = st_value
-            elif sym == "__stack_chk_fail" and st_value != 0:
-                fail_addr = st_value
+            sym_type = st_info & 0xF
+            _sec_name, _sec_type, sec_flags, _sec_addr, _sec_off, _sec_size, _sec_link = shdrs[
+                st_shndx
+            ]
+            if sym == "__stack_chk_guard":
+                if (
+                    sym_type in (STT_NOTYPE, STT_OBJECT)
+                    and st_size >= 8
+                    and (sec_flags & SHF_ALLOC) != 0
+                    and (sec_flags & SHF_WRITE) != 0
+                    and (sec_flags & SHF_EXECINSTR) == 0
+                ):
+                    guard_addr = st_value
+            elif sym == "__stack_chk_fail":
+                if (
+                    sym_type in (STT_NOTYPE, STT_FUNC)
+                    and st_size > 0
+                    and (sec_flags & SHF_ALLOC) != 0
+                    and (sec_flags & SHF_EXECINSTR) != 0
+                ):
+                    fail_addr = st_value
 
     if guard_addr is None or fail_addr is None:
         raise OracleError(
-            f"{elf_path}: missing stack-protector symbols "
+            f"{elf_path}: missing valid stack-protector symbols "
             f"(guard={guard_addr is not None}, fail={fail_addr is not None})"
         )
 
@@ -732,6 +757,57 @@ def verify_stack_protector_elf(elf_path: Path, disasm_text: str) -> dict:
     )
 
 
+def _compile_hex_addr_re(addrs: set[int]) -> re.Pattern[str] | None:
+    if not addrs:
+        return None
+    alts = "|".join(f"{a:x}" for a in sorted(addrs))
+    return re.compile(rf"(?<![0-9a-f])(?:0x)?(?:{alts})(?![0-9a-f])", re.IGNORECASE)
+
+
+def _is_stack_protector_excluded_symbol(clean_name: str) -> bool:
+    if clean_name in (
+        "__stack_chk_fail",
+        "_start",
+        "kernel_main",
+        "kernel::kernel_main",
+        "compute_stack_canary",
+    ):
+        return True
+    return (
+        clean_name.endswith("::__stack_chk_fail")
+        or clean_name.endswith("::kernel_main")
+        or clean_name.endswith("::compute_stack_canary")
+    )
+
+
+_GPR_CANON_MAP: dict[str, str] = {
+    "rax": "rax", "eax": "rax", "ax": "rax", "al": "rax", "ah": "rax",
+    "rbx": "rbx", "ebx": "rbx", "bx": "rbx", "bl": "rbx", "bh": "rbx",
+    "rcx": "rcx", "ecx": "rcx", "cx": "rcx", "cl": "rcx", "ch": "rcx",
+    "rdx": "rdx", "edx": "rdx", "dx": "rdx", "dl": "rdx", "dh": "rdx",
+    "rsi": "rsi", "esi": "rsi", "si": "rsi", "sil": "rsi",
+    "rdi": "rdi", "edi": "rdi", "di": "rdi", "dil": "rdi",
+    "rbp": "rbp", "ebp": "rbp", "bp": "rbp", "bpl": "rbp",
+    "rsp": "rsp", "esp": "rsp", "sp": "rsp", "spl": "rsp",
+    "r8": "r8", "r8d": "r8", "r8w": "r8", "r8b": "r8",
+    "r9": "r9", "r9d": "r9", "r9w": "r9", "r9b": "r9",
+    "r10": "r10", "r10d": "r10", "r10w": "r10", "r10b": "r10",
+    "r11": "r11", "r11d": "r11", "r11w": "r11", "r11b": "r11",
+    "r12": "r12", "r12d": "r12", "r12w": "r12", "r12b": "r12",
+    "r13": "r13", "r13d": "r13", "r13w": "r13", "r13b": "r13",
+    "r14": "r14", "r14d": "r14", "r14w": "r14", "r14b": "r14",
+    "r15": "r15", "r15d": "r15", "r15w": "r15", "r15b": "r15",
+}
+
+
+def _canon_gpr(operand: str) -> str | None:
+    return _GPR_CANON_MAP.get(operand)
+
+
+def _is_plain_register(operand: str) -> bool:
+    return _canon_gpr(operand) is not None
+
+
 def verify_stack_protector_disasm(
     disasm_text: str,
     *,
@@ -741,24 +817,137 @@ def verify_stack_protector_disasm(
     fail_got_slots: set[int],
 ) -> dict:
     """Count active stack-protector guard loads and failure calls in disassembly."""
-    fail_tokens = {f"{fail_addr:x}", *(f"{a:x}" for a in fail_got_slots)}
-    guard_tokens = {f"{guard_addr:x}", *(f"{a:x}" for a in guard_got_slots)}
+    fail_re = _compile_hex_addr_re({fail_addr, *fail_got_slots})
+    guard_re = _compile_hex_addr_re({guard_addr, *guard_got_slots})
     fail_refs = 0
     guard_refs = 0
+    current_excluded = False
+    # Per-function canonical 64-bit register tracking:
+    # - `fail_regs`: registers currently holding `__stack_chk_fail` address from
+    #   RIP-relative GOT/LEA materialization, counted only when consumed by an
+    #   indirect call/jmp or matching `__llvm_retpoline_<reg>` thunk.
+    # - `guard_addr_regs`: registers currently holding `__stack_chk_guard` address
+    #   from RIP-relative `lea`, counted only when read via `[reg]`.
+    fail_regs: set[str] = set()
+    guard_addr_regs: set[str] = set()
+
     for line in disasm_text.splitlines():
-        if line.endswith(":") and ">:" in line:
+        sym_match = SYMBOL_RE.match(line)
+        if sym_match is not None:
+            clean_sym = strip_rust_hash(sym_match.group(2).strip())
+            current_excluded = _is_stack_protector_excluded_symbol(clean_sym)
+            fail_regs.clear()
+            guard_addr_regs.clear()
             continue
-        if "<__stack_chk_fail>" in line:
-            fail_refs += 1
+        if current_excluded:
             continue
-        if "#" in line:
-            comment = line.split("#", 1)[1].lower()
-            if any(tok in comment for tok in fail_tokens):
+
+        insn_match = INSN_RE.match(line)
+        if insn_match is None:
+            continue
+        mnemonic = insn_match.group(2).lower()
+        rest = (insn_match.group(3) or "").strip()
+        if "#" in rest:
+            operands, comment = rest.split("#", 1)
+        else:
+            operands, comment = rest, ""
+        operands_l = operands.strip().lower()
+        comment_l = comment.strip().lower()
+        has_comma = "," in operands_l
+        dst_operand = operands_l.split(",", 1)[0].strip() if has_comma else operands_l
+        src_operand = operands_l.split(",", 1)[1].strip() if has_comma else ""
+        dst_canon = _canon_gpr(dst_operand)
+
+        if mnemonic in ("call", "callq", "jmp", "jmpq"):
+            if (
+                "<__stack_chk_fail>" in operands_l
+                or (fail_re is not None and fail_re.search(operands_l) is not None)
+                or (fail_re is not None and fail_re.search(comment_l) is not None)
+            ):
                 fail_refs += 1
-            elif any(tok in comment for tok in guard_tokens):
+                fail_regs.clear()
+                guard_addr_regs.clear()
+                continue
+            # Indirect call/jmp through a register holding `__stack_chk_fail`, or
+            # compiler retpoline thunk `<__llvm_retpoline_<reg>>` / `<__x86_indirect_thunk_<reg>>`.
+            if any(
+                operands_l == reg
+                or f"__llvm_retpoline_{reg}>" in operands_l
+                or f"__x86_indirect_thunk_{reg}>" in operands_l
+                for reg in fail_regs
+            ):
+                fail_refs += 1
+            fail_regs.clear()
+            guard_addr_regs.clear()
+            continue
+
+        # PIE + retpoline materializes `__stack_chk_fail` into a 64-bit register via
+        # RIP-relative GOT load or LEA before invoking a retpoline thunk.
+        if (
+            has_comma
+            and mnemonic in ("mov", "movq", "lea", "leaq")
+            and dst_canon is not None
+            and dst_operand == dst_canon
+            and "[rip" in src_operand
+            and fail_re is not None
+            and fail_re.search(comment_l) is not None
+        ):
+            fail_regs.add(dst_canon)
+            guard_addr_regs.discard(dst_canon)
+            continue
+
+        # Linker-relaxed PIE may materialize `&__stack_chk_guard` via `lea reg64, [rip+...]`
+        # and then load the canary through `[reg64]`.
+        if (
+            has_comma
+            and mnemonic in ("lea", "leaq")
+            and dst_canon is not None
+            and dst_operand == dst_canon
+            and "[rip" in src_operand
+            and guard_re is not None
+            and guard_re.search(comment_l) is not None
+        ):
+            guard_addr_regs.add(dst_canon)
+            fail_regs.discard(dst_canon)
+            continue
+
+        # Guard checks read/compare `__stack_chk_guard` (or its GOT slot) via a
+        # RIP-relative read/compare operand, never a memory store/RMW to `[rip...]`.
+        if (
+            has_comma
+            and mnemonic in ("mov", "movq", "cmp", "cmpq", "xor", "xorq", "sub", "subq")
+            and "[rip" in operands_l
+            and guard_re is not None
+            and guard_re.search(comment_l) is not None
+        ):
+            if mnemonic in ("cmp", "cmpq") or "[rip" not in dst_operand:
                 guard_refs += 1
-        elif any(tok in line.lower() for tok in fail_tokens):
-            fail_refs += 1
+            if dst_canon is not None and mnemonic not in ("cmp", "cmpq"):
+                fail_regs.discard(dst_canon)
+                guard_addr_regs.discard(dst_canon)
+            continue
+
+        # Indirect guard read/compare through a register materialized by `lea`.
+        if (
+            has_comma
+            and guard_addr_regs
+            and mnemonic in ("mov", "movq", "cmp", "cmpq", "xor", "xorq", "sub", "subq")
+        ):
+            is_read = (
+                any(f"[{reg}]" in src_operand for reg in guard_addr_regs)
+                or (
+                    mnemonic in ("cmp", "cmpq")
+                    and any(f"[{reg}]" in dst_operand for reg in guard_addr_regs)
+                )
+            )
+            if is_read:
+                guard_refs += 1
+
+        # Clear canonical register tracking on any clobbering write (including
+        # sub-register aliases like `xor r11d, r11d` and single-operand ops like `pop r11`).
+        if dst_canon is not None and mnemonic not in ("cmp", "cmpq", "test", "testq", "push", "pushq"):
+            fail_regs.discard(dst_canon)
+            guard_addr_regs.discard(dst_canon)
 
     if fail_refs == 0 or guard_refs == 0:
         raise OracleError(
@@ -917,17 +1106,93 @@ ffffffff8010030e: call 0xffffffff80100000 <__llvm_retpoline_r11>
         fail_got_slots={0xFFFFFFFF81001008},
     )
     assert sp_report["guard_refs"] == 1 and sp_report["fail_refs"] == 1
-    try:
-        verify_stack_protector_disasm(
-            good_dis,
-            guard_addr=0xFFFFFFFF81200000,
-            fail_addr=0xFFFFFFFF80200000,
-            guard_got_slots={0xFFFFFFFF81001000},
-            fail_got_slots={0xFFFFFFFF81001008},
-        )
-        raise AssertionError("uninstrumented disassembly was not rejected")
-    except OracleError:
-        pass
+    sp_direct = """
+ffffffff80100340 <kernel::instrumented_direct>:
+ffffffff80100340: mov rax, qword ptr [rip + 0x2000] # 0xffffffff81200000
+ffffffff80100347: call 0xffffffff80200000 <__stack_chk_fail>
+"""
+    sp_direct_report = verify_stack_protector_disasm(
+        sp_direct,
+        guard_addr=0xFFFFFFFF81200000,
+        fail_addr=0xFFFFFFFF80200000,
+        guard_got_slots=set(),
+        fail_got_slots=set(),
+    )
+    assert sp_direct_report["guard_refs"] == 1 and sp_direct_report["fail_refs"] == 1
+    sp_lea_relaxed = """
+ffffffff80100360 <kernel::instrumented_lea_relaxed>:
+ffffffff80100360: lea rax, [rip + 0x2000] # 0xffffffff81200000
+ffffffff80100367: mov rcx, qword ptr [rax]
+ffffffff8010036a: call 0xffffffff80200000 <__stack_chk_fail>
+"""
+    sp_lea_report = verify_stack_protector_disasm(
+        sp_lea_relaxed,
+        guard_addr=0xFFFFFFFF81200000,
+        fail_addr=0xFFFFFFFF80200000,
+        guard_got_slots=set(),
+        fail_got_slots=set(),
+    )
+    assert sp_lea_report["guard_refs"] == 1 and sp_lea_report["fail_refs"] == 1
+
+    # Isolated negative 1: valid guard load exists, but fail_refs must remain 0
+    # despite `__stack_chk_fail`'s own PC, a hex-substring `[rip]` load followed
+    # by a consuming retpoline call, an uncalled fail-GOT load, and single-operand
+    # / sub-register clobbers (`pop r11`, `xor r11d, r11d`) before retpoline call.
+    sp_missing_fail_only = """
+ffffffff80200000 <__stack_chk_fail>:
+ffffffff80200000: push rbp
+ffffffff80200001: ud2
+
+ffffffff80100500 <kernel::only_guard_and_fail_traps>:
+ffffffff80100500: mov rax, qword ptr [rip + 0x1000] # 0xffffffff81001000
+ffffffff80100507: mov r11, qword ptr [rip + 0x1008] # 0x1ffffffff81001008
+ffffffff8010050e: call 0xffffffff80100000 <__llvm_retpoline_r11>
+ffffffff80100513: mov r11, qword ptr [rip + 0x1008] # 0xffffffff81001008
+ffffffff8010051a: pop r11
+ffffffff8010051c: call 0xffffffff80100000 <__llvm_retpoline_r11>
+ffffffff80100521: mov r11, qword ptr [rip + 0x1008] # 0xffffffff81001008
+ffffffff80100528: xor r11d, r11d
+ffffffff8010052b: call 0xffffffff80100000 <__llvm_retpoline_r11>
+ffffffff80100530: mov r11, qword ptr [rip + 0x1008] # 0xffffffff81001008
+ffffffff80100537: ret
+"""
+    # Isolated negative 2: valid fail call exists, but guard_refs must remain 0
+    # despite `kernel_main`/`compute_stack_canary` stores, RMW `xor [rip], rax`,
+    # a hex-substring `[rip]` comment, a standalone unread `lea`, and a clobbered
+    # `lea` register (`xor edx, edx` / `pop rdx`) before `[rdx]`.
+    sp_missing_guard_only = """
+ffffffff80100400 <kernel_main>:
+ffffffff80100400: mov qword ptr [rip + 0x10ff000], rax # 0xffffffff81200000
+ffffffff80100407: hlt
+
+ffffffff80100440 <compute_stack_canary>:
+ffffffff80100440: mov rax, qword ptr [rip + 0x10ff000] # 0xffffffff81200000
+ffffffff80100447: ret
+
+ffffffff80100540 <kernel::only_fail_and_guard_traps>:
+ffffffff80100540: mov qword ptr [rip + 0x10ff000], rax # 0xffffffff81200000
+ffffffff80100547: xor qword ptr [rip + 0x10ff000], rax # 0xffffffff81200000
+ffffffff8010054e: mov rax, qword ptr [rip + 0x1000] # 0x1ffffffff81001000
+ffffffff80100555: lea rdx, [rip + 0x10ff000] # 0xffffffff81200000
+ffffffff8010055c: xor edx, edx
+ffffffff8010055e: mov rax, qword ptr [rdx]
+ffffffff80100561: lea rdx, [rip + 0x10ff000] # 0xffffffff81200000
+ffffffff80100568: pop rdx
+ffffffff80100569: mov rax, qword ptr [rdx]
+ffffffff8010056c: call 0xffffffff80200000 <__stack_chk_fail>
+"""
+    for bad_dis in (good_dis, sp_missing_fail_only, sp_missing_guard_only):
+        try:
+            verify_stack_protector_disasm(
+                bad_dis,
+                guard_addr=0xFFFFFFFF81200000,
+                fail_addr=0xFFFFFFFF80200000,
+                guard_got_slots={0xFFFFFFFF81001000},
+                fail_got_slots={0xFFFFFFFF81001008},
+            )
+            raise AssertionError("uninstrumented disassembly was not rejected")
+        except OracleError:
+            pass
 
     print("STACK-FRAME-ORACLE SELF-TEST PASS")
 

@@ -593,6 +593,10 @@ pub fn mutable_file_status_bits(flags: u32) -> Result<u32, SyscallError> {
 /// debug shell.
 static RING3_INIT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Set exclusively when the Ring-0 serial debug shell has been explicitly opted
+/// into and actually takes ownership of the physical BSP console.
+static RING0_DEBUG_SHELL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Record whether Ring-3 init owns the interactive console instead of the
 /// Ring-0 debug shell.
 pub fn set_ring3_init_active(active: bool) {
@@ -602,6 +606,17 @@ pub fn set_ring3_init_active(active: bool) {
 /// Returns `true` once the kernel has delegated the console to a Ring-3 init.
 pub fn ring3_init_active() -> bool {
     RING3_INIT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Record whether the opt-in Ring-0 debug shell owns the physical console.
+pub fn set_ring0_debug_shell_active(active: bool) {
+    RING0_DEBUG_SHELL_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Returns `true` iff the opt-in Ring-0 debug shell is actively running on the
+/// physical console.
+pub fn ring0_debug_shell_active() -> bool {
+    RING0_DEBUG_SHELL_ACTIVE.load(Ordering::Acquire)
 }
 
 /// The single physical input queue has one active owner:
@@ -630,10 +645,7 @@ fn console_owner_allows(
 
 /// Called outside PCB and keyboard locks by both standard-fd and VFS paths.
 pub fn console_input_allowed() -> bool {
-    let ring0_debug_shell_owns_console = !cfg!(feature = "busybox_gate")
-        && !ring3_init_active()
-        && compliance::policy().debug_interfaces_enabled;
-    if ring0_debug_shell_owns_console {
+    if ring0_debug_shell_active() {
         return false;
     }
     let fg = console_tty_owner();
@@ -657,10 +669,7 @@ pub fn console_input_allowed() -> bool {
 /// submitting task rather than the workqueue thread). Returns `false` if the
 /// task has exited or its PID has been recycled to a newer generation.
 pub fn console_input_allowed_for_pid_gen(pid: ProcessId, expected_gen: u64) -> bool {
-    let ring0_debug_shell_owns_console = !cfg!(feature = "busybox_gate")
-        && !ring3_init_active()
-        && compliance::policy().debug_interfaces_enabled;
-    if ring0_debug_shell_owns_console {
+    if ring0_debug_shell_active() {
         return false;
     }
     let fg = console_tty_owner();
@@ -714,6 +723,23 @@ fn console_has_exactly_one_input_owner() {
     // Unattached console falls back to global PID 1 only.
     assert!(console_owner_allows(false, fg_init, (None, 0)));
     assert!(!console_owner_allows(false, fg_shell, (None, 0)));
+
+    // Ring-0 debug shell state flag defaults to inactive (opt-in) and toggles cleanly.
+    // Serialize against other hosted tests that inspect `console_input_allowed*()`.
+    {
+        struct RestoreRing0Shell(bool);
+        impl Drop for RestoreRing0Shell {
+            fn drop(&mut self) {
+                set_ring0_debug_shell_active(self.0);
+            }
+        }
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _restore = RestoreRing0Shell(ring0_debug_shell_active());
+        set_ring0_debug_shell_active(false);
+        assert!(!ring0_debug_shell_active());
+        set_ring0_debug_shell_active(true);
+        assert!(ring0_debug_shell_active());
+    }
 }
 
 #[derive(Clone, Copy)]

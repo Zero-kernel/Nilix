@@ -688,9 +688,14 @@ pub fn init_and_run(debug_shell_opt_in: bool) -> ! {
         cfg!(feature = "busybox_gate"),
         kernel_core::process::ring3_init_active(),
     ) {
+        kernel_core::process::set_ring0_debug_shell_active(true);
         let shell = SHELL.call_once(|| Shell::new());
         shell.run();
+        // If the operator exited the Ring-0 debug shell (`exit`/`quit`/Ctrl+D),
+        // release console ownership before entering the BSP idle loop.
+        kernel_core::process::set_ring0_debug_shell_active(false);
     } else {
+        kernel_core::process::set_ring0_debug_shell_active(false);
         klog_always!(
             "Ring-0 debug shell disabled (Ring-3 console active, hardening policy, or not opted in)"
         );

@@ -271,8 +271,9 @@ struct BootCmdlineOptions {
     root_dev: Option<alloc::string::String>,
     /// Enable full-syscall auditing (`SyscallAuditMode::All`) via `audit=all` / `audit_all=1`.
     audit_all: bool,
-    /// Explicitly opt in to the Ring-0 serial debug shell (`debug_shell=1` / `ring0_shell=1`).
-    debug_shell: bool,
+    /// Explicit boot-cmdline override for the Ring-0 serial debug shell
+    /// (`debug_shell=0|1`, `ring0_shell=0|1`, `nodebug_shell`, `noring0_shell`).
+    debug_shell: Option<bool>,
 }
 
 fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOptions {
@@ -283,7 +284,7 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
         init_args: alloc::vec::Vec::new(),
         root_dev: None,
         audit_all: false,
-        debug_shell: false,
+        debug_shell: None,
     };
     let Some(info) = boot_info else {
         return opts;
@@ -330,16 +331,8 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
             }
         } else if tok.eq_ignore_ascii_case("audit=all") || tok.eq_ignore_ascii_case("audit_all=1") {
             opts.audit_all = true;
-        } else if tok.eq_ignore_ascii_case("debug_shell=1")
-            || tok.eq_ignore_ascii_case("debug_shell=on")
-            || tok.eq_ignore_ascii_case("ring0_shell=1")
-        {
-            opts.debug_shell = true;
-        } else if tok.eq_ignore_ascii_case("debug_shell=0")
-            || tok.eq_ignore_ascii_case("debug_shell=off")
-            || tok.eq_ignore_ascii_case("nodebug_shell")
-        {
-            opts.debug_shell = false;
+        } else if let Some(val) = boot_program::parse_debug_shell_cmdline_token(tok) {
+            opts.debug_shell = Some(val);
         }
     }
     opts
@@ -857,8 +850,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 // Compute the CSPRNG canary in a helper that returns BEFORE
                 // `__stack_chk_guard` is overwritten (so its own stack-protector
                 // epilogue checks against the unchanged bootstrap guard), then
-                // publish the new guard directly from `_start -> !` (which never
-                // returns, before SMP APs or interrupts start).
+                // publish the new guard directly from `kernel_main -> !` (which
+                // never returns, before SMP APs or interrupts start).
                 let (stack_canary_value, stack_canary_from_csprng) = compute_stack_canary();
                 unsafe {
                     core::ptr::write_volatile(
@@ -2596,6 +2589,22 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         }
     }
 
+    let debug_shell_opt_in = boot_program::resolve_debug_shell_opt_in(
+        boot_opts.debug_shell,
+        cfg!(feature = "debug_shell"),
+    );
+    // Publish Ring-0 debug shell console ownership BEFORE scheduling any
+    // Ring-3 process so an AP running an embedded Ring-3 program cannot
+    // race `console_input_allowed()` before BSP enters `shell::init_and_run`.
+    kernel_core::process::set_ring0_debug_shell_active(
+        boot_program::should_start_ring0_debug_shell(
+            debug_enabled,
+            debug_shell_opt_in,
+            cfg!(feature = "busybox_gate"),
+            kernel_core::process::ring3_init_active(),
+        ),
+    );
+
     if let Some(process) = pending_usermode_process {
         let pid = process.lock().pid;
         #[cfg(feature = "syscall_test")]
@@ -2697,8 +2706,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     klog_always!();
 
     // Transfer control to the console/idle policy (Ring-0 shell requires
-    // explicit opt-in via `debug_shell=1` / `ring0_shell=1` or `--features debug_shell`).
-    shell::init_and_run(boot_opts.debug_shell || cfg!(feature = "debug_shell"));
+    // explicit opt-in via `debug_shell=1` / `ring0_shell=1` or `--features debug_shell`,
+    // and cmdline `=0`/`off`/`no*` overrides the compile-time feature).
+    shell::init_and_run(debug_shell_opt_in);
 }
 
 #[cfg(not(test))]
@@ -2877,7 +2887,7 @@ pub static mut __stack_chk_guard: u64 = 0x595e_9fbd_94fd_a766;
 /// Must NEVER write `__stack_chk_guard` inside this function: under
 /// `-Z stack-protector=strong`, `compute_stack_canary()` itself has a stack
 /// byte array and verifies its epilogue canary against `__stack_chk_guard` on
-/// return. `_start() -> !` writes the returned value inline once this returns.
+/// return. `kernel_main() -> !` writes the returned value inline once this returns.
 #[inline(never)]
 fn compute_stack_canary() -> (u64, bool) {
     let mut bytes = [0u8; core::mem::size_of::<u64>()];
