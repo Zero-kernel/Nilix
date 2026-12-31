@@ -69227,6 +69227,152 @@ mod tests {
         drop(root_mount);
         vfs.drain_pending_fs_shutdowns();
     }
+
+    #[test]
+    fn pivot_root_unpriv_userns_owned_unlocked_succeeds_and_rejects_root_foreign_and_locked() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = pivot_fixture();
+        vfs.create_trusted("/unlocked_new", FileMode::directory(0o755))
+            .expect("mkdir /unlocked_new");
+
+        let root_user_ns = kernel_core::user_namespace::root_user_namespace();
+        let child_user_ns =
+            kernel_core::user_namespace::UserNamespace::new_child(root_user_ns.clone())
+                .expect("child user_ns");
+        let other_user_ns =
+            kernel_core::user_namespace::UserNamespace::new_child(root_user_ns.clone())
+                .expect("other user_ns");
+
+        let owned_mnt_ns = kernel_core::clone_mount_namespace_with_owner(
+            ROOT_MNT_NAMESPACE.clone(),
+            child_user_ns.clone(),
+        )
+        .expect("owned child mnt_ns");
+        vfs.materialize_namespace(&owned_mnt_ns)
+            .expect("materialize owned_mnt_ns");
+
+        let foreign_mnt_ns = kernel_core::clone_mount_namespace_with_owner(
+            ROOT_MNT_NAMESPACE.clone(),
+            other_user_ns.clone(),
+        )
+        .expect("foreign child mnt_ns");
+        vfs.materialize_namespace(&foreign_mnt_ns)
+            .expect("materialize foreign_mnt_ns");
+
+        let unpriv_ctx = |mnt_ns: &Arc<MountNamespace>,
+                          user_ns: Arc<kernel_core::user_namespace::UserNamespace>,
+                          has_cap_admin: bool| {
+            let mut ctx = vfs.trusted_context(mnt_ns).expect("ctx");
+            ctx.set_user_namespace(Some(user_ns));
+            ctx.uid = Some(1000);
+            ctx.gid = Some(1000);
+            ctx.fsuid = Some(1000);
+            ctx.fsgid = Some(1000);
+            ctx.real_uid = Some(1000);
+            ctx.real_gid = Some(1000);
+            ctx.has_cap_sys_admin = has_cap_admin;
+            ctx.cap_effective = if has_cap_admin {
+                kernel_core::process::CAP_VALID_MASK
+            } else {
+                0
+            };
+            ctx
+        };
+
+        // 1. Fails NotPermitted on ROOT_MNT_NAMESPACE even with CAP_SYS_ADMIN in child userns.
+        assert_eq!(
+            vfs.pivot_authorized(
+                "/new",
+                "/new/old",
+                unpriv_ctx(&ROOT_MNT_NAMESPACE, child_user_ns.clone(), true),
+                |_, _, _| Ok(()),
+            ),
+            Err(FsError::NotPermitted),
+            "unpriv userns must fail NotPermitted on ROOT_MNT_NAMESPACE"
+        );
+
+        // 2. Fails NotPermitted on a non-owned child MountNamespace.
+        assert_eq!(
+            vfs.pivot_authorized(
+                "/new",
+                "/new/old",
+                unpriv_ctx(&foreign_mnt_ns, child_user_ns.clone(), true),
+                |_, _, _| Ok(()),
+            ),
+            Err(FsError::NotPermitted),
+            "unpriv userns must fail NotPermitted on non-owned mount namespace"
+        );
+
+        // 3. Fails NotPermitted in owned MountNamespace if CAP_SYS_ADMIN is dropped.
+        assert_eq!(
+            vfs.pivot_authorized(
+                "/new",
+                "/new/old",
+                unpriv_ctx(&owned_mnt_ns, child_user_ns.clone(), false),
+                |_, _, _| Ok(()),
+            ),
+            Err(FsError::NotPermitted),
+            "unpriv userns without CAP_SYS_ADMIN must fail NotPermitted"
+        );
+
+        // 4. Fails Invalid onto an inherited MNT_LOCKED `new_root` (`/new` inherited from root ns).
+        assert_eq!(
+            vfs.pivot_authorized(
+                "/new",
+                "/new/old",
+                unpriv_ctx(&owned_mnt_ns, child_user_ns.clone(), true),
+                |_, _, _| Ok(()),
+            ),
+            Err(FsError::Invalid),
+            "pivot_root onto inherited MNT_LOCKED mount must fail Invalid"
+        );
+
+        // 5. Succeeds in owned child MountNamespace onto a fresh unlocked mount.
+        let unlocked_ramfs = RamFs::try_new().expect("unlocked ramfs");
+        {
+            let topo = topology::write();
+            let setup = topo.setup(0, 0);
+            unlocked_ramfs
+                .create(
+                    &unlocked_ramfs.root_inode(),
+                    "old",
+                    FileMode::directory(0o755),
+                    &setup,
+                )
+                .expect("create /unlocked_new/old");
+            unlocked_ramfs
+                .create(
+                    &unlocked_ramfs.root_inode(),
+                    "pivot_marker",
+                    FileMode::regular(0o644),
+                    &setup,
+                )
+                .expect("create marker");
+        }
+        let unlocked_fs_id = unlocked_ramfs.fs_id();
+        vfs.mount_in_namespace(&owned_mnt_ns, "/unlocked_new", unlocked_ramfs)
+            .expect("mount unlocked ramfs inside owned_mnt_ns");
+
+        vfs.pivot_authorized(
+            "/unlocked_new",
+            "/unlocked_new/old",
+            unpriv_ctx(&owned_mnt_ns, child_user_ns, true),
+            |_, _, _| Ok(()),
+        )
+        .expect("pivot_root in owned child mountns onto unlocked mount must succeed");
+
+        let table = vfs
+            .ensure_namespace_table(&owned_mnt_ns)
+            .expect("owned table");
+        let new_root = table.view.read().root_path().expect("new root path");
+        assert_eq!(
+            new_root.mount.fs.fs_id(),
+            unlocked_fs_id,
+            "owned_mnt_ns root must point to the pivoted unlocked filesystem"
+        );
+    }
 }
 
 #[cfg(test)]

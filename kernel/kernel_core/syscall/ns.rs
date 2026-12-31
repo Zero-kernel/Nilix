@@ -2051,4 +2051,148 @@ mod unshare_nproc_rollback_tests {
         assert!(!current_has_mount_admin());
         assert_eq!(sys_unshare(CLONE_NEWUTS), Err(SyscallError::EPERM));
     }
+
+    #[test]
+    fn unpriv_userns_nested_unshare_revokes_and_ancestor_owns_mount_admin() {
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        const UNPRIV_UID: u32 = 468_200;
+        let [caller_pid] = crate::process::reserve_test_pids::<1>();
+        let caller = crate::process::Process::try_new_pcb(
+            caller_pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("userns-468-nest", ""),
+            120,
+        )
+        .expect("caller pcb");
+        let r_live = crate::process::NprocReservation::try_acquire_standalone(
+            crate::process::NprocIdentity::new(Arc::clone(&root_ns), UNPRIV_UID),
+            10,
+            false,
+        )
+        .expect("live nproc");
+        let caller_creds = {
+            let mut p = caller.lock();
+            let disarmed = r_live.attach_to_pcb_locked(&mut p, 0);
+            drop(disarmed);
+            p.commit_pending_nproc_locked();
+            p.shared_credentials()
+        };
+        caller_creds
+            .mutate(|c| {
+                c.uid = UNPRIV_UID;
+                c.euid = UNPRIV_UID;
+                c.suid = UNPRIV_UID;
+                c.fsuid = UNPRIV_UID;
+                c.gid = UNPRIV_UID;
+                c.egid = UNPRIV_UID;
+                c.sgid = UNPRIV_UID;
+                c.fsgid = UNPRIV_UID;
+                c.cap_effective = 0;
+                c.cap_permitted = 0;
+                c.cap_inheritable = 0;
+                c.cap_ambient = 0;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("drop caller caps");
+
+        crate::process::insert_process_for_test(caller_pid, Arc::clone(&caller));
+        struct Cleanup {
+            caller_pid: usize,
+            saved_pid: Option<usize>,
+            caller: crate::process::ProcessArc,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.saved_pid);
+                crate::process::remove_process_for_test(self.caller_pid, &self.caller);
+            }
+        }
+        let _cleanup = Cleanup {
+            caller_pid,
+            saved_pid: current_pid(),
+            caller: Arc::clone(&caller),
+        };
+        crate::process::set_current_pid(Some(caller_pid));
+
+        // 1. First unshare(CLONE_NEWUSER) enters `parent_user_ns`, maps UNPRIV_UID
+        //    so nested CLONE_NEWUSER is permitted (Linux create_user_ns requires
+        //    mapped euid/egid), and attaches a child mount_ns owned by `parent_user_ns`.
+        let unshare_user_retry = || {
+            crate::retry_hosted_contention(|| match sys_unshare(CLONE_NEWUSER) {
+                Err(SyscallError::EAGAIN) => None,
+                other => Some(other),
+            })
+        };
+        assert_eq!(unshare_user_retry(), Ok(0));
+        let parent_user_ns = caller.lock().user_ns.clone();
+        let id_map = alloc::vec![crate::user_namespace::UidGidMapping {
+            ns_id: 0,
+            host_id: UNPRIV_UID,
+            count: 1,
+        }];
+        parent_user_ns
+            .set_uid_map_from_parent(id_map.clone(), &root_ns, UNPRIV_UID, true, true)
+            .expect("uid_map for parent_user_ns");
+        parent_user_ns
+            .set_gid_map_from_parent(id_map, &root_ns, UNPRIV_UID, true, true)
+            .expect("gid_map for parent_user_ns");
+        let child_mnt_ns =
+            crate::mount_namespace::MountNamespace::new_child_with_owner_and_creator(
+                caller.lock().mount_ns.clone(),
+                Arc::clone(&parent_user_ns),
+                UNPRIV_UID,
+            )
+            .expect("child mount ns");
+        {
+            let mut p = caller.lock();
+            p.mount_ns = Arc::clone(&child_mnt_ns);
+            p.mount_ns_for_children = Arc::clone(&child_mnt_ns);
+        }
+        assert!(current_has_mount_admin());
+
+        // 2. Second unshare(CLONE_NEWUSER) while still on `child_mnt_ns` enters
+        //    `grandchild_user_ns`: caller keeps current-ns admin, but MUST lose
+        //    mount admin over parent-owned `child_mnt_ns`.
+        assert_eq!(unshare_user_retry(), Ok(0));
+        let grandchild_user_ns = caller.lock().user_ns.clone();
+        assert!(!Arc::ptr_eq(&grandchild_user_ns, &parent_user_ns));
+        assert!(caller_has_current_ns_admin());
+        assert!(
+            !current_has_mount_admin(),
+            "nested userns must NOT have mount admin over parent-owned child_mnt_ns"
+        );
+
+        // 3. Ancestor userns ownership: `parent_user_ns` holding CAP_SYS_ADMIN
+        //    has mount admin over a `mount_ns` owned by descendant `grandchild_user_ns`,
+        //    whereas an unrelated sibling userns does not.
+        let grandchild_mnt_ns =
+            crate::mount_namespace::MountNamespace::new_child_with_owner_and_creator(
+                Arc::clone(&child_mnt_ns),
+                Arc::clone(&grandchild_user_ns),
+                UNPRIV_UID,
+            )
+            .expect("grandchild mount ns");
+        assert!(parent_user_ns.is_same_or_ancestor_of(grandchild_mnt_ns.owner_user_ns()));
+        {
+            let mut p = caller.lock();
+            p.user_ns = Arc::clone(&parent_user_ns);
+            p.mount_ns = Arc::clone(&grandchild_mnt_ns);
+            p.mount_ns_for_children = Arc::clone(&grandchild_mnt_ns);
+        }
+        assert!(
+            current_has_mount_admin(),
+            "ancestor user_ns with CAP_SYS_ADMIN must have mount admin over child_user_ns-owned mount_ns"
+        );
+
+        let sibling_user_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
+            .expect("sibling user_ns");
+        caller.lock().user_ns = sibling_user_ns;
+        assert!(
+            !current_has_mount_admin(),
+            "unrelated sibling user_ns must NOT have mount admin over grandchild_mnt_ns"
+        );
+    }
 }

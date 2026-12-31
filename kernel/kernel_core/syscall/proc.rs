@@ -797,6 +797,132 @@ mod clone_contract_tests {
         crate::pid_namespace::detach_pid_chain(&chain2, 12_002);
         crate::pid_namespace::detach_pid_chain(&chain1, 12_001);
     }
+
+    #[test]
+    fn clone_with_extra_unpriv_child_userns_namespace_permission_gates() {
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let proc_arc = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("clone-userns", ""),
+            120,
+        )
+        .expect("caller pcb");
+        let child_user_ns = crate::user_namespace::UserNamespace::new_child(
+            crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+        )
+        .expect("child user_ns");
+        let creds_arc = {
+            let mut p = proc_arc.lock();
+            p.user_ns = Arc::clone(&child_user_ns);
+            p.shared_credentials()
+        };
+        crate::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        struct Cleanup {
+            pid: ProcessId,
+            saved_pid: Option<ProcessId>,
+            proc_arc: ProcessArc,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.saved_pid);
+                crate::process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        let _cleanup = Cleanup {
+            pid,
+            saved_pid: current_pid(),
+            proc_arc: Arc::clone(&proc_arc),
+        };
+        crate::process::set_current_pid(Some(pid));
+
+        let set_caps = |cap_eff: u64| {
+            creds_arc.hosted_mutate_credentials(|c| {
+                c.uid = 1000;
+                c.euid = 1000;
+                c.suid = 1000;
+                c.fsuid = 1000;
+                c.gid = 1000;
+                c.egid = 1000;
+                c.sgid = 1000;
+                c.fsgid = 1000;
+                c.cap_effective = cap_eff;
+                c.cap_permitted = cap_eff;
+            });
+        };
+
+        let ns_flags = [
+            CLONE_NEWPID,
+            CLONE_NEWNS,
+            CLONE_NEWIPC,
+            CLONE_NEWNET,
+            CLONE_NEWUTS,
+            CLONE_NEWCGROUP,
+            CLONE_NEWPID
+                | CLONE_NEWNS
+                | CLONE_NEWIPC
+                | CLONE_NEWNET
+                | CLONE_NEWUTS
+                | CLONE_NEWCGROUP,
+        ];
+
+        // 1. Unprivileged caller in child user_ns WITH CAP_SYS_ADMIN passes all
+        //    six namespace permission gates (reaches post-gate CLONE_PIDFD null-ptr EINVAL).
+        set_caps(1u64 << crate::process::CAP_SYS_ADMIN);
+        assert!(!ns::caller_has_root_ns_admin());
+        assert!(ns::caller_has_current_ns_admin());
+        for &flag in &ns_flags {
+            assert_eq!(
+                sys_clone_with_extra(
+                    flag | CLONE_PIDFD,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    0,
+                    Some(&proc_arc),
+                    CloneExtraArgs::default(),
+                ),
+                Err(SyscallError::EINVAL),
+                "child userns with CAP_SYS_ADMIN must pass permission gate for flags={flag:#x}"
+            );
+        }
+
+        // 2. Dropping CAP_SYS_ADMIN causes EVERY namespace flag to fail with EPERM.
+        set_caps(0);
+        assert!(!ns::caller_has_current_ns_admin());
+        for &flag in &ns_flags {
+            assert_eq!(
+                sys_clone_with_extra(
+                    flag | CLONE_PIDFD,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    0,
+                    Some(&proc_arc),
+                    CloneExtraArgs::default(),
+                ),
+                Err(SyscallError::EPERM),
+                "child userns without CAP_SYS_ADMIN must fail EPERM for flags={flag:#x}"
+            );
+            // Combining with CLONE_NEWUSER defers the check (passes gate -> EINVAL).
+            assert_eq!(
+                sys_clone_with_extra(
+                    CLONE_NEWUSER | flag | CLONE_PIDFD,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    0,
+                    Some(&proc_arc),
+                    CloneExtraArgs::default(),
+                ),
+                Err(SyscallError::EINVAL),
+                "CLONE_NEWUSER | {flag:#x} must pass permission gate without CAP_SYS_ADMIN"
+            );
+        }
+    }
 }
 
 /// Validate Linux `clone3(2)` `CloneArgs` and lower into `(combined_flags, stack_top)`.
