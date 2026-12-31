@@ -3096,4 +3096,60 @@ mod tests {
         assert_eq!(table.used_slots(), 0);
         assert!(!table.contains_key(keys_at_zero[1]));
     }
+
+    #[test]
+    fn s7_ledger_transfer_persistent_noop_normal_and_saturating() {
+        let _serial = crate::heap_admission::TEST_LEDGER_LOCK.lock();
+        crate::publish_heap_budgets();
+        let ledger = ResourceLedger::new(ResourceClass::Ext2MappingBytes, HeapClass::Vfs);
+
+        let uid_a = OwnerKey::FsHostUid(9100);
+        let uid_b = OwnerKey::FsHostUid(9200);
+        ledger
+            .try_charge_persistent(uid_a, 8192, false)
+            .expect("charge uid_a");
+        assert_eq!(ledger.owner_used(uid_a), 8192);
+        assert_eq!(ledger.owner_used(uid_b), 0);
+        assert_eq!(ledger.global_used(), 8192);
+
+        // Self-transfer and zero-amount transfer are no-ops.
+        ledger.transfer_persistent(uid_a, uid_a, 4096);
+        assert_eq!(ledger.owner_used(uid_a), 8192);
+        assert_eq!(ledger.global_used(), 8192);
+        ledger.transfer_persistent(uid_a, uid_b, 0);
+        assert_eq!(ledger.owner_used(uid_a), 8192);
+        assert_eq!(ledger.owner_used(uid_b), 0);
+        assert_eq!(ledger.global_used(), 8192);
+
+        // Normal partial then full transfer across distinct UIDs.
+        ledger.transfer_persistent(uid_a, uid_b, 4096);
+        assert_eq!(ledger.owner_used(uid_a), 4096);
+        assert_eq!(ledger.owner_used(uid_b), 4096);
+        assert_eq!(ledger.global_used(), 8192);
+
+        ledger.transfer_persistent(uid_a, uid_b, 4096);
+        assert_eq!(ledger.owner_used(uid_a), 0);
+        assert_eq!(ledger.owner_used(uid_b), 8192);
+        assert_eq!(ledger.tracked_owner_count(), 1);
+        assert_eq!(ledger.global_used(), 8192);
+
+        // Saturating subtraction when debit exceeds source balance (both from 0 and partial).
+        ledger.transfer_persistent(uid_a, uid_b, 16_384);
+        assert_eq!(ledger.owner_used(uid_a), 0);
+        assert_eq!(ledger.owner_used(uid_b), 8192 + 16_384);
+
+        ledger
+            .try_charge_persistent(uid_a, 1024, false)
+            .expect("recharge uid_a");
+        ledger.transfer_persistent(uid_a, uid_b, 4096);
+        assert_eq!(ledger.owner_used(uid_a), 0);
+        assert_eq!(ledger.owner_used(uid_b), 8192 + 16_384 + 4096);
+        assert_eq!(ledger.tracked_owner_count(), 1);
+
+        ledger.clear_persistent();
+        assert_eq!(ledger.owner_used(uid_a), 0);
+        assert_eq!(ledger.owner_used(uid_b), 0);
+        assert_eq!(ledger.global_used(), 0);
+        assert_eq!(ledger.tracked_owner_count(), 0);
+    }
 }

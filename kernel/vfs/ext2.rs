@@ -37064,4 +37064,580 @@ mod ext2_fastpath_tests {
         assert_eq!(fs2.superblock.read().free_blocks_count, 3);
         assert_eq!(fs2.reserved_blocks.load(Ordering::Acquire), 0);
     }
+
+    /// #465 vfs-ext2-11: `chown` (`setattr`) transfers indirect and depth>=1 extent
+    /// mapping charges across UIDs (persisting across remount), and sparse buffered
+    /// writes reserve/release `BufferedBlockReservation`'s per-UID mapping guard.
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn audit_465_vfs_ext2_11_chown_transfers_indirect_and_extent_mapping_bytes_and_buffered_guard()
+    {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let mut fx = Audit465TaskFixture::new();
+        let (pid_u1000, _) = fx.spawn_task(1000, 1000, 0, None);
+        let (pid_root, _) =
+            fx.spawn_task(0, 0, 1u64 << kernel_core::process::CAP_SYS_RESOURCE, None);
+
+        // Part A: Indirect file — sparse `write_buffered_at` reserves & releases
+        // `BufferedBlockReservation::_mapping_guard`, then `chown` transfers indirect
+        // mapping bytes from UID 1000 to UID 2000 and persists across remount.
+        {
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image_blocks(
+                256,
+            )))
+            .unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).unwrap();
+            let root = fs.root_inode();
+            let ind_file = {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(1000, 1000);
+                fs.create(&root, "ind_chown", FileMode::regular(0o644), &ctx)
+                    .unwrap()
+            };
+
+            // Extend logical EOF sparsely past block 12 (`offset <= current_size`) so
+            // `write_buffered_at` fills the sparse hole via `BufferedBlockReservation`
+            // (requiring 1 L1 indirect block -> `BLK` mapping bytes).
+            kernel_core::process::set_current_pid(Some(pid_u1000));
+            ind_file
+                .truncate(((EXT2_NDIR_BLOCKS + 1) * BLK) as u64)
+                .unwrap();
+            assert_eq!(
+                ind_file.write_buffered_at((EXT2_NDIR_BLOCKS * BLK) as u64, b"buf1"),
+                Ok(4)
+            );
+            assert_eq!(
+                fs.buffered_mapping_ledger
+                    .owner_used(mm::OwnerKey::FsHostUid(1000)),
+                BLK as u64,
+                "sparse write_buffered_at must reserve BufferedBlockReservation mapping_guard"
+            );
+            assert_eq!(fs.reserved_mapping_bytes.load(Ordering::Acquire), BLK);
+            assert_eq!(
+                fs.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(1000)),
+                0
+            );
+
+            // Flushing commits the L1 indirect block to `mapping_ledger` and releases
+            // the buffered reservation guard.
+            ind_file.flush_buffered().unwrap();
+            assert_eq!(
+                fs.buffered_mapping_ledger
+                    .owner_used(mm::OwnerKey::FsHostUid(1000)),
+                0,
+                "flush_buffered must release BufferedBlockReservation mapping_guard"
+            );
+            assert_eq!(fs.reserved_mapping_bytes.load(Ordering::Acquire), 0);
+            assert_eq!(
+                fs.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(1000)),
+                BLK as u64
+            );
+
+            // Add a double-indirect write (allocates L2 + L1 = 2 more mapping blocks -> 3*BLK total).
+            let ptrs_per_blk = (BLK / 4) as u64;
+            assert_eq!(
+                ind_file.write_at(
+                    (EXT2_NDIR_BLOCKS as u64 + ptrs_per_blk) * BLK as u64,
+                    b"dind"
+                ),
+                Ok(4)
+            );
+            let expected_ind_bytes = 3 * BLK as u64;
+            assert_eq!(
+                fs.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(1000)),
+                expected_ind_bytes
+            );
+            assert_eq!(
+                fs.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(2000)),
+                0
+            );
+
+            // `chown` UID 1000 -> UID 2000 transfers exact indirect mapping bytes.
+            kernel_core::process::set_current_pid(Some(pid_root));
+            {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                let attr = crate::types::SetAttr {
+                    mode: None,
+                    uid: Some(2000),
+                    gid: None,
+                    atime: None,
+                    mtime: None,
+                    clear_setid: false,
+                };
+                ind_file.setattr(&attr, &ctx).expect("chown indirect file");
+            }
+            assert_eq!(
+                fs.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(1000)),
+                0
+            );
+            assert_eq!(
+                fs.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(2000)),
+                expected_ind_bytes
+            );
+
+            // Persist across remount.
+            kernel_core::process::set_current_pid(None);
+            fs.sync().unwrap();
+            let snap = dev.durable_snapshot();
+            drop((ind_file, root, fs, dev));
+
+            let dev2 = Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap();
+            let fs2 = Ext2Fs::mount(dev2).unwrap();
+            assert_eq!(
+                fs2.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(1000)),
+                0
+            );
+            assert_eq!(
+                fs2.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(2000)),
+                expected_ind_bytes
+            );
+        }
+
+        // Part B: Extent-mode (`EXT4_EXTENTS_FL`) file with `depth >= 1` tree —
+        // `chown` transfers extent-tree mapping bytes from UID 1000 to UID 2000
+        // and persists across remount.
+        {
+            let mut img = synthetic_4k_ext3_image_blocks(256);
+            let incompat_off = SUPERBLOCK_OFFSET as usize + 96;
+            let incompat =
+                u32::from_le_bytes(img[incompat_off..incompat_off + 4].try_into().unwrap())
+                    | EXT4_FEATURE_INCOMPAT_EXTENTS;
+            img[incompat_off..incompat_off + 4].copy_from_slice(&incompat.to_le_bytes());
+
+            let dev = Arc::try_new(CoalescingCrashDevice::new(img)).unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).unwrap();
+            let root = fs.root_inode();
+            let ext_file = {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(1000, 1000);
+                fs.create(&root, "ext_chown", FileMode::regular(0o644), &ctx)
+                    .unwrap()
+            };
+            let ext_inode = ext_file.as_any().downcast_ref::<Ext2Inode>().unwrap();
+            assert_ne!(ext_inode.raw.read().flags & EXT4_EXTENTS_FL, 0);
+
+            // Inline extent root holds at most 4 extents; 6 non-contiguous sparse
+            // blocks force a tree split to `depth >= 1`, allocating extent tree block(s).
+            kernel_core::process::set_current_pid(Some(pid_u1000));
+            for i in 0..6u64 {
+                assert_eq!(ext_file.write_at((i * 2) * BLK as u64, b"E"), Ok(1));
+            }
+            {
+                let raw = ext_inode.raw.read();
+                let eh_depth = (raw.block[1] >> 16) as u16;
+                assert!(
+                    eh_depth >= 1,
+                    "expected extent tree split to depth >= 1, got depth={eh_depth}"
+                );
+            }
+            let expected_ext_bytes = fs.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(1000));
+            assert!(
+                expected_ext_bytes >= BLK as u64 && expected_ext_bytes % BLK as u64 == 0,
+                "expected >= 1 extent mapping block charged to UID 1000, got {expected_ext_bytes}"
+            );
+            assert_eq!(
+                fs.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(2000)),
+                0
+            );
+
+            kernel_core::process::set_current_pid(Some(pid_root));
+            {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                let attr = crate::types::SetAttr {
+                    mode: None,
+                    uid: Some(2000),
+                    gid: None,
+                    atime: None,
+                    mtime: None,
+                    clear_setid: false,
+                };
+                ext_file.setattr(&attr, &ctx).expect("chown extent file");
+            }
+            assert_eq!(
+                fs.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(1000)),
+                0
+            );
+            assert_eq!(
+                fs.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(2000)),
+                expected_ext_bytes
+            );
+
+            kernel_core::process::set_current_pid(None);
+            fs.sync().unwrap();
+            let snap = dev.durable_snapshot();
+            drop((ext_file, root, fs, dev));
+
+            let dev2 = Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap();
+            let fs2 = Ext2Fs::mount(dev2).unwrap();
+            assert_eq!(
+                fs2.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(1000)),
+                0
+            );
+            assert_eq!(
+                fs2.mapping_ledger.owner_used(mm::OwnerKey::FsHostUid(2000)),
+                expected_ext_bytes
+            );
+        }
+    }
+
+    /// #465 vfs-ext2-12: `MetadataBlockCache` tracks sub-page `cached_len`
+    /// (`1024` and `2048` bytes), misses on length mismatch, and updates in place
+    /// via `update_if_present`.
+    #[test]
+    fn audit_465_vfs_ext2_12_metadata_block_cache_subpage_lengths_and_update() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let mut cache = MetadataBlockCache::new();
+        let data_1k = [0x11u8; 1024];
+        let data_2k = [0x22u8; 2048];
+        let updated_1k = [0x33u8; 1024];
+        let updated_2k = [0x44u8; 2048];
+
+        let mut out_1k = [0u8; 1024];
+        let mut out_2k = [0u8; 2048];
+        let mut out_4k = [0u8; 4096];
+
+        cache.store(10, &data_1k);
+        assert!(cache.lookup(10, &mut out_1k));
+        assert_eq!(out_1k, data_1k);
+        assert!(!cache.lookup(10, &mut out_2k));
+        assert!(!cache.lookup(10, &mut out_4k));
+
+        cache.store(20, &data_2k);
+        assert!(cache.lookup(20, &mut out_2k));
+        assert_eq!(out_2k, data_2k);
+        assert!(!cache.lookup(20, &mut out_1k));
+        assert!(!cache.lookup(20, &mut out_4k));
+
+        // `update_if_present` must not insert absent blocks, must refresh
+        // matching-length blocks, and must update `cached_len` when resized.
+        cache.update_if_present(99, &updated_1k);
+        assert!(!cache.lookup(99, &mut out_1k));
+
+        cache.update_if_present(10, &updated_1k);
+        assert!(cache.lookup(10, &mut out_1k));
+        assert_eq!(out_1k, updated_1k);
+
+        cache.update_if_present(10, &updated_2k);
+        assert!(!cache.lookup(10, &mut out_1k));
+        assert!(cache.lookup(10, &mut out_2k));
+        assert_eq!(out_2k, updated_2k);
+
+        cache.invalidate_all();
+        assert!(!cache.lookup(10, &mut out_2k));
+        assert!(!cache.lookup(20, &mut out_2k));
+    }
+
+    /// #465 vfs-ext2-14: `Ext2Inode::seek_data` crossing `SEEK_NODE_SLICE = 32`
+    /// (>32 empty L1 indirect blocks before a final data block) returns the exact
+    /// data offset normally and returns `Err(FsError::Interrupted)` when `SIGKILL`
+    /// is pending.
+    #[test]
+    fn audit_465_vfs_ext2_14_seek_data_crosses_node_slice_and_aborts_on_sigkill() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct SparseSeekDataDevice {
+            total_blocks: u32,
+            blocks: Mutex<Vec<(u32, Vec<u8>)>>,
+        }
+        impl SparseSeekDataDevice {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test fixture)
+            fn set_block(&self, block_no: u32, data: Vec<u8>) {
+                let mut map = self.blocks.lock();
+                match map.binary_search_by_key(&block_no, |e| e.0) {
+                    Ok(pos) => map[pos].1 = data,
+                    Err(pos) => map.insert(pos, (block_no, data)),
+                }
+            }
+        }
+        impl BlockDevice for SparseSeekDataDevice {
+            fn name(&self) -> &str {
+                "ext2-seek-data-slice-test"
+            }
+            fn sector_size(&self) -> u32 {
+                512
+            }
+            fn max_sectors_per_bio(&self) -> u32 {
+                128
+            }
+            fn capacity_sectors(&self) -> u64 {
+                u64::from(self.total_blocks) * (BLK as u64 / 512)
+            }
+            fn submit_bio(&self, _bio: block::Bio) -> Result<(), BlockError> {
+                Err(BlockError::NotSupported)
+            }
+            fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+                let blk = (sector / (BLK as u64 / 512)) as u32;
+                let map = self.blocks.lock();
+                if let Ok(pos) = map.binary_search_by_key(&blk, |e| e.0) {
+                    buf.copy_from_slice(&map[pos].1[..buf.len()]);
+                } else {
+                    buf.fill(0);
+                }
+                Ok(buf.len())
+            }
+            fn write_sync(&self, _sector: u64, _buf: &[u8]) -> Result<usize, BlockError> {
+                Err(BlockError::ReadOnly)
+            }
+            fn is_read_only(&self) -> bool {
+                true
+            }
+            fn durability(&self) -> DurabilityGuarantee {
+                DurabilityGuarantee::FlushBarrier
+            }
+        }
+
+        const TOTAL_DEV_BLOCKS: u32 = 200;
+        const PTRS: u32 = (BLK / 4) as u32; // 1024
+        const DOUBLE_IND_BLK: u32 = 11;
+        const L1_BASE_BLK: u32 = 20;
+        const EMPTY_L1_COUNT: u32 = 36; // strictly > SEEK_NODE_SLICE (32)
+        const FINAL_L1_IDX: u32 = EMPTY_L1_COUNT;
+        const FINAL_SLOT: u32 = 5;
+        const DATA_PHYS_BLK: u32 = 150;
+
+        let dev = Arc::try_new(SparseSeekDataDevice {
+            total_blocks: TOTAL_DEV_BLOCKS,
+            blocks: Mutex::new(Vec::new()),
+        })
+        .unwrap();
+
+        // Populate double-indirect block with 36 empty L1 blocks + 1 final L1 block
+        // containing a single data block pointer at slot `FINAL_SLOT`.
+        // lint-fallible: INFALLIBLE-OK(hosted unit test fixture)
+        let mut dind = alloc::vec![0u8; BLK];
+        for l1_idx in 0..=FINAL_L1_IDX {
+            let l1_phys = L1_BASE_BLK + l1_idx;
+            dind[l1_idx as usize * 4..l1_idx as usize * 4 + 4]
+                .copy_from_slice(&l1_phys.to_le_bytes());
+        }
+        dev.set_block(DOUBLE_IND_BLK, dind);
+
+        // lint-fallible: INFALLIBLE-OK(hosted unit test fixture)
+        let mut final_l1 = alloc::vec![0u8; BLK];
+        final_l1[FINAL_SLOT as usize * 4..FINAL_SLOT as usize * 4 + 4]
+            .copy_from_slice(&DATA_PHYS_BLK.to_le_bytes());
+        dev.set_block(L1_BASE_BLK + FINAL_L1_IDX, final_l1);
+
+        let mut sb: Ext2Superblock = unsafe { core::mem::zeroed() };
+        sb.blocks_count = TOTAL_DEV_BLOCKS;
+        sb.blocks_per_group = TOTAL_DEV_BLOCKS;
+        sb.inodes_count = 32;
+        sb.inodes_per_group = 32;
+        sb.first_data_block = 0;
+        sb.log_block_size = 2; // 4096
+
+        let fs = Arc::try_new(Ext2Fs {
+            fs_id: crate::identity::allocate_fs_id().unwrap(),
+            dev,
+            superblock: RwLock::new(sb),
+            group_descs: RwLock::new(Vec::new()),
+            flex_metadata: FlexMetadata::default(),
+            block_size: BLK as u32,
+            sector_size: 512,
+            blocks_count: TOTAL_DEV_BLOCKS,
+            blocks_per_group: TOTAL_DEV_BLOCKS,
+            inodes_per_group: 32,
+            inode_size: 128,
+            root: RwLock::new(None),
+            inode_cache: WeakArcCache::new(),
+            orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
+            orphan_retry_state: AtomicU64::new(0),
+            orphan_scan_epoch: AtomicU64::new(0),
+            orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
+            next_export_gen: AtomicU64::new(1),
+            has_exported_handles: AtomicBool::new(false),
+            exported_ino_gens: Mutex::new(mm::AdmittedMap::new(HeapClass::Vfs)),
+            meta_lock: Mutex::new(()),
+            journal: Mutex::new(None),
+            has_journal: AtomicBool::new(false),
+            journal_unflushed: AtomicBool::new(false),
+            resize_reserved_blocks: RwLock::new(Vec::new()),
+            io_faulted: AtomicBool::new(false),
+            namespace_links_verified: AtomicBool::new(false),
+            mapping_bytes: AtomicUsize::new(0),
+            mapping_ledger: Arc::try_new(mm::ResourceLedger::new(
+                mm::ResourceClass::Ext2MappingBytes,
+                HeapClass::Vfs,
+            ))
+            .unwrap(),
+            buffered_mapping_ledger: Arc::try_new(mm::ResourceLedger::new(
+                mm::ResourceClass::Ext2MappingBytes,
+                HeapClass::Vfs,
+            ))
+            .unwrap(),
+            reserved_blocks: AtomicUsize::new(0),
+            reserved_mapping_bytes: AtomicUsize::new(0),
+            self_ref: Mutex::new(None),
+            meta_cache: Mutex::new(MetadataBlockCache::new()),
+            meta_cache_enabled: AtomicBool::new(false),
+            pending_checkpoint: Mutex::new(PendingCheckpointBuffer::new()),
+            pending_checkpoint_count: AtomicUsize::new(0),
+            retry_checkpoint: AtomicBool::new(false),
+            last_sync_ms: AtomicU64::new(0),
+            dirty_pages_total: AtomicUsize::new(0),
+            dirty_pages_ledger: Arc::try_new(mm::ResourceLedger::new(
+                mm::ResourceClass::Ext2DirtyPages,
+                HeapClass::Vfs,
+            ))
+            .unwrap(),
+            dirty_registration: AtomicU64::new(0),
+            dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
+            group_desc_size: size_of::<Ext2GroupDesc>(),
+            nobarrier: false,
+            nojournal: false,
+            async_commit: false,
+            _mount_lease: None,
+        })
+        .unwrap();
+
+        let target_logical = EXT2_NDIR_BLOCKS as u32 + PTRS + FINAL_L1_IDX * PTRS + FINAL_SLOT;
+        let target_offset = u64::from(target_logical) * BLK as u64;
+        let mut raw = Ext2InodeRaw::default();
+        raw.mode = EXT2_S_IFREG | 0o644;
+        raw.links_count = 1;
+        raw.size_lo = (target_logical + 1) * BLK as u32;
+        raw.block[EXT2_DIND_BLOCK] = DOUBLE_IND_BLK;
+        let file = fs.new_inode_from_raw(FILE_INO, raw).unwrap();
+
+        // 1) Normal seek_data crosses SEEK_NODE_SLICE = 32 and locates final data block.
+        assert_eq!(file.seek_data(0), Ok(target_offset));
+        assert_eq!(file.seek_data(target_offset + 77), Ok(target_offset + 77));
+        assert_eq!(
+            file.seek_data(target_offset + BLK as u64),
+            Err(FsError::NoDevice)
+        );
+
+        // 2) Pending SIGKILL aborts seek_data cleanly at the slice boundary.
+        #[cfg(feature = "host_harness")]
+        {
+            let mut fx = Audit465TaskFixture::new();
+            let (pid, task) = fx.spawn_task(1000, 1000, 0, None);
+            task.lock()
+                .pending_signals
+                .set(kernel_core::signal::Signal::SIGKILL);
+            kernel_core::process::set_current_pid(Some(pid));
+            assert_eq!(file.seek_data(0), Err(FsError::Interrupted));
+            kernel_core::process::set_current_pid(None);
+        }
+    }
+
+    /// #465 vfs-ext2-15: `r_blocks_count` reserve rejects a child `UserNamespace`
+    /// task even with `CAP_SYS_RESOURCE`, allows an unprivileged task whose
+    /// supplementary group matches `s_def_resgid`, and rejects unprivileged
+    /// `fallocate` into `r_blocks_count` on an extent-mode (`EXT4_EXTENTS_FL`) file.
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn audit_465_vfs_ext2_15_reserve_blocks_child_userns_supp_gid_and_extent_fallocate() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let mut fx = Audit465TaskFixture::new();
+        let (pid_unpriv, _) = fx.spawn_task(1000, 1000, 0, None);
+        let (pid_root, _) =
+            fx.spawn_task(0, 0, 1u64 << kernel_core::process::CAP_SYS_RESOURCE, None);
+
+        // Task in a child UserNamespace WITH CAP_SYS_RESOURCE (and uid 0 in child ns):
+        // must STILL be rejected from consuming `r_blocks_count`.
+        let (pid_child_ns_cap, task_child_ns) =
+            fx.spawn_task(0, 0, 1u64 << kernel_core::process::CAP_SYS_RESOURCE, None);
+        {
+            let root_uns = kernel_core::user_namespace::root_user_namespace();
+            let child_uns = kernel_core::user_namespace::UserNamespace::new_child(root_uns)
+                .expect("child user namespace");
+            task_child_ns.lock().user_ns = child_uns;
+        }
+
+        // Unprivileged task whose primary `fsgid` (2001) != `s_def_resgid` (3000),
+        // but whose supplementary groups contain 3000.
+        let (pid_supp_resgid, task_supp) = fx.spawn_task(2001, 2001, 0, None);
+        {
+            let creds = task_supp.lock().shared_credentials();
+            creds.hosted_mutate_credentials(|c| {
+                c.supplementary_groups
+                    .try_push(3000)
+                    .expect("push supplementary resgid");
+            });
+        }
+
+        // Build an extent-enabled 4 KiB ext4 image with 10 free blocks and 6-block reserve.
+        let mut image = synthetic_4k_ext3_image_blocks(FIRST_FREE_BLOCK as usize + 10);
+        {
+            let sb_off = SUPERBLOCK_OFFSET as usize;
+            let mut sb: Ext2Superblock =
+                unsafe { core::ptr::read_unaligned(image[sb_off..].as_ptr().cast()) };
+            sb.feature_incompat |= EXT4_FEATURE_INCOMPAT_EXTENTS;
+            sb.r_blocks_count = 6;
+            sb.def_resuid = 0;
+            sb.def_resgid = 3000;
+            copy_struct(&mut image, sb_off, &sb);
+        }
+
+        let dev = Arc::try_new(CoalescingCrashDevice::new(image)).unwrap();
+        let fs = Ext2Fs::mount(dev).unwrap();
+        let root = fs.root_inode();
+        let ext_file = {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(1000, 1000);
+            fs.create(&root, "ext_resv", FileMode::regular(0o644), &ctx)
+                .unwrap()
+        };
+        let ext_inode = ext_file.as_any().downcast_ref::<Ext2Inode>().unwrap();
+        assert_ne!(ext_inode.raw.read().flags & EXT4_EXTENTS_FL, 0);
+
+        let st0 = fs.statfs().unwrap();
+        assert_eq!(st0.f_bfree, 10);
+        assert_eq!(st0.f_bavail, 4);
+
+        // 1) Unprivileged `fallocate` requesting more than non-reserved free blocks
+        //    (5 blocks when only 4 are non-reserved) must fail with NoSpace.
+        kernel_core::process::set_current_pid(Some(pid_unpriv));
+        assert_eq!(
+            ext_file.fallocate(0, 0, 5 * BLK as u64),
+            Err(FsError::NoSpace)
+        );
+        // Allocating exact 4 non-reserved blocks succeeds and exhausts `f_bavail`.
+        assert_eq!(ext_file.fallocate(0, 0, 4 * BLK as u64), Ok(()));
+        assert_eq!(fs.statfs().unwrap().f_bavail, 0);
+        assert_eq!(fs.statfs().unwrap().f_bfree, 6);
+        // Further unprivileged `fallocate` into `r_blocks_count` is rejected.
+        assert_eq!(
+            ext_file.fallocate(0, 4 * BLK as u64, BLK as u64),
+            Err(FsError::NoSpace)
+        );
+
+        // 2) Child UserNamespace task WITH `CAP_SYS_RESOURCE` is rejected for both
+        //    direct write and extent `fallocate` into `r_blocks_count`.
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let page = alloc::vec![0x5Au8; BLK];
+        kernel_core::process::set_current_pid(Some(pid_child_ns_cap));
+        assert_eq!(
+            ext_file.fallocate(0, 4 * BLK as u64, BLK as u64),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(
+            ext_file.write_at(4 * BLK as u64, &page),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(fs.superblock.read().free_blocks_count, 6);
+
+        // 3) Unprivileged task matching `s_def_resgid` ONLY via supplementary group
+        //    (primary fsgid=2001 != 3000) IS permitted to consume reserved blocks.
+        kernel_core::process::set_current_pid(Some(pid_supp_resgid));
+        assert_eq!(ext_file.fallocate(0, 4 * BLK as u64, BLK as u64), Ok(()));
+        assert_eq!(fs.superblock.read().free_blocks_count, 5);
+        assert_eq!(ext_file.write_at(5 * BLK as u64, &page), Ok(BLK));
+        assert_eq!(fs.superblock.read().free_blocks_count, 4);
+
+        // 4) Initial-userns root with CAP_SYS_RESOURCE can still allocate reserve.
+        kernel_core::process::set_current_pid(Some(pid_root));
+        assert_eq!(ext_file.fallocate(0, 6 * BLK as u64, BLK as u64), Ok(()));
+        assert_eq!(fs.superblock.read().free_blocks_count, 3);
+    }
 }
