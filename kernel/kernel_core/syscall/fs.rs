@@ -2842,9 +2842,12 @@ pub(super) fn sys_writev_with_flags(
                 )
             })
         }
-        WriteFd::Vsock(resolved, _owner) => write_segments(&iov_array, MAX_RW_SIZE, |ptr, len| {
-            super::vsock_sock::sys_vsock_sendto(&resolved, ptr, len, 0)
-        }),
+        WriteFd::Socket(ResolvedSocketFd::Vsock(resolved), _owner)
+        | WriteFd::Vsock(resolved, _owner) => {
+            write_segments(&iov_array, MAX_RW_SIZE, |ptr, len| {
+                super::vsock_sock::sys_vsock_sendto(&resolved, ptr, len, 0)
+            })
+        }
         WriteFd::EventFd(event) => write_eventfd_segments(&event, &iov_array, copy_from_user),
         WriteFd::Invalid => {
             write_segments(&iov_array, MAX_RW_SIZE, |_, _| Err(SyscallError::EINVAL))
@@ -3437,9 +3440,12 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
                 }
             }
         }
-        RwFdLookup::Socket(_) => {
-            // Socket descriptors scatter via the shared transactional socket recv path.
-            return recv_socket_into_iovecs(fd, &iov_array, read_cap, 0, None, None);
+        RwFdLookup::Socket(resolved) => {
+            // Socket descriptors scatter via the shared transactional socket recv path
+            // using the already-resolved FD snapshot (zero redundant Process locks).
+            return recv_socket_into_iovecs_resolved(
+                &resolved, &iov_array, read_cap, 0, None, None,
+            );
         }
         RwFdLookup::Vsock(resolved) => {
             // Single transactional scatter receive across the entire iovec array

@@ -17850,6 +17850,11 @@ pub(crate) fn boot_cr3_phys() -> u64 {
     BOOT_CR3_PHYS.load(Ordering::Acquire)
 }
 
+#[cfg(test)]
+pub(crate) fn swap_boot_cr3_phys_for_test(phys: u64) -> u64 {
+    BOOT_CR3_PHYS.swap(phys, Ordering::AcqRel)
+}
+
 /// Detach the process-table backing when no published PCB remains.
 ///
 /// This function runs while `PROCESS_TABLE` is held, so it may only
