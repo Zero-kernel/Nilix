@@ -18937,6 +18937,7 @@ impl CgroupNode {
         drop(retired_io_waiters);
         apply_res?;
         if wake_unthrottled {
+            crate::steal_hint::hint().mark_timed_reconcile_all();
             let _ = crate::signal::kernel_kick_reschedule();
         }
         if weight_kick_mask != 0 {
@@ -22542,6 +22543,7 @@ impl CgroupNode {
                 for cpu in 0..cpu_local::MAX_CPUS {
                     note_throttle_expiry_on_cpu(cpu, 1);
                 }
+                crate::steal_hint::hint().mark_timed_reconcile_all();
             }
             let _ = crate::signal::kernel_kick_reschedule();
         }

@@ -2829,6 +2829,21 @@ impl PidFdInstance {
         self.refcount.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Increment refcount only while at least one live open-FD reference still
+    /// exists (`refcount > 0`), failing closed once final `close()` reaches 0.
+    #[inline]
+    pub fn try_increment_refcount(&self) -> bool {
+        self.refcount
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur == 0 {
+                    None
+                } else {
+                    cur.checked_add(1)
+                }
+            })
+            .is_ok()
+    }
+
     #[inline]
     pub fn decrement_refcount(&self) -> usize {
         self.refcount
@@ -2837,9 +2852,14 @@ impl PidFdInstance {
     }
 
     /// Linux `pidfd_poll` semantics:
-    /// - Live thread group (`live() > 0` and matching generation): not ready.
-    /// - Thread group exited (zombie, matching generation): `POLLIN | POLLRDNORM`.
-    /// - Target already reaped (absent or generation changed): `POLLIN | POLLRDNORM | POLLHUP`.
+    /// - Target still alive, mid-teardown, waiting on sibling cleanup, or
+    ///   reserved for a non-child tracer (`state != Terminated && !(Zombie &&
+    ///   teardown_done && members() == 1 && !ptrace_exit_pending_reap)`): not ready.
+    /// - Thread group exited and reapable (`Terminated`, or `Zombie &&
+    ///   teardown_done && members() == 1 && !ptrace_exit_pending_reap`, matching
+    ///   generation): `POLLIN | POLLRDNORM`.
+    /// - Target already reaped (absent or generation changed):
+    ///   `POLLIN | POLLRDNORM | POLLHUP`.
     pub fn poll_readiness(&self) -> PollStatus {
         let Some(proc_arc) = get_process(self.target_tgid) else {
             return PollStatus {
@@ -2855,8 +2875,11 @@ impl PidFdInstance {
             if p.generation != self.target_generation || p.pid != p.tgid {
                 (false, true)
             } else {
-                let done = p.thread_group.live() == 0
-                    || p.state == crate::process::ProcessState::Terminated;
+                let done = p.state == crate::process::ProcessState::Terminated
+                    || (p.state == crate::process::ProcessState::Zombie
+                        && p.teardown_done.load(core::sync::atomic::Ordering::Acquire)
+                        && p.thread_group.members() == 1
+                        && !p.ptrace_exit_pending_reap);
                 (true, done)
             }
         };
@@ -2885,6 +2908,37 @@ impl PidFdInstance {
 static PIDFD_TABLE: RwLock<QuotaInstanceTable<PidFdInstance, PIDFD_MAX_INSTANCES>> =
     RwLock::new(QuotaInstanceTable::new(&PIDFD_LEDGER));
 static NEXT_PIDFD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// RAII ownership pin keeping a live `PidFdInstance`'s open-FD refcount > 0
+/// across `EPOLL_CTL_ADD` publication so a racing final `close(pidfd)` cannot
+/// run `close_pidfd()` / `detach_watches_for_pidfd()` until watch insertion
+/// finishes and all epoll locks are released.
+pub struct PidFdOwnerPin {
+    pfd: Arc<PidFdInstance>,
+}
+
+impl Drop for PidFdOwnerPin {
+    fn drop(&mut self) {
+        if self.pfd.decrement_refcount() == 0 {
+            close_pidfd(self.pfd.id);
+        }
+    }
+}
+
+/// Pin a live `PidFdInstance` while holding `PIDFD_TABLE.read()` without
+/// cloning an `Arc` if final `close()` has already driven `refcount` to 0
+/// (zero heap drops on `None` while callers hold `FilesTable`/`Process` locks).
+pub fn try_pin_pidfd(id: u64) -> Option<PidFdOwnerPin> {
+    let table = PIDFD_TABLE.read();
+    let entry = table.instances.get(&id)?;
+    if entry.inst.try_increment_refcount() {
+        Some(PidFdOwnerPin {
+            pfd: Arc::clone(&entry.inst),
+        })
+    } else {
+        None
+    }
+}
 
 pub fn get_pidfd(id: u64) -> Option<Arc<PidFdInstance>> {
     PIDFD_TABLE
@@ -2957,7 +3011,11 @@ fn create_pidfd_for_principal(
 
 pub fn close_pidfd(id: u64) {
     let removed = PIDFD_TABLE.write().unregister(id);
+    let target_tgid = removed.as_ref().map(|pfd| pfd.target_tgid);
     drop(removed);
+    if let Some(tgid) = target_tgid {
+        crate::epoll::detach_watches_for_pidfd(id, tgid);
+    }
 }
 
 // ============================================================================

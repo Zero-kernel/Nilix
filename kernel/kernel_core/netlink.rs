@@ -307,11 +307,34 @@ pub const fn nla_align(len: usize) -> usize {
 struct NetlinkRxMsg {
     data: AdmittedVec<u8>,
     src_groups: u32,
+    _arc_charge: HeapCharge,
+}
+
+impl NetlinkRxMsg {
+    fn try_new_arc(data: AdmittedVec<u8>, src_groups: u32) -> Result<Arc<Self>, SyscallError> {
+        let bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let reservation =
+            try_reserve_heap(HeapClass::SocketPayload, bytes).map_err(|_| SyscallError::ENOMEM)?;
+        let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
+        Arc::try_new(Self {
+            data,
+            src_groups,
+            _arc_charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
 }
 
 struct NetlinkRxQueue {
-    msgs: AdmittedDeque<NetlinkRxMsg>,
+    msgs: AdmittedDeque<Arc<NetlinkRxMsg>>,
     total_bytes: usize,
+    /// Number of popped non-peek messages currently in usercopy (`recv_with_commit`).
+    /// Counted against `MAX_NETLINK_RX_MSGS` and reserved in `msgs` capacity so
+    /// restoring a message after a faulting usercopy is strictly infallible (`#449`).
+    in_flight_pops: usize,
+    /// Payload bytes belonging to `in_flight_pops` so restored messages never exceed
+    /// `MAX_NETLINK_RX_BYTES`.
+    in_flight_bytes: usize,
 }
 
 impl NetlinkRxQueue {
@@ -319,18 +342,28 @@ impl NetlinkRxQueue {
         Self {
             msgs: AdmittedDeque::new(HeapClass::SocketPayload),
             total_bytes: 0,
+            in_flight_pops: 0,
+            in_flight_bytes: 0,
         }
     }
 
-    fn push(&mut self, data: AdmittedVec<u8>, src_groups: u32) -> Result<(), SyscallError> {
-        let len = data.len();
-        if self.msgs.len() >= MAX_NETLINK_RX_MSGS
-            || self.total_bytes.saturating_add(len) > MAX_NETLINK_RX_BYTES
+    fn push_arc(&mut self, msg: Arc<NetlinkRxMsg>) -> Result<(), SyscallError> {
+        let len = msg.data.len();
+        let effective_msgs = self.msgs.len().saturating_add(self.in_flight_pops);
+        let effective_bytes = self.total_bytes.saturating_add(self.in_flight_bytes);
+        if effective_msgs >= MAX_NETLINK_RX_MSGS
+            || effective_bytes.saturating_add(len) > MAX_NETLINK_RX_BYTES
         {
             return Err(SyscallError::ENOBUFS);
         }
+        // Preserve capacity for all `in_flight_pops` plus the new slot so
+        // `restore_popped` can always `push_front_reserved` with zero allocation.
+        let reserve_need = self.in_flight_pops.saturating_add(1);
         self.msgs
-            .try_push_back(NetlinkRxMsg { data, src_groups })
+            .try_reserve(reserve_need)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        self.msgs
+            .push_back_reserved(msg)
             .map_err(|_| SyscallError::ENOMEM)?;
         self.total_bytes = self.total_bytes.saturating_add(len);
         Ok(())
@@ -339,51 +372,76 @@ impl NetlinkRxQueue {
     /// Transactionally enqueue a multi-chunk response batch: either every chunk
     /// fits within `(MAX_NETLINK_RX_MSGS, MAX_NETLINK_RX_BYTES)` and is pushed
     /// atomically, or `ENOBUFS`/`ENOMEM` is returned with zero partial chunks.
-    fn push_batch(&mut self, chunks: AdmittedVec<AdmittedVec<u8>>) -> Result<(), SyscallError> {
-        let count = chunks.len();
+    fn push_batch_arcs(
+        &mut self,
+        msgs: AdmittedVec<Arc<NetlinkRxMsg>>,
+    ) -> Result<(), SyscallError> {
+        let count = msgs.len();
         if count == 0 {
             return Ok(());
         }
         let mut total_add = 0usize;
-        for chunk in chunks.as_slice() {
+        for msg in msgs.as_slice() {
             total_add = total_add
-                .checked_add(chunk.len())
+                .checked_add(msg.data.len())
                 .ok_or(SyscallError::ENOBUFS)?;
         }
-        if self.msgs.len().saturating_add(count) > MAX_NETLINK_RX_MSGS
-            || self.total_bytes.saturating_add(total_add) > MAX_NETLINK_RX_BYTES
+        let effective_msgs = self.msgs.len().saturating_add(self.in_flight_pops);
+        let effective_bytes = self.total_bytes.saturating_add(self.in_flight_bytes);
+        if effective_msgs.saturating_add(count) > MAX_NETLINK_RX_MSGS
+            || effective_bytes.saturating_add(total_add) > MAX_NETLINK_RX_BYTES
         {
             return Err(SyscallError::ENOBUFS);
         }
         self.msgs
-            .try_reserve(count)
+            .try_reserve(count.saturating_add(self.in_flight_pops))
             .map_err(|_| SyscallError::ENOMEM)?;
-        for chunk in chunks {
-            let len = chunk.len();
+        for msg in msgs {
+            let len = msg.data.len();
             self.msgs
-                .push_back_reserved(NetlinkRxMsg {
-                    data: chunk,
-                    src_groups: 0,
-                })
+                .push_back_reserved(msg)
                 .map_err(|_| SyscallError::ENOMEM)?;
             self.total_bytes = self.total_bytes.saturating_add(len);
         }
         Ok(())
     }
 
-    fn pop(&mut self) -> Option<NetlinkRxMsg> {
+    /// Clone a shared `Arc` reference to the front message for `MSG_PEEK` without
+    /// removing it from `rx_queue`, so concurrent readers and `poll`/`epoll` never
+    /// observe a falsely empty queue (`#449` kc-socket-syscalls-14).
+    fn peek_arc(&self) -> Option<Arc<NetlinkRxMsg>> {
+        self.msgs.front().map(Arc::clone)
+    }
+
+    /// Pop the front message while retaining its deque slot capacity and tracking
+    /// it in `in_flight_pops` until either `commit_popped` or `restore_popped`.
+    fn pop_for_recv(&mut self) -> Option<Arc<NetlinkRxMsg>> {
         let msg = self.msgs.pop_front_retaining_capacity()?;
-        self.total_bytes = self.total_bytes.saturating_sub(msg.data.len());
+        let len = msg.data.len();
+        self.total_bytes = self.total_bytes.saturating_sub(len);
+        self.in_flight_pops = self.in_flight_pops.saturating_add(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(len);
         Some(msg)
     }
 
-    fn push_front_restore(&mut self, msg: NetlinkRxMsg) {
+    fn commit_popped(&mut self, len: usize) {
+        self.in_flight_pops = self.in_flight_pops.saturating_sub(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
+    }
+
+    fn restore_popped(&mut self, msg: Arc<NetlinkRxMsg>) {
         let len = msg.data.len();
+        self.in_flight_pops = self.in_flight_pops.saturating_sub(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
         match self.msgs.push_front_reserved(msg) {
             Ok(()) => {
                 self.total_bytes = self.total_bytes.saturating_add(len);
             }
             Err(msg) => {
+                debug_assert!(
+                    false,
+                    "NetlinkRxQueue::restore_popped: reserved capacity invariant broken"
+                );
                 if self.msgs.try_push_front(msg).is_ok() {
                     self.total_bytes = self.total_bytes.saturating_add(len);
                 }
@@ -547,21 +605,78 @@ impl NetlinkSocketState {
         (readable, true)
     }
 
-    /// Transactionally receive (or peek) the front queued response message.
+    /// Transactionally receive (or peek) the front queued response message,
+    /// distinguishing an empty queue (`Ok(None)`) from a callback error (`Err`).
     ///
-    /// Pops the admitted buffer with no lock held across `on_msg` (usercopy),
-    /// and restores it to the front of `rx_queue` when `peek == true` or `on_msg`
-    /// returns an error (`EFAULT`, `EINVAL`, etc.). Zero unadmitted allocations.
+    /// - When `peek == true`, clones an `Arc` handle to the front message under
+    ///   `rx_queue` without removing it so concurrent readers never observe a
+    ///   falsely empty queue (`#449` kc-socket-syscalls-14).
+    /// - When `peek == false`, pops with retained/reserved capacity and drops
+    ///   `rx_queue` before invoking `on_msg` (usercopy). If `on_msg` returns an
+    ///   error (`EFAULT`/`EINVAL`), infallibly restores the message to the front
+    ///   of `rx_queue` and calls `notify_wait_key(WaitKey::NetlinkSocket(id))`
+    ///   so concurrent sleeping readers are never stranded.
+    pub fn try_recv_with_commit<T, F>(
+        &self,
+        peek: bool,
+        on_msg: F,
+    ) -> Result<Option<T>, SyscallError>
+    where
+        F: FnOnce(&[u8], u32) -> Result<T, SyscallError>,
+    {
+        if peek {
+            let Some(msg) = self.rx_queue.lock().peek_arc() else {
+                return Ok(None);
+            };
+            return on_msg(msg.data.as_slice(), msg.src_groups).map(Some);
+        }
+
+        let Some(msg) = self.rx_queue.lock().pop_for_recv() else {
+            return Ok(None);
+        };
+        struct InFlightRecvGuard<'a> {
+            sock: &'a NetlinkSocketState,
+            msg: Option<Arc<NetlinkRxMsg>>,
+        }
+        impl Drop for InFlightRecvGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(msg) = self.msg.take() {
+                    self.sock.rx_queue.lock().restore_popped(msg);
+                    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::NetlinkSocket(
+                        self.sock.id,
+                    ));
+                }
+            }
+        }
+        let mut guard = InFlightRecvGuard {
+            sock: self,
+            msg: Some(msg),
+        };
+        let res = {
+            let m = guard.msg.as_ref().expect("in-flight netlink msg present");
+            on_msg(m.data.as_slice(), m.src_groups)
+        };
+        match res {
+            Ok(val) => {
+                if let Some(consumed) = guard.msg.take() {
+                    let len = consumed.data.len();
+                    self.rx_queue.lock().commit_popped(len);
+                    drop(consumed);
+                }
+                Ok(Some(val))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Transactionally receive (or peek) the front queued response message,
+    /// mapping an empty queue to `Err(SyscallError::EAGAIN)`.
     pub fn recv_with_commit<T, F>(&self, peek: bool, on_msg: F) -> Result<T, SyscallError>
     where
         F: FnOnce(&[u8], u32) -> Result<T, SyscallError>,
     {
-        let msg = self.rx_queue.lock().pop().ok_or(SyscallError::EAGAIN)?;
-        let res = on_msg(msg.data.as_slice(), msg.src_groups);
-        if peek || res.is_err() {
-            self.rx_queue.lock().push_front_restore(msg);
-        }
-        res
+        self.try_recv_with_commit(peek, on_msg)?
+            .ok_or(SyscallError::EAGAIN)
     }
 
     pub fn peek_message_len(&self) -> Option<usize> {
@@ -623,7 +738,17 @@ impl NetlinkSocketState {
         if chunks.is_empty() {
             return Ok(());
         }
-        self.rx_queue.lock().push_batch(chunks)?;
+        let mut wrapped = AdmittedVec::new(HeapClass::SocketPayload);
+        wrapped
+            .try_reserve(chunks.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for chunk in chunks.into_iter() {
+            let arc_msg = NetlinkRxMsg::try_new_arc(chunk, 0)?;
+            wrapped
+                .try_push(arc_msg)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        self.rx_queue.lock().push_batch_arcs(wrapped)?;
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::NetlinkSocket(self.id));
         Ok(())
     }
@@ -646,7 +771,8 @@ impl NetlinkSocketState {
                 .map_err(|_| SyscallError::ENOMEM)?;
             }
         }
-        self.rx_queue.lock().push(msg, src_groups)?;
+        let arc_msg = NetlinkRxMsg::try_new_arc(msg, src_groups)?;
+        self.rx_queue.lock().push_arc(arc_msg)?;
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::NetlinkSocket(self.id));
         Ok(())
     }
@@ -7231,6 +7357,150 @@ mod tests {
         close_netlink_socket(s_unmapped.id);
         assert_eq!(NETLINK_TABLE.read().uid_count(2200), 0);
         assert_eq!(NETLINK_TABLE.read().uid_count(u32::MAX), 0);
+    }
+
+    #[test]
+    fn audit_449_netlink_peek_non_removal_and_restore_wakeup() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns = Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE);
+        let root_uns = Arc::clone(&crate::user_namespace::ROOT_USER_NAMESPACE);
+        let sock = create_netlink_socket_for_host_uid(
+            ns,
+            root_uns,
+            3,
+            NETLINK_ROUTE,
+            0,
+            NetlinkCallerCaps::all(true),
+            false,
+            Some(0),
+        )
+        .expect("create netlink socket");
+        struct CloseNl(u64);
+        impl Drop for CloseNl {
+            fn drop(&mut self) {
+                close_netlink_socket(self.0);
+            }
+        }
+        let _close_guard = CloseNl(sock.id);
+
+        let mk_msg = |bytes: &[u8]| {
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, bytes).expect("nl payload")
+        };
+
+        // 1. MSG_PEEK leaves the message in `rx_queue` (backed by Arc<NetlinkRxMsg>)
+        //    so concurrent readers and poll/epoll NEVER observe a falsely empty queue.
+        sock.enqueue_with_group(mk_msg(b"peek-visible-msg"), 0x4)
+            .expect("enqueue initial");
+        let peeked = sock
+            .recv_with_commit(true, |data, grp| {
+                assert_eq!(data, b"peek-visible-msg");
+                assert_eq!(grp, 0x4);
+                // While the first reader is inside MSG_PEEK usercopy, queue MUST
+                // remain readable and non-empty to concurrent readers and poll!
+                assert_eq!(sock.poll_readiness().0, true);
+                assert_eq!(sock.peek_message_len(), Some(data.len()));
+
+                // A concurrent second MSG_PEEK succeeds without seeing EAGAIN.
+                let second_peek = sock
+                    .recv_with_commit(true, |d2, g2| Ok((d2.to_vec(), g2)))
+                    .expect("concurrent peek must not see empty queue");
+                assert_eq!(second_peek.0.as_slice(), b"peek-visible-msg");
+                assert_eq!(second_peek.1, 0x4);
+
+                // Even a concurrent destructive recv succeeds and leaves our
+                // Arc-backed `data` slice completely valid!
+                let consumed = sock
+                    .recv_with_commit(false, |d3, g3| Ok((d3.to_vec(), g3)))
+                    .expect("concurrent recv during peek must succeed");
+                assert_eq!(consumed.0.as_slice(), b"peek-visible-msg");
+                assert_eq!(consumed.1, 0x4);
+                assert_eq!(data, b"peek-visible-msg");
+                Ok(data.len())
+            })
+            .expect("outer peek");
+        assert_eq!(peeked, b"peek-visible-msg".len());
+        assert_eq!(sock.peek_message_len(), None);
+
+        // 2. Non-peek recv whose usercopy faults (`EFAULT`):
+        //    - Reserved `in_flight_pops` prevents concurrent enqueuers from
+        //      stealing its slot, so restore NEVER drops the message.
+        //    - Restoring calls `notify_wait_key(WaitKey::NetlinkSocket(id))` so
+        //      concurrent sleeping readers are never stranded.
+        let wait_key = crate::wait_key::WaitKey::NetlinkSocket(sock.id);
+        let guard = crate::wait_key::PollWaitGuard::try_acquire(&[wait_key])
+            .expect("acquire netlink poll guard");
+
+        sock.enqueue_with_group(mk_msg(b"msg-0-faulted"), 0x1)
+            .expect("enqueue msg 0");
+
+        let mut epoch_before_restore = 0u64;
+        let fault_res: Result<(), SyscallError> = sock.recv_with_commit(false, |data, grp| {
+            assert_eq!(data, b"msg-0-faulted");
+            assert_eq!(grp, 0x1);
+
+            // Fill remaining MAX_NETLINK_RX_MSGS - 1 (63) slots while msg 0 is
+            // popped in-flight. The 64th push must fail with ENOBUFS so msg 0's
+            // restore slot remains guaranteed!
+            for i in 1..MAX_NETLINK_RX_MSGS {
+                let b = [b'A', i as u8];
+                sock.enqueue_with_group(mk_msg(&b), 0)
+                    .expect("fill remaining slots");
+            }
+            assert_eq!(
+                sock.enqueue_with_group(mk_msg(b"overflow"), 0),
+                Err(SyscallError::ENOBUFS),
+                "in-flight popped message must reserve its queue slot"
+            );
+
+            // Snapshot wait_key epoch & arm poll guard right before faulting.
+            guard.prepare_scan();
+            epoch_before_restore = crate::wait_key::current_epoch(wait_key);
+            Err(SyscallError::EFAULT)
+        });
+        assert_eq!(fault_res, Err(SyscallError::EFAULT));
+
+        // Restore must have woken WaitKey::NetlinkSocket(sock.id)!
+        assert!(
+            crate::wait_key::current_epoch(wait_key) > epoch_before_restore,
+            "restoring a faulted netlink recv must notify WaitKey::NetlinkSocket"
+        );
+        assert!(
+            guard.try_consume_wakeup_for_test(),
+            "registered PollWaitGuard must receive wakeup after restore"
+        );
+
+        // Restored msg 0 must be at the very front, followed by all 63 messages.
+        let first = sock
+            .recv_with_commit(false, |d, g| Ok((d.to_vec(), g)))
+            .expect("restored front msg");
+        assert_eq!(first.0.as_slice(), b"msg-0-faulted");
+        assert_eq!(first.1, 0x1);
+        for i in 1..MAX_NETLINK_RX_MSGS {
+            let next = sock
+                .recv_with_commit(false, |d, _| Ok(d.to_vec()))
+                .expect("subsequent msg");
+            assert_eq!(next.as_slice(), &[b'A', i as u8]);
+        }
+        assert_eq!(sock.peek_message_len(), None);
+
+        // 3. `try_recv_with_commit` distinguishes empty queue (`Ok(None)`) from
+        //    an `on_msg` callback returning `Err(EAGAIN)` (and restores + wakes).
+        assert_eq!(sock.try_recv_with_commit(false, |_, _| Ok(())), Ok(None));
+        sock.enqueue_with_group(mk_msg(b"cb-eagain"), 0)
+            .expect("enqueue cb-eagain");
+        let ep_before = crate::wait_key::current_epoch(wait_key);
+        let cb_res: Result<Option<()>, SyscallError> =
+            sock.try_recv_with_commit(false, |_, _| Err(SyscallError::EAGAIN));
+        assert_eq!(cb_res, Err(SyscallError::EAGAIN));
+        assert!(crate::wait_key::current_epoch(wait_key) > ep_before);
+        let recovered = sock
+            .recv_with_commit(false, |d, _| Ok(d.to_vec()))
+            .expect("recovered after cb EAGAIN");
+        assert_eq!(recovered.as_slice(), b"cb-eagain");
+
+        drop(guard);
     }
 }
 

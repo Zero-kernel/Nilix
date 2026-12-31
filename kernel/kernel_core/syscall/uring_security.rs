@@ -22825,13 +22825,15 @@ impl PerfRingBacking {
 
 /// Slot states in `ACTIVE_PERF_SAMPLERS`:
 /// - `Empty`: free slot.
-/// - `Reserved(event_id)`: capacity reserved during first-`mmap` before ring
-///   allocation / VMA attachment commits; invisible to IRQ samplers and PMU
-///   arming, and immune to interfering with a concurrent `SET_BPF` promotion.
+/// - `Reserved { id, count }`: refcounted capacity reservation held by one or
+///   more concurrent `mmap` transactions before ring allocation / VMA
+///   attachment commits; invisible to IRQ samplers and PMU arming, immune to
+///   a racing failed sibling `mmap` stealing the slot, and upgraded in place
+///   by `register_active_perf_sampler` / concurrent `SET_BPF`.
 /// - `Active(Arc<PerfEventState>)`: committed live sampler.
 enum ActiveSamplerSlot {
     Empty,
-    Reserved(u64),
+    Reserved { id: u64, count: usize },
     Active(Arc<PerfEventState>),
 }
 
@@ -23839,131 +23841,398 @@ fn drain_deferred_perf_probe_removals_work(_arg: usize) {
 /// insert the event. Never held across PMU/probe teardown or final `Arc` drops.
 static ACTIVE_PERF_REGISTER_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
-/// Reserve capacity in `ACTIVE_PERF_SAMPLERS` as `ActiveSamplerSlot::Reserved(state.id)`
-/// during first-`mmap` WITHOUT marking `state.registered = true` or allowing PMU arming.
-/// Returns `Ok(false)` if `state` is already stopping/dead, `Ok(true)` if reserved or
-/// already active, or `Err(ENOSPC)` if all 64 slots are occupied.
-fn reserve_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<bool, SyscallError> {
-    let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
-    if state.is_stopping() {
-        return Ok(false);
-    }
-    if state.registered.load(Ordering::Acquire) {
-        return Ok(true);
-    }
-    let reserved = perf_without_irqs(|| {
-        let mut empty_idx: Option<usize> = None;
-        for (idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
-            let g = slot.lock();
-            match *g {
-                ActiveSamplerSlot::Reserved(id) if id == state.id => return true,
-                ActiveSamplerSlot::Active(ref s) if s.id == state.id => return true,
-                ActiveSamplerSlot::Empty if empty_idx.is_none() => empty_idx = Some(idx),
-                _ => {}
-            }
-        }
-        if let Some(idx) = empty_idx {
-            let mut g = ACTIVE_PERF_SAMPLERS[idx].lock();
-            if matches!(*g, ActiveSamplerSlot::Empty) {
-                *g = ActiveSamplerSlot::Reserved(state.id);
-                return true;
-            }
-        }
-        false
-    });
-    if !reserved {
-        return Err(SyscallError::ENOSPC);
-    }
-    Ok(true)
+/// S7 per-UID quota & root reserve for `ACTIVE_PERF_SAMPLERS` (#441
+/// `kc-ebpf-probes-kexec-6`): unprivileged callers are capped at 8 active
+/// samplers per effective host UID and cannot consume the last 16 global slots
+/// reserved for root / `CAP_PERFMON` profilers.
+const PERF_SAMPLER_ROOT_RESERVE: u64 = 16;
+const PERF_SAMPLER_PER_UID_LIMIT: u64 = 8;
+
+static PERF_SAMPLER_LEDGER: mm::ResourceLedger =
+    mm::ResourceLedger::new(mm::ResourceClass::PerfSampler, mm::HeapClass::CoreProcess);
+
+#[inline]
+fn perf_sampler_quota_policy() -> mm::QuotaPolicy {
+    mm::QuotaPolicy::global_with_root_reserve(
+        MAX_ACTIVE_PERF_SAMPLERS as u64,
+        PERF_SAMPLER_ROOT_RESERVE,
+        PERF_SAMPLER_PER_UID_LIMIT,
+    )
 }
 
-/// Release a speculative `ActiveSamplerSlot::Reserved(state.id)` on failed
-/// first-`mmap` without ever touching an `Active` slot (so a concurrent
-/// `PERF_EVENT_IOC_SET_BPF` that promoted the reservation is preserved).
-fn release_reserved_perf_sampler(state: &PerfEventState) {
-    let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
-    perf_without_irqs(|| {
-        for slot in ACTIVE_PERF_SAMPLERS.iter() {
-            let mut g = slot.lock();
-            if matches!(*g, ActiveSamplerSlot::Reserved(id) if id == state.id) {
-                *g = ActiveSamplerSlot::Empty;
-                break;
+/// Reserve a local `PERF_SAMPLER_LEDGER` guard strictly outside
+/// `ACTIVE_PERF_REGISTER_LOCK` and IRQ-disabled sections.
+fn acquire_perf_sampler_quota_guard(
+    state: &PerfEventState,
+) -> Result<mm::LedgerGuard<'static>, SyscallError> {
+    PERF_SAMPLER_LEDGER
+        .try_reserve(state.sampler_principal, 1, perf_sampler_quota_policy())
+        .map_err(|err| match err {
+            mm::LedgerError::OutOfMemory => SyscallError::ENOMEM,
+            _ => SyscallError::ENOSPC,
+        })
+}
+
+/// Outcome of `reserve_active_perf_sampler`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerfSamplerReserveOutcome {
+    /// Target event is already stopping/dead; caller holds no reservation.
+    Stopping,
+    /// Target event is already registered as `Active`; caller holds no
+    /// separate `Reserved` reference count and must NOT decrement on rollback.
+    AlreadyActive,
+    /// Caller acquired one counted reference on `ActiveSamplerSlot::Reserved`
+    /// and MUST either promote via `register_active_perf_sampler` or release
+    /// via `release_reserved_perf_sampler`.
+    Reserved,
+}
+
+/// Reserve one counted reference in `ACTIVE_PERF_SAMPLERS` as
+/// `ActiveSamplerSlot::Reserved { id: state.id, count }` during `mmap` WITHOUT
+/// marking `state.registered = true` or allowing PMU arming.
+fn reserve_active_perf_sampler(
+    state: &Arc<PerfEventState>,
+) -> Result<PerfSamplerReserveOutcome, SyscallError> {
+    enum Step {
+        Done(Result<PerfSamplerReserveOutcome, SyscallError>),
+        NeedQuota,
+    }
+    enum ReserveSlotOutcome {
+        Ok(PerfSamplerReserveOutcome),
+        CountOverflow,
+        TableFull,
+    }
+    let mut local_quota: Option<mm::LedgerGuard<'static>> = None;
+    let mut force_acquire = false;
+    let mut quota_err: Option<SyscallError> = None;
+    loop {
+        let must_acquire = core::mem::take(&mut force_acquire);
+        if state.is_stopping() {
+            drop(local_quota.take());
+            quota_err = None;
+        } else if state.registered.load(Ordering::Acquire) {
+            drop(local_quota);
+            return Ok(PerfSamplerReserveOutcome::AlreadyActive);
+        } else if local_quota.is_none() && (must_acquire || state.sampler_quota.lock().is_none()) {
+            match acquire_perf_sampler_quota_guard(state) {
+                Ok(guard) => {
+                    local_quota = Some(guard);
+                    quota_err = None;
+                }
+                Err(err) => {
+                    quota_err = Some(err);
+                }
             }
         }
-    });
+        let (step, dropped_quota) = {
+            let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+            if state.is_stopping() {
+                // Only clear `Reserved` and release quota when not `Active` so
+                // an in-flight `Active` slot never loses its ledger guard.
+                let is_active = state.registered.load(Ordering::Acquire);
+                if !is_active {
+                    perf_without_irqs(|| {
+                        for slot in ACTIVE_PERF_SAMPLERS.iter() {
+                            let mut g = slot.lock();
+                            if matches!(*g, ActiveSamplerSlot::Reserved { id, .. } if id == state.id)
+                            {
+                                *g = ActiveSamplerSlot::Empty;
+                                break;
+                            }
+                        }
+                    });
+                    (
+                        Step::Done(Ok(PerfSamplerReserveOutcome::Stopping)),
+                        state.sampler_quota.lock().take(),
+                    )
+                } else {
+                    (Step::Done(Ok(PerfSamplerReserveOutcome::Stopping)), None)
+                }
+            } else if state.registered.load(Ordering::Acquire) {
+                (
+                    Step::Done(Ok(PerfSamplerReserveOutcome::AlreadyActive)),
+                    None,
+                )
+            } else {
+                // Re-verify `state.sampler_quota` strictly under
+                // `ACTIVE_PERF_REGISTER_LOCK` so a racing
+                // `release_reserved_perf_sampler` can never leave a live
+                // `Reserved` slot without an owning ledger guard, and a racing
+                // sibling that already installed quota is not rejected on a
+                // speculative `ENOSPC`.
+                let has_quota = {
+                    let mut slot = state.sampler_quota.lock();
+                    if slot.is_none() {
+                        if let Some(g) = local_quota.take() {
+                            *slot = Some(g);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if !has_quota {
+                    if let Some(err) = quota_err.take() {
+                        (Step::Done(Err(err)), None)
+                    } else {
+                        (Step::NeedQuota, None)
+                    }
+                } else {
+                    quota_err = None;
+                    let outcome = perf_without_irqs(|| {
+                        let mut empty_idx: Option<usize> = None;
+                        for (idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
+                            let mut g = slot.lock();
+                            match *g {
+                                ActiveSamplerSlot::Reserved { id, ref mut count }
+                                    if id == state.id =>
+                                {
+                                    let Some(next) = count.checked_add(1) else {
+                                        return ReserveSlotOutcome::CountOverflow;
+                                    };
+                                    *count = next;
+                                    return ReserveSlotOutcome::Ok(
+                                        PerfSamplerReserveOutcome::Reserved,
+                                    );
+                                }
+                                ActiveSamplerSlot::Active(ref s) if s.id == state.id => {
+                                    return ReserveSlotOutcome::Ok(
+                                        PerfSamplerReserveOutcome::AlreadyActive,
+                                    );
+                                }
+                                ActiveSamplerSlot::Empty if empty_idx.is_none() => {
+                                    empty_idx = Some(idx)
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(idx) = empty_idx {
+                            let mut g = ACTIVE_PERF_SAMPLERS[idx].lock();
+                            if matches!(*g, ActiveSamplerSlot::Empty) {
+                                *g = ActiveSamplerSlot::Reserved {
+                                    id: state.id,
+                                    count: 1,
+                                };
+                                return ReserveSlotOutcome::Ok(PerfSamplerReserveOutcome::Reserved);
+                            }
+                        }
+                        ReserveSlotOutcome::TableFull
+                    });
+                    match outcome {
+                        ReserveSlotOutcome::Ok(res) => (Step::Done(Ok(res)), None),
+                        // Existing `Reserved` slot still owns `sampler_quota` on count overflow.
+                        ReserveSlotOutcome::CountOverflow => {
+                            (Step::Done(Err(SyscallError::ENOSPC)), None)
+                        }
+                        ReserveSlotOutcome::TableFull => (
+                            Step::Done(Err(SyscallError::ENOSPC)),
+                            state.sampler_quota.lock().take(),
+                        ),
+                    }
+                }
+            }
+        };
+        drop(dropped_quota);
+        match step {
+            Step::Done(res) => {
+                drop(local_quota);
+                return res;
+            }
+            Step::NeedQuota => {
+                force_acquire = true;
+                continue;
+            }
+        }
+    }
+}
+
+/// Release one speculative reference on `ActiveSamplerSlot::Reserved` after a
+/// failed `mmap`, freeing the slot and `sampler_quota` ONLY when the last
+/// concurrent reservation holder drops (`count: 1 -> 0`) and NEVER touching an
+/// `Active` slot (so a concurrent promotion or sibling `mmap` is preserved).
+fn release_reserved_perf_sampler(state: &PerfEventState) {
+    let released_quota = {
+        let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+        let cleared_reserved = perf_without_irqs(|| {
+            for slot in ACTIVE_PERF_SAMPLERS.iter() {
+                let mut g = slot.lock();
+                if let ActiveSamplerSlot::Reserved { id, ref mut count } = *g {
+                    if id == state.id {
+                        let next = count.saturating_sub(1);
+                        if next == 0 {
+                            *g = ActiveSamplerSlot::Empty;
+                            return true;
+                        }
+                        *count = next;
+                        return false;
+                    }
+                }
+            }
+            false
+        });
+        if cleared_reserved && !state.registered.load(Ordering::Acquire) {
+            state.sampler_quota.lock().take()
+        } else {
+            None
+        }
+    };
+    drop(released_quota);
 }
 
 /// Register `state` into the bounded 64-slot IRQ-safe sampler table, upgrading
-/// any existing `Reserved(state.id)` slot in place.
+/// any existing `Reserved { id: state.id, .. }` slot in place.
 /// Returns:
 /// - `Ok(true)` if the sampler is active in `ACTIVE_PERF_SAMPLERS`,
 /// - `Ok(false)` if `state` is already stopping/terminal,
-/// - `Err(ENOSPC)` if all 64 active sampler slots are occupied.
+/// - `Err(ENOSPC)` if quota or all 64 active sampler slots are occupied.
 fn register_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<bool, SyscallError> {
-    let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
-    if state.is_stopping() {
-        perf_without_irqs(|| {
-            for slot in ACTIVE_PERF_SAMPLERS.iter() {
-                let mut g = slot.lock();
-                if matches!(*g, ActiveSamplerSlot::Reserved(id) if id == state.id) {
-                    *g = ActiveSamplerSlot::Empty;
-                    break;
-                }
-            }
-        });
-        return Ok(false);
+    enum Step {
+        Done(Result<bool, SyscallError>),
+        NeedQuota,
     }
-    if state.registered.load(Ordering::Acquire) {
-        return Ok(true);
-    }
-    let cloned = Arc::clone(state);
-    let inserted = perf_without_irqs(|| {
-        let mut empty_idx: Option<usize> = None;
-        for (idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
-            let mut g = slot.lock();
-            match *g {
-                ActiveSamplerSlot::Reserved(id) if id == state.id => {
-                    *g = ActiveSamplerSlot::Active(cloned);
-                    let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                        |c| c.checked_add(1),
-                    );
-                    return true;
+    let mut local_quota: Option<mm::LedgerGuard<'static>> = None;
+    let mut force_acquire = false;
+    let mut quota_err: Option<SyscallError> = None;
+    loop {
+        let must_acquire = core::mem::take(&mut force_acquire);
+        if state.is_stopping() {
+            drop(local_quota.take());
+            quota_err = None;
+            // Fall into the locked cleanup below to clear any leftover Reserved slot.
+        } else if state.registered.load(Ordering::Acquire) {
+            drop(local_quota);
+            return Ok(true);
+        } else if local_quota.is_none() && (must_acquire || state.sampler_quota.lock().is_none()) {
+            match acquire_perf_sampler_quota_guard(state) {
+                Ok(guard) => {
+                    local_quota = Some(guard);
+                    quota_err = None;
                 }
-                ActiveSamplerSlot::Empty if empty_idx.is_none() => {
-                    empty_idx = Some(idx);
+                Err(err) => {
+                    quota_err = Some(err);
                 }
-                _ => {}
             }
         }
-        if let Some(idx) = empty_idx {
-            let mut g = ACTIVE_PERF_SAMPLERS[idx].lock();
-            if matches!(*g, ActiveSamplerSlot::Empty) {
-                *g = ActiveSamplerSlot::Active(cloned);
-                let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |c| c.checked_add(1),
-                );
-                return true;
+        let (step, dropped_quota) = {
+            let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+            if state.is_stopping() {
+                let is_active = state.registered.load(Ordering::Acquire);
+                if !is_active {
+                    perf_without_irqs(|| {
+                        for slot in ACTIVE_PERF_SAMPLERS.iter() {
+                            let mut g = slot.lock();
+                            if matches!(*g, ActiveSamplerSlot::Reserved { id, .. } if id == state.id)
+                            {
+                                *g = ActiveSamplerSlot::Empty;
+                                break;
+                            }
+                        }
+                    });
+                    (Step::Done(Ok(false)), state.sampler_quota.lock().take())
+                } else {
+                    (Step::Done(Ok(false)), None)
+                }
+            } else if state.registered.load(Ordering::Acquire) {
+                (Step::Done(Ok(true)), None)
+            } else {
+                // Atomically ensure `state.sampler_quota` is populated under
+                // `ACTIVE_PERF_REGISTER_LOCK` before publishing an `Active`
+                // slot; if a racing `release_reserved_perf_sampler` reclaimed
+                // the guard before we acquired `_reg_guard`, force acquisition
+                // outside the lock on the next iteration.
+                let has_quota = {
+                    let mut slot = state.sampler_quota.lock();
+                    if slot.is_none() {
+                        if let Some(g) = local_quota.take() {
+                            *slot = Some(g);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if !has_quota {
+                    if let Some(err) = quota_err.take() {
+                        (Step::Done(Err(err)), None)
+                    } else {
+                        (Step::NeedQuota, None)
+                    }
+                } else {
+                    quota_err = None;
+                    let cloned = Arc::clone(state);
+                    let inserted = perf_without_irqs(|| {
+                        let mut empty_idx: Option<usize> = None;
+                        for (idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
+                            let mut g = slot.lock();
+                            match *g {
+                                ActiveSamplerSlot::Reserved { id, .. } if id == state.id => {
+                                    *g = ActiveSamplerSlot::Active(cloned);
+                                    let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                        |c| c.checked_add(1),
+                                    );
+                                    return true;
+                                }
+                                ActiveSamplerSlot::Empty if empty_idx.is_none() => {
+                                    empty_idx = Some(idx);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(idx) = empty_idx {
+                            let mut g = ACTIVE_PERF_SAMPLERS[idx].lock();
+                            if matches!(*g, ActiveSamplerSlot::Empty) {
+                                *g = ActiveSamplerSlot::Active(cloned);
+                                let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |c| c.checked_add(1),
+                                );
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if !inserted {
+                        (
+                            Step::Done(Err(SyscallError::ENOSPC)),
+                            state.sampler_quota.lock().take(),
+                        )
+                    } else {
+                        state.registered.store(true, Ordering::Release);
+                        (Step::Done(Ok(true)), None)
+                    }
+                }
+            }
+        };
+        drop(dropped_quota);
+        match step {
+            Step::Done(res) => {
+                drop(local_quota);
+                return res;
+            }
+            Step::NeedQuota => {
+                force_acquire = true;
+                continue;
             }
         }
-        false
-    });
-    if !inserted {
-        return Err(SyscallError::ENOSPC);
     }
-    state.registered.store(true, Ordering::Release);
-    Ok(true)
 }
 
 /// Unconditionally serialize against `ACTIVE_PERF_REGISTER_LOCK`, clear any
 /// `Active` or `Reserved` slot for `state.id` under `perf_without_irqs`,
-/// release `ACTIVE_PERF_REGISTER_LOCK`, and drop any removed `Arc` strictly
-/// outside all locks.
+/// release `ACTIVE_PERF_REGISTER_LOCK`, and drop any removed `Arc` and quota
+/// guard strictly outside all locks.
 fn unregister_active_perf_sampler(state: &PerfEventState) {
-    let removed: Option<Arc<PerfEventState>> = {
+    let (removed, released_quota): (
+        Option<Arc<PerfEventState>>,
+        Option<mm::LedgerGuard<'static>>,
+    ) = {
         let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
         let was_registered = state.registered.swap(false, Ordering::AcqRel);
         let mut taken: Option<Arc<PerfEventState>> = None;
@@ -23986,7 +24255,7 @@ fn unregister_active_perf_sampler(state: &PerfEventState) {
                         }
                         break;
                     }
-                    ActiveSamplerSlot::Reserved(id) if id == state.id => {
+                    ActiveSamplerSlot::Reserved { id, .. } if id == state.id => {
                         *g = ActiveSamplerSlot::Empty;
                         break;
                     }
@@ -23994,9 +24263,11 @@ fn unregister_active_perf_sampler(state: &PerfEventState) {
                 }
             }
         });
-        taken
+        let quota = state.sampler_quota.lock().take();
+        (taken, quota)
     };
     // Drop strictly outside both `ACTIVE_PERF_REGISTER_LOCK` and `without_interrupts`.
+    drop(released_quota);
     drop(removed);
 }
 
@@ -25455,6 +25726,11 @@ pub struct PerfEventState {
     pub group_leader: spin::Mutex<Option<alloc::sync::Weak<PerfEventState>>>,
     pub paused_output: AtomicBool,
     pub group_members: spin::Mutex<mm::AdmittedVec<alloc::sync::Weak<PerfEventState>>>,
+    /// Creation-time S7 principal charged in `PERF_SAMPLER_LEDGER`.
+    pub sampler_principal: mm::ResourcePrincipal,
+    /// Active S7 `PERF_SAMPLER_LEDGER` slot reservation held while reserved or
+    /// active in `ACTIVE_PERF_SAMPLERS`.
+    pub sampler_quota: spin::Mutex<Option<mm::LedgerGuard<'static>>>,
 }
 
 /// Process-context owner of a `perf_event` FD: when the final user FD closes,
@@ -25493,6 +25769,16 @@ impl PerfEventState {
         self.stopping.load(Ordering::Acquire)
             || self.target_dead.load(Ordering::Acquire)
             || (self.readiness_gen.load(Ordering::Acquire) & PERF_READINESS_DEAD_BIT) != 0
+    }
+
+    /// Pure `PERF_COUNT_SW_DUMMY` events without an attached eBPF program emit
+    /// no kernel-generated samples and must not consume `ACTIVE_PERF_SAMPLERS`
+    /// slots merely because their ring buffer was `mmap`'d (#441 `kc-ebpf-probes-kexec-6`).
+    #[inline]
+    fn needs_active_sampler_slot_on_mmap(&self) -> bool {
+        !(self.ev_type == PERF_TYPE_SOFTWARE
+            && self.config == PERF_COUNT_SW_DUMMY
+            && self.attached_bpf.lock().is_none())
     }
 
     #[cfg(test)]
@@ -26832,14 +27118,33 @@ pub(super) fn mmap_perf_event_transactional<R>(
         return Err(SyscallError::EINVAL);
     }
     // Fast path for subsequent mappings on an already-initialized ring:
-    // clone the backing `Arc` with ZERO locks held before attaching the VMA
-    // (avoiding holding any lock across `ForkInhibitGuard::acquire_and_wait_mm`).
+    // reserve a counted sampler reference BEFORE attaching the VMA so quota/slot
+    // `ENOSPC` never leaks an attached VMA and a racing failed sibling `mmap`
+    // cannot steal our reservation before post-attach promotion, while keeping
+    // ZERO locks held across `attach_vma`.
     if let Some(existing) = state.ring.get() {
         if existing.data_pages != data_pages {
             return Err(SyscallError::EINVAL);
         }
-        let res = attach_vma(Arc::clone(&existing.pages))?;
-        if register_active_perf_sampler(state)? {
+        let reserve_outcome = if state.needs_active_sampler_slot_on_mmap() {
+            reserve_active_perf_sampler(state)?
+        } else {
+            PerfSamplerReserveOutcome::Stopping
+        };
+        let res = match attach_vma(Arc::clone(&existing.pages)) {
+            Ok(r) => r,
+            Err(e) => {
+                if reserve_outcome == PerfSamplerReserveOutcome::Reserved {
+                    release_reserved_perf_sampler(state);
+                }
+                return Err(e);
+            }
+        };
+        if matches!(
+            reserve_outcome,
+            PerfSamplerReserveOutcome::Reserved | PerfSamplerReserveOutcome::AlreadyActive
+        ) && register_active_perf_sampler(state)?
+        {
             arm_hw_pmu_if_needed(state);
         }
         return Ok(res);
@@ -26855,21 +27160,47 @@ pub(super) fn mmap_perf_event_transactional<R>(
         }
         let pages = Arc::clone(&existing.pages);
         drop(_ring_init);
-        let res = attach_vma(pages)?;
-        if register_active_perf_sampler(state)? {
+        let reserve_outcome = if state.needs_active_sampler_slot_on_mmap() {
+            reserve_active_perf_sampler(state)?
+        } else {
+            PerfSamplerReserveOutcome::Stopping
+        };
+        let res = match attach_vma(pages) {
+            Ok(r) => r,
+            Err(e) => {
+                if reserve_outcome == PerfSamplerReserveOutcome::Reserved {
+                    release_reserved_perf_sampler(state);
+                }
+                return Err(e);
+            }
+        };
+        if matches!(
+            reserve_outcome,
+            PerfSamplerReserveOutcome::Reserved | PerfSamplerReserveOutcome::AlreadyActive
+        ) && register_active_perf_sampler(state)?
+        {
             arm_hw_pmu_if_needed(state);
         }
         return Ok(res);
     }
 
-    // Reserve a sampler slot (`ActiveSamplerSlot::Reserved(state.id)`) BEFORE
-    // allocating the ring or attaching the VMA so `ENOSPC` fails closed without
-    // arming PMU or interfering with concurrent `PERF_EVENT_IOC_SET_BPF`.
-    let reserved = reserve_active_perf_sampler(state)?;
+    // Reserve a counted sampler slot BEFORE allocating the ring or attaching
+    // the VMA so `ENOSPC` fails closed without arming PMU or interfering with
+    // concurrent `PERF_EVENT_IOC_SET_BPF` or sibling `mmap` attempts.
+    // Pure `PERF_COUNT_SW_DUMMY` rings without an attached eBPF program do not
+    // consume an active sampler slot.
+    let need_sampler = state.needs_active_sampler_slot_on_mmap();
+    let reserve_outcome = if need_sampler {
+        reserve_active_perf_sampler(state)?
+    } else {
+        PerfSamplerReserveOutcome::Stopping
+    };
     let candidate = match PerfRingBacking::try_new(data_pages, owner_cgroup) {
         Ok(b) => b,
         Err(e) => {
-            release_reserved_perf_sampler(state);
+            if reserve_outcome == PerfSamplerReserveOutcome::Reserved {
+                release_reserved_perf_sampler(state);
+            }
             return Err(e);
         }
     };
@@ -26878,14 +27209,20 @@ pub(super) fn mmap_perf_event_transactional<R>(
         Ok(r) => r,
         Err(e) => {
             drop(candidate);
-            release_reserved_perf_sampler(state);
+            if reserve_outcome == PerfSamplerReserveOutcome::Reserved {
+                release_reserved_perf_sampler(state);
+            }
             return Err(e);
         }
     };
     state.publish_mapped_ring(candidate);
     // Commit sampler registration (promoting `Reserved` -> `Active`) and arm
     // hardware PMU strictly AFTER ring publication and VMA attachment succeed.
-    if reserved && register_active_perf_sampler(state)? {
+    if matches!(
+        reserve_outcome,
+        PerfSamplerReserveOutcome::Reserved | PerfSamplerReserveOutcome::AlreadyActive
+    ) && register_active_perf_sampler(state)?
+    {
         arm_hw_pmu_if_needed(state);
     }
     Ok(res)
@@ -27700,13 +28037,14 @@ pub(super) fn sys_perf_event_open(
             if (config & 1) != 0 {
                 return Err(SyscallError::EOPNOTSUPP);
             }
+            // Require a registered symbol name (`config1 != 0`) so instruction
+            // boundaries can be verified from function entry; reject raw
+            // address kprobes (`config1 == 0`) fail-closed (#441 `kc-ebpf-probes-kexec-8`).
             let (sym_name, sym_off, addr) = if config1 != 0 {
                 let sym = copy_perf_user_str(config1 as *const u8, 64)?;
                 let resolved = trace::probes::resolve_kprobe_target_addr(&sym, config2)
                     .ok_or(SyscallError::ENOENT)?;
                 (sym, config2, resolved)
-            } else if config2 != 0 {
-                (alloc::string::String::new(), 0, config2)
             } else {
                 return Err(SyscallError::EINVAL);
             };
@@ -27897,6 +28235,12 @@ pub(super) fn sys_perf_event_open(
         group_leader: spin::Mutex::new(group_leader.as_ref().map(|o| Arc::downgrade(&o.state))),
         paused_output: AtomicBool::new(false),
         group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+        sampler_principal: if opener_has_perfmon {
+            mm::ResourcePrincipal::effective_host_uid(0, true)
+        } else {
+            crate::resource_owner::current_effective_host_principal()
+        },
+        sampler_quota: spin::Mutex::new(None),
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
@@ -30384,6 +30728,359 @@ impl BpfMapEntries {
     }
 }
 
+/// Cache-line-aligned spinlock stripe for [`BpfFlatArrayStorage`], preventing
+/// false sharing across concurrent CPUs updating `PERCPU_ARRAY` or disjoint
+/// `ARRAY` buckets (#441 `kc-ebpf-probes-kexec-11`).
+#[repr(align(64))]
+struct FlatArrayStripeLock {
+    lock: spin::Mutex<()>,
+}
+
+impl FlatArrayStripeLock {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            lock: spin::Mutex::new(()),
+        }
+    }
+}
+
+/// Contiguous zeroed backing storage with striped cache-line-aligned locks for
+/// `BPF_MAP_TYPE_ARRAY` and `BPF_MAP_TYPE_PERCPU_ARRAY` (#441
+/// `kc-ebpf-probes-kexec-11`).
+///
+/// - `BPF_MAP_TYPE_PERCPU_ARRAY`: uses a 64-byte-aligned SoA layout
+///   (`cpu_idx * cpu_slab_len + idx * percpu_stride`) with one cache-line-aligned
+///   stripe lock per CPU slot (`0..num_cpus`), eliminating both cross-CPU lock
+///   contention and cross-CPU data-cache false sharing on all BPF hot paths.
+/// - `BPF_MAP_TYPE_ARRAY`: allocates up to 64 striped locks indexed by
+///   `idx % stripes.len()`, eliminating both `O(max_entries)` per-entry heap
+///   allocations and global `entries.lock()` contention.
+pub struct BpfFlatArrayStorage {
+    /// 64-byte-aligned fixed-length interior-mutable backing buffer; raw
+    /// pointers are derived via `self.backing.as_ptr()` (NEVER `as_slice()`)
+    /// so concurrent disjoint stripe accesses never trigger whole-buffer
+    /// Stacked Borrows retags and every per-CPU slab starts on its own 64-byte
+    /// hardware cache line.
+    backing: mm::AdmittedVec<mm::Aligned64Cells>,
+    total_len: usize,
+    max_entries: usize,
+    value_size: usize,
+    percpu_stride: usize,
+    /// Per-CPU slab stride in bytes (64-byte aligned when `is_percpu`, else 0).
+    cpu_slab_len: usize,
+    num_cpus: usize,
+    is_percpu: bool,
+    stripes: mm::AdmittedVec<FlatArrayStripeLock>,
+}
+
+// SAFETY: `backing` is an immutable, fixed-length, 64-byte-aligned
+// `AdmittedVec<Aligned64Cells>` whose heap allocation is never reallocated
+// after construction. Every stripe `s` guards a mathematically disjoint set
+// of byte ranges inside `backing`:
+// - `is_percpu == true`: stripe `c` owns `[c * cpu_slab_len .. c * cpu_slab_len + max_entries * percpu_stride)`.
+// - `is_percpu == false`: stripe `s` owns `{ idx * value_size .. +value_size | idx % stripes.len() == s }`.
+// Deriving raw pointers directly from `backing.as_ptr()` (no whole-buffer `&[_]`
+// retag) while holding the owning stripe lock guarantees zero data races, zero
+// overlapping `&mut` references, and Stacked/Tree Borrows soundness.
+unsafe impl Send for BpfFlatArrayStorage {}
+unsafe impl Sync for BpfFlatArrayStorage {}
+
+impl BpfFlatArrayStorage {
+    fn try_new(
+        is_percpu: bool,
+        max_entries: u32,
+        value_size: u32,
+        num_cpus: u32,
+    ) -> Result<Self, SyscallError> {
+        let max_entries_usize = max_entries as usize;
+        let value_size_usize = value_size as usize;
+        let num_cpus_usize = if is_percpu {
+            num_cpus.max(1) as usize
+        } else {
+            1
+        };
+        let percpu_stride = if is_percpu {
+            bpf_percpu_stride(value_size)
+        } else {
+            value_size_usize
+        };
+        let (cpu_slab_len, total_len) = if is_percpu {
+            let raw_slab = max_entries_usize
+                .checked_mul(percpu_stride)
+                .ok_or(SyscallError::ENOMEM)?;
+            let aligned_slab = raw_slab
+                .checked_next_multiple_of(64)
+                .ok_or(SyscallError::ENOMEM)?;
+            let total = aligned_slab
+                .checked_mul(num_cpus_usize)
+                .ok_or(SyscallError::ENOMEM)?;
+            (aligned_slab, total)
+        } else {
+            let total = max_entries_usize
+                .checked_mul(value_size_usize)
+                .ok_or(SyscallError::ENOMEM)?;
+            (0, total)
+        };
+        let backing = mm::AdmittedVec::try_zeroed_aligned64(mm::HeapClass::CoreProcess, total_len)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let num_stripes = if is_percpu {
+            num_cpus_usize
+        } else {
+            max_entries_usize.clamp(1, 64)
+        };
+        let mut stripes: mm::AdmittedVec<FlatArrayStripeLock> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        stripes
+            .try_reserve(num_stripes)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for _ in 0..num_stripes {
+            stripes
+                .try_push(FlatArrayStripeLock::new())
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        Ok(Self {
+            backing,
+            total_len,
+            max_entries: max_entries_usize,
+            value_size: value_size_usize,
+            percpu_stride,
+            cpu_slab_len,
+            num_cpus: num_cpus_usize,
+            is_percpu,
+            stripes,
+        })
+    }
+
+    #[inline]
+    fn elem_size(&self) -> usize {
+        self.percpu_stride * self.num_cpus
+    }
+
+    #[inline]
+    fn slice_offset(&self, idx: usize, cpu_idx: usize) -> Option<usize> {
+        if idx >= self.max_entries || cpu_idx >= self.num_cpus {
+            return None;
+        }
+        let off = if self.is_percpu {
+            cpu_idx
+                .checked_mul(self.cpu_slab_len)?
+                .checked_add(idx.checked_mul(self.percpu_stride)?)?
+        } else {
+            idx.checked_mul(self.value_size)?
+        };
+        if off.checked_add(self.value_size)? <= self.total_len {
+            Some(off)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn stripe_for(&self, idx: usize, cpu_idx: usize) -> &FlatArrayStripeLock {
+        let s = if self.is_percpu {
+            cpu_idx % self.stripes.len()
+        } else {
+            idx % self.stripes.len()
+        };
+        &self.stripes.as_slice()[s]
+    }
+
+    #[inline]
+    unsafe fn slot_ref(&self, off: usize, len: usize) -> &[u8] {
+        let base = core::cell::UnsafeCell::raw_get(
+            self.backing.as_ptr().cast::<core::cell::UnsafeCell<u8>>(),
+        ) as *const u8;
+        // lint-repr-c-copy: allow (contiguous u8 byte buffer slice inside flat BPF array)
+        core::slice::from_raw_parts(base.add(off), len)
+    }
+
+    #[inline]
+    unsafe fn slot_mut<'a>(
+        &'a self,
+        _guard: &'a mut spin::MutexGuard<'_, ()>,
+        off: usize,
+        len: usize,
+    ) -> &'a mut [u8] {
+        let base = core::cell::UnsafeCell::raw_get(
+            self.backing.as_ptr().cast::<core::cell::UnsafeCell<u8>>(),
+        );
+        // lint-repr-c-copy: allow (contiguous u8 byte buffer slice inside flat BPF array)
+        core::slice::from_raw_parts_mut(base.add(off), len)
+    }
+
+    fn lookup_full(&self, idx: usize, out: &mut [u8]) -> bool {
+        if idx >= self.max_entries || out.len() != self.elem_size() {
+            return false;
+        }
+        if self.is_percpu {
+            let entry_off = idx * self.percpu_stride;
+            for c in 0..self.num_cpus {
+                let _g = self.stripes.as_slice()[c].lock.lock();
+                let dst_off = c * self.percpu_stride;
+                let src_off = c * self.cpu_slab_len + entry_off;
+                // SAFETY: Stripe `c` exclusively owns `[src_off..src_off + percpu_stride]`.
+                let src = unsafe { self.slot_ref(src_off, self.percpu_stride) };
+                out[dst_off..dst_off + self.percpu_stride].copy_from_slice(src);
+            }
+            true
+        } else {
+            let _g = self.stripe_for(idx, 0).lock.lock();
+            let off = idx * self.value_size;
+            // SAFETY: Stripe `idx % num_stripes` exclusively owns `[off..off + value_size]`.
+            let src = unsafe { self.slot_ref(off, self.value_size) };
+            out.copy_from_slice(src);
+            true
+        }
+    }
+
+    /// Userspace full-element write. Caller MUST hold `BpfMapState::entries`
+    /// when `check_frozen == true` so `BPF_MAP_FREEZE` cannot interleave
+    /// mid-loop and leave a partially written `PERCPU_ARRAY` element.
+    fn update_full(
+        &self,
+        idx: usize,
+        val: &[u8],
+        frozen: &AtomicBool,
+        check_frozen: bool,
+    ) -> Result<(), SyscallError> {
+        if idx >= self.max_entries {
+            return Err(SyscallError::E2BIG);
+        }
+        if val.len() != self.elem_size() {
+            return Err(SyscallError::EINVAL);
+        }
+        if check_frozen && frozen.load(Ordering::Acquire) {
+            return Err(SyscallError::EPERM);
+        }
+        if self.is_percpu {
+            let entry_off = idx * self.percpu_stride;
+            for c in 0..self.num_cpus {
+                let mut g = self.stripes.as_slice()[c].lock.lock();
+                let src_off = c * self.percpu_stride;
+                let dst_off = c * self.cpu_slab_len + entry_off;
+                // SAFETY: Stripe `c` exclusively owns `[dst_off..dst_off + percpu_stride]`.
+                let dst = unsafe { self.slot_mut(&mut g, dst_off, self.percpu_stride) };
+                dst.copy_from_slice(&val[src_off..src_off + self.percpu_stride]);
+            }
+            Ok(())
+        } else {
+            let mut g = self.stripe_for(idx, 0).lock.lock();
+            let off = idx * self.value_size;
+            // SAFETY: Stripe `idx % num_stripes` exclusively owns `[off..off + value_size]`.
+            let dst = unsafe { self.slot_mut(&mut g, off, self.value_size) };
+            dst.copy_from_slice(val);
+            Ok(())
+        }
+    }
+
+    fn lookup_cpu(&self, idx: usize, cpu_id: u32, out: &mut [u8], irq: bool) -> bool {
+        if out.len() != self.value_size {
+            return false;
+        }
+        let cpu_idx = if self.is_percpu {
+            (cpu_id as usize) % self.num_cpus
+        } else {
+            0
+        };
+        let Some(off) = self.slice_offset(idx, cpu_idx) else {
+            return false;
+        };
+        let stripe = self.stripe_for(idx, cpu_idx);
+        let _g = if irq {
+            match stripe.lock.try_lock() {
+                Some(g) => g,
+                None => return false,
+            }
+        } else {
+            stripe.lock.lock()
+        };
+        // SAFETY: Holding `stripe.lock` grants exclusive access to `[off..off + value_size]`.
+        let src = unsafe { self.slot_ref(off, self.value_size) };
+        out.copy_from_slice(src);
+        true
+    }
+
+    fn update_cpu(
+        &self,
+        idx: usize,
+        cpu_id: u32,
+        val: &[u8],
+        irq: bool,
+    ) -> Result<(), SyscallError> {
+        if val.len() != self.value_size {
+            return Err(SyscallError::EINVAL);
+        }
+        let cpu_idx = if self.is_percpu {
+            (cpu_id as usize) % self.num_cpus
+        } else {
+            0
+        };
+        let Some(off) = self.slice_offset(idx, cpu_idx) else {
+            return Err(SyscallError::E2BIG);
+        };
+        let stripe = self.stripe_for(idx, cpu_idx);
+        let mut g = if irq {
+            match stripe.lock.try_lock() {
+                Some(g) => g,
+                None => return Err(SyscallError::EAGAIN),
+            }
+        } else {
+            stripe.lock.lock()
+        };
+        // SAFETY: Holding `stripe.lock` grants exclusive access to `[off..off + value_size]`.
+        let dst = unsafe { self.slot_mut(&mut g, off, self.value_size) };
+        dst.copy_from_slice(val);
+        Ok(())
+    }
+
+    fn merge_cpu(
+        &self,
+        idx: usize,
+        cpu_id: u32,
+        orig: &[u8],
+        val: &[u8],
+        irq: bool,
+    ) -> Result<(), SyscallError> {
+        if val.len() != self.value_size || orig.len() != self.value_size {
+            return Err(SyscallError::EINVAL);
+        }
+        let cpu_idx = if self.is_percpu {
+            (cpu_id as usize) % self.num_cpus
+        } else {
+            0
+        };
+        let Some(off) = self.slice_offset(idx, cpu_idx) else {
+            return Err(SyscallError::ENOENT);
+        };
+        let stripe = self.stripe_for(idx, cpu_idx);
+        let mut g = if irq {
+            match stripe.lock.try_lock() {
+                Some(g) => g,
+                None => return Err(SyscallError::EAGAIN),
+            }
+        } else {
+            stripe.lock.lock()
+        };
+        // SAFETY: Holding `stripe.lock` grants exclusive access to `[off..off + value_size]`.
+        let stored = unsafe { self.slot_mut(&mut g, off, self.value_size) };
+        for ((to, new), old) in stored.chunks_mut(8).zip(val.chunks(8)).zip(orig.chunks(8)) {
+            if new != old {
+                to.copy_from_slice(new);
+            }
+        }
+        Ok(())
+    }
+
+    /// Quiesce all in-flight userspace writers across every stripe after
+    /// `frozen` has been latched `true`.
+    fn barrier_all_stripes(&self) {
+        for stripe in self.stripes.as_slice() {
+            let _g = stripe.lock.lock();
+        }
+    }
+}
+
 pub struct BpfMapState {
     pub id: u32,
     pub map_type: u32,
@@ -30407,6 +31104,8 @@ pub struct BpfMapState {
     pub prog_slots: spin::Mutex<mm::AdmittedVec<Option<Arc<BpfProgState>>>>,
     pub ringbuf: spin::Once<BpfRingBufBacking>,
     pub ringbuf_bytes: AtomicU64,
+    /// Contiguous striped storage for `BPF_MAP_TYPE_ARRAY` / `BPF_MAP_TYPE_PERCPU_ARRAY`.
+    pub flat_array: Option<BpfFlatArrayStorage>,
 }
 
 impl BpfMapState {
@@ -30542,6 +31241,9 @@ impl BpfMapState {
             if self.frozen.swap(true, Ordering::AcqRel) {
                 return Err(SyscallError::EBUSY);
             }
+            if let Some(ref flat) = self.flat_array {
+                flat.barrier_all_stripes();
+            }
         }
         Ok(())
     }
@@ -30674,6 +31376,9 @@ impl BpfMapState {
             if idx >= self.max_entries {
                 return false;
             }
+            if let Some(ref flat) = self.flat_array {
+                return flat.lookup_full(idx as usize, out);
+            }
         }
         let mut entries = self.entries.lock();
         if let Some(pos) = entries.find_pos(self.is_array_like(), self.is_hash_family(), key) {
@@ -30782,6 +31487,10 @@ impl BpfMapState {
             }
             let kbytes = cursor.to_ne_bytes();
             key_out.copy_from_slice(&kbytes);
+            if let Some(ref flat) = self.flat_array {
+                let _ = flat.lookup_full(cursor as usize, val_out);
+                return Ok(Some(cursor.saturating_add(1)));
+            }
             let entries = self.entries.lock();
             if let Some(pos) = entries.find_pos(true, false, &kbytes) {
                 val_out.copy_from_slice(entries.items.as_slice()[pos].val.as_slice());
@@ -30848,6 +31557,19 @@ impl BpfMapState {
             ]);
             if idx >= self.max_entries {
                 return Err(SyscallError::E2BIG);
+            }
+            if let Some(ref flat) = self.flat_array {
+                // Serialize userspace full writes with `BPF_MAP_FREEZE` via
+                // `self.entries.lock()` (same lock order `entries -> stripe`
+                // used by `freeze()`), preventing partial multi-CPU torn writes
+                // while keeping eBPF/IRQ per-CPU paths strictly stripe-only.
+                let _freeze_serial = self.entries.lock();
+                return flat.update_full(
+                    idx as usize,
+                    val_owned.as_slice(),
+                    &self.frozen,
+                    check_frozen,
+                );
             }
         }
         let mut key_opt = Some(key_owned);
@@ -31111,6 +31833,9 @@ impl BpfMapState {
             let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
             if idx >= self.max_entries {
                 return Err(SyscallError::E2BIG);
+            }
+            if let Some(ref flat) = self.flat_array {
+                return flat.update_cpu(idx as usize, cpu_id, val, false);
             }
         }
         let ncpus = self.num_cpus.max(1) as usize;
@@ -31754,6 +32479,9 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             if idx >= self.max_entries {
                 return false;
             }
+            if let Some(ref flat) = self.flat_array {
+                return flat.lookup_cpu(idx as usize, cpu_id, out, false);
+            }
         }
         let mut entries = self.entries.lock();
         if let Some(pos) = entries.find_pos(self.is_array_like(), self.is_hash_family(), key) {
@@ -31799,6 +32527,19 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             )
         {
             return SyscallError::EINVAL as i64;
+        }
+        if let Some(ref flat) = self.flat_array {
+            if flags == BPF_NOEXIST {
+                return SyscallError::EEXIST as i64;
+            }
+            let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
+            if idx >= self.max_entries {
+                return SyscallError::E2BIG as i64;
+            }
+            return match flat.update_cpu(idx as usize, cpu_id, val, false) {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            };
         }
         let Ok(key_owned) = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, key)
         else {
@@ -31973,6 +32714,9 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             if idx >= self.max_entries {
                 return false;
             }
+            if let Some(ref flat) = self.flat_array {
+                return flat.lookup_cpu(idx as usize, cpu_id, out, true);
+            }
         }
         let Some(entries) = self.entries.try_lock() else {
             return false;
@@ -32013,6 +32757,15 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             if idx >= self.max_entries {
                 return SyscallError::E2BIG as i64;
             }
+            if let Some(ref flat) = self.flat_array {
+                if flags == BPF_NOEXIST {
+                    return SyscallError::EEXIST as i64;
+                }
+                return match flat.update_cpu(idx as usize, cpu_id, val, true) {
+                    Ok(()) => 0,
+                    Err(e) => e as i64,
+                };
+            }
         }
         let Some(mut entries) = self.entries.try_lock() else {
             return SyscallError::EAGAIN as i64;
@@ -32048,6 +32801,16 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
     }
 
     fn write_back(&self, key: &[u8], cpu_id: u32, orig: &[u8], val: &[u8]) -> i64 {
+        if let Some(ref flat) = self.flat_array {
+            if key.len() != self.key_size as usize {
+                return SyscallError::EINVAL as i64;
+            }
+            let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
+            return match flat.merge_cpu(idx as usize, cpu_id, orig, val, false) {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            };
+        }
         match self.merge_value(&mut self.entries.lock(), key, cpu_id, orig, val) {
             Ok(()) => 0,
             Err(e) => e as i64,
@@ -32055,6 +32818,16 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
     }
 
     fn write_back_irq(&self, key: &[u8], cpu_id: u32, orig: &[u8], val: &[u8]) -> i64 {
+        if let Some(ref flat) = self.flat_array {
+            if key.len() != self.key_size as usize {
+                return SyscallError::EINVAL as i64;
+            }
+            let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
+            return match flat.merge_cpu(idx as usize, cpu_id, orig, val, true) {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            };
+        }
         let Some(mut entries) = self.entries.try_lock() else {
             return SyscallError::EAGAIN as i64;
         };
@@ -33486,22 +34259,25 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let can_write = (map_flags & BPF_F_RDONLY) == 0;
             let mut entries: mm::AdmittedVec<BpfMapEntry> =
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            if matches!(
-                map_type,
-                BPF_MAP_TYPE_ARRAY
-                    | BPF_MAP_TYPE_PERCPU_ARRAY
-                    | BPF_MAP_TYPE_DEVMAP
-                    | BPF_MAP_TYPE_CPUMAP
-            ) {
+            let flat_array = if matches!(map_type, BPF_MAP_TYPE_ARRAY | BPF_MAP_TYPE_PERCPU_ARRAY) {
+                // Contiguous zeroed allocation + cache-line-aligned per-CPU/striped
+                // locks (#441 `kc-ebpf-probes-kexec-11`): eliminates `O(max_entries)`
+                // per-slot heap allocations and global `entries.lock()` contention.
+                Some(BpfFlatArrayStorage::try_new(
+                    map_type == BPF_MAP_TYPE_PERCPU_ARRAY,
+                    max_entries,
+                    value_size,
+                    num_cpus,
+                )?)
+            } else {
+                None
+            };
+            if matches!(map_type, BPF_MAP_TYPE_DEVMAP | BPF_MAP_TYPE_CPUMAP) {
                 // P1-2: Pre-allocate zeroed slots for all `0..max_entries` at
                 // `BPF_MAP_CREATE` time (Linux `array_map_alloc` semantics) so
                 // `#BP`/IRQ tracing eBPF `update_copy_cpu_irq` updates in place
                 // with zero heap allocation and never drops writes with `-EAGAIN`.
-                let val_storage_len = if map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
-                    bpf_percpu_stride(value_size).saturating_mul(num_cpus.max(1) as usize)
-                } else {
-                    value_size as usize
-                };
+                let val_storage_len = value_size as usize;
                 entries
                     .try_reserve(max_entries as usize)
                     .map_err(|_| SyscallError::ENOMEM)?;
@@ -33559,6 +34335,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 prog_slots: spin::Mutex::new(prog_slots),
                 ringbuf: ringbuf_once,
                 ringbuf_bytes: AtomicU64::new(0),
+                flat_array,
             })
             .map_err(|_| SyscallError::ENOMEM)?;
             register_weak_bpf_obj(&BPF_MAP_REGISTRY, id, &state)?;
@@ -34034,10 +34811,16 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             })
             .ok_or(SyscallError::ESRCH)?;
 
-            let cpu_id = cpu_local::current_cpu_id() as u32;
             let start_ns = crate::time::monotonic_ns();
             let mut last_retval = 0u64;
-            for _ in 0..repeat {
+            for iter in 0..repeat {
+                if crate::signal::pending_fatal_signal(pid).is_some() {
+                    return Err(SyscallError::EINTR);
+                }
+                if iter > 0 {
+                    crate::scheduler_hook::cond_resched();
+                }
+                let cpu_id = cpu_local::current_cpu_id() as u32;
                 let ktime = crate::time::monotonic_ns();
                 let mut env = crate::ebpf::BpfExecEnv::new(
                     prog.bound_maps.as_slice(),
@@ -35796,6 +36579,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("lru map");
         assert_eq!(
@@ -35967,6 +36751,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("iter hash");
         assert_eq!(
@@ -36058,6 +36843,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("roll_lru");
         assert_eq!(
@@ -36199,6 +36985,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("comp_hash map");
         assert_eq!(
@@ -36279,6 +37066,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("lru1 map");
         assert_eq!(
@@ -36424,6 +37212,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("ringbuf map");
         assert_eq!(rb.ringbuf_output(b"abcdefgh", 0), 0);
@@ -36504,6 +37293,8 @@ mod uring_wave4_tests {
                     group_members: spin::Mutex::new(mm::AdmittedVec::new(
                         mm::HeapClass::CoreProcess,
                     )),
+                    sampler_principal: mm::ResourcePrincipal::effective_host_uid(0, true),
+                    sampler_quota: spin::Mutex::new(None),
                 })
                 .expect("perf event")
             };
@@ -36599,6 +37390,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("map")
     }
@@ -36765,6 +37557,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("percpu hash");
         assert_eq!(pc_hash.storage_val_size(), 16); // 2 CPUs * 8-byte aligned stride
@@ -36807,6 +37600,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("percpu array");
         let mut zero_slot = [0xffu8; 8];
@@ -36882,6 +37676,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(slots),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("prog array");
         let raw_noop = [[0xb7, 0, 0, 0, 42, 0, 0, 0], [0x95, 0, 0, 0, 0, 0, 0, 0]];
@@ -37056,6 +37851,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: rb_once,
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("rb map");
         let rb = rb_map.ringbuf.get().unwrap();
@@ -37190,6 +37986,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("result map");
 
@@ -37319,6 +38116,8 @@ mod uring_wave4_tests {
             group_leader: spin::Mutex::new(None),
             paused_output: AtomicBool::new(false),
             group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            sampler_principal: mm::ResourcePrincipal::effective_host_uid(0, true),
+            sampler_quota: spin::Mutex::new(None),
         })
         .expect("kp perf state");
         let kp_owner = PerfEventFdOwner {
@@ -37414,6 +38213,8 @@ mod uring_wave4_tests {
             group_leader: spin::Mutex::new(None),
             paused_output: AtomicBool::new(false),
             group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            sampler_principal: mm::ResourcePrincipal::effective_host_uid(0, true),
+            sampler_quota: spin::Mutex::new(None),
         })
         .expect("up perf state");
         let up_owner = PerfEventFdOwner {
@@ -37495,6 +38296,8 @@ mod uring_wave4_tests {
             group_leader: spin::Mutex::new(None),
             paused_output: AtomicBool::new(false),
             group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            sampler_principal: mm::ResourcePrincipal::effective_host_uid(0, true),
+            sampler_quota: spin::Mutex::new(None),
         })
         .expect("tp perf state");
         let tp_owner = PerfEventFdOwner {
@@ -38715,6 +39518,7 @@ mod uring_wave4_tests {
             frozen: AtomicBool::new(false),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
         })
         .expect("tramp map");
 
@@ -38856,6 +39660,7 @@ mod uring_wave4_tests {
                 frozen: AtomicBool::new(false),
                 ringbuf: spin::Once::new(),
                 ringbuf_bytes: AtomicU64::new(0),
+                flat_array: None,
             })
             .expect("redirect map")
         };
@@ -40294,6 +41099,8 @@ mod uring_wave4_tests {
             group_leader: spin::Mutex::new(None),
             paused_output: AtomicBool::new(false),
             group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            sampler_principal: mm::ResourcePrincipal::effective_host_uid(0, true),
+            sampler_quota: spin::Mutex::new(None),
         })
         .expect("test perf state")
     }
@@ -42945,7 +43752,10 @@ mod uring_wave4_tests {
         // Step 1: Reserve a sampler slot (as first-`mmap` does before ring
         // allocation/VMA attachment): `registered` MUST stay `false` and PMU
         // MUST NOT arm even if `IOC_PERIOD` / `ENABLE` runs concurrently.
-        assert_eq!(reserve_active_perf_sampler(&hw), Ok(true));
+        assert_eq!(
+            reserve_active_perf_sampler(&hw),
+            Ok(PerfSamplerReserveOutcome::Reserved)
+        );
         assert!(!hw.registered.load(Ordering::Acquire));
         assert_eq!(perf_event_ioc_period(&hw, 200_000), Ok(()));
         assert_eq!(hw.hw_pmu_state.load(Ordering::Acquire), 0);
@@ -44803,8 +45613,11 @@ mod uring_wave4_tests {
 
         // Simulate first mmap on the already-retired descriptor (exactly as
         // `mmap_perf_event_transactional` does after `reserve_active_perf_sampler`
-        // returns `Ok(false)`).
-        assert_eq!(reserve_active_perf_sampler(&st), Ok(false));
+        // returns `Ok(PerfSamplerReserveOutcome::Stopping)`).
+        assert_eq!(
+            reserve_active_perf_sampler(&st),
+            Ok(PerfSamplerReserveOutcome::Stopping)
+        );
         let retired_backing = PerfRingBacking::try_new_hosted_for_test(1).expect("retired ring");
         st.publish_mapped_ring(retired_backing);
         assert_eq!(
@@ -63225,5 +64038,381 @@ mod uring_wave4_tests {
         );
         drain_cq();
         drop(fixture);
+    }
+
+    #[test]
+    fn perf_sampler_quota_root_reserve_and_dummy_skip() {
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1. Helper to construct a standalone `PerfEventState` for a given principal.
+        let make_uid_ev = |id: u64, config: u64, principal: mm::ResourcePrincipal| {
+            Arc::try_new(PerfEventState {
+                id,
+                ev_type: PERF_TYPE_SOFTWARE,
+                config,
+                target_pid: None,
+                target_generation: None,
+                target_revocation_gen: None,
+                target_exec_gen: None,
+                opener_has_perfmon: principal.eligible_for_root_reserve(),
+                inherit: false,
+                readiness_seq: AtomicU64::new(0),
+                readiness_gen: AtomicU64::new(0),
+                latest_notif_id: AtomicU64::new(0),
+                live_poll_overflow_notif: AtomicU64::new(0),
+                live_uring_overflow_notif: AtomicU64::new(0),
+                retire_poll_overflow_state: AtomicU64::new(0),
+                retire_uring_overflow_cutoff: AtomicU64::new(0),
+                stopping: AtomicBool::new(false),
+                target_dead: AtomicBool::new(false),
+                target_cpu: -1,
+                read_format: 0,
+                exclude_user: false,
+                exclude_kernel: true,
+                sample_period: AtomicU64::new(1),
+                sample_type: PERF_SAMPLE_IP,
+                sample_ticks: AtomicU64::new(0),
+                enabled: AtomicBool::new(true),
+                registered: AtomicBool::new(false),
+                hw_pmu_state: AtomicU64::new(0),
+                pmu_ctl_lock: spin::Mutex::new(()),
+                sample_cfg_seq: AtomicU64::new(0),
+                tp_hits: AtomicU64::new(0),
+                probe_slot_id: AtomicU64::new(0),
+                lifecycle: spin::Mutex::new(PerfEventLifecycle::new(true, 0, 0, 0, false)),
+                group_op_lock: spin::Mutex::new(()),
+                ring_init_lock: PerfSleepLock::new(),
+                ring: spin::Once::new(),
+                attached_bpf: spin::Mutex::new(None),
+                is_group_leader: AtomicBool::new(true),
+                group_leader: spin::Mutex::new(None),
+                paused_output: AtomicBool::new(false),
+                group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                sampler_principal: principal,
+                sampler_quota: spin::Mutex::new(None),
+            })
+            .expect("uid perf state")
+        };
+
+        let uid_a = mm::ResourcePrincipal::effective_host_uid(41001, false);
+        let uid_b = mm::ResourcePrincipal::effective_host_uid(41002, false);
+        let root_p = mm::ResourcePrincipal::effective_host_uid(0, true);
+
+        // Pure `PERF_COUNT_SW_DUMMY` without attached BPF does NOT need an
+        // `ACTIVE_PERF_SAMPLERS` slot on `mmap`.
+        let dummy = make_uid_ev(99_800, PERF_COUNT_SW_DUMMY, uid_a);
+        assert!(!dummy.needs_active_sampler_slot_on_mmap());
+
+        // 2. Unprivileged UID is capped at `PERF_SAMPLER_PER_UID_LIMIT` (8) active
+        //    samplers, while a distinct UID can still register and root remains
+        //    protected by `PERF_SAMPLER_ROOT_RESERVE` (16).
+        let mut owned_a = alloc::vec::Vec::new();
+        for i in 0..PERF_SAMPLER_PER_UID_LIMIT {
+            let ev = make_uid_ev(99_810 + i, PERF_COUNT_SW_TASK_CLOCK, uid_a);
+            assert_eq!(register_active_perf_sampler(&ev), Ok(true));
+            owned_a.push(ev);
+        }
+        // 9th sampler for uid_a fails closed with ENOSPC.
+        let extra_a = make_uid_ev(99_899, PERF_COUNT_SW_TASK_CLOCK, uid_a);
+        assert_eq!(
+            register_active_perf_sampler(&extra_a),
+            Err(SyscallError::ENOSPC)
+        );
+        // Independent UID B and root still succeed.
+        let ev_b = make_uid_ev(99_900, PERF_COUNT_SW_TASK_CLOCK, uid_b);
+        assert_eq!(register_active_perf_sampler(&ev_b), Ok(true));
+        let ev_root = make_uid_ev(99_901, PERF_COUNT_SW_TASK_CLOCK, root_p);
+        assert_eq!(register_active_perf_sampler(&ev_root), Ok(true));
+
+        // Cleanup restores ledger & sampler table cleanly.
+        unregister_active_perf_sampler(&ev_root);
+        unregister_active_perf_sampler(&ev_b);
+        for ev in &owned_a {
+            unregister_active_perf_sampler(ev);
+        }
+        assert_eq!(
+            PERF_SAMPLER_LEDGER.owner_used(uid_a.owner),
+            0,
+            "quota must release to 0 after unregistration"
+        );
+
+        // 3. Releasing a speculative reservation before `register_active_perf_sampler`
+        //    must still install a ledger guard inside `ACTIVE_PERF_REGISTER_LOCK`
+        //    so no `Active` sampler can ever exist with `sampler_quota == None`.
+        //    Additionally, refcounted `Reserved` slots prevent one failed sibling
+        //    `mmap` from stealing a concurrent holder's reservation.
+        let ev_race = make_uid_ev(99_910, PERF_COUNT_SW_TASK_CLOCK, uid_a);
+        assert_eq!(
+            reserve_active_perf_sampler(&ev_race),
+            Ok(PerfSamplerReserveOutcome::Reserved)
+        );
+        assert_eq!(
+            reserve_active_perf_sampler(&ev_race),
+            Ok(PerfSamplerReserveOutcome::Reserved)
+        );
+        // First sibling fails and releases its ref -> slot & quota remain held for sibling 2.
+        release_reserved_perf_sampler(&ev_race);
+        assert!(ev_race.sampler_quota.lock().is_some());
+        assert_eq!(PERF_SAMPLER_LEDGER.owner_used(uid_a.owner), 1);
+        // Second sibling also fails -> final ref release clears slot & quota cleanly.
+        release_reserved_perf_sampler(&ev_race);
+        assert!(ev_race.sampler_quota.lock().is_none());
+        assert_eq!(PERF_SAMPLER_LEDGER.owner_used(uid_a.owner), 0);
+        // Subsequent registration re-acquires and installs quota atomically.
+        assert_eq!(register_active_perf_sampler(&ev_race), Ok(true));
+        assert!(
+            ev_race.sampler_quota.lock().is_some(),
+            "active sampler must always hold a PERF_SAMPLER_LEDGER guard"
+        );
+        assert_eq!(PERF_SAMPLER_LEDGER.owner_used(uid_a.owner), 1);
+        unregister_active_perf_sampler(&ev_race);
+        assert_eq!(PERF_SAMPLER_LEDGER.owner_used(uid_a.owner), 0);
+    }
+
+    #[test]
+    fn flat_percpu_array_and_array_bypass_global_entries_lock() {
+        use crate::ebpf::BpfMapRuntime;
+        mm::publish_heap_budgets();
+
+        // 1. Flat `PERCPU_ARRAY`: single 64-byte-aligned `Aligned64Cells` backing
+        //    buffer with 64-byte-aligned SoA per-CPU slabs, per-CPU stripe locks,
+        //    independent of `entries.lock()`.
+        let flat_pc = BpfFlatArrayStorage::try_new(true, 4, 8, 4).expect("flat percpu");
+        assert_eq!((flat_pc.backing.as_ptr() as usize) % 64, 0);
+        assert_eq!(flat_pc.cpu_slab_len % 64, 0);
+        assert!(flat_pc.cpu_slab_len >= 64);
+        let pc_map = Arc::try_new(BpfMapState {
+            id: 99_701,
+            map_type: BPF_MAP_TYPE_PERCPU_ARRAY,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 4,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 4,
+            uref: AtomicUsize::new(1),
+            owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: spin::Once::new(),
+            ringbuf_bytes: AtomicU64::new(0),
+            flat_array: Some(flat_pc),
+        })
+        .expect("pc_map");
+
+        // Hold `pc_map.entries.lock()` across BPF IRQ & process lookups/updates
+        // to prove flat arrays completely bypass the global `entries` mutex!
+        let _hold_global = pc_map.entries.lock();
+        let k2 = 2u32.to_ne_bytes();
+        assert_eq!(
+            pc_map.update_copy_cpu_irq(&k2, 0, &11u64.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert_eq!(
+            pc_map.update_copy_cpu_irq(&k2, 3, &33u64.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert_eq!(
+            pc_map.update_copy_cpu_irq(&k2, 0, &99u64.to_ne_bytes(), BPF_NOEXIST),
+            SyscallError::EEXIST as i64
+        );
+        let mut out = [0u8; 8];
+        assert!(pc_map.lookup_copy_cpu_irq(&k2, 0, &mut out));
+        assert_eq!(u64::from_ne_bytes(out), 11);
+        assert!(pc_map.lookup_copy_cpu_irq(&k2, 1, &mut out));
+        assert_eq!(u64::from_ne_bytes(out), 0);
+        assert!(pc_map.lookup_copy_cpu_irq(&k2, 3, &mut out));
+        assert_eq!(u64::from_ne_bytes(out), 33);
+
+        // Merge write-back on CPU 3 updates only CPU 3's slot without touching CPU 0.
+        assert_eq!(
+            pc_map.write_back_irq(&k2, 3, &33u64.to_ne_bytes(), &44u64.to_ne_bytes()),
+            0
+        );
+        assert!(pc_map.lookup_copy_cpu(&k2, 3, &mut out));
+        assert_eq!(u64::from_ne_bytes(out), 44);
+        assert!(pc_map.lookup_copy_cpu(&k2, 0, &mut out));
+        assert_eq!(u64::from_ne_bytes(out), 11);
+
+        // Userspace full lookup copies all 4 CPU strides coherently.
+        let mut full = [0u8; 32];
+        assert!(pc_map.lookup_full_copy(&k2, &mut full));
+        assert_eq!(u64::from_ne_bytes(full[0..8].try_into().unwrap()), 11);
+        assert_eq!(u64::from_ne_bytes(full[8..16].try_into().unwrap()), 0);
+        assert_eq!(u64::from_ne_bytes(full[24..32].try_into().unwrap()), 44);
+        drop(_hold_global);
+
+        // Freeze blocks subsequent userspace mutations with EPERM and double-freeze with EBUSY.
+        assert_eq!(pc_map.freeze(), Ok(()));
+        assert_eq!(pc_map.freeze(), Err(SyscallError::EBUSY));
+        let k_owned =
+            mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k2).unwrap();
+        let v_owned = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 32).unwrap();
+        assert_eq!(
+            pc_map.update_owned(k_owned, v_owned, BPF_ANY, true),
+            Err(SyscallError::EPERM)
+        );
+    }
+
+    #[test]
+    fn flat_array_and_percpu_array_update_full_freeze_serialization() {
+        extern crate std;
+        use crate::ebpf::BpfMapRuntime;
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        for (map_type, is_percpu, num_cpus, map_id) in [
+            (BPF_MAP_TYPE_ARRAY, false, 1usize, 99_710u32),
+            (BPF_MAP_TYPE_PERCPU_ARRAY, true, 4usize, 99_711u32),
+        ] {
+            let flat = BpfFlatArrayStorage::try_new(is_percpu, 4, 8, num_cpus as u32)
+                .expect("flat storage");
+            let elem_size = flat.elem_size();
+            assert_eq!(elem_size, 8 * num_cpus);
+
+            let map = Arc::try_new(BpfMapState {
+                id: map_id,
+                map_type,
+                key_size: 4,
+                value_size: 8,
+                max_entries: 4,
+                map_flags: 0,
+                name: [0u8; 16],
+                num_cpus: num_cpus as u32,
+                uref: AtomicUsize::new(1),
+                owner_prog_type: AtomicU32::new(0),
+                owner_net_ns_id: 0,
+                frozen: AtomicBool::new(false),
+                entries: spin::Mutex::new(BpfMapEntries::new()),
+                prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                ringbuf: spin::Once::new(),
+                ringbuf_bytes: AtomicU64::new(0),
+                flat_array: Some(flat),
+            })
+            .expect("flat map");
+
+            let k1 = 1u32.to_ne_bytes();
+            let make_val = |gen: u64| {
+                let mut v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, elem_size)
+                    .expect("val vec");
+                for c in 0..num_cpus {
+                    v.as_mut_slice()[c * 8..(c + 1) * 8].copy_from_slice(&gen.to_ne_bytes());
+                }
+                v
+            };
+
+            // 1. Pre-freeze userspace `update_owned` (`update_full`) succeeds and is readable.
+            let k_init = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                .expect("k_init");
+            assert_eq!(map.update_owned(k_init, make_val(1), BPF_ANY, true), Ok(()));
+            let mut snap = alloc::vec![0u8; elem_size];
+            assert!(map.lookup_full_copy(&k1, &mut snap));
+            for c in 0..num_cpus {
+                assert_eq!(
+                    u64::from_ne_bytes(snap[c * 8..(c + 1) * 8].try_into().unwrap()),
+                    1
+                );
+            }
+
+            // 2. Race concurrent userspace `update_owned` (`update_full`) against
+            //    `freeze()` across threads: `freeze()` must serialize cleanly on
+            //    `entries.lock()`, leaving zero torn multi-CPU values after freeze.
+            struct SignalOnDrop(std::sync::Arc<AtomicBool>);
+            impl Drop for SignalOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let started = std::sync::Arc::new(AtomicBool::new(false));
+            let writer_map = Arc::clone(&map);
+            let writer_started = std::sync::Arc::clone(&started);
+            let writer = std::thread::spawn(move || {
+                let _signal_on_exit = SignalOnDrop(std::sync::Arc::clone(&writer_started));
+                let mut gen = 2u64;
+                loop {
+                    let k = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                        .expect("writer key");
+                    let mut v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, elem_size)
+                        .expect("writer val");
+                    for c in 0..num_cpus {
+                        v.as_mut_slice()[c * 8..(c + 1) * 8].copy_from_slice(&gen.to_ne_bytes());
+                    }
+                    let res = writer_map.update_owned(k, v, BPF_ANY, true);
+                    writer_started.store(true, Ordering::Release);
+                    match res {
+                        Ok(()) => {
+                            gen += 1;
+                            std::thread::yield_now();
+                        }
+                        Err(SyscallError::EPERM) => return gen,
+                        Err(other) => panic!("unexpected error during freeze race: {other:?}"),
+                    }
+                }
+            });
+
+            while !started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            assert_eq!(map.freeze(), Ok(()));
+            let stopped_at_gen = writer.join().expect("writer join");
+            assert!(stopped_at_gen >= 2);
+
+            // Snapshot immediately after `freeze()` must be completely coherent
+            // across all CPU slabs (every CPU carries the exact same generation).
+            let mut frozen_snap = alloc::vec![0u8; elem_size];
+            assert!(map.lookup_full_copy(&k1, &mut frozen_snap));
+            let frozen_gen = u64::from_ne_bytes(frozen_snap[0..8].try_into().unwrap());
+            for c in 1..num_cpus {
+                assert_eq!(
+                    u64::from_ne_bytes(frozen_snap[c * 8..(c + 1) * 8].try_into().unwrap()),
+                    frozen_gen,
+                    "freeze() serialization must prevent torn PERCPU_ARRAY writes"
+                );
+            }
+
+            // 3. Post-freeze userspace `update_owned` and direct `update_full(..., true)`
+            //    reject with EPERM without altering frozen contents; double-freeze -> EBUSY.
+            let k_post = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                .expect("k_post");
+            assert_eq!(
+                map.update_owned(k_post, make_val(999_999), BPF_ANY, true),
+                Err(SyscallError::EPERM)
+            );
+            let direct_val = alloc::vec![0xFFu8; elem_size];
+            assert_eq!(
+                map.flat_array
+                    .as_ref()
+                    .unwrap()
+                    .update_full(1, &direct_val, &map.frozen, true),
+                Err(SyscallError::EPERM)
+            );
+            assert_eq!(map.freeze(), Err(SyscallError::EBUSY));
+
+            let mut verify_snap = alloc::vec![0u8; elem_size];
+            assert!(map.lookup_full_copy(&k1, &mut verify_snap));
+            assert_eq!(
+                verify_snap, frozen_snap,
+                "rejected post-freeze updates must leave map contents unchanged"
+            );
+
+            // 4. Kernel-internal update (`check_frozen == false`) still succeeds on frozen map.
+            let k_kern = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                .expect("k_kern");
+            assert_eq!(
+                map.update_owned(k_kern, make_val(777_777), BPF_ANY, false),
+                Ok(())
+            );
+            assert!(map.lookup_full_copy(&k1, &mut verify_snap));
+            for c in 0..num_cpus {
+                assert_eq!(
+                    u64::from_ne_bytes(verify_snap[c * 8..(c + 1) * 8].try_into().unwrap()),
+                    777_777
+                );
+            }
+        }
     }
 }

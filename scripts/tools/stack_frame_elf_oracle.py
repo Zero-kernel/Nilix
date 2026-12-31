@@ -32,14 +32,24 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 TOOLCHAIN = "nightly-2025-12-08"
 ELF_MAGIC = b"\x7fELF"
 ELFCLASS64 = 2
 ELFDATA2LSB = 1
 EM_X86_64 = 62
+SHT_SYMTAB = 2
+SHT_RELA = 4
 SHT_NOBITS = 8
+SHN_UNDEF = 0
+SHF_WRITE = 0x1
+SHF_ALLOC = 0x2
 SHF_EXECINSTR = 0x4
+STT_NOTYPE = 0
+STT_OBJECT = 1
+STT_FUNC = 2
+R_X86_64_RELATIVE = 8
 
 # Global runtime single-function frame cap (bytes). Nilix per-task kernel
 # stacks are fixed 32 KiB (`KSTACK_PAGES = 8`) with an unmapped 4 KiB guard
@@ -89,6 +99,13 @@ CRITICAL_SYMBOL_FRAME_CAPS: tuple[tuple[str, int, bool], ...] = (
     ("<vfs::ext2::Ext2Inode>::write_buffered_mutation_inner", 5632, True),
     ("<vfs::ext2::Ext2Inode>::write_mutation_inner", 2048, True),
     ("<vfs::ext2::Ext2Fs>::commit_metadata_transaction_inner", 3072, True),
+    ("<vfs::ext2::Ext2Fs>::create_regular", 3072, True),
+    ("<vfs::manager::Vfs>::open_at_prepared_with_stat", 2048, True),
+    ("<vfs::manager::Vfs>::try_open_existing_fast_path", 2048, True),
+    ("<vfs::manager::Vfs>::open_at_slow_path", 2560, True),
+    ("<vfs::manager::Vfs>::open_slow_create_targeted", 3072, True),
+    ("<vfs::manager::Vfs>::open_slow_create_userspace_blocking", 3584, True),
+    ("<vfs::manager::Vfs>::finish_open_resolved", 3584, True),
 )
 
 # Forbidden direct call / tail-jump edges that previously caused catastrophic
@@ -641,6 +658,311 @@ def analyze_records(
     }
 
 
+def verify_stack_protector_elf(elf_path: Path, disasm_text: str) -> dict:
+    """Verify the final linked kernel ELF has active `-Z stack-protector` instrumentation.
+
+    Confirms both `__stack_chk_guard` and `__stack_chk_fail` exist in `.symtab`
+    and that executable code references `__stack_chk_fail` (either directly via
+    `call`/`jmp` or indirectly via a PIE `.got` slot relocated by `.rela.dyn`).
+    """
+    data = elf_path.read_bytes()
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    shstr_off = e_shoff + e_shstrndx * e_shentsize
+    _, _, _, _, shstr_file_off, shstr_size = struct.unpack_from("<IIQQQQ", data, shstr_off)
+    shstrtab = data[shstr_file_off : shstr_file_off + shstr_size]
+
+    def read_cstr(buf: bytes, offset: int) -> str:
+        if offset >= len(buf):
+            return ""
+        end = buf.find(b"\x00", offset)
+        return buf[offset : (len(buf) if end == -1 else end)].decode("utf-8", errors="replace")
+
+    shdrs: list[tuple[str, int, int, int, int, int, int]] = []
+    for idx in range(e_shnum):
+        off = e_shoff + idx * e_shentsize
+        sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link = struct.unpack_from(
+            "<IIQQQQI", data, off
+        )
+        shdrs.append((read_cstr(shstrtab, sh_name), sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link))
+
+    guard_addr: int | None = None
+    fail_addr: int | None = None
+    for _name, sh_type, _flags, _addr, sh_offset, sh_size, sh_link in shdrs:
+        if sh_type != SHT_SYMTAB or sh_link >= len(shdrs):
+            continue
+        _, _, _, _, str_off, str_size, _ = shdrs[sh_link]
+        strtab = data[str_off : str_off + str_size]
+        for off in range(sh_offset, sh_offset + sh_size, 24):
+            if off + 24 > len(data):
+                break
+            st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from(
+                "<IBBHQQ", data, off
+            )
+            if st_shndx == SHN_UNDEF or st_shndx >= len(shdrs) or st_value == 0:
+                continue
+            sym = read_cstr(strtab, st_name)
+            sym_type = st_info & 0xF
+            _sec_name, _sec_type, sec_flags, _sec_addr, _sec_off, _sec_size, _sec_link = shdrs[
+                st_shndx
+            ]
+            if sym == "__stack_chk_guard":
+                if (
+                    sym_type in (STT_NOTYPE, STT_OBJECT)
+                    and st_size >= 8
+                    and (sec_flags & SHF_ALLOC) != 0
+                    and (sec_flags & SHF_WRITE) != 0
+                    and (sec_flags & SHF_EXECINSTR) == 0
+                ):
+                    guard_addr = st_value
+            elif sym == "__stack_chk_fail":
+                if (
+                    sym_type in (STT_NOTYPE, STT_FUNC)
+                    and st_size > 0
+                    and (sec_flags & SHF_ALLOC) != 0
+                    and (sec_flags & SHF_EXECINSTR) != 0
+                ):
+                    fail_addr = st_value
+
+    if guard_addr is None or fail_addr is None:
+        raise OracleError(
+            f"{elf_path}: missing valid stack-protector symbols "
+            f"(guard={guard_addr is not None}, fail={fail_addr is not None})"
+        )
+
+    # Collect `.got` slot addresses relocated to `__stack_chk_fail` / `__stack_chk_guard`
+    # in PIE builds (`R_X86_64_RELATIVE` addend == target symbol VA).
+    fail_got_slots: set[int] = set()
+    guard_got_slots: set[int] = set()
+    for _name, sh_type, _flags, _addr, sh_offset, sh_size, _sh_link in shdrs:
+        if sh_type != SHT_RELA:
+            continue
+        for off in range(sh_offset, sh_offset + sh_size, 24):
+            if off + 24 > len(data):
+                break
+            r_offset, r_info, r_addend = struct.unpack_from("<QQq", data, off)
+            if (r_info & 0xFFFFFFFF) != R_X86_64_RELATIVE:
+                continue
+            target = r_addend & 0xFFFFFFFFFFFFFFFF
+            if target == fail_addr:
+                fail_got_slots.add(r_offset)
+            elif target == guard_addr:
+                guard_got_slots.add(r_offset)
+
+    return verify_stack_protector_disasm(
+        disasm_text,
+        guard_addr=guard_addr,
+        fail_addr=fail_addr,
+        guard_got_slots=guard_got_slots,
+        fail_got_slots=fail_got_slots,
+    )
+
+
+def _compile_hex_addr_re(addrs: set[int]) -> re.Pattern[str] | None:
+    if not addrs:
+        return None
+    alts = "|".join(f"{a:x}" for a in sorted(addrs))
+    return re.compile(rf"(?<![0-9a-f])(?:0x)?(?:{alts})(?![0-9a-f])", re.IGNORECASE)
+
+
+def _is_stack_protector_excluded_symbol(clean_name: str) -> bool:
+    if clean_name in (
+        "__stack_chk_fail",
+        "_start",
+        "kernel_main",
+        "kernel::kernel_main",
+        "compute_stack_canary",
+    ):
+        return True
+    return (
+        clean_name.endswith("::__stack_chk_fail")
+        or clean_name.endswith("::kernel_main")
+        or clean_name.endswith("::compute_stack_canary")
+    )
+
+
+_GPR_CANON_MAP: dict[str, str] = {
+    "rax": "rax", "eax": "rax", "ax": "rax", "al": "rax", "ah": "rax",
+    "rbx": "rbx", "ebx": "rbx", "bx": "rbx", "bl": "rbx", "bh": "rbx",
+    "rcx": "rcx", "ecx": "rcx", "cx": "rcx", "cl": "rcx", "ch": "rcx",
+    "rdx": "rdx", "edx": "rdx", "dx": "rdx", "dl": "rdx", "dh": "rdx",
+    "rsi": "rsi", "esi": "rsi", "si": "rsi", "sil": "rsi",
+    "rdi": "rdi", "edi": "rdi", "di": "rdi", "dil": "rdi",
+    "rbp": "rbp", "ebp": "rbp", "bp": "rbp", "bpl": "rbp",
+    "rsp": "rsp", "esp": "rsp", "sp": "rsp", "spl": "rsp",
+    "r8": "r8", "r8d": "r8", "r8w": "r8", "r8b": "r8",
+    "r9": "r9", "r9d": "r9", "r9w": "r9", "r9b": "r9",
+    "r10": "r10", "r10d": "r10", "r10w": "r10", "r10b": "r10",
+    "r11": "r11", "r11d": "r11", "r11w": "r11", "r11b": "r11",
+    "r12": "r12", "r12d": "r12", "r12w": "r12", "r12b": "r12",
+    "r13": "r13", "r13d": "r13", "r13w": "r13", "r13b": "r13",
+    "r14": "r14", "r14d": "r14", "r14w": "r14", "r14b": "r14",
+    "r15": "r15", "r15d": "r15", "r15w": "r15", "r15b": "r15",
+}
+
+
+def _canon_gpr(operand: str) -> str | None:
+    return _GPR_CANON_MAP.get(operand)
+
+
+def _is_plain_register(operand: str) -> bool:
+    return _canon_gpr(operand) is not None
+
+
+def verify_stack_protector_disasm(
+    disasm_text: str,
+    *,
+    guard_addr: int,
+    fail_addr: int,
+    guard_got_slots: set[int],
+    fail_got_slots: set[int],
+) -> dict:
+    """Count active stack-protector guard loads and failure calls in disassembly."""
+    fail_re = _compile_hex_addr_re({fail_addr, *fail_got_slots})
+    guard_re = _compile_hex_addr_re({guard_addr, *guard_got_slots})
+    fail_refs = 0
+    guard_refs = 0
+    current_excluded = False
+    # Per-function canonical 64-bit register tracking:
+    # - `fail_regs`: registers currently holding `__stack_chk_fail` address from
+    #   RIP-relative GOT/LEA materialization, counted only when consumed by an
+    #   indirect call/jmp or matching `__llvm_retpoline_<reg>` thunk.
+    # - `guard_addr_regs`: registers currently holding `__stack_chk_guard` address
+    #   from RIP-relative `lea`, counted only when read via `[reg]`.
+    fail_regs: set[str] = set()
+    guard_addr_regs: set[str] = set()
+
+    for line in disasm_text.splitlines():
+        sym_match = SYMBOL_RE.match(line)
+        if sym_match is not None:
+            clean_sym = strip_rust_hash(sym_match.group(2).strip())
+            current_excluded = _is_stack_protector_excluded_symbol(clean_sym)
+            fail_regs.clear()
+            guard_addr_regs.clear()
+            continue
+        if current_excluded:
+            continue
+
+        insn_match = INSN_RE.match(line)
+        if insn_match is None:
+            continue
+        mnemonic = insn_match.group(2).lower()
+        rest = (insn_match.group(3) or "").strip()
+        if "#" in rest:
+            operands, comment = rest.split("#", 1)
+        else:
+            operands, comment = rest, ""
+        operands_l = operands.strip().lower()
+        comment_l = comment.strip().lower()
+        has_comma = "," in operands_l
+        dst_operand = operands_l.split(",", 1)[0].strip() if has_comma else operands_l
+        src_operand = operands_l.split(",", 1)[1].strip() if has_comma else ""
+        dst_canon = _canon_gpr(dst_operand)
+
+        if mnemonic in ("call", "callq", "jmp", "jmpq"):
+            if (
+                "<__stack_chk_fail>" in operands_l
+                or (fail_re is not None and fail_re.search(operands_l) is not None)
+                or (fail_re is not None and fail_re.search(comment_l) is not None)
+            ):
+                fail_refs += 1
+                fail_regs.clear()
+                guard_addr_regs.clear()
+                continue
+            # Indirect call/jmp through a register holding `__stack_chk_fail`, or
+            # compiler retpoline thunk `<__llvm_retpoline_<reg>>` / `<__x86_indirect_thunk_<reg>>`.
+            if any(
+                operands_l == reg
+                or f"__llvm_retpoline_{reg}>" in operands_l
+                or f"__x86_indirect_thunk_{reg}>" in operands_l
+                for reg in fail_regs
+            ):
+                fail_refs += 1
+            fail_regs.clear()
+            guard_addr_regs.clear()
+            continue
+
+        # PIE + retpoline materializes `__stack_chk_fail` into a 64-bit register via
+        # RIP-relative GOT load or LEA before invoking a retpoline thunk.
+        if (
+            has_comma
+            and mnemonic in ("mov", "movq", "lea", "leaq")
+            and dst_canon is not None
+            and dst_operand == dst_canon
+            and "[rip" in src_operand
+            and fail_re is not None
+            and fail_re.search(comment_l) is not None
+        ):
+            fail_regs.add(dst_canon)
+            guard_addr_regs.discard(dst_canon)
+            continue
+
+        # Linker-relaxed PIE may materialize `&__stack_chk_guard` via `lea reg64, [rip+...]`
+        # and then load the canary through `[reg64]`.
+        if (
+            has_comma
+            and mnemonic in ("lea", "leaq")
+            and dst_canon is not None
+            and dst_operand == dst_canon
+            and "[rip" in src_operand
+            and guard_re is not None
+            and guard_re.search(comment_l) is not None
+        ):
+            guard_addr_regs.add(dst_canon)
+            fail_regs.discard(dst_canon)
+            continue
+
+        # Guard checks read/compare `__stack_chk_guard` (or its GOT slot) via a
+        # RIP-relative read/compare operand, never a memory store/RMW to `[rip...]`.
+        if (
+            has_comma
+            and mnemonic in ("mov", "movq", "cmp", "cmpq", "xor", "xorq", "sub", "subq")
+            and "[rip" in operands_l
+            and guard_re is not None
+            and guard_re.search(comment_l) is not None
+        ):
+            if mnemonic in ("cmp", "cmpq") or "[rip" not in dst_operand:
+                guard_refs += 1
+            if dst_canon is not None and mnemonic not in ("cmp", "cmpq"):
+                fail_regs.discard(dst_canon)
+                guard_addr_regs.discard(dst_canon)
+            continue
+
+        # Indirect guard read/compare through a register materialized by `lea`.
+        if (
+            has_comma
+            and guard_addr_regs
+            and mnemonic in ("mov", "movq", "cmp", "cmpq", "xor", "xorq", "sub", "subq")
+        ):
+            is_read = (
+                any(f"[{reg}]" in src_operand for reg in guard_addr_regs)
+                or (
+                    mnemonic in ("cmp", "cmpq")
+                    and any(f"[{reg}]" in dst_operand for reg in guard_addr_regs)
+                )
+            )
+            if is_read:
+                guard_refs += 1
+
+        # Clear canonical register tracking on any clobbering write (including
+        # sub-register aliases like `xor r11d, r11d` and single-operand ops like `pop r11`).
+        if dst_canon is not None and mnemonic not in ("cmp", "cmpq", "test", "testq", "push", "pushq"):
+            fail_regs.discard(dst_canon)
+            guard_addr_regs.discard(dst_canon)
+
+    if fail_refs == 0 or guard_refs == 0:
+        raise OracleError(
+            "stack-protector instrumentation missing from kernel ELF "
+            f"(guard_refs={guard_refs}, fail_refs={fail_refs}; build requires -Z stack-protector)"
+        )
+    return {
+        "guard_addr": f"0x{guard_addr:x}",
+        "fail_addr": f"0x{fail_addr:x}",
+        "guard_refs": guard_refs,
+        "fail_refs": fail_refs,
+    }
+
+
 def verify_elf(
     elf_path: Path,
     objdump: Path,
@@ -672,6 +994,7 @@ def verify_elf(
         require_critical_symbols=True,
         top_n=top_n,
     )
+    report["stack_protector"] = verify_stack_protector_elf(elf_path, proc.stdout)
     report["elf"] = str(elf_path)
     report["exec_sections"] = [s[0] for s in sections]
     return report
@@ -768,6 +1091,268 @@ ffffffff80100235: ret
             raise AssertionError(f"{label} was not rejected")
         except OracleError:
             pass
+
+    # Positive + negative stack-protector disassembly oracle self-tests.
+    sp_good = """
+ffffffff80100300 <kernel::instrumented>:
+ffffffff80100300: mov rax, qword ptr [rip + 0x1000] # 0xffffffff81001000
+ffffffff80100307: mov r11, qword ptr [rip + 0x1008] # 0xffffffff81001008
+ffffffff8010030e: call 0xffffffff80100000 <__llvm_retpoline_r11>
+"""
+    sp_report = verify_stack_protector_disasm(
+        sp_good,
+        guard_addr=0xFFFFFFFF81200000,
+        fail_addr=0xFFFFFFFF80200000,
+        guard_got_slots={0xFFFFFFFF81001000},
+        fail_got_slots={0xFFFFFFFF81001008},
+    )
+    assert sp_report["guard_refs"] == 1 and sp_report["fail_refs"] == 1
+    sp_direct = """
+ffffffff80100340 <kernel::instrumented_direct>:
+ffffffff80100340: mov rax, qword ptr [rip + 0x2000] # 0xffffffff81200000
+ffffffff80100347: call 0xffffffff80200000 <__stack_chk_fail>
+"""
+    sp_direct_report = verify_stack_protector_disasm(
+        sp_direct,
+        guard_addr=0xFFFFFFFF81200000,
+        fail_addr=0xFFFFFFFF80200000,
+        guard_got_slots=set(),
+        fail_got_slots=set(),
+    )
+    assert sp_direct_report["guard_refs"] == 1 and sp_direct_report["fail_refs"] == 1
+    sp_lea_relaxed = """
+ffffffff80100360 <kernel::instrumented_lea_relaxed>:
+ffffffff80100360: lea rax, [rip + 0x2000] # 0xffffffff81200000
+ffffffff80100367: mov rcx, qword ptr [rax]
+ffffffff8010036a: call 0xffffffff80200000 <__stack_chk_fail>
+"""
+    sp_lea_report = verify_stack_protector_disasm(
+        sp_lea_relaxed,
+        guard_addr=0xFFFFFFFF81200000,
+        fail_addr=0xFFFFFFFF80200000,
+        guard_got_slots=set(),
+        fail_got_slots=set(),
+    )
+    assert sp_lea_report["guard_refs"] == 1 and sp_lea_report["fail_refs"] == 1
+
+    # Isolated negative 1: valid guard load exists, but fail_refs must remain 0
+    # despite `__stack_chk_fail`'s own PC, a hex-substring `[rip]` load followed
+    # by a consuming retpoline call, an uncalled fail-GOT load, and single-operand
+    # / sub-register clobbers (`pop r11`, `xor r11d, r11d`) before retpoline call.
+    sp_missing_fail_only = """
+ffffffff80200000 <__stack_chk_fail>:
+ffffffff80200000: push rbp
+ffffffff80200001: ud2
+
+ffffffff80100500 <kernel::only_guard_and_fail_traps>:
+ffffffff80100500: mov rax, qword ptr [rip + 0x1000] # 0xffffffff81001000
+ffffffff80100507: mov r11, qword ptr [rip + 0x1008] # 0x1ffffffff81001008
+ffffffff8010050e: call 0xffffffff80100000 <__llvm_retpoline_r11>
+ffffffff80100513: mov r11, qword ptr [rip + 0x1008] # 0xffffffff81001008
+ffffffff8010051a: pop r11
+ffffffff8010051c: call 0xffffffff80100000 <__llvm_retpoline_r11>
+ffffffff80100521: mov r11, qword ptr [rip + 0x1008] # 0xffffffff81001008
+ffffffff80100528: xor r11d, r11d
+ffffffff8010052b: call 0xffffffff80100000 <__llvm_retpoline_r11>
+ffffffff80100530: mov r11, qword ptr [rip + 0x1008] # 0xffffffff81001008
+ffffffff80100537: ret
+"""
+    # Isolated negative 2: valid fail call exists, but guard_refs must remain 0
+    # despite `kernel_main`/`compute_stack_canary` stores, RMW `xor [rip], rax`,
+    # a hex-substring `[rip]` comment, a standalone unread `lea`, and a clobbered
+    # `lea` register (`xor edx, edx` / `pop rdx`) before `[rdx]`.
+    sp_missing_guard_only = """
+ffffffff80100400 <kernel_main>:
+ffffffff80100400: mov qword ptr [rip + 0x10ff000], rax # 0xffffffff81200000
+ffffffff80100407: hlt
+
+ffffffff80100440 <compute_stack_canary>:
+ffffffff80100440: mov rax, qword ptr [rip + 0x10ff000] # 0xffffffff81200000
+ffffffff80100447: ret
+
+ffffffff80100540 <kernel::only_fail_and_guard_traps>:
+ffffffff80100540: mov qword ptr [rip + 0x10ff000], rax # 0xffffffff81200000
+ffffffff80100547: xor qword ptr [rip + 0x10ff000], rax # 0xffffffff81200000
+ffffffff8010054e: mov rax, qword ptr [rip + 0x1000] # 0x1ffffffff81001000
+ffffffff80100555: lea rdx, [rip + 0x10ff000] # 0xffffffff81200000
+ffffffff8010055c: xor edx, edx
+ffffffff8010055e: mov rax, qword ptr [rdx]
+ffffffff80100561: lea rdx, [rip + 0x10ff000] # 0xffffffff81200000
+ffffffff80100568: pop rdx
+ffffffff80100569: mov rax, qword ptr [rdx]
+ffffffff8010056c: call 0xffffffff80200000 <__stack_chk_fail>
+"""
+    for bad_dis in (good_dis, sp_missing_fail_only, sp_missing_guard_only):
+        try:
+            verify_stack_protector_disasm(
+                bad_dis,
+                guard_addr=0xFFFFFFFF81200000,
+                fail_addr=0xFFFFFFFF80200000,
+                guard_got_slots={0xFFFFFFFF81001000},
+                fail_got_slots={0xFFFFFFFF81001008},
+            )
+            raise AssertionError("uninstrumented disassembly was not rejected")
+        except OracleError:
+            pass
+
+    # End-to-end synthetic ELF64 tests for `verify_stack_protector_elf` covering
+    # `.symtab` + `.rela.dyn` extraction and rejection of missing or wrong-flag
+    # `__stack_chk_guard` / `__stack_chk_fail` symbols.
+    def _build_synthetic_sp_elf(
+        *,
+        guard_flags: int = SHF_ALLOC | SHF_WRITE,
+        fail_flags: int = SHF_ALLOC | SHF_EXECINSTR,
+        include_guard: bool = True,
+        include_fail: bool = True,
+        include_rela: bool = True,
+    ) -> bytes:
+        guard_va = 0xFFFFFFFF81200000
+        fail_va = 0xFFFFFFFF80200000
+        guard_got_va = 0xFFFFFFFF81001000
+        fail_got_va = 0xFFFFFFFF81001008
+
+        def _s64(val: int) -> int:
+            return struct.unpack("<q", struct.pack("<Q", val))[0]
+
+        shstrtab = b"\x00.text\x00.data\x00.strtab\x00.symtab\x00.rela.dyn\x00.shstrtab\x00"
+        sh_name_text = shstrtab.index(b".text\x00")
+        sh_name_data = shstrtab.index(b".data\x00")
+        sh_name_strtab = shstrtab.index(b".strtab\x00")
+        sh_name_symtab = shstrtab.index(b".symtab\x00")
+        sh_name_rela = shstrtab.index(b".rela.dyn\x00")
+        sh_name_shstrtab = shstrtab.index(b".shstrtab\x00")
+
+        strtab = b"\x00__stack_chk_guard\x00__stack_chk_fail\x00"
+        sym_name_guard = strtab.index(b"__stack_chk_guard\x00")
+        sym_name_fail = strtab.index(b"__stack_chk_fail\x00")
+
+        symtab_entries = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]
+        if include_guard:
+            symtab_entries.append(
+                struct.pack("<IBBHQQ", sym_name_guard, (1 << 4) | STT_OBJECT, 0, 2, guard_va, 8)
+            )
+        if include_fail:
+            symtab_entries.append(
+                struct.pack("<IBBHQQ", sym_name_fail, (1 << 4) | STT_FUNC, 0, 1, fail_va, 16)
+            )
+        symtab = b"".join(symtab_entries)
+
+        if include_rela:
+            rela = b"".join(
+                [
+                    struct.pack("<QQq", guard_got_va, R_X86_64_RELATIVE, _s64(guard_va)),
+                    struct.pack("<QQq", fail_got_va, R_X86_64_RELATIVE, _s64(fail_va)),
+                ]
+            )
+        else:
+            rela = b""
+
+        text_bytes = b"\x90" * 16
+        data_bytes = b"\x00" * 8
+
+        # Layout: ELF64 header (64B) | section payloads | section header table (7 * 64B)
+        off = 64
+        text_off = off
+        off += len(text_bytes)
+        data_off = off
+        off += len(data_bytes)
+        strtab_off = off
+        off += len(strtab)
+        symtab_off = off
+        off += len(symtab)
+        rela_off = off
+        off += len(rela)
+        shstrtab_off = off
+        off += len(shstrtab)
+        shoff = off
+
+        def _shdr(
+            name: int,
+            sh_type: int,
+            flags: int,
+            addr: int,
+            file_off: int,
+            size: int,
+            link: int = 0,
+            entsize: int = 0,
+        ) -> bytes:
+            return struct.pack(
+                "<IIQQQQIIQQ",
+                name,
+                sh_type,
+                flags,
+                addr,
+                file_off,
+                size,
+                link,
+                0,
+                8,
+                entsize,
+            )
+
+        SHT_PROGBITS = 1
+        SHT_STRTAB = 3
+        shdrs = b"".join(
+            [
+                _shdr(0, 0, 0, 0, 0, 0),
+                _shdr(sh_name_text, SHT_PROGBITS, fail_flags, fail_va, text_off, len(text_bytes)),
+                _shdr(sh_name_data, SHT_PROGBITS, guard_flags, guard_va, data_off, len(data_bytes)),
+                _shdr(sh_name_strtab, SHT_STRTAB, 0, 0, strtab_off, len(strtab)),
+                _shdr(sh_name_symtab, SHT_SYMTAB, 0, 0, symtab_off, len(symtab), link=3, entsize=24),
+                _shdr(sh_name_rela, SHT_RELA, 0, 0, rela_off, len(rela), entsize=24),
+                _shdr(sh_name_shstrtab, SHT_STRTAB, 0, 0, shstrtab_off, len(shstrtab)),
+            ]
+        )
+
+        e_ident = ELF_MAGIC + bytes([ELFCLASS64, ELFDATA2LSB, 1]) + (b"\x00" * 9)
+        ehdr = struct.pack(
+            "<16sHHIQQQIHHHHHH",
+            e_ident,
+            3,  # ET_DYN
+            EM_X86_64,
+            1,
+            0,
+            0,
+            shoff,
+            0,
+            64,
+            0,
+            0,
+            64,
+            7,
+            6,
+        )
+        return ehdr + text_bytes + data_bytes + strtab + symtab + rela + shstrtab + shdrs
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        valid_elf = tmp / "valid_sp.elf"
+        valid_elf.write_bytes(_build_synthetic_sp_elf())
+        elf_report = verify_stack_protector_elf(valid_elf, sp_good)
+        assert elf_report["guard_addr"] == "0xffffffff81200000"
+        assert elf_report["fail_addr"] == "0xffffffff80200000"
+        assert elf_report["guard_refs"] == 1 and elf_report["fail_refs"] == 1
+
+        negative_elf_cases = [
+            ("missing __stack_chk_guard", dict(include_guard=False)),
+            ("missing __stack_chk_fail", dict(include_fail=False)),
+            ("non-writable __stack_chk_guard", dict(guard_flags=SHF_ALLOC)),
+            (
+                "executable __stack_chk_guard",
+                dict(guard_flags=SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR),
+            ),
+            ("non-executable __stack_chk_fail", dict(fail_flags=SHF_ALLOC | SHF_WRITE)),
+            ("non-alloc __stack_chk_fail", dict(fail_flags=SHF_EXECINSTR)),
+            ("missing .rela.dyn GOT slots", dict(include_rela=False)),
+        ]
+        for idx, (label, kwargs) in enumerate(negative_elf_cases):
+            bad_elf = tmp / f"bad_sp_{idx}.elf"
+            bad_elf.write_bytes(_build_synthetic_sp_elf(**kwargs))
+            try:
+                verify_stack_protector_elf(bad_elf, sp_good)
+                raise AssertionError(f"synthetic ELF case was not rejected: {label}")
+            except OracleError:
+                pass
 
     print("STACK-FRAME-ORACLE SELF-TEST PASS")
 

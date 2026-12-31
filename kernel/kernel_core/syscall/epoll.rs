@@ -79,6 +79,7 @@ fn resolve_epoll_fd(
 enum EpollTargetOwnerPin {
     Perf(Arc<crate::syscall::uring_security::PerfEventFdOwner>),
     Evdev(crate::evdev::EvdevEndpoint),
+    PidFd(crate::event_fd::PidFdOwnerPin),
 }
 
 /// Classify a watched target `fd` under an already-held `Process` lock, returning
@@ -347,12 +348,21 @@ fn classify_epoll_target_from_files(
             target_tgid,
         } => cap_table
             .with_entry(cap_id, |entry| match entry.object {
-                cap::CapObject::PidFd(id) if id == pidfd_id => Ok((
-                    owner_tgid,
-                    WaitKey::PidFd(target_tgid as u64),
-                    EpollTarget::PidFd { pidfd_id },
-                    None,
-                )),
+                cap::CapObject::PidFd(id) if id == pidfd_id => {
+                    let target_owner_pin = if pin_target_owner {
+                        let pin =
+                            crate::event_fd::try_pin_pidfd(pidfd_id).ok_or(SyscallError::EBADF)?;
+                        Some(EpollTargetOwnerPin::PidFd(pin))
+                    } else {
+                        None
+                    };
+                    Ok((
+                        owner_tgid,
+                        WaitKey::PidFd(target_tgid as u64),
+                        EpollTarget::PidFd { pidfd_id },
+                        target_owner_pin,
+                    ))
+                }
                 _ => Err(SyscallError::EBADF),
             })
             .map_err(cap_error_to_syscall)?,
@@ -454,33 +464,39 @@ pub(super) fn sys_epoll_ctl_fast_on_cpu(
         }
         EPOLL_CTL_MOD => {
             let (events, data) = user_event.expect("MOD parsed event");
-            let (wait_key, write_end, evdev_cid) = match fast_key {
+            let (wait_key, write_end, instance_id) = match fast_key {
                 Some((wk, we)) => (wk, we, None),
                 None => {
                     let (_owner_tgid, wk, target) = full_target.expect("MOD full target");
                     let we = target.is_write_end();
-                    let cid = target.evdev_client_id();
+                    let iid = target.watch_instance_id();
                     drop(target);
-                    (wk, we, cid)
+                    (wk, we, iid)
                 }
             };
             epoll::epoll_ctl_mod_for_target(
-                &ep, target_fd, wait_key, write_end, evdev_cid, events, data,
+                &ep,
+                target_fd,
+                wait_key,
+                write_end,
+                instance_id,
+                events,
+                data,
             )
             .map(|()| 0)
         }
         EPOLL_CTL_DEL => {
-            let (wait_key, write_end, evdev_cid) = match fast_key {
+            let (wait_key, write_end, instance_id) = match fast_key {
                 Some((wk, we)) => (wk, we, None),
                 None => {
                     let (_owner_tgid, wk, target) = full_target.expect("DEL full target");
                     let we = target.is_write_end();
-                    let cid = target.evdev_client_id();
+                    let iid = target.watch_instance_id();
                     drop(target);
-                    (wk, we, cid)
+                    (wk, we, iid)
                 }
             };
-            epoll::epoll_ctl_del_for_target(&ep, target_fd, wait_key, write_end, evdev_cid)
+            epoll::epoll_ctl_del_for_target(&ep, target_fd, wait_key, write_end, instance_id)
                 .map(|()| 0)
         }
         _ => Err(SyscallError::EINVAL),
@@ -765,12 +781,21 @@ fn classify_epoll_target_locked(
                 .capability_lookup(cap_id)
                 .map_err(cap_error_to_syscall)?;
             match entry.object {
-                cap::CapObject::PidFd(id) if id == pidfd_id => Ok((
-                    owner_tgid,
-                    WaitKey::PidFd(target_tgid as u64),
-                    EpollTarget::PidFd { pidfd_id },
-                    None,
-                )),
+                cap::CapObject::PidFd(id) if id == pidfd_id => {
+                    let target_owner_pin = if pin_target_owner {
+                        let pin =
+                            crate::event_fd::try_pin_pidfd(pidfd_id).ok_or(SyscallError::EBADF)?;
+                        Some(EpollTargetOwnerPin::PidFd(pin))
+                    } else {
+                        None
+                    };
+                    Ok((
+                        owner_tgid,
+                        WaitKey::PidFd(target_tgid as u64),
+                        EpollTarget::PidFd { pidfd_id },
+                        target_owner_pin,
+                    ))
+                }
                 _ => Err(SyscallError::EBADF),
             }
         }
@@ -1073,18 +1098,24 @@ fn sys_epoll_ctl_inner(
         EPOLL_CTL_MOD => {
             let (events, data) = user_event.expect("MOD parsed event");
             let write_end = target.is_write_end();
-            let evdev_cid = target.evdev_client_id();
+            let instance_id = target.watch_instance_id();
             drop(target);
             epoll::epoll_ctl_mod_for_target(
-                &ep, target_fd, wait_key, write_end, evdev_cid, events, data,
+                &ep,
+                target_fd,
+                wait_key,
+                write_end,
+                instance_id,
+                events,
+                data,
             )?;
             Ok(0)
         }
         EPOLL_CTL_DEL => {
             let write_end = target.is_write_end();
-            let evdev_cid = target.evdev_client_id();
+            let instance_id = target.watch_instance_id();
             drop(target);
-            epoll::epoll_ctl_del_for_target(&ep, target_fd, wait_key, write_end, evdev_cid)?;
+            epoll::epoll_ctl_del_for_target(&ep, target_fd, wait_key, write_end, instance_id)?;
             Ok(0)
         }
         _ => Err(SyscallError::EINVAL),

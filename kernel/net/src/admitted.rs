@@ -357,6 +357,10 @@ impl<T> PreparedAdmittedVecCapacity<T> {
         })
     }
 
+    pub(crate) fn capacity(&self) -> usize {
+        self.values.capacity()
+    }
+
     /// D3 NETNS-SUBBUDGET-1: attach the per-owner lease mirroring this
     /// prepared backing's class reservation. Must cover exactly
     /// `self.reservation.bytes()`; installation rejects a budgeted owner
@@ -921,6 +925,15 @@ impl<K: Ord, V> AdmittedMap<K, V> {
         F: FnMut(&K, &V) -> bool,
     {
         self.map.retain(keep);
+    }
+
+    #[inline]
+    pub(crate) fn retain_range<R, F>(&mut self, range: R, keep: F) -> usize
+    where
+        R: RangeBounds<K>,
+        F: FnMut(&K, &V) -> bool,
+    {
+        self.map.retain_range(range, keep)
     }
 
     /// Prepare/install backing for `additional` allocation-free publications.

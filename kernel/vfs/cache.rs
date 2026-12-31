@@ -1963,22 +1963,28 @@ fn invalidate_dentry_raw(fs_id: u64, parent_ino: u64, name: &[u8]) {
 }
 
 #[inline]
-fn invalidate_inode_raw(fs_id: u64, ino: u64) {
+fn take_inode_raw(fs_id: u64, ino: u64) -> Option<Arc<dyn Inode>> {
     let hash = hash_inode_key(fs_id, ino);
     let (shard_idx, bucket) = icache_shard_and_bucket(hash);
     if (ICACHE_NONEMPTY_MASK.load(Ordering::Acquire) & (1u16 << shard_idx)) == 0 {
-        return;
+        return None;
     }
-    let removed = {
-        let mut shard = ICACHE[shard_idx].lock();
-        let mut delta = RcuShardDelta::empty();
-        let r = shard.remove_one_tracked(fs_id, ino, bucket, &mut delta);
-        if r.is_some() {
-            ICACHE_META_RCU[shard_idx].apply_delta(&shard, &delta);
-            sync_icache_bit(shard_idx, usize::from(shard.count));
-        }
-        r
-    };
+    let mut shard = ICACHE[shard_idx].lock();
+    let mut delta = RcuShardDelta::empty();
+    let r = shard.remove_one_tracked(fs_id, ino, bucket, &mut delta);
+    if r.is_some() {
+        ICACHE_META_RCU[shard_idx].apply_delta(&shard, &delta);
+        sync_icache_bit(shard_idx, usize::from(shard.count));
+    }
+    match r {
+        Some(CachedInode::Strong(arc)) => Some(arc),
+        _ => None,
+    }
+}
+
+#[inline]
+fn invalidate_inode_raw(fs_id: u64, ino: u64) {
+    let removed = take_inode_raw(fs_id, ino);
     drop(removed);
 }
 
@@ -2016,14 +2022,27 @@ pub(crate) fn invalidate_for_create(fs: &Arc<dyn FileSystem>, parent_ino: u64, n
 /// Clear any leftover `icache` or child-dentry state for a newly allocated inode
 /// number (guards against on-disk inode number reuse after `unlink`/`rmdir`).
 pub(crate) fn on_inode_created(fs: &Arc<dyn FileSystem>, child_ino: u64, is_dir: bool) {
+    let retired = on_inode_created_returning(fs, child_ino, is_dir);
+    drop(retired);
+}
+
+/// Like [`on_inode_created`], returning any evicted `icache` strong reference
+/// so callers holding `topology::write_targeted()` can drop disk inodes
+/// strictly after releasing `TOPOLOGY`.
+pub(crate) fn on_inode_created_returning(
+    fs: &Arc<dyn FileSystem>,
+    child_ino: u64,
+    is_dir: bool,
+) -> Option<Arc<dyn Inode>> {
     if !fs.supports_vfs_cache() {
-        return;
+        return None;
     }
     let fs_id = fs.fs_id();
-    invalidate_inode_raw(fs_id, child_ino);
+    let retired = take_inode_raw(fs_id, child_ino);
     if is_dir {
         invalidate_parent_raw(fs_id, child_ino);
     }
+    retired
 }
 
 /// Invalidate affected `dcache` and `icache` entries strictly BEFORE calling
@@ -2035,19 +2054,33 @@ pub(crate) fn invalidate_for_unlink(
     victim_ino: u64,
     victim_is_dir: bool,
 ) {
+    let retired = invalidate_for_unlink_returning(fs, parent_ino, name, victim_ino, victim_is_dir);
+    drop(retired);
+}
+
+/// Like [`invalidate_for_unlink`], returning any evicted `icache` strong
+/// reference for out-of-lock drop after `topology::write_targeted()`.
+pub(crate) fn invalidate_for_unlink_returning(
+    fs: &Arc<dyn FileSystem>,
+    parent_ino: u64,
+    name: &str,
+    victim_ino: u64,
+    victim_is_dir: bool,
+) -> Option<Arc<dyn Inode>> {
     if fs.overlay_stack_depth() > 0 {
         invalidate_all_deferred_under_topology();
-        return;
+        return None;
     }
     if !fs.supports_vfs_cache() {
-        return;
+        return None;
     }
     let fs_id = fs.fs_id();
     invalidate_dentry_raw(fs_id, parent_ino, name.as_bytes());
-    invalidate_inode_raw(fs_id, victim_ino);
+    let retired = take_inode_raw(fs_id, victim_ino);
     if victim_is_dir {
         invalidate_parent_raw(fs_id, victim_ino);
     }
+    retired
 }
 
 /// Invalidate affected `dcache` and `icache` entries strictly BEFORE calling
@@ -2060,22 +2093,45 @@ pub(crate) fn invalidate_for_rename(
     new_name: &str,
     overwritten_dest: Option<(u64, bool)>,
 ) {
+    let retired = invalidate_for_rename_returning(
+        fs,
+        old_parent_ino,
+        old_name,
+        new_parent_ino,
+        new_name,
+        overwritten_dest,
+    );
+    drop(retired);
+}
+
+/// Like [`invalidate_for_rename`], returning any evicted `icache` strong
+/// reference for out-of-lock drop after `topology::write_targeted()`.
+pub(crate) fn invalidate_for_rename_returning(
+    fs: &Arc<dyn FileSystem>,
+    old_parent_ino: u64,
+    old_name: &str,
+    new_parent_ino: u64,
+    new_name: &str,
+    overwritten_dest: Option<(u64, bool)>,
+) -> Option<Arc<dyn Inode>> {
     if fs.overlay_stack_depth() > 0 {
         invalidate_all_deferred_under_topology();
-        return;
+        return None;
     }
     if !fs.supports_vfs_cache() {
-        return;
+        return None;
     }
     let fs_id = fs.fs_id();
     invalidate_dentry_raw(fs_id, old_parent_ino, old_name.as_bytes());
     invalidate_dentry_raw(fs_id, new_parent_ino, new_name.as_bytes());
     if let Some((dest_ino, dest_is_dir)) = overwritten_dest {
-        invalidate_inode_raw(fs_id, dest_ino);
+        let retired = take_inode_raw(fs_id, dest_ino);
         if dest_is_dir {
             invalidate_parent_raw(fs_id, dest_ino);
         }
+        return retired;
     }
+    None
 }
 
 pub(crate) fn invalidate_for_rename_exchange(

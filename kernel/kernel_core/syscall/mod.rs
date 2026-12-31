@@ -10,10 +10,9 @@
 use crate::cgroup;
 use crate::fork::{cow_flag, cow_readonly_flag, PAGE_REF_COUNT};
 use crate::process::{
-    cleanup_unscheduled_process, cleanup_zombie, create_process_for_clone,
-    create_process_in_namespace_for_clone, current_has_cap_rights, current_net_ns_id, current_pid,
-    get_process, terminate_self_and_halt, try_get_process, wait_should_abort, FileDescriptor,
-    ProcessArc, ProcessId, ProcessState,
+    cleanup_unscheduled_process, create_process_for_clone, create_process_in_namespace_for_clone,
+    current_has_cap_rights, current_net_ns_id, current_pid, get_process, terminate_self_and_halt,
+    try_get_process, wait_should_abort, FileDescriptor, ProcessArc, ProcessId, ProcessState,
 };
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -769,7 +768,6 @@ const TIER0_TAG: [u8; TIER0_TABLE_LEN] = {
     t[447] = 41;
     t[448] = 42;
     t[453] = 43;
-    t[460] = 48; // lsm_set_self_attr invalid flags / attr / size
     t
 };
 
@@ -930,9 +928,6 @@ pub fn try_dispatch_tier0_leaf(
             SyscallError::EINVAL.as_i64()
         }
         46 if arg0 == 0 => (crate::time::realtime_ns() / 1_000_000_000) as i64,
-        48 if (arg3 as u32) != 0 => SyscallError::EINVAL.as_i64(),
-        48 if !(100..=105).contains(&(arg0 as u32)) => SyscallError::EOPNOTSUPP.as_i64(),
-        48 if (arg2 as usize) < 32 => SyscallError::EINVAL.as_i64(),
         _ => return None,
     };
     // Post-check: `IF=0` on bare-metal Tier-0 prevents local IRQ interleaving;
@@ -5020,6 +5015,7 @@ fn try_dispatch_tier1_leaf(
             let fsuid_eq_euid = slot.fsuid_eq_euid();
             let fsgid_eq_egid = slot.fsgid_eq_egid();
             let ns_tgid = slot.ns_tgid();
+            let ns_tid = slot.ns_tid();
             let ns_pgid = slot.ns_pgid();
             let ns_sid = slot.ns_sid();
             let nice = slot.nice();
@@ -5171,12 +5167,15 @@ fn try_dispatch_tier1_leaf(
                     let pg = arg1 as i32;
                     // POSIX/Linux: a session leader (sid == tgid) MUST fail
                     // setpgid(0, 0) with EPERM; fall back unless ns_sid is
-                    // known and strictly differs from ns_tgid.
+                    // known and strictly differs from ns_tgid. Also require
+                    // `ns_tid == ns_tgid` for explicit `p == ns_tgid` so a sole
+                    // surviving worker thread whose leader is a detached zombie
+                    // falls through to `sys_setpgid` (returning `ESRCH`).
                     if ns_tgid != 0
                         && ns_sid != u32::MAX
                         && u64::from(ns_sid) != ns_tgid
                         && u64::from(ns_pgid) == ns_tgid
-                        && (p == 0 || p as u64 == ns_tgid)
+                        && (p == 0 || (p as u64 == ns_tgid && ns_tid == ns_tgid))
                         && (pg == 0 || pg as u64 == u64::from(ns_pgid))
                     {
                         Ok(0)
@@ -7841,6 +7840,26 @@ fn finish_syscall(
     } else {
         None
     };
+    if dispatched && crate::process::active_ptrace_count() > 0 {
+        // Backfill `ptrace_orig_rax` if a tracer attached via `PTRACE_SEIZE`
+        // after syscall entry so `PTRACE_INTERRUPT` can transparently restart
+        // an in-progress interruptible syscall (#469).
+        if let Some(ref arc) = entry_proc {
+            let mut proc = arc.lock();
+            if proc.tracer_pid.is_some() && !proc.ptrace_syscall_orig_valid {
+                proc.ptrace_orig_rax = syscall_num;
+                proc.ptrace_syscall_orig_valid = true;
+            }
+        } else if let Some(pid) = current_pid() {
+            if let Some(arc) = get_process(pid) {
+                let mut proc = arc.lock();
+                if proc.tracer_pid.is_some() && !proc.ptrace_syscall_orig_valid {
+                    proc.ptrace_orig_rax = syscall_num;
+                    proc.ptrace_syscall_orig_valid = true;
+                }
+            }
+        }
+    }
     finish_syscall_tail(
         result,
         voluntary_yield,
@@ -9884,7 +9903,7 @@ mod extended_syscall_tests {
         let mut checked_relevant = 0usize;
         let must_audit_on_success = [
             164u64, 167, 168, 172, 173, 227, 246, 248, 250, 298, 304, 310, 311, 320, 323, 428, 429,
-            430, 431, 432, 433, 442, 444, 446, 467, 472,
+            430, 431, 432, 433, 442, 444, 446, 460, 463, 466, 467, 469, 472,
         ];
         for nr in 0..512u64 {
             let in_tier1 = (TIER1_BITMAP[(nr as usize) >> 6] & (1u64 << (nr & 63))) != 0;
@@ -10031,5 +10050,114 @@ mod extended_syscall_tests {
         assert_eq!(HITS.load(Ordering::Acquire), 1);
         assert_eq!(LAST_NR.load(Ordering::Acquire), 219);
         assert_eq!(LAST_ARG0.load(Ordering::Acquire), 0x55aa);
+    }
+
+    #[test]
+    fn finish_syscall_backfills_ptrace_orig_rax_when_attached_mid_syscall() {
+        use crate::process::set_current_pid;
+
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct Cleanup {
+            saved_pid: Option<ProcessId>,
+            pid: ProcessId,
+            arc: ProcessArc,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_current_pid(self.saved_pid);
+                crate::process::dec_active_ptrace_count();
+                crate::process::remove_process_for_test(self.pid, &self.arc);
+            }
+        }
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let task = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("seize-backfill", ""),
+            120,
+        )
+        .expect("test pcb");
+        {
+            let mut p = task.lock();
+            p.state = ProcessState::Running;
+            p.tracer_pid = Some(999);
+            p.ptrace_seized = true;
+            p.ptrace_orig_rax = 0;
+            p.ptrace_syscall_orig_valid = false;
+        }
+        crate::process::insert_process_for_test(pid, Arc::clone(&task));
+        crate::process::inc_active_ptrace_count();
+        let _cleanup = Cleanup {
+            saved_pid: current_pid(),
+            pid,
+            arc: Arc::clone(&task),
+        };
+        set_current_pid(Some(pid));
+
+        // 1. With `entry_proc = Some(...)`: `finish_syscall` backfills
+        //    `ptrace_orig_rax` and sets `ptrace_syscall_orig_valid = true`.
+        let seq = crate::process::syscall_slow_event_seq();
+        let ret = finish_syscall(
+            35, // SYS_nanosleep
+            &[0; 6],
+            pid,
+            None,
+            None,
+            Ok(0),
+            true,
+            Some(Arc::clone(&task)),
+            true,
+            seq,
+        );
+        assert_eq!(ret, 0);
+        {
+            let p = task.lock();
+            assert_eq!(p.ptrace_orig_rax, 35);
+            assert!(p.ptrace_syscall_orig_valid);
+        }
+
+        // 2. When already valid, `finish_syscall` preserves the existing `ptrace_orig_rax`.
+        let seq2 = crate::process::syscall_slow_event_seq();
+        let _ = finish_syscall(
+            39,
+            &[0; 6],
+            pid,
+            None,
+            None,
+            Ok(0),
+            true,
+            Some(Arc::clone(&task)),
+            true,
+            seq2,
+        );
+        assert_eq!(task.lock().ptrace_orig_rax, 35);
+
+        // 3. With `entry_proc = None` (fallback via `current_pid()`): backfills too.
+        {
+            let mut p = task.lock();
+            p.ptrace_orig_rax = 0;
+            p.ptrace_syscall_orig_valid = false;
+        }
+        let seq3 = crate::process::syscall_slow_event_seq();
+        let _ = finish_syscall(
+            34, // SYS_pause
+            &[0; 6],
+            pid,
+            None,
+            None,
+            Ok(0),
+            true,
+            None,
+            true,
+            seq3,
+        );
+        {
+            let p = task.lock();
+            assert_eq!(p.ptrace_orig_rax, 34);
+            assert!(p.ptrace_syscall_orig_valid);
+        }
     }
 }

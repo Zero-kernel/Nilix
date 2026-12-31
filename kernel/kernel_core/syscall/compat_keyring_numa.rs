@@ -2339,6 +2339,20 @@ const KEYCTL_READ: i32 = 11;
 const KEYCTL_SET_TIMEOUT: i32 = 15;
 const KEYCTL_INVALIDATE: i32 = 21;
 
+/// Linux `key_perm_t` per-principal permission bits (shifted by 24/16/8/0 for
+/// possessor/user/group/other).
+const KEY_NEED_VIEW: u32 = 0x01;
+const KEY_NEED_READ: u32 = 0x02;
+const KEY_NEED_WRITE: u32 = 0x04;
+const KEY_NEED_SEARCH: u32 = 0x08;
+const KEY_NEED_LINK: u32 = 0x10;
+const KEY_NEED_SETATTR: u32 = 0x20;
+const KEY_PERM_BITS: u32 = 0x3f;
+/// Default Linux permissions for newly created keyrings (`KEY_POS_ALL | KEY_USR_ALL`).
+const KEY_DEFAULT_KEYRING_PERM: u32 = 0x3f3f_0000;
+/// Default Linux permissions for newly created non-keyring keys (`KEY_POS_ALL | KEY_USR_VIEW`).
+const KEY_DEFAULT_KEY_PERM: u32 = 0x3f01_0000;
+
 use mm::resource_ledger::{
     LedgerError, LedgerGuard, QuotaPolicy, ResourceClass, ResourceLedger, ResourcePrincipal,
     TransferPolicy, UNMAPPED_HOST_UID,
@@ -2823,7 +2837,11 @@ impl<'a> KeyringStore<'a> {
                 owner_uid: caller.uid,
                 owner_gid: caller.gid,
                 charge,
-                perm: 0x3f01_0000,
+                perm: if kind == KeyKind::Keyring {
+                    KEY_DEFAULT_KEYRING_PERM
+                } else {
+                    KEY_DEFAULT_KEY_PERM
+                },
                 kind,
                 description,
                 payload,
@@ -2860,8 +2878,8 @@ impl<'a> KeyringStore<'a> {
         now_ns: u64,
     ) -> Result<i32, SyscallError> {
         let ring_instance_id = {
+            self.check_key_perm_at(ring_serial, caller, KEY_NEED_WRITE, now_ns)?;
             let ring = self.find_key(ring_serial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access_at(ring, caller, now_ns)?;
             if ring.kind != KeyKind::Keyring {
                 return Err(SyscallError::ENOTDIR);
             }
@@ -2877,11 +2895,11 @@ impl<'a> KeyringStore<'a> {
             // link capacity, keeping the destination ring alive across the pass.
             self.gc_dead_keys_at(now_ns, &[ring_serial]);
             {
+                self.check_key_perm_at(ring_serial, caller, KEY_NEED_WRITE, now_ns)?;
                 let ring = self.find_key(ring_serial).ok_or(SyscallError::ENOKEY)?;
                 if ring.instance_id != ring_instance_id {
                     return Err(SyscallError::ENOKEY);
                 }
-                check_key_access_at(ring, caller, now_ns)?;
                 if ring.kind != KeyKind::Keyring {
                     return Err(SyscallError::ENOTDIR);
                 }
@@ -2971,7 +2989,7 @@ impl<'a> KeyringStore<'a> {
             return Err(SyscallError::ENOKEY);
         }
         let root = &keys[root_idx];
-        check_key_access_at(root, caller, now_ns)?;
+        self.check_key_perm_at(root.serial, caller, KEY_NEED_SEARCH, now_ns)?;
         if root.kind != KeyKind::Keyring {
             return Err(SyscallError::ENOTDIR);
         }
@@ -3027,7 +3045,7 @@ impl<'a> KeyringStore<'a> {
                     continue;
                 }
                 if child.kind == kind && child.description.as_str() == desc {
-                    match check_key_access_at(child, caller, now_ns) {
+                    match self.check_key_perm_at(child.serial, caller, KEY_NEED_SEARCH, now_ns) {
                         Ok(()) => return Ok(cid),
                         Err(err) => record_err(err),
                     }
@@ -3040,7 +3058,9 @@ impl<'a> KeyringStore<'a> {
                 };
                 let child = &keys[child_idx];
                 if child.kind != KeyKind::Keyring
-                    || check_key_access_at(child, caller, now_ns).is_err()
+                    || self
+                        .check_key_perm_at(child.serial, caller, KEY_NEED_SEARCH, now_ns)
+                        .is_err()
                 {
                     continue;
                 }
@@ -3054,6 +3074,180 @@ impl<'a> KeyringStore<'a> {
         Err(saved_err.unwrap_or(SyscallError::ENOKEY))
     }
 
+    /// Check whether `target_serial` is possessed by `caller` (reachable from
+    /// caller's thread, process, or session keyring through searchable rings).
+    #[inline(never)]
+    fn caller_possesses_key(&self, caller: &KeyCaller, target_serial: i32, now_ns: u64) -> bool {
+        let keys = self.keys.as_slice();
+        if keys.len() > KEYRING_MAX_KEYS {
+            return false;
+        }
+        let mut roots = [0i32; 4];
+        let mut root_len = 0usize;
+        for &(ns, sp, ok, ser) in self.special_rings.as_slice() {
+            if ns != caller.user_ns_id {
+                continue;
+            }
+            let matches_thread = sp == KEY_SPEC_THREAD_KEYRING && ok == caller.pid as u64;
+            let matches_process = sp == KEY_SPEC_PROCESS_KEYRING && ok == caller.tgid as u64;
+            // Match `search_process_keyrings`: when no explicit session keyring is
+            // attached (`session_keyring == 0`), the implicit user-session/user
+            // keyrings are possessed (as in Linux where `@u` is linked into `@us`).
+            let matches_default_ses = caller.session_keyring == 0
+                && matches!(sp, KEY_SPEC_USER_SESSION_KEYRING | KEY_SPEC_USER_KEYRING)
+                && caller.uid != UNMAPPED_HOST_UID
+                && ok == caller.uid as u64;
+            if (matches_thread || matches_process || matches_default_ses) && root_len < roots.len()
+            {
+                roots[root_len] = ser;
+                root_len += 1;
+            }
+        }
+        if caller.session_keyring > 0 && root_len < roots.len() {
+            roots[root_len] = caller.session_keyring;
+            root_len += 1;
+        }
+        if root_len == 0 {
+            return false;
+        }
+
+        let mut visited = [0u64; KEY_WORDS];
+        let mut queue = [0u16; KEYRING_MAX_KEYS];
+        let mut head = 0usize;
+        let mut tail = 0usize;
+
+        let effective_with_pos = |k: &KernelKey| -> u32 {
+            let mut m = (k.perm & KEY_PERM_BITS) | ((k.perm >> 24) & KEY_PERM_BITS);
+            if caller.uid != UNMAPPED_HOST_UID && k.owner_uid == caller.uid {
+                m |= (k.perm >> 16) & KEY_PERM_BITS;
+            }
+            if caller.gid != UNMAPPED_HOST_UID && k.owner_gid == caller.gid {
+                m |= (k.perm >> 8) & KEY_PERM_BITS;
+            }
+            m
+        };
+
+        for &rs in &roots[..root_len] {
+            let Some(idx) = self.index_of(rs) else {
+                continue;
+            };
+            let k = &keys[idx];
+            if k.user_ns_id != caller.user_ns_id
+                || Self::is_ns_destroyed(k)
+                || k.revoked
+                || Self::is_expired_at(k, now_ns)
+            {
+                continue;
+            }
+            if k.serial == target_serial {
+                return true;
+            }
+            if k.kind == KeyKind::Keyring && (effective_with_pos(k) & KEY_NEED_SEARCH) != 0 {
+                let word = idx / 64;
+                let bit = 1u64 << (idx % 64);
+                if (visited[word] & bit) == 0 && tail < KEYRING_MAX_KEYS {
+                    visited[word] |= bit;
+                    queue[tail] = idx as u16;
+                    tail += 1;
+                }
+            }
+        }
+
+        while head < tail {
+            let ring_idx = queue[head] as usize;
+            head += 1;
+            for &cid in keys[ring_idx].links.as_slice() {
+                let Some(child_idx) = self.index_of(cid) else {
+                    continue;
+                };
+                let child = &keys[child_idx];
+                if child.user_ns_id != caller.user_ns_id || Self::is_ns_destroyed(child) {
+                    continue;
+                }
+                if cid == target_serial {
+                    return true;
+                }
+                if child.kind == KeyKind::Keyring
+                    && !child.revoked
+                    && !Self::is_expired_at(child, now_ns)
+                    && (effective_with_pos(child) & KEY_NEED_SEARCH) != 0
+                {
+                    let word = child_idx / 64;
+                    let bit = 1u64 << (child_idx % 64);
+                    if (visited[word] & bit) == 0 && tail < KEYRING_MAX_KEYS {
+                        visited[word] |= bit;
+                        queue[tail] = child_idx as u16;
+                        tail += 1;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Evaluate Linux key permissions (`possessor | user | group | other`) for
+    /// `serial`, requiring every bit in `need_all` (and, if `need_any != 0`, at
+    /// least one bit in `need_any`).
+    fn check_key_perm_mask_at(
+        &self,
+        serial: i32,
+        caller: &KeyCaller,
+        need_all: u32,
+        need_any: u32,
+        allow_root_admin_bypass: bool,
+        now_ns: u64,
+    ) -> Result<(), SyscallError> {
+        let key = self.find_key(serial).ok_or(SyscallError::ENOKEY)?;
+        if key.user_ns_id != caller.user_ns_id || Self::is_ns_destroyed(key) {
+            return Err(SyscallError::ENOKEY);
+        }
+        if key.revoked {
+            return Err(SyscallError::EKEYREVOKED);
+        }
+        if Self::is_expired_at(key, now_ns) {
+            return Err(SyscallError::EKEYEXPIRED);
+        }
+        if allow_root_admin_bypass && caller.is_admin {
+            return Ok(());
+        }
+        let mut kperm = key.perm & KEY_PERM_BITS;
+        if caller.uid != UNMAPPED_HOST_UID && key.owner_uid == caller.uid {
+            kperm |= (key.perm >> 16) & KEY_PERM_BITS;
+        }
+        if caller.gid != UNMAPPED_HOST_UID && key.owner_gid == caller.gid {
+            kperm |= (key.perm >> 8) & KEY_PERM_BITS;
+        }
+        if self.caller_possesses_key(caller, key.serial, now_ns) {
+            kperm |= (key.perm >> 24) & KEY_PERM_BITS;
+        }
+        if (kperm & need_all) != need_all {
+            return Err(SyscallError::EACCES);
+        }
+        if need_any != 0 && (kperm & need_any) == 0 {
+            return Err(SyscallError::EACCES);
+        }
+        Ok(())
+    }
+
+    fn check_key_perm_at(
+        &self,
+        serial: i32,
+        caller: &KeyCaller,
+        need: u32,
+        now_ns: u64,
+    ) -> Result<(), SyscallError> {
+        self.check_key_perm_mask_at(serial, caller, need, 0, false, now_ns)
+    }
+
+    fn check_key_perm(
+        &self,
+        serial: i32,
+        caller: &KeyCaller,
+        need: u32,
+    ) -> Result<(), SyscallError> {
+        self.check_key_perm_at(serial, caller, need, crate::time::monotonic_ns())
+    }
+
     fn chown_key(
         &mut self,
         serial: i32,
@@ -3065,8 +3259,8 @@ impl<'a> KeyringStore<'a> {
     ) -> SyscallResult {
         let now_ns = crate::time::monotonic_ns();
         let (expected_id, changed_owner) = {
+            self.check_key_perm_mask_at(serial, caller, KEY_NEED_SETATTR, 0, true, now_ns)?;
             let key = self.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access_at(key, caller, now_ns)?;
             let changed_owner = owner.filter(|&(uid, _)| uid != key.owner_uid);
             if !ns_sys_admin
                 && (changed_owner.is_some()
@@ -3098,11 +3292,11 @@ impl<'a> KeyringStore<'a> {
             .try_transfer(principal, KEY_POLICY);
         if matches!(&transfer_res, Err(err) if err.is_quota()) {
             self.gc_dead_keys_at(now_ns, &[serial]);
+            self.check_key_perm_mask_at(serial, caller, KEY_NEED_SETATTR, 0, true, now_ns)?;
             let key = self.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
             if key.instance_id != expected_id {
                 return Err(SyscallError::ENOKEY);
             }
-            check_key_access_at(key, caller, now_ns)?;
             transfer_res = key.charge.owner.try_transfer(principal, KEY_POLICY);
         }
         if let Err(err) = transfer_res {
@@ -3457,7 +3651,9 @@ fn join_session_keyring_at(
                 k.kind == KeyKind::Keyring
                     && k.user_ns_id == caller.user_ns_id
                     && k.description.as_str() == name
-                    && check_key_access_at(k, caller, now_ns).is_ok()
+                    && store
+                        .check_key_perm_at(k.serial, caller, KEY_NEED_SEARCH, now_ns)
+                        .is_ok()
             })
             .map(|k| k.serial);
         match existing {
@@ -3599,8 +3795,8 @@ fn link_key_into_ring(
 ) -> Result<(), SyscallError> {
     let now_ns = crate::time::monotonic_ns();
     let expected_id = {
+        store.check_key_perm_at(key_serial, caller, KEY_NEED_LINK, now_ns)?;
         let k = store.find_key(key_serial).ok_or(SyscallError::ENOKEY)?;
-        check_key_access_at(k, caller, now_ns)?;
         k.instance_id
     };
     let rserial = resolve_ring_serial_at(store, caller, dest_ring_id, true, now_ns, &[key_serial])?;
@@ -3612,13 +3808,13 @@ fn link_key_into_ring(
     let mut gc_retried = false;
     let replace_pos = loop {
         let (ring_instance_id, replace_pos, is_full) = {
+            store.check_key_perm_at(key_serial, caller, KEY_NEED_LINK, now_ns)?;
+            store.check_key_perm_at(rserial, caller, KEY_NEED_WRITE, now_ns)?;
             let src = store.find_key(key_serial).ok_or(SyscallError::ENOKEY)?;
             if src.instance_id != expected_id {
                 return Err(SyscallError::ENOKEY);
             }
-            check_key_access_at(src, caller, now_ns)?;
             let ring = store.find_key(rserial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access_at(ring, caller, now_ns)?;
             if ring.kind != KeyKind::Keyring {
                 return Err(SyscallError::ENOTDIR);
             }
@@ -3739,8 +3935,8 @@ pub(super) fn sys_add_key_fast_on_cpu(
             resolve_ring_serial_at(&mut store, &mut caller, keyring_id, true, now_ns, &[])?;
         let mut links_stack = [0i32; KEYRING_MAX_LINKS];
         let links_len = {
+            store.check_key_perm_at(ring_serial, &caller, KEY_NEED_WRITE, now_ns)?;
             let ring = store.find_key(ring_serial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access_at(ring, &caller, now_ns)?;
             if ring.kind != KeyKind::Keyring {
                 return Err(SyscallError::ENOTDIR);
             }
@@ -3752,27 +3948,30 @@ pub(super) fn sys_add_key_fast_on_cpu(
 
         if kind != KeyKind::Keyring {
             for &linked_serial in &links_stack[..links_len] {
-                if let Some(existing) = store.find_key_mut(linked_serial) {
-                    if existing.kind == kind
+                let matched = store.find_key(linked_serial).is_some_and(|existing| {
+                    existing.kind == kind
                         && existing.description.as_str() == desc_str
                         && !KeyringStore::is_dead_at(existing, now_ns)
-                    {
-                        // N-10: Verify caller owns/has access to the overwritten key.
-                        check_key_access_at(existing, &caller, now_ns)?;
-                        if existing.payload.len() == plen {
-                            existing
-                                .payload
-                                .as_mut_slice()
-                                .copy_from_slice(&payload_stack[..plen]);
-                        } else {
-                            existing.payload = mm::AdmittedVec::try_copy_from_slice(
-                                mm::HeapClass::CoreProcess,
-                                &payload_stack[..plen],
-                            )
-                            .map_err(|_| SyscallError::ENOMEM)?;
-                        }
-                        return Ok(existing.serial as usize);
+                });
+                if matched {
+                    // N-10 / kc-memory-syscalls-10: Verify caller has WRITE permission on the overwritten key.
+                    store.check_key_perm_at(linked_serial, &caller, KEY_NEED_WRITE, now_ns)?;
+                    let existing = store
+                        .find_key_mut(linked_serial)
+                        .ok_or(SyscallError::ENOKEY)?;
+                    if existing.payload.len() == plen {
+                        existing
+                            .payload
+                            .as_mut_slice()
+                            .copy_from_slice(&payload_stack[..plen]);
+                    } else {
+                        existing.payload = mm::AdmittedVec::try_copy_from_slice(
+                            mm::HeapClass::CoreProcess,
+                            &payload_stack[..plen],
+                        )
+                        .map_err(|_| SyscallError::ENOMEM)?;
                     }
+                    return Ok(existing.serial as usize);
                 }
             }
         }
@@ -3841,8 +4040,8 @@ pub(super) fn sys_add_key(
         resolve_ring_serial_at(&mut store, &mut caller, keyring_id, true, now_ns, &[])?;
     let mut links_stack = [0i32; KEYRING_MAX_LINKS];
     let links_len = {
+        store.check_key_perm_at(ring_serial, &caller, KEY_NEED_WRITE, now_ns)?;
         let ring = store.find_key(ring_serial).ok_or(SyscallError::ENOKEY)?;
-        check_key_access_at(ring, &caller, now_ns)?;
         if ring.kind != KeyKind::Keyring {
             return Err(SyscallError::ENOTDIR);
         }
@@ -3856,16 +4055,19 @@ pub(super) fn sys_add_key(
     // in this ring, update its payload in place.
     if kind != KeyKind::Keyring {
         for &linked_serial in &links_stack[..links_len] {
-            if let Some(existing) = store.find_key_mut(linked_serial) {
-                if existing.kind == kind
+            let matched = store.find_key(linked_serial).is_some_and(|existing| {
+                existing.kind == kind
                     && existing.description.as_str() == desc.as_str()
                     && !KeyringStore::is_dead_at(existing, now_ns)
-                {
-                    // N-10: Verify caller owns/has access to the overwritten key.
-                    check_key_access_at(existing, &caller, now_ns)?;
-                    existing.payload = payload;
-                    return Ok(existing.serial as usize);
-                }
+            });
+            if matched {
+                // N-10 / kc-memory-syscalls-10: Verify caller has WRITE permission on the overwritten key.
+                store.check_key_perm_at(linked_serial, &caller, KEY_NEED_WRITE, now_ns)?;
+                let existing = store
+                    .find_key_mut(linked_serial)
+                    .ok_or(SyscallError::ENOKEY)?;
+                existing.payload = payload;
+                return Ok(existing.serial as usize);
             }
         }
     }
@@ -4097,12 +4299,12 @@ pub(super) fn sys_keyctl_fast_on_cpu(
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
+        if let Err(e) = store.check_key_perm(serial, &caller, KEY_NEED_READ) {
+            return Some(Err(e));
+        }
         let Some(key) = store.find_key(serial) else {
             return Some(Err(SyscallError::ENOKEY));
         };
-        if let Err(e) = check_key_access(key, &caller) {
-            return Some(Err(e));
-        }
         if key.kind == KeyKind::Logon {
             return Some(Err(SyscallError::EACCES));
         }
@@ -4207,8 +4409,7 @@ pub(super) fn sys_keyctl(
             let mut store = KEYRING_STORE.lock();
             let now_ns = crate::time::monotonic_ns();
             let serial = resolve_ring_serial_at(&mut store, &mut caller, id, create, now_ns, &[])?;
-            let key = store.find_key(serial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access_at(key, &caller, now_ns)?;
+            store.check_key_perm_at(serial, &caller, KEY_NEED_VIEW, now_ns)?;
             Ok(serial as usize)
         }
         KEYCTL_JOIN_SESSION_KEYRING => {
@@ -4256,8 +4457,8 @@ pub(super) fn sys_keyctl(
             }
             let mut store = KEYRING_STORE.lock();
             let serial = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            store.check_key_perm(serial, &caller, KEY_NEED_WRITE)?;
             let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access(key, &caller)?;
             if key.kind == KeyKind::Keyring {
                 return Err(SyscallError::EOPNOTSUPP);
             }
@@ -4268,8 +4469,16 @@ pub(super) fn sys_keyctl(
             let id = arg2 as i32;
             let mut store = KEYRING_STORE.lock();
             let serial = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            let now_ns = crate::time::monotonic_ns();
+            store.check_key_perm_mask_at(
+                serial,
+                &caller,
+                0,
+                KEY_NEED_WRITE | KEY_NEED_SETATTR,
+                true,
+                now_ns,
+            )?;
             let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access(key, &caller)?;
             key.revoked = true;
             Ok(0)
         }
@@ -4342,8 +4551,10 @@ pub(super) fn sys_keyctl(
             }
             let mut store = KEYRING_STORE.lock();
             let serial = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            let now_ns = crate::time::monotonic_ns();
+            store.check_key_perm_mask_at(serial, &caller, KEY_NEED_SETATTR, 0, true, now_ns)?;
             let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access(key, &caller)?;
+            check_key_owner(key, &caller)?;
             key.perm = perm;
             Ok(0)
         }
@@ -4360,8 +4571,8 @@ pub(super) fn sys_keyctl(
             let (total, desc_buf) = {
                 let mut store = KEYRING_STORE.lock();
                 let serial = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+                store.check_key_perm(serial, &caller, KEY_NEED_VIEW)?;
                 let key = store.find_key(serial).ok_or(SyscallError::ENOKEY)?;
-                check_key_access(key, &caller)?;
                 format_key_description(key, &user_ns, buf_ptr.is_null(), buflen)?
             };
             if let Some(desc_buf) = desc_buf {
@@ -4378,8 +4589,8 @@ pub(super) fn sys_keyctl(
             let id = arg2 as i32;
             let mut store = KEYRING_STORE.lock();
             let serial = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            store.check_key_perm(serial, &caller, KEY_NEED_WRITE)?;
             let ring = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access(ring, &caller)?;
             if ring.kind != KeyKind::Keyring {
                 return Err(SyscallError::ENOTDIR);
             }
@@ -4407,8 +4618,8 @@ pub(super) fn sys_keyctl(
             {
                 return Err(SyscallError::ENOKEY);
             }
+            store.check_key_perm(rserial, &caller, KEY_NEED_WRITE)?;
             let ring = store.find_key_mut(rserial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access(ring, &caller)?;
             if ring.kind != KeyKind::Keyring {
                 return Err(SyscallError::ENOTDIR);
             }
@@ -4432,8 +4643,8 @@ pub(super) fn sys_keyctl(
             let mut store = KEYRING_STORE.lock();
             let rserial = resolve_ring_serial(&mut store, &mut caller, ring_id, false)?;
             {
+                store.check_key_perm(rserial, &caller, KEY_NEED_SEARCH)?;
                 let ring = store.find_key(rserial).ok_or(SyscallError::ENOKEY)?;
-                check_key_access(ring, &caller)?;
                 if ring.kind != KeyKind::Keyring {
                     return Err(SyscallError::ENOTDIR);
                 }
@@ -4451,8 +4662,8 @@ pub(super) fn sys_keyctl(
             let (total, data) = {
                 let mut store = KEYRING_STORE.lock();
                 let serial = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+                store.check_key_perm(serial, &caller, KEY_NEED_READ)?;
                 let key = store.find_key(serial).ok_or(SyscallError::ENOKEY)?;
-                check_key_access(key, &caller)?;
                 if key.kind == KeyKind::Logon {
                     return Err(SyscallError::EACCES);
                 }
@@ -4494,15 +4705,13 @@ pub(super) fn sys_keyctl(
             let timeout_sec = arg3 as u32 as u64;
             let mut store = KEYRING_STORE.lock();
             let serial = resolve_ring_serial(&mut store, &mut caller, id, false)?;
+            let now_ns = crate::time::monotonic_ns();
+            store.check_key_perm_mask_at(serial, &caller, KEY_NEED_SETATTR, 0, true, now_ns)?;
             let key = store.find_key_mut(serial).ok_or(SyscallError::ENOKEY)?;
-            check_key_access(key, &caller)?;
             key.expiry_ns = if timeout_sec == 0 {
                 None
             } else {
-                Some(
-                    crate::time::monotonic_ns()
-                        .saturating_add(timeout_sec.saturating_mul(1_000_000_000)),
-                )
+                Some(now_ns.saturating_add(timeout_sec.saturating_mul(1_000_000_000)))
             };
             Ok(0)
         }
@@ -5402,7 +5611,7 @@ mod numa_policy_tests {
         }
 
         let c1 = KeyCaller::snapshot(60_001, &p1.lock()).unwrap();
-        let c2 = KeyCaller::snapshot(60_002, &p2.lock()).unwrap();
+        let mut c2 = KeyCaller::snapshot(60_002, &p2.lock()).unwrap();
         assert_eq!((c1.uid, c1.gid), (1000, 2000));
         assert_eq!((c2.uid, c2.gid), (1000, 2000));
         assert_eq!(c1.principal, c2.principal);
@@ -5423,7 +5632,9 @@ mod numa_policy_tests {
             .unwrap();
         // Task 2 owns the key created by Task 1 despite different raw UID representations.
         assert_eq!(check_key_access(store.find_key(k).unwrap(), &c2), Ok(()));
-        // CHOWN to local UID 0 (mapped to host 1000) is a same-owner no-op even without admin.
+        // CHOWN to local UID 0 (mapped to host 1000) is a same-owner no-op even without admin
+        // when the caller possesses the key (so KEY_POS_SETATTR applies on default 0x3f01_0000).
+        c2.session_keyring = ring;
         assert_eq!(
             store.chown_key(k, &c2, Some((1000, c2.principal)), None, false, false),
             Ok(0)
@@ -5742,6 +5953,8 @@ mod numa_policy_tests {
             .unwrap();
         link_key_into_ring(&mut store, &mut ns2, high_ring, order_root).unwrap();
         link_key_into_ring(&mut store, &mut ns2, low_ring, order_root).unwrap();
+        // Possess `order_root` so default `0x3f01_0000` leaf keys grant KEY_POS_SEARCH.
+        ns2.session_keyring = order_root;
         assert_eq!(
             store.search_ring(order_root, &ns2, KeyKind::User, "ordered", false),
             Ok(high_match)
@@ -5765,7 +5978,10 @@ mod numa_policy_tests {
                 mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, b"v2").unwrap(),
             )
             .unwrap();
+        // Possess `temp_ring` while linking `replacement`, then switch back to `new_ses`.
+        ns2.session_keyring = temp_ring;
         link_key_into_ring(&mut store, &mut ns2, replacement, grand_ring).unwrap();
+        ns2.session_keyring = new_ses;
         assert!(store.find_key(leaf).is_none());
         assert_eq!(
             store.search_ring(new_ses, &ns2, KeyKind::User, "needle", false),
@@ -5818,6 +6034,7 @@ mod numa_policy_tests {
         let mut store = KeyringStore::new(&quotas);
         let mut bfs_caller = key_caller(0, 0);
         let bfs_root = store.create_keyring(&bfs_caller, "bfs_root").unwrap();
+        bfs_caller.session_keyring = bfs_root;
         let mut prev = bfs_root;
         for i in 0..65usize {
             let name = alloc::format!("hop{i}");
@@ -5972,6 +6189,8 @@ mod numa_policy_tests {
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             )
             .unwrap();
+        // Grant KEY_USR_LINK so the owner can rescue `k_sole` after revoking its sole parent ring.
+        store.find_key_mut(k_sole).unwrap().perm = KEY_DEFAULT_KEYRING_PERM;
         store.find_key_mut(fresh_named).unwrap().revoked = true;
         assert_eq!(
             link_key_into_ring(
@@ -6032,6 +6251,8 @@ mod numa_policy_tests {
             quotas.owners.owner_used(qcaller.principal.owner),
             KEYRING_MAX_KEYS_PER_UID as u64
         );
+        // Grant KEY_USR_LINK so the owner can rescue `k_q` after revoking its sole parent ring.
+        store.find_key_mut(k_q).unwrap().perm = KEY_DEFAULT_KEYRING_PERM;
         store.find_key_mut(rev_parent).unwrap().revoked = true;
         assert_eq!(
             link_key_into_ring(&mut store, &mut qcaller, k_q, KEY_SPEC_THREAD_KEYRING),
@@ -6624,5 +6845,103 @@ mod numa_policy_tests {
                 }
             }
         }
+    }
+
+    /// Regression test for #446 (`kc-memory-syscalls-10`): `KEYCTL_SETPERM`
+    /// permission masks must be enforced across possessor/user/group/other
+    /// principals. A possessor-only mask (`0x3f00_0000`) allows the possessor
+    /// to read/update/describe the key while denying an unrelated same-UID
+    /// process with `EACCES`.
+    #[test]
+    fn keyctl_setperm_enforces_possessor_user_group_and_other_bits() {
+        let quotas = KeyQuotas::new();
+        let mut store = KeyringStore::new(&quotas);
+
+        let mut owner_possessor = key_caller(0, 1000);
+        owner_possessor.pid = 70_001;
+        owner_possessor.tgid = 70_001;
+        owner_possessor.gid = 1000;
+
+        let mut same_uid_non_possessor = key_caller(0, 1000);
+        same_uid_non_possessor.pid = 70_002;
+        same_uid_non_possessor.tgid = 70_002;
+        same_uid_non_possessor.gid = 1000;
+
+        let mut group_peer = key_caller(0, 1001);
+        group_peer.pid = 70_003;
+        group_peer.tgid = 70_003;
+        group_peer.gid = 1000;
+
+        let mut other_user = key_caller(0, 1002);
+        other_user.pid = 70_004;
+        other_user.tgid = 70_004;
+        other_user.gid = 1002;
+
+        // Owner creates a session keyring and links a user key into it.
+        let ses = store.create_keyring(&owner_possessor, "_ses").unwrap();
+        owner_possessor.session_keyring = ses;
+        let key_serial = store
+            .add_linked_key(
+                &owner_possessor,
+                ses,
+                KeyKind::User,
+                mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, "secret").unwrap(),
+                mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, b"token").unwrap(),
+            )
+            .unwrap();
+
+        // Restrict to possessor-only (0x3f00_0000).
+        store.find_key_mut(key_serial).unwrap().perm = 0x3f00_0000;
+
+        // Possessor has full rights.
+        assert_eq!(
+            store.check_key_perm(key_serial, &owner_possessor, KEY_NEED_READ),
+            Ok(())
+        );
+        assert_eq!(
+            store.check_key_perm(key_serial, &owner_possessor, KEY_NEED_VIEW),
+            Ok(())
+        );
+        assert_eq!(
+            store.check_key_perm(key_serial, &owner_possessor, KEY_NEED_SETATTR),
+            Ok(())
+        );
+
+        // Unrelated same-UID process (not possessing the session keyring) is denied.
+        assert_eq!(
+            store.check_key_perm(key_serial, &same_uid_non_possessor, KEY_NEED_READ),
+            Err(SyscallError::EACCES)
+        );
+        assert_eq!(
+            store.check_key_perm(key_serial, &same_uid_non_possessor, KEY_NEED_VIEW),
+            Err(SyscallError::EACCES)
+        );
+
+        // Granting KEY_GRP_READ (0x0000_0200) allows same-GID peer to read,
+        // while keeping WRITE denied and keeping unrelated other-GID user denied.
+        store.find_key_mut(key_serial).unwrap().perm = 0x3f00_0200;
+        assert_eq!(
+            store.check_key_perm(key_serial, &group_peer, KEY_NEED_READ),
+            Ok(())
+        );
+        assert_eq!(
+            store.check_key_perm(key_serial, &group_peer, KEY_NEED_WRITE),
+            Err(SyscallError::EACCES)
+        );
+        assert_eq!(
+            store.check_key_perm(key_serial, &other_user, KEY_NEED_READ),
+            Err(SyscallError::EACCES)
+        );
+
+        // Granting KEY_OTH_VIEW (0x0000_0001) allows other users to describe only.
+        store.find_key_mut(key_serial).unwrap().perm = 0x3f00_0001;
+        assert_eq!(
+            store.check_key_perm(key_serial, &other_user, KEY_NEED_VIEW),
+            Ok(())
+        );
+        assert_eq!(
+            store.check_key_perm(key_serial, &other_user, KEY_NEED_READ),
+            Err(SyscallError::EACCES)
+        );
     }
 }

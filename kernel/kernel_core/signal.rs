@@ -3611,6 +3611,11 @@ fn send_signal_inner_with_arc(
             Disposition::Default(_)
                 if proc.tracer_pid.is_some()
                     && signal != Signal::SIGKILL
+                    && !(signal.is_continue()
+                        && proc.ptrace_seized
+                        && (proc.stopped
+                            || proc.ptrace_in_group_stop
+                            || proc.ptrace_listening))
                     && (proc.blocked & signal.bit() == 0
                         || uncatchable_mask() & signal.bit() != 0) =>
             {
@@ -3684,6 +3689,7 @@ fn send_signal_inner_with_arc(
                     // A lock-serialized fatal publication wins over
                     // a later stop and cannot be stranded again.
                     if process::try_mark_job_control_stopped_locked(&mut proc) {
+                        proc.ptrace_group_stop_sig = signal.as_u8();
                         let seq = proc.thread_group.record_stop_event(signal.as_u8());
                         if proc.thread_group.members() > 1 {
                             group_job_control =
@@ -5152,6 +5158,171 @@ fn si_uid_translates_across_user_namespaces_and_rejects_cred_contention() {
             Ok(process::CredentialMutation::Unchanged(()))
         })
         .expect("credential contention probe");
+}
+
+#[cfg(test)]
+#[test]
+fn sigcont_bypasses_ptrace_signal_delivery_stop_for_seized_stopped_states() {
+    mm::publish_heap_budgets();
+
+    let make_traced =
+        |pid: ProcessId, seized: bool, stopped: bool, in_group_stop: bool, listening: bool| {
+            let task = process::Process::try_new_pcb(
+                pid,
+                1,
+                process::ProcessNameSnapshot::from_parts("seized-sigcont", ""),
+                120,
+            )
+            .expect("test pcb");
+            {
+                let mut p = task.lock();
+                p.state = if stopped || listening {
+                    ProcessState::Stopped
+                } else {
+                    ProcessState::Running
+                };
+                p.tracer_pid = Some(999);
+                p.ptrace_seized = seized;
+                p.stopped = stopped;
+                p.ptrace_in_group_stop = in_group_stop;
+                p.ptrace_listening = listening;
+            }
+            task
+        };
+
+    let pids @ [p1, p2, p3, p4, p5, p6] = process::reserve_test_pids::<6>();
+    struct PlaceholderGuard([ProcessId; 6]);
+    impl Drop for PlaceholderGuard {
+        fn drop(&mut self) {
+            let mut table = process::PROCESS_TABLE.lock();
+            for pid in self.0 {
+                if let Some(slot) = table.get_mut(pid) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    let _guard = PlaceholderGuard(pids);
+
+    // 1. Seized + ptrace_listening -> SIGCONT bypasses ptrace signal-delivery-stop.
+    let t_listen = make_traced(p1, true, false, false, true);
+    send_signal_full_for_test_arc(
+        &t_listen,
+        Signal::SIGCONT,
+        true,
+        SignalScope::Thread,
+        None,
+        true,
+    )
+    .expect("send SIGCONT to listening seized tracee");
+    {
+        let p = t_listen.lock();
+        assert_eq!(
+            p.pending_bits() & Signal::SIGCONT.bit(),
+            0,
+            "SIGCONT must bypass ptrace signal-delivery-stop when seized & ptrace_listening"
+        );
+        assert!(!p.ptrace_listening);
+    }
+
+    // 2. Seized + ptrace_in_group_stop -> SIGCONT bypasses ptrace signal-delivery-stop.
+    let t_grp = make_traced(p2, true, false, true, false);
+    send_signal_full_for_test_arc(
+        &t_grp,
+        Signal::SIGCONT,
+        true,
+        SignalScope::Thread,
+        None,
+        true,
+    )
+    .expect("send SIGCONT to group-stopped seized tracee");
+    assert_eq!(
+        t_grp.lock().pending_bits() & Signal::SIGCONT.bit(),
+        0,
+        "SIGCONT must bypass ptrace signal-delivery-stop when seized & ptrace_in_group_stop"
+    );
+
+    // 3. Seized + stopped -> SIGCONT bypasses ptrace signal-delivery-stop and clears stopped.
+    let t_stopped = make_traced(p3, true, true, false, false);
+    send_signal_full_for_test_arc(
+        &t_stopped,
+        Signal::SIGCONT,
+        true,
+        SignalScope::Thread,
+        None,
+        true,
+    )
+    .expect("send SIGCONT to stopped seized tracee");
+    {
+        let p = t_stopped.lock();
+        assert_eq!(
+            p.pending_bits() & Signal::SIGCONT.bit(),
+            0,
+            "SIGCONT must bypass ptrace signal-delivery-stop when seized & stopped"
+        );
+        assert!(!p.stopped);
+    }
+
+    // 4. Non-seized (PTRACE_ATTACH) + stopped -> SIGCONT still enters ptrace signal-delivery-stop.
+    let t_attach = make_traced(p4, false, true, false, false);
+    send_signal_full_for_test_arc(
+        &t_attach,
+        Signal::SIGCONT,
+        true,
+        SignalScope::Thread,
+        None,
+        true,
+    )
+    .expect("send SIGCONT to non-seized tracee");
+    assert_ne!(
+        t_attach.lock().pending_bits() & Signal::SIGCONT.bit(),
+        0,
+        "non-seized PTRACE_ATTACH tracee must still queue SIGCONT for ptrace signal-delivery-stop"
+    );
+
+    // 5. Seized + ptrace_in_group_stop + non-SIGCONT signal (SIGUSR1) -> still enters
+    //    ptrace signal-delivery-stop rather than executing default termination.
+    let t_non_cont = make_traced(p5, true, false, true, false);
+    send_signal_full_for_test_arc(
+        &t_non_cont,
+        Signal::SIGUSR1,
+        true,
+        SignalScope::Thread,
+        None,
+        true,
+    )
+    .expect("send SIGUSR1 to group-stopped seized tracee");
+    {
+        let p = t_non_cont.lock();
+        assert_ne!(
+            p.pending_bits() & Signal::SIGUSR1.bit(),
+            0,
+            "non-SIGCONT signal must still enter ptrace signal-delivery-stop"
+        );
+        assert_eq!(p.term_sig, 0);
+        assert!(!matches!(
+            p.state,
+            ProcessState::Zombie | ProcessState::Terminated
+        ));
+    }
+
+    // 6. Seized + running (not stopped/group-stop/listening) -> SIGCONT still enters
+    //    ptrace signal-delivery-stop.
+    let t_running = make_traced(p6, true, false, false, false);
+    send_signal_full_for_test_arc(
+        &t_running,
+        Signal::SIGCONT,
+        true,
+        SignalScope::Thread,
+        None,
+        true,
+    )
+    .expect("send SIGCONT to running seized tracee");
+    assert_ne!(
+        t_running.lock().pending_bits() & Signal::SIGCONT.bit(),
+        0,
+        "running seized tracee must still queue SIGCONT for ptrace signal-delivery-stop"
+    );
 }
 
 /// Get signal name for debugging
