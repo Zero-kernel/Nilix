@@ -61,7 +61,7 @@ use lsm::{
     hook_net_shutdown, hook_net_socket, LsmError, NetCtx, ProcessCtx,
 };
 
-use crate::admitted::{AdmittedMap, AdmittedVec, WirePacket};
+use crate::admitted::{admitted_hash_u64, AdmittedHashMap, AdmittedMap, AdmittedVec, WirePacket};
 use crate::device::TxError;
 use crate::ipv4::Ipv4Addr;
 use crate::stack::transmit_tcp_segment;
@@ -2150,10 +2150,259 @@ fn fold_ipv6_for_isn(ip6: crate::ipv6::Ipv6Addr) -> Ipv4Addr {
     ])
 }
 
+/// Intrusive slot in [`TimeOrderedSynQueue`], linking half-open entries in
+/// ascending `sent_at` order while recycling freed indices via a freelist.
+enum SynSlot<K, V> {
+    Occupied {
+        key: K,
+        value: V,
+        sent_at: u64,
+        prev: Option<usize>,
+        next: Option<usize>,
+    },
+    Free {
+        next_free: Option<usize>,
+    },
+}
+
+/// Time-ordered half-open SYN queue combining O(1) 4-tuple hash lookup with an
+/// intrusive doubly-linked chronological list for O(1) front expiry and O(1)
+/// middle removal (zero stale entries, zero index-0 scan restarts).
+///
+/// Both `slots` and `index` charge `HeapClass::SocketObject` before allocation.
+struct TimeOrderedSynQueue<K, V> {
+    slots: AdmittedVec<SynSlot<K, V>>,
+    index: AdmittedHashMap<K, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    free_head: Option<usize>,
+    len: usize,
+}
+
+impl<K: Eq + core::hash::Hash + Copy, V> TimeOrderedSynQueue<K, V> {
+    fn new(class: HeapClass) -> Self {
+        Self {
+            slots: AdmittedVec::new(class),
+            index: AdmittedHashMap::new(class),
+            head: None,
+            tail: None,
+            free_head: None,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &K) -> bool {
+        self.index.contains_key(key)
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<&V> {
+        let &slot_idx = self.index.get(key)?;
+        match &self.slots[slot_idx] {
+            SynSlot::Occupied { value, .. } => Some(value),
+            SynSlot::Free { .. } => None,
+        }
+    }
+
+    fn ensure_capacity_for(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), crate::admitted::AdmittedAllocError> {
+        self.index.ensure_capacity_for(additional)?;
+        let free_slots = self.slots.len().saturating_sub(self.len);
+        if additional > free_slots {
+            self.slots.ensure_capacity_for(additional - free_slots)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn slot_sent_at(&self, idx: usize) -> u64 {
+        match &self.slots[idx] {
+            SynSlot::Occupied { sent_at, .. } => *sent_at,
+            SynSlot::Free { .. } => 0,
+        }
+    }
+
+    #[inline]
+    fn slot_prev(&self, idx: usize) -> Option<usize> {
+        match &self.slots[idx] {
+            SynSlot::Occupied { prev, .. } => *prev,
+            SynSlot::Free { .. } => None,
+        }
+    }
+
+    fn insert_unique_reserved(&mut self, key: K, sent_at: u64, value: V) -> Result<(), (K, V)> {
+        if self.index.contains_key(&key) {
+            return Err((key, value));
+        }
+        // Locate predecessor in chronological order (O(1) at tail for monotonic clocks).
+        let mut pred = self.tail;
+        while let Some(p) = pred {
+            if self.slot_sent_at(p) <= sent_at {
+                break;
+            }
+            pred = self.slot_prev(p);
+        }
+        let succ = match pred {
+            Some(p) => match &self.slots[p] {
+                SynSlot::Occupied { next, .. } => *next,
+                SynSlot::Free { .. } => None,
+            },
+            None => self.head,
+        };
+
+        let (slot_idx, reused_free) = if let Some(free_idx) = self.free_head {
+            let next_free = match self.slots[free_idx] {
+                SynSlot::Free { next_free } => next_free,
+                SynSlot::Occupied { .. } => None,
+            };
+            self.free_head = next_free;
+            (free_idx, true)
+        } else {
+            let next_idx = self.slots.len();
+            if self
+                .slots
+                .push_reserved(SynSlot::Free { next_free: None })
+                .is_err()
+            {
+                return Err((key, value));
+            }
+            (next_idx, false)
+        };
+
+        if self.index.insert_unique_reserved(key, slot_idx).is_err() {
+            if reused_free {
+                self.slots[slot_idx] = SynSlot::Free {
+                    next_free: self.free_head,
+                };
+                self.free_head = Some(slot_idx);
+            } else {
+                let _ = self.slots.pop();
+            }
+            return Err((key, value));
+        }
+
+        self.slots[slot_idx] = SynSlot::Occupied {
+            key,
+            value,
+            sent_at,
+            prev: pred,
+            next: succ,
+        };
+        if let Some(p) = pred {
+            if let SynSlot::Occupied { next, .. } = &mut self.slots[p] {
+                *next = Some(slot_idx);
+            }
+        } else {
+            self.head = Some(slot_idx);
+        }
+        if let Some(s) = succ {
+            if let SynSlot::Occupied { prev, .. } = &mut self.slots[s] {
+                *prev = Some(slot_idx);
+            }
+        } else {
+            self.tail = Some(slot_idx);
+        }
+        self.len += 1;
+        Ok(())
+    }
+
+    fn unlink_and_free(&mut self, slot_idx: usize) -> Option<(K, V)> {
+        let prev_slot = core::mem::replace(
+            &mut self.slots[slot_idx],
+            SynSlot::Free {
+                next_free: self.free_head,
+            },
+        );
+        match prev_slot {
+            SynSlot::Occupied {
+                key,
+                value,
+                prev,
+                next,
+                ..
+            } => {
+                if let Some(p) = prev {
+                    if let SynSlot::Occupied { next: p_next, .. } = &mut self.slots[p] {
+                        *p_next = next;
+                    }
+                } else {
+                    self.head = next;
+                }
+                if let Some(n) = next {
+                    if let SynSlot::Occupied { prev: n_prev, .. } = &mut self.slots[n] {
+                        *n_prev = prev;
+                    }
+                } else {
+                    self.tail = prev;
+                }
+                self.free_head = Some(slot_idx);
+                self.len = self.len.saturating_sub(1);
+                Some((key, value))
+            }
+            SynSlot::Free { .. } => {
+                self.slots[slot_idx] = prev_slot;
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let slot_idx = self.index.remove(key)?;
+        self.unlink_and_free(slot_idx).map(|(_, v)| v)
+    }
+
+    /// O(1) check whether the oldest half-open entry has expired at `now_ms`.
+    #[inline]
+    fn has_expired(&self, now_ms: u64, timeout_ms: u64) -> bool {
+        let Some(head_idx) = self.head else {
+            return false;
+        };
+        now_ms.saturating_sub(self.slot_sent_at(head_idx)) >= timeout_ms
+    }
+
+    /// O(1) front-pop of the oldest entry if it has expired at `now_ms`.
+    fn pop_expired(&mut self, now_ms: u64, timeout_ms: u64) -> Option<(K, V)> {
+        let head_idx = self.head?;
+        if now_ms.saturating_sub(self.slot_sent_at(head_idx)) < timeout_ms {
+            return None;
+        }
+        let (key, value) = self.unlink_and_free(head_idx)?;
+        let _ = self.index.remove(&key);
+        Some((key, value))
+    }
+
+    /// O(1) tail-pop for listener close teardown.
+    fn pop_tail(&mut self) -> Option<V> {
+        let tail_idx = self.tail?;
+        let (key, value) = self.unlink_and_free(tail_idx)?;
+        let _ = self.index.remove(&key);
+        Some(value)
+    }
+
+    #[cfg(test)]
+    fn fail_next_growth_for_test(&mut self) {
+        self.index.fail_next_growth_for_test();
+    }
+}
+
 /// Passive-open bookkeeping for a listening TCP socket.
 ///
 /// A listening socket maintains two bounded queues:
-/// - SYN queue: Half-open connections (SYN received, SYN-ACK sent)
+/// - SYN queue: Half-open connections (SYN received, SYN-ACK sent), indexed by
+///   4-tuple for O(1) lookup and linked in `syn_sent_at` order for O(1) expiry.
 /// - Accept queue: Fully established connections ready for accept()
 ///
 /// Both queues are bounded to prevent resource exhaustion from SYN floods.
@@ -2169,10 +2418,10 @@ struct TcpListenState {
     tfo_pending: Arc<AtomicU32, SocketArcAllocator>,
     /// Owning listener socket ID (`0` until installed via `install_listen_state`).
     listener_id: u64,
-    /// Half-open IPv4 connections indexed by 4-tuple
-    syn_queue: AdmittedMap<TcpLookupKey, PendingSyn>,
-    /// Half-open IPv6 connections indexed by 4-tuple
-    syn_queue_v6: AdmittedMap<TcpV6ConnKey, PendingSynV6>,
+    /// Half-open IPv4 connections indexed by 4-tuple and ordered by `syn_sent_at`
+    syn_queue: TimeOrderedSynQueue<TcpLookupKey, PendingSyn>,
+    /// Half-open IPv6 connections indexed by 4-tuple and ordered by `syn_sent_at`
+    syn_queue_v6: TimeOrderedSynQueue<TcpV6ConnKey, PendingSynV6>,
     /// FIFO with O(1) front removal, including skipped retired children.
     accept_queue: mm::AdmittedDeque<SocketArc>,
     /// Wait queue for blocking accept()
@@ -2190,8 +2439,8 @@ impl TcpListenState {
             accept_backlog: effective,
             tfo_pending: try_new_socket_arc(AtomicU32::new(0))?,
             listener_id: 0,
-            syn_queue: AdmittedMap::new(HeapClass::SocketObject),
-            syn_queue_v6: AdmittedMap::new(HeapClass::SocketObject),
+            syn_queue: TimeOrderedSynQueue::new(HeapClass::SocketObject),
+            syn_queue_v6: TimeOrderedSynQueue::new(HeapClass::SocketObject),
             accept_queue: mm::AdmittedDeque::new(HeapClass::SocketObject),
             accept_waiters: WaitQueue::try_new_arc()?,
         })
@@ -2273,9 +2522,10 @@ impl TcpListenState {
     fn publish_syn_reserved(&mut self, entry: PendingSyn, table: &SocketTable) -> bool {
         let entry_ns = entry.key.0;
         let is_tfo = entry.tfo_pending;
+        let sent_at = entry.syn_sent_at;
         if self
             .syn_queue
-            .insert_unique_reserved(entry.key, entry)
+            .insert_unique_reserved(entry.key, sent_at, entry)
             .is_err()
         {
             self.cancel_syn_slot(entry_ns, table);
@@ -2361,9 +2611,10 @@ impl TcpListenState {
     /// Publish a reserved IPv6 half-open child into `syn_queue_v6`.
     fn publish_syn_v6_reserved(&mut self, entry: PendingSynV6, table: &SocketTable) -> bool {
         let entry_ns = entry.key.0;
+        let sent_at = entry.syn_sent_at;
         if self
             .syn_queue_v6
-            .insert_unique_reserved(entry.key, entry)
+            .insert_unique_reserved(entry.key, sent_at, entry)
             .is_err()
         {
             self.cancel_syn_slot(entry_ns, table);
@@ -2399,8 +2650,59 @@ impl TcpListenState {
         self.take_syn_v6(key, table)
     }
 
+    /// O(1) check whether either IPv4 or IPv6 SYN queue has an expired front entry.
+    #[inline]
+    fn has_expired_syn(&self, now_ms: u64) -> bool {
+        self.syn_queue.has_expired(now_ms, TCP_SYN_TIMEOUT_MS)
+            || self.syn_queue_v6.has_expired(now_ms, TCP_SYN_TIMEOUT_MS)
+    }
+
+    /// O(1) peek whether the oldest IPv4 SYN entry has expired at `now_ms`.
+    #[inline]
+    fn has_expired_syn_v4(&self, now_ms: u64) -> bool {
+        self.syn_queue.has_expired(now_ms, TCP_SYN_TIMEOUT_MS)
+    }
+
+    /// O(1) pop and uncharge the oldest expired IPv4 SYN entry.
+    fn pop_expired_syn_v4(
+        &mut self,
+        now_ms: u64,
+        table: &SocketTable,
+    ) -> Option<(TcpLookupKey, PendingSyn)> {
+        let (key, removed) = self.syn_queue.pop_expired(now_ms, TCP_SYN_TIMEOUT_MS)?;
+        if removed.tfo_pending {
+            let _ = self
+                .tfo_pending
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+        dec_half_open();
+        table.dec_ns_syn(key.0);
+        Some((key, removed))
+    }
+
+    /// O(1) peek whether the oldest IPv6 SYN entry has expired at `now_ms`.
+    #[inline]
+    fn has_expired_syn_v6(&self, now_ms: u64) -> bool {
+        self.syn_queue_v6.has_expired(now_ms, TCP_SYN_TIMEOUT_MS)
+    }
+
+    /// O(1) pop and uncharge the oldest expired IPv6 SYN entry.
+    fn pop_expired_syn_v6(
+        &mut self,
+        now_ms: u64,
+        table: &SocketTable,
+    ) -> Option<(TcpV6ConnKey, PendingSynV6)> {
+        let (key, removed) = self.syn_queue_v6.pop_expired(now_ms, TCP_SYN_TIMEOUT_MS)?;
+        dec_half_open();
+        table.dec_ns_syn(key.0);
+        Some((key, removed))
+    }
+
     /// A detached listener's half-opens have no FIFO order. Removing the
     /// greatest key takes the ordered map's O(1) tail path in both families.
+    #[cfg(test)]
     fn pop_last_syn<K: Ord + Copy, V>(queue: &mut AdmittedMap<K, V>) -> Option<V> {
         let key = queue.keys().next_back().copied()?;
         queue.remove(&key)
@@ -3178,6 +3480,9 @@ pub struct SocketState {
     active_tcp_conn_gen: AtomicU64,
     /// Listen state (only for listening TCP sockets)
     listen: Mutex<Option<TcpListenState>>,
+    /// Lock-free indicator that `listen` holds `Some(TcpListenState)`, allowing
+    /// TCP timer sweeps to identify listeners without acquiring `sock.tcp`.
+    has_listen_state: AtomicBool,
     /// SO_BROADCAST is shared by all descriptors for this socket.
     opt_broadcast: AtomicBool,
     /// Socket option: SO_REUSEADDR
@@ -3392,6 +3697,7 @@ impl SocketState {
             tcp: Mutex::new(None),
             active_tcp_conn_gen: AtomicU64::new(0),
             listen: Mutex::new(None),
+            has_listen_state: AtomicBool::new(false),
             opt_broadcast: AtomicBool::new(false),
             opt_reuseaddr: AtomicBool::new(false),
             opt_reuseport: AtomicBool::new(false),
@@ -5470,11 +5776,19 @@ impl SocketState {
     fn install_listen_state(&self, mut state: TcpListenState) {
         state.listener_id = self.id;
         *self.listen.lock() = Some(state);
+        self.has_listen_state.store(true, Ordering::Release);
     }
 
     /// Clear listen state when socket is closed.
     fn clear_listen_state(&self) {
+        self.has_listen_state.store(false, Ordering::Release);
         self.listen.lock().take();
+    }
+
+    /// Lock-free check whether this socket currently has an installed listen queue.
+    #[inline]
+    fn has_listen_state(&self) -> bool {
+        self.has_listen_state.load(Ordering::Acquire)
     }
 
     /// Get the accept wait queue for blocking accept().
@@ -6824,9 +7138,7 @@ impl TcpReplyOperation<'_> {
         self.guard
             .table
             .tcp_conns
-            .lock()
-            .get(&key)
-            .and_then(|owner| owner.upgrade())
+            .get_upgraded(&key)
             .is_some_and(|owner| Arc::ptr_eq(&owner, sock))
     }
 
@@ -7206,6 +7518,160 @@ enum CookieCompleteV6 {
     Ready { checked_cgroup_id: Option<u64> },
 }
 
+/// Number of independent lock-sharded hash buckets for IPv4 and IPv6 TCP
+/// connection tables (power of 2). Packet lookup and connection insert/remove
+/// lock only 1 shard instead of a single global mutex.
+const TCP_CONN_SHARDS: usize = 64;
+
+/// Maximum sockets snapshotted per `tcp_sockets.read()` hold during a TCP timer
+/// sweep so writers never stall across thousands of sockets.
+const TCP_TIMER_BATCH_SIZE: usize = 32;
+
+/// Key metadata trait unifying IPv4 and IPv6 TCP connection registries in
+/// `publish_cookie_in`.
+trait TcpConnKeyMeta: Eq + core::hash::Hash + Copy {
+    fn ns_id(&self) -> NamespaceId;
+    fn v4_local_port(&self) -> Option<u16>;
+}
+
+impl TcpConnKeyMeta for TcpLookupKey {
+    #[inline]
+    fn ns_id(&self) -> NamespaceId {
+        self.0
+    }
+
+    #[inline]
+    fn v4_local_port(&self) -> Option<u16> {
+        Some(self.2)
+    }
+}
+
+impl TcpConnKeyMeta for TcpV6ConnKey {
+    #[inline]
+    fn ns_id(&self) -> NamespaceId {
+        self.0
+    }
+
+    #[inline]
+    fn v4_local_port(&self) -> Option<u16> {
+        None
+    }
+}
+
+/// 64-shard keyed hash connection table backed by [`AdmittedHashMap`].
+///
+/// Shard selection uses the top 6 bits of the keyed 64-bit hash, independent of
+/// the low bits used for intra-shard linear probing. `total_entries` provides an
+/// O(1) lock-free global cap check so normal inserts/SYNs never scan all shards.
+struct ShardedConnMap<K> {
+    shards: [Mutex<AdmittedHashMap<K, SocketWeak>>; TCP_CONN_SHARDS],
+    total_entries: AtomicUsize,
+}
+
+impl<K> ShardedConnMap<K> {
+    const fn new_socket_object() -> Self {
+        Self {
+            shards: [const { Mutex::new(AdmittedHashMap::new(HeapClass::SocketObject)) };
+                TCP_CONN_SHARDS],
+            total_entries: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.total_entries.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Atomically reserve one slot against `max` before inserting into a shard.
+    #[inline]
+    fn try_reserve_slot(&self, max: usize) -> bool {
+        self.total_entries
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < max).then_some(cur + 1)
+            })
+            .is_ok()
+    }
+
+    /// Release one previously reserved or removed entry from `total_entries`.
+    #[inline]
+    fn dec_total_by(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let _ = self
+            .total_entries
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(n))
+            });
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn inc_total(&self) {
+        let _ = self
+            .total_entries
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(1)
+            });
+    }
+}
+
+impl<K: Eq + core::hash::Hash> ShardedConnMap<K> {
+    #[inline]
+    fn shard_index(key: &K) -> usize {
+        ((admitted_hash_u64(key) >> 58) as usize) & (TCP_CONN_SHARDS - 1)
+    }
+
+    #[inline]
+    fn lock_shard(&self, key: &K) -> spin::MutexGuard<'_, AdmittedHashMap<K, SocketWeak>> {
+        self.shards[Self::shard_index(key)].lock()
+    }
+
+    #[inline]
+    fn get_upgraded(&self, key: &K) -> Option<SocketArc> {
+        let shard = self.lock_shard(key);
+        shard.get(key).and_then(|w| w.upgrade())
+    }
+
+    #[inline]
+    fn contains_live(&self, key: &K) -> bool {
+        let upgraded = {
+            let shard = self.lock_shard(key);
+            shard.get(key).and_then(|w| w.upgrade())
+        };
+        upgraded.is_some()
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &K) -> bool {
+        self.lock_shard(key).contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn try_insert_for_test(&self, key: K, weak: SocketWeak) -> Result<(), ()> {
+        let mut shard = self.lock_shard(&key);
+        let existed = shard.contains_key(&key);
+        shard.try_insert(key, weak).map_err(|_| ())?;
+        if !existed {
+            self.inc_total();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn populated_shard_count(&self) -> usize {
+        self.shards
+            .iter()
+            .filter(|shard| !shard.lock().is_empty())
+            .count()
+    }
+}
+
 pub struct SocketTable {
     /// Next socket ID (monotonically increasing)
     next_socket_id: AtomicU64,
@@ -7213,20 +7679,34 @@ pub struct SocketTable {
     next_ephemeral: AtomicU16,
     /// All active sockets (socket_id -> SocketState)
     sockets: RwLock<AdmittedMap<u64, SocketArc>>,
+    /// TCP-only socket index (socket_id -> Weak<SocketState>) used by TCP timer
+    /// sweeps in bounded batches so idle UDP sockets are never walked and
+    /// `sockets.read()` is never held across timer processing.
+    /// Lock order: `sockets` > `tcp_sockets` (never reversed).
+    tcp_sockets: RwLock<AdmittedMap<u64, SocketWeak>>,
     /// UDP port bindings partitioned by network namespace.
     /// Value carries the charged cgroup (see `PortBinding`).
     udp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
     /// TCP local port bindings partitioned by network namespace.
     /// Value carries the charged cgroup (see `PortBinding`).
     tcp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
-    /// Active TCP connections keyed by 4-tuple
-    tcp_conns: Mutex<AdmittedMap<TcpLookupKey, SocketWeak>>,
+    /// Active IPv4 TCP connections keyed by 4-tuple, partitioned across 64 hash shards.
+    tcp_conns: ShardedConnMap<TcpLookupKey>,
+    /// Per-namespace count of live IPv4 TCP connection entries using local port
+    /// `(net_ns_id, local_port)`. Bound strictly to `tcp_conns` membership so
+    /// `alloc_ephemeral_tcp_port` checks port availability in O(1) without
+    /// scanning `tcp_conns`.
+    /// Lock order: `tcp_bindings` > `tcp_local_port_counts` and
+    /// `tcp_conns_shard` > `per_ns_conn_counts` > `tcp_local_port_counts` (pure leaf).
+    // lint-quota-maps: allow (per-namespace local-port use index for O(1) ephemeral selection)
+    tcp_local_port_counts: Mutex<AdmittedHashMap<(NamespaceId, u16), u32>>,
     /// IPv6 UDP port bindings partitioned by network namespace (cgroup-charged via `PortBinding`).
     v6_udp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
     /// IPv6 TCP local port bindings partitioned by network namespace (cgroup-charged via `PortBinding`).
     v6_tcp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
-    /// Active native IPv6 TCP connections keyed by `(ns, local_ip6, local_port, remote_ip6, remote_port)`.
-    v6_tcp_conns: Mutex<AdmittedMap<(NamespaceId, [u8; 16], u16, [u8; 16], u16), SocketWeak>>,
+    /// Active native IPv6 TCP connections keyed by `(ns, local_ip6, local_port, remote_ip6, remote_port)`,
+    /// partitioned across 64 hash shards.
+    v6_tcp_conns: ShardedConnMap<TcpV6ConnKey>,
     /// Per-namespace socket count for quota enforcement
     per_ns_counts: Mutex<AdmittedMap<NamespaceId, NamespaceSockets>>,
     /// Per-namespace randomized RFC 5961 challenge-ACK & RST rate windows,
@@ -7312,6 +7792,12 @@ pub struct SocketTable {
     test_operation_paused: AtomicBool,
     #[cfg(test)]
     test_operation_resume: AtomicBool,
+    /// Test observability: count of full cross-shard dead-Weak connection prunes.
+    #[cfg(test)]
+    tcp_conn_full_prunes: AtomicU64,
+    /// Test observability: count of sockets inspected by TCP timer sweeps.
+    #[cfg(test)]
+    timer_sockets_visited: AtomicU64,
 }
 
 #[cfg(test)]
@@ -7552,6 +8038,32 @@ impl SocketTable {
         self.build_tcb_ack(tcb, src_ip, dst_ip, src_port, dst_port, adv)
     }
 
+    /// Build a per-socket rate-limited ACK (at most 1 per 500 ms per socket,
+    /// mirroring Linux `tcp_invalid_ratelimit`) for PAWS rejections,
+    /// out-of-window segments, and unacceptable ACKs that carry no new
+    /// in-window data.
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_oow_ack(
+        &self,
+        tcb: &mut TcpControlBlock,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        window: u16,
+        with_sack: bool,
+    ) -> Option<WirePacket> {
+        let now_ms = self.time_wait_now();
+        if !tcb.allow_oow_ack(now_ms) {
+            return None;
+        }
+        Some(if with_sack {
+            self.build_sack_ack(tcb, src_ip, dst_ip, src_port, dst_port, window)
+        } else {
+            self.build_tcb_ack(tcb, src_ip, dst_ip, src_port, dst_port, window)
+        })
+    }
+
     /// Build an ACK segment carrying SACK blocks (RFC 2018).
     ///
     /// If SACK is negotiated and the OOO queue is non-empty, SACK blocks are
@@ -7664,12 +8176,14 @@ impl SocketTable {
             next_socket_id: AtomicU64::new(1),
             next_ephemeral: AtomicU16::new(EPHEMERAL_PORT_START),
             sockets: RwLock::new(AdmittedMap::new(HeapClass::SocketObject)),
+            tcp_sockets: RwLock::new(AdmittedMap::new(HeapClass::SocketObject)),
             udp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             tcp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
-            tcp_conns: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            tcp_conns: ShardedConnMap::new_socket_object(),
+            tcp_local_port_counts: Mutex::new(AdmittedHashMap::new(HeapClass::SocketObject)),
             v6_udp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             v6_tcp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
-            v6_tcp_conns: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            v6_tcp_conns: ShardedConnMap::new_socket_object(),
             per_ns_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             per_ns_rate_windows: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             per_ns_conn_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
@@ -7698,6 +8212,34 @@ impl SocketTable {
             test_operation_paused: AtomicBool::new(false),
             #[cfg(test)]
             test_operation_resume: AtomicBool::new(false),
+            #[cfg(test)]
+            tcp_conn_full_prunes: AtomicU64::new(0),
+            #[cfg(test)]
+            timer_sockets_visited: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn insert_socket_for_test(&self, sock: &SocketArc) {
+        let mut sockets = self.sockets.write();
+        sockets
+            .ensure_capacity_for(1)
+            .expect("test socket registry admission");
+        if sock.proto == SocketProtocol::Tcp {
+            let mut tcp_sockets = self.tcp_sockets.write();
+            tcp_sockets
+                .ensure_capacity_for(1)
+                .expect("test tcp_sockets admission");
+            sockets
+                .insert_unique_reserved(sock.id, sock.clone())
+                .expect("test socket publication");
+            tcp_sockets
+                .insert_unique_reserved(sock.id, Arc::downgrade(sock))
+                .expect("test tcp_sockets publication");
+        } else {
+            sockets
+                .insert_unique_reserved(sock.id, sock.clone())
+                .expect("test socket publication");
         }
     }
 
@@ -7920,26 +8462,195 @@ impl SocketTable {
         }
     }
 
-    /// Prune dead-Weak `tcp_conns` entries AND uncharge their per-namespace
-    /// connection count in a single pass, under the caller's held `tcp_conns`
-    /// guard. This is the load-bearing leak fix: the dominant `tcp_conns` teardown
-    /// is the six stale-Weak reapers (a freed `Arc` can never run
-    /// `cleanup_tcp_connection`), so binding the count to map membership HERE is
-    /// the only way to keep it leak-free. Replaces the bare
-    /// `conns.retain(|_, w| w.strong_count() > 0)`.
-    fn conns_retain_accounted(&self, conns: &mut AdmittedMap<TcpLookupKey, SocketWeak>) {
+    /// Increment the per-namespace IPv4 TCP local-port use count bound to
+    /// `tcp_conns` membership. Pure leaf lock.
+    fn try_inc_tcp_local_port(
+        &self,
+        ns_id: NamespaceId,
+        local_port: u16,
+    ) -> Result<(), SocketError> {
+        let mut ports = self.tcp_local_port_counts.lock();
+        let key = (ns_id, local_port);
+        if let Some(count) = ports.get_mut(&key) {
+            *count = count.saturating_add(1);
+            return Ok(());
+        }
+        ports
+            .ensure_capacity_for(1)
+            .map_err(|_| SocketError::NoMemory)?;
+        ports
+            .insert_unique_reserved(key, 1)
+            .map_err(|_| SocketError::NoMemory)?;
+        Ok(())
+    }
+
+    /// Decrement the per-namespace IPv4 TCP local-port use count, removing the
+    /// entry at zero to keep the index strictly bounded. Pure leaf lock.
+    fn dec_tcp_local_port(&self, ns_id: NamespaceId, local_port: u16) {
+        let mut ports = self.tcp_local_port_counts.lock();
+        let key = (ns_id, local_port);
+        let now_zero = match ports.get_mut(&key) {
+            Some(c) => {
+                *c = c.saturating_sub(1);
+                *c == 0
+            }
+            None => false,
+        };
+        if now_zero {
+            ports.remove(&key);
+        }
+    }
+
+    /// Prune dead-Weak entries in a single IPv4 `tcp_conns` shard AND uncharge
+    /// their per-namespace connection count and local-port use count in one pass,
+    /// under the caller's held shard guard. Returns the number of entries pruned.
+    ///
+    /// Lock order: `tcp_conns_shard` > `per_ns_conn_counts` > `tcp_local_port_counts`.
+    fn conns_retain_accounted(
+        &self,
+        conns: &mut AdmittedHashMap<TcpLookupKey, SocketWeak>,
+    ) -> usize {
+        if !conns.values().any(|w| w.strong_count() == 0) {
+            return 0;
+        }
         let mut counts = self.per_ns_conn_counts.lock();
+        let mut ports = self.tcp_local_port_counts.lock();
+        let mut pruned = 0usize;
         conns.retain(|key, weak| {
             let keep = weak.strong_count() > 0;
-            if !keep && key.0 != NamespaceId(0) {
-                if let Some(c) = counts.get_mut(&key.0) {
-                    *c = c.saturating_sub(1);
+            if !keep {
+                pruned += 1;
+                if key.0 != NamespaceId(0) {
+                    if let Some(c) = counts.get_mut(&key.0) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+                let pk = (key.0, key.2);
+                if let Some(p) = ports.get_mut(&pk) {
+                    *p = p.saturating_sub(1);
                 }
             }
             keep
         });
-        // Drop any namespace entries that reached zero (keep the map bounded).
+        // Drop any namespace / port entries that reached zero (keep maps bounded).
         counts.retain(|_, v| *v != 0);
+        ports.retain(|_, v| *v != 0);
+        pruned
+    }
+
+    /// Lazily prune dead-Weak IPv4 entries across all 64 shards (locking one
+    /// shard at a time). Invoked ONLY when a global/per-ns cap or port-exhaustion
+    /// slow path is reached — never on the normal `connect()` or inbound SYN hot path.
+    fn prune_dead_tcp_conns_v4(&self) -> usize {
+        #[cfg(test)]
+        self.tcp_conn_full_prunes.fetch_add(1, Ordering::Relaxed);
+        let mut total_pruned = 0usize;
+        for shard_lock in &self.tcp_conns.shards {
+            let pruned = {
+                let mut shard = shard_lock.lock();
+                self.conns_retain_accounted(&mut shard)
+            };
+            if pruned > 0 {
+                self.tcp_conns.dec_total_by(pruned);
+                total_pruned += pruned;
+            }
+        }
+        total_pruned
+    }
+
+    /// O(1) single-key lookup + dead-Weak cleanup under an already-held IPv4 shard
+    /// lock. Returns `Some(live_owner)` if a live socket owns `key` (caller MUST
+    /// drop the returned `SocketArc` outside the shard lock!). If `key` held a
+    /// dead Weak, removes it and releases all accounting immediately.
+    fn check_or_prune_single_v4_locked(
+        &self,
+        shard: &mut AdmittedHashMap<TcpLookupKey, SocketWeak>,
+        key: &TcpLookupKey,
+    ) -> Option<SocketArc> {
+        if let Some(weak) = shard.get(key) {
+            if let Some(live) = weak.upgrade() {
+                return Some(live);
+            }
+            if shard.remove(key).is_some() {
+                self.tcp_conns.dec_total_by(1);
+                self.dec_ns_conn(key.0);
+                self.dec_tcp_local_port(key.0, key.2);
+            }
+        }
+        None
+    }
+
+    /// Register an IPv4 TCP connection 4-tuple in its single hash shard,
+    /// enforcing global (`TCP_MAX_ACTIVE_CONNECTIONS`) and per-namespace
+    /// (`MAX_CONNS_PER_NS`) limits without scanning unrelated connections on
+    /// the hot path. Lazy cross-shard dead-Weak pruning runs ONLY if a cap is hit.
+    fn try_insert_tcp_conn_v4(
+        &self,
+        key: TcpLookupKey,
+        sock: &SocketArc,
+    ) -> Result<(), SocketError> {
+        // Reserve global slot atomically first; lazily prune ONLY if global cap is hit.
+        if !self.tcp_conns.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
+            let pruned = self.prune_dead_tcp_conns_v4();
+            if pruned == 0 || !self.tcp_conns.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
+                return Err(SocketError::NoPorts);
+            }
+        }
+
+        let mut retried_ns_quota = false;
+        loop {
+            let existing = {
+                let mut shard = self.tcp_conns.lock_shard(&key);
+                if let Some(live) = self.check_or_prune_single_v4_locked(&mut shard, &key) {
+                    Some(live)
+                } else {
+                    if shard.ensure_capacity_for(1).is_err() {
+                        drop(shard);
+                        self.tcp_conns.dec_total_by(1);
+                        return Err(SocketError::NoMemory);
+                    }
+                    match self.try_inc_ns_conn(key.0) {
+                        Ok(()) => {}
+                        Err(SocketError::QuotaExceeded) if !retried_ns_quota => {
+                            drop(shard);
+                            retried_ns_quota = true;
+                            let pruned =
+                                self.prune_dead_tcp_conns_v4() + self.prune_dead_tcp_conns_v6();
+                            if pruned > 0 {
+                                continue;
+                            }
+                            self.tcp_conns.dec_total_by(1);
+                            return Err(SocketError::QuotaExceeded);
+                        }
+                        Err(err) => {
+                            drop(shard);
+                            self.tcp_conns.dec_total_by(1);
+                            return Err(err);
+                        }
+                    }
+                    if let Err(err) = self.try_inc_tcp_local_port(key.0, key.2) {
+                        self.dec_ns_conn(key.0);
+                        drop(shard);
+                        self.tcp_conns.dec_total_by(1);
+                        return Err(err);
+                    }
+                    if shard
+                        .insert_unique_reserved(key, Arc::downgrade(sock))
+                        .is_err()
+                    {
+                        self.dec_tcp_local_port(key.0, key.2);
+                        self.dec_ns_conn(key.0);
+                        drop(shard);
+                        self.tcp_conns.dec_total_by(1);
+                        return Err(SocketError::PortInUse);
+                    }
+                    return Ok(());
+                }
+            };
+            drop(existing);
+            self.tcp_conns.dec_total_by(1);
+            return Err(SocketError::PortInUse);
+        }
     }
 
     /// Remove a live TCP registration only while `sock` is still its exact owner.
@@ -7947,22 +8658,28 @@ impl SocketTable {
     /// A tuple can be removed and reused between an earlier metadata
     /// snapshot and close/rollback cleanup. A key-only removal in that stale
     /// cleanup would delete the replacement socket and uncharge its namespace.
-    /// Upgrade and compare the stored owner while holding `tcp_conns`; only the
-    /// exact owner may remove the entry and release its accounting. The nested
-    /// quota update preserves the established `tcp_conns` >
-    /// `per_ns_conn_counts` lock order. Dead Weak entries deliberately remain for
-    /// the existing accounted stale-Weak pruning paths.
+    /// Upgrade and compare the stored owner while holding the single shard lock;
+    /// drop any upgraded `SocketArc` outside the shard lock so `SocketState::drop`
+    /// never runs under a shard mutex. Dead Weak entries remain for single-key
+    /// lookup cleanup or lazy cap-hit pruning.
     fn remove_tcp_conn_exact_owner(&self, key: TcpLookupKey, sock: &SocketArc) -> bool {
-        let mut conns = self.tcp_conns.lock();
-        let owns_entry = conns
-            .get(&key)
-            .and_then(|weak| weak.upgrade())
-            .map_or(false, |owner| Arc::ptr_eq(&owner, sock));
-        if !owns_entry || conns.remove(&key).is_none() {
+        let mut removed = false;
+        let owner_ref = {
+            let mut shard = self.tcp_conns.lock_shard(&key);
+            let owner = shard.get(&key).and_then(|weak| weak.upgrade());
+            if owner.as_ref().is_some_and(|o| Arc::ptr_eq(o, sock)) && shard.remove(&key).is_some()
+            {
+                self.tcp_conns.dec_total_by(1);
+                self.dec_ns_conn(key.0);
+                self.dec_tcp_local_port(key.0, key.2);
+                removed = true;
+            }
+            owner
+        };
+        drop(owner_ref);
+        if !removed {
             return false;
         }
-
-        self.dec_ns_conn(key.0);
         // Transfer the passive-open count exactly once with the
         // registration ownership. Repeated close/cleanup attempts and stale
         // tuple owners cannot decrement the replacement's global admission.
@@ -7972,23 +8689,66 @@ impl SocketTable {
         true
     }
 
-    /// N-6: Prune dead-Weak `v6_tcp_conns` entries and uncharge their per-namespace
-    /// connection counts (mirrors `conns_retain_accounted` for IPv4).
+    /// N-6: Prune dead-Weak entries in a single `v6_tcp_conns` shard and uncharge
+    /// their per-namespace connection counts. Returns the number of entries pruned.
     fn v6_conns_retain_accounted(
         &self,
-        conns: &mut AdmittedMap<(NamespaceId, [u8; 16], u16, [u8; 16], u16), SocketWeak>,
-    ) {
+        conns: &mut AdmittedHashMap<TcpV6ConnKey, SocketWeak>,
+    ) -> usize {
+        if !conns.values().any(|w| w.strong_count() == 0) {
+            return 0;
+        }
         let mut counts = self.per_ns_conn_counts.lock();
+        let mut pruned = 0usize;
         conns.retain(|key, weak| {
             let keep = weak.strong_count() > 0;
-            if !keep && key.0 != NamespaceId(0) {
-                if let Some(c) = counts.get_mut(&key.0) {
-                    *c = c.saturating_sub(1);
+            if !keep {
+                pruned += 1;
+                if key.0 != NamespaceId(0) {
+                    if let Some(c) = counts.get_mut(&key.0) {
+                        *c = c.saturating_sub(1);
+                    }
                 }
             }
             keep
         });
         counts.retain(|_, v| *v != 0);
+        pruned
+    }
+
+    /// Lazily prune dead-Weak IPv6 entries across all 64 shards (one shard at a time).
+    fn prune_dead_tcp_conns_v6(&self) -> usize {
+        #[cfg(test)]
+        self.tcp_conn_full_prunes.fetch_add(1, Ordering::Relaxed);
+        let mut total_pruned = 0usize;
+        for shard_lock in &self.v6_tcp_conns.shards {
+            let pruned = {
+                let mut shard = shard_lock.lock();
+                self.v6_conns_retain_accounted(&mut shard)
+            };
+            if pruned > 0 {
+                self.v6_tcp_conns.dec_total_by(pruned);
+                total_pruned += pruned;
+            }
+        }
+        total_pruned
+    }
+
+    fn check_or_prune_single_v6_locked(
+        &self,
+        shard: &mut AdmittedHashMap<TcpV6ConnKey, SocketWeak>,
+        key: &TcpV6ConnKey,
+    ) -> Option<SocketArc> {
+        if let Some(weak) = shard.get(key) {
+            if let Some(live) = weak.upgrade() {
+                return Some(live);
+            }
+            if shard.remove(key).is_some() {
+                self.v6_tcp_conns.dec_total_by(1);
+                self.dec_ns_conn(key.0);
+            }
+        }
+        None
     }
 
     /// Check whether a live IPv6 TCP connection exists for the given 4-tuple
@@ -8003,77 +8763,121 @@ impl SocketTable {
         remote_port: u16,
     ) -> bool {
         let key = (net_ns_id, local_ip.0, local_port, remote_ip.0, remote_port);
-        self.v6_tcp_conns
-            .lock()
-            .get(&key)
-            .and_then(|weak| weak.upgrade())
-            .is_some()
+        self.v6_tcp_conns.contains_live(&key)
     }
 
-    /// N-6: Insert an IPv6 TCP connection into `v6_tcp_conns` while enforcing
-    /// BOTH global `TCP_MAX_ACTIVE_CONNECTIONS` and per-namespace `MAX_CONNS_PER_NS`.
+    /// N-6: Insert an IPv6 TCP connection into its `v6_tcp_conns` shard while
+    /// enforcing BOTH global `TCP_MAX_ACTIVE_CONNECTIONS` and per-namespace
+    /// `MAX_CONNS_PER_NS`. Lazy cross-shard pruning runs ONLY when a cap is hit.
     ///
     /// `count_active` is `true` for active client connects (which never go through
     /// `queue_accept`) and `false` for passive SYN children (which are counted in
     /// `GLOBAL_HALF_OPEN_COUNT` until `queue_accept` promotes them to `GLOBAL_ACTIVE_CONN_COUNT`).
     fn try_insert_v6_tcp_conn_accounted(
         &self,
-        key: (NamespaceId, [u8; 16], u16, [u8; 16], u16),
+        key: TcpV6ConnKey,
         sock: &SocketArc,
         count_active: bool,
     ) -> Result<(), SocketError> {
-        let mut v6c = self.v6_tcp_conns.lock();
-        self.v6_conns_retain_accounted(&mut v6c);
-        if v6c.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
-            return Err(SocketError::NoPorts);
-        }
-        if v6c.get(&key).and_then(|w| w.upgrade()).is_some() {
-            return Err(SocketError::PortInUse);
-        }
-        v6c.ensure_capacity_for(1)
-            .map_err(|_| SocketError::NoMemory)?;
-        if count_active && !try_inc_active_conn() {
-            return Err(SocketError::NoPorts);
-        }
-        if let Err(err) = self.try_inc_ns_conn(key.0) {
-            if count_active {
-                dec_active_conn();
-            }
-            return Err(err);
-        }
-        let _ = v6c.remove(&key);
-        if v6c
-            .insert_unique_reserved(key, Arc::downgrade(sock))
-            .is_err()
+        if !self
+            .v6_tcp_conns
+            .try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS)
         {
-            self.dec_ns_conn(key.0);
-            if count_active {
-                dec_active_conn();
+            let pruned = self.prune_dead_tcp_conns_v6();
+            if pruned == 0
+                || !self
+                    .v6_tcp_conns
+                    .try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS)
+            {
+                return Err(SocketError::NoPorts);
             }
+        }
+
+        let mut retried_ns_quota = false;
+        loop {
+            let existing = {
+                let mut shard = self.v6_tcp_conns.lock_shard(&key);
+                if let Some(live) = self.check_or_prune_single_v6_locked(&mut shard, &key) {
+                    Some(live)
+                } else {
+                    if shard.ensure_capacity_for(1).is_err() {
+                        drop(shard);
+                        self.v6_tcp_conns.dec_total_by(1);
+                        return Err(SocketError::NoMemory);
+                    }
+                    if count_active && !try_inc_active_conn() {
+                        drop(shard);
+                        self.v6_tcp_conns.dec_total_by(1);
+                        return Err(SocketError::NoPorts);
+                    }
+                    match self.try_inc_ns_conn(key.0) {
+                        Ok(()) => {}
+                        Err(SocketError::QuotaExceeded) if !retried_ns_quota => {
+                            if count_active {
+                                dec_active_conn();
+                            }
+                            drop(shard);
+                            retried_ns_quota = true;
+                            let pruned =
+                                self.prune_dead_tcp_conns_v6() + self.prune_dead_tcp_conns_v4();
+                            if pruned > 0 {
+                                continue;
+                            }
+                            self.v6_tcp_conns.dec_total_by(1);
+                            return Err(SocketError::QuotaExceeded);
+                        }
+                        Err(err) => {
+                            if count_active {
+                                dec_active_conn();
+                            }
+                            drop(shard);
+                            self.v6_tcp_conns.dec_total_by(1);
+                            return Err(err);
+                        }
+                    }
+                    if shard
+                        .insert_unique_reserved(key, Arc::downgrade(sock))
+                        .is_err()
+                    {
+                        self.dec_ns_conn(key.0);
+                        if count_active {
+                            dec_active_conn();
+                        }
+                        drop(shard);
+                        self.v6_tcp_conns.dec_total_by(1);
+                        return Err(SocketError::PortInUse);
+                    }
+                    if count_active {
+                        sock.counted_in_active.store(true, Ordering::Release);
+                    }
+                    return Ok(());
+                }
+            };
+            drop(existing);
+            self.v6_tcp_conns.dec_total_by(1);
             return Err(SocketError::PortInUse);
         }
-        if count_active {
-            sock.counted_in_active.store(true, Ordering::Release);
-        }
-        Ok(())
     }
 
     /// N-6: Remove an IPv6 TCP connection ONLY if `sock` still owns `key`,
     /// symmetrically releasing per-namespace and global active connection budgets.
-    fn remove_v6_tcp_conn_exact_owner(
-        &self,
-        key: (NamespaceId, [u8; 16], u16, [u8; 16], u16),
-        sock: &SocketArc,
-    ) -> bool {
-        let mut v6c = self.v6_tcp_conns.lock();
-        let owns_entry = v6c
-            .get(&key)
-            .and_then(|weak| weak.upgrade())
-            .is_some_and(|owner| Arc::ptr_eq(&owner, sock));
-        if !owns_entry || v6c.remove(&key).is_none() {
+    fn remove_v6_tcp_conn_exact_owner(&self, key: TcpV6ConnKey, sock: &SocketArc) -> bool {
+        let mut removed = false;
+        let owner_ref = {
+            let mut shard = self.v6_tcp_conns.lock_shard(&key);
+            let owner = shard.get(&key).and_then(|weak| weak.upgrade());
+            if owner.as_ref().is_some_and(|o| Arc::ptr_eq(o, sock)) && shard.remove(&key).is_some()
+            {
+                self.v6_tcp_conns.dec_total_by(1);
+                self.dec_ns_conn(key.0);
+                removed = true;
+            }
+            owner
+        };
+        drop(owner_ref);
+        if !removed {
             return false;
         }
-        self.dec_ns_conn(key.0);
         if sock.counted_in_active.swap(false, Ordering::AcqRel) {
             dec_active_conn();
         }
@@ -8350,22 +9154,32 @@ impl SocketTable {
         bindings: &mut AdmittedMap<(NamespaceId, u16), PortBinding>,
         ns: Option<NamespaceId>,
     ) {
-        for (key, pb) in bindings.iter_mut() {
-            if let Some(target_ns) = ns {
-                if key.0 != target_ns {
-                    continue;
+        if let Some(target_ns) = ns {
+            // Scope strictly to `target_ns`'s contiguous key range in the
+            // sorted `(NamespaceId, u16)` map so unrelated namespaces are never
+            // visited (O(log N + K_ns) instead of O(N_all_namespaces)).
+            let mut any_dead = false;
+            for (_key, pb) in bindings.range_mut((target_ns, 0)..=(target_ns, u16::MAX)) {
+                if !pb.prune_dead(self) {
+                    any_dead = true;
                 }
             }
-            let _ = pb.prune_dead(self);
+            if any_dead {
+                bindings.retain_range((target_ns, 0)..=(target_ns, u16::MAX), |_, pb| {
+                    pb.sock.strong_count() > 0
+                });
+            }
+            return;
         }
-        bindings.retain(|key, pb| {
-            if let Some(target_ns) = ns {
-                if key.0 != target_ns {
-                    return true; // leave other namespaces untouched
-                }
+        let mut any_dead = false;
+        for (_key, pb) in bindings.iter_mut() {
+            if !pb.prune_dead(self) {
+                any_dead = true;
             }
-            pb.sock.strong_count() > 0
-        });
+        }
+        if any_dead {
+            bindings.retain(|_, pb| pb.sock.strong_count() > 0);
+        }
     }
 
     /// R169-L9/L10/L11: ns-AGNOSTIC sweep of stranded per-cgroup port charges.
@@ -8525,42 +9339,31 @@ impl SocketTable {
     /// forever. Wired from `NetNamespace::Drop`. Enqueue-only (Drop runs in
     /// arbitrary context; the Level-5 uncharge is deferred to the drain).
     pub fn drain_ns_port_bindings(&self, ns: NamespaceId) {
+        let range = (ns, 0)..=(ns, u16::MAX);
         {
             let mut bindings = self.udp_bindings.lock();
-            bindings.retain(|key, pb| {
-                if key.0 != ns {
-                    return true;
-                }
+            bindings.retain_range(range.clone(), |_, pb| {
                 self.enqueue_binding_all_uncharges(pb);
                 false
             });
         }
         {
             let mut bindings = self.tcp_bindings.lock();
-            bindings.retain(|key, pb| {
-                if key.0 != ns {
-                    return true;
-                }
+            bindings.retain_range(range.clone(), |_, pb| {
                 self.enqueue_binding_all_uncharges(pb);
                 false
             });
         }
         {
             let mut bindings = self.v6_udp_bindings.lock();
-            bindings.retain(|key, pb| {
-                if key.0 != ns {
-                    return true;
-                }
+            bindings.retain_range(range.clone(), |_, pb| {
                 self.enqueue_binding_all_uncharges(pb);
                 false
             });
         }
         {
             let mut bindings = self.v6_tcp_bindings.lock();
-            bindings.retain(|key, pb| {
-                if key.0 != ns {
-                    return true;
-                }
+            bindings.retain_range(range, |_, pb| {
                 self.enqueue_binding_all_uncharges(pb);
                 false
             });
@@ -8610,6 +9413,9 @@ impl SocketTable {
         }
         {
             self.per_ns_conn_counts.lock().remove(&ns);
+        }
+        {
+            self.tcp_local_port_counts.lock().retain(|k, _| k.0 != ns);
         }
         {
             self.per_ns_syn_counts.lock().remove(&ns);
@@ -9032,7 +9838,27 @@ impl SocketTable {
     /// hold the write lock across the body; routing the removal through this helper
     /// confines the guard to the call.
     fn remove_socket(&self, socket_id: u64) -> Option<SocketArc> {
-        self.sockets.write().remove(&socket_id)
+        let removed = self.sockets.write().remove(&socket_id);
+        if let Some(ref sock) = removed {
+            if sock.proto == SocketProtocol::Tcp {
+                self.tcp_sockets.write().remove(&socket_id);
+            }
+        }
+        removed
+    }
+
+    /// Remove a socket from `sockets` (and `tcp_sockets` if TCP), drop its Arc
+    /// outside table locks, and decrement the per-namespace socket count iff it
+    /// was still registered.
+    fn remove_socket_and_dec_ns(&self, socket_id: u64, ns_id: NamespaceId) -> bool {
+        let removed = self.remove_socket(socket_id);
+        if removed.is_some() {
+            drop(removed);
+            self.dec_ns_count(ns_id);
+            true
+        } else {
+            false
+        }
     }
 
     /// self-test (Phase J.2 per-tenant TCP budgets). Exercises the
@@ -9097,8 +9923,8 @@ impl SocketTable {
             table.try_inc_ns_conn(ns_dead).unwrap();
         }
         table.try_inc_ns_conn(ns_other).unwrap(); // unrelated tenant, no map entry
-        let mut conns: AdmittedMap<TcpLookupKey, SocketWeak> =
-            AdmittedMap::new(HeapClass::SocketObject);
+        let mut conns: AdmittedHashMap<TcpLookupKey, SocketWeak> =
+            AdmittedHashMap::new(HeapClass::SocketObject);
         let dead_owner = SocketState::try_new_arc(
             0,
             SocketDomain::Inet4,
@@ -9121,7 +9947,11 @@ impl SocketTable {
                 .expect("J2 self-test admitted conn map insert");
         }
         drop(dead);
-        table.conns_retain_accounted(&mut conns);
+        assert_eq!(
+            table.conns_retain_accounted(&mut conns),
+            N_DEAD as usize,
+            "J2-1: exact pruned dead-Weak count must be reported"
+        );
         assert!(
             conns.is_empty(),
             "J2-1: all dead-Weak entries must be pruned"
@@ -10546,26 +11376,72 @@ impl SocketTable {
         if sockets.ensure_capacity_for(1).is_err() {
             return None;
         }
-
-        let mut conns = self.tcp_conns.lock();
-        self.conns_retain_accounted(&mut conns);
-        if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS
-            || conns.get(&key).and_then(|weak| weak.upgrade()).is_some()
-            || conns.ensure_capacity_for(1).is_err()
-        {
+        let mut tcp_sockets = self.tcp_sockets.write();
+        if tcp_sockets.ensure_capacity_for(1).is_err() {
             return None;
         }
 
-        if self.try_inc_ns_count(key.0).is_err() {
-            return None;
+        if !self.tcp_conns.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
+            let pruned = self.prune_dead_tcp_conns_v4();
+            if pruned == 0 || !self.tcp_conns.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
+                return None;
+            }
         }
-        if self.try_inc_ns_conn(key.0).is_err() {
+
+        let mut retried_ns_quota = false;
+        let mut shard = loop {
+            let mut s = self.tcp_conns.lock_shard(&key);
+            if let Some(live) = self.check_or_prune_single_v4_locked(&mut s, &key) {
+                drop(s);
+                drop(live);
+                self.tcp_conns.dec_total_by(1);
+                return None;
+            }
+            if s.ensure_capacity_for(1).is_err() {
+                drop(s);
+                self.tcp_conns.dec_total_by(1);
+                return None;
+            }
+            if self.try_inc_ns_count(key.0).is_err() {
+                drop(s);
+                self.tcp_conns.dec_total_by(1);
+                return None;
+            }
+            match self.try_inc_ns_conn(key.0) {
+                Ok(()) => break s,
+                Err(SocketError::QuotaExceeded) if !retried_ns_quota => {
+                    self.dec_ns_count(key.0);
+                    drop(s);
+                    retried_ns_quota = true;
+                    let pruned = self.prune_dead_tcp_conns_v4() + self.prune_dead_tcp_conns_v6();
+                    if pruned > 0 {
+                        continue;
+                    }
+                    self.tcp_conns.dec_total_by(1);
+                    return None;
+                }
+                Err(_) => {
+                    self.dec_ns_count(key.0);
+                    drop(s);
+                    self.tcp_conns.dec_total_by(1);
+                    return None;
+                }
+            }
+        };
+
+        if self.try_inc_tcp_local_port(key.0, key.2).is_err() {
+            self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
+            drop(shard);
+            self.tcp_conns.dec_total_by(1);
             return None;
         }
         if !listen_state.try_reserve_syn_slot(&key, self) {
+            self.dec_tcp_local_port(key.0, key.2);
             self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
+            drop(shard);
+            self.tcp_conns.dec_total_by(1);
             return None;
         }
 
@@ -10577,16 +11453,22 @@ impl SocketTable {
             Ok(id) => id,
             Err(_) => {
                 listen_state.cancel_syn_slot(key.0, self);
+                self.dec_tcp_local_port(key.0, key.2);
                 self.dec_ns_conn(key.0);
                 self.dec_ns_count(key.0);
+                drop(shard);
+                self.tcp_conns.dec_total_by(1);
                 return None;
             }
         };
         let Some(unique_child) = Arc::get_mut(&mut child) else {
             self.rollback_unpublished_socket_id(id);
             listen_state.cancel_syn_slot(key.0, self);
+            self.dec_tcp_local_port(key.0, key.2);
             self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
+            drop(shard);
+            self.tcp_conns.dec_total_by(1);
             return None;
         };
         unique_child.assign_published_id(id);
@@ -10605,26 +11487,50 @@ impl SocketTable {
         };
         if !listen_state.publish_syn_reserved(pending, self) {
             self.rollback_unpublished_socket_id(id);
+            self.dec_tcp_local_port(key.0, key.2);
             self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
+            drop(shard);
+            self.tcp_conns.dec_total_by(1);
             return None;
         }
         if sockets.insert_unique_reserved(id, child.clone()).is_err() {
             listen_state.take_syn(&key, self);
             self.rollback_unpublished_socket_id(id);
+            self.dec_tcp_local_port(key.0, key.2);
             self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
+            drop(shard);
+            self.tcp_conns.dec_total_by(1);
             return None;
         }
-        if conns
-            .insert_unique_reserved(key, Arc::downgrade(&child))
+        if tcp_sockets
+            .insert_unique_reserved(id, Arc::downgrade(&child))
             .is_err()
         {
             sockets.remove(&id);
             listen_state.take_syn(&key, self);
             self.rollback_unpublished_socket_id(id);
+            self.dec_tcp_local_port(key.0, key.2);
             self.dec_ns_conn(key.0);
             self.dec_ns_count(key.0);
+            drop(shard);
+            self.tcp_conns.dec_total_by(1);
+            return None;
+        }
+        if shard
+            .insert_unique_reserved(key, Arc::downgrade(&child))
+            .is_err()
+        {
+            tcp_sockets.remove(&id);
+            sockets.remove(&id);
+            listen_state.take_syn(&key, self);
+            self.rollback_unpublished_socket_id(id);
+            self.dec_tcp_local_port(key.0, key.2);
+            self.dec_ns_conn(key.0);
+            self.dec_ns_count(key.0);
+            drop(shard);
+            self.tcp_conns.dec_total_by(1);
             return None;
         }
 
@@ -10648,7 +11554,6 @@ impl SocketTable {
             key,
             child,
             &self.tcp_conns,
-            Self::conns_retain_accounted,
             None,
             &mut ct_committed,
         )
@@ -10662,25 +11567,16 @@ impl SocketTable {
         ct_pin: Option<crate::conntrack::TcpIngressHandshakePin<'static>>,
         ct_committed: &mut bool,
     ) -> PublishCookieOutcome {
-        self.publish_cookie_in(
-            listener,
-            key,
-            child,
-            &self.tcp_conns,
-            Self::conns_retain_accounted,
-            ct_pin,
-            ct_committed,
-        )
+        self.publish_cookie_in(listener, key, child, &self.tcp_conns, ct_pin, ct_committed)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn publish_cookie_in<K: Ord + Copy>(
+    fn publish_cookie_in<K: TcpConnKeyMeta>(
         &self,
         listener: &SocketArc,
         key: K,
         mut child: SocketArc,
-        registry: &Mutex<AdmittedMap<K, SocketWeak>>,
-        prune: impl FnOnce(&Self, &mut AdmittedMap<K, SocketWeak>),
+        registry: &ShardedConnMap<K>,
         mut ct_pin: Option<crate::conntrack::TcpIngressHandshakePin<'static>>,
         ct_committed: &mut bool,
     ) -> PublishCookieOutcome {
@@ -10692,9 +11588,7 @@ impl SocketTable {
             .is_some_and(|ls| !listener.is_closed() && ls.listener_id == listener.id);
         if !listener_active {
             drop(listen_guard);
-            let mut conns = registry.lock();
-            prune(self, &mut conns);
-            return if conns.get(&key).and_then(|weak| weak.upgrade()).is_some() {
+            return if registry.contains_live(&key) {
                 PublishCookieOutcome::Duplicate
             } else {
                 PublishCookieOutcome::Rejected
@@ -10703,29 +11597,110 @@ impl SocketTable {
         let listen_state = listen_guard.as_mut().unwrap();
 
         let mut sockets = self.sockets.write();
-        let mut conns = registry.lock();
-        prune(self, &mut conns);
-        if conns.get(&key).and_then(|weak| weak.upgrade()).is_some() {
-            return PublishCookieOutcome::Duplicate;
-        }
+        let mut tcp_sockets = self.tcp_sockets.write();
         if !listen_state.prepare_accept_slot()
             || sockets.ensure_capacity_for(1).is_err()
-            || conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS
-            || conns.ensure_capacity_for(1).is_err()
+            || tcp_sockets.ensure_capacity_for(1).is_err()
         {
-            return PublishCookieOutcome::Rejected;
+            drop(tcp_sockets);
+            drop(sockets);
+            drop(listen_guard);
+            return if registry.contains_live(&key) {
+                PublishCookieOutcome::Duplicate
+            } else {
+                PublishCookieOutcome::Rejected
+            };
         }
 
-        if self.try_inc_ns_count(listener.net_ns_id).is_err() {
-            return PublishCookieOutcome::Rejected;
+        if !registry.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
+            let pruned = if key.v4_local_port().is_some() {
+                self.prune_dead_tcp_conns_v4()
+            } else {
+                self.prune_dead_tcp_conns_v6()
+            };
+            if pruned == 0 || !registry.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
+                drop(tcp_sockets);
+                drop(sockets);
+                drop(listen_guard);
+                return if registry.contains_live(&key) {
+                    PublishCookieOutcome::Duplicate
+                } else {
+                    PublishCookieOutcome::Rejected
+                };
+            }
         }
-        if self.try_inc_ns_conn(listener.net_ns_id).is_err() {
-            self.dec_ns_count(listener.net_ns_id);
-            return PublishCookieOutcome::Rejected;
+
+        let mut retried_ns_quota = false;
+        let mut shard = loop {
+            let mut s = registry.lock_shard(&key);
+            if let Some(weak) = s.get(&key) {
+                if let Some(live) = weak.upgrade() {
+                    drop(s);
+                    drop(live);
+                    registry.dec_total_by(1);
+                    return PublishCookieOutcome::Duplicate;
+                }
+                if s.remove(&key).is_some() {
+                    registry.dec_total_by(1);
+                    self.dec_ns_conn(key.ns_id());
+                    if let Some(lp) = key.v4_local_port() {
+                        self.dec_tcp_local_port(key.ns_id(), lp);
+                    }
+                }
+            }
+            if s.ensure_capacity_for(1).is_err() {
+                drop(s);
+                registry.dec_total_by(1);
+                return PublishCookieOutcome::Rejected;
+            }
+            if self.try_inc_ns_count(listener.net_ns_id).is_err() {
+                drop(s);
+                registry.dec_total_by(1);
+                return PublishCookieOutcome::Rejected;
+            }
+            match self.try_inc_ns_conn(listener.net_ns_id) {
+                Ok(()) => break s,
+                Err(SocketError::QuotaExceeded) if !retried_ns_quota => {
+                    self.dec_ns_count(listener.net_ns_id);
+                    drop(s);
+                    retried_ns_quota = true;
+                    let pruned = self.prune_dead_tcp_conns_v4() + self.prune_dead_tcp_conns_v6();
+                    if pruned > 0 {
+                        continue;
+                    }
+                    registry.dec_total_by(1);
+                    return PublishCookieOutcome::Rejected;
+                }
+                Err(_) => {
+                    self.dec_ns_count(listener.net_ns_id);
+                    drop(s);
+                    registry.dec_total_by(1);
+                    return PublishCookieOutcome::Rejected;
+                }
+            }
+        };
+
+        if let Some(lp) = key.v4_local_port() {
+            if self.try_inc_tcp_local_port(key.ns_id(), lp).is_err() {
+                self.dec_ns_conn(listener.net_ns_id);
+                self.dec_ns_count(listener.net_ns_id);
+                drop(shard);
+                registry.dec_total_by(1);
+                return PublishCookieOutcome::Rejected;
+            }
         }
+        let rollback_local_port = || {
+            if let Some(lp) = key.v4_local_port() {
+                self.dec_tcp_local_port(key.ns_id(), lp);
+            }
+        };
+
         if !listen_state.try_reserve_accept_slot() {
+            rollback_local_port();
             self.dec_ns_conn(listener.net_ns_id);
             self.dec_ns_count(listener.net_ns_id);
+            drop(shard);
+            registry.dec_total_by(1);
             return PublishCookieOutcome::Rejected;
         }
 
@@ -10737,16 +11712,22 @@ impl SocketTable {
             Ok(id) => id,
             Err(_) => {
                 listen_state.cancel_accept_slot();
+                rollback_local_port();
                 self.dec_ns_conn(listener.net_ns_id);
                 self.dec_ns_count(listener.net_ns_id);
+                drop(shard);
+                registry.dec_total_by(1);
                 return PublishCookieOutcome::Rejected;
             }
         };
         let Some(unique_child) = Arc::get_mut(&mut child) else {
             self.rollback_unpublished_socket_id(id);
             listen_state.cancel_accept_slot();
+            rollback_local_port();
             self.dec_ns_conn(listener.net_ns_id);
             self.dec_ns_count(listener.net_ns_id);
+            drop(shard);
+            registry.dec_total_by(1);
             return PublishCookieOutcome::Rejected;
         };
         unique_child.assign_published_id(id);
@@ -10754,46 +11735,75 @@ impl SocketTable {
         if sockets.insert_unique_reserved(id, child.clone()).is_err() {
             self.rollback_unpublished_socket_id(id);
             listen_state.cancel_accept_slot();
+            rollback_local_port();
             self.dec_ns_conn(listener.net_ns_id);
             self.dec_ns_count(listener.net_ns_id);
+            drop(shard);
+            registry.dec_total_by(1);
+            return PublishCookieOutcome::Rejected;
+        }
+        if tcp_sockets
+            .insert_unique_reserved(id, Arc::downgrade(&child))
+            .is_err()
+        {
+            sockets.remove(&id);
+            self.rollback_unpublished_socket_id(id);
+            listen_state.cancel_accept_slot();
+            rollback_local_port();
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
+            drop(shard);
+            registry.dec_total_by(1);
             return PublishCookieOutcome::Rejected;
         }
         if !listen_state.publish_accept_reserved(child.clone()) {
+            tcp_sockets.remove(&id);
             sockets.remove(&id);
             self.rollback_unpublished_socket_id(id);
+            rollback_local_port();
             self.dec_ns_conn(listener.net_ns_id);
             self.dec_ns_count(listener.net_ns_id);
+            drop(shard);
+            registry.dec_total_by(1);
             return PublishCookieOutcome::Rejected;
         }
-        if conns
+        if shard
             .insert_unique_reserved(key, Arc::downgrade(&child))
             .is_err()
         {
             listen_state.rollback_accept_published(&child);
+            tcp_sockets.remove(&id);
             sockets.remove(&id);
             self.rollback_unpublished_socket_id(id);
+            rollback_local_port();
             self.dec_ns_conn(listener.net_ns_id);
             self.dec_ns_count(listener.net_ns_id);
+            drop(shard);
+            registry.dec_total_by(1);
             return PublishCookieOutcome::Rejected;
         }
 
-        // Commit the pinned conntrack handshake BEFORE releasing `conns`,
-        // `sockets`, and `listen_guard` (and before waking accept waiters), so
-        // neither concurrent listener closure nor immediate `close()`/FIN on
-        // the newly accepted child can observe the socket before conntrack has
-        // published `Established + Complete`. If commitment ever fails, unwind
-        // publication transactionally before releasing any guard.
+        // Commit the pinned conntrack handshake BEFORE releasing `shard`,
+        // `tcp_sockets`, `sockets`, and `listen_guard` (and before waking accept
+        // waiters), so neither concurrent listener closure nor immediate
+        // `close()`/FIN on the newly accepted child can observe the socket before
+        // conntrack has published `Established + Complete`. If commitment ever
+        // fails, unwind publication transactionally before releasing any guard.
         #[cfg(feature = "conntrack")]
         if let Some(pin) = ct_pin.take() {
             if pin.commit() {
                 *ct_committed = true;
             } else {
-                conns.remove(&key);
+                shard.remove(&key);
                 listen_state.rollback_accept_published(&child);
+                tcp_sockets.remove(&id);
                 sockets.remove(&id);
                 self.rollback_unpublished_socket_id(id);
+                rollback_local_port();
                 self.dec_ns_conn(listener.net_ns_id);
                 self.dec_ns_count(listener.net_ns_id);
+                drop(shard);
+                registry.dec_total_by(1);
                 return PublishCookieOutcome::Rejected;
             }
         }
@@ -10803,7 +11813,8 @@ impl SocketTable {
         // PCB scans close that cycle). Also release `listen_guard` before waking
         // so wake/io_uring hooks never invert against `listener.listen`.
         let accept_waiters = listen_state.accept_waiters.clone();
-        drop(conns);
+        drop(shard);
+        drop(tcp_sockets);
         drop(sockets);
         drop(listen_guard);
         accept_waiters.wake_one();
@@ -10831,11 +11842,20 @@ impl SocketTable {
         sockets
             .ensure_capacity_for(1)
             .map_err(|_| SocketError::NoMemory)?;
+        let mut tcp_sockets = if proto == SocketProtocol::Tcp {
+            let mut ts = self.tcp_sockets.write();
+            ts.ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            Some(ts)
+        } else {
+            None
+        };
         self.try_inc_ns_count(net_ns_id)?;
 
         let mut sock = match SocketState::try_new_arc(0, domain, ty, proto, label, net_ns_id) {
             Ok(sock) => sock,
             Err(error) => {
+                drop(tcp_sockets);
                 drop(sockets);
                 self.dec_ns_count(net_ns_id);
                 return Err(error);
@@ -10849,6 +11869,7 @@ impl SocketTable {
         ) {
             Ok(id) => id,
             Err(_) => {
+                drop(tcp_sockets);
                 drop(sockets);
                 self.dec_ns_count(net_ns_id);
                 return Err(SocketError::IdExhausted);
@@ -10859,10 +11880,25 @@ impl SocketTable {
             .assign_published_id(id);
         if sockets.insert_unique_reserved(id, sock.clone()).is_err() {
             self.rollback_unpublished_socket_id(id);
+            drop(tcp_sockets);
             drop(sockets);
             self.dec_ns_count(net_ns_id);
             return Err(SocketError::IdExhausted);
         }
+        if let Some(ref mut ts) = tcp_sockets {
+            if ts
+                .insert_unique_reserved(id, Arc::downgrade(&sock))
+                .is_err()
+            {
+                sockets.remove(&id);
+                self.rollback_unpublished_socket_id(id);
+                drop(tcp_sockets);
+                drop(sockets);
+                self.dec_ns_count(net_ns_id);
+                return Err(SocketError::IdExhausted);
+            }
+        }
+        drop(tcp_sockets);
         drop(sockets);
         self.created.fetch_add(1, Ordering::Relaxed);
         Ok(sock)
@@ -11910,9 +12946,7 @@ impl SocketTable {
             };
             if was_reset || candidate.is_closed() {
                 candidate.mark_closed();
-                if self.sockets.write().remove(&candidate.id).is_some() {
-                    self.dec_ns_count(candidate.net_ns_id);
-                }
+                self.remove_socket_and_dec_ns(candidate.id, candidate.net_ns_id);
                 continue;
             }
             if let Some(key) = syn_key {
@@ -12382,11 +13416,8 @@ impl SocketTable {
             tcp_map_key_from_parts(sock.net_ns_id, local_ip, local_port, dst_ip, dst_port);
 
         // Check for duplicate connection (but don't register yet - defer until after LSM)
-        {
-            let conns = self.tcp_conns.lock();
-            if conns.get(&conn_key).and_then(|w| w.upgrade()).is_some() {
-                return Err(SocketError::PortInUse);
-            }
+        if self.tcp_conns.contains_live(&conn_key) {
+            return Err(SocketError::PortInUse);
         }
 
         // LSM policy check BEFORE registering connection.
@@ -12550,9 +13581,9 @@ impl SocketTable {
             }
         }
         {
-            let mut conns = self.tcp_conns.lock();
-            if !conns.contains_key(&conn_key) {
-                if conns.ensure_capacity_for(1).is_err() {
+            let mut shard = self.tcp_conns.lock_shard(&conn_key);
+            if !shard.contains_key(&conn_key) {
+                if shard.ensure_capacity_for(1).is_err() {
                     if prepared_tcb.ns_charged_send_bytes > 0 {
                         self.uncharge_ns_send_residual(
                             sock.net_ns_id,
@@ -12679,40 +13710,10 @@ impl SocketTable {
                 }
             }
 
-            // Register connection 4-tuple
-            {
-                let mut conns = self.tcp_conns.lock();
-
-                // IMPROVEMENT: Prune stale Weak entries before counting
-                // This prevents false exhaustion when connections have been dropped
-                // but their Weak references haven't been cleaned up yet
-                self.conns_retain_accounted(&mut conns);
-
-                // Enforce global TCP connection limit to prevent resource exhaustion
-                if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
-                    return Err(SocketError::NoPorts);
-                }
-                // Re-check after lock acquisition (race-safe)
-                if conns.get(&conn_key).and_then(|w| w.upgrade()).is_some() {
-                    return Err(SocketError::PortInUse);
-                }
-                conns
-                    .ensure_capacity_for(1)
-                    .map_err(|_| SocketError::NoMemory)?;
-                // per-namespace connection budget (composes with the global
-                // cap checked above; both must pass). On over-quota this `?` exits
-                // the registration closure with QuotaExceeded -> EAGAIN, dropping
-                // the `conns` guard before the binding rollback below.
-                self.try_inc_ns_conn(conn_key.0)?;
-                if conns
-                    .insert_unique_reserved(conn_key, Arc::downgrade(sock))
-                    .is_err()
-                {
-                    self.dec_ns_conn(conn_key.0);
-                    return Err(SocketError::PortInUse);
-                }
-                conn_registered = true;
-            }
+            // Register connection 4-tuple in its single hash shard without
+            // scanning unrelated connections on the hot path.
+            self.try_insert_tcp_conn_v4(conn_key, sock)?;
+            conn_registered = true;
 
             Ok(())
         })();
@@ -13087,19 +14088,17 @@ impl SocketTable {
         sock.bind_local(local_ip, local_port);
         sock.set_remote(remote_ip, remote_port);
         sock.attach_tcp(control).expect("attach test tcp");
+        let key = (
+            sock.net_ns_id,
+            u32::from_be_bytes(local_ip.0),
+            local_port,
+            u32::from_be_bytes(remote_ip.0),
+            remote_port,
+        );
         self.tcp_conns
-            .lock()
-            .try_insert(
-                (
-                    sock.net_ns_id,
-                    u32::from_be_bytes(local_ip.0),
-                    local_port,
-                    u32::from_be_bytes(remote_ip.0),
-                    remote_port,
-                ),
-                Arc::downgrade(sock),
-            )
+            .try_insert_for_test(key, Arc::downgrade(sock))
             .expect("insert test tcp conn");
+        let _ = self.try_inc_tcp_local_port(sock.net_ns_id, local_port);
     }
 
     #[cfg(test)]
@@ -15085,9 +16084,7 @@ impl SocketTable {
             // (sockets-map remove is_some / BTreeMap single arbiter / ptr-eq).
             let tcb_gone = sock.tcp.lock().is_none();
             if tcb_gone {
-                if self.sockets.write().remove(&socket_id).is_some() {
-                    self.dec_ns_count(sock.net_ns_id);
-                }
+                self.remove_socket_and_dec_ns(socket_id, sock.net_ns_id);
                 let meta = sock.meta_snapshot();
                 if let Some(port) = meta.local_port {
                     let binding_key = (sock.net_ns_id, port);
@@ -15139,6 +16136,7 @@ impl SocketTable {
             // context (all drained SYNs share this listener's namespace).
             let mut drained_syn_count: u64 = 0;
             let mut detached_listen = if sock.is_listening() {
+                sock.has_listen_state.store(false, Ordering::Release);
                 sock.listen.lock().take()
             } else {
                 None
@@ -15236,23 +16234,18 @@ impl SocketTable {
             // Detached listen state permits allocation-free,
             // one-at-a-time child teardown with no listen lock held.
             if let Some(mut listen_state) = detached_listen.take() {
-                while let Some(pending) = TcpListenState::pop_last_syn(&mut listen_state.syn_queue)
-                {
+                while let Some(pending) = listen_state.syn_queue.pop_tail() {
                     pending.sock.mark_closed();
                     dec_half_open();
                     drained_syn_count = drained_syn_count.saturating_add(1);
                     self.cleanup_tcp_connection(&pending.sock);
                 }
-                while let Some(pending) =
-                    TcpListenState::pop_last_syn(&mut listen_state.syn_queue_v6)
-                {
+                while let Some(pending) = listen_state.syn_queue_v6.pop_tail() {
                     pending.sock.mark_closed();
                     dec_half_open();
                     drained_syn_count = drained_syn_count.saturating_add(1);
                     self.cleanup_tcp_connection(&pending.sock);
-                    if self.sockets.write().remove(&pending.sock.id).is_some() {
-                        self.dec_ns_count(pending.sock.net_ns_id);
-                    }
+                    self.remove_socket_and_dec_ns(pending.sock.id, pending.sock.net_ns_id);
                 }
                 while let Some(child) = listen_state.pop_accept() {
                     #[cfg(feature = "conntrack")]
@@ -15781,57 +16774,53 @@ impl SocketTable {
     /// can independently use the same ephemeral port without conflict.
     fn alloc_ephemeral_tcp_port(&self, net_ns_id: NamespaceId) -> Result<u16, SocketError> {
         let range = (EPHEMERAL_PORT_END - EPHEMERAL_PORT_START + 1) as u16;
-        let mut tcp_bindings = self.tcp_bindings.lock();
-        // Prune dead-Weak bindings (enqueue their charges) so a stale entry
-        // is not counted as in-use. Done while only tcp_bindings is held, so the
-        // pending leaf is never taken under tcp_conns.
-        self.reap_dead_bindings(&mut tcp_bindings, net_ns_id);
-        let mut tcp_conns = self.tcp_conns.lock();
-        // (Codex review): a stale `tcp_conns` Weak ALSO makes a port look
-        // in-use via the `keys().any(...)` scan below, so prune those too —
-        // completing the dead-Weak port-availability fix for TCP (J2-1's
-        // per-namespace conn count is uncharged here as a side effect).
-        self.conns_retain_accounted(&mut tcp_conns);
+        {
+            let mut tcp_bindings = self.tcp_bindings.lock();
+            // Prune dead-Weak bindings scoped strictly to `net_ns_id` (O(log N + K_ns),
+            // never walking unrelated namespaces). Done before taking the pure-leaf
+            // `tcp_local_port_counts` lock so `port_uncharge_pending` never nests under it.
+            self.reap_dead_bindings(&mut tcp_bindings, net_ns_id);
+            let port_counts = self.tcp_local_port_counts.lock();
 
-        // Phase 1: Random selection using CSPRNG (preferred)
-        for _ in 0..(range.saturating_mul(2)) {
-            // Use RDTSC-based fallback instead of predictable counter
-            // Use fill_random (FIPS boundary pub API).
-            let seed = {
-                let mut buf = [0u8; 4];
-                if security::fill_random(&mut buf).is_ok() {
-                    u32::from_le_bytes(buf) as u16
-                } else {
-                    self.fallback_port_seed()
+            // Phase 1: Random selection using CSPRNG (preferred), O(1) port-use check.
+            for _ in 0..(range.saturating_mul(2)) {
+                let seed = {
+                    let mut buf = [0u8; 4];
+                    if security::fill_random(&mut buf).is_ok() {
+                        u32::from_le_bytes(buf) as u16
+                    } else {
+                        self.fallback_port_seed()
+                    }
+                };
+                let candidate = EPHEMERAL_PORT_START + (seed % range);
+                let key = (net_ns_id, candidate);
+                if !tcp_bindings.contains_key(&key) && !port_counts.contains_key(&key) {
+                    return Ok(candidate);
                 }
-            };
-            let candidate = EPHEMERAL_PORT_START + (seed % range);
-
-            // Check namespace-scoped TCP port binding
-            if tcp_bindings.contains_key(&(net_ns_id, candidate)) {
-                continue;
             }
-            // Check if any connection uses this port within this namespace
-            let in_use = tcp_conns
-                .keys()
-                .any(|(ns_id, _, port, _, _)| *ns_id == net_ns_id && *port == candidate);
-            if !in_use {
-                return Ok(candidate);
+
+            // Phase 2: Deterministic sweep fallback, O(1) port-use check.
+            for offset in 0..range {
+                let candidate = EPHEMERAL_PORT_START + offset;
+                let key = (net_ns_id, candidate);
+                if !tcp_bindings.contains_key(&key) && !port_counts.contains_key(&key) {
+                    return Ok(candidate);
+                }
             }
         }
 
-        // Phase 2: Deterministic sweep fallback
-        for offset in 0..range {
-            let candidate = EPHEMERAL_PORT_START + offset;
-            // Check namespace-scoped TCP port binding
-            if tcp_bindings.contains_key(&(net_ns_id, candidate)) {
-                continue;
-            }
-            let in_use = tcp_conns
-                .keys()
-                .any(|(ns_id, _, port, _, _)| *ns_id == net_ns_id && *port == candidate);
-            if !in_use {
-                return Ok(candidate);
+        // Slow-path fallback: only when all ephemeral ports appeared occupied,
+        // lazily prune any dead-Weak entries from `tcp_conns` (which uncharges
+        // `tcp_local_port_counts`) and retry the sweep once.
+        if self.prune_dead_tcp_conns_v4() > 0 {
+            let tcp_bindings = self.tcp_bindings.lock();
+            let port_counts = self.tcp_local_port_counts.lock();
+            for offset in 0..range {
+                let candidate = EPHEMERAL_PORT_START + offset;
+                let key = (net_ns_id, candidate);
+                if !tcp_bindings.contains_key(&key) && !port_counts.contains_key(&key) {
+                    return Ok(candidate);
+                }
             }
         }
 
@@ -15892,9 +16881,9 @@ impl SocketTable {
         let key = tcp_map_key_from_parts(ns, local_ip, local_port, remote_ip, remote_port);
         assert!(self
             .tcp_conns
-            .lock()
-            .try_insert(key, Arc::downgrade(sock))
+            .try_insert_for_test(key, Arc::downgrade(sock))
             .is_ok());
+        let _ = self.try_inc_tcp_local_port(ns, local_port);
     }
 
     pub fn lookup_tcp_conn(
@@ -15906,14 +16895,16 @@ impl SocketTable {
         remote_port: u16,
     ) -> Option<SocketArc> {
         let key = tcp_map_key_from_parts(net_ns_id, local_ip, local_port, remote_ip, remote_port);
-        let mut conns = self.tcp_conns.lock();
-        match conns.get(&key).and_then(|w| w.upgrade()) {
+        let mut shard = self.tcp_conns.lock_shard(&key);
+        match shard.get(&key).and_then(|w| w.upgrade()) {
             Some(sock) => Some(sock),
             None => {
-                // Clean up stale weak reference.
-                // Uncharge the per-namespace connection on lazy stale-Weak removal.
-                if conns.remove(&key).is_some() {
+                // Clean up stale weak reference in this single shard (O(1))
+                // and uncharge per-namespace connection + local-port counters.
+                if shard.remove(&key).is_some() {
+                    self.tcp_conns.dec_total_by(1);
                     self.dec_ns_conn(key.0);
+                    self.dec_tcp_local_port(key.0, key.2);
                 }
                 None
             }
@@ -16466,43 +17457,54 @@ impl SocketTable {
     /// after cleanup/eviction (i.e. the caller may proceed to create a
     /// connection).
     fn try_evict_time_wait_for_cookie(&self, now_ms: u64) -> bool {
-        // Scan under the registry leaf with try-lock-only TCB
-        // probes and retain just one Arc. This avoids a cleanup-time Vec
-        // allocation without introducing a blocking conns -> tcp edge.
-        let victim: Option<SocketArc> = {
-            let mut conns = self.tcp_conns.lock();
-            self.conns_retain_accounted(&mut conns);
-            if conns.len() < TCP_MAX_ACTIVE_CONNECTIONS {
-                return true; // stale-Weak pruning alone freed capacity
-            }
-            let mut oldest_start = u64::MAX;
-            let mut victim = None;
-            for weak in conns.values() {
-                let Some(sock) = weak.upgrade() else { continue };
-                if !sock.is_closed() {
-                    continue;
+        // Scan shards one at a time with try-lock-only TCB probes, pruning any
+        // dead Weak entries along the way and keeping only the single oldest
+        // closed TIME_WAIT victim (dropping any replaced Arc outside shard locks).
+        let mut oldest_start = u64::MAX;
+        let mut victim: Option<SocketArc> = None;
+        for shard_lock in &self.tcp_conns.shards {
+            let mut replaced_victim: Option<SocketArc> = None;
+            let pruned = {
+                let mut shard = shard_lock.lock();
+                let pruned = self.conns_retain_accounted(&mut shard);
+                if pruned > 0 {
+                    self.tcp_conns.dec_total_by(pruned);
                 }
-                let Some(guard) = sock.tcp.try_lock() else {
-                    continue;
-                };
-                let Some(tcp_state) = guard.as_ref() else {
-                    continue;
-                };
-                if tcp_state.control.state != TcpState::TimeWait {
-                    continue;
+                if self.tcp_conns.len() < TCP_MAX_ACTIVE_CONNECTIONS {
+                    return true; // stale-Weak pruning alone freed capacity
                 }
-                let start = if tcp_state.control.time_wait_start == 0 {
-                    now_ms
-                } else {
-                    tcp_state.control.time_wait_start
-                };
-                if start < oldest_start {
-                    oldest_start = start;
-                    victim = Some(sock.clone());
+                for weak in shard.values() {
+                    let Some(sock) = weak.upgrade() else { continue };
+                    if !sock.is_closed() {
+                        continue;
+                    }
+                    let Some(guard) = sock.tcp.try_lock() else {
+                        continue;
+                    };
+                    let Some(tcp_state) = guard.as_ref() else {
+                        continue;
+                    };
+                    if tcp_state.control.state != TcpState::TimeWait {
+                        continue;
+                    }
+                    let start = if tcp_state.control.time_wait_start == 0 {
+                        now_ms
+                    } else {
+                        tcp_state.control.time_wait_start
+                    };
+                    if start < oldest_start {
+                        oldest_start = start;
+                        drop(guard);
+                        if let Some(prev) = victim.replace(sock) {
+                            replaced_victim = Some(prev);
+                        }
+                    }
                 }
-            }
-            victim
-        };
+                pruned
+            };
+            let _ = pruned;
+            drop(replaced_victim);
+        }
 
         let victim = match victim {
             Some(v) => v,
@@ -16517,20 +17519,15 @@ impl SocketTable {
         }
         // cleanup_tcp_connection: removes from tcp_conns + dec_active_conn.
         // If the victim was mark_closed(), cleanup_tcp_connection now also
-        // removes from sockets map and calls dec_ns_count. The is_some() guard below
-        // ensures we only decrement if cleanup_tcp_connection didn't already do it.
+        // removes from sockets map and calls dec_ns_count.
         self.cleanup_tcp_connection(&victim);
         // Remove from sockets map + decrement namespace quota (fallback for
         // victims not yet mark_closed when cleanup_tcp_connection ran).
-        if self.sockets.write().remove(&victim.id).is_some() {
-            self.dec_ns_count(victim.net_ns_id);
-        }
+        self.remove_socket_and_dec_ns(victim.id, victim.net_ns_id);
         self.forced_tw_evictions.fetch_add(1, Ordering::Relaxed);
 
-        // Phase 4: re-check capacity.
-        let mut conns = self.tcp_conns.lock();
-        self.conns_retain_accounted(&mut conns);
-        conns.len() < TCP_MAX_ACTIVE_CONNECTIONS
+        // Phase 4: re-check capacity (lock-free).
+        self.tcp_conns.len() < TCP_MAX_ACTIVE_CONNECTIONS
     }
 
     /// Process an inbound TCP segment for handshake completion.
@@ -17015,16 +18012,22 @@ impl SocketTable {
                 // free up, while attackers gain no DoS advantage.
                 let mut force_syn_cookie = false;
                 {
-                    let mut conns = self.tcp_conns.lock();
-                    self.conns_retain_accounted(&mut conns);
-                    if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
-                        // Global active connection limit reached —
-                        // fall back to SYN cookies instead of dropping the SYN.
-                        force_syn_cookie = true;
-                    }
-                    // Check if 4-tuple already exists (race condition guard)
-                    if conns.get(&syn_key).and_then(|w| w.upgrade()).is_some() {
+                    let existing = {
+                        let mut shard = self.tcp_conns.lock_shard(&syn_key);
+                        self.check_or_prune_single_v4_locked(&mut shard, &syn_key)
+                    };
+                    if existing.is_some() {
+                        drop(existing);
                         return None;
+                    }
+                    if self.tcp_conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
+                        // Lazily prune dead Weaks ONLY when global cap is hit.
+                        let _ = self.prune_dead_tcp_conns_v4();
+                        if self.tcp_conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
+                            // Global active connection limit reached —
+                            // fall back to SYN cookies instead of dropping the SYN.
+                            force_syn_cookie = true;
+                        }
                     }
                 }
 
@@ -17483,43 +18486,35 @@ impl SocketTable {
                 );
 
                 // Check limits before creating connection.
-                // When at capacity, attempt TIME_WAIT eviction so that
-                // validated SYN cookie completions are not silently
+                // When at capacity, lazily prune dead entries and attempt TIME_WAIT
+                // eviction so validated SYN cookie completions are not silently
                 // dropped under sustained load.
                 {
-                    let mut conns = self.tcp_conns.lock();
-                    self.conns_retain_accounted(&mut conns);
-                    // Check for duplicate first (race condition guard)
-                    if conns.get(&syn_key).and_then(|w| w.upgrade()).is_some() {
+                    let existing = {
+                        let mut shard = self.tcp_conns.lock_shard(&syn_key);
+                        self.check_or_prune_single_v4_locked(&mut shard, &syn_key)
+                    };
+                    if existing.is_some() {
+                        drop(existing);
                         return None;
                     }
-                    if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
-                        // Release lock — try_evict needs it internally.
-                        drop(conns);
-                        if !self.try_evict_time_wait_for_cookie(now_ms) {
-                            // Genuinely no capacity even after eviction.
-                            return None;
-                        }
-                        // Re-check under fresh lock: another core may have
-                        // consumed the freed slot or inserted a duplicate.
-                        let mut conns = self.tcp_conns.lock();
-                        self.conns_retain_accounted(&mut conns);
-                        if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
-                            return None;
-                        }
-                        if conns.get(&syn_key).and_then(|w| w.upgrade()).is_some() {
-                            return None;
+                    if self.tcp_conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
+                        let _ = self.prune_dead_tcp_conns_v4();
+                        if self.tcp_conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS {
+                            if !self.try_evict_time_wait_for_cookie(now_ms) {
+                                // Genuinely no capacity even after eviction.
+                                return None;
+                            }
+                            if self.tcp_conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS
+                                || self.tcp_conns.contains_live(&syn_key)
+                            {
+                                return None;
+                            }
                         }
                     }
                 }
 
-                let has_live_v4_conn = || {
-                    self.tcp_conns
-                        .lock()
-                        .get(&syn_key)
-                        .and_then(|w| w.upgrade())
-                        .is_some()
-                };
+                let has_live_v4_conn = || self.tcp_conns.contains_live(&syn_key);
                 // Check accept queue capacity (recheck live tuple before RST so
                 // a losing duplicate ACK never resets a concurrently established
                 // connection that filled the last backlog slot).
@@ -17842,16 +18837,17 @@ impl SocketTable {
             };
             if !tcp_state.control.check_paws(seg_ts_val, now_ms) {
                 let advertised_wnd = Self::current_adv_window(&tcp_state.control);
-                let challenge_ack = self.build_sack_ack(
+                let challenge_ack = self.try_build_oow_ack(
                     &mut tcp_state.control,
                     dst_ip,
                     src_ip,
                     header.dst_port,
                     header.src_port,
                     advertised_wnd,
+                    true,
                 );
                 drop(guard);
-                return Some(challenge_ack);
+                return challenge_ack;
             }
             // Only advance TS.Recent, RTTM, and last_activity AFTER verifying
             // the segment falls inside the RFC 793 receive window so off-path
@@ -18444,18 +19440,19 @@ impl SocketTable {
                     tcp_state.control.rcv_wnd,
                 );
 
-                // If sequence is completely outside receive window, send challenge ACK
+                // If sequence is completely outside receive window, send rate-limited ACK
                 if !seq_in_recv_window {
-                    let win_ack = self.build_tcb_ack(
+                    let win_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(win_ack);
+                    return win_ack;
                 }
 
                 let mut wake_senders = false;
@@ -18520,17 +19517,18 @@ impl SocketTable {
                         wake_senders = true;
                     }
                 } else {
-                    // Unacceptable ACK: send duplicate ACK without aborting (RFC 793)
-                    let dup_ack = self.build_tcb_ack(
+                    // Unacceptable ACK: send rate-limited duplicate ACK without aborting (RFC 793)
+                    let dup_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(dup_ack);
+                    return dup_ack;
                 }
 
                 let mut data_received = false;
@@ -18789,15 +19787,16 @@ impl SocketTable {
                     let expected_fin_pos = fin_expected_seq.unwrap_or(tcp_state.control.rcv_nxt);
                     // FIN must be in-order (seq_num + payload_len == expected position)
                     if header.seq_num.wrapping_add(payload.len() as u32) != expected_fin_pos {
-                        let dup_ack = self.build_tcb_ack(
+                        let dup_ack = self.try_build_oow_ack(
                             &mut tcp_state.control,
                             dst_ip,
                             src_ip,
                             header.dst_port,
                             header.src_port,
                             advertised_wnd,
+                            false,
                         );
-                        return Some(dup_ack);
+                        return dup_ack;
                     }
 
                     // FIN consumes 1 sequence number.
@@ -18902,16 +19901,17 @@ impl SocketTable {
                 );
 
                 if !seq_in_recv_window {
-                    let win_ack = self.build_tcb_ack(
+                    let win_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(win_ack);
+                    return win_ack;
                 }
 
                 let ack_in_range = seq_ge(header.ack_num, tcp_state.control.snd_una)
@@ -18934,16 +19934,17 @@ impl SocketTable {
                         header.ack_num,
                     );
                 } else {
-                    let dup_ack = self.build_tcb_ack(
+                    let dup_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(dup_ack);
+                    return dup_ack;
                 }
 
                 // RFC 6675 + RFC 8985 RACK: Update sender SACK scoreboard in closing states,
@@ -19191,15 +20192,16 @@ impl SocketTable {
                     // Use pre-OOO-drain rcv_nxt.
                     let expected_fin_seq = fin_expected_seq.unwrap_or(tcp_state.control.rcv_nxt);
                     if header.seq_num.wrapping_add(payload.len() as u32) != expected_fin_seq {
-                        let dup_ack = self.build_tcb_ack(
+                        let dup_ack = self.try_build_oow_ack(
                             &mut tcp_state.control,
                             dst_ip,
                             src_ip,
                             header.dst_port,
                             header.src_port,
                             advertised_wnd,
+                            false,
                         );
-                        return Some(dup_ack);
+                        return dup_ack;
                     }
 
                     // Set rcv_nxt to the FIN position + 1.
@@ -19304,16 +20306,17 @@ impl SocketTable {
                 );
 
                 if !seq_in_recv_window {
-                    let win_ack = self.build_tcb_ack(
+                    let win_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(win_ack);
+                    return win_ack;
                 }
 
                 let ack_in_range = seq_ge(header.ack_num, tcp_state.control.snd_una)
@@ -19336,16 +20339,17 @@ impl SocketTable {
                         header.ack_num,
                     );
                 } else {
-                    let dup_ack = self.build_tcb_ack(
+                    let dup_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(dup_ack);
+                    return dup_ack;
                 }
 
                 // RFC 6675 + RFC 8985 RACK: Update sender SACK scoreboard in FIN_WAIT_2.
@@ -19581,15 +20585,16 @@ impl SocketTable {
                     // Use pre-OOO-drain rcv_nxt.
                     let expected_fin_seq = fin_expected_seq.unwrap_or(tcp_state.control.rcv_nxt);
                     if header.seq_num.wrapping_add(payload.len() as u32) != expected_fin_seq {
-                        let dup_ack = self.build_tcb_ack(
+                        let dup_ack = self.try_build_oow_ack(
                             &mut tcp_state.control,
                             dst_ip,
                             src_ip,
                             header.dst_port,
                             header.src_port,
                             advertised_wnd,
+                            false,
                         );
-                        return Some(dup_ack);
+                        return dup_ack;
                     }
 
                     // Set rcv_nxt to FIN position + 1.
@@ -19670,16 +20675,17 @@ impl SocketTable {
                     seq_in_window(header.seq_num, tcp_state.control.rcv_nxt, recv_wnd);
 
                 if !seq_in_recv_window {
-                    let win_ack = self.build_tcb_ack(
+                    let win_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(win_ack);
+                    return win_ack;
                 }
 
                 let ack_in_range = seq_ge(header.ack_num, tcp_state.control.snd_una)
@@ -19712,16 +20718,17 @@ impl SocketTable {
                         wake_senders = true;
                     }
                 } else {
-                    let dup_ack = self.build_tcb_ack(
+                    let dup_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(dup_ack);
+                    return dup_ack;
                 }
 
                 // RFC 6675 + RFC 8985 RACK: Update sender SACK scoreboard in CLOSE_WAIT.
@@ -19735,8 +20742,11 @@ impl SocketTable {
                 }
                 let _ = tcp_state.control.rack_detect_loss(now_ms);
 
-                // In CLOSE_WAIT, we don't expect more data but still ACK segments
-                if !payload.is_empty() || (header.flags & TCP_FLAG_FIN != 0) {
+                // In CLOSE_WAIT, we don't expect more data (peer already sent FIN);
+                // rate-limit ACKs to post-FIN data / retransmitted FINs per socket.
+                if (!payload.is_empty() || (header.flags & TCP_FLAG_FIN != 0))
+                    && tcp_state.control.allow_oow_ack(now_ms)
+                {
                     let window_after = tcp_state
                         .control
                         .rcv_wnd
@@ -19782,16 +20792,17 @@ impl SocketTable {
                     seq_in_window(header.seq_num, tcp_state.control.rcv_nxt, recv_wnd);
 
                 if !seq_in_recv_window {
-                    let win_ack = self.build_tcb_ack(
+                    let win_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(win_ack);
+                    return win_ack;
                 }
 
                 let ack_in_range = seq_ge(header.ack_num, tcp_state.control.snd_una)
@@ -19814,21 +20825,24 @@ impl SocketTable {
                         header.ack_num,
                     );
                 } else {
-                    let dup_ack = self.build_tcb_ack(
+                    let dup_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(dup_ack);
+                    return dup_ack;
                 }
 
-                // Handle retransmitted FIN from peer
+                // Handle retransmitted FIN from peer (rate-limited per socket)
                 let mut fin_ack = None;
-                if header.flags & TCP_FLAG_FIN != 0 {
+                if (header.flags & TCP_FLAG_FIN != 0)
+                    && tcp_state.control.allow_oow_ack(self.time_wait_now())
+                {
                     let window_after = tcp_state
                         .control
                         .rcv_wnd
@@ -19885,16 +20899,17 @@ impl SocketTable {
                     seq_in_window(header.seq_num, tcp_state.control.rcv_nxt, recv_wnd);
 
                 if !seq_in_recv_window {
-                    let win_ack = self.build_tcb_ack(
+                    let win_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(win_ack);
+                    return win_ack;
                 }
 
                 let ack_in_range = seq_ge(header.ack_num, tcp_state.control.snd_una)
@@ -19917,16 +20932,17 @@ impl SocketTable {
                         header.ack_num,
                     );
                 } else {
-                    let dup_ack = self.build_tcb_ack(
+                    let dup_ack = self.try_build_oow_ack(
                         &mut tcp_state.control,
                         dst_ip,
                         src_ip,
                         header.dst_port,
                         header.src_port,
                         advertised_wnd,
+                        false,
                     );
                     drop(guard);
-                    return Some(dup_ack);
+                    return dup_ack;
                 }
 
                 // Check if our FIN was ACKed
@@ -19947,8 +20963,10 @@ impl SocketTable {
                     return None;
                 }
 
-                // Handle retransmitted FIN from peer
-                if header.flags & TCP_FLAG_FIN != 0 {
+                // Handle retransmitted FIN from peer (rate-limited per socket)
+                if (header.flags & TCP_FLAG_FIN != 0)
+                    && tcp_state.control.allow_oow_ack(self.time_wait_now())
+                {
                     let window_after = tcp_state
                         .control
                         .rcv_wnd
@@ -19997,23 +21015,25 @@ impl SocketTable {
                 // Only accept FIN at the exact expected sequence position.
                 let mut fin_ack = None;
                 if is_retransmitted_fin {
-                    let window_after = tcp_state
-                        .control
-                        .rcv_wnd
-                        .saturating_sub(tcp_state.control.recv_buffer.len() as u32);
-
-                    // Re-ACK the FIN and restart 2MSL timer
-                    fin_ack = Some(self.build_tcb_ack_scaled(
-                        &mut tcp_state.control,
-                        dst_ip,
-                        src_ip,
-                        header.dst_port,
-                        header.src_port,
-                        window_after,
-                    ));
-
+                    let now_ms = self.time_wait_now();
                     // Restart 2MSL timer on retransmitted FIN
-                    tcp_state.control.time_wait_start = self.time_wait_now();
+                    tcp_state.control.time_wait_start = now_ms;
+                    if tcp_state.control.allow_oow_ack(now_ms) {
+                        let window_after = tcp_state
+                            .control
+                            .rcv_wnd
+                            .saturating_sub(tcp_state.control.recv_buffer.len() as u32);
+
+                        // Re-ACK the FIN (rate-limited per socket)
+                        fin_ack = Some(self.build_tcb_ack_scaled(
+                            &mut tcp_state.control,
+                            dst_ip,
+                            src_ip,
+                            header.dst_port,
+                            header.src_port,
+                            window_after,
+                        ));
+                    }
                 }
 
                 drop(guard);
@@ -20507,6 +21527,9 @@ impl SocketTable {
         };
         if child.control.tfo_accepted_early {
             if !in_window {
+                if !child.control.allow_oow_ack(now_ms) {
+                    return None;
+                }
                 let adv_wnd = Self::current_adv_window(&child.control);
                 let ack_seq = child.control.snd_nxt;
                 let rcv_nxt = child.control.rcv_nxt;
@@ -20537,6 +21560,9 @@ impl SocketTable {
                 return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
             }
             if !sequence_valid {
+                if !child.control.allow_oow_ack(now_ms) {
+                    return None;
+                }
                 let adv_wnd = Self::current_adv_window(&child.control);
                 let ack_seq = child.control.snd_nxt;
                 let rcv_nxt = child.control.rcv_nxt;
@@ -20891,8 +21917,11 @@ impl SocketTable {
         let in_window = seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd);
         // RFC 9293 §3.10.7.4: validate receive sequence BEFORE ACK so a delayed
         // segment from a prior connection on the same 4-tuple cannot close an
-        // already-accepted Fast Open child; reply with a duplicate ACK instead.
+        // already-accepted Fast Open child; reply with a rate-limited ACK instead.
         if !in_window {
+            if !child.control.allow_oow_ack(now_ms) {
+                return None;
+            }
             let adv_wnd = Self::current_adv_window(&child.control);
             let ack_seq = child.control.snd_nxt;
             let rcv_nxt = child.control.rcv_nxt;
@@ -20928,6 +21957,9 @@ impl SocketTable {
             header.seq_num == child.control.rcv_nxt
         };
         if !sequence_valid {
+            if !child.control.allow_oow_ack(now_ms) {
+                return None;
+            }
             // Keep an already-accepted TFO child alive on out-of-order data/FIN
             // arriving before the final handshake ACK: acknowledge `rcv_nxt` so
             // the peer retransmits the missing gap without resetting the socket.
@@ -21837,6 +22869,23 @@ impl SocketTable {
     /// held, the sweep is skipped and returns `false`.
     /// Returns `true` if timer sweep completed successfully, `false` if
     /// skipped due to lock contention (caller should defer work to safe context).
+    /// Acquire `sock.tcp` with a bounded try-lock spin so timer sweeps never
+    /// stall indefinitely on a single busy socket. Returns `None` if still
+    /// contended, letting the caller defer retry without blocking socket
+    /// creation or other connections.
+    #[inline]
+    fn try_lock_tcp_bounded(
+        sock: &SocketState,
+    ) -> Option<spin::MutexGuard<'_, Option<TcpSocketState>>> {
+        for _ in 0..64 {
+            if let Some(guard) = sock.tcp.try_lock() {
+                return Some(guard);
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
     pub fn run_tcp_timers(&self, current_time_ms: u64, sweep_time_wait: bool) -> bool {
         // Update cached time so RX path can stamp new TIME_WAIT transitions
         self.time_wait_clock
@@ -21856,522 +22905,621 @@ impl SocketTable {
         // (non-destructive; actual removal deferred to blocking path).
         let mut has_expired_syn = false;
 
-        // Avoid timer starvation under lock contention.
-        // Previously, try_read failure would skip the entire sweep, allowing
-        // TIME_WAIT and SYN queue entries to accumulate indefinitely under flood.
-        // Now we retry with spin hints to increase chance of success.
-        // Note: We avoid blocking read since this may be called from timer context.
-        // If still contended after retries, we skip but increment a counter for monitoring.
-        let sockets_guard = {
+        // Sweep only the TCP-only index (`tcp_sockets`) in bounded batches of
+        // `TCP_TIMER_BATCH_SIZE`, releasing `tcp_sockets.read()` between
+        // batches and NEVER acquiring `sockets.read()`. Idle UDP sockets are
+        // never visited and socket create/close is never stalled.
+        let max_id = {
             let mut guard_opt = None;
-            // Try non-blocking read up to 5 times with spin hint
             for _ in 0..5 {
-                if let Some(g) = self.sockets.try_read() {
+                if let Some(g) = self.tcp_sockets.try_read() {
                     guard_opt = Some(g);
                     break;
                 }
-                // Yield to allow writer to complete
                 core::hint::spin_loop();
             }
             match guard_opt {
-                Some(g) => g,
+                Some(g) => match g.keys().next_back().copied() {
+                    Some(id) => id,
+                    None => return true,
+                },
                 None => {
-                    // Still contended - skip this sweep but don't starve indefinitely
-                    // The next timer tick will retry. Under sustained flood, some sweeps
-                    // will succeed between write bursts.
-                    // Track skipped sweeps for monitoring/alerting
                     self.timer_sweeps_skipped.fetch_add(1, Ordering::Relaxed);
-                    // Return false to signal incomplete - caller should defer
                     return false;
                 }
             }
         };
 
-        for sock in sockets_guard.values() {
-            // Get socket metadata for FIN retransmission
-            let meta = sock.meta_snapshot();
-            let key_parts = match (
-                meta.local_ip.map(Ipv4Addr),
-                meta.local_port,
-                meta.remote_ip.map(Ipv4Addr),
-                meta.remote_port,
-            ) {
-                (Some(li), Some(lp), Some(ri), Some(rp)) => Some((li, lp, ri, rp)),
-                _ => None,
-            };
+        const MAX_INSPECT_PER_LOCK: usize = 128;
+        let mut cursor: Option<u64> = None;
+        loop {
+            let mut batch: [Option<SocketArc>; TCP_TIMER_BATCH_SIZE] =
+                [const { None }; TCP_TIMER_BATCH_SIZE];
+            let mut batch_len = 0usize;
+            let mut exhausted = true;
+            {
+                let mut guard_opt = None;
+                for _ in 0..5 {
+                    if let Some(g) = self.tcp_sockets.try_read() {
+                        guard_opt = Some(g);
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                let Some(tcp_table) = guard_opt else {
+                    self.timer_sweeps_skipped.fetch_add(1, Ordering::Relaxed);
+                    collection_complete = false;
+                    break;
+                };
+                let start = match cursor {
+                    Some(prev) => core::ops::Bound::Excluded(prev),
+                    None => core::ops::Bound::Unbounded,
+                };
+                let mut inspected = 0usize;
+                for (&id, weak) in tcp_table.range((start, core::ops::Bound::Included(max_id))) {
+                    cursor = Some(id);
+                    inspected += 1;
+                    if let Some(sock) = weak.upgrade() {
+                        batch[batch_len] = Some(sock);
+                        batch_len += 1;
+                        if batch_len == TCP_TIMER_BATCH_SIZE {
+                            exhausted = id >= max_id;
+                            break;
+                        }
+                    }
+                    if inspected >= MAX_INSPECT_PER_LOCK {
+                        exhausted = id >= max_id;
+                        break;
+                    }
+                }
+            }
 
-            // Use try_lock to avoid blocking on per-socket lock
-            let mut tcp_guard = match sock.tcp.try_lock() {
-                Some(guard) => guard,
-                None => continue, // Skip this socket, try next
-            };
+            for slot in batch.iter_mut().take(batch_len) {
+                let Some(sock) = slot.take() else {
+                    continue;
+                };
+                #[cfg(test)]
+                self.timer_sockets_visited.fetch_add(1, Ordering::Relaxed);
 
-            let mut should_cleanup = false;
-            let mut need_init_timestamp = false;
-            let mut need_init_fin_time = false;
-            let mut need_fin_retransmit = false;
-
-            if let Some(tcp_state) = tcp_guard.as_mut() {
-                // Skip any TCB already owned by an in-flight exclusive cleanup
-                // (e.g. RX RST or abort) or already closed so the timer sweep
-                // can never overwrite its terminal errno or enqueue duplicate cleanup.
-                if tcp_state.cleanup_in_progress || tcp_state.control.state == TcpState::Closed {
+                let has_tcb = sock.active_tcp_conn_gen.load(Ordering::Acquire) != 0;
+                let has_listen = sock.has_listen_state();
+                if !has_tcb && !has_listen {
                     continue;
                 }
-                // TIME_WAIT handling
-                // TIME_WAIT expiry check only runs on slow timer (1s cadence)
-                // to reduce iteration overhead. Timestamp init always runs.
-                if tcp_state.control.state == TcpState::TimeWait {
-                    let start = tcp_state.control.time_wait_start;
-                    if start == 0 {
-                        need_init_timestamp = true;
-                    } else if sweep_time_wait
-                        && current_time_ms.saturating_sub(start) >= TCP_TIME_WAIT_MS
-                    {
-                        should_cleanup = true;
-                    }
-                }
 
-                // active-open deadline — see the identical arm in
-                // `run_tcp_timers_blocking` for the full rationale. Both sweeps must
-                // carry it: whichever one runs must be able to reap an active open
-                // whose SYN was parked-and-dropped, simply lost, or moved into
-                // SYN-RECEIVED by a bare simultaneous-open SYN. Passive listener
-                // children are owned exclusively by the listener SYN-queue timer.
-                if tcp_state.control.active_open_needs_timeout() {
-                    let started = if let Some(ref detached) = tcp_state.detached_tfo_syn {
-                        // Early-accepted TFO children keep their immutable initial SYN
-                        // timestamp so early application writes cannot extend the deadline.
-                        detached.syn_sent_at
-                    } else {
-                        tcp_state.control.last_activity
+                if has_tcb {
+                    // Get socket metadata for FIN retransmission
+                    let meta = sock.meta_snapshot();
+                    let key_parts = match (
+                        meta.local_ip.map(Ipv4Addr),
+                        meta.local_port,
+                        meta.remote_ip.map(Ipv4Addr),
+                        meta.remote_port,
+                    ) {
+                        (Some(li), Some(lp), Some(ri), Some(rp)) => Some((li, lp, ri, rp)),
+                        _ => None,
                     };
-                    if started == 0 {
-                        tcp_state.control.last_activity = current_time_ms;
-                    } else if current_time_ms.saturating_sub(started) >= TCP_SYN_TIMEOUT_MS {
-                        should_cleanup = true;
-                    } else if tcp_state.control.state == TcpState::SynSent
-                        && tcp_state.control.tfo_option_sent
-                        && !tcp_state.control.tfo_syn_fallback_sent
-                        && !tcp_state.control.tfo_syn_fallback_in_flight
-                        && current_time_ms.saturating_sub(started) >= 1_000
-                    {
-                        // Defer to process-context blocking timer to emit the plain-SYN
-                        // fallback on the original 4-tuple/ISN (RFC 7413 §4.2.2).
-                        needs_cleanup = true;
-                    }
-                }
 
-                // FIN_WAIT_2 idle timeout handling
-                //
-                // Without this timeout, connections can remain in FIN_WAIT_2 indefinitely
-                // if the peer never sends their FIN. This creates a resource exhaustion
-                // vulnerability: an attacker can establish many connections, send FIN,
-                // and never complete the close sequence.
-                //
-                // Linux uses tcp_fin_timeout sysctl (default 60 seconds). We implement
-                // the same approach: if no FIN is received within the timeout, clean up
-                // the connection to reclaim resources.
-                if tcp_state.control.state == TcpState::FinWait2 && sweep_time_wait {
-                    let start = tcp_state.control.fin_wait2_start;
-                    if start != 0
-                        && current_time_ms.saturating_sub(start) >= TCP_FIN_WAIT_2_TIMEOUT_MS
-                    {
-                        // Timeout expired - peer never sent FIN, cleanup connection
-                        should_cleanup = true;
-                    }
-                }
+                    // Use try_lock to avoid blocking on per-socket lock
+                    if let Some(mut tcp_guard) = sock.tcp.try_lock() {
+                        let mut should_cleanup = false;
+                        let mut need_init_timestamp = false;
+                        let mut need_init_fin_time = false;
+                        let mut need_fin_retransmit = false;
 
-                // FIN retransmission handling for FIN_WAIT_1 / CLOSING / LAST_ACK
-                if matches!(
-                    tcp_state.control.state,
-                    TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
-                ) && tcp_state.control.fin_sent
-                    && !tcp_state.control.fin_retransmit_in_flight
-                {
-                    let fin_start = tcp_state.control.fin_retry_start();
-                    if fin_start == 0 {
-                        need_init_fin_time = true;
-                    } else {
-                        let fin_timeout =
-                            core::cmp::max(tcp_state.control.rto_ms, TCP_FIN_TIMEOUT_MS);
-                        if current_time_ms.saturating_sub(fin_start) >= fin_timeout {
-                            if tcp_state.control.fin_attempts() >= TCP_MAX_FIN_RETRIES {
-                                // Max retries exceeded - cleanup connection
-                                should_cleanup = true;
-                            } else {
-                                // Need to retransmit FIN
-                                need_fin_retransmit = true;
-                            }
-                        }
-                    }
-                }
+                        if let Some(tcp_state) = tcp_guard.as_mut() {
+                            // Skip any TCB already owned by an in-flight exclusive cleanup
+                            // (e.g. RX RST or abort) or already closed so the timer sweep
+                            // can never overwrite its terminal errno or enqueue duplicate cleanup.
+                            if !tcp_state.cleanup_in_progress
+                                && tcp_state.control.state != TcpState::Closed
+                            {
+                                // TIME_WAIT handling
+                                // TIME_WAIT expiry check only runs on slow timer (1s cadence)
+                                // to reduce iteration overhead. Timestamp init always runs.
+                                if tcp_state.control.state == TcpState::TimeWait {
+                                    let start = tcp_state.control.time_wait_start;
+                                    if start == 0 {
+                                        need_init_timestamp = true;
+                                    } else if sweep_time_wait
+                                        && current_time_ms.saturating_sub(start) >= TCP_TIME_WAIT_MS
+                                    {
+                                        should_cleanup = true;
+                                    }
+                                }
 
-                // Data retransmission: check send_buffer for segments past RTO
-                // This handles reliable delivery for established connections
-                if tcp_state.control.retries >= TCP_MAX_RETRIES
-                    || tcp_state.control.zwp_unanswered_probes >= TCP_MAX_RETRIES
-                {
-                    should_cleanup = true;
-                }
-                if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts {
-                    if !should_cleanup
-                        && !tcp_state.control.send_buffer.is_empty()
-                        && matches!(
-                            tcp_state.control.state,
-                            TcpState::Established
-                                | TcpState::CloseWait
-                                | TcpState::FinWait1
-                                | TcpState::FinWait2
-                                | TcpState::Closing
-                                | TcpState::LastAck
-                        )
-                    {
-                        let rto = tcp_state.control.rto_ms;
-                        let ack = tcp_state.control.rcv_nxt;
-                        // Use scaled window advertisement
-                        let advertised_wnd = Self::current_adv_window(&tcp_state.control);
+                                // active-open deadline — see the identical arm in
+                                // `run_tcp_timers_blocking` for the full rationale. Both sweeps must
+                                // carry it: whichever one runs must be able to reap an active open
+                                // whose SYN was parked-and-dropped, simply lost, or moved into
+                                // SYN-RECEIVED by a bare simultaneous-open SYN. Passive listener
+                                // children are owned exclusively by the listener SYN-queue timer.
+                                if tcp_state.control.active_open_needs_timeout() {
+                                    let started =
+                                        if let Some(ref detached) = tcp_state.detached_tfo_syn {
+                                            // Early-accepted TFO children keep their immutable initial SYN
+                                            // timestamp so early application writes cannot extend the deadline.
+                                            detached.syn_sent_at
+                                        } else {
+                                            tcp_state.control.last_activity
+                                        };
+                                    if started == 0 {
+                                        tcp_state.control.last_activity = current_time_ms;
+                                    } else if current_time_ms.saturating_sub(started)
+                                        >= TCP_SYN_TIMEOUT_MS
+                                    {
+                                        should_cleanup = true;
+                                    } else if tcp_state.control.state == TcpState::SynSent
+                                        && tcp_state.control.tfo_option_sent
+                                        && !tcp_state.control.tfo_syn_fallback_sent
+                                        && !tcp_state.control.tfo_syn_fallback_in_flight
+                                        && current_time_ms.saturating_sub(started) >= 1_000
+                                    {
+                                        // Defer to process-context blocking timer to emit the plain-SYN
+                                        // fallback on the original 4-tuple/ISN (RFC 7413 §4.2.2).
+                                        needs_cleanup = true;
+                                    }
+                                }
 
-                        // RFC 5681 §3.1: On RTO, check if FIRST unacked segment has timed out
-                        // If so, enter loss recovery FIRST (cwnd = 1*SMSS), then retransmit
-                        // only the first segment. Do NOT retransmit entire send buffer.
-                        //
-                        // Use two-phase approach to avoid borrow conflict:
-                        // 1. Check timeout with immutable borrow
-                        // 2. Enter loss recovery
-                        // 3. Build retransmit segment with mutable borrow
-                        let zero_window = tcp_state.control.snd_wnd == 0;
-                        if !zero_window
-                            && tcp_state.control.rack_loss_timer_ms > 0
-                            && current_time_ms >= tcp_state.control.rack_loss_timer_ms
-                        {
-                            let _ = tcp_state.control.rack_detect_loss(current_time_ms);
-                        }
-                        let pending_idx = if zero_window {
-                            None
-                        } else {
-                            tcp_state
-                                .control
-                                .send_buffer
-                                .find_retransmit_pending_due(current_time_ms)
-                        };
-                        let rack_idx = if zero_window || pending_idx.is_some() {
-                            None
-                        } else {
-                            tcp_state.control.rack_find_lost_segment().filter(|idx| {
-                                tcp_state.control.send_buffer.get(*idx).is_some_and(|seg| {
-                                    !seg.retransmit_in_flight && seg.retry_due(current_time_ms)
-                                })
-                            })
-                        };
-                        let rto_idx = tcp_state
-                            .control
-                            .send_buffer
-                            .front()
-                            .filter(|seg| {
-                                !seg.retransmit_in_flight
-                                    && seg.retry_due(current_time_ms)
-                                    && (!zero_window || !seg.data.is_empty())
-                                    && current_time_ms.saturating_sub(seg.sent_at()) >= rto
-                            })
-                            .map(|_| 0);
-                        let tlp_idx = if zero_window
-                            || pending_idx.is_some()
-                            || rack_idx.is_some()
-                            || rto_idx.is_some()
-                        {
-                            None
-                        } else {
-                            tcp_state.control.peek_tlp_due(current_time_ms)
-                        };
-                        let retransmit_idx = pending_idx.or(rack_idx).or(rto_idx).or(tlp_idx);
+                                // FIN_WAIT_2 idle timeout handling
+                                //
+                                // Without this timeout, connections can remain in FIN_WAIT_2 indefinitely
+                                // if the peer never sends their FIN. This creates a resource exhaustion
+                                // vulnerability: an attacker can establish many connections, send FIN,
+                                // and never complete the close sequence.
+                                //
+                                // Linux uses tcp_fin_timeout sysctl (default 60 seconds). We implement
+                                // the same approach: if no FIN is received within the timeout, clean up
+                                // the connection to reclaim resources.
+                                if tcp_state.control.state == TcpState::FinWait2 && sweep_time_wait
+                                {
+                                    let start = tcp_state.control.fin_wait2_start;
+                                    if start != 0
+                                        && current_time_ms.saturating_sub(start)
+                                            >= TCP_FIN_WAIT_2_TIMEOUT_MS
+                                    {
+                                        // Timeout expired - peer never sent FIN, cleanup connection
+                                        should_cleanup = true;
+                                    }
+                                }
 
-                        if let Some(retransmit_idx) = retransmit_idx {
-                            let is_rack = rack_idx == Some(retransmit_idx);
-                            let is_tlp = tlp_idx == Some(retransmit_idx);
-                            let is_pending =
-                                pending_idx == Some(retransmit_idx) || is_rack || is_tlp;
-                            // Reserve the deferred-work slot and build the packet before
-                            // advancing RTO/retry state. OOM leaves the segment eligible
-                            // for the blocking retry instead of recording a send that
-                            // never occurred.
-                            let ts_opt =
-                                tcp_state
-                                    .control
-                                    .ts_enabled
-                                    .then(|| TcpOptionKind::Timestamps {
-                                        ts_val: tcp_state.control.current_ts_val(current_time_ms),
-                                        ts_ecr: tcp_state.control.ts_recent,
-                                    });
-                            let tcp_hdr_len = TCP_HEADER_MIN_LEN
-                                + if tcp_state.control.ts_enabled {
-                                    crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
-                                } else {
-                                    0
-                                };
-                            let mut max_seg_len = tcp_state.control.effective_wire_data_mss();
-                            if !zero_window {
-                                if let Some(mtu_cap) = crate::stack::ipv4_tcp_payload_cap(
-                                    sock.net_ns_id.0,
-                                    remote_ip,
-                                    tcp_hdr_len,
-                                ) {
-                                    max_seg_len = max_seg_len.min(mtu_cap);
+                                // FIN retransmission handling for FIN_WAIT_1 / CLOSING / LAST_ACK
+                                if matches!(
+                                    tcp_state.control.state,
+                                    TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
+                                ) && tcp_state.control.fin_sent
+                                    && !tcp_state.control.fin_retransmit_in_flight
+                                {
+                                    let fin_start = tcp_state.control.fin_retry_start();
+                                    if fin_start == 0 {
+                                        need_init_fin_time = true;
+                                    } else {
+                                        let fin_timeout = core::cmp::max(
+                                            tcp_state.control.rto_ms,
+                                            TCP_FIN_TIMEOUT_MS,
+                                        );
+                                        if current_time_ms.saturating_sub(fin_start) >= fin_timeout
+                                        {
+                                            if tcp_state.control.fin_attempts()
+                                                >= TCP_MAX_FIN_RETRIES
+                                            {
+                                                // Max retries exceeded - cleanup connection
+                                                should_cleanup = true;
+                                            } else {
+                                                // Need to retransmit FIN
+                                                need_fin_retransmit = true;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Data retransmission: check send_buffer for segments past RTO
+                                // This handles reliable delivery for established connections
+                                if tcp_state.control.retries >= TCP_MAX_RETRIES
+                                    || tcp_state.control.zwp_unanswered_probes >= TCP_MAX_RETRIES
+                                {
+                                    should_cleanup = true;
+                                }
+                                if let Some((local_ip, local_port, remote_ip, remote_port)) =
+                                    key_parts
+                                {
+                                    if !should_cleanup
+                                        && !tcp_state.control.send_buffer.is_empty()
+                                        && matches!(
+                                            tcp_state.control.state,
+                                            TcpState::Established
+                                                | TcpState::CloseWait
+                                                | TcpState::FinWait1
+                                                | TcpState::FinWait2
+                                                | TcpState::Closing
+                                                | TcpState::LastAck
+                                        )
+                                    {
+                                        let rto = tcp_state.control.rto_ms;
+                                        let ack = tcp_state.control.rcv_nxt;
+                                        // Use scaled window advertisement
+                                        let advertised_wnd =
+                                            Self::current_adv_window(&tcp_state.control);
+
+                                        // RFC 5681 §3.1: On RTO, check if FIRST unacked segment has timed out
+                                        // If so, enter loss recovery FIRST (cwnd = 1*SMSS), then retransmit
+                                        // only the first segment. Do NOT retransmit entire send buffer.
+                                        //
+                                        // Use two-phase approach to avoid borrow conflict:
+                                        // 1. Check timeout with immutable borrow
+                                        // 2. Enter loss recovery
+                                        // 3. Build retransmit segment with mutable borrow
+                                        let zero_window = tcp_state.control.snd_wnd == 0;
+                                        if !zero_window
+                                            && tcp_state.control.rack_loss_timer_ms > 0
+                                            && current_time_ms
+                                                >= tcp_state.control.rack_loss_timer_ms
+                                        {
+                                            let _ =
+                                                tcp_state.control.rack_detect_loss(current_time_ms);
+                                        }
+                                        let pending_idx = if zero_window {
+                                            None
+                                        } else {
+                                            tcp_state
+                                                .control
+                                                .send_buffer
+                                                .find_retransmit_pending_due(current_time_ms)
+                                        };
+                                        let rack_idx = if zero_window || pending_idx.is_some() {
+                                            None
+                                        } else {
+                                            tcp_state.control.rack_find_lost_segment().filter(
+                                                |idx| {
+                                                    tcp_state
+                                                        .control
+                                                        .send_buffer
+                                                        .get(*idx)
+                                                        .is_some_and(|seg| {
+                                                            !seg.retransmit_in_flight
+                                                                && seg.retry_due(current_time_ms)
+                                                        })
+                                                },
+                                            )
+                                        };
+                                        let rto_idx = tcp_state
+                                            .control
+                                            .send_buffer
+                                            .front()
+                                            .filter(|seg| {
+                                                !seg.retransmit_in_flight
+                                                    && seg.retry_due(current_time_ms)
+                                                    && (!zero_window || !seg.data.is_empty())
+                                                    && current_time_ms.saturating_sub(seg.sent_at())
+                                                        >= rto
+                                            })
+                                            .map(|_| 0);
+                                        let tlp_idx = if zero_window
+                                            || pending_idx.is_some()
+                                            || rack_idx.is_some()
+                                            || rto_idx.is_some()
+                                        {
+                                            None
+                                        } else {
+                                            tcp_state.control.peek_tlp_due(current_time_ms)
+                                        };
+                                        let retransmit_idx =
+                                            pending_idx.or(rack_idx).or(rto_idx).or(tlp_idx);
+
+                                        if let Some(retransmit_idx) = retransmit_idx {
+                                            let is_rack = rack_idx == Some(retransmit_idx);
+                                            let is_tlp = tlp_idx == Some(retransmit_idx);
+                                            let is_pending = pending_idx == Some(retransmit_idx)
+                                                || is_rack
+                                                || is_tlp;
+                                            // Reserve the deferred-work slot and build the packet before
+                                            // advancing RTO/retry state. OOM leaves the segment eligible
+                                            // for the blocking retry instead of recording a send that
+                                            // never occurred.
+                                            let ts_opt = tcp_state.control.ts_enabled.then(|| {
+                                                TcpOptionKind::Timestamps {
+                                                    ts_val: tcp_state
+                                                        .control
+                                                        .current_ts_val(current_time_ms),
+                                                    ts_ecr: tcp_state.control.ts_recent,
+                                                }
+                                            });
+                                            let tcp_hdr_len = TCP_HEADER_MIN_LEN
+                                                + if tcp_state.control.ts_enabled {
+                                                    crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+                                                } else {
+                                                    0
+                                                };
+                                            let mut max_seg_len =
+                                                tcp_state.control.effective_wire_data_mss();
+                                            if !zero_window {
+                                                if let Some(mtu_cap) =
+                                                    crate::stack::ipv4_tcp_payload_cap(
+                                                        sock.net_ns_id.0,
+                                                        remote_ip,
+                                                        tcp_hdr_len,
+                                                    )
+                                                {
+                                                    max_seg_len = max_seg_len.min(mtu_cap);
+                                                }
+                                            }
+                                            let prepared = if data_retransmit
+                                                .ensure_capacity_for(1)
+                                                .is_err()
+                                            {
+                                                None
+                                            } else {
+                                                tcp_state
+                                                    .control
+                                                    .send_buffer
+                                                    .get_mut(retransmit_idx)
+                                                    .and_then(|segment| {
+                                                        let payload_slice: &[u8] = if zero_window {
+                                                            &segment.data.as_slice()[..1]
+                                                        } else {
+                                                            let lim =
+                                                                segment.data.len().min(max_seg_len);
+                                                            &segment.data.as_slice()[..lim]
+                                                        };
+                                                        let flags = TCP_FLAG_ACK
+                                                            | if !zero_window
+                                                                && !payload_slice.is_empty()
+                                                            {
+                                                                TCP_FLAG_PSH
+                                                            } else {
+                                                                0
+                                                            };
+                                                        match ts_opt {
+                                                            Some(ts) => {
+                                                                let opts = [
+                                                                    TcpOptionKind::Nop,
+                                                                    TcpOptionKind::Nop,
+                                                                    ts,
+                                                                ];
+                                                                try_build_tcp_segment_with_options(
+                                                                    local_ip,
+                                                                    remote_ip,
+                                                                    local_port,
+                                                                    remote_port,
+                                                                    segment.seq,
+                                                                    ack,
+                                                                    flags,
+                                                                    advertised_wnd,
+                                                                    &opts,
+                                                                    payload_slice,
+                                                                )
+                                                                .ok()
+                                                            }
+                                                            None => try_build_tcp_segment_admitted(
+                                                                local_ip,
+                                                                remote_ip,
+                                                                local_port,
+                                                                remote_port,
+                                                                segment.seq,
+                                                                ack,
+                                                                flags,
+                                                                advertised_wnd,
+                                                                payload_slice,
+                                                            )
+                                                            .ok(),
+                                                        }
+                                                    })
+                                            };
+                                            if prepared.is_some() {
+                                                tcp_state.control.record_ack_sent();
+                                                if is_rack {
+                                                    tcp_state
+                                                        .control
+                                                        .enter_rack_loss_recovery(current_time_ms);
+                                                    tcp_state.control.note_rack_retransmit();
+                                                } else if is_tlp {
+                                                    tcp_state.control.commit_tlp_probe();
+                                                }
+                                            }
+
+                                            if let Some(seg_bytes) = prepared {
+                                                let segment_seq = tcp_state
+                                                    .control
+                                                    .send_buffer
+                                                    .get(retransmit_idx)
+                                                    .expect(
+                                                        "RF180-41 prepared timer segment vanished",
+                                                    )
+                                                    .seq;
+                                                Self::publish_timer_work(
+                                                    &mut data_retransmit,
+                                                    DataRetransmitWork {
+                                                        sock: sock.clone(),
+                                                        dst_ip: remote_ip,
+                                                        packet: seg_bytes,
+                                                        net_ns_id: sock.net_ns_id.0,
+                                                        seq: segment_seq,
+                                                        ack_generation: tcp_state
+                                                            .control
+                                                            .peer_ack_generation,
+                                                        is_zero_window_probe: zero_window,
+                                                    },
+                                                );
+                                                if !zero_window {
+                                                    tcp_state
+                                                        .control
+                                                        .send_buffer
+                                                        .set_retransmit_pending(
+                                                            retransmit_idx,
+                                                            true,
+                                                        );
+                                                }
+                                                if let Some(segment) = tcp_state
+                                                    .control
+                                                    .send_buffer
+                                                    .get_mut(retransmit_idx)
+                                                {
+                                                    if !zero_window {
+                                                        segment.retransmit_requires_rto |=
+                                                            !is_pending;
+                                                    }
+                                                    segment.retransmit_in_flight = true;
+                                                }
+                                            } else {
+                                                collection_complete = false;
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            let prepared = if data_retransmit.ensure_capacity_for(1).is_err() {
-                                None
-                            } else {
-                                tcp_state
-                                    .control
-                                    .send_buffer
-                                    .get_mut(retransmit_idx)
-                                    .and_then(|segment| {
-                                        let payload_slice: &[u8] = if zero_window {
-                                            &segment.data.as_slice()[..1]
-                                        } else {
-                                            let lim = segment.data.len().min(max_seg_len);
-                                            &segment.data.as_slice()[..lim]
-                                        };
-                                        let flags = TCP_FLAG_ACK
-                                            | if !zero_window && !payload_slice.is_empty() {
-                                                TCP_FLAG_PSH
-                                            } else {
-                                                0
-                                            };
-                                        match ts_opt {
-                                            Some(ts) => {
-                                                let opts =
-                                                    [TcpOptionKind::Nop, TcpOptionKind::Nop, ts];
-                                                try_build_tcp_segment_with_options(
+                        }
+                        drop(tcp_guard);
+
+                        // Initialize TIME_WAIT timestamp if needed
+                        if need_init_timestamp {
+                            if let Some(mut guard) = sock.tcp.try_lock() {
+                                if let Some(tcp_state) = guard.as_mut() {
+                                    if tcp_state.control.state == TcpState::TimeWait
+                                        && tcp_state.control.time_wait_start == 0
+                                    {
+                                        tcp_state.control.time_wait_start = current_time_ms;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Initialize FIN timestamp if needed
+                        if need_init_fin_time {
+                            if let Some(mut guard) = sock.tcp.try_lock() {
+                                if let Some(tcp_state) = guard.as_mut() {
+                                    if matches!(
+                                        tcp_state.control.state,
+                                        TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
+                                    ) && tcp_state.control.fin_sent
+                                        && tcp_state.control.fin_sent_time == 0
+                                    {
+                                        tcp_state.control.fin_sent_time = current_time_ms;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Build FIN retransmission segment
+                        if need_fin_retransmit {
+                            if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts
+                            {
+                                if let Some(mut guard) = sock.tcp.try_lock() {
+                                    if let Some(tcp_state) = guard.as_mut() {
+                                        if matches!(
+                                            tcp_state.control.state,
+                                            TcpState::FinWait1
+                                                | TcpState::Closing
+                                                | TcpState::LastAck
+                                        ) && tcp_state.control.fin_sent
+                                            && !tcp_state.control.fin_retransmit_in_flight
+                                            && tcp_state.control.fin_attempts()
+                                                < TCP_MAX_FIN_RETRIES
+                                            && current_time_ms
+                                                .saturating_sub(tcp_state.control.fin_retry_start())
+                                                >= tcp_state.control.rto_ms.max(TCP_FIN_TIMEOUT_MS)
+                                        {
+                                            let window_after =
+                                                tcp_state.control.rcv_wnd.saturating_sub(
+                                                    tcp_state.control.recv_buffer.len() as u32,
+                                                );
+                                            // FIN sequence is snd_nxt - 1 (since FIN consumed one seq number)
+                                            let seq = tcp_state.control.snd_nxt.wrapping_sub(1);
+                                            let ack = tcp_state.control.rcv_nxt;
+
+                                            if fin_retransmit.ensure_capacity_for(1).is_ok() {
+                                                let adv_wnd = Self::encode_adv_window(
+                                                    &tcp_state.control,
+                                                    window_after,
+                                                );
+                                                let seg = Self::try_build_tcb_segment(
+                                                    &mut tcp_state.control,
                                                     local_ip,
                                                     remote_ip,
                                                     local_port,
                                                     remote_port,
-                                                    segment.seq,
+                                                    seq,
                                                     ack,
-                                                    flags,
-                                                    advertised_wnd,
-                                                    &opts,
-                                                    payload_slice,
-                                                )
-                                                .ok()
+                                                    TCP_FLAG_FIN | TCP_FLAG_ACK,
+                                                    adv_wnd,
+                                                    &[],
+                                                    current_time_ms,
+                                                );
+                                                if let Ok(seg) = seg {
+                                                    Self::publish_timer_work(
+                                                        &mut fin_retransmit,
+                                                        FinRetransmitWork {
+                                                            sock: sock.clone(),
+                                                            dst_ip: remote_ip,
+                                                            packet: seg,
+                                                            net_ns_id: sock.net_ns_id.0,
+                                                        },
+                                                    );
+                                                    tcp_state.control.fin_retransmit_in_flight =
+                                                        true;
+                                                } else {
+                                                    tcp_state
+                                                        .control
+                                                        .record_fin_failure(current_time_ms);
+                                                }
+                                            } else {
+                                                tcp_state
+                                                    .control
+                                                    .record_fin_failure(current_time_ms);
                                             }
-                                            None => try_build_tcp_segment_admitted(
-                                                local_ip,
-                                                remote_ip,
-                                                local_port,
-                                                remote_port,
-                                                segment.seq,
-                                                ack,
-                                                flags,
-                                                advertised_wnd,
-                                                payload_slice,
-                                            )
-                                            .ok(),
                                         }
-                                    })
-                            };
-                            if prepared.is_some() {
-                                tcp_state.control.record_ack_sent();
-                                if is_rack {
-                                    tcp_state.control.enter_rack_loss_recovery(current_time_ms);
-                                    tcp_state.control.note_rack_retransmit();
-                                } else if is_tlp {
-                                    tcp_state.control.commit_tlp_probe();
-                                }
-                            }
-
-                            if let Some(seg_bytes) = prepared {
-                                let segment_seq = tcp_state
-                                    .control
-                                    .send_buffer
-                                    .get(retransmit_idx)
-                                    .expect("RF180-41 prepared timer segment vanished")
-                                    .seq;
-                                Self::publish_timer_work(
-                                    &mut data_retransmit,
-                                    DataRetransmitWork {
-                                        sock: sock.clone(),
-                                        dst_ip: remote_ip,
-                                        packet: seg_bytes,
-                                        net_ns_id: sock.net_ns_id.0,
-                                        seq: segment_seq,
-                                        ack_generation: tcp_state.control.peer_ack_generation,
-                                        is_zero_window_probe: zero_window,
-                                    },
-                                );
-                                if !zero_window {
-                                    tcp_state
-                                        .control
-                                        .send_buffer
-                                        .set_retransmit_pending(retransmit_idx, true);
-                                }
-                                if let Some(segment) =
-                                    tcp_state.control.send_buffer.get_mut(retransmit_idx)
-                                {
-                                    if !zero_window {
-                                        segment.retransmit_requires_rto |= !is_pending;
                                     }
-                                    segment.retransmit_in_flight = true;
-                                }
-                            } else {
-                                collection_complete = false;
-                            }
-                        }
-                    }
-                }
-            }
-            drop(tcp_guard);
-
-            // Initialize TIME_WAIT timestamp if needed
-            if need_init_timestamp {
-                if let Some(mut guard) = sock.tcp.try_lock() {
-                    if let Some(tcp_state) = guard.as_mut() {
-                        if tcp_state.control.state == TcpState::TimeWait
-                            && tcp_state.control.time_wait_start == 0
-                        {
-                            tcp_state.control.time_wait_start = current_time_ms;
-                        }
-                    }
-                }
-            }
-
-            // Initialize FIN timestamp if needed
-            if need_init_fin_time {
-                if let Some(mut guard) = sock.tcp.try_lock() {
-                    if let Some(tcp_state) = guard.as_mut() {
-                        if matches!(
-                            tcp_state.control.state,
-                            TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
-                        ) && tcp_state.control.fin_sent
-                            && tcp_state.control.fin_sent_time == 0
-                        {
-                            tcp_state.control.fin_sent_time = current_time_ms;
-                        }
-                    }
-                }
-            }
-
-            // Build FIN retransmission segment
-            if need_fin_retransmit {
-                if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts {
-                    if let Some(mut guard) = sock.tcp.try_lock() {
-                        if let Some(tcp_state) = guard.as_mut() {
-                            if matches!(
-                                tcp_state.control.state,
-                                TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
-                            ) && tcp_state.control.fin_sent
-                                && !tcp_state.control.fin_retransmit_in_flight
-                                && tcp_state.control.fin_attempts() < TCP_MAX_FIN_RETRIES
-                                && current_time_ms
-                                    .saturating_sub(tcp_state.control.fin_retry_start())
-                                    >= tcp_state.control.rto_ms.max(TCP_FIN_TIMEOUT_MS)
-                            {
-                                let window_after = tcp_state
-                                    .control
-                                    .rcv_wnd
-                                    .saturating_sub(tcp_state.control.recv_buffer.len() as u32);
-                                // FIN sequence is snd_nxt - 1 (since FIN consumed one seq number)
-                                let seq = tcp_state.control.snd_nxt.wrapping_sub(1);
-                                let ack = tcp_state.control.rcv_nxt;
-
-                                if fin_retransmit.ensure_capacity_for(1).is_ok() {
-                                    let adv_wnd =
-                                        Self::encode_adv_window(&tcp_state.control, window_after);
-                                    let seg = Self::try_build_tcb_segment(
-                                        &mut tcp_state.control,
-                                        local_ip,
-                                        remote_ip,
-                                        local_port,
-                                        remote_port,
-                                        seq,
-                                        ack,
-                                        TCP_FLAG_FIN | TCP_FLAG_ACK,
-                                        adv_wnd,
-                                        &[],
-                                        current_time_ms,
-                                    );
-                                    if let Ok(seg) = seg {
-                                        Self::publish_timer_work(
-                                            &mut fin_retransmit,
-                                            FinRetransmitWork {
-                                                sock: sock.clone(),
-                                                dst_ip: remote_ip,
-                                                packet: seg,
-                                                net_ns_id: sock.net_ns_id.0,
-                                            },
-                                        );
-                                        tcp_state.control.fin_retransmit_in_flight = true;
-                                    } else {
-                                        tcp_state.control.record_fin_failure(current_time_ms);
-                                    }
-                                } else {
-                                    tcp_state.control.record_fin_failure(current_time_ms);
                                 }
                             }
                         }
+
+                        // Handle cleanup
+                        //
+                        // Cleanup must handle both graceful shutdown states
+                        // (TimeWait, FinWait1, Closing, LastAck) AND connections closed
+                        // due to retransmission timeout (already in Closed state with
+                        // mark_timeout_close flag set).
+                        if should_cleanup {
+                            // Detection only. The blocking pass revalidates the live state,
+                            // reserves cleanup storage, then performs the terminal transition.
+                            needs_cleanup = true;
+                        }
+                    } else {
+                        collection_complete = false;
                     }
                 }
-            }
 
-            // Handle cleanup
-            //
-            // Cleanup must handle both graceful shutdown states
-            // (TimeWait, FinWait1, Closing, LastAck) AND connections closed
-            // due to retransmission timeout (already in Closed state with
-            // mark_timeout_close flag set).
-            if should_cleanup {
-                // Detection only. The blocking pass revalidates the live state,
-                // reserves cleanup storage, then performs the terminal transition.
-                needs_cleanup = true;
-            }
-
-            // Sweep half-open SYN queue for listening sockets
-            //
-            // Half-open connections (SYN received, SYN-ACK sent) that exceed
-            // TCP_SYN_TIMEOUT_MS are cleaned up to prevent SYN flood resource
-            // exhaustion. This ensures listeners can accept new connections
-            // even under attack.
-            //
-            // SYN queue cleanup only runs on slow timer (1s cadence)
-            // to reduce iteration overhead for listening sockets.
-            //
-            // In IRQ context, do NOT call take_syn() or perform
-            // any destructive SYN queue operations. Only detect whether any
-            // expired entries exist. All removal + cleanup is deferred to
-            // run_tcp_timers_blocking() in process context. Without this,
-            // take_syn() removes entries that are then dropped on the floor
-            // when we return false, leaking half-open counter slots.
-            if sweep_time_wait {
-                if let Some(listen_guard) = sock.listen.try_lock() {
-                    if let Some(listen_state) = listen_guard.as_ref() {
-                        for (_key, pending) in listen_state.syn_queue.iter() {
-                            if current_time_ms.saturating_sub(pending.syn_sent_at)
-                                >= TCP_SYN_TIMEOUT_MS
-                            {
-                                // At least one expired SYN entry exists —
-                                // mark for deferred blocking cleanup.
+                // Sweep half-open SYN queue for listening sockets
+                //
+                // Half-open connections (SYN received, SYN-ACK sent) that exceed
+                // TCP_SYN_TIMEOUT_MS are cleaned up to prevent SYN flood resource
+                // exhaustion. This ensures listeners can accept new connections
+                // even under attack.
+                //
+                // SYN queue cleanup only runs on slow timer (1s cadence)
+                // to reduce iteration overhead for listening sockets.
+                //
+                // In IRQ context, do NOT call take_syn() or perform
+                // any destructive SYN queue operations. Only detect whether any
+                // expired entries exist. All removal + cleanup is deferred to
+                // run_tcp_timers_blocking() in process context. Without this,
+                // take_syn() removes entries that are then dropped on the floor
+                // when we return false, leaking half-open counter slots.
+                if sweep_time_wait && has_listen {
+                    if let Some(listen_guard) = sock.listen.try_lock() {
+                        if let Some(listen_state) = listen_guard.as_ref() {
+                            if listen_state.has_expired_syn(current_time_ms) {
                                 has_expired_syn = true;
-                                break;
                             }
                         }
-                        if !has_expired_syn {
-                            for (_key, pending) in listen_state.syn_queue_v6.iter() {
-                                if current_time_ms.saturating_sub(pending.syn_sent_at)
-                                    >= TCP_SYN_TIMEOUT_MS
-                                {
-                                    has_expired_syn = true;
-                                    break;
-                                }
-                            }
-                        }
+                    } else {
+                        collection_complete = false;
                     }
                 }
+            }
+            if exhausted {
+                break;
             }
         }
-
-        drop(sockets_guard);
 
         // In IRQ context, NEVER perform blocking cleanup that
         // requires `sockets.write()`, `sock.tcp.lock()`, or `cleanup_tcp_connection()`.
@@ -22458,329 +23606,450 @@ impl SocketTable {
         // Extended tuple includes conntrack seeding metadata.
         let mut keepalive_probes: AdmittedVec<KeepaliveWork> =
             AdmittedVec::new(HeapClass::SocketObject);
-        // Collect listeners for deferred SYN queue sweep outside
-        // sockets lock. Sweeping under sockets.read() creates AB-BA deadlock
-        // with the SYN handler path: sockets.read()->listen.lock() vs
-        // listen.lock()->sockets.write().
+        // Collect listeners with expired SYN entries (or contended try_lock)
+        // for deferred blocking SYN queue sweep.
         let mut listeners_to_sweep: AdmittedVec<SocketArc> =
             AdmittedVec::new(HeapClass::SocketObject);
         let mut collection_complete = true;
 
-        // Use blocking read lock - safe in non-IRQ context
-        let sockets_guard = self.sockets.read();
-
-        for sock in sockets_guard.values() {
-            let meta = sock.meta_snapshot();
-            let key_parts = match (
-                meta.local_ip.map(Ipv4Addr),
-                meta.local_port,
-                meta.remote_ip.map(Ipv4Addr),
-                meta.remote_port,
-            ) {
-                (Some(li), Some(lp), Some(ri), Some(rp)) => Some((li, lp, ri, rp)),
-                _ => None,
-            };
-            let v6_key_parts = if sock.domain == SocketDomain::Inet6 {
-                match (
-                    meta.local_ip6.map(crate::ipv6::Ipv6Addr),
-                    meta.local_port,
-                    meta.remote_ip6.map(crate::ipv6::Ipv6Addr),
-                    meta.remote_port,
-                ) {
-                    (Some(li6), Some(lp), Some(ri6), Some(rp)) if !ri6.is_ipv4_mapped() => {
-                        Some((li6, lp, ri6, rp))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-            // Prepare the irreversible cleanup handoff before
-            // taking the TCB lock. If this socket proves due below, validation,
-            // the terminal state transition, and worklist publication all occur
-            // under that single lock. A failed preflight therefore leaves every
-            // timer state retryable without a stale detection/relock window.
-            let cleanup_slot_ready = self.prepare_timer_cleanup_slot(&mut to_cleanup);
-
-            // Use blocking lock for per-socket state
-            let mut tcp_guard = sock.tcp.lock();
-
-            let mut should_cleanup = false;
-            let mut need_fin_retransmit = false;
-            let mut cleanup_kind = TimerCleanupKind::Normal;
-
-            if let Some(tcp_state) = tcp_guard.as_mut() {
-                // Skip any TCB already owned by an in-flight exclusive cleanup
-                // (e.g. RX RST or abort) or already closed so the timer sweep
-                // can never overwrite its terminal errno or enqueue duplicate cleanup.
-                if tcp_state.cleanup_in_progress || tcp_state.control.state == TcpState::Closed {
-                    continue;
-                }
-                // TIME_WAIT handling
-                if tcp_state.control.state == TcpState::TimeWait {
-                    let start = tcp_state.control.time_wait_start;
-                    if start == 0 {
-                        tcp_state.control.time_wait_start = current_time_ms;
-                    } else if sweep_time_wait
-                        && current_time_ms.saturating_sub(start) >= TCP_TIME_WAIT_MS
-                    {
-                        should_cleanup = true;
-                    }
-                }
-
-                // Give every active handshake a durable timeout owner.
-                //
-                // `SYN_SENT` was the one active state with NO timer at all. The
-                // initial SYN is never placed in `send_buffer`, so the data
-                // retransmission arm below (which requires a non-empty send buffer)
-                // never selects it, `control.retries` is never advanced for it, and
-                // the `retries >= TCP_MAX_RETRIES` cleanup can therefore never fire.
-                // `TCP_SYN_TIMEOUT_MS` was consulted only against a LISTENER's
-                // syn_queue — never against a connecting socket.
-                //
-                // Consequences, both reachable by an unprivileged process:
-                //   - A nonblocking `connect()` to an unresolved on-link address
-                //     returns EINPROGRESS after the frame is merely PARKED on the
-                //     ARP queue. Every terminal outcome for a parked frame
-                //     (eviction, TTL expiry, flush on reconfiguration, transmit
-                //     failure) silently drops it, leaving the tuple, the ephemeral
-                //     port, the TCB and the connection credit charged until an
-                //     explicit close that may never come.
-                //   - Even a SYN that reaches the wire and is simply lost leaves the
-                //     same residue.
-                // Flooding either case exhausts the 1024-per-netns / 4096 global
-                // connection caps.
-                //
-                // A timeout here is the durable owner the state machine requires,
-                // and it closes both paths with one mechanism rather than patching
-                // each parked-frame terminal. RF186-3 extends the same ownership
-                // through simultaneous-open SYN-RECEIVED when `passive_open` is
-                // false; listener children remain under the SYN queue's timer.
-                // `last_activity` is stamped when SYN_SENT is published and is
-                // preserved across the simultaneous-open transition. Reaching the
-                // deadline tears the connection down and marks it
-                // timed-out, which releases every charge and makes the failure
-                // observable to poll/select instead of hanging silently.
-                if tcp_state.control.active_open_needs_timeout() {
-                    let started = if let Some(ref detached) = tcp_state.detached_tfo_syn {
-                        // Early-accepted TFO children keep their immutable initial SYN
-                        // timestamp so early application writes cannot extend the deadline.
-                        detached.syn_sent_at
-                    } else {
-                        tcp_state.control.last_activity
+        // Sweep ONLY the TCP-only index (`tcp_sockets`) in bounded batches of
+        // `TCP_TIMER_BATCH_SIZE`, releasing `tcp_sockets.read()` before taking
+        // any per-socket lock. `sockets.read()` is never acquired during the
+        // sweep, so idle UDP sockets incur zero work and `sockets.write()` is
+        // never stalled by timer processing.
+        let max_id = { self.tcp_sockets.read().keys().next_back().copied() };
+        let mut saw_dead_weak = false;
+        if let Some(max_id) = max_id {
+            const MAX_INSPECT_PER_LOCK: usize = 128;
+            let mut cursor: Option<u64> = None;
+            loop {
+                let mut batch: [Option<SocketArc>; TCP_TIMER_BATCH_SIZE] =
+                    [const { None }; TCP_TIMER_BATCH_SIZE];
+                let mut batch_len = 0usize;
+                let mut exhausted = true;
+                {
+                    let tcp_table = self.tcp_sockets.read();
+                    let start = match cursor {
+                        Some(prev) => core::ops::Bound::Excluded(prev),
+                        None => core::ops::Bound::Unbounded,
                     };
-                    if started == 0 {
-                        tcp_state.control.last_activity = current_time_ms;
-                    } else if current_time_ms.saturating_sub(started) >= TCP_SYN_TIMEOUT_MS {
-                        should_cleanup = true;
-                        cleanup_kind = TimerCleanupKind::TimeoutClose;
-                    } else if tcp_state.control.state == TcpState::SynSent
-                        && tcp_state.control.tfo_option_sent
-                        && !tcp_state.control.tfo_syn_fallback_sent
-                        && !tcp_state.control.tfo_syn_fallback_in_flight
-                        && current_time_ms.saturating_sub(started) >= 1_000
+                    let mut inspected = 0usize;
+                    for (&id, weak) in tcp_table.range((start, core::ops::Bound::Included(max_id)))
                     {
-                        // RFC 7413 §4.2.2: retransmit a plain SYN (no TFO option, no SYN
-                        // payload) on the ORIGINAL 4-tuple and ISN while retaining
-                        // `send_buffer` intact so the peer's SYN-ACK ACK number decides
-                        // whether the early data was already received (preventing
-                        // duplicate delivery) and covering both blocking & nonblocking
-                        // sockets.
-                        if tfo_syn_fallbacks.ensure_capacity_for(1).is_ok() {
-                            let cb = &tcp_state.control;
-                            let syn_wnd = Self::encode_adv_window(cb, cb.rcv_wnd);
-                            let syn_opts = [
-                                TcpOptionKind::WindowScale(cb.rcv_wscale),
-                                TcpOptionKind::SackPermitted,
-                                TcpOptionKind::Nop,
-                                TcpOptionKind::Nop,
-                                TcpOptionKind::Timestamps {
-                                    ts_val: cb.current_ts_val(current_time_ms),
-                                    ts_ecr: 0,
-                                },
-                            ];
-                            let local_ip = cb.key.local_ip;
-                            let remote_ip = cb.key.remote_ip;
-                            if let Ok(plain_syn) = try_build_tcp_segment_with_options(
-                                local_ip,
-                                remote_ip,
-                                cb.key.local_port,
-                                cb.key.remote_port,
-                                cb.iss,
-                                0,
-                                TCP_FLAG_SYN,
-                                syn_wnd,
-                                &syn_opts,
-                                &[],
-                            ) {
-                                let _ = tfo_syn_fallbacks.push_reserved((
-                                    sock.clone(),
-                                    local_ip,
-                                    remote_ip,
-                                    plain_syn,
-                                    sock.net_ns_id.0,
-                                ));
+                        cursor = Some(id);
+                        inspected += 1;
+                        if let Some(sock) = weak.upgrade() {
+                            batch[batch_len] = Some(sock);
+                            batch_len += 1;
+                            if batch_len == TCP_TIMER_BATCH_SIZE {
+                                exhausted = id >= max_id;
+                                break;
                             }
                         } else {
-                            collection_complete = false;
+                            saw_dead_weak = true;
+                        }
+                        if inspected >= MAX_INSPECT_PER_LOCK {
+                            exhausted = id >= max_id;
+                            break;
                         }
                     }
                 }
 
-                // FIN_WAIT_2 idle timeout handling
-                if tcp_state.control.state == TcpState::FinWait2 && sweep_time_wait {
-                    let start = tcp_state.control.fin_wait2_start;
-                    if start != 0
-                        && current_time_ms.saturating_sub(start) >= TCP_FIN_WAIT_2_TIMEOUT_MS
-                    {
-                        should_cleanup = true;
-                        cleanup_kind = TimerCleanupKind::TimeoutClose;
+                for slot in batch.iter_mut().take(batch_len) {
+                    let Some(sock) = slot.take() else {
+                        continue;
+                    };
+                    #[cfg(test)]
+                    self.timer_sockets_visited.fetch_add(1, Ordering::Relaxed);
+
+                    let has_tcb = sock.active_tcp_conn_gen.load(Ordering::Acquire) != 0;
+                    let has_listen = sock.has_listen_state();
+                    if !has_tcb && !has_listen {
+                        continue;
                     }
-                }
 
-                // FIN retransmission handling
-                if matches!(
-                    tcp_state.control.state,
-                    TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
-                ) && tcp_state.control.fin_sent
-                    && !tcp_state.control.fin_retransmit_in_flight
-                {
-                    let fin_start = tcp_state.control.fin_retry_start();
-                    if fin_start == 0 {
-                        tcp_state.control.fin_sent_time = current_time_ms;
-                    } else {
-                        let fin_timeout =
-                            core::cmp::max(tcp_state.control.rto_ms, TCP_FIN_TIMEOUT_MS);
-                        if current_time_ms.saturating_sub(fin_start) >= fin_timeout {
-                            if tcp_state.control.fin_attempts() >= TCP_MAX_FIN_RETRIES {
-                                should_cleanup = true;
-                            } else {
-                                need_fin_retransmit = true;
-                            }
-                        }
-                    }
-                }
-
-                if tcp_state.control.retries >= TCP_MAX_RETRIES
-                    || tcp_state.control.zwp_unanswered_probes >= TCP_MAX_RETRIES
-                {
-                    should_cleanup = true;
-                    cleanup_kind = TimerCleanupKind::TimeoutClose;
-                }
-
-                // Data retransmission
-                if cleanup_kind != TimerCleanupKind::TimeoutClose {
-                    if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts {
-                        if !tcp_state.control.send_buffer.is_empty()
-                            && matches!(
-                                tcp_state.control.state,
-                                TcpState::Established
-                                    | TcpState::CloseWait
-                                    | TcpState::FinWait1
-                                    | TcpState::FinWait2
-                                    | TcpState::Closing
-                                    | TcpState::LastAck
-                            )
-                        {
-                            let rto = tcp_state.control.rto_ms;
-                            let ack = tcp_state.control.rcv_nxt;
-                            let advertised_wnd = Self::current_adv_window(&tcp_state.control);
-
-                            let zero_window = tcp_state.control.snd_wnd == 0;
-                            if !zero_window
-                                && tcp_state.control.rack_loss_timer_ms > 0
-                                && current_time_ms >= tcp_state.control.rack_loss_timer_ms
-                            {
-                                let _ = tcp_state.control.rack_detect_loss(current_time_ms);
-                            }
-                            let pending_idx = if zero_window {
-                                None
-                            } else {
-                                tcp_state
-                                    .control
-                                    .send_buffer
-                                    .find_retransmit_pending_due(current_time_ms)
-                            };
-                            let rack_idx = if zero_window || pending_idx.is_some() {
-                                None
-                            } else {
-                                tcp_state.control.rack_find_lost_segment().filter(|idx| {
-                                    tcp_state.control.send_buffer.get(*idx).is_some_and(|seg| {
-                                        !seg.retransmit_in_flight && seg.retry_due(current_time_ms)
-                                    })
-                                })
-                            };
-                            let rto_idx = tcp_state
-                                .control
-                                .send_buffer
-                                .front()
-                                .filter(|seg| {
-                                    !seg.retransmit_in_flight
-                                        && seg.retry_due(current_time_ms)
-                                        && (!zero_window || !seg.data.is_empty())
-                                        && current_time_ms.saturating_sub(seg.sent_at()) >= rto
-                                })
-                                .map(|_| 0);
-                            let tlp_idx = if zero_window
-                                || pending_idx.is_some()
-                                || rack_idx.is_some()
-                                || rto_idx.is_some()
-                            {
-                                None
-                            } else {
-                                tcp_state.control.peek_tlp_due(current_time_ms)
-                            };
-                            let retransmit_idx = pending_idx.or(rack_idx).or(rto_idx).or(tlp_idx);
-
-                            if let Some(retransmit_idx) = retransmit_idx {
-                                let is_rack = rack_idx == Some(retransmit_idx);
-                                let is_tlp = tlp_idx == Some(retransmit_idx);
-                                let is_pending =
-                                    pending_idx == Some(retransmit_idx) || is_rack || is_tlp;
-                                let ts_opt = tcp_state.control.ts_enabled.then(|| {
-                                    TcpOptionKind::Timestamps {
-                                        ts_val: tcp_state.control.current_ts_val(current_time_ms),
-                                        ts_ecr: tcp_state.control.ts_recent,
-                                    }
-                                });
-                                let tcp_hdr_len = TCP_HEADER_MIN_LEN
-                                    + if tcp_state.control.ts_enabled {
-                                        crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
-                                    } else {
-                                        0
-                                    };
-                                let mut max_seg_len = tcp_state.control.effective_wire_data_mss();
-                                if !zero_window {
-                                    if let Some(mtu_cap) = crate::stack::ipv4_tcp_payload_cap(
-                                        sock.net_ns_id.0,
-                                        remote_ip,
-                                        tcp_hdr_len,
-                                    ) {
-                                        max_seg_len = max_seg_len.min(mtu_cap);
-                                    }
+                    if has_tcb {
+                        let meta = sock.meta_snapshot();
+                        let key_parts = match (
+                            meta.local_ip.map(Ipv4Addr),
+                            meta.local_port,
+                            meta.remote_ip.map(Ipv4Addr),
+                            meta.remote_port,
+                        ) {
+                            (Some(li), Some(lp), Some(ri), Some(rp)) => Some((li, lp, ri, rp)),
+                            _ => None,
+                        };
+                        let v6_key_parts = if sock.domain == SocketDomain::Inet6 {
+                            match (
+                                meta.local_ip6.map(crate::ipv6::Ipv6Addr),
+                                meta.local_port,
+                                meta.remote_ip6.map(crate::ipv6::Ipv6Addr),
+                                meta.remote_port,
+                            ) {
+                                (Some(li6), Some(lp), Some(ri6), Some(rp))
+                                    if !ri6.is_ipv4_mapped() =>
+                                {
+                                    Some((li6, lp, ri6, rp))
                                 }
-                                let prepared = if data_retransmit.ensure_capacity_for(1).is_err() {
-                                    None
-                                } else {
-                                    tcp_state
-                                        .control
-                                        .send_buffer
-                                        .get_mut(retransmit_idx)
-                                        .and_then(|segment| {
-                                            let payload_slice: &[u8] = if zero_window {
-                                                &segment.data.as_slice()[..1]
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+
+                        // Prepare the irreversible cleanup handoff before
+                        // taking the TCB lock. If this socket proves due below, validation,
+                        // the terminal state transition, and worklist publication all occur
+                        // under that single lock. A failed preflight therefore leaves every
+                        // timer state retryable without a stale detection/relock window.
+                        let cleanup_slot_ready = self.prepare_timer_cleanup_slot(&mut to_cleanup);
+
+                        // Bounded try-lock outside all table locks so a busy
+                        // socket never stalls unrelated sockets or socket create/close.
+                        if let Some(mut tcp_guard) = Self::try_lock_tcp_bounded(&sock) {
+                            let mut should_cleanup = false;
+                            let mut need_fin_retransmit = false;
+                            let mut cleanup_kind = TimerCleanupKind::Normal;
+
+                            if let Some(tcp_state) = tcp_guard.as_mut() {
+                                // Skip any TCB already owned by an in-flight exclusive cleanup
+                                // (e.g. RX RST or abort) or already closed so the timer sweep
+                                // can never overwrite its terminal errno or enqueue duplicate cleanup.
+                                if !tcp_state.cleanup_in_progress
+                                    && tcp_state.control.state != TcpState::Closed
+                                {
+                                    // TIME_WAIT handling
+                                    if tcp_state.control.state == TcpState::TimeWait {
+                                        let start = tcp_state.control.time_wait_start;
+                                        if start == 0 {
+                                            tcp_state.control.time_wait_start = current_time_ms;
+                                        } else if sweep_time_wait
+                                            && current_time_ms.saturating_sub(start)
+                                                >= TCP_TIME_WAIT_MS
+                                        {
+                                            should_cleanup = true;
+                                        }
+                                    }
+
+                                    // Give every active handshake a durable timeout owner.
+                                    //
+                                    // `SYN_SENT` was the one active state with NO timer at all. The
+                                    // initial SYN is never placed in `send_buffer`, so the data
+                                    // retransmission arm below (which requires a non-empty send buffer)
+                                    // never selects it, `control.retries` is never advanced for it, and
+                                    // the `retries >= TCP_MAX_RETRIES` cleanup can therefore never fire.
+                                    // `TCP_SYN_TIMEOUT_MS` was consulted only against a LISTENER's
+                                    // syn_queue — never against a connecting socket.
+                                    //
+                                    // Consequences, both reachable by an unprivileged process:
+                                    //   - A nonblocking `connect()` to an unresolved on-link address
+                                    //     returns EINPROGRESS after the frame is merely PARKED on the
+                                    //     ARP queue. Every terminal outcome for a parked frame
+                                    //     (eviction, TTL expiry, flush on reconfiguration, transmit
+                                    //     failure) silently drops it, leaving the tuple, the ephemeral
+                                    //     port, the TCB and the connection credit charged until an
+                                    //     explicit close that may never come.
+                                    //   - Even a SYN that reaches the wire and is simply lost leaves the
+                                    //     same residue.
+                                    // Flooding either case exhausts the 1024-per-netns / 4096 global
+                                    // connection caps.
+                                    //
+                                    // A timeout here is the durable owner the state machine requires,
+                                    // and it closes both paths with one mechanism rather than patching
+                                    // each parked-frame terminal. RF186-3 extends the same ownership
+                                    // through simultaneous-open SYN-RECEIVED when `passive_open` is
+                                    // false; listener children remain under the SYN queue's timer.
+                                    // `last_activity` is stamped when SYN_SENT is published and is
+                                    // preserved across the simultaneous-open transition. Reaching the
+                                    // deadline tears the connection down and marks it
+                                    // timed-out, which releases every charge and makes the failure
+                                    // observable to poll/select instead of hanging silently.
+                                    if tcp_state.control.active_open_needs_timeout() {
+                                        let started = if let Some(ref detached) =
+                                            tcp_state.detached_tfo_syn
+                                        {
+                                            // Early-accepted TFO children keep their immutable initial SYN
+                                            // timestamp so early application writes cannot extend the deadline.
+                                            detached.syn_sent_at
+                                        } else {
+                                            tcp_state.control.last_activity
+                                        };
+                                        if started == 0 {
+                                            tcp_state.control.last_activity = current_time_ms;
+                                        } else if current_time_ms.saturating_sub(started)
+                                            >= TCP_SYN_TIMEOUT_MS
+                                        {
+                                            should_cleanup = true;
+                                            cleanup_kind = TimerCleanupKind::TimeoutClose;
+                                        } else if tcp_state.control.state == TcpState::SynSent
+                                            && tcp_state.control.tfo_option_sent
+                                            && !tcp_state.control.tfo_syn_fallback_sent
+                                            && !tcp_state.control.tfo_syn_fallback_in_flight
+                                            && current_time_ms.saturating_sub(started) >= 1_000
+                                        {
+                                            // RFC 7413 §4.2.2: retransmit a plain SYN (no TFO option, no SYN
+                                            // payload) on the ORIGINAL 4-tuple and ISN while retaining
+                                            // `send_buffer` intact so the peer's SYN-ACK ACK number decides
+                                            // whether the early data was already received (preventing
+                                            // duplicate delivery) and covering both blocking & nonblocking
+                                            // sockets.
+                                            if tfo_syn_fallbacks.ensure_capacity_for(1).is_ok() {
+                                                let cb = &tcp_state.control;
+                                                let syn_wnd =
+                                                    Self::encode_adv_window(cb, cb.rcv_wnd);
+                                                let syn_opts = [
+                                                    TcpOptionKind::WindowScale(cb.rcv_wscale),
+                                                    TcpOptionKind::SackPermitted,
+                                                    TcpOptionKind::Nop,
+                                                    TcpOptionKind::Nop,
+                                                    TcpOptionKind::Timestamps {
+                                                        ts_val: cb.current_ts_val(current_time_ms),
+                                                        ts_ecr: 0,
+                                                    },
+                                                ];
+                                                let local_ip = cb.key.local_ip;
+                                                let remote_ip = cb.key.remote_ip;
+                                                if let Ok(plain_syn) =
+                                                    try_build_tcp_segment_with_options(
+                                                        local_ip,
+                                                        remote_ip,
+                                                        cb.key.local_port,
+                                                        cb.key.remote_port,
+                                                        cb.iss,
+                                                        0,
+                                                        TCP_FLAG_SYN,
+                                                        syn_wnd,
+                                                        &syn_opts,
+                                                        &[],
+                                                    )
+                                                {
+                                                    let _ = tfo_syn_fallbacks.push_reserved((
+                                                        sock.clone(),
+                                                        local_ip,
+                                                        remote_ip,
+                                                        plain_syn,
+                                                        sock.net_ns_id.0,
+                                                    ));
+                                                }
                                             } else {
-                                                let lim = segment.data.len().min(max_seg_len);
-                                                &segment.data.as_slice()[..lim]
-                                            };
-                                            let flags = TCP_FLAG_ACK
-                                                | if !zero_window && !payload_slice.is_empty() {
-                                                    TCP_FLAG_PSH
+                                                collection_complete = false;
+                                            }
+                                        }
+                                    }
+
+                                    // FIN_WAIT_2 idle timeout handling
+                                    if tcp_state.control.state == TcpState::FinWait2
+                                        && sweep_time_wait
+                                    {
+                                        let start = tcp_state.control.fin_wait2_start;
+                                        if start != 0
+                                            && current_time_ms.saturating_sub(start)
+                                                >= TCP_FIN_WAIT_2_TIMEOUT_MS
+                                        {
+                                            should_cleanup = true;
+                                            cleanup_kind = TimerCleanupKind::TimeoutClose;
+                                        }
+                                    }
+
+                                    // FIN retransmission handling
+                                    if matches!(
+                                        tcp_state.control.state,
+                                        TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
+                                    ) && tcp_state.control.fin_sent
+                                        && !tcp_state.control.fin_retransmit_in_flight
+                                    {
+                                        let fin_start = tcp_state.control.fin_retry_start();
+                                        if fin_start == 0 {
+                                            tcp_state.control.fin_sent_time = current_time_ms;
+                                        } else {
+                                            let fin_timeout = core::cmp::max(
+                                                tcp_state.control.rto_ms,
+                                                TCP_FIN_TIMEOUT_MS,
+                                            );
+                                            if current_time_ms.saturating_sub(fin_start)
+                                                >= fin_timeout
+                                            {
+                                                if tcp_state.control.fin_attempts()
+                                                    >= TCP_MAX_FIN_RETRIES
+                                                {
+                                                    should_cleanup = true;
                                                 } else {
-                                                    0
+                                                    need_fin_retransmit = true;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if tcp_state.control.retries >= TCP_MAX_RETRIES
+                                        || tcp_state.control.zwp_unanswered_probes
+                                            >= TCP_MAX_RETRIES
+                                    {
+                                        should_cleanup = true;
+                                        cleanup_kind = TimerCleanupKind::TimeoutClose;
+                                    }
+
+                                    // Data retransmission
+                                    if cleanup_kind != TimerCleanupKind::TimeoutClose {
+                                        if let Some((
+                                            local_ip,
+                                            local_port,
+                                            remote_ip,
+                                            remote_port,
+                                        )) = key_parts
+                                        {
+                                            if !tcp_state.control.send_buffer.is_empty()
+                                                && matches!(
+                                                    tcp_state.control.state,
+                                                    TcpState::Established
+                                                        | TcpState::CloseWait
+                                                        | TcpState::FinWait1
+                                                        | TcpState::FinWait2
+                                                        | TcpState::Closing
+                                                        | TcpState::LastAck
+                                                )
+                                            {
+                                                let rto = tcp_state.control.rto_ms;
+                                                let ack = tcp_state.control.rcv_nxt;
+                                                let advertised_wnd =
+                                                    Self::current_adv_window(&tcp_state.control);
+
+                                                let zero_window = tcp_state.control.snd_wnd == 0;
+                                                if !zero_window
+                                                    && tcp_state.control.rack_loss_timer_ms > 0
+                                                    && current_time_ms
+                                                        >= tcp_state.control.rack_loss_timer_ms
+                                                {
+                                                    let _ = tcp_state
+                                                        .control
+                                                        .rack_detect_loss(current_time_ms);
+                                                }
+                                                let pending_idx = if zero_window {
+                                                    None
+                                                } else {
+                                                    tcp_state
+                                                        .control
+                                                        .send_buffer
+                                                        .find_retransmit_pending_due(
+                                                            current_time_ms,
+                                                        )
                                                 };
-                                            match ts_opt {
+                                                let rack_idx =
+                                                    if zero_window || pending_idx.is_some() {
+                                                        None
+                                                    } else {
+                                                        tcp_state
+                                                            .control
+                                                            .rack_find_lost_segment()
+                                                            .filter(|idx| {
+                                                                tcp_state
+                                                                    .control
+                                                                    .send_buffer
+                                                                    .get(*idx)
+                                                                    .is_some_and(|seg| {
+                                                                        !seg.retransmit_in_flight
+                                                                            && seg.retry_due(
+                                                                                current_time_ms,
+                                                                            )
+                                                                    })
+                                                            })
+                                                    };
+                                                let rto_idx = tcp_state
+                                                    .control
+                                                    .send_buffer
+                                                    .front()
+                                                    .filter(|seg| {
+                                                        !seg.retransmit_in_flight
+                                                            && seg.retry_due(current_time_ms)
+                                                            && (!zero_window
+                                                                || !seg.data.is_empty())
+                                                            && current_time_ms
+                                                                .saturating_sub(seg.sent_at())
+                                                                >= rto
+                                                    })
+                                                    .map(|_| 0);
+                                                let tlp_idx = if zero_window
+                                                    || pending_idx.is_some()
+                                                    || rack_idx.is_some()
+                                                    || rto_idx.is_some()
+                                                {
+                                                    None
+                                                } else {
+                                                    tcp_state.control.peek_tlp_due(current_time_ms)
+                                                };
+                                                let retransmit_idx = pending_idx
+                                                    .or(rack_idx)
+                                                    .or(rto_idx)
+                                                    .or(tlp_idx);
+
+                                                if let Some(retransmit_idx) = retransmit_idx {
+                                                    let is_rack = rack_idx == Some(retransmit_idx);
+                                                    let is_tlp = tlp_idx == Some(retransmit_idx);
+                                                    let is_pending = pending_idx
+                                                        == Some(retransmit_idx)
+                                                        || is_rack
+                                                        || is_tlp;
+                                                    let ts_opt =
+                                                        tcp_state.control.ts_enabled.then(|| {
+                                                            TcpOptionKind::Timestamps {
+                                                                ts_val: tcp_state
+                                                                    .control
+                                                                    .current_ts_val(
+                                                                        current_time_ms,
+                                                                    ),
+                                                                ts_ecr: tcp_state.control.ts_recent,
+                                                            }
+                                                        });
+                                                    let tcp_hdr_len = TCP_HEADER_MIN_LEN
+                                                        + if tcp_state.control.ts_enabled {
+                                                            crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+                                                        } else {
+                                                            0
+                                                        };
+                                                    let mut max_seg_len =
+                                                        tcp_state.control.effective_wire_data_mss();
+                                                    if !zero_window {
+                                                        if let Some(mtu_cap) =
+                                                            crate::stack::ipv4_tcp_payload_cap(
+                                                                sock.net_ns_id.0,
+                                                                remote_ip,
+                                                                tcp_hdr_len,
+                                                            )
+                                                        {
+                                                            max_seg_len = max_seg_len.min(mtu_cap);
+                                                        }
+                                                    }
+                                                    let prepared = if data_retransmit
+                                                        .ensure_capacity_for(1)
+                                                        .is_err()
+                                                    {
+                                                        None
+                                                    } else {
+                                                        tcp_state
+                                                            .control
+                                                            .send_buffer
+                                                            .get_mut(retransmit_idx)
+                                                            .and_then(|segment| {
+                                                                let payload_slice: &[u8] =
+                                                                    if zero_window {
+                                                                        &segment.data.as_slice()
+                                                                            [..1]
+                                                                    } else {
+                                                                        let lim = segment
+                                                                            .data
+                                                                            .len()
+                                                                            .min(max_seg_len);
+                                                                        &segment.data.as_slice()
+                                                                            [..lim]
+                                                                    };
+                                                                let flags = TCP_FLAG_ACK
+                                                                    | if !zero_window
+                                                                        && !payload_slice.is_empty()
+                                                                    {
+                                                                        TCP_FLAG_PSH
+                                                                    } else {
+                                                                        0
+                                                                    };
+                                                                match ts_opt {
                                                 Some(ts) => {
                                                     let opts = [
                                                         TcpOptionKind::Nop,
@@ -22814,372 +24083,432 @@ impl SocketTable {
                                                 )
                                                 .ok(),
                                             }
-                                        })
-                                };
-                                if prepared.is_some() {
-                                    tcp_state.control.record_ack_sent();
-                                    if is_rack {
-                                        tcp_state.control.enter_rack_loss_recovery(current_time_ms);
-                                        tcp_state.control.note_rack_retransmit();
-                                    } else if is_tlp {
-                                        tcp_state.control.commit_tlp_probe();
-                                    }
-                                }
+                                                            })
+                                                    };
+                                                    if prepared.is_some() {
+                                                        tcp_state.control.record_ack_sent();
+                                                        if is_rack {
+                                                            tcp_state
+                                                                .control
+                                                                .enter_rack_loss_recovery(
+                                                                    current_time_ms,
+                                                                );
+                                                            tcp_state
+                                                                .control
+                                                                .note_rack_retransmit();
+                                                        } else if is_tlp {
+                                                            tcp_state.control.commit_tlp_probe();
+                                                        }
+                                                    }
 
-                                if let Some(seg_bytes) = prepared {
-                                    let segment_seq = tcp_state
+                                                    if let Some(seg_bytes) = prepared {
+                                                        let segment_seq = tcp_state
                                         .control
                                         .send_buffer
                                         .get(retransmit_idx)
                                         .expect("RF180-41 prepared blocking segment vanished")
                                         .seq;
-                                    Self::publish_timer_work(
-                                        &mut data_retransmit,
-                                        DataRetransmitWork {
-                                            sock: sock.clone(),
-                                            dst_ip: remote_ip,
-                                            packet: seg_bytes,
-                                            net_ns_id: sock.net_ns_id.0,
-                                            seq: segment_seq,
-                                            ack_generation: tcp_state.control.peer_ack_generation,
-                                            is_zero_window_probe: zero_window,
-                                        },
-                                    );
-                                    if !zero_window {
-                                        tcp_state
-                                            .control
-                                            .send_buffer
-                                            .set_retransmit_pending(retransmit_idx, true);
-                                    }
-                                    if let Some(segment) =
-                                        tcp_state.control.send_buffer.get_mut(retransmit_idx)
-                                    {
-                                        if !zero_window {
-                                            segment.retransmit_requires_rto |= !is_pending;
+                                                        Self::publish_timer_work(
+                                                            &mut data_retransmit,
+                                                            DataRetransmitWork {
+                                                                sock: sock.clone(),
+                                                                dst_ip: remote_ip,
+                                                                packet: seg_bytes,
+                                                                net_ns_id: sock.net_ns_id.0,
+                                                                seq: segment_seq,
+                                                                ack_generation: tcp_state
+                                                                    .control
+                                                                    .peer_ack_generation,
+                                                                is_zero_window_probe: zero_window,
+                                                            },
+                                                        );
+                                                        if !zero_window {
+                                                            tcp_state
+                                                                .control
+                                                                .send_buffer
+                                                                .set_retransmit_pending(
+                                                                    retransmit_idx,
+                                                                    true,
+                                                                );
+                                                        }
+                                                        if let Some(segment) = tcp_state
+                                                            .control
+                                                            .send_buffer
+                                                            .get_mut(retransmit_idx)
+                                                        {
+                                                            if !zero_window {
+                                                                segment.retransmit_requires_rto |=
+                                                                    !is_pending;
+                                                            }
+                                                            segment.retransmit_in_flight = true;
+                                                        }
+                                                    } else {
+                                                        collection_complete = false;
+                                                    }
+                                                }
+                                            }
                                         }
-                                        segment.retransmit_in_flight = true;
                                     }
-                                } else {
-                                    collection_complete = false;
+
+                                    // TCP keepalive probes per RFC 1122 §4.2.3.6.
+                                    // Send probes only when idle (no outstanding data) in a state
+                                    // where the connection should remain alive (both IPv4 and native IPv6).
+                                    if !should_cleanup
+                                        && (key_parts.is_some() || v6_key_parts.is_some())
+                                        && tcp_state.control.keepalive_enabled
+                                        && !tcp_state.control.keepalive_probe_in_flight
+                                        && tcp_state.control.send_buffer.is_empty()
+                                        && matches!(
+                                            tcp_state.control.state,
+                                            TcpState::Established | TcpState::CloseWait
+                                        )
+                                        && tcp_state.control.last_activity != 0
+                                    {
+                                        let probe_due = if tcp_state.control.keepalive_probes_sent
+                                            == 0
+                                        {
+                                            current_time_ms
+                                                .saturating_sub(tcp_state.control.last_activity)
+                                                >= tcp_state.control.keepalive_idle_ms
+                                        } else {
+                                            let last_ref =
+                                                if tcp_state.control.keepalive_last_probe_ms != 0 {
+                                                    tcp_state.control.keepalive_last_probe_ms
+                                                } else {
+                                                    tcp_state.control.last_activity
+                                                };
+                                            current_time_ms.saturating_sub(last_ref)
+                                                >= tcp_state.control.keepalive_interval_ms
+                                        };
+
+                                        if probe_due {
+                                            if tcp_state.control.keepalive_probes_sent
+                                                >= tcp_state.control.keepalive_probes_max
+                                            {
+                                                // Connection dead — terminal transition is deferred
+                                                // until a cleanup worklist slot is guaranteed. Keep
+                                                // an open user descriptor alive with ETIMEDOUT.
+                                                should_cleanup = true;
+                                                cleanup_kind = TimerCleanupKind::KeepaliveTimeout;
+                                            } else {
+                                                // Send keepalive probe: seq = snd_una - 1 to elicit ACK
+                                                let advertised_wnd =
+                                                    Self::current_adv_window(&tcp_state.control);
+                                                if keepalive_probes.ensure_capacity_for(1).is_ok() {
+                                                    let probe_seq =
+                                                        tcp_state.control.snd_una.wrapping_sub(1);
+                                                    let probe_ack = tcp_state.control.rcv_nxt;
+                                                    let built = if let Some((
+                                                        local_ip6,
+                                                        local_port,
+                                                        remote_ip6,
+                                                        remote_port,
+                                                    )) = v6_key_parts
+                                                    {
+                                                        crate::tcp::build_tcp_segment_v6(
+                                                            local_ip6,
+                                                            remote_ip6,
+                                                            local_port,
+                                                            remote_port,
+                                                            probe_seq,
+                                                            probe_ack,
+                                                            TCP_FLAG_ACK,
+                                                            advertised_wnd,
+                                                            &[],
+                                                        )
+                                                        .ok()
+                                                        .map(|packet| {
+                                                            (
+                                                                KeepaliveTarget::V6 {
+                                                                    src: local_ip6,
+                                                                    dst: remote_ip6,
+                                                                    hops: sock.ipv6_unicast_hops(),
+                                                                    tc: sock.ipv6_tclass(),
+                                                                    egress_route: meta
+                                                                        .v6_egress_route,
+                                                                },
+                                                                packet,
+                                                            )
+                                                        })
+                                                    } else if let Some((
+                                                        local_ip,
+                                                        local_port,
+                                                        remote_ip,
+                                                        remote_port,
+                                                    )) = key_parts
+                                                    {
+                                                        Self::try_build_tcb_segment(
+                                                            &mut tcp_state.control,
+                                                            local_ip,
+                                                            remote_ip,
+                                                            local_port,
+                                                            remote_port,
+                                                            probe_seq,
+                                                            probe_ack,
+                                                            TCP_FLAG_ACK,
+                                                            advertised_wnd,
+                                                            &[],
+                                                            current_time_ms,
+                                                        )
+                                                        .ok()
+                                                        .map(|packet| {
+                                                            (KeepaliveTarget::V4(remote_ip), packet)
+                                                        })
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some((target, probe)) = built {
+                                                        Self::publish_timer_work(
+                                                            &mut keepalive_probes,
+                                                            KeepaliveWork {
+                                                                sock: sock.clone(),
+                                                                tcb_waiters: tcp_state
+                                                                    .state_waiters
+                                                                    .clone(),
+                                                                target,
+                                                                packet: probe,
+                                                                net_ns_id: sock.net_ns_id.0,
+                                                                ack_generation: tcp_state
+                                                                    .control
+                                                                    .peer_ack_generation,
+                                                                keepalive_ack_generation: tcp_state
+                                                                    .control
+                                                                    .keepalive_ack_generation,
+                                                                sent_at_ms: current_time_ms,
+                                                            },
+                                                        );
+                                                        tcp_state
+                                                            .control
+                                                            .keepalive_probe_in_flight = true;
+                                                    } else {
+                                                        collection_complete = false;
+                                                    }
+                                                } else {
+                                                    collection_complete = false;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Build and publish FIN retransmission work while the same TCB
+                                    // identity/state lock used for detection is still held. Packet
+                                    // and worklist allocation complete before retry counters move.
+                                    if need_fin_retransmit && !should_cleanup {
+                                        if let Some((
+                                            local_ip,
+                                            local_port,
+                                            remote_ip,
+                                            remote_port,
+                                        )) = key_parts
+                                        {
+                                            if matches!(
+                                                tcp_state.control.state,
+                                                TcpState::FinWait1
+                                                    | TcpState::Closing
+                                                    | TcpState::LastAck
+                                            ) && tcp_state.control.fin_sent
+                                                && !tcp_state.control.fin_retransmit_in_flight
+                                                && tcp_state.control.fin_attempts()
+                                                    < TCP_MAX_FIN_RETRIES
+                                            {
+                                                let window_after =
+                                                    tcp_state.control.rcv_wnd.saturating_sub(
+                                                        tcp_state.control.recv_buffer.len() as u32,
+                                                    );
+                                                let seq = tcp_state.control.snd_nxt.wrapping_sub(1);
+                                                let ack = tcp_state.control.rcv_nxt;
+
+                                                let prepared = if fin_retransmit
+                                                    .ensure_capacity_for(1)
+                                                    .is_err()
+                                                {
+                                                    None
+                                                } else {
+                                                    let adv_wnd = Self::encode_adv_window(
+                                                        &tcp_state.control,
+                                                        window_after,
+                                                    );
+                                                    Self::try_build_tcb_segment(
+                                                        &mut tcp_state.control,
+                                                        local_ip,
+                                                        remote_ip,
+                                                        local_port,
+                                                        remote_port,
+                                                        seq,
+                                                        ack,
+                                                        TCP_FLAG_FIN | TCP_FLAG_ACK,
+                                                        adv_wnd,
+                                                        &[],
+                                                        current_time_ms,
+                                                    )
+                                                    .ok()
+                                                };
+                                                if let Some(segment) = prepared {
+                                                    Self::publish_timer_work(
+                                                        &mut fin_retransmit,
+                                                        FinRetransmitWork {
+                                                            sock: sock.clone(),
+                                                            dst_ip: remote_ip,
+                                                            packet: segment,
+                                                            net_ns_id: sock.net_ns_id.0,
+                                                        },
+                                                    );
+                                                    tcp_state.control.fin_retransmit_in_flight =
+                                                        true;
+                                                } else {
+                                                    tcp_state
+                                                        .control
+                                                        .record_fin_failure(current_time_ms);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // This is the cleanup commit point for every
+                                    // blocking timer kind (TIME_WAIT, FIN_WAIT_2, FIN retry, data
+                                    // retry, and keepalive). No observer can make ACK/FIN progress
+                                    // between the due-state proof and the Closed publication.
+                                    if should_cleanup {
+                                        if cleanup_slot_ready {
+                                            sock.publish_tcp_closed_locked(tcp_state);
+                                            tcp_state.cleanup_in_progress = true;
+                                            if matches!(
+                                                cleanup_kind,
+                                                TimerCleanupKind::KeepaliveTimeout
+                                                    | TimerCleanupKind::TimeoutClose
+                                            ) {
+                                                sock.set_pending_error(110); // ETIMEDOUT
+                                                tcp_state.state_waiters.set_terminal_error(110);
+                                                if cleanup_kind
+                                                    == TimerCleanupKind::KeepaliveTimeout
+                                                    && !sock.is_closed()
+                                                    && !tcp_state.control.recv_buffer.is_empty()
+                                                {
+                                                    tcp_state.retained_for_unread_drain = true;
+                                                }
+                                            }
+                                            Self::publish_timer_work(
+                                                &mut to_cleanup,
+                                                (
+                                                    sock.clone(),
+                                                    cleanup_kind,
+                                                    tcp_state.state_waiters.clone(),
+                                                ),
+                                            );
+                                        } else {
+                                            collection_complete = false;
+                                        }
+                                    }
                                 }
                             }
+                            drop(tcp_guard);
+                        } else {
+                            collection_complete = false;
                         }
                     }
-                }
 
-                // TCP keepalive probes per RFC 1122 §4.2.3.6.
-                // Send probes only when idle (no outstanding data) in a state
-                // where the connection should remain alive (both IPv4 and native IPv6).
-                if !should_cleanup
-                    && (key_parts.is_some() || v6_key_parts.is_some())
-                    && tcp_state.control.keepalive_enabled
-                    && !tcp_state.control.keepalive_probe_in_flight
-                    && tcp_state.control.send_buffer.is_empty()
-                    && matches!(
-                        tcp_state.control.state,
-                        TcpState::Established | TcpState::CloseWait
-                    )
-                    && tcp_state.control.last_activity != 0
-                {
-                    let probe_due = if tcp_state.control.keepalive_probes_sent == 0 {
-                        current_time_ms.saturating_sub(tcp_state.control.last_activity)
-                            >= tcp_state.control.keepalive_idle_ms
-                    } else {
-                        let last_ref = if tcp_state.control.keepalive_last_probe_ms != 0 {
-                            tcp_state.control.keepalive_last_probe_ms
-                        } else {
-                            tcp_state.control.last_activity
+                    // Check listeners in O(1) via their time-ordered SYN queue
+                    // head; only enqueue listeners with expired SYNs (or a
+                    // contended listen lock) for the blocking sweep below.
+                    if sweep_time_wait && has_listen {
+                        let needs_syn_sweep = match sock.listen.try_lock() {
+                            Some(listen_guard) => listen_guard
+                                .as_ref()
+                                .is_some_and(|l| l.has_expired_syn(current_time_ms)),
+                            None => true,
                         };
-                        current_time_ms.saturating_sub(last_ref)
-                            >= tcp_state.control.keepalive_interval_ms
-                    };
-
-                    if probe_due {
-                        if tcp_state.control.keepalive_probes_sent
-                            >= tcp_state.control.keepalive_probes_max
-                        {
-                            // Connection dead — terminal transition is deferred
-                            // until a cleanup worklist slot is guaranteed. Keep
-                            // an open user descriptor alive with ETIMEDOUT.
-                            should_cleanup = true;
-                            cleanup_kind = TimerCleanupKind::KeepaliveTimeout;
-                        } else {
-                            // Send keepalive probe: seq = snd_una - 1 to elicit ACK
-                            let advertised_wnd = Self::current_adv_window(&tcp_state.control);
-                            if keepalive_probes.ensure_capacity_for(1).is_ok() {
-                                let probe_seq = tcp_state.control.snd_una.wrapping_sub(1);
-                                let probe_ack = tcp_state.control.rcv_nxt;
-                                let built =
-                                    if let Some((local_ip6, local_port, remote_ip6, remote_port)) =
-                                        v6_key_parts
-                                    {
-                                        crate::tcp::build_tcp_segment_v6(
-                                            local_ip6,
-                                            remote_ip6,
-                                            local_port,
-                                            remote_port,
-                                            probe_seq,
-                                            probe_ack,
-                                            TCP_FLAG_ACK,
-                                            advertised_wnd,
-                                            &[],
-                                        )
-                                        .ok()
-                                        .map(|packet| {
-                                            (
-                                                KeepaliveTarget::V6 {
-                                                    src: local_ip6,
-                                                    dst: remote_ip6,
-                                                    hops: sock.ipv6_unicast_hops(),
-                                                    tc: sock.ipv6_tclass(),
-                                                    egress_route: meta.v6_egress_route,
-                                                },
-                                                packet,
-                                            )
-                                        })
-                                    } else if let Some((
-                                        local_ip,
-                                        local_port,
-                                        remote_ip,
-                                        remote_port,
-                                    )) = key_parts
-                                    {
-                                        Self::try_build_tcb_segment(
-                                            &mut tcp_state.control,
-                                            local_ip,
-                                            remote_ip,
-                                            local_port,
-                                            remote_port,
-                                            probe_seq,
-                                            probe_ack,
-                                            TCP_FLAG_ACK,
-                                            advertised_wnd,
-                                            &[],
-                                            current_time_ms,
-                                        )
-                                        .ok()
-                                        .map(|packet| (KeepaliveTarget::V4(remote_ip), packet))
-                                    } else {
-                                        None
-                                    };
-                                if let Some((target, probe)) = built {
-                                    Self::publish_timer_work(
-                                        &mut keepalive_probes,
-                                        KeepaliveWork {
-                                            sock: sock.clone(),
-                                            tcb_waiters: tcp_state.state_waiters.clone(),
-                                            target,
-                                            packet: probe,
-                                            net_ns_id: sock.net_ns_id.0,
-                                            ack_generation: tcp_state.control.peer_ack_generation,
-                                            keepalive_ack_generation: tcp_state
-                                                .control
-                                                .keepalive_ack_generation,
-                                            sent_at_ms: current_time_ms,
-                                        },
-                                    );
-                                    tcp_state.control.keepalive_probe_in_flight = true;
-                                } else {
-                                    collection_complete = false;
-                                }
+                        if needs_syn_sweep {
+                            if listeners_to_sweep.ensure_capacity_for(1).is_ok() {
+                                Self::publish_timer_work(&mut listeners_to_sweep, sock.clone());
                             } else {
                                 collection_complete = false;
                             }
                         }
                     }
                 }
-
-                // Build and publish FIN retransmission work while the same TCB
-                // identity/state lock used for detection is still held. Packet
-                // and worklist allocation complete before retry counters move.
-                if need_fin_retransmit && !should_cleanup {
-                    if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts {
-                        if matches!(
-                            tcp_state.control.state,
-                            TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
-                        ) && tcp_state.control.fin_sent
-                            && !tcp_state.control.fin_retransmit_in_flight
-                            && tcp_state.control.fin_attempts() < TCP_MAX_FIN_RETRIES
-                        {
-                            let window_after = tcp_state
-                                .control
-                                .rcv_wnd
-                                .saturating_sub(tcp_state.control.recv_buffer.len() as u32);
-                            let seq = tcp_state.control.snd_nxt.wrapping_sub(1);
-                            let ack = tcp_state.control.rcv_nxt;
-
-                            let prepared = if fin_retransmit.ensure_capacity_for(1).is_err() {
-                                None
-                            } else {
-                                let adv_wnd =
-                                    Self::encode_adv_window(&tcp_state.control, window_after);
-                                Self::try_build_tcb_segment(
-                                    &mut tcp_state.control,
-                                    local_ip,
-                                    remote_ip,
-                                    local_port,
-                                    remote_port,
-                                    seq,
-                                    ack,
-                                    TCP_FLAG_FIN | TCP_FLAG_ACK,
-                                    adv_wnd,
-                                    &[],
-                                    current_time_ms,
-                                )
-                                .ok()
-                            };
-                            if let Some(segment) = prepared {
-                                Self::publish_timer_work(
-                                    &mut fin_retransmit,
-                                    FinRetransmitWork {
-                                        sock: sock.clone(),
-                                        dst_ip: remote_ip,
-                                        packet: segment,
-                                        net_ns_id: sock.net_ns_id.0,
-                                    },
-                                );
-                                tcp_state.control.fin_retransmit_in_flight = true;
-                            } else {
-                                tcp_state.control.record_fin_failure(current_time_ms);
-                            }
-                        }
-                    }
-                }
-
-                // This is the cleanup commit point for every
-                // blocking timer kind (TIME_WAIT, FIN_WAIT_2, FIN retry, data
-                // retry, and keepalive). No observer can make ACK/FIN progress
-                // between the due-state proof and the Closed publication.
-                if should_cleanup {
-                    if cleanup_slot_ready {
-                        sock.publish_tcp_closed_locked(tcp_state);
-                        tcp_state.cleanup_in_progress = true;
-                        if matches!(
-                            cleanup_kind,
-                            TimerCleanupKind::KeepaliveTimeout | TimerCleanupKind::TimeoutClose
-                        ) {
-                            sock.set_pending_error(110); // ETIMEDOUT
-                            tcp_state.state_waiters.set_terminal_error(110);
-                            if cleanup_kind == TimerCleanupKind::KeepaliveTimeout
-                                && !sock.is_closed()
-                                && !tcp_state.control.recv_buffer.is_empty()
-                            {
-                                tcp_state.retained_for_unread_drain = true;
-                            }
-                        }
-                        Self::publish_timer_work(
-                            &mut to_cleanup,
-                            (sock.clone(), cleanup_kind, tcp_state.state_waiters.clone()),
-                        );
-                    } else {
-                        collection_complete = false;
-                    }
-                }
-            }
-            drop(tcp_guard);
-
-            // Defer SYN queue sweep outside sockets lock to avoid
-            // AB-BA deadlock with the RX SYN handler path.
-            if sweep_time_wait && sock.is_listening() {
-                if listeners_to_sweep.ensure_capacity_for(1).is_ok() {
-                    Self::publish_timer_work(&mut listeners_to_sweep, sock.clone());
-                } else {
-                    collection_complete = false;
+                if exhausted {
+                    break;
                 }
             }
         }
 
-        drop(sockets_guard);
+        if saw_dead_weak {
+            self.tcp_sockets
+                .write()
+                .retain(|_, weak| weak.strong_count() > 0);
+        }
 
-        // Sweep SYN queues after releasing sockets lock. The RX
-        // SYN handler acquires listen.lock() then sockets.write(); sweeping
-        // under sockets.read() then listen.lock() would create AB-BA deadlock.
+        // Sweep expired SYN queue entries in O(expired) time by popping from
+        // the front of each listener's time-ordered intrusive SYN list.
         if sweep_time_wait {
             for listener in &listeners_to_sweep {
                 let mut listen_guard = listener.listen.lock();
                 if let Some(listen_state) = listen_guard.as_mut() {
-                    loop {
-                        let expired_key = listen_state
-                            .syn_queue
-                            .iter()
-                            .find(|(_, pending)| {
-                                current_time_ms.saturating_sub(pending.syn_sent_at)
-                                    >= TCP_SYN_TIMEOUT_MS
-                            })
-                            .map(|(key, _)| *key);
-                        let Some(key) = expired_key else {
-                            break;
-                        };
+                    while listen_state.has_expired_syn_v4(current_time_ms) {
                         // Reserve the irreversible cleanup handoff before removing
                         // the SYN entry/counters. On OOM leave it queued for retry.
                         if syn_timeouts.ensure_capacity_for(1).is_err() {
                             collection_complete = false;
                             break;
                         }
-                        if let Some(pending) = listen_state.take_syn(&key, self) {
-                            // Remove any early-published TFO child from `accept_queue` so
-                            // `accept()` never dequeues an expired/retired socket ID.
-                            if let Some(pos) = listen_state
-                                .accept_queue
-                                .iter()
-                                .position(|c| c.id == pending.sock.id)
-                            {
-                                let _ = listen_state.accept_queue.remove_retaining_capacity(pos);
-                            }
-                            let rst_seg = {
-                                let mut tcb_guard = pending.sock.tcp.lock();
-                                if let Some(tcb) = tcb_guard.as_mut() {
-                                    // Key.0 is now NamespaceId; IPs/ports shifted by 1
-                                    let local_ip = Ipv4Addr(key.1.to_be_bytes());
-                                    let remote_ip = Ipv4Addr(key.3.to_be_bytes());
-                                    let seq = tcb.control.snd_nxt;
-                                    let ack = tcb.control.rcv_nxt;
-
-                                    try_build_tcp_segment_admitted(
-                                        local_ip,
-                                        remote_ip,
-                                        key.2,
-                                        key.4,
-                                        seq,
-                                        ack,
-                                        TCP_FLAG_RST | TCP_FLAG_ACK,
-                                        0,
-                                        &[],
-                                    )
-                                    .ok()
-                                } else {
-                                    None
-                                }
-                            };
-
-                            Self::publish_timer_work(
-                                &mut syn_timeouts,
-                                (pending.sock, Ipv4Addr(key.3.to_be_bytes()), rst_seg),
-                            );
-                        }
-                    }
-                    loop {
-                        let expired_v6 = listen_state
-                            .syn_queue_v6
-                            .iter()
-                            .find(|(_, pending)| {
-                                current_time_ms.saturating_sub(pending.syn_sent_at)
-                                    >= TCP_SYN_TIMEOUT_MS
-                            })
-                            .map(|(key, _)| *key);
-                        let Some(key) = expired_v6 else {
+                        let Some((key, pending)) =
+                            listen_state.pop_expired_syn_v4(current_time_ms, self)
+                        else {
                             break;
                         };
+                        // Remove any early-published TFO child from `accept_queue` so
+                        // `accept()` never dequeues an expired/retired socket ID.
+                        if let Some(pos) = listen_state
+                            .accept_queue
+                            .iter()
+                            .position(|c| c.id == pending.sock.id)
+                        {
+                            let _ = listen_state.accept_queue.remove_retaining_capacity(pos);
+                        }
+                        let rst_seg = {
+                            let mut tcb_guard = pending.sock.tcp.lock();
+                            if let Some(tcb) = tcb_guard.as_mut() {
+                                let local_ip = Ipv4Addr(key.1.to_be_bytes());
+                                let remote_ip = Ipv4Addr(key.3.to_be_bytes());
+                                let seq = tcb.control.snd_nxt;
+                                let ack = tcb.control.rcv_nxt;
+
+                                try_build_tcp_segment_admitted(
+                                    local_ip,
+                                    remote_ip,
+                                    key.2,
+                                    key.4,
+                                    seq,
+                                    ack,
+                                    TCP_FLAG_RST | TCP_FLAG_ACK,
+                                    0,
+                                    &[],
+                                )
+                                .ok()
+                            } else {
+                                None
+                            }
+                        };
+
+                        Self::publish_timer_work(
+                            &mut syn_timeouts,
+                            (pending.sock, Ipv4Addr(key.3.to_be_bytes()), rst_seg),
+                        );
+                    }
+                    while listen_state.has_expired_syn_v6(current_time_ms) {
                         if syn_timeouts.ensure_capacity_for(1).is_err() {
                             collection_complete = false;
                             break;
                         }
-                        if let Some(pending) = listen_state.take_syn_v6(&key, self) {
-                            Self::publish_timer_work(
-                                &mut syn_timeouts,
-                                (pending.sock, Ipv4Addr::UNSPECIFIED, None),
-                            );
-                        }
+                        let Some((_key, pending)) =
+                            listen_state.pop_expired_syn_v6(current_time_ms, self)
+                        else {
+                            break;
+                        };
+                        Self::publish_timer_work(
+                            &mut syn_timeouts,
+                            (pending.sock, Ipv4Addr::UNSPECIFIED, None),
+                        );
                     }
                 }
             }
@@ -23244,9 +24573,7 @@ impl SocketTable {
                 sock.waiters.wake_all();
             }
             if sock.is_closed() {
-                if self.sockets.write().remove(&sock.id).is_some() {
-                    self.dec_ns_count(sock.net_ns_id);
-                }
+                self.remove_socket_and_dec_ns(sock.id, sock.net_ns_id);
             }
         }
 
@@ -23303,9 +24630,7 @@ impl SocketTable {
             if let Some(seg) = rst_seg {
                 let _ = transmit_tcp_segment(dst_ip, &seg, child_ns);
             }
-            if self.sockets.write().remove(&child.id).is_some() {
-                self.dec_ns_count(child.net_ns_id);
-            }
+            self.remove_socket_and_dec_ns(child.id, child.net_ns_id);
         }
 
         while let Some(work) = fin_retransmit.pop() {
@@ -23638,9 +24963,7 @@ impl SocketTable {
         // guard prevents double-decrement when close_socket() or sweep_time_wait
         // already removed the socket from the map.
         if sock.is_closed() {
-            if self.sockets.write().remove(&sock.id).is_some() {
-                self.dec_ns_count(sock.net_ns_id);
-            }
+            self.remove_socket_and_dec_ns(sock.id, sock.net_ns_id);
         }
     }
 
@@ -25415,13 +26738,7 @@ impl SocketTable {
         SYN_COOKIES_VALIDATED.fetch_add(1, Ordering::Relaxed);
         let local = crate::ipv6::Ipv6Addr(local);
         let peer = crate::ipv6::Ipv6Addr(peer);
-        let has_live_v6_conn = || {
-            self.v6_tcp_conns
-                .lock()
-                .get(&key)
-                .and_then(|weak| weak.upgrade())
-                .is_some()
-        };
+        let has_live_v6_conn = || self.v6_tcp_conns.contains_live(&key);
         let Ok(child) = SocketState::try_new_arc(
             0,
             listener.domain,
@@ -25495,7 +26812,6 @@ impl SocketTable {
             key,
             child,
             &self.v6_tcp_conns,
-            Self::v6_conns_retain_accounted,
             None,
             &mut ct_committed,
         ) {
@@ -25588,10 +26904,7 @@ impl SocketTable {
         let mut cookie_completed = false;
         let mut checked_cgroup_id: Option<u64> = None;
         loop {
-            let existing = {
-                let v6c = self.v6_tcp_conns.lock();
-                v6c.get(&conn_key).and_then(|w| w.upgrade())
-            };
+            let existing = self.v6_tcp_conns.get_upgraded(&conn_key);
 
             if let Some(sock) = existing {
                 if checked_cgroup_id != Some(sock.cgroup_id) {
@@ -25895,18 +27208,21 @@ impl SocketTable {
                                     && header.seq_num == tcb.rcv_nxt.wrapping_sub(1)
                                     && seq_le(header.ack_num, tcb.snd_nxt);
                                 if is_keepalive_probe {
+                                    let now_ms = self.time_wait_now();
                                     tcb.keepalive_probes_sent = 0;
                                     tcb.keepalive_last_probe_ms = 0;
                                     tcb.keepalive_ack_generation =
                                         tcb.keepalive_ack_generation.wrapping_add(1);
-                                    tcb.last_activity = self.time_wait_now().max(1);
+                                    tcb.last_activity = now_ms.max(1);
                                     refresh_egress_route = true;
-                                    reply_flags = Some((
-                                        tcb.snd_nxt,
-                                        tcb.rcv_nxt,
-                                        TCP_FLAG_ACK,
-                                        cur_rcv_wnd as u16,
-                                    ));
+                                    if tcb.allow_oow_ack(now_ms) {
+                                        reply_flags = Some((
+                                            tcb.snd_nxt,
+                                            tcb.rcv_nxt,
+                                            TCP_FLAG_ACK,
+                                            cur_rcv_wnd as u16,
+                                        ));
+                                    }
                                 } else if self.allow_challenge_ack(&sock, self.time_wait_now()) {
                                     reply_flags = Some((
                                         tcb.snd_nxt,
@@ -26067,6 +27383,7 @@ impl SocketTable {
                             if (header.flags & TCP_FLAG_FIN) != 0
                                 && (header.flags & TCP_FLAG_ACK) != 0
                                 && header.seq_num == tcb.rcv_nxt
+                                && tcb.allow_oow_ack(self.time_wait_now())
                             {
                                 reply_flags = Some((
                                     tcb.snd_nxt,
@@ -26360,14 +27677,7 @@ impl SocketTable {
             // Closed port (non-RST): recheck live v6 connection before emitting RST
             // so a duplicate ACK racing with child acceptance + listener close never
             // resets the newly established connection.
-            if (header.flags & TCP_FLAG_ACK) != 0
-                && self
-                    .v6_tcp_conns
-                    .lock()
-                    .get(&conn_key)
-                    .and_then(|weak| weak.upgrade())
-                    .is_some()
-            {
+            if (header.flags & TCP_FLAG_ACK) != 0 && self.v6_tcp_conns.contains_live(&conn_key) {
                 return None;
             }
             if (header.flags & TCP_FLAG_RST) == 0 && self.allow_rst(net_ns_id, self.time_wait_now())
@@ -26439,11 +27749,7 @@ impl SocketTable {
         // storage before advancing `snd_nxt` so admission failure cannot create an
         // unrecoverable sequence gap on this retransmission-free loopback path.
         let peer_key = (sock.net_ns_id, rip6.0, rport, lip6.0, lport);
-        let peer_opt = self
-            .v6_tcp_conns
-            .lock()
-            .get(&peer_key)
-            .and_then(|w| w.upgrade());
+        let peer_opt = self.v6_tcp_conns.get_upgraded(&peer_key);
         if let Some(ref peer_sock) = peer_opt {
             let mut peer_guard = peer_sock.tcp.lock();
             if let Some(ref mut peer_st) = *peer_guard {
@@ -26524,9 +27830,7 @@ impl SocketTable {
             );
             let refreshed_peer = if peer_opt.is_none() {
                 self.v6_tcp_conns
-                    .lock()
-                    .get(&(sock.net_ns_id, rip6.0, rport, lip6.0, lport))
-                    .and_then(|w| w.upgrade())
+                    .get_upgraded(&(sock.net_ns_id, rip6.0, rport, lip6.0, lport))
             } else {
                 None
             };
@@ -26773,10 +28077,9 @@ mod tests {
                 tcb.snd_una = 100;
                 tcb.rcv_nxt = 100;
                 sock.attach_tcp(tcb).unwrap();
-                let mut conns = table.tcp_conns.lock();
-                conns.ensure_capacity_for(1).unwrap();
-                conns
-                    .insert_unique_reserved(
+                table
+                    .tcp_conns
+                    .try_insert_for_test(
                         tcp_map_key_from_parts(
                             NamespaceId(0),
                             Ipv4Addr::LOCALHOST,
@@ -26787,11 +28090,7 @@ mod tests {
                         Arc::downgrade(sock),
                     )
                     .unwrap();
-                let mut sockets = table.sockets.write();
-                sockets.ensure_capacity_for(1).unwrap();
-                sockets
-                    .insert_unique_reserved(sock.id, sock.clone())
-                    .unwrap();
+                table.insert_socket_for_test(sock);
             }
             for _ in 0..8 {
                 assert_eq!(
@@ -27143,7 +28442,7 @@ mod tests {
         );
 
         let publish_owner = |owner: &SocketArc| {
-            let mut conns = table.tcp_conns.lock();
+            let mut conns = table.tcp_conns.lock_shard(&key);
             conns
                 .ensure_capacity_for(1)
                 .expect("TCP registry admission");
@@ -27153,6 +28452,7 @@ mod tests {
             conns
                 .insert_unique_reserved(key, Arc::downgrade(owner))
                 .expect("exact TCP owner publication");
+            table.tcp_conns.inc_total();
             assert!(try_inc_active_conn(), "global active admission");
             owner.counted_in_active.store(true, Ordering::Release);
         };
@@ -27161,7 +28461,7 @@ mod tests {
         publish_owner(&stale);
         assert!(table.remove_tcp_conn_exact_owner(key, &stale));
         assert!(!stale.counted_in_active.load(Ordering::Acquire));
-        assert!(table.tcp_conns.lock().is_empty());
+        assert!(table.tcp_conns.is_empty());
         assert!(!table.per_ns_conn_counts.lock().contains_key(&namespace));
         assert_eq!(test_get_active_conn_count(), 0);
 
@@ -27172,9 +28472,7 @@ mod tests {
         assert!(
             table
                 .tcp_conns
-                .lock()
-                .get(&key)
-                .and_then(|weak| weak.upgrade())
+                .get_upgraded(&key)
                 .map_or(false, |owner| Arc::ptr_eq(&owner, &replacement)),
             "stale cleanup removed the replacement owner"
         );
@@ -27190,7 +28488,7 @@ mod tests {
         assert!(table.remove_tcp_conn_exact_owner(key, &replacement));
         assert!(!table.remove_tcp_conn_exact_owner(key, &replacement));
         assert!(!replacement.counted_in_active.load(Ordering::Acquire));
-        assert!(table.tcp_conns.lock().is_empty());
+        assert!(table.tcp_conns.is_empty());
         assert!(!table.per_ns_conn_counts.lock().contains_key(&namespace));
         assert_eq!(test_get_active_conn_count(), 0);
 
@@ -27206,25 +28504,23 @@ mod tests {
         let dead_weak = Arc::downgrade(&dead);
         drop(dead);
         {
-            let mut conns = table.tcp_conns.lock();
+            let mut conns = table.tcp_conns.lock_shard(&key);
             table
                 .try_inc_ns_conn(namespace)
                 .expect("dead-Weak namespace admission");
             conns
                 .insert_unique_reserved(key, dead_weak)
                 .expect("dead-Weak registry publication");
+            table.tcp_conns.inc_total();
         }
         assert!(!table.remove_tcp_conn_exact_owner(key, &stale));
-        assert!(table.tcp_conns.lock().contains_key(&key));
+        assert!(table.tcp_conns.contains_key(&key));
         assert_eq!(
             table.per_ns_conn_counts.lock().get(&namespace).copied(),
             Some(1)
         );
-        {
-            let mut conns = table.tcp_conns.lock();
-            table.conns_retain_accounted(&mut conns);
-        }
-        assert!(table.tcp_conns.lock().is_empty());
+        table.prune_dead_tcp_conns_v4();
+        assert!(table.tcp_conns.is_empty());
         assert!(!table.per_ns_conn_counts.lock().contains_key(&namespace));
     }
 
@@ -27417,8 +28713,8 @@ mod tests {
         assert_eq!(test_get_half_open_count(), 0);
         assert_eq!(test_get_active_conn_count(), 1);
         assert!(table.per_ns_syn_counts.lock().is_empty());
-        assert!(table.tcp_conns.lock().is_empty());
-        assert_eq!(table.v6_tcp_conns.lock().len(), 1);
+        assert!(table.tcp_conns.is_empty());
+        assert_eq!(table.v6_tcp_conns.len(), 1);
         assert_eq!(table.sockets.read().len(), 1);
         assert_eq!(table.per_ns_conn_counts.lock().get(&ns).copied(), Some(1));
 
@@ -27523,7 +28819,7 @@ mod tests {
 
         assert_eq!(table.next_socket_id.load(Ordering::Relaxed), 1);
         assert!(table.sockets.read().is_empty());
-        assert!(table.tcp_conns.lock().is_empty());
+        assert!(table.tcp_conns.is_empty());
         assert!(table.per_ns_counts.lock().is_empty());
         assert!(table.per_ns_conn_counts.lock().is_empty());
         assert!(table.per_ns_syn_counts.lock().is_empty());
@@ -27575,15 +28871,10 @@ mod tests {
             .expect("simultaneous-open waiter admission");
 
         let key = tcp_map_key_from_parts(namespace, local_ip, local_port, remote_ip, remote_port);
-        {
-            let mut conns = table.tcp_conns.lock();
-            conns
-                .ensure_capacity_for(1)
-                .expect("connection-map admission");
-            conns
-                .insert_unique_reserved(key, Arc::downgrade(&sock))
-                .expect("simultaneous-open publication");
-        }
+        table
+            .tcp_conns
+            .try_insert_for_test(key, Arc::downgrade(&sock))
+            .expect("simultaneous-open publication");
 
         let header = TcpHeader::new(
             remote_port,
@@ -27740,15 +29031,10 @@ mod tests {
             .expect("active-handshake waiter admission");
 
         let key = tcp_map_key_from_parts(namespace, local_ip, local_port, remote_ip, remote_port);
-        {
-            let mut conns = table.tcp_conns.lock();
-            conns
-                .ensure_capacity_for(1)
-                .expect("connection-map admission");
-            conns
-                .insert_unique_reserved(key, Arc::downgrade(&sock))
-                .expect("active-handshake publication");
-        }
+        table
+            .tcp_conns
+            .try_insert_for_test(key, Arc::downgrade(&sock))
+            .expect("active-handshake publication");
 
         let header = TcpHeader::new(
             remote_port,
@@ -27881,15 +29167,10 @@ mod tests {
         sock.attach_tcp(tcb).expect("active-open waiter admission");
 
         let key = tcp_map_key_from_parts(namespace, local_ip, local_port, remote_ip, remote_port);
-        {
-            let mut conns = table.tcp_conns.lock();
-            conns
-                .ensure_capacity_for(1)
-                .expect("connection-map admission");
-            conns
-                .insert_unique_reserved(key, Arc::downgrade(&sock))
-                .expect("active-open publication");
-        }
+        table
+            .tcp_conns
+            .try_insert_for_test(key, Arc::downgrade(&sock))
+            .expect("active-open publication");
         let options = TcpOptions::default();
         let state = |sock: &SocketArc| {
             sock.tcp
@@ -28156,13 +29437,10 @@ mod tests {
         tcb.send_buffer_bytes = 4;
         sock.attach_tcp(tcb).unwrap();
         let key = tcp_map_key_from_parts(ns, local, 31000, remote, 41000);
-        {
-            let mut conns = table.tcp_conns.lock();
-            conns.ensure_capacity_for(1).unwrap();
-            conns
-                .insert_unique_reserved(key, Arc::downgrade(&sock))
-                .unwrap();
-        }
+        table
+            .tcp_conns
+            .try_insert_for_test(key, Arc::downgrade(&sock))
+            .unwrap();
 
         let mut work = None;
         let duplicate = TcpHeader::new(41000, 31000, 10, 100, TCP_FLAG_ACK, 4096);
@@ -28669,15 +29947,7 @@ mod tests {
         sock.bind_local(tcb.key.local_ip, tcb.key.local_port);
         sock.set_remote(tcb.key.remote_ip, tcb.key.remote_port);
         sock.attach_tcp(tcb).expect("timer test waiter admission");
-        {
-            let mut sockets = table.sockets.write();
-            sockets
-                .ensure_capacity_for(1)
-                .expect("timer registry admission");
-            sockets
-                .insert_unique_reserved(sock.id, sock.clone())
-                .expect("timer socket publication");
-        }
+        table.insert_socket_for_test(&sock);
 
         table
             .fail_next_timer_cleanup_reserve
@@ -28771,15 +30041,7 @@ mod tests {
         tcb.last_activity = 999_999;
         sock.attach_tcp(tcb)
             .expect("timer progress waiter admission");
-        {
-            let mut sockets = table.sockets.write();
-            sockets
-                .ensure_capacity_for(1)
-                .expect("timer registry admission");
-            sockets
-                .insert_unique_reserved(sock.id, sock.clone())
-                .expect("timer socket publication");
-        }
+        table.insert_socket_for_test(&sock);
 
         assert!(table.run_tcp_timers_blocking(1_000_000, true));
         let guard = sock.tcp.lock();
@@ -28829,7 +30091,7 @@ mod tests {
             .is_none());
         assert_eq!(table.next_socket_id.load(Ordering::Relaxed), 1);
         assert_eq!(table.sockets.read().len(), 1);
-        assert!(table.tcp_conns.lock().is_empty());
+        assert!(table.tcp_conns.is_empty());
         assert!(listen.syn_queue.is_empty());
         assert!(table.per_ns_counts.lock().is_empty());
         assert!(table.per_ns_conn_counts.lock().is_empty());
@@ -29084,7 +30346,7 @@ mod tests {
         );
         assert_eq!(table.next_socket_id.load(Ordering::Relaxed), 1);
         assert_eq!(table.sockets.read().len(), 1);
-        assert!(table.tcp_conns.lock().is_empty());
+        assert!(table.tcp_conns.is_empty());
         let listen = listener.listen.lock();
         assert!(listen.as_ref().unwrap().accept_queue.is_empty());
         drop(listen);
@@ -29339,7 +30601,7 @@ mod tests {
         assert!(!table.sockets.read().contains_key(&sock.id));
         assert!(table.udp_bindings.lock().is_empty());
         assert!(table.tcp_bindings.lock().is_empty());
-        assert!(table.tcp_conns.lock().is_empty());
+        assert!(table.tcp_conns.is_empty());
         assert!(!table.per_ns_counts.lock().contains_key(&namespace));
         assert!(!table.per_ns_conn_counts.lock().contains_key(&namespace));
         assert!(!table.per_ns_syn_counts.lock().contains_key(&namespace));
@@ -29572,8 +30834,7 @@ mod tests {
             let socket_key = tcp_map_key_from_parts(ns, local, 20_000, peer, 443);
             table
                 .tcp_conns
-                .lock()
-                .try_insert(socket_key, Arc::downgrade(&sock))
+                .try_insert_for_test(socket_key, Arc::downgrade(&sock))
                 .unwrap();
             for (flags, now) in [(TCP_FLAG_SYN, 1), (TCP_FLAG_ACK, 3)] {
                 assert!(matches!(
@@ -29687,8 +30948,7 @@ mod tests {
             tcp_map_key_from_parts(NamespaceId(0), local_ip, local_port, remote_ip, remote_port);
         table
             .tcp_conns
-            .lock()
-            .try_insert(key, Arc::downgrade(&sock))
+            .try_insert_for_test(key, Arc::downgrade(&sock))
             .expect("hosted conn registry admission");
 
         let payload = [0x5a; 4];
@@ -30392,16 +31652,18 @@ mod tests {
 
         let key =
             tcp_map_key_from_parts(NamespaceId(0), local_ip, local_port, remote_ip, remote_port);
-        let conns = table.tcp_conns.lock();
-        assert_eq!(conns.len(), 1, "losing connects left ghost 4-tuples");
+        assert_eq!(
+            table.tcp_conns.len(),
+            1,
+            "losing connects left ghost 4-tuples"
+        );
         assert!(
-            conns
-                .get(&key)
-                .and_then(|entry| entry.upgrade())
+            table
+                .tcp_conns
+                .get_upgraded(&key)
                 .map_or(false, |owner| Arc::ptr_eq(&owner, &sock)),
             "published 4-tuple does not match committed socket metadata"
         );
-        drop(conns);
 
         let bindings = table.tcp_bindings.lock();
         assert_eq!(bindings.len(), 1, "connect race left ghost local bindings");
@@ -31838,7 +33100,7 @@ mod tests {
             TCP_FLAG_RST
         );
         assert!(listener.pop_accept_ready().is_none());
-        assert_eq!(table.v6_tcp_conns.lock().len(), 4);
+        assert_eq!(table.v6_tcp_conns.len(), 4);
 
         // When accept queue publication fails (backlog full), complete_cookie_v6
         // must return false so the caller emits an RFC 9293 RST instead of
@@ -31889,7 +33151,7 @@ mod tests {
         assert!(listener.pop_accept_ready().is_none());
         drop(child);
         assert_eq!(test_get_active_conn_count(), 0);
-        assert_eq!(table.v6_tcp_conns.lock().len(), 4);
+        assert_eq!(table.v6_tcp_conns.len(), 4);
 
         // A completing PSH|ACK carrying early payload must both establish the
         // cookie child and deliver the payload with exact accepted-byte accounting.
@@ -32280,7 +33542,7 @@ mod tests {
             .get(&ns)
             .copied()
             .unwrap_or(0);
-        let before_v6_conns = table.v6_tcp_conns.lock().len();
+        let before_v6_conns = table.v6_tcp_conns.len();
 
         // Passive 3-way handshake -> child sits unaccepted in listener's accept_queue.
         let syn = TcpHeader {
@@ -32309,7 +33571,7 @@ mod tests {
                 > before_ns_conns,
             "N-6: IPv6 passive connection must charge per-ns connection quota"
         );
-        assert_eq!(table.v6_tcp_conns.lock().len(), before_v6_conns + 1);
+        assert_eq!(table.v6_tcp_conns.len(), before_v6_conns + 1);
 
         let ack = TcpHeader {
             src_port: peer_port,
@@ -32345,7 +33607,7 @@ mod tests {
             .handle_tcp_v6_segment(ns, peer_ip, server_ip, &rst, &[])
             .is_none());
         assert_eq!(
-            table.v6_tcp_conns.lock().len(),
+            table.v6_tcp_conns.len(),
             before_v6_conns,
             "N-7: RST must remove IPv6 connection from v6_tcp_conns"
         );
@@ -32624,13 +33886,7 @@ mod tests {
         tcb.rcv_nxt = 201;
         tcb.last_activity = 1_000;
         sock.attach_tcp(tcb).expect("attach tcp");
-        {
-            let mut sockets = table.sockets.write();
-            sockets.ensure_capacity_for(1).expect("reserve sockets");
-            sockets
-                .insert_unique_reserved(sock.id, sock.clone())
-                .expect("insert socket");
-        }
+        table.insert_socket_for_test(&sock);
 
         // Apply SO_KEEPALIVE + TCP_KEEP{IDLE,INTVL,CNT} on an already-established socket.
         sock.set_keepalive(true);
@@ -32820,13 +34076,7 @@ mod tests {
         tcb.rcv_nxt = 601;
         tcb.last_activity = 1_000;
         sock.attach_tcp(tcb).expect("attach tcp");
-        {
-            let mut sockets = table.sockets.write();
-            sockets.ensure_capacity_for(1).expect("reserve sockets");
-            sockets
-                .insert_unique_reserved(sock.id, sock.clone())
-                .expect("insert socket");
-        }
+        table.insert_socket_for_test(&sock);
 
         sock.set_keepalive(true);
         sock.set_tcp_keepidle(7_201);
@@ -33432,7 +34682,7 @@ mod tests {
         global_table.close(client_v6.id);
         global_table.close(accepted_v6.id);
         global_table.close(server_v6.id);
-        assert!(!global_table.v6_tcp_conns.lock().contains_key(&ckey));
+        assert!(!global_table.v6_tcp_conns.contains_key(&ckey));
 
         let table = SocketTable::new();
 
@@ -33580,22 +34830,20 @@ mod tests {
         t2.last_activity = 1_000;
         s1.attach_tcp(t1).expect("attach s1");
         s2.attach_tcp(t2).expect("attach s2");
-        {
-            let mut conns = table.tcp_conns.lock();
-            conns.ensure_capacity_for(2).expect("reserve conns");
-            conns
-                .insert_unique_reserved(
-                    tcp_map_key_from_parts(ns_lo, lo, 42_001, lo, 42_002),
-                    Arc::downgrade(&s1),
-                )
-                .expect("insert s1 conn");
-            conns
-                .insert_unique_reserved(
-                    tcp_map_key_from_parts(ns_lo, lo, 42_002, lo, 42_001),
-                    Arc::downgrade(&s2),
-                )
-                .expect("insert s2 conn");
-        }
+        table
+            .tcp_conns
+            .try_insert_for_test(
+                tcp_map_key_from_parts(ns_lo, lo, 42_001, lo, 42_002),
+                Arc::downgrade(&s1),
+            )
+            .expect("insert s1 conn");
+        table
+            .tcp_conns
+            .try_insert_for_test(
+                tcp_map_key_from_parts(ns_lo, lo, 42_002, lo, 42_001),
+                Arc::downgrade(&s2),
+            )
+            .expect("insert s2 conn");
         for s in [&s1, &s2] {
             s.set_keepalive(true);
             s.set_tcp_keepidle(20);
@@ -35794,7 +37042,7 @@ mod tests {
         ));
         let active_pre_rb = test_get_active_conn_count();
         let sockets_pre_rb = table.sockets.read().len();
-        let tcp_conns_pre_rb = table.tcp_conns.lock().len();
+        let tcp_conns_pre_rb = table.tcp_conns.len();
         let next_id_pre_rb = table.next_socket_id.load(Ordering::Relaxed);
         let ns_count_pre_rb = table
             .per_ns_counts
@@ -35830,7 +37078,7 @@ mod tests {
         assert!(!rb_ct_committed);
         assert_eq!(test_get_active_conn_count(), active_pre_rb);
         assert_eq!(table.sockets.read().len(), sockets_pre_rb);
-        assert_eq!(table.tcp_conns.lock().len(), tcp_conns_pre_rb);
+        assert_eq!(table.tcp_conns.len(), tcp_conns_pre_rb);
         assert_eq!(table.next_socket_id.load(Ordering::Relaxed), next_id_pre_rb);
         assert_eq!(
             table
@@ -35882,8 +37130,7 @@ mod tests {
             let rst_key = tcp_map_key_from_parts(ns, server_ip, server_port, client_ip, p4);
             assert!(table
                 .tcp_conns
-                .lock()
-                .try_insert(rst_key, Arc::downgrade(&rst_sock))
+                .try_insert_for_test(rst_key, Arc::downgrade(&rst_sock))
                 .is_ok());
 
             let (_, old_inc) = ct.update_on_packet_with_incarnation(
@@ -35985,8 +37232,7 @@ mod tests {
         let sim_key = tcp_map_key_from_parts(ns, server_ip, p5, client_ip, server_port);
         assert!(table
             .tcp_conns
-            .lock()
-            .try_insert(sim_key, Arc::downgrade(&sim_sock))
+            .try_insert_for_test(sim_key, Arc::downgrade(&sim_sock))
             .is_ok());
 
         // 1. Outbound active SYN committed in conntrack.
@@ -36444,8 +37690,7 @@ mod tests {
         let act_key = tcp_map_key_from_parts(ns, server_ip, p7, client_ip, server_port);
         assert!(table
             .tcp_conns
-            .lock()
-            .try_insert(act_key, Arc::downgrade(&act_rst_sock))
+            .try_insert_for_test(act_key, Arc::downgrade(&act_rst_sock))
             .is_ok());
         let act_binding = table.bind_tcp_reply(&act_rst_sock, act_tok);
         let act_syn_hdr = TcpHeader {
@@ -36553,8 +37798,7 @@ mod tests {
         let d_key = tcp_map_key_from_parts(ns, server_ip, p8, client_ip, server_port);
         assert!(table
             .tcp_conns
-            .lock()
-            .try_insert(d_key, Arc::downgrade(&act_data_sock))
+            .try_insert_for_test(d_key, Arc::downgrade(&act_data_sock))
             .is_ok());
         assert!(matches!(
             ct.update_on_egress_transaction(
@@ -36705,8 +37949,7 @@ mod tests {
         let ov_key = tcp_map_key_from_parts(ns, server_ip, p9, client_ip, server_port);
         assert!(table
             .tcp_conns
-            .lock()
-            .try_insert(ov_key, Arc::downgrade(&ov_sock))
+            .try_insert_for_test(ov_key, Arc::downgrade(&ov_sock))
             .is_ok());
         let ov_peer_sa = TcpHeader {
             src_port: server_port,
@@ -36811,8 +38054,7 @@ mod tests {
         let dr_key = tcp_map_key_from_parts(drain_ns, server_ip, p10, client_ip, server_port);
         assert!(table
             .tcp_conns
-            .lock()
-            .try_insert(dr_key, Arc::downgrade(&drain_sock))
+            .try_insert_for_test(dr_key, Arc::downgrade(&drain_sock))
             .is_ok());
         assert!(matches!(
             ct.update_on_egress_transaction(
@@ -37092,8 +38334,7 @@ mod tests {
         let fb_key = tcp_map_key_from_parts(tfo_fb_ns, server_ip, p12, fb_peer_ip, server_port);
         assert!(table
             .tcp_conns
-            .lock()
-            .try_insert(fb_key, Arc::downgrade(&fb_sock))
+            .try_insert_for_test(fb_key, Arc::downgrade(&fb_sock))
             .is_ok());
         // Seed initial conntrack flow for the TFO SYN.
         assert!(matches!(
@@ -37237,8 +38478,7 @@ mod tests {
         sock_a.attach_tcp(tcb_a).expect("attach endpoint A TCB");
         assert!(table
             .tcp_conns
-            .lock()
-            .try_insert(
+            .try_insert_for_test(
                 tcp_map_key_from_parts(ns, server_ip, p13_a, client_ip, p13_b),
                 Arc::downgrade(&sock_a)
             )
@@ -37252,8 +38492,7 @@ mod tests {
         sock_b.attach_tcp(tcb_b).expect("attach endpoint B TCB");
         assert!(table
             .tcp_conns
-            .lock()
-            .try_insert(
+            .try_insert_for_test(
                 tcp_map_key_from_parts(ns_b, client_ip, p13_b, server_ip, p13_a),
                 Arc::downgrade(&sock_b)
             )
@@ -37952,8 +39191,7 @@ mod tests {
             let st_key = tcp_map_key_from_parts(st_ns, server_ip, p15, st_peer_ip, server_port);
             assert!(table
                 .tcp_conns
-                .lock()
-                .try_insert(st_key, Arc::downgrade(&st_sock))
+                .try_insert_for_test(st_key, Arc::downgrade(&st_sock))
                 .is_ok());
             assert!(matches!(
                 ct.update_on_egress_transaction(
@@ -38080,8 +39318,7 @@ mod tests {
         let rep_key = tcp_map_key_from_parts(st_ns, server_ip, p16, st_peer_ip, server_port);
         assert!(table
             .tcp_conns
-            .lock()
-            .try_insert(rep_key, Arc::downgrade(&rep_sock))
+            .try_insert_for_test(rep_key, Arc::downgrade(&rep_sock))
             .is_ok());
         assert!(matches!(
             ct.update_on_egress_transaction(
@@ -38663,8 +39900,7 @@ mod tests {
         sock.attach_tcp(tcb).expect("attach tcp");
         table
             .tcp_conns
-            .lock()
-            .try_insert(
+            .try_insert_for_test(
                 (
                     ns,
                     u32::from_be_bytes(local_ip.0),
@@ -38975,8 +40211,7 @@ mod tests {
         let gen6 = sock6.active_tcp_conn_gen();
         table
             .tcp_conns
-            .lock()
-            .try_insert(
+            .try_insert_for_test(
                 (
                     ns,
                     u32::from_be_bytes(local_ip.0),
@@ -39736,5 +40971,849 @@ mod tests {
         );
         table.close(udp6.id);
         drop(v6_if_guard);
+    }
+
+    /// Regression test for audit finding `net-socket-11` (#458):
+    /// Per-socket OOW / PAWS / unacceptable-ACK rate limiting (500 ms cooldown,
+    /// like Linux `tcp_invalid_ratelimit`) across IPv4 & IPv6 synchronized and
+    /// closing states, while segments carrying new in-window data are never
+    /// suppressed by the rate limiter.
+    #[test]
+    fn net_socket_11_oow_paws_and_unacceptable_ack_ratelimited() {
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+
+        let table = SocketTable::new();
+        let ns = NamespaceId(45_811);
+        let local_ip = Ipv4Addr([10, 45, 8, 1]);
+        let remote_ip = Ipv4Addr([10, 45, 8, 2]);
+        let local_port = 41_111u16;
+        let remote_port = 51_111u16;
+
+        // 1. IPv4 Established with RFC 7323 Timestamps: 1000 mixed OOW, PAWS,
+        //    and unacceptable-ACK segments within 1 second -> at most 2 ACKs
+        //    (<= 3), then legitimate new in-window data elicits an immediate ACK
+        //    even inside the 500 ms OOW cooldown window.
+        let sock = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create IPv4 socket");
+        let mut tcb =
+            TcpControlBlock::new_client(local_ip, local_port, remote_ip, remote_port, 1_000);
+        tcb.state = TcpState::Established;
+        tcb.snd_una = 1_000;
+        tcb.snd_nxt = 1_200;
+        tcb.rcv_nxt = 5_000;
+        tcb.rcv_wnd = 4_096;
+        tcb.ts_enabled = true;
+        tcb.ts_recent = 1_000;
+        tcb.ts_recent_age_ms = 1_000;
+        tcb.last_ack_sent = 5_000;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach IPv4 TCB");
+        let key = tcp_map_key_from_parts(ns, local_ip, local_port, remote_ip, remote_port);
+        table
+            .tcp_conns
+            .try_insert_for_test(key, Arc::downgrade(&sock))
+            .expect("insert IPv4 conn");
+
+        let mut emitted_acks = 0usize;
+        for i in 0..1_000u64 {
+            let now_ms = 1_000 + i;
+            table.time_wait_clock.store(now_ms, Ordering::Release);
+            let (seq, ack, ts_val) = match i % 4 {
+                0 => (100u32, 1_100u32, 1_000u32 + i as u32), // OOW sequence
+                1 => (5_000u32, 1_100u32, 500u32),            // PAWS failure (ts_val < ts_recent)
+                2 => (5_000u32, 1_500u32, 1_000u32 + i as u32), // unacceptable ACK (> snd_nxt)
+                _ => (5_000u32, 900u32, 1_000u32 + i as u32), // unacceptable ACK (< snd_una)
+            };
+            let hdr = TcpHeader::new(remote_port, local_port, seq, ack, TCP_FLAG_ACK, 4096);
+            let opts = TcpOptions {
+                timestamps: Some((ts_val, 0)),
+                ..TcpOptions::default()
+            };
+            if table
+                .process_tcp_segment(
+                    ns,
+                    remote_ip,
+                    local_ip,
+                    &hdr,
+                    &[],
+                    &opts,
+                    &mut None,
+                    &mut false,
+                    &mut None,
+                )
+                .is_some()
+            {
+                emitted_acks += 1;
+            }
+        }
+        assert!(
+            emitted_acks >= 1 && emitted_acks <= 3,
+            "1000 OOW/PAWS/unacceptable-ACK segments in 1s must emit a bounded few ACKs, got {emitted_acks}"
+        );
+
+        // Trigger a fresh OOW ACK at t=2_500, then immediately at t=2_501
+        // (strictly inside the 500 ms OOW cooldown) send legitimate new in-window
+        // data and verify the ACK is NOT suppressed.
+        table.time_wait_clock.store(2_500, Ordering::Release);
+        let oow_hdr = TcpHeader::new(remote_port, local_port, 100, 1_100, TCP_FLAG_ACK, 4096);
+        let valid_ts = TcpOptions {
+            timestamps: Some((3_000, 0)),
+            ..TcpOptions::default()
+        };
+        assert!(
+            table
+                .process_tcp_segment(
+                    ns,
+                    remote_ip,
+                    local_ip,
+                    &oow_hdr,
+                    &[],
+                    &valid_ts,
+                    &mut None,
+                    &mut false,
+                    &mut None,
+                )
+                .is_some(),
+            "first OOW after cooldown should emit one ACK"
+        );
+        table.time_wait_clock.store(2_501, Ordering::Release);
+        let data_hdr = TcpHeader::new(
+            remote_port,
+            local_port,
+            5_000,
+            1_100,
+            TCP_FLAG_ACK | TCP_FLAG_PSH,
+            4096,
+        );
+        let data_ack = table.process_tcp_segment(
+            ns, remote_ip, local_ip, &data_hdr, b"hello", &valid_ts, &mut None, &mut false,
+            &mut None,
+        );
+        assert!(
+            data_ack.is_some(),
+            "new in-window data must always elicit an ACK even within the OOW cooldown"
+        );
+        assert_eq!(
+            sock.tcp.lock().as_ref().unwrap().control.rcv_nxt,
+            5_005,
+            "new in-window data must advance rcv_nxt"
+        );
+        table.close(sock.id);
+
+        // 2. IPv4 closing states (FinWait1, FinWait2, CloseWait, Closing, LastAck, TimeWait):
+        //    200 OOW / unacceptable-ACK / retransmitted-FIN segments in 1s -> <= 3 ACKs each.
+        for (idx, state) in [
+            TcpState::FinWait1,
+            TcpState::FinWait2,
+            TcpState::CloseWait,
+            TcpState::Closing,
+            TcpState::LastAck,
+            TcpState::TimeWait,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lport = 41_200 + idx as u16;
+            let rport = 51_200 + idx as u16;
+            let s = table
+                .create_tcp_socket(test_label(), ns)
+                .expect("create closing socket");
+            let mut c = TcpControlBlock::new_client(local_ip, lport, remote_ip, rport, 2_000);
+            c.state = state;
+            c.snd_una = 2_000;
+            c.snd_nxt = 2_001;
+            c.rcv_nxt = 6_000;
+            c.rcv_wnd = 4_096;
+            c.fin_sent = matches!(
+                state,
+                TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck | TcpState::TimeWait
+            );
+            c.fin_received = matches!(
+                state,
+                TcpState::CloseWait | TcpState::Closing | TcpState::LastAck | TcpState::TimeWait
+            );
+            s.bind_local(local_ip, lport);
+            s.set_remote(remote_ip, rport);
+            s.attach_tcp(c).expect("attach closing TCB");
+            let k = tcp_map_key_from_parts(ns, local_ip, lport, remote_ip, rport);
+            table
+                .tcp_conns
+                .try_insert_for_test(k, Arc::downgrade(&s))
+                .expect("insert closing conn");
+
+            let mut acks = 0usize;
+            for step in 0..200u64 {
+                table
+                    .time_wait_clock
+                    .store(3_000 + step * 5, Ordering::Release);
+                let hdr = if state == TcpState::TimeWait {
+                    TcpHeader::new(
+                        rport,
+                        lport,
+                        5_999, // retransmitted FIN (rcv_nxt - 1)
+                        2_001,
+                        TCP_FLAG_ACK | TCP_FLAG_FIN,
+                        4096,
+                    )
+                } else if step % 2 == 0 {
+                    TcpHeader::new(rport, lport, 100, 2_000, TCP_FLAG_ACK, 4096)
+                // OOW
+                } else {
+                    TcpHeader::new(rport, lport, 6_000, 2_999, TCP_FLAG_ACK, 4096)
+                    // bad ACK
+                };
+                if table
+                    .process_tcp_segment(
+                        ns,
+                        remote_ip,
+                        local_ip,
+                        &hdr,
+                        &[],
+                        &TcpOptions::default(),
+                        &mut None,
+                        &mut false,
+                        &mut None,
+                    )
+                    .is_some()
+                {
+                    acks += 1;
+                }
+            }
+            assert!(
+                acks >= 1 && acks <= 3,
+                "state {state:?}: 200 OOW/bad-ACK/retrans-FIN segments in 1s emitted {acks} ACKs"
+            );
+            table.close(s.id);
+        }
+
+        // 3. IPv6 Established: 1000 mixed OOW, keepalive-probe, and unacceptable-ACK
+        //    segments within 1 second -> bounded few ACKs, while new in-window data
+        //    still delivers immediately.
+        let ns6 = NamespaceId(45_812);
+        let ctx = test_label().creator;
+        let server_ip6 = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let peer_ip6 = crate::ipv6::Ipv6Addr([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let listener6 = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns6)
+            .expect("create v6 listener");
+        table
+            .bind_tcp_v6(
+                &listener6,
+                &ctx,
+                CapId::INVALID,
+                server_ip6,
+                Some(19_811),
+                true,
+            )
+            .expect("bind v6");
+        table
+            .listen(&listener6, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v6");
+        table.time_wait_clock.store(4_000, Ordering::Release);
+        let syn6 = TcpHeader::new(49_811, 19_811, 8_000, 0, TCP_FLAG_SYN, TCP_DEFAULT_WINDOW);
+        let (_, _, sa6_raw) = table
+            .handle_tcp_v6_segment(ns6, peer_ip6, server_ip6, &syn6, &[])
+            .expect("v6 SYN-ACK");
+        let sa6 = crate::tcp::parse_tcp_header(&sa6_raw).expect("parse v6 SYN-ACK");
+        let ack6 = TcpHeader::new(
+            49_811,
+            19_811,
+            8_001,
+            sa6.seq_num.wrapping_add(1),
+            TCP_FLAG_ACK,
+            TCP_DEFAULT_WINDOW,
+        );
+        let _ = table.handle_tcp_v6_segment(ns6, peer_ip6, server_ip6, &ack6, &[]);
+        let child6 = listener6.pop_accept_ready().expect("v6 accepted child");
+
+        let mut v6_acks = 0usize;
+        for i in 0..1_000u64 {
+            table.time_wait_clock.store(5_000 + i, Ordering::Release);
+            let hdr = match i % 3 {
+                0 => TcpHeader::new(
+                    49_811,
+                    19_811,
+                    100, // OOW
+                    sa6.seq_num.wrapping_add(1),
+                    TCP_FLAG_ACK,
+                    TCP_DEFAULT_WINDOW,
+                ),
+                1 => TcpHeader::new(
+                    49_811,
+                    19_811,
+                    8_000, // keepalive probe (rcv_nxt - 1)
+                    sa6.seq_num.wrapping_add(1),
+                    TCP_FLAG_ACK,
+                    TCP_DEFAULT_WINDOW,
+                ),
+                _ => TcpHeader::new(
+                    49_811,
+                    19_811,
+                    8_001,
+                    sa6.seq_num.wrapping_add(999), // unacceptable ACK (> snd_nxt)
+                    TCP_FLAG_ACK,
+                    TCP_DEFAULT_WINDOW,
+                ),
+            };
+            if table
+                .handle_tcp_v6_segment(ns6, peer_ip6, server_ip6, &hdr, &[])
+                .is_some()
+            {
+                v6_acks += 1;
+            }
+        }
+        assert!(
+            v6_acks >= 1 && v6_acks <= 6,
+            "1000 IPv6 OOW/keepalive/unacceptable-ACK segments in 1s must emit bounded few ACKs, got {v6_acks}"
+        );
+
+        // New in-window IPv6 data immediately inside the cooldown still receives an ACK.
+        table.time_wait_clock.store(5_999, Ordering::Release);
+        let v6_data = TcpHeader::new(
+            49_811,
+            19_811,
+            8_001,
+            sa6.seq_num.wrapping_add(1),
+            TCP_FLAG_ACK | TCP_FLAG_PSH,
+            TCP_DEFAULT_WINDOW,
+        );
+        assert!(
+            table
+                .handle_tcp_v6_segment(ns6, peer_ip6, server_ip6, &v6_data, b"world")
+                .is_some(),
+            "new in-window IPv6 data must elicit an immediate ACK"
+        );
+        assert_eq!(
+            child6
+                .tcp
+                .lock()
+                .as_ref()
+                .unwrap()
+                .control
+                .recv_buffer
+                .len(),
+            5
+        );
+        table.close(child6.id);
+        table.close(listener6.id);
+    }
+
+    /// Regression test for audit finding `net-socket-8` (#458) parts (a) & (b):
+    /// TCP connections are sharded across 64 hash buckets, normal `connect()`
+    /// and inbound passive `SYN` paths never trigger full-table
+    /// `conns_retain_accounted` scans across unrelated namespaces, and lazy
+    /// cross-shard dead-Weak pruning runs only when a cap is actually hit.
+    #[test]
+    fn net_socket_8_sharded_conns_no_full_scan_on_connect_or_syn() {
+        let _heavy_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+
+        let table = SocketTable::new();
+        let ctx = test_label().creator;
+        let ns_a1 = NamespaceId(45_821);
+        let ns_a2 = NamespaceId(45_822);
+        let ns_b = NamespaceId(45_823);
+
+        // Populate 512 active IPv4 connections across two unrelated namespaces
+        // (256 each, staying well within the 256 KiB hosted SocketObject budget).
+        let anchor_a1 = table
+            .create_tcp_socket(test_label(), ns_a1)
+            .expect("anchor_a1");
+        let anchor_a2 = table
+            .create_tcp_socket(test_label(), ns_a2)
+            .expect("anchor_a2");
+        let mut keys_a = Vec::with_capacity(512);
+        for i in 0..256u32 {
+            let k1 = tcp_map_key_from_parts(
+                ns_a1,
+                Ipv4Addr([10, 1, (i >> 8) as u8, (i & 0xff) as u8]),
+                30_000 + (i % 16) as u16,
+                Ipv4Addr([10, 2, 0, 1]),
+                80 + (i / 16) as u16,
+            );
+            table
+                .try_insert_tcp_conn_v4(k1, &anchor_a1)
+                .expect("insert ns_a1 conn");
+            keys_a.push((k1, &anchor_a1));
+
+            let k2 = tcp_map_key_from_parts(
+                ns_a2,
+                Ipv4Addr([10, 3, (i >> 8) as u8, (i & 0xff) as u8]),
+                30_000 + (i % 16) as u16,
+                Ipv4Addr([10, 4, 0, 1]),
+                443 + (i / 16) as u16,
+            );
+            table
+                .try_insert_tcp_conn_v4(k2, &anchor_a2)
+                .expect("insert ns_a2 conn");
+            keys_a.push((k2, &anchor_a2));
+        }
+        assert_eq!(table.tcp_conns.len(), 512);
+        assert!(
+            table.tcp_conns.populated_shard_count() >= 48,
+            "512 connections must spread across most of the 64 shards (populated={})",
+            table.tcp_conns.populated_shard_count()
+        );
+
+        // Reset full-prune counter and exercise active connect() + inbound passive SYN
+        // in unrelated namespace B: ZERO full-table scans may occur.
+        table.tcp_conn_full_prunes.store(0, Ordering::SeqCst);
+
+        let mut connect_socks = Vec::new();
+        for i in 0..16u16 {
+            let s = table.create_tcp_socket(test_label(), ns_b).expect("s");
+            let res = table.connect(
+                &s,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr([10, 50, 0, 1]),
+                Ipv4Addr([10, 50, 0, 2]),
+                9_000 + i,
+                Some(0),
+            );
+            assert!(res.is_ok(), "connect #{i} failed: {res:?}");
+            connect_socks.push(s);
+        }
+        assert_eq!(
+            table.tcp_conn_full_prunes.load(Ordering::SeqCst),
+            0,
+            "normal connect() hot path must never perform full-table dead-Weak scans"
+        );
+
+        let listener = table
+            .create_tcp_socket(test_label(), ns_b)
+            .expect("listener");
+        table
+            .bind_tcp(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr([10, 50, 0, 10]),
+                Some(8_080),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind listener");
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 32, true)
+            .expect("listen");
+        for i in 0..16u16 {
+            let syn = TcpHeader::new(42_000 + i, 8_080, 100 + i as u32, 0, TCP_FLAG_SYN, 4096);
+            let reply = table.process_tcp_segment(
+                ns_b,
+                Ipv4Addr([10, 50, 0, 20]),
+                Ipv4Addr([10, 50, 0, 10]),
+                &syn,
+                &[],
+                &TcpOptions::default(),
+                &mut None,
+                &mut false,
+                &mut None,
+            );
+            assert!(reply.is_some(), "passive SYN #{i} should produce SYN-ACK");
+        }
+        assert_eq!(
+            table.tcp_conn_full_prunes.load(Ordering::SeqCst),
+            0,
+            "inbound passive SYN hot path must never perform full-table dead-Weak scans"
+        );
+
+        // Clean up phase-1 connections before testing the per-namespace cap-hit
+        // lazy prune in isolation (keeps total SocketObject usage bounded).
+        for s in connect_socks {
+            table.close(s.id);
+        }
+        table.close(listener.id);
+        for (k, anchor) in keys_a {
+            assert!(table.remove_tcp_conn_exact_owner(k, anchor));
+        }
+        table.close(anchor_a1.id);
+        table.close(anchor_a2.id);
+
+        // Verify lazy cap-hit pruning DOES kick in when a namespace hits MAX_CONNS_PER_NS
+        // with dead Weak entries, reclaiming them so a new live connection succeeds.
+        let ns_cap = NamespaceId(45_824);
+        {
+            let doomed =
+                test_socket_in_ns(0x458_999, SocketType::Stream, SocketProtocol::Tcp, ns_cap);
+            for i in 0..SocketTable::MAX_CONNS_PER_NS {
+                let k = tcp_map_key_from_parts(
+                    ns_cap,
+                    Ipv4Addr([10, 99, (i >> 8) as u8, (i & 0xff) as u8]),
+                    20_000 + (i % 16) as u16,
+                    Ipv4Addr([10, 99, 250, 1]),
+                    80 + (i / 16) as u16,
+                );
+                table
+                    .try_insert_tcp_conn_v4(k, &doomed)
+                    .expect("fill ns_cap to limit");
+            }
+            // Drop the sole strong reference so all 1024 entries become dead Weaks.
+        }
+        table.tcp_conn_full_prunes.store(0, Ordering::SeqCst);
+        let survivor = table
+            .create_tcp_socket(test_label(), ns_cap)
+            .expect("survivor");
+        let survivor_key = tcp_map_key_from_parts(
+            ns_cap,
+            Ipv4Addr([10, 99, 200, 1]),
+            55_555,
+            Ipv4Addr([10, 99, 250, 2]),
+            80,
+        );
+        table
+            .try_insert_tcp_conn_v4(survivor_key, &survivor)
+            .expect("cap hit must lazily prune dead Weaks and admit new connection");
+        assert!(
+            table.tcp_conn_full_prunes.load(Ordering::SeqCst) >= 1,
+            "lazy full-table prune must fire when dead Weaks actually trigger cap"
+        );
+        assert_eq!(
+            table.per_ns_conn_counts.lock().get(&ns_cap).copied(),
+            Some(1),
+            "pruned dead Weaks must uncharge ns_cap leaving only the survivor"
+        );
+
+        assert!(table.remove_tcp_conn_exact_owner(survivor_key, &survivor));
+        table.close(survivor.id);
+    }
+
+    /// Regression test for audit finding `net-socket-8` (#458) part (c):
+    /// O(1) ephemeral TCP port allocation via `tcp_local_port_counts` skips
+    /// in-use connection ports without scanning `tcp_conns`, maintains exact
+    /// per-(ns, port) refcounts down to zero deletion, and `reap_dead_bindings`
+    /// is strictly scoped to the target namespace without touching unrelated
+    /// namespaces.
+    #[test]
+    fn net_socket_8_ephemeral_port_o1_index_and_ns_scoped_dead_binding_reap() {
+        let _heavy_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+
+        let table = SocketTable::new();
+        let ns_a = NamespaceId(45_831);
+        let ns_b = NamespaceId(45_832);
+        let sock_a = table.create_tcp_socket(test_label(), ns_a).expect("sock_a");
+
+        // Occupy 256 consecutive ephemeral ports solely via `tcp_conns` (NOT in
+        // `tcp_bindings`), plus a second connection sharing the first port to
+        // verify refcount 1 -> 2 -> 1 -> removed.
+        let mut inserted_keys = Vec::with_capacity(257);
+        for offset in 0..256u16 {
+            let port = EPHEMERAL_PORT_START + offset;
+            let k = tcp_map_key_from_parts(
+                ns_a,
+                Ipv4Addr([10, 60, 0, 1]),
+                port,
+                Ipv4Addr([10, 60, 0, 2]),
+                443,
+            );
+            table
+                .try_insert_tcp_conn_v4(k, &sock_a)
+                .expect("insert ephemeral conn");
+            inserted_keys.push((k, port));
+        }
+        let shared_port = EPHEMERAL_PORT_START;
+        let shared_key_2 = tcp_map_key_from_parts(
+            ns_a,
+            Ipv4Addr([10, 60, 0, 1]),
+            shared_port,
+            Ipv4Addr([10, 60, 0, 3]),
+            8443,
+        );
+        table
+            .try_insert_tcp_conn_v4(shared_key_2, &sock_a)
+            .expect("insert second conn on shared port");
+
+        // Verify the O(1) local-port index tracks every occupied port accurately.
+        {
+            let counts = table.tcp_local_port_counts.lock();
+            assert_eq!(counts.get(&(ns_a, shared_port)).copied(), Some(2));
+            for &(_, port) in &inserted_keys[1..] {
+                assert_eq!(counts.get(&(ns_a, port)).copied(), Some(1));
+            }
+        }
+
+        // Draw 1000 ephemeral ports via CSPRNG: must NEVER return any of the 256
+        // ports tracked in `tcp_local_port_counts` and must trigger ZERO full scans.
+        table.tcp_conn_full_prunes.store(0, Ordering::SeqCst);
+        for _ in 0..1_000 {
+            let allocated = table
+                .alloc_ephemeral_tcp_port(ns_a)
+                .expect("alloc ephemeral port");
+            assert!(
+                allocated >= EPHEMERAL_PORT_START + 256,
+                "O(1) ephemeral allocator returned in-use connection port {allocated}"
+            );
+        }
+        assert_eq!(
+            table.tcp_conn_full_prunes.load(Ordering::SeqCst),
+            0,
+            "ephemeral allocation must not scan tcp_conns"
+        );
+
+        // Removing one of two connections on `shared_port` decrements 2 -> 1;
+        // removing the last connection removes the key completely.
+        assert!(table.remove_tcp_conn_exact_owner(shared_key_2, &sock_a));
+        assert_eq!(
+            table
+                .tcp_local_port_counts
+                .lock()
+                .get(&(ns_a, shared_port))
+                .copied(),
+            Some(1)
+        );
+        for (k, port) in inserted_keys {
+            assert!(table.remove_tcp_conn_exact_owner(k, &sock_a));
+            assert!(
+                !table
+                    .tcp_local_port_counts
+                    .lock()
+                    .contains_key(&(ns_a, port)),
+                "removed connection must delete zero count entry for port {port}"
+            );
+        }
+
+        // Verify namespace-scoped dead-binding reaping leaves unrelated namespaces untouched.
+        let dead_a = test_socket_in_ns(0x458_31, SocketType::Stream, SocketProtocol::Tcp, ns_a);
+        let dead_b = test_socket_in_ns(0x458_32, SocketType::Stream, SocketProtocol::Tcp, ns_b);
+        {
+            let mut bindings = table.tcp_bindings.lock();
+            SocketTable::insert_binding_charged(
+                &mut bindings,
+                (ns_a, 35_001),
+                &dead_a,
+                0,
+                BindKind::Explicit,
+            );
+            SocketTable::insert_binding_charged(
+                &mut bindings,
+                (ns_b, 35_002),
+                &dead_b,
+                0,
+                BindKind::Explicit,
+            );
+        }
+        drop(dead_a);
+        drop(dead_b);
+
+        {
+            let mut bindings = table.tcp_bindings.lock();
+            table.reap_dead_bindings(&mut bindings, ns_a);
+            assert!(
+                !bindings.contains_key(&(ns_a, 35_001)),
+                "dead binding in target namespace ns_a must be reaped"
+            );
+            assert!(
+                bindings.contains_key(&(ns_b, 35_002)),
+                "namespace-scoped reap must NOT walk or remove bindings in unrelated ns_b"
+            );
+            table.reap_dead_bindings(&mut bindings, ns_b);
+            assert!(!bindings.contains_key(&(ns_b, 35_002)));
+        }
+
+        table.close(sock_a.id);
+    }
+
+    /// Regression test for audit finding `net-socket-8` (#458) part (d):
+    /// TCP timer sweeps visit ONLY `tcp_sockets` (zero idle UDP sockets), never
+    /// acquire `sockets.read()` during the sweep (so `sockets.write()` cannot
+    /// stall or deadlock), bound per-socket lock waits with deferred retry, and
+    /// expire out-of-order IPv4/IPv6 SYN-queue entries in a single pass.
+    #[test]
+    fn net_socket_8_tcp_timer_sweep_skips_udp_nonblocking_and_time_ordered_syn_expiry() {
+        let _heavy_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+
+        let table = SocketTable::new();
+        let ns = NamespaceId(45_841);
+
+        // 1. Create 32 idle UDP sockets, then HOLD `table.sockets.write()` while
+        //    running BOTH `run_tcp_timers` and `run_tcp_timers_blocking`: proves
+        //    neither acquires `sockets.read()` and zero UDP sockets are visited.
+        let mut udp_ids = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let u = table
+                .create_udp_socket(test_label(), ns)
+                .expect("create udp");
+            udp_ids.push(u.id);
+        }
+        table.timer_sockets_visited.store(0, Ordering::SeqCst);
+        {
+            let _sockets_writer = table.sockets.write();
+            assert!(
+                table.run_tcp_timers(10_000, true),
+                "IRQ timer sweep must not contend on sockets.write()"
+            );
+            assert!(
+                table.run_tcp_timers_blocking(10_000, true),
+                "blocking timer sweep must not acquire sockets.read()"
+            );
+        }
+        assert_eq!(
+            table.timer_sockets_visited.load(Ordering::SeqCst),
+            0,
+            "TCP timer sweep must skip all idle UDP sockets"
+        );
+        for id in udp_ids {
+            table.close(id);
+        }
+
+        // 2. Bounded batches (> TCP_TIMER_BATCH_SIZE = 32) + contended TCB
+        //    deferral without deadlocking or stalling uncontended sockets.
+        let mut tcp_socks = Vec::with_capacity(36);
+        for i in 0..36u16 {
+            let s = table
+                .create_tcp_socket(test_label(), ns)
+                .expect("create tcp");
+            let mut tcb = TcpControlBlock::new_client(
+                Ipv4Addr([10, 70, 0, 1]),
+                40_000 + i,
+                Ipv4Addr([10, 70, 0, 2]),
+                80,
+                1,
+            );
+            tcb.state = TcpState::TimeWait;
+            tcb.time_wait_start = 1;
+            s.bind_local(Ipv4Addr([10, 70, 0, 1]), 40_000 + i);
+            s.set_remote(Ipv4Addr([10, 70, 0, 2]), 80);
+            s.attach_tcp(tcb).expect("attach TW TCB");
+            tcp_socks.push(s);
+        }
+        let contended_guard = tcp_socks[17].tcp.lock();
+        assert!(
+            !table.run_tcp_timers_blocking(1_000_000, true),
+            "contended TCB must return false for deferred retry without blocking"
+        );
+        for (idx, s) in tcp_socks.iter().enumerate() {
+            if idx != 17 {
+                assert!(
+                    s.tcp.lock().is_none(),
+                    "uncontended expired TCP socket #{idx} must still be swept"
+                );
+            }
+        }
+        drop(contended_guard);
+        assert!(
+            table.run_tcp_timers_blocking(1_000_000, true),
+            "retry after releasing contended TCB must complete"
+        );
+        assert!(
+            tcp_socks[17].tcp.lock().is_none(),
+            "previously contended socket must be cleaned up on retry"
+        );
+        for s in tcp_socks {
+            table.close(s.id);
+        }
+
+        // 3. Time-ordered SYN queue single-pass expiry for BOTH IPv4 and IPv6
+        //    with out-of-order insertion timestamps.
+        let ctx = test_label().creator;
+        let listener = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+            .expect("create dual-stack listener");
+        listener.set_ipv6_v6only(false);
+        table
+            .bind_tcp_v6(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::UNSPECIFIED,
+                Some(19_841),
+                true,
+            )
+            .expect("bind listener");
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 16, true)
+            .expect("listen");
+
+        let expired_ts = [500u64, 100, 900, 200]; // deliberately out-of-order
+        let fresh_ts = [50_000u64, 45_000];
+        let sweep_now = 1_000u64.saturating_add(TCP_SYN_TIMEOUT_MS);
+
+        {
+            let mut lg = listener.listen.lock();
+            let ls = lg.as_mut().expect("listen state");
+            for (i, &sent_at) in expired_ts.iter().chain(fresh_ts.iter()).enumerate() {
+                let port = 50_000 + i as u16;
+                let child_v4 = table
+                    .create_tcp_socket(test_label(), ns)
+                    .expect("v4 syn child");
+                let k4 = tcp_map_key_from_parts(
+                    ns,
+                    Ipv4Addr::LOCALHOST,
+                    19_841,
+                    Ipv4Addr([10, 70, 1, 1]),
+                    port,
+                );
+                assert!(ls.queue_syn(
+                    PendingSyn {
+                        key: k4,
+                        sock: child_v4,
+                        syn_ack: WirePacket::try_copy_from_slice(&[1, 2, 3, 4]).unwrap(),
+                        syn_sent_at: sent_at,
+                        tfo_pending: false,
+                    },
+                    &table,
+                ));
+
+                let child_v6 = table
+                    .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+                    .expect("v6 syn child");
+                let k6 = (
+                    ns,
+                    crate::ipv6::Ipv6Addr::LOOPBACK.0,
+                    19_841,
+                    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                    port,
+                );
+                assert!(ls.try_reserve_syn_v6_slot(&k6, &table));
+                assert!(ls.publish_syn_v6_reserved(
+                    PendingSynV6 {
+                        sock: child_v6,
+                        key: k6,
+                        syn_sent_at: sent_at,
+                    },
+                    &table,
+                ));
+            }
+            assert!(ls.has_expired_syn(sweep_now));
+            assert_eq!(ls.syn_queue.len(), 6);
+            assert_eq!(ls.syn_queue_v6.len(), 6);
+        }
+        assert_eq!(test_get_half_open_count(), 12);
+
+        assert!(table.run_tcp_timers_blocking(sweep_now, true));
+
+        {
+            let lg = listener.listen.lock();
+            let ls = lg.as_ref().expect("listen state");
+            assert_eq!(
+                ls.syn_queue.len(),
+                2,
+                "all 4 expired IPv4 SYNs must be evicted in a single pass leaving 2 fresh"
+            );
+            assert_eq!(
+                ls.syn_queue_v6.len(),
+                2,
+                "all 4 expired IPv6 SYNs must be evicted in a single pass leaving 2 fresh"
+            );
+            assert!(!ls.has_expired_syn(sweep_now));
+        }
+        assert_eq!(test_get_half_open_count(), 4);
+        assert_eq!(table.per_ns_syn_counts.lock().get(&ns).copied(), Some(4));
+
+        table.close(listener.id);
+        assert_eq!(test_get_half_open_count(), 0);
+        assert!(!table.per_ns_syn_counts.lock().contains_key(&ns));
     }
 }

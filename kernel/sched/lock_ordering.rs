@@ -154,7 +154,9 @@
 //! port_uncharge_pending row was previously missing from this ledger):
 //!
 //! ```text
-//! tcp_conns (SocketTable)         > per_ns_conn_counts    (J2-1 connection budget)
+//! sockets (SocketTable)           > tcp_sockets           (TCP-only timer index; never reversed)
+//! tcp_conns_shard[i] (64 shards)  > per_ns_conn_counts    > tcp_local_port_counts (J2-1 / ephemeral port index)
+//! tcp_bindings (SocketTable)      > tcp_local_port_counts (O(1) ephemeral port selection leaf)
 //! listen.lock (TcpListenState)    > per_ns_syn_counts      (J2-2 SYN-backlog budget)
 //! sock.tcp (SocketState)          > per_ns_send_bytes      (J2-6 TX-memory budget)
 //! sock.tcp (SocketState)          > per_ns_recv_bytes      (J2-4 RX-memory budget)
@@ -163,13 +165,19 @@
 //! ```
 //!
 //! Rules (enforced by construction in socket.rs):
-//! - `per_ns_conn_counts` is ONLY taken while the `tcp_conns` guard is held (the
-//!   3 inserts + `conns_retain_accounted` + the membership removes), so the count
-//!   equals the live `tcp_conns` key count per namespace and can never leak via
-//!   the six stale-Weak reapers. Pure leaf: never acquire `tcp_conns` (or any
-//!   lock) while holding it, and never call `cleanup_tcp_connection` (which
-//!   re-locks the non-reentrant `tcp_conns`) from an over-quota rollback without
-//!   first dropping the `conns` guard.
+//! - `tcp_conns` and `v6_tcp_conns` are 64-shard hash tables (`ShardedConnMap`);
+//!   at most ONE shard lock is ever held at a time (never two shards nested).
+//!   `per_ns_conn_counts` and `tcp_local_port_counts` are pure leaves nested
+//!   strictly under a shard lock (or `tcp_bindings` for `tcp_local_port_counts`)
+//!   in fixed order `per_ns_conn_counts > tcp_local_port_counts`, so counts match
+//!   live connection membership and never leak across single-key or lazy cap-hit
+//!   stale-Weak pruning. Never acquire any shard lock (or call
+//!   `cleanup_tcp_connection`) while holding `per_ns_conn_counts` or
+//!   `tcp_local_port_counts`.
+//! - `tcp_sockets` stores `Weak<SocketState>` for TCP sockets only; `run_tcp_timers`
+//!   and `run_tcp_timers_blocking` snapshot bounded batches of 32 handles under
+//!   `tcp_sockets.read()` and release it before touching any per-socket lock,
+//!   never acquiring `sockets.read()` during the sweep.
 //! - `per_ns_syn_counts` is ONLY taken while `listen.lock` is held (queue_syn /
 //!   take_syn) OR in the listener-close drain's deferred `dec_ns_syn_by`, placed
 //!   in the same proven safe context as `dec_ns_count`. Pure leaf.
