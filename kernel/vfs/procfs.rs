@@ -5524,13 +5524,7 @@ impl Inode for ProcPidSetgroupsInode {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let process =
             validate_proc_identity_for_id_map(&self.identity).ok_or(FsError::PermDenied)?;
-        let denied = {
-            let p = process.lock();
-            p.user_ns.is_setgroups_denied()
-                || p.try_credentials_read()
-                    .map(|c| c.setgroups_denied)
-                    .unwrap_or(false)
-        };
+        let denied = process.lock().user_ns.is_setgroups_denied();
         let content = if denied { "deny\n" } else { "allow\n" };
         read_from_content(content, offset, buf)
     }
@@ -5551,17 +5545,14 @@ impl Inode for ProcPidSetgroupsInode {
         let text = core::str::from_utf8(data)
             .map_err(|_| FsError::Invalid)?
             .trim();
-        let (creds, target_user_ns) = {
-            let p = process.lock();
-            (p.shared_credentials(), p.user_ns.clone())
-        };
+        let target_user_ns = process.lock().user_ns.clone();
         match text {
             "deny" => {
-                // Linux user_namespaces(7): in a non-root user namespace, writing
-                // "deny" after gid_map has already been set (without prior deny) returns EPERM.
-                if !target_user_ns.is_root()
-                    && target_user_ns.gid_map_is_set()
-                    && !target_user_ns.is_setgroups_denied()
+                // Linux user_namespaces(7) / kc-process-8: setgroups denial is a
+                // user-namespace property that cannot be enabled in the initial
+                // (root) user namespace or after gid_map is already written.
+                if target_user_ns.is_root()
+                    || (target_user_ns.gid_map_is_set() && !target_user_ns.is_setgroups_denied())
                 {
                     return Err(FsError::PermDenied);
                 }
@@ -5570,9 +5561,7 @@ impl Inode for ProcPidSetgroupsInode {
                 Ok(data.len())
             }
             "allow" => {
-                let denied = creds.try_read().ok_or(FsError::Busy)?.setgroups_denied
-                    || target_user_ns.is_setgroups_denied();
-                if denied {
+                if target_user_ns.is_setgroups_denied() {
                     // Sticky once denied, matching Linux user_namespaces(7).
                     return Err(FsError::PermDenied);
                 }
@@ -15922,8 +15911,10 @@ mod thread_listing_tests {
         assert_eq!(read_all(&oom), "-500\n");
         let setgroups = proc_fs.lookup(&pid_dir, "setgroups").expect("setgroups");
         assert_eq!(read_all(&setgroups), "allow\n");
-        setgroups.write_at(0, b"deny\n").expect("deny setgroups");
-        assert_eq!(read_all(&setgroups), "deny\n");
+        // kc-process-8: writing "deny" in the root user namespace must return EPERM.
+        assert_eq!(setgroups.write_at(0, b"deny\n"), Err(FsError::PermDenied));
+        assert_eq!(read_all(&setgroups), "allow\n");
+        assert_eq!(setgroups.write_at(0, b"allow\n"), Ok(6));
         let status_txt = read_all(&proc_fs.lookup(&pid_dir, "status").expect("status"));
         assert!(status_txt.contains("CapEff:\t"));
         assert!(status_txt.contains("CapBnd:\t"));
@@ -17699,5 +17690,59 @@ mod thread_listing_tests {
         process::set_current_pid(prev_pid);
         let mut table = PROCESS_TABLE.lock();
         table[pid] = None;
+    }
+
+    #[test]
+    fn audit_447_kc_process_8_procfs_setgroups_rejects_deny_in_root_userns() {
+        let _guard = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let proc_fs = ProcFs::try_new().expect("ProcFs::try_new");
+        let root = proc_fs.root_inode();
+        let pid = 961usize;
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            kernel_core::process::ProcessNameSnapshot::from_parts("p8-procfs", ""),
+            10,
+        )
+        .expect("PCB");
+        {
+            let mut p = proc_arc.lock();
+            p.user_ns = user_namespace::root_user_namespace();
+            p.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 1000;
+                c.euid = 1000;
+            });
+        }
+        process::insert_process_for_test(pid, proc_arc.clone());
+        let prev_pid = process::current_pid();
+        process::set_current_pid(Some(pid));
+
+        let pid_dir = proc_fs
+            .lookup(&root, &alloc::format!("{pid}"))
+            .expect("lookup /proc/<pid>");
+        let setgroups = proc_fs.lookup(&pid_dir, "setgroups").expect("setgroups");
+        assert_eq!(read_all(&setgroups), "allow\n");
+        assert_eq!(
+            setgroups.write_at(0, b"deny\n"),
+            Err(FsError::PermDenied),
+            "kc-process-8: unprivileged write of 'deny' in root userns must return EPERM"
+        );
+        assert_eq!(read_all(&setgroups), "allow\n");
+
+        // Now move the process into a fresh non-root user namespace (before
+        // gid_map is written): "deny" succeeds and becomes sticky.
+        let child_ns =
+            user_namespace::UserNamespace::new_child(user_namespace::root_user_namespace())
+                .expect("child userns");
+        proc_arc.lock().user_ns = child_ns.clone();
+        assert_eq!(setgroups.write_at(0, b"deny\n"), Ok(5));
+        assert_eq!(read_all(&setgroups), "deny\n");
+        assert_eq!(setgroups.write_at(0, b"allow\n"), Err(FsError::PermDenied));
+        assert!(child_ns.is_setgroups_denied());
+
+        process::set_current_pid(prev_pid);
+        process::remove_process_for_test(pid, &proc_arc);
     }
 }

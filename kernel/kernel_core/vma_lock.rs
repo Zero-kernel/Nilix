@@ -832,11 +832,71 @@ impl Drop for MmLock {
 impl MmLock {
     pub fn new(state: MmState) -> Self {
         let exec_gen = state.mm_exec_gen;
+        let inner = OwnerCpuMutex::new(state);
+        // Every newly constructed `MmLock` starts with 1 address-space user
+        // (its creating task), independent of temporary `Arc<MmLock>` pins
+        // held by background workers such as `khugepaged` or `swap`.
+        inner.aux_u16().store(1, Ordering::Relaxed);
         Self {
-            inner: OwnerCpuMutex::new(state),
+            inner,
             vma_table: AtomicPtr::new(ptr::null_mut()),
             exec_gen: AtomicU64::new(exec_gen),
         }
+    }
+
+    /// Current number of tasks (`Process` PCBs) owning a live address-space
+    /// reference to this `MmLock` (`mm_users`). Temporary `Arc<MmLock>` clones
+    /// held by `khugepaged`, swap-out, or procfs do NOT increment this count.
+    #[inline]
+    pub fn mm_users(&self) -> usize {
+        self.inner.aux_u16().load(Ordering::Acquire) as usize
+    }
+
+    /// Increment `mm_users` when another task attaches to this address space
+    /// (`CLONE_VM` / `CLONE_THREAD`), returning the updated count.
+    #[inline]
+    pub fn inc_mm_users(&self) -> usize {
+        let prev = self
+            .inner
+            .aux_u16()
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .expect("MmLock mm_users overflow");
+        (prev as usize) + 1
+    }
+
+    /// Decrement `mm_users` when a task detaches from or tears down this
+    /// address space, returning the remaining user count (`0` means this
+    /// caller is the sole last address-space owner).
+    #[inline]
+    pub fn dec_mm_users(&self) -> usize {
+        let prev = self
+            .inner
+            .aux_u16()
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        prev.saturating_sub(1) as usize
+    }
+
+    /// Atomically decrement `mm_users` iff `mm_users > 1` (proving at least
+    /// one other task still owns this address space). Returns `true` iff the
+    /// decrement succeeded.
+    #[inline]
+    pub fn try_dec_mm_users_if_gt_1(&self) -> bool {
+        self.inner
+            .aux_u16()
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n > 1).then_some(n - 1)
+            })
+            .is_ok()
+    }
+
+    /// Restore `mm_users = 1` when a uniquely owned `MmLock` is reset for PCB
+    /// recycling.
+    #[inline]
+    pub(crate) fn reset_mm_users_for_recycle(&self) {
+        self.inner.aux_u16().store(1, Ordering::Release);
     }
 
     /// Lock-free read of `MmState::mm_exec_gen` (synchronized with every

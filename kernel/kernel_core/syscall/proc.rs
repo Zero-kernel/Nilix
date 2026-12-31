@@ -2886,7 +2886,7 @@ fn sys_clone_with_extra(
                         }
                         displaced_private_group = Some(displaced);
                         // PROCESS_TABLE is held here.
-                        parent_thread_group.join_locked();
+                        parent_thread_group.join_member_locked(child_pid);
                     }
                 }
                 stale
@@ -8601,8 +8601,7 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
                 let proc = proc_arc.lock();
                 if let Some(c) = proc.try_credentials_read() {
                     let has_cap_setgid = (c.cap_effective & (1u64 << 6)) != 0;
-                    if !c.setgroups_denied
-                        && !proc.user_ns.is_setgroups_denied()
+                    if !proc.user_ns.is_setgroups_denied()
                         && has_cap_setgid
                         && c.supplementary_groups.is_empty()
                     {
@@ -9235,22 +9234,7 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
         if current.pgid == new_pgid {
             existing = Some((current, current_identity));
         } else {
-            for arc in table.iter().flatten() {
-                let p = arc.lock();
-                if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
-                    continue;
-                }
-                let (job, id) = p.thread_group.job_and_pgid_ns_identity();
-                if job.pgid == new_pgid && job.same_session(caller_job) {
-                    let id = if p.tgid == new_pgid && p.pid == p.tgid && id.is_empty() {
-                        p.try_capture_pid_ns_identity()?
-                    } else {
-                        id
-                    };
-                    existing = Some((job, id));
-                    break;
-                }
-            }
+            existing = crate::process::find_job_in_session_locked(&table, new_pgid, caller_job)?;
         }
     }
 
