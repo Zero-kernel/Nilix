@@ -7820,7 +7820,11 @@ impl Scheduler {
                         kernel_core::syscall::publish_syscall_frame_binding(0, 0);
                         process::note_context_switch(local_cpu);
                         emit_sched_switch_tracepoint(old_pid, 0);
-                        if !selection.complete_cycle || candidate_deferred || candidate_rejected {
+                        if !selection.complete_cycle
+                            || candidate_deferred
+                            || candidate_rejected
+                            || old_needs_drain
+                        {
                             current_cpu().set_need_resched();
                         }
                         record_sched_stat_switch(local_cpu);

@@ -36438,12 +36438,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // Probe and descriptor cleanup already completed while schedulable.
         crate::time::cleanup_thread_posix_timers(pid, generation);
         if last_live {
-            // Wake any poll/select/epoll waiters watching a pidfd for this thread group.
-            if crate::wait_key::has_active_waiters() {
-                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));
-            }
             // Reclaim all interval timers, POSIX timers, and POSIX MQ notifications
-            // owned by this process.
+            // owned by this process. (PidFd `POLLIN` readiness is notified once
+            // `teardown_done && members() == 1 && !ptrace_exit_pending_reap` in
+            // `notify_parent_of_group_exit` so `poll(pidfd)` + `waitid(P_PIDFD,
+            // WNOHANG)` never observes `POLLIN` mid-teardown.)
             own_group.disarm_cpu_itimers();
             crate::time::cleanup_all_timers_for_process(tgid);
             crate::ipc_sysv::cleanup_mq_notify_for_process(tgid, own_group.id());
@@ -37286,6 +37285,17 @@ fn notify_parent_of_group_exit(
     leader_group: &Arc<ThreadGroup>,
     self_exit_on_cpu: bool,
 ) {
+    // Wake any poll/select/epoll/io_uring waiters watching a pidfd for this
+    // thread group unconditionally at entry — strictly outside `PROCESS_TABLE`
+    // and BEFORE the cross-process adoption stand-down check below, so a
+    // concurrent `reparent_orphans` -> `transfer_notified_parent_locked` can
+    // never cause `WaitKey::PidFd` notification to be skipped. Every caller
+    // has already published `Zombie && teardown_done && members() == 1 &&
+    // !ptrace_exit_pending_reap` prior to claiming parent notification.
+    if crate::wait_key::has_active_waiters() {
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(leader_pid as u64));
+    }
+
     struct LiveLeaderHandle {
         leader_arc: ProcessArc,
         can_autoreap: bool,
@@ -40184,23 +40194,14 @@ pub(crate) fn request_namespace_exit_locked(
     post
 }
 
-/// G8: claim zombie `pid` for one waiter; false when another waiter of
-/// the parent's group already holds it. Released by `release_wait_reap` when
-/// the report fails, so the zombie stays reapable.
-pub(crate) fn claim_wait_reap(pid: ProcessId) -> bool {
-    get_process(pid).is_some_and(|child| {
-        child
-            .lock()
-            .wait_claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    })
-}
-
-/// G8: undo `claim_wait_reap` after a failed report.
-pub(crate) fn release_wait_reap(pid: ProcessId) {
+/// G8: undo a locked `wait_claimed` CAS after a failed report, validating
+/// `expected_generation` so a recycled PID can never have its flag mutated.
+pub(crate) fn release_wait_reap_with_generation(pid: ProcessId, expected_generation: u64) {
     if let Some(child) = get_process(pid) {
-        child.lock().wait_claimed.store(false, Ordering::Release);
+        let g = child.lock();
+        if g.generation == expected_generation {
+            g.wait_claimed.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -40437,18 +40438,25 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
                 None
             }
         };
-        // Membership follows the table slot. When the last
-        // non-leader leaves a group whose leader is already a torn-down zombie,
-        // this removal is what makes the group reportable to its parent.
+        // Membership follows the table slot. When the last non-leader leaves a
+        // group whose leader is already a torn-down zombie, finalize the
+        // leader's `autoreap` / coredump metadata BEFORE `leave_locked()` drops
+        // `members` from 2 -> 1 so a concurrent lockless `DirectCandidate` /
+        // `WNOWAIT` waiter cannot observe `members() == 1 && !autoreap` before
+        // the parent's `SIGCHLD = SIG_IGN` / `SA_NOCLDWAIT` decision commits.
         let group_report =
             result
                 .as_ref()
                 .and_then(|(_, _, reaped_pid, _, tgid, _, _, group, _)| {
+                    let becoming_last = *tgid != *reaped_pid && group.members() == 2;
+                    let report = if becoming_last {
+                        claim_group_exit_report_locked(&table, *tgid, group)
+                    } else {
+                        None
+                    };
                     let remaining = group.leave_locked();
-                    if *tgid == *reaped_pid || remaining != 1 {
-                        return None;
-                    }
-                    claim_group_exit_report_locked(&table, *tgid, group)
+                    debug_assert!(!becoming_last || remaining == 1);
+                    report
                 });
         let retired = result
             .as_ref()
@@ -49568,6 +49576,216 @@ mod cap_clone_reconcile_tests {
             kcov_owner_cov_before,
             "C55-m2: dropping reused PCB must release fresh out-of-line KCOV Coverage charge"
         );
+    }
+
+    #[test]
+    fn pidfd_wait_key_epoch_defers_past_early_terminate_and_fires_before_adoption_standdown() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Reserve 6 unique PIDs: parent, adopter, group 1 (leader + sibling),
+        // and group 2 (leader + sibling).
+        let [parent_pid, adopter_pid, leader_pid, sibling_pid, leader2_pid, sibling2_pid] =
+            reserve_test_pids::<6>();
+
+        let parent = Process::try_new_pcb(
+            parent_pid,
+            1,
+            ProcessNameSnapshot::from_parts("pfd-parent", ""),
+            10,
+        )
+        .expect("parent PCB");
+        let adopter = Process::try_new_pcb(
+            adopter_pid,
+            1,
+            ProcessNameSnapshot::from_parts("pfd-adopter", ""),
+            10,
+        )
+        .expect("adopter PCB");
+        let leader = Process::try_new_pcb(
+            leader_pid,
+            parent_pid,
+            ProcessNameSnapshot::from_parts("pfd-leader", ""),
+            10,
+        )
+        .expect("leader PCB");
+        let sibling = Process::try_new_pcb(
+            sibling_pid,
+            0,
+            ProcessNameSnapshot::from_parts("pfd-sibling", ""),
+            10,
+        )
+        .expect("sibling PCB");
+        let leader2 = Process::try_new_pcb(
+            leader2_pid,
+            parent_pid,
+            ProcessNameSnapshot::from_parts("pfd-leader2", ""),
+            10,
+        )
+        .expect("leader2 PCB");
+        let sibling2 = Process::try_new_pcb(
+            sibling2_pid,
+            0,
+            ProcessNameSnapshot::from_parts("pfd-sibling2", ""),
+            10,
+        )
+        .expect("sibling2 PCB");
+
+        let group = Arc::clone(&leader.lock().thread_group);
+        {
+            let mut s = sibling.lock();
+            s.tgid = leader_pid;
+            s.is_thread = true;
+            s.thread_group = Arc::clone(&group);
+            // Non-leader sibling already exited (Zombie, unreaped): `live == 1`
+            // (leader is last live thread), `members == 2` (group exit NOT yet complete).
+            s.state = ProcessState::Zombie;
+            s.teardown_done.store(true, Ordering::Release);
+        }
+        let group2 = Arc::clone(&leader2.lock().thread_group);
+        let sibling2_gen = {
+            let mut s = sibling2.lock();
+            s.tgid = leader2_pid;
+            s.is_thread = true;
+            s.thread_group = Arc::clone(&group2);
+            s.state = ProcessState::Zombie;
+            s.teardown_done.store(true, Ordering::Release);
+            s.generation
+        };
+        {
+            let mut p = parent.lock();
+            let _ = p.try_add_child(leader_pid);
+            let _ = p.try_add_child(leader2_pid);
+        }
+
+        insert_process_for_test(parent_pid, Arc::clone(&parent));
+        insert_process_for_test(adopter_pid, Arc::clone(&adopter));
+        insert_process_for_test(leader_pid, Arc::clone(&leader));
+        insert_process_for_test(sibling_pid, Arc::clone(&sibling));
+        insert_process_for_test(leader2_pid, Arc::clone(&leader2));
+        insert_process_for_test(sibling2_pid, Arc::clone(&sibling2));
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            group.join_locked();
+            let _ = group.leave_live();
+            group2.join_locked();
+            let _ = group2.leave_live();
+        }
+        assert_eq!(group.live(), 1);
+        assert_eq!(group.members(), 2);
+        assert_eq!(group2.live(), 1);
+        assert_eq!(group2.members(), 2);
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            entries: [(ProcessId, ProcessArc); 6],
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_current_pid(self.prev_pid);
+                for (pid, arc) in &self.entries {
+                    remove_process_for_test(*pid, arc);
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            entries: [
+                (parent_pid, Arc::clone(&parent)),
+                (adopter_pid, Arc::clone(&adopter)),
+                (leader_pid, Arc::clone(&leader)),
+                (sibling_pid, Arc::clone(&sibling)),
+                (leader2_pid, Arc::clone(&leader2)),
+                (sibling2_pid, Arc::clone(&sibling2)),
+            ],
+        };
+        set_current_pid(Some(parent_pid));
+
+        // 1. Register an active waiter on `WaitKey::PidFd(leader_pid)` so
+        //    `wait_key::has_active_waiters()` is true, then run early
+        //    `terminate_process(leader_pid, 0)` while `members() == 2` (before
+        //    group exit). The `WaitKey::PidFd` epoch MUST NOT advance early.
+        let key1 = crate::wait_key::WaitKey::PidFd(leader_pid as u64);
+        let guard1 = crate::wait_key::PollWaitGuard::try_acquire(&[key1])
+            .expect("acquire pidfd poll guard 1");
+        guard1.prepare_scan();
+        let epoch1_before = crate::wait_key::current_epoch(key1);
+
+        terminate_process(leader_pid, 0);
+
+        assert_eq!(leader.lock().state, ProcessState::Zombie);
+        assert!(leader.lock().teardown_done.load(Ordering::Acquire));
+        assert_eq!(group.live(), 0);
+        assert_eq!(group.members(), 2);
+        assert_eq!(
+            crate::wait_key::current_epoch(key1),
+            epoch1_before,
+            "WaitKey::PidFd epoch must NOT advance during early terminate_process before group exit"
+        );
+        assert!(
+            !guard1.try_consume_wakeup_for_test(),
+            "pidfd waiter must NOT wake before group exit"
+        );
+
+        // 2. Simulate cross-process adoption transferring `notified_parent_pid`
+        //    to `adopter_pid`, then invoke `notify_parent_of_group_exit` with a
+        //    stale `claimed.ppid == parent_pid` that triggers adoption stand-down.
+        //    `WaitKey::PidFd` MUST still advance unconditionally BEFORE stand-down,
+        //    while `parent` receives NO duplicate SIGCHLD.
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            assert!(group.claim_parent_notification(adopter_pid));
+        }
+        assert_eq!(group.notified_parent_pid(), Some(adopter_pid));
+        assert!(!parent
+            .lock()
+            .pending_signals
+            .is_pending(crate::signal::Signal::SIGCHLD));
+        let mut stale_claim = ClaimedGroupExit::from_leader_locked(&leader.lock());
+        stale_claim.ppid = parent_pid;
+
+        notify_parent_of_group_exit(&stale_claim, leader_pid, &group, false);
+
+        assert!(
+            crate::wait_key::current_epoch(key1) > epoch1_before,
+            "WaitKey::PidFd epoch must advance unconditionally in notify_parent_of_group_exit before adoption stand-down"
+        );
+        assert!(
+            guard1.try_consume_wakeup_for_test(),
+            "pidfd waiter must be woken even when notify_parent_of_group_exit stands down for adoption"
+        );
+        assert!(
+            !parent
+                .lock()
+                .pending_signals
+                .is_pending(crate::signal::Signal::SIGCHLD),
+            "adoption stand-down must suppress SIGCHLD to the superseded parent"
+        );
+        drop(guard1);
+
+        // 3. Full group-exit sequence on group 2: early `terminate_process(leader2_pid, 0)`
+        //    leaves `WaitKey::PidFd(leader2_pid)` untouched while `members() == 2`,
+        //    then reaping the last non-leader (`cleanup_zombie_with_generation`) drops
+        //    `members` 2 -> 1 -> calls `notify_parent_of_group_exit` -> advances epoch!
+        let key2 = crate::wait_key::WaitKey::PidFd(leader2_pid as u64);
+        let guard2 = crate::wait_key::PollWaitGuard::try_acquire(&[key2])
+            .expect("acquire pidfd poll guard 2");
+        guard2.prepare_scan();
+        let epoch2_before = crate::wait_key::current_epoch(key2);
+
+        terminate_process(leader2_pid, 0);
+        assert_eq!(crate::wait_key::current_epoch(key2), epoch2_before);
+        assert!(!guard2.try_consume_wakeup_for_test());
+
+        cleanup_zombie_with_generation(sibling2_pid, sibling2_gen);
+        assert_eq!(group2.members(), 1);
+        assert!(
+            crate::wait_key::current_epoch(key2) > epoch2_before,
+            "WaitKey::PidFd epoch must advance once group exit reaches notify_parent_of_group_exit"
+        );
+        assert!(guard2.try_consume_wakeup_for_test());
+        drop(guard2);
     }
 }
 

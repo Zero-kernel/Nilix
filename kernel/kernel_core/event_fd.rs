@@ -2852,9 +2852,14 @@ impl PidFdInstance {
     }
 
     /// Linux `pidfd_poll` semantics:
-    /// - Live thread group (`live() > 0` and matching generation): not ready.
-    /// - Thread group exited (zombie, matching generation): `POLLIN | POLLRDNORM`.
-    /// - Target already reaped (absent or generation changed): `POLLIN | POLLRDNORM | POLLHUP`.
+    /// - Target still alive, mid-teardown, waiting on sibling cleanup, or
+    ///   reserved for a non-child tracer (`state != Terminated && !(Zombie &&
+    ///   teardown_done && members() == 1 && !ptrace_exit_pending_reap)`): not ready.
+    /// - Thread group exited and reapable (`Terminated`, or `Zombie &&
+    ///   teardown_done && members() == 1 && !ptrace_exit_pending_reap`, matching
+    ///   generation): `POLLIN | POLLRDNORM`.
+    /// - Target already reaped (absent or generation changed):
+    ///   `POLLIN | POLLRDNORM | POLLHUP`.
     pub fn poll_readiness(&self) -> PollStatus {
         let Some(proc_arc) = get_process(self.target_tgid) else {
             return PollStatus {
@@ -2870,8 +2875,11 @@ impl PidFdInstance {
             if p.generation != self.target_generation || p.pid != p.tgid {
                 (false, true)
             } else {
-                let done = p.thread_group.live() == 0
-                    || p.state == crate::process::ProcessState::Terminated;
+                let done = p.state == crate::process::ProcessState::Terminated
+                    || (p.state == crate::process::ProcessState::Zombie
+                        && p.teardown_done.load(core::sync::atomic::Ordering::Acquire)
+                        && p.thread_group.members() == 1
+                        && !p.ptrace_exit_pending_reap);
                 (true, done)
             }
         };
