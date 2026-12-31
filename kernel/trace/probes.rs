@@ -165,13 +165,15 @@ pub fn resolve_kernel_symbol(name: &str) -> Option<u64> {
 }
 
 /// Resolve a kprobe `(symbol, offset)` pair into a runtime virtual address.
-/// Accepts either a registered kernel symbol name or a direct `0x...` hex address.
+///
+/// Only registered kernel symbol names are accepted so callers can verify
+/// instruction boundaries from the function entry; raw `0x...` hex addresses
+/// are rejected fail-closed (#441 `kc-ebpf-probes-kexec-8`).
 pub fn resolve_kprobe_target_addr(symbol: &str, offset: u64) -> Option<u64> {
-    let base = if symbol.starts_with("0x") || symbol.starts_with("0X") {
-        parse_u64_auto(symbol)?
-    } else {
-        resolve_kernel_symbol(symbol)?
-    };
+    if symbol.is_empty() || symbol.starts_with("0x") || symbol.starts_with("0X") {
+        return None;
+    }
+    let base = resolve_kernel_symbol(symbol)?;
     base.checked_add(offset)
 }
 
