@@ -1491,12 +1491,16 @@ impl ConntrackStats {
 // Conntrack Table
 // ============================================================================
 
-/// Keep the original one-word row payload. Namespace teardown can leave
-/// provisional flows alive, so the charge must stay with the row.
+/// Per-namespace flow count and monotonic insertion generation (bumped under
+/// `entries.write()` + `ns_entry_counts` so `drain_ns_with_batch_limit` detects
+/// concurrent prefix insertions for this exact namespace with zero collisions).
+/// Namespace teardown can leave provisional flows alive, so the charge must
+/// stay with the row.
 #[derive(Clone, Copy)]
 struct NamespaceFlows {
     uid: u32,
     flows: u32,
+    insert_gen: u64,
 }
 const _: () = assert!(CT_MAX_SCALED_ENTRIES <= u32::MAX as usize);
 
@@ -1508,7 +1512,11 @@ impl NamespaceFlows {
             || crate::socket::quota_owner(ns).unwrap_or(0),
             |row| row.uid,
         );
-        Self { uid, flows: 1 }
+        Self {
+            uid,
+            flows: 1,
+            insert_gen: 1,
+        }
     }
 
     fn count(&self) -> usize {
@@ -1535,11 +1543,6 @@ pub struct ConntrackTable {
     /// Overflow fallback set only if more than `CT_DEMOTED_NS_SLOTS` distinct
     /// namespaces demote concurrently (or `ns_id == u64::MAX`).
     demoted_ns_overflow: AtomicBool,
-    /// Per-namespace striped monotonic insertion generations bumped under
-    /// `entries.write()` whenever a flow is inserted or restored for `ns_id`,
-    /// so `drain_ns_with_batch_limit` detects concurrent prefix insertions in
-    /// the draining namespace without being livelocked by unrelated namespaces.
-    ns_insert_gen_stripes: [AtomicU64; 64],
     /// Persistent leaf cursor for `sweep()` (mirrors Linux `nf_conntrack`
     /// `gc_worker` rotating cursor so consecutive timer sweeps resume past
     /// already-checked live prefixes instead of re-locking from key 0).
@@ -1590,7 +1593,6 @@ impl ConntrackTable {
             evict_index: Mutex::new(EvictIndex::new()),
             demoted_ns_slots: core::array::from_fn(|_| AtomicU64::new(0)),
             demoted_ns_overflow: AtomicBool::new(false),
-            ns_insert_gen_stripes: core::array::from_fn(|_| AtomicU64::new(0)),
             sweep_cursor: Mutex::new(None),
             capacity_preparing: AtomicBool::new(false),
             #[cfg(test)]
@@ -1610,15 +1612,10 @@ impl ConntrackTable {
     }
 
     #[inline]
-    fn ns_insert_gen_slot(&self, ns_id: u64) -> &AtomicU64 {
-        &self.ns_insert_gen_stripes[(ns_id as usize) & 63]
-    }
-
-    #[inline]
-    fn bump_entries_insert_gen_locked(&self, ns_id: u64) {
-        let slot = self.ns_insert_gen_slot(ns_id);
-        let next = slot.load(Ordering::Relaxed).wrapping_add(1);
-        slot.store(next, Ordering::Release);
+    fn bump_ns_insert_gen_locked(counts: &mut AdmittedMap<u64, NamespaceFlows>, ns_id: u64) {
+        if let Some(row) = counts.get_mut(&ns_id) {
+            row.insert_gen = row.insert_gen.wrapping_add(1);
+        }
     }
 
     fn mark_ns_demoted(&self, ns_id: u64) {
@@ -2968,7 +2965,7 @@ impl ConntrackTable {
                                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                                     return CtEgressResult::StateLost { queued: false };
                                 }
-                                self.bump_entries_insert_gen_locked(victim_ns);
+                                Self::bump_ns_insert_gen_locked(&mut ns_counts, victim_ns);
                             }
                             self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                             return CtEgressResult::Rejected(Self::resource_rejection(dir));
@@ -3012,12 +3009,12 @@ impl ConntrackTable {
                                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                                     return CtEgressResult::StateLost { queued: false };
                                 }
-                                self.bump_entries_insert_gen_locked(victim_ns);
+                                Self::bump_ns_insert_gen_locked(&mut ns_counts, victim_ns);
                             }
                             self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                             return CtEgressResult::Rejected(Self::resource_rejection(dir));
                         }
-                        self.bump_entries_insert_gen_locked(key.net_ns_id);
+                        Self::bump_ns_insert_gen_locked(&mut ns_counts, key.net_ns_id);
 
                         // Publish namespace accounting as the second half of the
                         // replacement transaction. Keep the victim charge intact
@@ -3152,7 +3149,7 @@ impl ConntrackTable {
                                     );
                                     false
                                 } else {
-                                    self.bump_entries_insert_gen_locked(victim_ns);
+                                    Self::bump_ns_insert_gen_locked(&mut ns_counts, victim_ns);
                                     true
                                 }
                             } else {
@@ -3428,7 +3425,7 @@ impl ConntrackTable {
                 });
                 return false;
             }
-            self.bump_entries_insert_gen_locked(victim_key.net_ns_id);
+            Self::bump_ns_insert_gen_locked(&mut ns_counts, victim_key.net_ns_id);
             if same_ns {
                 return true;
             }
@@ -3440,7 +3437,14 @@ impl ConntrackTable {
                 };
                 count.flows = next;
             } else if ns_counts
-                .insert_unique_reserved(victim_ns, NamespaceFlows { uid: 0, flows: 1 })
+                .insert_unique_reserved(
+                    victim_ns,
+                    NamespaceFlows {
+                        uid: 0,
+                        flows: 1,
+                        insert_gen: 1,
+                    },
+                )
                 .is_err()
             {
                 return false;
@@ -3989,7 +3993,7 @@ impl ConntrackTable {
             self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
             return (Self::resource_rejection(dir), CtIngressObservation::Absent);
         }
-        self.bump_entries_insert_gen_locked(key.net_ns_id);
+        Self::bump_ns_insert_gen_locked(&mut ns_counts, key.net_ns_id);
 
         if let Some(count) = ns_counts.get_mut(&key.net_ns_id) {
             count.flows += 1;
@@ -4933,12 +4937,12 @@ impl ConntrackTable {
             let mut continue_draining = false;
             {
                 let mut entries = self.entries.write();
-                if pinned_cursor.is_none() {
-                    sweep_start_gen = self.ns_insert_gen_slot(ns_id).load(Ordering::Acquire);
-                }
                 // Keep the namespace-count and eviction-index ledgers under the
                 // canonical entries -> counts -> evict_index -> entry lock order.
                 let mut ns_counts = self.ns_entry_counts.lock();
+                if pinned_cursor.is_none() {
+                    sweep_start_gen = ns_counts.get(&ns_id).map_or(0, |r| r.insert_gen);
+                }
                 let mut evict_index = self.evict_index.lock();
                 let start_bound = match pinned_cursor {
                     Some(prev) => core::ops::Bound::Excluded(prev),
@@ -4995,7 +4999,7 @@ impl ConntrackTable {
                     // arrived pinned entry, or sees a concurrent insertion /
                     // rollback for `ns_id` (`cur_gen != sweep_start_gen`) while
                     // the lock was released between batches.
-                    let cur_gen = self.ns_insert_gen_slot(ns_id).load(Ordering::Acquire);
+                    let cur_gen = ns_counts.get(&ns_id).map_or(0, |r| r.insert_gen);
                     if pinned_cursor.is_some()
                         && (!full_sweep_started || pass_made_progress || cur_gen != sweep_start_gen)
                     {
