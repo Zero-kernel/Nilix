@@ -4911,10 +4911,12 @@ pub const HUGE_POLICY_THP: u8 = 2;
 /// Transparent huge-page opt-out (`MADV_NOHUGEPAGE`).
 pub const HUGE_POLICY_NOHUGE: u8 = 3;
 
-/// Per-VMA `madvise(2)` behavior flags stored in `MmState::madv_flags`.
+/// Per-VMA `madvise(2)` / `mmap(2)` behavior flags stored in `MmState::madv_flags`.
 pub const VMA_MADV_DONTFORK: u8 = 1 << 0;
 pub const VMA_MADV_WIPEONFORK: u8 = 1 << 1;
 pub const VMA_MADV_DONTDUMP: u8 = 1 << 2;
+/// `MAP_GROWSDOWN`: downward auto-growing stack-like VMA (#471).
+pub const VMA_FLAG_GROWSDOWN: u8 = 1 << 3;
 
 /// Per-range NUMA memory policy interval recorded by `mbind(237)` and
 /// `set_mempolicy_home_node(450)`.

@@ -214,6 +214,7 @@ mod res_2_mremap_tests {
                 fixed: false,
                 populate: true,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         assert_eq!(
@@ -225,6 +226,7 @@ mod res_2_mremap_tests {
                 fixed: false,
                 populate: true,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         assert_eq!(
@@ -236,6 +238,7 @@ mod res_2_mremap_tests {
                 fixed: true,
                 populate: false,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         assert!(validate_mmap_flags(MAP_SHARED | MAP_ANONYMOUS | MAP_POPULATE).is_err());
@@ -300,6 +303,7 @@ mod res_2_mremap_tests {
                 fixed: true,
                 populate: true,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         assert_eq!(
@@ -311,6 +315,7 @@ mod res_2_mremap_tests {
                 fixed: true,
                 populate: false,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         assert_eq!(
@@ -684,6 +689,7 @@ mod res_2_mremap_tests {
                 fixed: false,
                 populate: false,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         assert_eq!(
@@ -695,6 +701,7 @@ mod res_2_mremap_tests {
                 fixed: true,
                 populate: false,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         assert_eq!(
@@ -706,6 +713,7 @@ mod res_2_mremap_tests {
                 fixed: false,
                 populate: true,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         // File-backed MAP_SHARED is accepted across auto/hint, MAP_FIXED,
@@ -719,6 +727,7 @@ mod res_2_mremap_tests {
                 fixed: false,
                 populate: false,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         assert_eq!(
@@ -730,6 +739,7 @@ mod res_2_mremap_tests {
                 fixed: true,
                 populate: false,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         assert_eq!(
@@ -741,6 +751,7 @@ mod res_2_mremap_tests {
                 fixed: false,
                 populate: true,
                 hugetlb: false,
+                growsdown: false,
             })
         );
         assert_eq!(
@@ -1440,6 +1451,8 @@ pub(super) const MAP_FIXED: i32 = 0x10;
 pub(super) const MAP_ANONYMOUS: i32 = 0x20;
 /// x86-64: keep the entire non-fixed mapping below 2 GiB.
 pub(super) const MAP_32BIT: i32 = 0x40;
+/// Linux x86-64: create a downward-growing stack-like VMA (#471).
+pub(super) const MAP_GROWSDOWN: i32 = 0x0100;
 const MAP_32BIT_END: usize = 1 << 31;
 /// Linux ABI compatibility flags ignored by the kernel since Linux 2.0/2.6
 /// (glibc `ld.so` passes `MAP_DENYWRITE` when mapping shared libraries;
@@ -1661,6 +1674,8 @@ pub(super) struct MmapShape {
     pub(super) populate: bool,
     /// `MAP_HUGETLB`: explicit 2 MiB huge-page mapping (`MAP_HUGE_2MB` or default).
     pub(super) hugetlb: bool,
+    /// `MAP_GROWSDOWN`: downward auto-growing stack-like private VMA (#471).
+    pub(super) growsdown: bool,
 }
 
 #[inline]
@@ -1669,6 +1684,7 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
     let fixed = flags & MAP_FIXED != 0;
     let populate = flags & MAP_POPULATE != 0;
     let hugetlb = flags & MAP_HUGETLB != 0;
+    let growsdown = flags & MAP_GROWSDOWN != 0;
     if exact && fixed {
         return Err(SyscallError::EOPNOTSUPP);
     }
@@ -1680,6 +1696,7 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
     }
     let mut base_mask = MAP_FIXED_NOREPLACE
         | MAP_32BIT
+        | MAP_GROWSDOWN
         | MAP_FIXED
         | MAP_POPULATE
         | MAP_DENYWRITE
@@ -1697,15 +1714,22 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
             fixed,
             populate,
             hugetlb,
+            growsdown,
         }),
-        SUPPORTED_SHARED_MMAP_FLAGS if !populate && !hugetlb => Ok(MmapShape {
-            anonymous: true,
-            shared: true,
-            exact,
-            fixed,
-            populate: false,
-            hugetlb: false,
-        }),
+        SUPPORTED_SHARED_MMAP_FLAGS if !populate && !hugetlb => {
+            if growsdown {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(MmapShape {
+                anonymous: true,
+                shared: true,
+                exact,
+                fixed,
+                populate: false,
+                hugetlb: false,
+                growsdown: false,
+            })
+        }
         // file-backed private mapping (`MAP_PRIVATE` without `MAP_ANONYMOUS`).
         MAP_PRIVATE if !hugetlb => Ok(MmapShape {
             anonymous: false,
@@ -1714,16 +1738,23 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
             fixed,
             populate,
             hugetlb: false,
+            growsdown,
         }),
         // file-backed shared mapping (`MAP_SHARED` without `MAP_ANONYMOUS`).
-        MAP_SHARED if !hugetlb => Ok(MmapShape {
-            anonymous: false,
-            shared: true,
-            exact,
-            fixed,
-            populate,
-            hugetlb: false,
-        }),
+        MAP_SHARED if !hugetlb => {
+            if growsdown {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(MmapShape {
+                anonymous: false,
+                shared: true,
+                exact,
+                fixed,
+                populate,
+                hugetlb: false,
+                growsdown: false,
+            })
+        }
         _ => Err(SyscallError::EOPNOTSUPP),
     }
 }
@@ -1898,10 +1929,31 @@ pub fn run_mmap_flags_self_test() {
                 fixed,
                 populate,
                 hugetlb: false,
+                growsdown: false,
             }),
             "supported mmap flags: {flags:#x}"
         );
     }
+    assert_eq!(
+        validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN),
+        Ok(MmapShape {
+            anonymous: true,
+            shared: false,
+            exact: false,
+            fixed: false,
+            populate: false,
+            hugetlb: false,
+            growsdown: true,
+        })
+    );
+    assert_eq!(
+        validate_mmap_flags(MAP_SHARED | MAP_ANONYMOUS | MAP_GROWSDOWN),
+        Err(SyscallError::EINVAL)
+    );
+    assert_eq!(
+        validate_mmap_flags(MAP_SHARED | MAP_GROWSDOWN),
+        Err(SyscallError::EINVAL)
+    );
     for flags in [
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB,
@@ -1915,6 +1967,7 @@ pub fn run_mmap_flags_self_test() {
                 fixed: false,
                 populate: false,
                 hugetlb: true,
+                growsdown: false,
             }),
             "supported hugetlb mmap flags: {flags:#x}"
         );
@@ -2028,7 +2081,7 @@ mod map_32bit_tests {
             Err(SyscallError::EOPNOTSUPP)
         );
         assert_eq!(
-            validate_mmap_flags(flags | 0x100),
+            validate_mmap_flags(flags | 0x200),
             Err(SyscallError::EOPNOTSUPP)
         );
         assert_eq!(
@@ -2039,6 +2092,82 @@ mod map_32bit_tests {
             mmap_range_errno(MmapArm::Low32, MmapRangeError::Corrupt),
             Some(SyscallError::EFAULT)
         );
+    }
+
+    #[test]
+    fn growsdown_vma_expands_downward_and_respects_guard_gap_and_rlimit() {
+        mm::publish_heap_budgets();
+        crate::cgroup::init();
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let proc_arc = crate::process::Process::try_new_pcb(
+            pid,
+            pid,
+            crate::process::ProcessNameSnapshot::from_parts("gd-vma", ""),
+            120,
+        )
+        .expect("pcb");
+
+        let vma_base = 0x0000_0040_0000usize;
+        let guard_blocker_base = vma_base - 3 * PAGE_SIZE;
+        {
+            let mut p = proc_arc.lock();
+            p.rlimits[crate::process::RLIMIT_STACK].rlim_cur = 4 * PAGE_SIZE as u64;
+            let mut mm = p.mm.lock();
+            let entry = MmapEntry::from_len_flags(
+                PAGE_SIZE,
+                MMAP_REGION_FLAG_PROT_READ
+                    | MMAP_REGION_FLAG_PROT_WRITE
+                    | MMAP_REGION_FLAG_LAZY_ANON
+                    | MMAP_REGION_FLAG_UNFAULTED,
+            );
+            mm.mmap_regions
+                .try_insert(vma_base, entry)
+                .expect("insert growsdown vma");
+            mm.update_madv_flags(
+                vma_base,
+                vma_base + PAGE_SIZE,
+                crate::process::VMA_FLAG_GROWSDOWN,
+                0,
+            )
+            .expect("mark growsdown");
+            mm.vm_charged_bytes = PAGE_SIZE as u64;
+            // Place an unrelated VMA 2 pages below `vma_base` so 1-page downward
+            // growth succeeds (leaving 1-page guard gap) while 2-page growth fails.
+            let blocker = MmapEntry::from_len_flags(
+                PAGE_SIZE,
+                MMAP_REGION_FLAG_PROT_READ | MMAP_REGION_FLAG_LAZY_ANON,
+            );
+            mm.mmap_regions
+                .try_insert(guard_blocker_base, blocker)
+                .expect("insert blocker");
+        }
+
+        // Fault 1 page below `vma_base`: succeeds and coalesces `[vma_base - 4K, vma_base + 4K)`.
+        let one_below = vma_base - PAGE_SIZE;
+        {
+            let p = proc_arc.lock();
+            assert_eq!(try_demand_grow_growsdown_vma(&p, one_below + 16), Ok(()));
+            let mm = p.mm.lock();
+            assert_eq!(
+                mm.mmap_regions.get(&one_below).map(|e| mmap_region_len(*e)),
+                Some(2 * PAGE_SIZE)
+            );
+            assert!(mm.mmap_regions.get(&vma_base).is_none());
+            assert_ne!(
+                mm.query_madv_flags(one_below) & crate::process::VMA_FLAG_GROWSDOWN,
+                0
+            );
+        }
+
+        // Fault directly into the 1-page guard gap above `guard_blocker_base`: must fail ENOMEM.
+        let guard_page = guard_blocker_base + PAGE_SIZE;
+        {
+            let p = proc_arc.lock();
+            assert_eq!(
+                try_demand_grow_growsdown_vma(&p, guard_page),
+                Err((SyscallError::ENOMEM, false))
+            );
+        }
     }
 
     #[test]
@@ -3790,7 +3919,7 @@ fn try_demand_grow_user_stack_inner(
 
     let (_, usable_base, eager_floor, _) = user_stack_layout();
     if fault_addr < usable_base || fault_addr >= eager_floor {
-        return Err(map_err(SyscallError::EINVAL));
+        return try_demand_grow_growsdown_vma(&proc, fault_addr);
     }
     let fault_page_base = fault_addr & !(PAGE_SIZE - 1);
     let (stack_window_base, stack_window_top) = crate::elf_loader::user_stack_window();
@@ -3946,6 +4075,189 @@ fn try_demand_grow_user_stack_inner(
         None if outcome.mapped_data_pages == pages_to_map => Ok(()),
         None => Err((SyscallError::EIO, false)),
     }
+}
+
+/// Expand a `MAP_GROWSDOWN` private-anonymous VMA downward to cover a
+/// not-present user page fault at `fault_addr` (#471).
+///
+/// Runs under the try-only `#PF` contract (no blocking locks, no panicking
+/// allocations): validates `RLIMIT_STACK`, `RLIMIT_AS`, 1-page guard gap via
+/// `check_mmap_range`, overcommit admission, and cgroup hard charge before
+/// extending the lazy-anon VMA so instruction retry faults the page in cleanly.
+fn try_demand_grow_growsdown_vma(
+    proc: &crate::process::Process,
+    fault_addr: usize,
+) -> Result<(), (SyscallError, bool)> {
+    use cgroup::{FaultChargeError, FaultMemoryCharge};
+
+    let map_err = |err: SyscallError| (err, false);
+    let fault_page_base = fault_addr & !(PAGE_SIZE - 1);
+    if fault_page_base < crate::usercopy::MMAP_MIN_ADDR.saturating_add(PAGE_SIZE) {
+        return Err(map_err(SyscallError::EINVAL));
+    }
+
+    let cgroup_id = proc.cgroup_id;
+    let rlim_stack = proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur;
+    let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+    let mm_arc = Arc::clone(&proc.mm);
+    let mut mm = mm_arc
+        .try_lock_mut_for_fault()
+        .ok_or_else(|| map_err(SyscallError::EAGAIN))?;
+
+    if mm.fork_in_progress || mm.stack_grow_in_progress {
+        return Err(map_err(SyscallError::EAGAIN));
+    }
+    if mm.madv_flags.is_empty() {
+        return Err(map_err(SyscallError::EINVAL));
+    }
+
+    // Locate the first VMA strictly above `fault_page_base`.
+    let Some((&vma_base, &vma_entry)) = mm
+        .mmap_regions
+        .range(fault_page_base.saturating_add(PAGE_SIZE)..)
+        .next()
+    else {
+        return Err(map_err(SyscallError::EINVAL));
+    };
+    if vma_entry.has_transient() {
+        return Err(map_err(SyscallError::EAGAIN));
+    }
+    if vma_entry.is_shared()
+        || vma_entry.is_file()
+        || vma_entry.is_prot_none()
+        || (mm.query_madv_flags(vma_base) & crate::process::VMA_FLAG_GROWSDOWN) == 0
+    {
+        return Err(map_err(SyscallError::EINVAL));
+    }
+
+    let vma_len = mmap_region_len(vma_entry);
+    let vma_end = vma_base
+        .checked_add(vma_len)
+        .ok_or_else(|| map_err(SyscallError::ENOMEM))?;
+    let grow_bytes = vma_base.saturating_sub(fault_page_base);
+    if grow_bytes == 0 {
+        return Err(map_err(SyscallError::EINVAL));
+    }
+    let new_total_len = vma_end.saturating_sub(fault_page_base);
+    if rlim_stack != crate::process::RLIM_INFINITY && (new_total_len as u64) > rlim_stack {
+        return Err(map_err(SyscallError::ENOMEM));
+    }
+    if rlim_as != crate::process::RLIM_INFINITY {
+        let next_as = mm
+            .vm_charged_bytes
+            .saturating_add(mm.elf_as_bytes())
+            .saturating_add(grow_bytes as u64);
+        if next_as > rlim_as {
+            return Err(map_err(SyscallError::ENOMEM));
+        }
+    }
+
+    // Enforce a 1-page guard gap below `fault_page_base` and verify the new
+    // span `[fault_page_base - PAGE_SIZE, vma_base)` is completely unoccupied
+    // (no ELF, brk, reserved window, or adjacent VMA collision).
+    let guard_base = fault_page_base - PAGE_SIZE;
+    let guard_span = grow_bytes
+        .checked_add(PAGE_SIZE)
+        .ok_or_else(|| map_err(SyscallError::ENOMEM))?;
+    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
+    let brk_hi = page_align_up(mm.brk);
+    if guard_base < crate::usercopy::MMAP_MIN_ADDR
+        || vma_base > MMAP_USER_SPACE_MAX
+        || (guard_base < win_end && vma_base > win_start)
+        || mm.has_elf_segment_overlap(guard_base, vma_base)
+        || mm
+            .has_vma_overlap_checked(guard_base, vma_base)
+            .unwrap_or(true)
+        || (mm.brk_grow_resv_lo < mm.brk_grow_resv_hi
+            && guard_base < mm.brk_grow_resv_hi
+            && vma_base > mm.brk_grow_resv_lo)
+        || (brk_hi > mm.brk_start && guard_base < brk_hi && vma_base > mm.brk_start)
+    {
+        return Err(map_err(SyscallError::ENOMEM));
+    }
+    #[cfg(not(feature = "host_harness"))]
+    if mm::page_table::first_occupied_user_page(guard_base as u64, guard_span as u64).is_some() {
+        return Err(map_err(SyscallError::ENOMEM));
+    }
+    #[cfg(feature = "host_harness")]
+    let _ = guard_span;
+
+    let coalesce = vma_entry.is_lazy_anon();
+    if !coalesce && mm.mmap_regions.len() >= runtime_max_map_count() {
+        return Err(map_err(SyscallError::ENOMEM));
+    }
+
+    let grow_pages = grow_bytes / PAGE_SIZE;
+    if !admit_lazy_anon_overcommit(grow_pages) {
+        return Err((SyscallError::ENOMEM, true));
+    }
+
+    mm.mmap_regions
+        .try_reserve(1)
+        .map_err(|_| map_err(SyscallError::ENOMEM))?;
+    mm.madv_flags
+        .try_reserve(2)
+        .map_err(|_| map_err(SyscallError::ENOMEM))?;
+    mm.reserve_shared_fault_pt(Some((fault_page_base, grow_bytes)))
+        .map_err(|_| map_err(SyscallError::ENOMEM))?;
+
+    let charge = match FaultMemoryCharge::try_new(cgroup_id, grow_bytes as u64) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            mm.reclaim_empty_shared_fault_pt_capacity();
+            return Err(map_err(match error {
+                FaultChargeError::Contended => SyscallError::EAGAIN,
+                FaultChargeError::NotFound => SyscallError::ESRCH,
+                FaultChargeError::Invalid => SyscallError::EINVAL,
+                FaultChargeError::LimitExceeded
+                | FaultChargeError::Overflow
+                | FaultChargeError::Invariant => SyscallError::ENOMEM,
+            }));
+        }
+    };
+
+    let prot_bits = vma_entry.flags()
+        & (MMAP_REGION_FLAG_PROT_READ | MMAP_REGION_FLAG_PROT_WRITE | MMAP_REGION_FLAG_PROT_EXEC);
+    if coalesce {
+        let expanded_entry = MmapEntry::from_len_flags(new_total_len, vma_entry.flags());
+        debug_validate_mmap_entry(expanded_entry);
+        let removed = mm.mmap_regions.remove(&vma_base);
+        debug_assert!(removed.is_some());
+        if mm
+            .mmap_regions
+            .try_insert(fault_page_base, expanded_entry)
+            .is_err()
+        {
+            let _ = mm.mmap_regions.try_insert(vma_base, vma_entry);
+            mm.reclaim_empty_shared_fault_pt_capacity();
+            return Err(map_err(SyscallError::ENOMEM));
+        }
+    } else {
+        let new_entry = MmapEntry::from_len_flags(
+            grow_bytes,
+            prot_bits | MMAP_REGION_FLAG_LAZY_ANON | MMAP_REGION_FLAG_UNFAULTED,
+        );
+        debug_validate_mmap_entry(new_entry);
+        if mm
+            .mmap_regions
+            .try_insert(fault_page_base, new_entry)
+            .is_err()
+        {
+            mm.reclaim_empty_shared_fault_pt_capacity();
+            return Err(map_err(SyscallError::ENOMEM));
+        }
+    }
+
+    let _ = mm.update_madv_flags(
+        fault_page_base,
+        vma_base,
+        crate::process::VMA_FLAG_GROWSDOWN,
+        0,
+    );
+    mm.note_lazy_anon_inserted(fault_page_base, grow_bytes);
+    mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(grow_bytes as u64);
+    charge.commit();
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -6885,6 +7197,9 @@ pub(super) fn sys_mmap(
             }
             mm.note_lazy_anon_inserted(base, length_aligned);
             mm.clear_madv_flags_range(base, end);
+            if shape.growsdown {
+                let _ = mm.update_madv_flags(base, end, crate::process::VMA_FLAG_GROWSDOWN, 0);
+            }
             mm.clear_mbind_policies_range(base, end);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
             if lock_future {
@@ -6964,6 +7279,9 @@ pub(super) fn sys_mmap(
             }
             mm.clear_huge_policy_range(base, end);
             mm.clear_madv_flags_range(base, end);
+            if shape.growsdown {
+                let _ = mm.update_madv_flags(base, end, crate::process::VMA_FLAG_GROWSDOWN, 0);
+            }
             mm.clear_mbind_policies_range(base, end);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
             if lock_future {
@@ -7113,10 +7431,16 @@ pub(super) fn sys_mmap(
                 return Err(SyscallError::ENOMEM);
             }
             mm.clear_madv_flags_range(base, end);
+            if shape.growsdown {
+                let _ = mm.update_madv_flags(base, end, crate::process::VMA_FLAG_GROWSDOWN, 0);
+            }
             mm.clear_mbind_policies_range(base, end);
         } else {
             mm.clear_huge_policy_range(base, end);
             mm.clear_madv_flags_range(base, end);
+            if shape.growsdown {
+                let _ = mm.update_madv_flags(base, end, crate::process::VMA_FLAG_GROWSDOWN, 0);
+            }
             mm.clear_mbind_policies_range(base, end);
         }
 

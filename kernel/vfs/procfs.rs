@@ -12923,6 +12923,9 @@ fn write_vm_flags(
     if (madv_flags & kernel_core::VMA_MADV_WIPEONFORK) != 0 {
         out.try_push_str(" wf").map_err(|_| FsError::NoMem)?;
     }
+    if (madv_flags & kernel_core::VMA_FLAG_GROWSDOWN) != 0 {
+        out.try_push_str(" gd").map_err(|_| FsError::NoMem)?;
+    }
     out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
     Ok(())
 }

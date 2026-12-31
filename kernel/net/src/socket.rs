@@ -3180,6 +3180,18 @@ pub struct SocketState {
     listen: Mutex<Option<TcpListenState>>,
     /// SO_BROADCAST is shared by all descriptors for this socket.
     opt_broadcast: AtomicBool,
+    /// Socket option: SO_DONTROUTE
+    opt_dontroute: AtomicBool,
+    /// Socket option: SO_NO_CHECK
+    opt_no_check: AtomicBool,
+    /// Socket option: SO_PRIORITY (default 0)
+    opt_priority: AtomicI32,
+    /// Socket option: SO_RCVLOWAT (default 1, >= 1)
+    opt_rcvlowat: AtomicI32,
+    /// Socket option: SO_MARK (default 0)
+    opt_mark: AtomicU32,
+    /// Socket option: SO_BUSY_POLL in microseconds (default 0)
+    opt_busy_poll: AtomicU32,
     /// Socket option: SO_REUSEADDR
     opt_reuseaddr: AtomicBool,
     /// Socket option: SO_REUSEPORT
@@ -3205,6 +3217,10 @@ pub struct SocketState {
     opt_ip_recvtos: AtomicBool,
     /// Socket option: IP_RECVERR (default false)
     opt_ip_recverr: AtomicBool,
+    /// Socket option: IP_FREEBIND (default false)
+    opt_ip_freebind: AtomicBool,
+    /// Socket option: IP_TRANSPARENT (default false)
+    opt_ip_transparent: AtomicBool,
     /// Socket option: IPV6_RECVPKTINFO (default false)
     opt_ipv6_recvpktinfo: AtomicBool,
     /// Socket option: IPV6_RECVHOPLIMIT (default false)
@@ -3393,6 +3409,12 @@ impl SocketState {
             active_tcp_conn_gen: AtomicU64::new(0),
             listen: Mutex::new(None),
             opt_broadcast: AtomicBool::new(false),
+            opt_dontroute: AtomicBool::new(false),
+            opt_no_check: AtomicBool::new(false),
+            opt_priority: AtomicI32::new(0),
+            opt_rcvlowat: AtomicI32::new(1),
+            opt_mark: AtomicU32::new(0),
+            opt_busy_poll: AtomicU32::new(0),
             opt_reuseaddr: AtomicBool::new(false),
             opt_reuseport: AtomicBool::new(false),
             opt_keepalive: AtomicBool::new(false),
@@ -3406,6 +3428,8 @@ impl SocketState {
             opt_ip_recvttl: AtomicBool::new(false),
             opt_ip_recvtos: AtomicBool::new(false),
             opt_ip_recverr: AtomicBool::new(false),
+            opt_ip_freebind: AtomicBool::new(false),
+            opt_ip_transparent: AtomicBool::new(false),
             opt_ipv6_recvpktinfo: AtomicBool::new(false),
             opt_ipv6_recvhoplimit: AtomicBool::new(false),
             opt_ipv6_recvtclass: AtomicBool::new(false),
@@ -4059,6 +4083,110 @@ impl SocketState {
     #[inline]
     pub fn set_broadcast(&self, enabled: bool) {
         self.opt_broadcast.store(enabled, Ordering::Relaxed);
+    }
+
+    /// SO_DONTROUTE option.
+    #[inline]
+    pub fn dontroute(&self) -> bool {
+        self.opt_dontroute.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_DONTROUTE option.
+    #[inline]
+    pub fn set_dontroute(&self, enabled: bool) {
+        self.opt_dontroute.store(enabled, Ordering::Relaxed);
+    }
+
+    /// SO_NO_CHECK option.
+    #[inline]
+    pub fn no_check(&self) -> bool {
+        self.opt_no_check.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_NO_CHECK option.
+    #[inline]
+    pub fn set_no_check(&self, enabled: bool) {
+        self.opt_no_check.store(enabled, Ordering::Relaxed);
+    }
+
+    /// SO_PRIORITY option.
+    #[inline]
+    pub fn priority(&self) -> i32 {
+        self.opt_priority.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_PRIORITY option.
+    #[inline]
+    pub fn set_priority(&self, prio: i32) {
+        self.opt_priority.store(prio, Ordering::Relaxed);
+    }
+
+    /// SO_RCVLOWAT option (Linux default `1`).
+    #[inline]
+    pub fn rcvlowat(&self) -> i32 {
+        self.opt_rcvlowat.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_RCVLOWAT option following Linux `sock_setsockopt`:
+    /// negative values saturate to `i32::MAX`, `0` clamps to `1`.
+    #[inline]
+    pub fn set_rcvlowat(&self, val: i32) {
+        let clamped = if val < 0 {
+            i32::MAX
+        } else if val == 0 {
+            1
+        } else {
+            val
+        };
+        self.opt_rcvlowat.store(clamped, Ordering::Relaxed);
+    }
+
+    /// SO_MARK option.
+    #[inline]
+    pub fn mark(&self) -> u32 {
+        self.opt_mark.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_MARK option.
+    #[inline]
+    pub fn set_mark(&self, mark: u32) {
+        self.opt_mark.store(mark, Ordering::Relaxed);
+    }
+
+    /// SO_BUSY_POLL option (microseconds).
+    #[inline]
+    pub fn busy_poll(&self) -> u32 {
+        self.opt_busy_poll.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_BUSY_POLL option (microseconds).
+    #[inline]
+    pub fn set_busy_poll(&self, usec: u32) {
+        self.opt_busy_poll.store(usec, Ordering::Relaxed);
+    }
+
+    /// IP_FREEBIND option.
+    #[inline]
+    pub fn ip_freebind(&self) -> bool {
+        self.opt_ip_freebind.load(Ordering::Relaxed)
+    }
+
+    /// Set IP_FREEBIND option.
+    #[inline]
+    pub fn set_ip_freebind(&self, enabled: bool) {
+        self.opt_ip_freebind.store(enabled, Ordering::Relaxed);
+    }
+
+    /// IP_TRANSPARENT option.
+    #[inline]
+    pub fn ip_transparent(&self) -> bool {
+        self.opt_ip_transparent.load(Ordering::Relaxed)
+    }
+
+    /// Set IP_TRANSPARENT option.
+    #[inline]
+    pub fn set_ip_transparent(&self, enabled: bool) {
+        self.opt_ip_transparent.store(enabled, Ordering::Relaxed);
     }
 
     /// SO_REUSEADDR option.
