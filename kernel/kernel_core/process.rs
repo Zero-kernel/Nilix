@@ -14679,6 +14679,12 @@ impl Process {
             self.apply_eevdf_weight_scale(100, 0);
         }
         self.bump_task_slow_event_seq();
+        if self.state == ProcessState::Ready
+            && !self.is_sched_stopped()
+            && !self.on_cpu.load(Ordering::Acquire)
+        {
+            note_publication(self.pid);
+        }
     }
 
     /// Advance this process's thread-group slow-event sequence without touching
@@ -15718,6 +15724,9 @@ impl Process {
                     self.cgroup_id,
                     Some(self.pid as u64),
                 );
+                if !self.on_cpu.load(Ordering::Acquire) {
+                    note_publication(self.pid);
+                }
             }
         }
     }
@@ -15742,6 +15751,9 @@ impl Process {
                     self.cgroup_id,
                     Some(self.pid as u64),
                 );
+                if !self.on_cpu.load(Ordering::Acquire) {
+                    note_publication(self.pid);
+                }
             }
         }
     }
@@ -15788,6 +15800,12 @@ impl Process {
             self.dl.needs_cbs_wakeup = true;
         }
         self.finish_runnable_transition_locked_at(was_runnable, was_psi_sleeping, now_tick, now_ns);
+        if had_sleep_deadline
+            && !self.on_cpu.load(Ordering::Acquire)
+            && self.is_effectively_runnable_at_ns(now_tick, now_ns)
+        {
+            note_publication(self.pid);
+        }
     }
 
     /// Clear both `sleep_until_tick` and `sleep_until_ns` under the PCB lock
@@ -22425,6 +22443,12 @@ fn ready_for_exec_handoff_locked(proc: &mut Process, now_tick: u64) -> FatalExit
         proc.enter_ready_at(now_tick);
     }
     clear_stopped_locked(proc);
+    if !transitioned && !proc.on_cpu.load(Ordering::Acquire) && proc.state == ProcessState::Ready {
+        // Ensure a leader already in `ProcessState::Ready` but parked in
+        // `LANE_BLOCKED` / `LANE_TIMED` (e.g. frozen/throttled/ptrace-stopped)
+        // is unparked into `LANE_RUNNABLE` for exec handoff.
+        note_publication(proc.pid);
+    }
     if let Some(queue) = crate::steal_hint::hint().queue_cpu(proc.pid) {
         if !transitioned {
             crate::wait_kick::note_ready_on(queue);
@@ -25307,14 +25331,16 @@ pub(crate) fn request_process_exit_locked(
     // guard, so it cannot observe the post-publication normalization half-done.
     let was_runnable = proc.is_effectively_runnable_at(now_tick);
     proc.pending_exit_code.store(exit_code, Ordering::Relaxed);
-    let was_psi_sleeping = if !proc.is_sleep_uninterruptible() {
+    let cleared_sleep = if !proc.is_sleep_uninterruptible() {
         let prev_sleep = proc.take_psi_sleeping_bit();
-        proc.sleep_until_tick.store(0, Ordering::Release);
-        proc.sleep_until_ns.store(0, Ordering::Release);
-        prev_sleep
+        let had_tick = proc.sleep_until_tick.swap(0, Ordering::AcqRel) != 0;
+        let had_ns = proc.sleep_until_ns.swap(0, Ordering::AcqRel) != 0;
+        (prev_sleep, had_tick || had_ns)
     } else {
-        false
+        (false, false)
     };
+    let was_psi_sleeping = cleared_sleep.0;
+    let cleared_sleep_deadline = cleared_sleep.1;
     proc.pending_kill.store(true, Ordering::Release);
     register_emergency_alloc_pid(proc.pid);
     proc.bump_task_slow_event_seq();
@@ -25325,11 +25351,19 @@ pub(crate) fn request_process_exit_locked(
         // begins a fresh starvation-aging epoch.
         proc.enter_ready_inner_at(now_tick, false);
     }
-    if core::mem::replace(&mut proc.stopped, false) {
+    let cleared_stopped = core::mem::replace(&mut proc.stopped, false);
+    let _cleared_ptrace_stopped = core::mem::replace(&mut proc.ptrace_stopped, false);
+    proc.ptrace_stop_pending = false;
+    let _ = cleared_sleep_deadline;
+    if cleared_stopped
+        || (!proc.on_cpu.load(Ordering::Acquire) && proc.state == ProcessState::Ready)
+    {
+        // Always publish any off-CPU `Ready` fatal target (including frozen,
+        // cgroup-throttled, sleeping, or `PTRACE_O_EXITKILL` tasks whose
+        // `ptrace_stopped` was cleared immediately prior) so it is unparked
+        // from `LANE_BLOCKED` / `LANE_TIMED` into `LANE_RUNNABLE`.
         note_publication(proc.pid);
     }
-    proc.ptrace_stopped = false;
-    proc.ptrace_stop_pending = false;
     proc.finish_runnable_transition_locked(was_runnable, was_psi_sleeping, now_tick);
 
     if !was_pending || needs_ready || was_stopped {
@@ -26180,6 +26214,11 @@ pub(crate) fn resume_ptrace_stop_locked(
     }
     if make_ready {
         proc.enter_ready_inner_at(now_tick, false);
+        if !proc.on_cpu.load(Ordering::Acquire) && proc.state == ProcessState::Ready {
+            // `enter_ready_inner_at` skips publication if `state` was already
+            // `Ready` while `ptrace_stopped` had parked the task off `LANE_RUNNABLE`.
+            note_publication(proc.pid);
+        }
     }
     proc.finish_runnable_transition_locked(was_runnable, was_psi_sleeping, now_tick);
     make_ready
