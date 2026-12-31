@@ -3020,7 +3020,7 @@ impl Scheduler {
                     continue;
                 };
                 match Self::classify_task_lane_locked(
-                    &proc, cpu, now_tick, now_ns, mono_ns, rt_now_ns, probe_only, false,
+                    &proc, cpu, now_tick, now_ns, mono_ns, rt_now_ns, false, false,
                 ) {
                     None => {
                         state.blocked_sweep_contended = true;
@@ -3901,6 +3901,8 @@ impl Scheduler {
                     .drain_wake_hints_with_overflow(cpu, &mut wake_hints);
                 if ring_overflow {
                     kernel_core::steal_hint::hint().mark_overflow_reconcile(cpu);
+                    cursor.scan_epochs_valid = false;
+                    transient_reject = true;
                 }
                 // Always unpark every drained PID BEFORE filtering `skip_pid`
                 // so a destructive drain can never swallow a wake for a task
@@ -3914,6 +3916,7 @@ impl Scheduler {
                     }
                 }
                 if unparked_any {
+                    cursor.scan_epochs_valid = false;
                     Self::mark_queue_mutated(cpu);
                     kernel_core::steal_hint::hint().set_runnable_len(cpu, queue.runnable_len());
                 }
@@ -3929,6 +3932,12 @@ impl Scheduler {
                     match process::try_get_process(pid) {
                         Some(Some(pcb)) => {
                             let res = eval_candidate(pid, &pcb, true);
+                            if matches!(
+                                res,
+                                Err(SelectReject::PcbContended | SelectReject::CpusetUnavailable)
+                            ) {
+                                transient_reject = true;
+                            }
                             if matches!(
                                 res,
                                 Ok(())
@@ -7201,9 +7210,16 @@ impl Scheduler {
                                 check_blocked.then_some(LANE_BLOCKED),
                             ];
                             'dl_lanes: for lane in dl_lanes.into_iter().flatten() {
-                                for (&(_lane, _prio, dl_pid), dl_pcb) in
-                                    q.entries.range((lane, 0, 0)..(lane, 1, 0)).take(16)
+                                for (idx, (&(_lane, _prio, dl_pid), dl_pcb)) in
+                                    q.entries.range((lane, 0, 0)..(lane, 1, 0)).enumerate()
                                 {
+                                    if idx >= 16 {
+                                        // Conservatively request rescheduling if more than 16
+                                        // DL entries exist so ineligible entries cannot hide an
+                                        // eligible higher-priority DL task behind the cap.
+                                        need_preempt = true;
+                                        break 'dl_lanes;
+                                    }
                                     if process::is_pending_irq_kill(dl_pid) {
                                         continue;
                                     }
@@ -7268,11 +7284,18 @@ impl Scheduler {
                                 check_blocked.then_some(LANE_BLOCKED),
                             ];
                             'rt_lanes: for lane in rt_lanes.into_iter().flatten() {
-                                for (&(_lane, _prio, rt_pid), rt_pcb) in q
+                                for (idx, (&(_lane, _prio, rt_pid), rt_pcb)) in q
                                     .entries
                                     .range((lane, 1, 0)..(lane, running_rt_bound, 0))
-                                    .take(8)
+                                    .enumerate()
                                 {
+                                    if idx >= 8 {
+                                        // Conservatively request rescheduling if more than 8
+                                        // higher-priority RT entries exist in this lane so
+                                        // ineligible entries cannot hide an eligible RT task.
+                                        need_preempt = true;
+                                        break 'rt_lanes;
+                                    }
                                     if process::is_pending_irq_kill(rt_pid) {
                                         continue;
                                     }
@@ -7297,7 +7320,10 @@ impl Scheduler {
                                                 false
                                             } else {
                                                 match (running_class, rt_proc.sched_class()) {
-                                                    (SchedClass::RealTime, SchedClass::RealTime) => {
+                                                    (
+                                                        SchedClass::RealTime,
+                                                        SchedClass::RealTime,
+                                                    ) => {
                                                         rt_proc.effective_priority()
                                                             < running_rt_prio
                                                     }

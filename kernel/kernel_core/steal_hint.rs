@@ -292,14 +292,12 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
             // `LANE_BLOCKED` or `LANE_TIMED` (e.g. a sleeper/throttled task
             // woken early); bump both reconcile epochs so neither lane can miss
             // the lost wake hint.
+            let blocked = &self.reconcile_blocked_epoch[cpu].0;
             // lint-fetch-add: allow (monotonic reconcile epoch)
-            self.reconcile_blocked_epoch[cpu]
-                .0
-                .fetch_add(1, Ordering::SeqCst);
+            blocked.fetch_add(1, Ordering::SeqCst);
+            let timed = &self.reconcile_timed_epoch[cpu].0;
             // lint-fetch-add: allow (monotonic reconcile epoch)
-            self.reconcile_timed_epoch[cpu]
-                .0
-                .fetch_add(1, Ordering::SeqCst);
+            timed.fetch_add(1, Ordering::SeqCst);
             self.pending_reconcile[cpu].0.store(true, Ordering::SeqCst);
         }
     }
