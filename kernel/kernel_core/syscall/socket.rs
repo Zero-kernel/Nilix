@@ -654,9 +654,21 @@ fn socket_waiter_shard_cell(queue_addr: usize) -> (usize, &'static SocketWaiterS
 }
 
 #[inline]
+fn socket_without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
+}
+
+#[inline]
 fn remove_socket_waiter_irqsafe(queue_addr: usize, pid: ProcessId, expected: Option<u64>) -> bool {
     let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
-    x86_64::instructions::interrupts::without_interrupts(|| {
+    socket_without_interrupts(|| {
         let mut shard = cell.lock.lock();
         let removed = shard.remove_waiter(queue_addr, pid, expected);
         if removed {
@@ -880,7 +892,7 @@ impl KernelSocketWaitHooks {
 
         let (immediate_woken, registry_full) = {
             let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
-            x86_64::instructions::interrupts::without_interrupts(|| {
+            socket_without_interrupts(|| {
                 let mut shard = cell.lock.lock();
                 if !shard.add_or_refresh_waiter_mono(
                     queue_addr,
@@ -1154,7 +1166,7 @@ impl KernelSocketWaitHooks {
                     } else {
                         let (full, wake_now, timed_out_reblock) = {
                             let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
-                            x86_64::instructions::interrupts::without_interrupts(|| {
+                            socket_without_interrupts(|| {
                                 let mut shard = cell.lock.lock();
                                 let inserted = shard.add_or_refresh_waiter_mono(
                                     queue_addr,
@@ -1408,7 +1420,7 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
             let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
             let now = crate::get_ticks();
             loop {
-                let entry = x86_64::instructions::interrupts::without_interrupts(|| {
+                let entry = socket_without_interrupts(|| {
                     let mut shard = cell.lock.lock();
                     let p = shard.pop_one(queue_addr);
                     if p.is_some() {
@@ -1455,7 +1467,7 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
             let now = crate::get_ticks();
             loop {
                 let mut batch = [(0usize, 0u64); 64];
-                let count = x86_64::instructions::interrupts::without_interrupts(|| {
+                let count = socket_without_interrupts(|| {
                     let mut shard = cell.lock.lock();
                     let n = shard.pop_batch(queue_addr, &mut batch);
                     if n > 0 {
@@ -1622,6 +1634,10 @@ pub(crate) fn wake_unix_queue_all_sync(queue: &net::WaitQueue) {
 /// Static instance of KernelSocketWaitHooks for registration.
 pub(super) static KERNEL_SOCKET_WAIT_HOOKS: KernelSocketWaitHooks = KernelSocketWaitHooks;
 
+#[cfg(test)]
+static TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK: spin::Mutex<Option<fn(&net::WaitQueue)>> =
+    spin::Mutex::new(None);
+
 /// Per-PCB bounded scheduler-timed sleep fallback used when a waiter shard is
 /// full or a non-root UID hits its per-shard cap during a kernel wait (`#449`
 /// kc-socket-syscalls-6).
@@ -1704,6 +1720,10 @@ fn sleep_current_bounded_step(
             let ep = queue.wake_epoch();
             if queue.try_consume_wakeup() {
                 return net::WaitOutcome::Woken;
+            }
+            #[cfg(test)]
+            if let Some(hook) = *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() {
+                hook(queue);
             }
             ep
         }
@@ -15106,6 +15126,222 @@ mod tests {
         for fd in [inet_fd, unix_fd, nl_fd, pkt_fd, vsock_fd, console_fd] {
             let removed = proc.lock().remove_fd(fd);
             drop(removed);
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn audit_449_socket_wait_hooks_untimed_slot_cleanup_and_bounded_step_epoch() {
+        extern crate std;
+        use crate::process::{self, Process, ProcessNameSnapshot};
+        use core::sync::atomic::Ordering;
+        use net::SocketWaitHooks;
+
+        mm::publish_heap_budgets();
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        let [pid] = process::reserve_test_pids();
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            0,
+            ProcessNameSnapshot::from_parts("audit-449-wq", ""),
+            120,
+        )
+        .expect("fixture pcb");
+
+        struct Cleanup {
+            pid: ProcessId,
+            prev_pid: Option<ProcessId>,
+            proc_arc: ProcessArc,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = None;
+                process::set_current_pid(self.prev_pid);
+                process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        process::insert_process_for_test(pid, proc_arc.clone());
+        let _cleanup = Cleanup {
+            pid,
+            prev_pid: current_pid(),
+            proc_arc: proc_arc.clone(),
+        };
+        process::set_current_pid(Some(pid));
+
+        let count_queue_slots = |queue_addr: usize| -> usize {
+            let (_, cell) = socket_waiter_shard_cell(queue_addr);
+            let shard = cell.lock.lock();
+            (0..shard.high_water)
+                .filter(|&i| {
+                    shard.slots[i].is_occupied() && shard.slots[i].queue_addr == queue_addr
+                })
+                .count()
+        };
+
+        // (a.1) Contended `try_wake_*` / consumed-signal wake transitions `proc.state`
+        // out of `Blocked` while leaving the untimed waiter slot live in `SOCKET_WAITERS`.
+        // `KernelSocketWaitHooks` must unconditionally remove that slot on break.
+        {
+            let wq = net::WaitQueue::new(mm::HeapClass::SocketObject);
+            let queue_addr = &wq as *const _ as usize;
+            let (_, cell) = socket_waiter_shard_cell(queue_addr);
+            let baseline_entries = cell.lock.lock().total_entries();
+            assert_eq!(count_queue_slots(queue_addr), 0);
+
+            let waker_proc = proc_arc.clone();
+            let outcome = std::thread::scope(|s| {
+                let helper = s.spawn(move || {
+                    loop {
+                        let slot_live = count_queue_slots(queue_addr) == 1;
+                        if slot_live {
+                            let mut proc = waker_proc.lock();
+                            if proc.state == ProcessState::Blocked {
+                                // Simulate a consumed-signal / contended `try_wake_*`
+                                // wake: wake `proc.state` WITHOUT clearing the untimed
+                                // waiter slot from `SOCKET_WAITERS`.
+                                proc.enter_ready_at(crate::get_ticks());
+                                break;
+                            }
+                        }
+                        std::thread::yield_now();
+                    }
+                });
+                let res = KERNEL_SOCKET_WAIT_HOOKS.wait(&wq, None);
+                helper.join().expect("contended wake helper");
+                res
+            });
+
+            assert_eq!(outcome, net::WaitOutcome::Woken);
+            assert_eq!(
+                count_queue_slots(queue_addr),
+                0,
+                "untimed waiter slot must be removed unconditionally on non-Blocked break"
+            );
+            assert_eq!(
+                cell.lock.lock().total_entries(),
+                baseline_entries,
+                "SOCKET_WAITERS shard must have zero leaked slots"
+            );
+            assert_eq!(
+                proc_arc
+                    .lock()
+                    .active_socket_wait_gen
+                    .load(Ordering::Acquire),
+                0
+            );
+            proc_arc.lock().enter_running_at(crate::get_ticks());
+        }
+
+        // (a.2) Deliverable signal arriving while parked in untimed wait must abort
+        // with `Interrupted` and leave zero waiter slots behind.
+        {
+            let wq = net::WaitQueue::new(mm::HeapClass::SocketObject);
+            let queue_addr = &wq as *const _ as usize;
+            let (_, cell) = socket_waiter_shard_cell(queue_addr);
+            let baseline_entries = cell.lock.lock().total_entries();
+            assert_eq!(count_queue_slots(queue_addr), 0);
+
+            let sig_proc = proc_arc.clone();
+            let outcome = std::thread::scope(|s| {
+                let helper = s.spawn(move || loop {
+                    let slot_live = count_queue_slots(queue_addr) == 1;
+                    if slot_live {
+                        let mut proc = sig_proc.lock();
+                        if proc.state == ProcessState::Blocked {
+                            proc.pending_signals.set(crate::signal::Signal::SIGUSR1);
+                            break;
+                        }
+                    }
+                    std::thread::yield_now();
+                });
+                let res = KERNEL_SOCKET_WAIT_HOOKS.wait(&wq, None);
+                helper.join().expect("signal abort helper");
+                res
+            });
+
+            assert_eq!(outcome, net::WaitOutcome::Interrupted);
+            assert_eq!(
+                count_queue_slots(queue_addr),
+                0,
+                "untimed waiter slot must be removed on signal-abort break"
+            );
+            assert_eq!(cell.lock.lock().total_entries(), baseline_entries);
+            assert_eq!(
+                proc_arc
+                    .lock()
+                    .active_socket_wait_gen
+                    .load(Ordering::Acquire),
+                0
+            );
+            {
+                let mut proc = proc_arc.lock();
+                proc.pending_signals.clear_all();
+                proc.enter_running_at(crate::get_ticks());
+            }
+        }
+
+        // (b) `sleep_current_bounded_step` with `expected_epoch = None` snapshots
+        // `wake_epoch()` strictly BEFORE `try_consume_wakeup()`. A wakeup arriving
+        // right after `try_consume_wakeup()` returns `false` must be observed as
+        // `Woken` (and consumed) rather than being masked by a post-consume snapshot.
+        {
+            static HOOK_CALLS: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            fn wake_after_consume(q: &net::WaitQueue) {
+                // lint-fetch-add: allow (hosted test hook invocation counter)
+                HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+                q.wake_one();
+            }
+
+            let wq = net::WaitQueue::new(mm::HeapClass::SocketObject);
+            HOOK_CALLS.store(0, Ordering::SeqCst);
+            *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = Some(wake_after_consume);
+
+            let outcome = sleep_current_bounded_step(
+                pid,
+                &wq,
+                None,
+                None,
+                None,
+                SocketWaitMode::Interruptible,
+            );
+            *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = None;
+
+            assert_eq!(
+                HOOK_CALLS.load(Ordering::SeqCst),
+                1,
+                "test hook must fire once right after try_consume_wakeup() returns false"
+            );
+            assert_eq!(
+                outcome,
+                net::WaitOutcome::Woken,
+                "concurrent wakeup across try_consume_wakeup() must never be missed"
+            );
+            assert!(
+                !wq.try_consume_wakeup(),
+                "detected concurrent wakeup must also consume its token on Woken exit"
+            );
+
+            // An already-pending wakeup before entry returns Woken immediately
+            // without running past `try_consume_wakeup()`.
+            wq.wake_one();
+            HOOK_CALLS.store(0, Ordering::SeqCst);
+            *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = Some(wake_after_consume);
+            assert_eq!(
+                sleep_current_bounded_step(
+                    pid,
+                    &wq,
+                    None,
+                    None,
+                    None,
+                    SocketWaitMode::Interruptible,
+                ),
+                net::WaitOutcome::Woken
+            );
+            *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = None;
+            assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0);
         }
     }
 }

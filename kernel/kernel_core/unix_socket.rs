@@ -6219,4 +6219,83 @@ mod tests {
         close_unix_socket(a.id);
         close_unix_socket(b.id);
     }
+
+    #[test]
+    fn audit_449_unix_expired_deadline_still_attempts_one_nonblocking_step() {
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId::new(44_907);
+        let cred = test_cred(449, 1000, 1000);
+
+        // Already-expired finite deadline (`nonblock == false`, `now >= deadline_ns`).
+        let expired = UnixWaitDeadline {
+            nonblock: false,
+            deadline_ns: Some(crate::time::monotonic_ns()),
+        };
+        assert!(!expired.is_nonblock());
+        assert!(expired.is_timed_out());
+        assert_eq!(expired.remaining_ns(), Err(SyscallError::EAGAIN));
+
+        for sock_type in [UnixSockType::Stream, UnixSockType::Dgram] {
+            let (a, b) = create_unix_socketpair(sock_type, ns, test_ctx(449), cred)
+                .expect("unix socketpair");
+
+            // 1. Ready send buffer with an already-expired deadline must perform
+            //    one non-blocking attempt and succeed instead of returning EAGAIN.
+            assert_eq!(
+                send_unix_message_with_deadline(
+                    &a,
+                    None,
+                    payload(b"ready-data"),
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                    cred,
+                    expired,
+                ),
+                Ok(10)
+            );
+
+            // 2. Ready receive queue with an already-expired deadline must perform
+            //    one non-blocking attempt and deliver the queued bytes.
+            let staged = begin_unix_recv_with_deadline(&b, 64, false, expired)
+                .expect("expired deadline must still read queued data");
+            assert_eq!(staged.chunk().data.as_slice(), b"ready-data");
+            commit_unix_recv(&b, staged);
+
+            // 3. Empty receive queue with an already-expired deadline must return
+            //    EAGAIN without blocking.
+            assert!(matches!(
+                begin_unix_recv_with_deadline(&b, 64, false, expired),
+                Err(SyscallError::EAGAIN)
+            ));
+
+            // 4. Full receive buffer with an already-expired deadline must return
+            //    EAGAIN without blocking.
+            b.set_rcvbuf(UNIX_MIN_BUF_BYTES as u32);
+            let fill = alloc::vec![0x55u8; UNIX_MIN_BUF_BYTES];
+            assert_eq!(
+                send_unix_message_with_deadline(
+                    &a,
+                    None,
+                    payload(&fill),
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                    cred,
+                    expired,
+                ),
+                Ok(fill.len())
+            );
+            assert_eq!(
+                send_unix_message_with_deadline(
+                    &a,
+                    None,
+                    payload(b"overflow"),
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                    cred,
+                    expired,
+                ),
+                Err(SyscallError::EAGAIN)
+            );
+
+            close_unix_socket(a.id);
+            close_unix_socket(b.id);
+        }
+    }
 }

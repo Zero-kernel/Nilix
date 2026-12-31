@@ -5336,6 +5336,85 @@ mod tests {
         drop((f_pipe, f_ram, f_cov, ep_a));
         assert!(owner_a.is_empty());
     }
+
+    #[test]
+    fn audit_449_vsock_recv_inner_with_partial_commit_preserves_unread_bytes() {
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId::new(44925);
+        let ep = VsockEndpoint::try_new(ns, VsockSocketState::new()).expect("vsock endpoint");
+        let mut conn = VsockConnection::new(3, 4490, 2, 4491);
+        let mut hdr = conn.build_connect_request();
+        conn.state = VsockConnState::Connected;
+        hdr.op = VIRTIO_VSOCK_OP_RW;
+        hdr.len = 10;
+        let initial_fwd_cnt = conn.rx_fwd_cnt;
+        ep.state.lock().conn = Some(conn);
+        ep.state
+            .lock()
+            .receive(&ep.object_charge, &hdr, b"0123456789")
+            .expect("seed 10-byte stream");
+        assert_eq!(ep.state.lock().conn.as_ref().unwrap().rx_available(), 10);
+
+        // 1. Commit returning `Ok(0)` consumes 0 bytes and leaves all 10 queued.
+        let mut zero_seen = alloc::vec::Vec::new();
+        assert_eq!(
+            vsock_recv_inner_with_partial_commit(&ep, 10, true, false, None, &mut |chunk| {
+                zero_seen.extend_from_slice(chunk);
+                Ok(0)
+            }),
+            Ok(0)
+        );
+        assert_eq!(zero_seen.as_slice(), b"0123456789");
+        {
+            let st = ep.state.lock();
+            let c = st.conn.as_ref().unwrap();
+            assert_eq!(c.rx_available(), 10);
+            assert_eq!(c.rx_fwd_cnt, initial_fwd_cnt);
+        }
+
+        // 2. Partial commit returning `Ok(4)` advances rx_queue by exactly 4 bytes,
+        //    leaving 6 unread bytes cleanly intact.
+        let mut first_seen = alloc::vec::Vec::new();
+        assert_eq!(
+            vsock_recv_inner_with_partial_commit(&ep, 10, true, false, None, &mut |chunk| {
+                first_seen.extend_from_slice(chunk);
+                Ok(4)
+            }),
+            Ok(4)
+        );
+        assert_eq!(first_seen.as_slice(), b"0123456789");
+        {
+            let st = ep.state.lock();
+            let c = st.conn.as_ref().unwrap();
+            assert_eq!(c.rx_available(), 6);
+            assert_eq!(c.rx_fwd_cnt, initial_fwd_cnt.wrapping_add(4));
+        }
+
+        // 3. Subsequent read returns the remaining 6 bytes cleanly without spurious EAGAIN.
+        let mut rest = alloc::vec::Vec::new();
+        assert_eq!(
+            vsock_recv_inner_with_partial_commit(&ep, 10, true, false, None, &mut |chunk| {
+                rest.extend_from_slice(chunk);
+                Ok(chunk.len())
+            }),
+            Ok(6)
+        );
+        assert_eq!(rest.as_slice(), b"456789");
+        {
+            let st = ep.state.lock();
+            let c = st.conn.as_ref().unwrap();
+            assert_eq!(c.rx_available(), 0);
+            assert_eq!(c.rx_fwd_cnt, initial_fwd_cnt.wrapping_add(10));
+        }
+
+        // 4. Empty non-blocking stream now returns EAGAIN.
+        assert_eq!(
+            vsock_recv_inner_with_partial_commit(&ep, 10, true, false, None, &mut |chunk| {
+                Ok(chunk.len())
+            }),
+            Err(SyscallError::EAGAIN)
+        );
+    }
 }
 
 #[cfg(test)]
