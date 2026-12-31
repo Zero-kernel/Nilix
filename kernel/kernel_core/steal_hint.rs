@@ -112,13 +112,14 @@ pub enum ScanOutcome {
 }
 
 /// Per-CPU lock-free ring of recently woken/enqueued PIDs for O(1) runnable
-/// discovery in `select_from_queue_bounded` even when dozens of blocked tasks
-/// remain resident in the same `READY_QUEUE`.
-pub const WAKE_HINT_SLOTS: usize = 16;
+/// discovery and zero-allocation unparking from parked lanes.
+pub const WAKE_HINT_SLOTS: usize = 64;
 
 struct WakeHintRing {
     head: AtomicUsize,
     pids: [AtomicUsize; WAKE_HINT_SLOTS],
+    pending_hint: AtomicBool,
+    overflow: AtomicBool,
 }
 
 impl WakeHintRing {
@@ -126,21 +127,43 @@ impl WakeHintRing {
         Self {
             head: AtomicUsize::new(0),
             pids: [const { AtomicUsize::new(0) }; WAKE_HINT_SLOTS],
+            pending_hint: AtomicBool::new(false),
+            overflow: AtomicBool::new(false),
         }
     }
 
+    /// Push `pid` into the ring. Returns `true` if this push overwrote a
+    /// distinct unconsumed PID (ring overflow), signaling the consumer to run
+    /// a bounded reconciliation sweep over parked residents.
     #[inline]
-    fn push(&self, pid: usize) {
+    fn push(&self, pid: usize) -> bool {
         if pid == 0 {
-            return;
+            return false;
         }
         // Advisory power-of-two ring cursor; wrap is harmless. lint-fetch-add: allow
         let idx = self.head.fetch_add(1, Ordering::Relaxed) & (WAKE_HINT_SLOTS - 1);
-        self.pids[idx].store(pid, Ordering::Release);
+        let prev = self.pids[idx].swap(pid, Ordering::AcqRel);
+        let overflowed = prev != 0 && prev != pid;
+        if overflowed {
+            self.overflow.store(true, Ordering::Release);
+        }
+        self.pending_hint.store(true, Ordering::Release);
+        overflowed
     }
 
     #[inline]
-    fn drain(&self, out: &mut [usize; WAKE_HINT_SLOTS]) -> usize {
+    fn has_pending(&self) -> bool {
+        self.pending_hint.load(Ordering::Acquire) || self.overflow.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn drain_with_overflow(&self, out: &mut [usize; WAKE_HINT_SLOTS]) -> (usize, bool) {
+        if !self.has_pending() {
+            return (0, false);
+        }
+        // Clear pending hint BEFORE scanning slots so a concurrent producer
+        // pushing after we inspect its slot re-arms `pending_hint`.
+        self.pending_hint.store(false, Ordering::SeqCst);
         let mut count = 0usize;
         for slot in &self.pids {
             if slot.load(Ordering::Relaxed) == 0 {
@@ -152,7 +175,13 @@ impl WakeHintRing {
                 count += 1;
             }
         }
-        count
+        let overflowed = self.overflow.swap(false, Ordering::AcqRel);
+        (count, overflowed)
+    }
+
+    #[inline]
+    fn drain(&self, out: &mut [usize; WAKE_HINT_SLOTS]) -> usize {
+        self.drain_with_overflow(out).0
     }
 }
 
@@ -166,12 +195,23 @@ pub struct StealHint<const CPUS: usize, const PIDS: usize> {
     queue_cpu: [AtomicU8; PIDS],
     /// Publications for the tasks of each queue.
     wake_seq: [Line<AtomicU64>; CPUS],
-    /// Lock-free recently-woken PID ring per queue CPU for O(1) wakeup discovery.
+    /// Lock-free recently-woken PID ring per queue CPU for O(1) wakeup discovery
+    /// and allocation-free parked-to-runnable reactivation.
     wake_ring: [Line<WakeHintRing>; CPUS],
+    /// Epoch bumped whenever `wake_ring` overflows or a bulk wakeup requires
+    /// bounded reconciliation over `LANE_BLOCKED` parked tasks.
+    reconcile_blocked_epoch: [Line<AtomicU64>; CPUS],
+    /// Epoch bumped whenever a sleep deadline or quota/DL/RT throttle period
+    /// expires, requiring bounded reconciliation over `LANE_TIMED` parked tasks.
+    reconcile_timed_epoch: [Line<AtomicU64>; CPUS],
+    /// Advisory flag set when `reconcile_blocked_epoch` or `reconcile_timed_epoch`
+    /// is bumped and cleared under the queue lock once reconciled, so idle
+    /// thieves never skip a queue as empty while parked tasks await unparking.
+    pending_reconcile: [Line<AtomicBool>; CPUS],
     /// `seen[thief][source]`: the source's sequence plus one at the thief's
     /// last conclusive scan; zero before the first. Only the thief touches it.
     seen: [[AtomicU64; CPUS]; CPUS],
-    /// Residents of each queue, written under its lock.
+    /// Runnable tasks (`nr_running`) of each queue, written under its lock.
     queue_len: [Line<AtomicUsize>; CPUS],
     /// The CPU's next scan ignores `seen`.
     full_due: [AtomicBool; CPUS],
@@ -186,12 +226,21 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
             queue_cpu: [const { AtomicU8::new(NO_QUEUE) }; PIDS],
             wake_seq: [const { Line(AtomicU64::new(0)) }; CPUS],
             wake_ring: [const { Line(WakeHintRing::new()) }; CPUS],
+            reconcile_blocked_epoch: [const { Line(AtomicU64::new(0)) }; CPUS],
+            reconcile_timed_epoch: [const { Line(AtomicU64::new(0)) }; CPUS],
+            pending_reconcile: [const { Line(AtomicBool::new(false)) }; CPUS],
             seen: [const { [const { AtomicU64::new(0) }; CPUS] }; CPUS],
             queue_len: [const { Line(AtomicUsize::new(0)) }; CPUS],
             full_due: [const { AtomicBool::new(false) }; CPUS],
             ticks: [const { AtomicU64::new(0) }; CPUS],
             counters: [const { Line(ScanCounters::new()) }; CPUS],
         }
+    }
+
+    /// Whether `pid` falls inside this hint's per-PID tracking table.
+    #[inline]
+    pub const fn tracks_pid(&self, pid: usize) -> bool {
+        pid < PIDS
     }
 
     // ------------------------------------------------------------------
@@ -207,6 +256,95 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
         }
     }
 
+    /// Signal that timed/throttled parked entries on `cpu` should be
+    /// reconciled against current deadlines/quotas.
+    #[inline]
+    pub fn mark_timed_reconcile(&self, cpu: usize) {
+        if let Some(epoch) = self.reconcile_timed_epoch.get(cpu) {
+            // lint-fetch-add: allow (monotonic reconcile epoch)
+            epoch.0.fetch_add(1, Ordering::SeqCst);
+            self.pending_reconcile[cpu].0.store(true, Ordering::SeqCst);
+            self.publish_cpu(cpu);
+        }
+    }
+
+    /// Signal timed/throttled reconciliation across all CPUs (e.g. cgroup
+    /// unfreeze or cpu.max limit relaxation).
+    pub fn mark_timed_reconcile_all(&self) {
+        for cpu in 0..CPUS {
+            self.mark_timed_reconcile(cpu);
+        }
+    }
+
+    #[inline]
+    fn bump_blocked_reconcile_epoch(&self, cpu: usize) {
+        if let Some(epoch) = self.reconcile_blocked_epoch.get(cpu) {
+            // lint-fetch-add: allow (monotonic reconcile epoch)
+            epoch.0.fetch_add(1, Ordering::SeqCst);
+            self.pending_reconcile[cpu].0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Signal that blocked/stopped parked entries on `cpu` should be
+    /// reconciled (used on wake-ring overflow or explicit bulk wake).
+    #[inline]
+    pub fn mark_blocked_reconcile(&self, cpu: usize) {
+        if cpu < CPUS {
+            self.bump_blocked_reconcile_epoch(cpu);
+            self.publish_cpu(cpu);
+        }
+    }
+
+    /// Current blocked-lane reconciliation epoch for `cpu`.
+    #[inline]
+    pub fn reconcile_blocked_epoch(&self, cpu: usize) -> u64 {
+        self.reconcile_blocked_epoch
+            .get(cpu)
+            .map(|e| e.0.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    /// Current timed/throttled-lane reconciliation epoch for `cpu`.
+    #[inline]
+    pub fn reconcile_timed_epoch(&self, cpu: usize) -> u64 {
+        self.reconcile_timed_epoch
+            .get(cpu)
+            .map(|e| e.0.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    /// Clear the advisory `pending_reconcile` flag under `READY_QUEUE[cpu]`
+    /// lock once both blocked and timed reconcile epochs have been observed
+    /// fully synced.
+    #[inline]
+    pub fn clear_pending_reconcile_if_synced(
+        &self,
+        cpu: usize,
+        synced_blocked_epoch: u64,
+        synced_timed_epoch: u64,
+    ) {
+        if cpu >= CPUS {
+            return;
+        }
+        self.pending_reconcile[cpu].0.store(false, Ordering::SeqCst);
+        if self.reconcile_blocked_epoch[cpu].0.load(Ordering::SeqCst) != synced_blocked_epoch
+            || self.reconcile_timed_epoch[cpu].0.load(Ordering::SeqCst) != synced_timed_epoch
+        {
+            self.pending_reconcile[cpu].0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether `cpu` has unconsumed wake-ring entries or pending parked-lane
+    /// reconciliation work. Checked alongside `queue_len(cpu) == 0` so thieves
+    /// and voluntary-yield fast paths never miss a freshly woken parked task.
+    #[inline]
+    pub fn has_pending_unpark(&self, cpu: usize) -> bool {
+        if cpu >= CPUS {
+            return false;
+        }
+        self.wake_ring[cpu].0.has_pending() || self.pending_reconcile[cpu].0.load(Ordering::Acquire)
+    }
+
     /// The task `pid` may have become dispatchable for some CPU. One load,
     /// and one increment unless the task is in no queue. No lock: safe under
     /// a PCB lock and in the timer interrupt.
@@ -214,9 +352,26 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
     pub fn publish_pid(&self, pid: usize) {
         if let Some(cpu) = self.queue_cpu(pid) {
             if let Some(ring) = self.wake_ring.get(cpu) {
-                ring.0.push(pid);
+                if ring.0.push(pid) {
+                    // Wake ring overflowed: arm lossless bounded parked sweep.
+                    self.bump_blocked_reconcile_epoch(cpu);
+                }
             }
             self.publish_cpu(cpu);
+        }
+    }
+
+    /// Drain recently published PIDs for `cpu`'s local ready queue into `out`,
+    /// returning `(deduplicated_count, ring_overflowed)`.
+    #[inline]
+    pub fn drain_wake_hints_with_overflow(
+        &self,
+        cpu: usize,
+        out: &mut [usize; WAKE_HINT_SLOTS],
+    ) -> (usize, bool) {
+        match self.wake_ring.get(cpu) {
+            Some(ring) => ring.0.drain_with_overflow(out),
+            None => (0, false),
         }
     }
 
@@ -237,7 +392,9 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
     #[inline]
     pub fn repush_wake_hint(&self, cpu: usize, pid: usize) {
         if let Some(ring) = self.wake_ring.get(cpu) {
-            ring.0.push(pid);
+            if ring.0.push(pid) {
+                self.bump_blocked_reconcile_epoch(cpu);
+            }
         }
     }
 
@@ -253,18 +410,44 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
     // Membership, under the lock of the queue involved
     // ------------------------------------------------------------------
 
-    /// `pid` entered `cpu`'s queue, which now holds `len` tasks. The insert
-    /// is itself a publication: the task may be Ready.
-    pub fn note_enqueued(&self, pid: usize, cpu: usize, len: usize) {
+    /// Update the published runnable count (`nr_running`) for `cpu` under its
+    /// ready-queue lock.
+    #[inline]
+    pub fn set_runnable_len(&self, cpu: usize, runnable_len: usize) {
+        if let Some(slot) = self.queue_len.get(cpu) {
+            slot.0.store(runnable_len, Ordering::SeqCst);
+        }
+    }
+
+    /// `pid` entered `cpu`'s queue, which now holds `runnable_len` runnable
+    /// tasks (`nr_running`). When `is_runnable` is true, also publishes the
+    /// queue sequence so idle thieves and local wake consumers notice it.
+    pub fn note_enqueued_with_runnable(
+        &self,
+        pid: usize,
+        cpu: usize,
+        runnable_len: usize,
+        is_runnable: bool,
+    ) {
         if cpu >= CPUS {
             return;
         }
         if let Some(slot) = self.queue_cpu.get(pid) {
             slot.store(cpu as u8 + 1, Ordering::Release);
         }
-        self.queue_len[cpu].0.store(len, Ordering::SeqCst);
-        self.wake_ring[cpu].0.push(pid);
-        self.publish_cpu(cpu);
+        self.queue_len[cpu].0.store(runnable_len, Ordering::SeqCst);
+        if is_runnable {
+            if self.wake_ring[cpu].0.push(pid) {
+                self.bump_blocked_reconcile_epoch(cpu);
+            }
+            self.publish_cpu(cpu);
+        }
+    }
+
+    /// `pid` entered `cpu`'s queue, which now holds `len` runnable tasks. The
+    /// insert is itself a publication: the task may be Ready.
+    pub fn note_enqueued(&self, pid: usize, cpu: usize, len: usize) {
+        self.note_enqueued_with_runnable(pid, cpu, len, true);
     }
 
     /// `pid` left `cpu`'s queue, which now holds `len` tasks.
@@ -1027,5 +1210,59 @@ mod tests {
             h.tick_delta(2, 0, 64);
         }
         assert!(h.full_pass_due(2));
+    }
+
+    #[test]
+    fn wake_hint_ring_overflow_triggers_blocked_reconcile_and_pending_unpark() {
+        let h = StealHint::<4, 256>::new();
+        for pid in 1..=100 {
+            h.note_enqueued_with_runnable(pid, 1, 0, false);
+        }
+        assert_eq!(h.queue_len(1), 0);
+        assert!(!h.has_pending_unpark(1));
+
+        // Burst-wake 100 PIDs (> WAKE_HINT_SLOTS = 64): overflow must arm
+        // lossless blocked-lane reconciliation and `has_pending_unpark`.
+        let epoch_before = h.reconcile_blocked_epoch(1);
+        for pid in 1..=100 {
+            h.publish_pid(pid);
+        }
+        assert!(h.has_pending_unpark(1));
+        assert!(h.reconcile_blocked_epoch(1) > epoch_before);
+
+        let mut out = [0usize; WAKE_HINT_SLOTS];
+        let (count, overflowed) = h.drain_wake_hints_with_overflow(1, &mut out);
+        assert_eq!(count, WAKE_HINT_SLOTS);
+        assert!(overflowed);
+        // Pending reconcile stays true until explicitly cleared with matching epochs.
+        assert!(h.has_pending_unpark(1));
+        h.clear_pending_reconcile_if_synced(
+            1,
+            h.reconcile_blocked_epoch(1),
+            h.reconcile_timed_epoch(1),
+        );
+        assert!(!h.has_pending_unpark(1));
+    }
+
+    #[test]
+    fn timed_reconcile_arms_pending_unpark_and_clears_when_synced() {
+        let h = StealHint::<4, 64>::new();
+        assert!(!h.has_pending_unpark(2));
+        let epoch_before = h.reconcile_timed_epoch(2);
+        h.mark_timed_reconcile(2);
+        assert_eq!(h.reconcile_timed_epoch(2), epoch_before + 1);
+        assert!(h.has_pending_unpark(2));
+
+        // Clearing with a stale epoch must preserve `has_pending_unpark`.
+        h.clear_pending_reconcile_if_synced(2, h.reconcile_blocked_epoch(2), epoch_before);
+        assert!(h.has_pending_unpark(2));
+
+        // Clearing with the live epoch clears `has_pending_unpark`.
+        h.clear_pending_reconcile_if_synced(
+            2,
+            h.reconcile_blocked_epoch(2),
+            h.reconcile_timed_epoch(2),
+        );
+        assert!(!h.has_pending_unpark(2));
     }
 }
