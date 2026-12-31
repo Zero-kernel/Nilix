@@ -1265,7 +1265,7 @@ impl SysFsInode {
                     KernelAttr::AuditSinkLog => {
                         // Streamed directly by `read_at` to avoid truncating
                         // binary 256-byte frames into a fixed StackBuf.
-                        if !caller_can_read_audit_sink() {
+                        if !caller_can_read_audit_sink_log() {
                             return Err(FsError::PermDenied);
                         }
                     }
@@ -2892,6 +2892,176 @@ fn caller_can_read_audit_sink() -> bool {
     has_cap || kernel_core::process::current_has_cap_rights(cap::CapRights::AUDIT_READ)
 }
 
+/// Authorize reading `/sys/kernel/audit_sink_log` (raw 256-byte `AUDT`/`AGAP`
+/// wire frames containing unredacted cross-process syscall `args[0..7]`).
+///
+/// Matches `sys_audit_export`'s `unredacted_args` policy: requires the initial
+/// root user namespace, `euid == 0`, `CAP_AUDIT_CONTROL`, AND either
+/// `CAP_AUDIT_READ` or delegated `CapRights::AUDIT_READ`.
+fn process_can_read_audit_sink_log(
+    proc: &kernel_core::process::Process,
+    has_audit_read_right: bool,
+) -> bool {
+    proc.user_ns.is_root()
+        && proc.try_credentials_read().is_some_and(|creds| {
+            creds.euid == 0
+                && creds.has_cap(kernel_core::process::CAP_AUDIT_CONTROL)
+                && (has_audit_read_right || creds.has_cap(kernel_core::process::CAP_AUDIT_READ))
+        })
+}
+
+fn caller_can_read_audit_sink_log() -> bool {
+    let Some(pid) = kernel_core::current_pid() else {
+        return false;
+    };
+    let has_audit_read_right =
+        kernel_core::process::current_has_cap_rights(cap::CapRights::AUDIT_READ);
+    let Some(proc_arc) = kernel_core::process::get_process(pid) else {
+        return false;
+    };
+    let proc = proc_arc.lock();
+    process_can_read_audit_sink_log(&proc, has_audit_read_right)
+}
+
+fn map_durable_audit_sink_read(
+    res: Result<usize, kernel_core::AuditSinkReadError>,
+) -> Result<usize, FsError> {
+    match res {
+        Ok(n) => Ok(n),
+        Err(kernel_core::AuditSinkReadError::Evicted) => Err(FsError::Overflow),
+        Err(kernel_core::AuditSinkReadError::Disabled) => Ok(0),
+    }
+}
+
+/// Per-open handle for `/sys/kernel/audit_sink_log` anchoring sequential file
+/// offsets (`0, 32 KiB, ...`) to the sink's monotonic `base_offset` observed at
+/// `open(2)` time so mid-read segment rotation returns `EOVERFLOW` instead of
+/// silently skipping frames.
+struct SysFsAuditLogOpenInode {
+    fs_id: u64,
+    ino: u64,
+    start_base_offset: u64,
+    _heap_charge: HeapCharge,
+}
+
+impl SysFsAuditLogOpenInode {
+    fn try_new(fs_id: u64, ino: u64, start_base_offset: u64) -> Result<Arc<Self>, FsError> {
+        let charge_bytes = arc_charge_bytes::<Self>().map_err(|_| FsError::NoMem)?;
+        let reservation =
+            try_reserve_heap(HeapClass::Vfs, charge_bytes).map_err(|_| FsError::NoMem)?;
+        let charge = reservation.commit().map_err(|_| FsError::NoMem)?;
+        Arc::try_new(Self {
+            fs_id,
+            ino,
+            start_base_offset,
+            _heap_charge: charge,
+        })
+        .map_err(|_| FsError::NoMem)
+    }
+}
+
+impl Inode for SysFsAuditLogOpenInode {
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn is_dir(&self) -> bool {
+        false
+    }
+
+    fn is_file(&self) -> bool {
+        true
+    }
+
+    fn dac_meta(&self) -> Result<DacMeta, FsError> {
+        Ok(DacMeta {
+            perm: 0o400,
+            uid: 0,
+            gid: 0,
+        })
+    }
+
+    fn open_stat(&self) -> Result<OpenStat, FsError> {
+        Ok(OpenStat {
+            dev: self.fs_id,
+            ino: self.ino,
+            file_type: FileType::Regular,
+            dac: DacMeta {
+                perm: 0o400,
+                uid: 0,
+                gid: 0,
+            },
+        })
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let now = TimeSpec::now();
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino,
+            mode: FileMode::regular(0o400),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+        })
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if !caller_can_read_audit_sink_log() {
+            return Err(FsError::PermDenied);
+        }
+        let abs_offset = self
+            .start_base_offset
+            .checked_add(offset)
+            .ok_or(FsError::Overflow)?;
+        map_durable_audit_sink_read(kernel_core::read_durable_audit_sink_at(abs_offset, buf))
+    }
+
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::ReadOnly);
+        }
+        if flags.is_path() {
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, true));
+        }
+        if !caller_can_read_audit_sink_log() {
+            return Err(FsError::PermDenied);
+        }
+        let start_base_offset = kernel_core::durable_audit_sink_base_offset().unwrap_or(0);
+        let opened: Arc<dyn Inode> =
+            SysFsAuditLogOpenInode::try_new(self.fs_id, self.ino, start_base_offset)?;
+        Ok(prepared.finalize(opened, flags, true))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 impl Inode for SysFsInode {
     fn ino(&self) -> u64 {
         self.ino
@@ -3008,10 +3178,12 @@ impl Inode for SysFsInode {
             self.kind,
             SysFsKind::KernelAttrFile(KernelAttr::AuditSinkLog)
         ) {
-            if !caller_can_read_audit_sink() {
+            if !caller_can_read_audit_sink_log() {
                 return Err(FsError::PermDenied);
             }
-            return Ok(kernel_core::read_durable_audit_sink_at(offset, buf).unwrap_or(0));
+            return map_durable_audit_sink_read(kernel_core::read_durable_audit_sink_at(
+                offset, buf,
+            ));
         }
         let mut rendered = StackBuf::new();
         self.render_file(&mut rendered)?;
@@ -3881,6 +4053,20 @@ impl Inode for SysFsInode {
             let view = pin.open_dir_scan(&pin)?;
             return Ok(prepared.finalize(view, flags, false));
         }
+        if !flags.is_path()
+            && matches!(
+                self.kind,
+                SysFsKind::KernelAttrFile(KernelAttr::AuditSinkLog)
+            )
+        {
+            if !caller_can_read_audit_sink_log() {
+                return Err(FsError::PermDenied);
+            }
+            let start_base_offset = kernel_core::durable_audit_sink_base_offset().unwrap_or(0);
+            let opened: Arc<dyn Inode> =
+                SysFsAuditLogOpenInode::try_new(self.fs_id, self.ino, start_base_offset)?;
+            return Ok(prepared.finalize(opened, flags, true));
+        }
         let seekable = !self.is_dir_kind() && !self.is_symlink_kind();
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, seekable))
@@ -4490,7 +4676,9 @@ mod tests {
 
         #[cfg(feature = "host_harness")]
         {
-            use kernel_core::process::{Process, ProcessNameSnapshot, CAP_AUDIT_READ};
+            use kernel_core::process::{
+                Process, ProcessNameSnapshot, CAP_AUDIT_CONTROL, CAP_AUDIT_READ,
+            };
             use kernel_core::user_namespace::{UserNamespace, ROOT_USER_NAMESPACE};
 
             let pcb = Process::try_new_pcb(
@@ -4501,7 +4689,7 @@ mod tests {
             )
             .expect("create test pcb");
 
-            // Unprivileged user (uid 1000, no caps) -> denied.
+            // Unprivileged user (uid 1000, no caps) -> denied for both.
             pcb.lock()
                 .shared_credentials()
                 .hosted_mutate_credentials(|c| {
@@ -4510,8 +4698,10 @@ mod tests {
                     c.cap_effective = 0;
                 });
             assert!(!process_has_root_audit_read_cap(&pcb.lock()));
+            assert!(!process_can_read_audit_sink_log(&pcb.lock(), false));
+            assert!(!process_can_read_audit_sink_log(&pcb.lock(), true));
 
-            // Bare uid 0 without CAP_AUDIT_READ -> denied.
+            // Bare uid 0 without CAP_AUDIT_READ / CAP_AUDIT_CONTROL -> denied for both.
             pcb.lock()
                 .shared_credentials()
                 .hosted_mutate_credentials(|c| {
@@ -4520,24 +4710,66 @@ mod tests {
                     c.cap_effective = 0;
                 });
             assert!(!process_has_root_audit_read_cap(&pcb.lock()));
+            assert!(!process_can_read_audit_sink_log(&pcb.lock(), false));
+            assert!(!process_can_read_audit_sink_log(&pcb.lock(), true));
 
-            // Root user namespace with CAP_AUDIT_READ -> allowed.
+            // Root user namespace with CAP_AUDIT_READ only -> allowed for stats
+            // (`audit_sink`), DENIED for unredacted frame stream (`audit_sink_log`).
             pcb.lock()
                 .shared_credentials()
                 .hosted_mutate_credentials(|c| {
+                    c.euid = 0;
                     c.cap_effective = 1u64 << CAP_AUDIT_READ;
                 });
             assert!(process_has_root_audit_read_cap(&pcb.lock()));
+            assert!(!process_can_read_audit_sink_log(&pcb.lock(), false));
+            assert!(!process_can_read_audit_sink_log(&pcb.lock(), true));
 
-            // Child user namespace even with CAP_AUDIT_READ -> denied (host-only audit sink).
+            // Root user namespace with euid 0 + CAP_AUDIT_CONTROL only -> allowed
+            // for `audit_sink_log` ONLY when delegated `CapRights::AUDIT_READ` is held.
+            pcb.lock()
+                .shared_credentials()
+                .hosted_mutate_credentials(|c| {
+                    c.euid = 0;
+                    c.cap_effective = 1u64 << CAP_AUDIT_CONTROL;
+                });
+            assert!(!process_can_read_audit_sink_log(&pcb.lock(), false));
+            assert!(process_can_read_audit_sink_log(&pcb.lock(), true));
+
+            // Non-root euid even with CAP_AUDIT_READ + CAP_AUDIT_CONTROL -> DENIED for `audit_sink_log`.
+            pcb.lock()
+                .shared_credentials()
+                .hosted_mutate_credentials(|c| {
+                    c.uid = 1000;
+                    c.euid = 1000;
+                    c.cap_effective = (1u64 << CAP_AUDIT_READ) | (1u64 << CAP_AUDIT_CONTROL);
+                });
+            assert!(process_has_root_audit_read_cap(&pcb.lock()));
+            assert!(!process_can_read_audit_sink_log(&pcb.lock(), false));
+            assert!(!process_can_read_audit_sink_log(&pcb.lock(), true));
+
+            // Root user namespace with euid 0 + CAP_AUDIT_READ + CAP_AUDIT_CONTROL -> allowed.
+            pcb.lock()
+                .shared_credentials()
+                .hosted_mutate_credentials(|c| {
+                    c.uid = 0;
+                    c.euid = 0;
+                    c.cap_effective = (1u64 << CAP_AUDIT_READ) | (1u64 << CAP_AUDIT_CONTROL);
+                });
+            assert!(process_can_read_audit_sink_log(&pcb.lock(), false));
+
+            // Child user namespace even with euid 0 + CAP_AUDIT_READ + CAP_AUDIT_CONTROL -> denied.
             {
                 let mut proc = pcb.lock();
                 proc.user_ns =
                     UserNamespace::new_child(ROOT_USER_NAMESPACE.clone()).expect("child user_ns");
                 assert!(!process_has_root_audit_read_cap(&proc));
+                assert!(!process_can_read_audit_sink_log(&proc, false));
+                assert!(!process_can_read_audit_sink_log(&proc, true));
                 proc.user_ns = ROOT_USER_NAMESPACE.clone();
             }
             assert!(process_has_root_audit_read_cap(&pcb.lock()));
+            assert!(process_can_read_audit_sink_log(&pcb.lock(), false));
         }
     }
 

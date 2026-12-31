@@ -690,13 +690,27 @@ pub fn platform_sysfs_hooks() -> Option<PlatformSysfsHooks> {
     *PLATFORM_SYSFS_HOOKS.read()
 }
 
+/// Re-export durable audit sink read error so `vfs::sysfs` can map rotation
+/// eviction (`Evicted` -> `FsError::Overflow`) without a direct `audit` crate dep.
+pub use audit::durable_sink::AuditSinkReadError;
+
 /// Snapshot global durable audit sink telemetry for `sysfs` (`/sys/kernel/audit_sink`).
 pub fn durable_audit_sink_stats() -> Option<audit::durable_sink::AuditSinkStats> {
     audit::durable_sink::global_durable_sink_stats()
 }
 
+/// Snapshot the monotonic starting byte offset of the global staged audit
+/// sink's oldest retained segment for `/sys/kernel/audit_sink_log` open handles.
+pub fn durable_audit_sink_base_offset() -> Option<u64> {
+    audit::durable_sink::global_durable_sink_base_offset()
+}
+
 /// Read retained 256-byte `AUDT`/`AGAP` frames from the global staged audit
-/// sink for `/sys/kernel/audit_sink_log` (`CAP_AUDIT_READ`-gated in `sysfs`).
-pub fn read_durable_audit_sink_at(offset: u64, dst: &mut [u8]) -> Option<usize> {
-    audit::durable_sink::read_global_durable_sink(offset, dst)
+/// sink at monotonic stream offset `abs_offset` for `/sys/kernel/audit_sink_log`
+/// (gated on initial-user-namespace root + `CAP_AUDIT_READ` + `CAP_AUDIT_CONTROL` in `sysfs`).
+pub fn read_durable_audit_sink_at(
+    abs_offset: u64,
+    dst: &mut [u8],
+) -> Result<usize, AuditSinkReadError> {
+    audit::durable_sink::read_global_durable_sink(abs_offset, dst)
 }

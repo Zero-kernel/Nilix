@@ -769,7 +769,6 @@ const TIER0_TAG: [u8; TIER0_TABLE_LEN] = {
     t[447] = 41;
     t[448] = 42;
     t[453] = 43;
-    t[460] = 48; // lsm_set_self_attr invalid flags / attr / size
     t
 };
 
@@ -930,9 +929,6 @@ pub fn try_dispatch_tier0_leaf(
             SyscallError::EINVAL.as_i64()
         }
         46 if arg0 == 0 => (crate::time::realtime_ns() / 1_000_000_000) as i64,
-        48 if (arg3 as u32) != 0 => SyscallError::EINVAL.as_i64(),
-        48 if !(100..=105).contains(&(arg0 as u32)) => SyscallError::EOPNOTSUPP.as_i64(),
-        48 if (arg2 as usize) < 32 => SyscallError::EINVAL.as_i64(),
         _ => return None,
     };
     // Post-check: `IF=0` on bare-metal Tier-0 prevents local IRQ interleaving;
@@ -9888,7 +9884,7 @@ mod extended_syscall_tests {
         let mut checked_relevant = 0usize;
         let must_audit_on_success = [
             164u64, 167, 168, 172, 173, 227, 246, 248, 250, 298, 304, 310, 311, 320, 323, 428, 429,
-            430, 431, 432, 433, 442, 444, 446, 467, 472,
+            430, 431, 432, 433, 442, 444, 446, 460, 463, 466, 467, 469, 472,
         ];
         for nr in 0..512u64 {
             let in_tier1 = (TIER1_BITMAP[(nr as usize) >> 6] & (1u64 << (nr & 63))) != 0;
