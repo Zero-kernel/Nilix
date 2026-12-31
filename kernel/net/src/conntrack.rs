@@ -1631,11 +1631,7 @@ impl ConntrackTable {
     }
 
     #[inline]
-    fn bump_ns_insert_gen_locked(
-        &self,
-        counts: &mut AdmittedMap<u64, NamespaceFlows>,
-        ns_id: u64,
-    ) {
+    fn bump_ns_insert_gen_locked(&self, counts: &mut AdmittedMap<u64, NamespaceFlows>, ns_id: u64) {
         if let Some(row) = counts.get_mut(&ns_id) {
             row.insert_gen = self.alloc_insert_gen();
         }
@@ -10122,13 +10118,14 @@ mod tests {
         let swapped_for_hook = alloc::sync::Arc::clone(&swapped);
         *table.drain_after_batch_hook.lock() = Some(alloc::boxed::Box::new(move |batch_idx| {
             if batch_idx == 3 && !swapped_for_hook.swap(true, Ordering::AcqRel) {
-                {
+                let p_inc = {
                     let entries = table_for_hook.entries.read();
                     let mut guard = entries.get(&p_key).unwrap().lock();
                     guard.deferred_sim_open_pins = 0;
                     assert!(guard.pending_drain);
-                }
-                assert!(table_for_hook.reclaim_deferred_drained_entry(&p_key));
+                    guard.incarnation
+                };
+                assert!(table_for_hook.reclaim_deferred_drained_entry(&p_key, p_inc));
                 assert_eq!(table_for_hook.flow_count_for_test(ns_id), None);
                 let r = table_for_hook.update_on_packet(
                     ns_id,
@@ -10149,7 +10146,10 @@ mod tests {
         let drained = table.drain_ns_with_batch_limit(ns_id, 1);
         *table.drain_after_batch_hook.lock() = None;
         assert!(swapped.load(Ordering::Acquire));
-        assert_eq!(drained, 1, "recreated row behind pinned_cursor must be drained");
+        assert_eq!(
+            drained, 1,
+            "recreated row behind pinned_cursor must be drained"
+        );
         assert!(!table.contains_flow(&late_key));
         assert_eq!(table.flow_count_for_test(ns_id), None);
     }
