@@ -22337,6 +22337,12 @@ fn ready_for_exec_handoff_locked(proc: &mut Process, now_tick: u64) -> FatalExit
         proc.enter_ready_at(now_tick);
     }
     clear_stopped_locked(proc);
+    if !transitioned && !proc.on_cpu.load(Ordering::Acquire) && proc.state == ProcessState::Ready {
+        // Ensure a leader already in `ProcessState::Ready` but parked in
+        // `LANE_BLOCKED` / `LANE_TIMED` (e.g. frozen/throttled/ptrace-stopped)
+        // is unparked into `LANE_RUNNABLE` for exec handoff.
+        note_publication(proc.pid);
+    }
     if let Some(queue) = crate::steal_hint::hint().queue_cpu(proc.pid) {
         if !transitioned {
             crate::wait_kick::note_ready_on(queue);
@@ -25240,13 +25246,16 @@ pub(crate) fn request_process_exit_locked(
         proc.enter_ready_inner_at(now_tick, false);
     }
     let cleared_stopped = core::mem::replace(&mut proc.stopped, false);
-    let cleared_ptrace_stopped = core::mem::replace(&mut proc.ptrace_stopped, false);
+    let _cleared_ptrace_stopped = core::mem::replace(&mut proc.ptrace_stopped, false);
     proc.ptrace_stop_pending = false;
+    let _ = cleared_sleep_deadline;
     if cleared_stopped
-        || ((cleared_ptrace_stopped || cleared_sleep_deadline)
-            && !proc.on_cpu.load(Ordering::Acquire)
-            && proc.state == ProcessState::Ready)
+        || (!proc.on_cpu.load(Ordering::Acquire) && proc.state == ProcessState::Ready)
     {
+        // Always publish any off-CPU `Ready` fatal target (including frozen,
+        // cgroup-throttled, sleeping, or `PTRACE_O_EXITKILL` tasks whose
+        // `ptrace_stopped` was cleared immediately prior) so it is unparked
+        // from `LANE_BLOCKED` / `LANE_TIMED` into `LANE_RUNNABLE`.
         note_publication(proc.pid);
     }
     proc.finish_runnable_transition_locked(was_runnable, was_psi_sleeping, now_tick);
@@ -26058,6 +26067,11 @@ pub(crate) fn resume_ptrace_stop_locked(
     }
     if make_ready {
         proc.enter_ready_inner_at(now_tick, false);
+        if !proc.on_cpu.load(Ordering::Acquire) && proc.state == ProcessState::Ready {
+            // `enter_ready_inner_at` skips publication if `state` was already
+            // `Ready` while `ptrace_stopped` had parked the task off `LANE_RUNNABLE`.
+            note_publication(proc.pid);
+        }
     }
     proc.finish_runnable_transition_locked(was_runnable, was_psi_sleeping, now_tick);
     make_ready

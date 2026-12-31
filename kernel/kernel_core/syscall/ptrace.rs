@@ -5298,6 +5298,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_stop_pending = false;
                 if matches!(t.state, ProcessState::Blocked | ProcessState::Stopped) {
                     t.enter_ready_at(crate::get_ticks());
+                } else if t.state == ProcessState::Ready && !t.on_cpu.load(Ordering::Acquire) {
+                    crate::process::note_publication(t.pid);
                 }
                 Ok(AttachStopAction::KickTraceeOnly)
             } else {
@@ -5384,6 +5386,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     // while preserving `t.stopped`.
                     if matches!(t.state, ProcessState::Blocked | ProcessState::Stopped) {
                         t.enter_ready_at(crate::get_ticks());
+                    } else if t.state == ProcessState::Ready && !t.on_cpu.load(Ordering::Acquire) {
+                        crate::process::note_publication(t.pid);
                     }
                     true
                 }
@@ -5463,6 +5467,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     }
                     if matches!(t.state, ProcessState::Blocked | ProcessState::Stopped) {
                         t.enter_ready_at(crate::get_ticks());
+                    } else if t.state == ProcessState::Ready && !t.on_cpu.load(Ordering::Acquire) {
+                        crate::process::note_publication(t.pid);
                     }
                     true
                 }
@@ -6117,11 +6123,14 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     }
                 }
                 let mut kick = crate::process::resume_ptrace_stop_locked(&mut t, t_pid, t_gen);
-                if queued_interrupt
-                    && matches!(t.state, ProcessState::Blocked | ProcessState::Stopped)
-                {
-                    t.enter_ready_at(crate::get_ticks());
-                    kick = true;
+                if queued_interrupt {
+                    if matches!(t.state, ProcessState::Blocked | ProcessState::Stopped) {
+                        t.enter_ready_at(crate::get_ticks());
+                        kick = true;
+                    } else if t.state == ProcessState::Ready && !t.on_cpu.load(Ordering::Acquire) {
+                        crate::process::note_publication(t.pid);
+                        kick = true;
+                    }
                 }
                 (kick, fatal)
             };

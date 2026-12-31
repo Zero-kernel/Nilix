@@ -285,12 +285,41 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
         }
     }
 
+    #[inline]
+    fn bump_overflow_reconcile_epochs(&self, cpu: usize) {
+        if cpu < CPUS {
+            // Wake-ring overflow can drop a wake for a task parked in EITHER
+            // `LANE_BLOCKED` or `LANE_TIMED` (e.g. a sleeper/throttled task
+            // woken early); bump both reconcile epochs so neither lane can miss
+            // the lost wake hint.
+            // lint-fetch-add: allow (monotonic reconcile epoch)
+            self.reconcile_blocked_epoch[cpu]
+                .0
+                .fetch_add(1, Ordering::SeqCst);
+            // lint-fetch-add: allow (monotonic reconcile epoch)
+            self.reconcile_timed_epoch[cpu]
+                .0
+                .fetch_add(1, Ordering::SeqCst);
+            self.pending_reconcile[cpu].0.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Signal that blocked/stopped parked entries on `cpu` should be
-    /// reconciled (used on wake-ring overflow or explicit bulk wake).
+    /// reconciled (used on explicit bulk wake).
     #[inline]
     pub fn mark_blocked_reconcile(&self, cpu: usize) {
         if cpu < CPUS {
             self.bump_blocked_reconcile_epoch(cpu);
+            self.publish_cpu(cpu);
+        }
+    }
+
+    /// Signal that BOTH `LANE_BLOCKED` and `LANE_TIMED` on `cpu` must be
+    /// reconciled after a wake-ring overflow.
+    #[inline]
+    pub fn mark_overflow_reconcile(&self, cpu: usize) {
+        if cpu < CPUS {
+            self.bump_overflow_reconcile_epochs(cpu);
             self.publish_cpu(cpu);
         }
     }
@@ -353,8 +382,9 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
         if let Some(cpu) = self.queue_cpu(pid) {
             if let Some(ring) = self.wake_ring.get(cpu) {
                 if ring.0.push(pid) {
-                    // Wake ring overflowed: arm lossless bounded parked sweep.
-                    self.bump_blocked_reconcile_epoch(cpu);
+                    // Wake ring overflowed: arm lossless bounded parked sweep
+                    // across BOTH `LANE_BLOCKED` and `LANE_TIMED`.
+                    self.bump_overflow_reconcile_epochs(cpu);
                 }
             }
             self.publish_cpu(cpu);
@@ -393,7 +423,7 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
     pub fn repush_wake_hint(&self, cpu: usize, pid: usize) {
         if let Some(ring) = self.wake_ring.get(cpu) {
             if ring.0.push(pid) {
-                self.bump_blocked_reconcile_epoch(cpu);
+                self.bump_overflow_reconcile_epochs(cpu);
             }
         }
     }
@@ -438,7 +468,7 @@ impl<const CPUS: usize, const PIDS: usize> StealHint<CPUS, PIDS> {
         self.queue_len[cpu].0.store(runnable_len, Ordering::SeqCst);
         if is_runnable {
             if self.wake_ring[cpu].0.push(pid) {
-                self.bump_blocked_reconcile_epoch(cpu);
+                self.bump_overflow_reconcile_epochs(cpu);
             }
             self.publish_cpu(cpu);
         }
@@ -1222,13 +1252,16 @@ mod tests {
         assert!(!h.has_pending_unpark(1));
 
         // Burst-wake 100 PIDs (> WAKE_HINT_SLOTS = 64): overflow must arm
-        // lossless blocked-lane reconciliation and `has_pending_unpark`.
+        // lossless reconciliation across BOTH blocked and timed lanes plus
+        // `has_pending_unpark`.
         let epoch_before = h.reconcile_blocked_epoch(1);
+        let timed_epoch_before = h.reconcile_timed_epoch(1);
         for pid in 1..=100 {
             h.publish_pid(pid);
         }
         assert!(h.has_pending_unpark(1));
         assert!(h.reconcile_blocked_epoch(1) > epoch_before);
+        assert!(h.reconcile_timed_epoch(1) > timed_epoch_before);
 
         let mut out = [0usize; WAKE_HINT_SLOTS];
         let (count, overflowed) = h.drain_wake_hints_with_overflow(1, &mut out);

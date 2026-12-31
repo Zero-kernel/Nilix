@@ -1720,6 +1720,13 @@ impl ParkedReconcileState {
         Self::fold_min(&mut self.earliest_sleep_mono_ns, sleep_mono_ns);
         Self::fold_min(&mut self.earliest_throttle_ns, throttle_ns);
         Self::fold_min(&mut self.earliest_rt_ns, rt_ns);
+        if self.timed_cursor.is_some() {
+            // A resumable `LANE_TIMED` sweep is mid-flight; fold any newly
+            // inserted timed task's deadline into the in-progress sweep minimum
+            // so completing the sweep cannot overwrite an earlier deadline
+            // inserted behind `timed_cursor`.
+            self.record_sweep_watermark(sleep_tick, sleep_mono_ns, throttle_ns, rt_ns);
+        }
     }
 
     #[inline]
@@ -2750,6 +2757,8 @@ impl Scheduler {
         pid: Pid,
         priority_hint: Option<Priority>,
         classification: TaskLaneClassification,
+        pre_blocked_epoch: u64,
+        pre_timed_epoch: u64,
     ) -> bool {
         if cpu >= max_cpus() || steal_hint::hint().queue_cpu(pid) != Some(cpu) {
             return false;
@@ -2782,15 +2791,14 @@ impl Scheduler {
         // SAFETY: caller holds `READY_QUEUE[cpu]`.
         let state = unsafe { &mut *PARKED_RECONCILE_STATE[cpu].0.get() };
         if was_empty_parked {
-            let hint = steal_hint::hint();
             if target_lane == LANE_BLOCKED {
                 state.blocked_cursor = None;
                 state.blocked_sweep_contended = false;
-                state.synced_blocked_epoch = hint.reconcile_blocked_epoch(cpu);
+                state.synced_blocked_epoch = pre_blocked_epoch;
             } else if target_lane == LANE_TIMED {
                 state.timed_cursor = None;
                 state.timed_sweep_contended = false;
-                state.synced_timed_epoch = hint.reconcile_timed_epoch(cpu);
+                state.synced_timed_epoch = pre_timed_epoch;
                 state.clear_timed_watermarks();
             }
         }
@@ -2841,7 +2849,7 @@ impl Scheduler {
         let mut wake_pids = [0usize; steal_hint::WAKE_HINT_SLOTS];
         let (wake_count, ring_overflow) = hint.drain_wake_hints_with_overflow(cpu, &mut wake_pids);
         if ring_overflow {
-            hint.mark_blocked_reconcile(cpu);
+            hint.mark_overflow_reconcile(cpu);
         }
         if wake_count > 0 && queue.parked_len() > 0 {
             for &pid in wake_pids.iter().take(wake_count) {
@@ -2895,17 +2903,23 @@ impl Scheduler {
                         incomplete = true;
                         continue;
                     };
+                    // Always record sleep/throttle/DL deadlines when scanning
+                    // `LANE_TIMED` (`probe_only = false` for deadline notes) so
+                    // `NO_HZ_IDLE` never drops a wakeup timer even during a
+                    // `probe_only` pass.
                     match Self::classify_task_lane_locked(
-                        &proc, cpu, now_tick, now_ns, mono_ns, rt_now_ns, probe_only, false,
+                        &proc, cpu, now_tick, now_ns, mono_ns, rt_now_ns, false, false,
                     ) {
                         None => {
                             state.timed_sweep_contended = true;
                             incomplete = true;
                         }
                         Some(TaskLaneClassification::Runnable) => {
-                            if !probe_only
-                                && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
-                                    || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
+                            if probe_only {
+                                state.timed_sweep_contended = true;
+                                incomplete = true;
+                            } else if proc.sleep_until_tick.load(Ordering::Acquire) != 0
+                                || proc.sleep_until_ns.load(Ordering::Acquire) != 0
                             {
                                 proc.clear_sleep_deadlines_locked(now_tick);
                                 if proc.sched_policy == sched_policy::SCHED_DEADLINE {
@@ -3225,7 +3239,7 @@ impl Scheduler {
         // tasks past index `SELECT_VISIT_BUDGET - 1`.
         let starting_fresh_cycle =
             cursor.cycle_start.is_none() || cursor.observed_epoch != queue_epoch;
-        if probe_only {
+        if probe_only || incomplete_reconcile {
             cursor.scan_epochs_valid = false;
         } else if starting_fresh_cycle {
             if let Some(cpu) = queue_cpu {
@@ -3824,35 +3838,51 @@ impl Scheduler {
         // `LANE_RUNNABLE` before releasing its PCB lock so no concurrent wake
         // can ever be lost.
         let mut parked_any = false;
-        if let Some(cpu) = queue_cpu {
-            if to_park_len > 0 {
-                let park_mono_ns = kernel_core::time::monotonic_ns();
-                let park_rt_ns = sched_policy::rt_clock_now_ns(park_mono_ns, now_ns);
-                for &(prio, pid) in &to_park[..to_park_len] {
-                    let Some(pcb) = queue.bucket_in_lane(LANE_RUNNABLE, prio).get(&pid).cloned()
-                    else {
-                        continue;
-                    };
-                    let Some(proc) = pcb.try_lock() else {
-                        continue;
-                    };
-                    let Some(classification) = Self::classify_task_lane_locked(
-                        &proc,
-                        cpu,
-                        now_tick,
-                        now_ns,
-                        park_mono_ns,
-                        park_rt_ns,
-                        probe_only,
-                        false,
-                    ) else {
-                        continue;
-                    };
-                    if Self::park_locked_task_in_queue(queue, cpu, pid, Some(prio), classification)
-                    {
-                        parked_any = true;
+        if !probe_only {
+            if let Some(cpu) = queue_cpu {
+                if to_park_len > 0 {
+                    let hint = steal_hint::hint();
+                    let park_mono_ns = kernel_core::time::monotonic_ns();
+                    let park_rt_ns = sched_policy::rt_clock_now_ns(park_mono_ns, now_ns);
+                    for &(prio, pid) in &to_park[..to_park_len] {
+                        let Some(pcb) =
+                            queue.bucket_in_lane(LANE_RUNNABLE, prio).get(&pid).cloned()
+                        else {
+                            continue;
+                        };
+                        let Some(proc) = pcb.try_lock() else {
+                            continue;
+                        };
+                        // Sample reconcile epochs BEFORE classifying so a
+                        // concurrent SMP thaw / quota relax cannot be hidden by
+                        // `was_empty_parked` epoch initialization.
+                        let pre_blocked_epoch = hint.reconcile_blocked_epoch(cpu);
+                        let pre_timed_epoch = hint.reconcile_timed_epoch(cpu);
+                        let Some(classification) = Self::classify_task_lane_locked(
+                            &proc,
+                            cpu,
+                            now_tick,
+                            now_ns,
+                            park_mono_ns,
+                            park_rt_ns,
+                            false,
+                            false,
+                        ) else {
+                            continue;
+                        };
+                        if Self::park_locked_task_in_queue(
+                            queue,
+                            cpu,
+                            pid,
+                            Some(prio),
+                            classification,
+                            pre_blocked_epoch,
+                            pre_timed_epoch,
+                        ) {
+                            parked_any = true;
+                        }
+                        drop(proc);
                     }
-                    drop(proc);
                 }
             }
         }
@@ -3870,7 +3900,22 @@ impl Scheduler {
                 let (hint_count, ring_overflow) = kernel_core::steal_hint::hint()
                     .drain_wake_hints_with_overflow(cpu, &mut wake_hints);
                 if ring_overflow {
-                    kernel_core::steal_hint::hint().mark_blocked_reconcile(cpu);
+                    kernel_core::steal_hint::hint().mark_overflow_reconcile(cpu);
+                }
+                // Always unpark every drained PID BEFORE filtering `skip_pid`
+                // so a destructive drain can never swallow a wake for a task
+                // parked in `LANE_BLOCKED` / `LANE_TIMED`.
+                let mut unparked_any = false;
+                if hint_count > 0 && queue.parked_len() > 0 {
+                    for &pid in wake_hints.iter().take(hint_count) {
+                        if pid != 0 && queue.unpark_pid(pid) > 0 {
+                            unparked_any = true;
+                        }
+                    }
+                }
+                if unparked_any {
+                    Self::mark_queue_mutated(cpu);
+                    kernel_core::steal_hint::hint().set_runnable_len(cpu, queue.runnable_len());
                 }
                 for &pid in wake_hints.iter().take(hint_count) {
                     if pid == 0 || Some(pid) == skip_pid {
@@ -3917,9 +3962,15 @@ impl Scheduler {
             cursor.scan_epochs_valid = false;
         }
         // Clear per-CPU deadline overflow fallback ONLY once a complete,
-        // non-probe cycle has re-observed every resident sleeping/throttled task.
+        // non-probe cycle has re-observed every resident sleeping/throttled
+        // task (never while parked `LANE_TIMED` residents exist or a
+        // reconciliation sweep is still incomplete).
         if complete_cycle {
-            if !probe_only && cursor.scan_epochs_valid {
+            if !probe_only
+                && cursor.scan_epochs_valid
+                && !incomplete_reconcile
+                && queue.timed_len() == 0
+            {
                 if let Some(cpu) = queue_cpu {
                     process::finish_sleep_full_scan(cpu, cursor.sleep_scan_epoch);
                     cgroup::finish_throttle_full_scan(cpu, cursor.throttle_scan_epoch);
@@ -5420,6 +5471,17 @@ impl Scheduler {
                 let tracked = queue_cpu < max_cpus() && steal_hint::hint().tracks_pid(pid);
                 let lock_owner = if tracked { Some(entry.clone()) } else { None };
                 let proc_guard = lock_owner.as_ref().and_then(|arc| arc.try_lock());
+                let hint = steal_hint::hint();
+                let pre_blocked_epoch = if queue_cpu < max_cpus() {
+                    hint.reconcile_blocked_epoch(queue_cpu)
+                } else {
+                    0
+                };
+                let pre_timed_epoch = if queue_cpu < max_cpus() {
+                    hint.reconcile_timed_epoch(queue_cpu)
+                } else {
+                    0
+                };
                 let (initial_lane, timed_watermarks) = if let Some(ref proc) = proc_guard {
                     let now_tick = kernel_core::get_ticks();
                     let now_ns = now_tick.saturating_mul(TICK_NS);
@@ -5461,15 +5523,14 @@ impl Scheduler {
                     // SAFETY: caller holds `READY_QUEUE[queue_cpu]`.
                     let state = unsafe { &mut *PARKED_RECONCILE_STATE[queue_cpu].0.get() };
                     if was_empty_parked {
-                        let hint = steal_hint::hint();
                         if initial_lane == LANE_BLOCKED {
                             state.blocked_cursor = None;
                             state.blocked_sweep_contended = false;
-                            state.synced_blocked_epoch = hint.reconcile_blocked_epoch(queue_cpu);
+                            state.synced_blocked_epoch = pre_blocked_epoch;
                         } else if initial_lane == LANE_TIMED {
                             state.timed_cursor = None;
                             state.timed_sweep_contended = false;
-                            state.synced_timed_epoch = hint.reconcile_timed_epoch(queue_cpu);
+                            state.synced_timed_epoch = pre_timed_epoch;
                             state.clear_timed_watermarks();
                         }
                     }
@@ -7127,63 +7188,73 @@ impl Scheduler {
                 if running_rt_bound > 0 && !current_cpu().need_resched.load(Ordering::Acquire) {
                     if let Some(q) = Self::current_ready_queue().try_lock() {
                         let mut need_preempt = false;
+                        let pending_unpark = steal_hint::hint().has_pending_unpark(cpu_id);
+                        let check_timed = pending_unpark || q.timed_len() > 0;
+                        let check_blocked = pending_unpark && q.blocked_len() > 0;
                         // Bounded scan in exclusive bucket 0 when DL tasks exist
                         // (capped to avoid unbounded IRQ-off scans if many blocked
                         // low-bandwidth DL tasks accumulate in bucket 0).
                         if sched_policy::dl_total_bw_units() != 0 {
-                            for (&(_lane, _prio, dl_pid), dl_pcb) in q
-                                .entries
-                                .range((LANE_RUNNABLE, 0, 0)..(LANE_RUNNABLE, 1, 0))
-                                .take(16)
-                            {
-                                if process::is_pending_irq_kill(dl_pid) {
-                                    continue;
-                                }
-                                let runnable_dl_higher = match dl_pcb.try_lock() {
-                                    Some(dl_proc) => {
-                                        let eligible = dl_proc.state == ProcessState::Ready
-                                            && !dl_proc.is_sched_stopped()
-                                            && !dl_proc.on_cpu.load(Ordering::Acquire)
-                                            && !dl_proc.is_sleeping_at(now_tick)
-                                            && Self::try_effective_allowed_cpus(&dl_proc)
-                                                .is_some_and(|mask| {
-                                                    Self::cpu_allowed(cpu_id, mask)
-                                                })
-                                            && (dl_proc.is_cgroup_throttle_exempt()
-                                                || cgroup::cpu_quota_is_throttled_for_cpu(
-                                                    dl_proc.cgroup_id,
-                                                    now_ns,
-                                                    None,
-                                                )
-                                                .is_none())
-                                            && dl_proc.sched_policy == sched_policy::SCHED_DEADLINE
-                                            && !dl_proc.dl.is_throttled_at(now_ns);
-                                        if !eligible {
-                                            false
-                                        } else if running_class == SchedClass::Deadline {
-                                            let cand_dl = if dl_proc.dl.throttled {
-                                                if dl_proc.dl.remaining_runtime_ns > 0
-                                                    && dl_proc.dl.abs_deadline_ns > now_ns
-                                                {
-                                                    dl_proc.dl.abs_deadline_ns
-                                                } else {
-                                                    now_ns.saturating_add(dl_proc.sched_deadline)
-                                                }
-                                            } else if dl_proc.dl.abs_deadline_ns == 0 {
-                                                now_ns.saturating_add(dl_proc.sched_deadline)
-                                            } else {
-                                                dl_proc.dl.abs_deadline_ns
-                                            };
-                                            cand_dl < running_dl_deadline
-                                        } else {
-                                            true
-                                        }
+                            let dl_lanes: [Option<u8>; 3] = [
+                                Some(LANE_RUNNABLE),
+                                check_timed.then_some(LANE_TIMED),
+                                check_blocked.then_some(LANE_BLOCKED),
+                            ];
+                            'dl_lanes: for lane in dl_lanes.into_iter().flatten() {
+                                for (&(_lane, _prio, dl_pid), dl_pcb) in
+                                    q.entries.range((lane, 0, 0)..(lane, 1, 0)).take(16)
+                                {
+                                    if process::is_pending_irq_kill(dl_pid) {
+                                        continue;
                                     }
-                                    None => true,
-                                };
-                                if runnable_dl_higher {
-                                    need_preempt = true;
-                                    break;
+                                    let runnable_dl_higher = match dl_pcb.try_lock() {
+                                        Some(dl_proc) => {
+                                            let eligible = dl_proc.state == ProcessState::Ready
+                                                && !dl_proc.is_sched_stopped()
+                                                && !dl_proc.on_cpu.load(Ordering::Acquire)
+                                                && !dl_proc.is_sleeping_at(now_tick)
+                                                && Self::try_effective_allowed_cpus(&dl_proc)
+                                                    .is_some_and(|mask| {
+                                                        Self::cpu_allowed(cpu_id, mask)
+                                                    })
+                                                && (dl_proc.is_cgroup_throttle_exempt()
+                                                    || cgroup::cpu_quota_is_throttled_for_cpu(
+                                                        dl_proc.cgroup_id,
+                                                        now_ns,
+                                                        None,
+                                                    )
+                                                    .is_none())
+                                                && dl_proc.sched_policy
+                                                    == sched_policy::SCHED_DEADLINE
+                                                && !dl_proc.dl.is_throttled_at(now_ns);
+                                            if !eligible {
+                                                false
+                                            } else if running_class == SchedClass::Deadline {
+                                                let cand_dl = if dl_proc.dl.throttled {
+                                                    if dl_proc.dl.remaining_runtime_ns > 0
+                                                        && dl_proc.dl.abs_deadline_ns > now_ns
+                                                    {
+                                                        dl_proc.dl.abs_deadline_ns
+                                                    } else {
+                                                        now_ns
+                                                            .saturating_add(dl_proc.sched_deadline)
+                                                    }
+                                                } else if dl_proc.dl.abs_deadline_ns == 0 {
+                                                    now_ns.saturating_add(dl_proc.sched_deadline)
+                                                } else {
+                                                    dl_proc.dl.abs_deadline_ns
+                                                };
+                                                cand_dl < running_dl_deadline
+                                            } else {
+                                                true
+                                            }
+                                        }
+                                        None => true,
+                                    };
+                                    if runnable_dl_higher {
+                                        need_preempt = true;
+                                        break 'dl_lanes;
+                                    }
                                 }
                             }
                         }
@@ -7191,51 +7262,59 @@ impl Scheduler {
                             && running_rt_bound > 1
                             && !sched_policy::rt_bandwidth_is_throttled(cpu_id, settle_rt_ns)
                         {
-                            for (&(_lane, _prio, rt_pid), rt_pcb) in q
-                                .entries
-                                .range((LANE_RUNNABLE, 1, 0)..(LANE_RUNNABLE, running_rt_bound, 0))
-                                .take(8)
-                            {
-                                if process::is_pending_irq_kill(rt_pid) {
-                                    continue;
-                                }
-                                let runnable_higher = match rt_pcb.try_lock() {
-                                    Some(rt_proc) => {
-                                        let eligible = rt_proc.state == ProcessState::Ready
-                                            && !rt_proc.is_sched_stopped()
-                                            && !rt_proc.on_cpu.load(Ordering::Acquire)
-                                            && !rt_proc.is_sleeping_at(now_tick)
-                                            && Self::try_effective_allowed_cpus(&rt_proc)
-                                                .is_some_and(|mask| {
-                                                    Self::cpu_allowed(cpu_id, mask)
-                                                })
-                                            && (rt_proc.is_cgroup_throttle_exempt()
-                                                || cgroup::cpu_quota_is_throttled_for_cpu(
-                                                    rt_proc.cgroup_id,
-                                                    now_ns,
-                                                    None,
-                                                )
-                                                .is_none());
-                                        if !eligible {
-                                            false
-                                        } else {
-                                            match (running_class, rt_proc.sched_class()) {
-                                                (SchedClass::RealTime, SchedClass::RealTime) => {
-                                                    rt_proc.effective_priority() < running_rt_prio
+                            let rt_lanes: [Option<u8>; 3] = [
+                                Some(LANE_RUNNABLE),
+                                check_timed.then_some(LANE_TIMED),
+                                check_blocked.then_some(LANE_BLOCKED),
+                            ];
+                            'rt_lanes: for lane in rt_lanes.into_iter().flatten() {
+                                for (&(_lane, _prio, rt_pid), rt_pcb) in q
+                                    .entries
+                                    .range((lane, 1, 0)..(lane, running_rt_bound, 0))
+                                    .take(8)
+                                {
+                                    if process::is_pending_irq_kill(rt_pid) {
+                                        continue;
+                                    }
+                                    let runnable_higher = match rt_pcb.try_lock() {
+                                        Some(rt_proc) => {
+                                            let eligible = rt_proc.state == ProcessState::Ready
+                                                && !rt_proc.is_sched_stopped()
+                                                && !rt_proc.on_cpu.load(Ordering::Acquire)
+                                                && !rt_proc.is_sleeping_at(now_tick)
+                                                && Self::try_effective_allowed_cpus(&rt_proc)
+                                                    .is_some_and(|mask| {
+                                                        Self::cpu_allowed(cpu_id, mask)
+                                                    })
+                                                && (rt_proc.is_cgroup_throttle_exempt()
+                                                    || cgroup::cpu_quota_is_throttled_for_cpu(
+                                                        rt_proc.cgroup_id,
+                                                        now_ns,
+                                                        None,
+                                                    )
+                                                    .is_none());
+                                            if !eligible {
+                                                false
+                                            } else {
+                                                match (running_class, rt_proc.sched_class()) {
+                                                    (SchedClass::RealTime, SchedClass::RealTime) => {
+                                                        rt_proc.effective_priority()
+                                                            < running_rt_prio
+                                                    }
+                                                    (
+                                                        SchedClass::Fair | SchedClass::Idle,
+                                                        SchedClass::RealTime,
+                                                    ) => true,
+                                                    _ => false,
                                                 }
-                                                (
-                                                    SchedClass::Fair | SchedClass::Idle,
-                                                    SchedClass::RealTime,
-                                                ) => true,
-                                                _ => false,
                                             }
                                         }
+                                        None => true,
+                                    };
+                                    if runnable_higher {
+                                        need_preempt = true;
+                                        break 'rt_lanes;
                                     }
-                                    None => true,
-                                };
-                                if runnable_higher {
-                                    need_preempt = true;
-                                    break;
                                 }
                             }
                         }
@@ -7695,12 +7774,15 @@ impl Scheduler {
                             != 0;
                         let old_ctx_ptr = &mut old.context as *mut _ as *mut ArchContext;
                         current_cpu().clear_fpu_owner_if(old_pid);
+                        let hint = steal_hint::hint();
                         let _ = Self::park_locked_task_in_queue(
                             &mut queue,
                             local_cpu,
                             old_pid,
                             Some(old.sched_queue_bucket()),
                             TaskLaneClassification::Blocked,
+                            hint.reconcile_blocked_epoch(local_cpu),
+                            hint.reconcile_timed_epoch(local_cpu),
                         );
                         drop(old);
                         drop(queue);
@@ -7845,6 +7927,9 @@ impl Scheduler {
                                         || old_rt_throttled
                                         || old_cgroup_throttled)
                                 {
+                                    let hint = steal_hint::hint();
+                                    let pre_blocked_epoch = hint.reconcile_blocked_epoch(local_cpu);
+                                    let pre_timed_epoch = hint.reconcile_timed_epoch(local_cpu);
                                     let park_mono = kernel_core::time::monotonic_ns();
                                     let park_rt = sched_policy::rt_clock_now_ns(park_mono, now_ns);
                                     if let Some(cls) = Self::classify_task_lane_locked(
@@ -7857,6 +7942,8 @@ impl Scheduler {
                                             old_pid,
                                             Some(old.sched_queue_bucket()),
                                             cls,
+                                            pre_blocked_epoch,
+                                            pre_timed_epoch,
                                         );
                                     }
                                 } else if queue.runnable_len() > SELECT_VISIT_BUDGET
@@ -8444,6 +8531,9 @@ impl Scheduler {
                 // task from `LANE_RUNNABLE` while holding BOTH `queue` (L3) and
                 // `old` PCB lock (L5) so it never slows down future pick/steal
                 // scans and no concurrent wake can race ahead of parking (#460).
+                let hint = steal_hint::hint();
+                let pre_blocked_epoch = hint.reconcile_blocked_epoch(local_cpu);
+                let pre_timed_epoch = hint.reconcile_timed_epoch(local_cpu);
                 let park_mono = kernel_core::time::monotonic_ns();
                 let park_rt = sched_policy::rt_clock_now_ns(park_mono, now_ns);
                 if let Some(cls) = Self::classify_task_lane_locked(
@@ -8455,6 +8545,8 @@ impl Scheduler {
                         old.pid,
                         Some(old.sched_queue_bucket()),
                         cls,
+                        pre_blocked_epoch,
+                        pre_timed_epoch,
                     );
                 }
             }
