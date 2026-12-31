@@ -1637,6 +1637,56 @@ fn admit_lazy_anon_overcommit(requested_pages: usize) -> bool {
     check_once().0
 }
 
+/// Lock-free, allocation-free overcommit admission for `#PF` (`MAP_GROWSDOWN`).
+///
+/// Returns `Ok(())` when admitted, `Err(true)` when bounded reclaim with IRQs
+/// enabled could satisfy the active overcommit policy, or `Err(false)` when
+/// impossible even after full reclaim.
+fn admit_lazy_anon_overcommit_nonblocking(requested_pages: usize) -> Result<(), bool> {
+    if requested_pages == 0 {
+        return Ok(());
+    }
+    let policy = current_overcommit_policy();
+    if mm::buddy_allocator::has_at_least_free_pages(requested_pages) {
+        return Ok(());
+    }
+    let Some((free_pages, total_pages)) = mm::buddy_allocator::free_and_total_pages_fast() else {
+        return Ok(());
+    };
+    let reclaimable = mm::PAGE_CACHE.reclaimable_pages_fast();
+    if check_overcommit_admission(policy, requested_pages, free_pages, reclaimable, total_pages) {
+        return Ok(());
+    }
+    let could_reclaim = !matches!(policy, OvercommitPolicy::Always)
+        && check_overcommit_admission(policy, requested_pages, total_pages, 0, total_pages);
+    Err(could_reclaim)
+}
+
+/// Extra `shared_fault_pt_frames` slots to pre-reserve during `sys_mmap(...,
+/// MAP_GROWSDOWN)` so subsequent downward `#PF` expansions up to `RLIMIT_STACK`
+/// (capped at 64 MiB) satisfy the allocation-free `#PF` contract.
+fn growsdown_extra_pt_slots(base: usize, length_aligned: usize, rlim_stack: u64) -> usize {
+    const MAX_PRERESERVE_GROW_BYTES: usize = 64 * 1024 * 1024;
+    let max_total = if rlim_stack == crate::process::RLIM_INFINITY {
+        MAX_PRERESERVE_GROW_BYTES
+    } else {
+        usize::try_from(rlim_stack)
+            .unwrap_or(MAX_PRERESERVE_GROW_BYTES)
+            .min(MAX_PRERESERVE_GROW_BYTES)
+    };
+    let extra_grow = max_total
+        .saturating_sub(length_aligned)
+        .min(base.saturating_sub(crate::usercopy::MMAP_MIN_ADDR));
+    if extra_grow == 0 {
+        return 0;
+    }
+    let floor = base - extra_grow;
+    let full_len = length_aligned.saturating_add(extra_grow);
+    let full_bound = crate::process::MmState::shared_pt_bound(floor, full_len).unwrap_or(0);
+    let base_bound = crate::process::MmState::shared_pt_bound(base, length_aligned).unwrap_or(0);
+    full_bound.saturating_sub(base_bound)
+}
+
 #[inline]
 pub(super) fn validate_madvise_advice(advice: i32) -> Result<(), SyscallError> {
     match advice {
@@ -1707,15 +1757,20 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
         base_mask |= MAP_HUGETLB | ((MAP_HUGE_MASK << MAP_HUGE_SHIFT) as i32);
     }
     match flags & !base_mask {
-        SUPPORTED_MMAP_FLAGS => Ok(MmapShape {
-            anonymous: true,
-            shared: false,
-            exact,
-            fixed,
-            populate,
-            hugetlb,
-            growsdown,
-        }),
+        SUPPORTED_MMAP_FLAGS => {
+            if hugetlb && growsdown {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(MmapShape {
+                anonymous: true,
+                shared: false,
+                exact,
+                fixed,
+                populate,
+                hugetlb,
+                growsdown,
+            })
+        }
         SUPPORTED_SHARED_MMAP_FLAGS if !populate && !hugetlb => {
             if growsdown {
                 return Err(SyscallError::EINVAL);
@@ -1731,15 +1786,20 @@ pub(super) fn validate_mmap_flags(flags: i32) -> Result<MmapShape, SyscallError>
             })
         }
         // file-backed private mapping (`MAP_PRIVATE` without `MAP_ANONYMOUS`).
-        MAP_PRIVATE if !hugetlb => Ok(MmapShape {
-            anonymous: false,
-            shared: false,
-            exact,
-            fixed,
-            populate,
-            hugetlb: false,
-            growsdown,
-        }),
+        MAP_PRIVATE if !hugetlb => {
+            if growsdown {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(MmapShape {
+                anonymous: false,
+                shared: false,
+                exact,
+                fixed,
+                populate,
+                hugetlb: false,
+                growsdown: false,
+            })
+        }
         // file-backed shared mapping (`MAP_SHARED` without `MAP_ANONYMOUS`).
         MAP_SHARED if !hugetlb => {
             if growsdown {
@@ -1954,6 +2014,14 @@ pub fn run_mmap_flags_self_test() {
         validate_mmap_flags(MAP_SHARED | MAP_GROWSDOWN),
         Err(SyscallError::EINVAL)
     );
+    assert_eq!(
+        validate_mmap_flags(MAP_PRIVATE | MAP_GROWSDOWN),
+        Err(SyscallError::EINVAL)
+    );
+    assert_eq!(
+        validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_GROWSDOWN),
+        Err(SyscallError::EINVAL)
+    );
     for flags in [
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB,
@@ -2123,13 +2191,14 @@ mod map_32bit_tests {
             mm.mmap_regions
                 .try_insert(vma_base, entry)
                 .expect("insert growsdown vma");
+            mm.note_lazy_anon_inserted(vma_base, PAGE_SIZE);
             mm.update_madv_flags(
                 vma_base,
                 vma_base + PAGE_SIZE,
-                crate::process::VMA_FLAG_GROWSDOWN,
+                crate::process::VMA_FLAG_GROWSDOWN | crate::process::VMA_MADV_DONTFORK,
                 0,
             )
-            .expect("mark growsdown");
+            .expect("mark growsdown + dontfork");
             mm.vm_charged_bytes = PAGE_SIZE as u64;
             // Place an unrelated VMA 2 pages below `vma_base` so 1-page downward
             // growth succeeds (leaving 1-page guard gap) while 2-page growth fails.
@@ -2140,9 +2209,19 @@ mod map_32bit_tests {
             mm.mmap_regions
                 .try_insert(guard_blocker_base, blocker)
                 .expect("insert blocker");
+            mm.note_lazy_anon_inserted(guard_blocker_base, PAGE_SIZE);
+            let extra_pt = growsdown_extra_pt_slots(
+                vma_base,
+                PAGE_SIZE,
+                p.rlimits[crate::process::RLIMIT_STACK].rlim_cur,
+            );
+            mm.reserve_shared_fault_pt_extra(None, extra_pt)
+                .expect("pre-reserve shared fault pt for growsdown");
         }
 
-        // Fault 1 page below `vma_base`: succeeds and coalesces `[vma_base - 4K, vma_base + 4K)`.
+        // Fault 1 page below `vma_base`: succeeds, coalesces `[vma_base - 4K, vma_base + 4K)`,
+        // preserves `lazy_anon_region_count` (no leak), inherits `VMA_MADV_DONTFORK`, and
+        // republishes `VmaLockTable` (`mark_vma_dirty`).
         let one_below = vma_base - PAGE_SIZE;
         {
             let p = proc_arc.lock();
@@ -2153,9 +2232,18 @@ mod map_32bit_tests {
                 Some(2 * PAGE_SIZE)
             );
             assert!(mm.mmap_regions.get(&vma_base).is_none());
-            assert_ne!(
-                mm.query_madv_flags(one_below) & crate::process::VMA_FLAG_GROWSDOWN,
-                0
+            assert_eq!(
+                mm.query_madv_flags(one_below),
+                crate::process::VMA_FLAG_GROWSDOWN | crate::process::VMA_MADV_DONTFORK
+            );
+            assert_eq!(
+                mm.lazy_anon_region_count, 2,
+                "coalesced downward growth must not leak lazy_anon_region_count"
+            );
+            let vma_table = p.mm.vma_table().expect("vma_table published");
+            assert!(
+                vma_table.try_lock_vma_read(one_below).is_some(),
+                "VmaLockTable must be republished after growsdown mutation"
             );
         }
 
@@ -2167,6 +2255,80 @@ mod map_32bit_tests {
                 try_demand_grow_growsdown_vma(&p, guard_page),
                 Err((SyscallError::ENOMEM, false))
             );
+        }
+
+        // RLIMIT_AS via `may_expand_as` includes PROT_NONE VMAs and brk.
+        let vma2_base = 0x0000_0050_0000usize;
+        {
+            let mut p = proc_arc.lock();
+            let mut mm = p.mm.lock();
+            let entry2 = MmapEntry::from_len_flags(
+                PAGE_SIZE,
+                MMAP_REGION_FLAG_PROT_READ
+                    | MMAP_REGION_FLAG_PROT_WRITE
+                    | MMAP_REGION_FLAG_LAZY_ANON
+                    | MMAP_REGION_FLAG_UNFAULTED
+                    | MMAP_REGION_FLAG_MLOCKED,
+            );
+            mm.mmap_regions.try_reserve(2).expect("reserve mlocked");
+            mm.mmap_regions
+                .try_insert(vma2_base, entry2)
+                .expect("insert mlocked growsdown");
+            mm.note_lazy_anon_inserted(vma2_base, PAGE_SIZE);
+            mm.update_madv_flags(
+                vma2_base,
+                vma2_base + PAGE_SIZE,
+                crate::process::VMA_FLAG_GROWSDOWN,
+                0,
+            )
+            .expect("mark vma2 growsdown");
+            mm.vm_charged_bytes += PAGE_SIZE as u64;
+            mm.locked_vm_bytes = PAGE_SIZE as u64;
+            // Add a PROT_NONE reservation that is counted in `total_as_bytes()`
+            // (and therefore `may_expand_as`), but NOT in `vm_charged_bytes`.
+            let prot_none_base = 0x0000_0060_0000usize;
+            mm.mmap_regions
+                .try_insert(
+                    prot_none_base,
+                    MmapEntry::from_len_flags(4 * PAGE_SIZE, MMAP_REGION_FLAG_PROT_NONE),
+                )
+                .expect("insert prot_none");
+            let cur_as = mm.total_as_bytes();
+            let extra_pt = growsdown_extra_pt_slots(
+                vma2_base,
+                PAGE_SIZE,
+                p.rlimits[crate::process::RLIMIT_STACK].rlim_cur,
+            );
+            mm.reserve_shared_fault_pt_extra(None, extra_pt)
+                .expect("reserve pt for vma2");
+            drop(mm);
+            p.rlimits[crate::process::RLIMIT_AS].rlim_cur = cur_as;
+            assert_eq!(
+                try_demand_grow_growsdown_vma(&p, vma2_base - PAGE_SIZE),
+                Err((SyscallError::ENOMEM, false)),
+                "may_expand_as must reject growth exceeding RLIMIT_AS including PROT_NONE"
+            );
+
+            // Lifting RLIMIT_AS allows growth below an MLOCKED VMA without
+            // coalescing into the MLOCKED entry or inflating `locked_vm_bytes`.
+            p.rlimits[crate::process::RLIMIT_AS].rlim_cur = crate::process::RLIM_INFINITY;
+            assert_eq!(
+                try_demand_grow_growsdown_vma(&p, vma2_base - PAGE_SIZE),
+                Ok(())
+            );
+            let mm = p.mm.lock();
+            let new_seg = mm
+                .mmap_regions
+                .get(&(vma2_base - PAGE_SIZE))
+                .copied()
+                .expect("new non-mlocked growsdown segment");
+            assert_eq!(mmap_region_len(new_seg), PAGE_SIZE);
+            assert!(!new_seg.is_mlocked());
+            assert!(mm
+                .mmap_regions
+                .get(&vma2_base)
+                .is_some_and(|e| e.is_mlocked() && mmap_region_len(*e) == PAGE_SIZE));
+            assert_eq!(mm.locked_vm_bytes, PAGE_SIZE as u64);
         }
     }
 
@@ -4328,10 +4490,13 @@ fn try_demand_grow_user_stack_inner(
 /// Expand a `MAP_GROWSDOWN` private-anonymous VMA downward to cover a
 /// not-present user page fault at `fault_addr` (#471).
 ///
-/// Runs under the try-only `#PF` contract (no blocking locks, no panicking
-/// allocations): validates `RLIMIT_STACK`, `RLIMIT_AS`, 1-page guard gap via
-/// `check_mmap_range`, overcommit admission, and cgroup hard charge before
-/// extending the lazy-anon VMA so instruction retry faults the page in cleanly.
+/// Runs strictly under the `#PF` try-only, allocation-free contract (no
+/// blocking locks, no heap allocations/frees, no slab reclaim): validates
+/// `RLIMIT_STACK`, `RLIMIT_AS` via `may_expand_as`, 1-page guard gap,
+/// lock-free overcommit admission, pre-reserved PT capacity, and try-only
+/// cgroup hard charge before extending the lazy-anon VMA and marking the
+/// `VmaLockTable` dirty so instruction retry faults the page in cleanly.
+#[inline(never)]
 fn try_demand_grow_growsdown_vma(
     proc: &crate::process::Process,
     fault_addr: usize,
@@ -4346,7 +4511,6 @@ fn try_demand_grow_growsdown_vma(
 
     let cgroup_id = proc.cgroup_id;
     let rlim_stack = proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur;
-    let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
     let mm_arc = Arc::clone(&proc.mm);
     let mut mm = mm_arc
         .try_lock_mut_for_fault()
@@ -4390,14 +4554,8 @@ fn try_demand_grow_growsdown_vma(
     if rlim_stack != crate::process::RLIM_INFINITY && (new_total_len as u64) > rlim_stack {
         return Err(map_err(SyscallError::ENOMEM));
     }
-    if rlim_as != crate::process::RLIM_INFINITY {
-        let next_as = mm
-            .vm_charged_bytes
-            .saturating_add(mm.elf_as_bytes())
-            .saturating_add(grow_bytes as u64);
-        if next_as > rlim_as {
-            return Err(map_err(SyscallError::ENOMEM));
-        }
+    if !may_expand_as(proc, &mm, grow_bytes as u64, 0) {
+        return Err(map_err(SyscallError::ENOMEM));
     }
 
     // Enforce a 1-page guard gap below `fault_page_base` and verify the new
@@ -4430,29 +4588,39 @@ fn try_demand_grow_growsdown_vma(
     #[cfg(feature = "host_harness")]
     let _ = guard_span;
 
-    let coalesce = vma_entry.is_lazy_anon();
-    if !coalesce && mm.mmap_regions.len() >= runtime_max_map_count() {
+    // Never coalesce into an `MLOCKED` VMA (would bypass `RLIMIT_MEMLOCK` and
+    // underflow `locked_vm_bytes` on subsequent `munmap`).
+    let coalesce = vma_entry.is_lazy_anon() && !vma_entry.is_mlocked();
+    if !coalesce
+        && (mm.mmap_regions.len() >= runtime_max_map_count()
+            || mm.mmap_regions.len() >= mm.mmap_regions.capacity())
+    {
         return Err(map_err(SyscallError::ENOMEM));
     }
 
     let grow_pages = grow_bytes / PAGE_SIZE;
-    if !admit_lazy_anon_overcommit(grow_pages) {
-        return Err((SyscallError::ENOMEM, true));
+    if let Err(reclaimable) = admit_lazy_anon_overcommit_nonblocking(grow_pages) {
+        return Err((SyscallError::ENOMEM, reclaimable));
     }
 
-    mm.mmap_regions
-        .try_reserve(1)
-        .map_err(|_| map_err(SyscallError::ENOMEM))?;
-    mm.madv_flags
-        .try_reserve(2)
-        .map_err(|_| map_err(SyscallError::ENOMEM))?;
-    mm.reserve_shared_fault_pt(Some((fault_page_base, grow_bytes)))
-        .map_err(|_| map_err(SyscallError::ENOMEM))?;
+    let new_pt_region = if coalesce {
+        (fault_page_base, new_total_len)
+    } else {
+        (fault_page_base, grow_bytes)
+    };
+    if !mm
+        .has_shared_fault_pt_capacity_for_growth(
+            coalesce.then_some((vma_base, vma_len)),
+            new_pt_region,
+        )
+        .unwrap_or(false)
+    {
+        return Err(map_err(SyscallError::ENOMEM));
+    }
 
     let charge = match FaultMemoryCharge::try_new(cgroup_id, grow_bytes as u64) {
         Ok(receipt) => receipt,
         Err(error) => {
-            mm.reclaim_empty_shared_fault_pt_capacity();
             return Err(map_err(match error {
                 FaultChargeError::Contended => SyscallError::EAGAIN,
                 FaultChargeError::NotFound => SyscallError::ESRCH,
@@ -4469,15 +4637,14 @@ fn try_demand_grow_growsdown_vma(
     if coalesce {
         let expanded_entry = MmapEntry::from_len_flags(new_total_len, vma_entry.flags());
         debug_validate_mmap_entry(expanded_entry);
-        let removed = mm.mmap_regions.remove(&vma_base);
+        let removed = mm.mmap_regions.remove_retaining_capacity(&vma_base);
         debug_assert!(removed.is_some());
         if mm
             .mmap_regions
-            .try_insert(fault_page_base, expanded_entry)
+            .insert_unique_reserved(fault_page_base, expanded_entry)
             .is_err()
         {
-            let _ = mm.mmap_regions.try_insert(vma_base, vma_entry);
-            mm.reclaim_empty_shared_fault_pt_capacity();
+            let _ = mm.mmap_regions.insert_unique_reserved(vma_base, vma_entry);
             return Err(map_err(SyscallError::ENOMEM));
         }
     } else {
@@ -4488,21 +4655,34 @@ fn try_demand_grow_growsdown_vma(
         debug_validate_mmap_entry(new_entry);
         if mm
             .mmap_regions
-            .try_insert(fault_page_base, new_entry)
+            .insert_unique_reserved(fault_page_base, new_entry)
             .is_err()
         {
-            mm.reclaim_empty_shared_fault_pt_capacity();
             return Err(map_err(SyscallError::ENOMEM));
         }
     }
 
-    let _ = mm.update_madv_flags(
-        fault_page_base,
-        vma_base,
-        crate::process::VMA_FLAG_GROWSDOWN,
-        0,
-    );
-    mm.note_lazy_anon_inserted(fault_page_base, grow_bytes);
+    if mm
+        .extend_madv_flags_down_in_place(
+            vma_base,
+            fault_page_base,
+            crate::process::VMA_FLAG_GROWSDOWN,
+        )
+        .is_err()
+    {
+        let _ = mm.mmap_regions.remove_retaining_capacity(&fault_page_base);
+        if coalesce {
+            let _ = mm.mmap_regions.insert_unique_reserved(vma_base, vma_entry);
+        }
+        return Err(map_err(SyscallError::ENOMEM));
+    }
+    if coalesce {
+        mm.note_lazy_anon_removed(vma_base, vma_len);
+        mm.note_lazy_anon_inserted(fault_page_base, new_total_len);
+    } else {
+        mm.note_lazy_anon_inserted(fault_page_base, grow_bytes);
+    }
+    mm.mark_vma_dirty();
     mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(grow_bytes as u64);
     charge.commit();
     Ok(())
@@ -7413,7 +7593,27 @@ pub(super) fn sys_mmap(
             if !admit_lazy_anon_overcommit(pages) {
                 return Err(SyscallError::ENOMEM);
             }
-            mm.reserve_shared_fault_pt(Some((base, length_aligned)))
+            let extra_pt = if shape.growsdown {
+                if mm.madv_flags.len().saturating_add(2) > 1024 {
+                    return Err(SyscallError::ENOMEM);
+                }
+                mm.madv_flags
+                    .try_reserve(2)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                if lock_future {
+                    mm.mmap_regions
+                        .try_reserve(2)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+                growsdown_extra_pt_slots(
+                    base,
+                    length_aligned,
+                    proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur,
+                )
+            } else {
+                0
+            };
+            mm.reserve_shared_fault_pt_extra(Some((base, length_aligned)), extra_pt)
                 .map_err(|_| SyscallError::ENOMEM)?;
             if let Err(_charge_err) =
                 cgroup::try_charge_memory(proc.cgroup_id, length_aligned as u64)
@@ -7444,11 +7644,18 @@ pub(super) fn sys_mmap(
                 mm.reclaim_empty_shared_fault_pt_capacity();
                 return Err(SyscallError::ENOMEM);
             }
-            mm.note_lazy_anon_inserted(base, length_aligned);
             mm.clear_madv_flags_range(base, end);
             if shape.growsdown {
-                let _ = mm.update_madv_flags(base, end, crate::process::VMA_FLAG_GROWSDOWN, 0);
+                if let Err(err) =
+                    mm.update_madv_flags(base, end, crate::process::VMA_FLAG_GROWSDOWN, 0)
+                {
+                    mm.mmap_regions.remove(&base);
+                    cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
+                    mm.reclaim_empty_shared_fault_pt_capacity();
+                    return Err(err);
+                }
             }
+            mm.note_lazy_anon_inserted(base, length_aligned);
             mm.clear_mbind_policies_range(base, end);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
             if lock_future {
@@ -7528,9 +7735,6 @@ pub(super) fn sys_mmap(
             }
             mm.clear_huge_policy_range(base, end);
             mm.clear_madv_flags_range(base, end);
-            if shape.growsdown {
-                let _ = mm.update_madv_flags(base, end, crate::process::VMA_FLAG_GROWSDOWN, 0);
-            }
             mm.clear_mbind_policies_range(base, end);
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
             if lock_future {
@@ -7563,6 +7767,28 @@ pub(super) fn sys_mmap(
         } else {
             None
         };
+
+        if shape.growsdown {
+            if mm.madv_flags.len().saturating_add(2) > 1024 {
+                return Err(SyscallError::ENOMEM);
+            }
+            mm.madv_flags
+                .try_reserve(2)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            // Pre-reserve an extra VMA slot and PT slots so eager/mlocked
+            // `MAP_GROWSDOWN` mappings can still expand downward under the
+            // allocation-free `#PF` contract.
+            mm.mmap_regions
+                .try_reserve(2)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let extra_pt = growsdown_extra_pt_slots(
+                base,
+                length_aligned,
+                proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur,
+            );
+            mm.reserve_shared_fault_pt_extra(None, extra_pt)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
 
         // Charge cgroup memory BEFORE inserting PENDING_MAP entry.
         if !is_prot_none && !is_shared {
@@ -7680,15 +7906,30 @@ pub(super) fn sys_mmap(
                 return Err(SyscallError::ENOMEM);
             }
             mm.clear_madv_flags_range(base, end);
-            if shape.growsdown {
-                let _ = mm.update_madv_flags(base, end, crate::process::VMA_FLAG_GROWSDOWN, 0);
-            }
             mm.clear_mbind_policies_range(base, end);
         } else {
             mm.clear_huge_policy_range(base, end);
             mm.clear_madv_flags_range(base, end);
             if shape.growsdown {
-                let _ = mm.update_madv_flags(base, end, crate::process::VMA_FLAG_GROWSDOWN, 0);
+                if let Err(err) =
+                    mm.update_madv_flags(base, end, crate::process::VMA_FLAG_GROWSDOWN, 0)
+                {
+                    mm.mmap_regions.remove(&base);
+                    if shared_region.is_some() {
+                        mm.shared_regions.remove(&base);
+                    }
+                    if file_region.is_some() {
+                        mm.file_regions.remove(&base);
+                    }
+                    if !is_prot_none && !is_shared {
+                        cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
+                    }
+                    if let Some(sr) = shared_region {
+                        crate::fork::SharedAnonRegion::drop_preemptible(sr);
+                    }
+                    mm.reclaim_empty_shared_fault_pt_capacity();
+                    return Err(err);
+                }
             }
             mm.clear_mbind_policies_range(base, end);
         }
@@ -7900,6 +8141,7 @@ pub(super) fn sys_mmap(
                         mm.locked_vm_bytes =
                             mm.locked_vm_bytes.saturating_sub(length_aligned as u64);
                     }
+                    mm.clear_madv_flags_range(base, end);
                     if update_next && mm.next_mmap_addr == end {
                         mm.next_mmap_addr = old_next_mmap_addr;
                     }
@@ -7997,6 +8239,7 @@ pub(super) fn sys_mmap(
                         mm.locked_vm_bytes =
                             mm.locked_vm_bytes.saturating_sub(length_aligned as u64);
                     }
+                    mm.clear_madv_flags_range(base, end);
                     if update_next && mm.next_mmap_addr == end {
                         mm.next_mmap_addr = old_next_mmap_addr;
                     }
@@ -14955,7 +15198,16 @@ pub(super) fn sys_mremap(
                 mm.mmap_regions.remove(&tx.old_base);
             }
             mm.clear_huge_policy_range(tx.old_base, tx.old_base.saturating_add(tx.old_len));
-            let _ = mm.relocate_madv_flags(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
+            if tx.dontunmap {
+                let _ = mm.copy_madv_flags_for_dontunmap(
+                    tx.old_base,
+                    tx.old_len,
+                    tx.new_base,
+                    tx.new_len,
+                );
+            } else {
+                let _ = mm.relocate_madv_flags(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
+            }
             let _ = mm.relocate_mbind_policies(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
             if !tx.dontunmap {
                 mm.commit_preallocated_uffd_range_removal(

@@ -5278,7 +5278,10 @@ impl SocketState {
                             return SockPollReadiness::default();
                         }
                         let cb = &tcp.control;
-                        let readable = !cb.recv_buffer.is_empty()
+                        let effective_lowat = (self.rcvlowat() as usize)
+                            .max(1)
+                            .min(TCP_MAX_RECV_BUFFER_BYTES);
+                        let readable = cb.recv_buffer.len() >= effective_lowat
                             || cb.fin_received
                             || state.is_closed()
                             || (!early_tfo && !state.can_receive());
@@ -12311,8 +12314,12 @@ impl SocketTable {
         // Check LSM policy using CURRENT process context
         hook_net_send(current, &ctx, payload.len())?;
 
-        // Build UDP datagram
-        let datagram = build_udp_datagram(src_ip, dst_ip, local_port, dst_port, payload)?;
+        // Build UDP datagram (respecting `SO_NO_CHECK` for IPv4 per RFC 768).
+        let datagram = if sock.no_check() {
+            crate::udp::build_udp_datagram_no_check(local_port, dst_port, payload)?
+        } else {
+            build_udp_datagram(src_ip, dst_ip, local_port, dst_port, payload)?
+        };
 
         // REVIEW FIX: conntrack is owned by the generic egress
         // transaction. Seeding here would publish an unqueued datagram and
@@ -39864,5 +39871,64 @@ mod tests {
         );
         table.close(udp6.id);
         drop(v6_if_guard);
+    }
+
+    #[test]
+    fn issue_471_so_rcvlowat_gates_tcp_poll_readiness_with_cap_and_fin_override() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let sock = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, NamespaceId(0))
+            .expect("tcp sock");
+        let mut tcb = TcpControlBlock::new_server(
+            Ipv4Addr::LOCALHOST,
+            47_100,
+            Ipv4Addr::LOCALHOST,
+            47_101,
+            100,
+            200,
+        );
+        tcb.state = TcpState::Established;
+        assert!(tcb.recv_buffer.try_extend_from_slice(&[0x42u8; 4]).is_ok());
+        *sock.tcp.lock() = Some(TcpSocketState::try_new(tcb).expect("tcp state"));
+
+        // Default SO_RCVLOWAT=1: 4 bytes buffered is readable.
+        assert!(sock.poll_readiness().readable);
+
+        // Raising SO_RCVLOWAT above buffered length suppresses readable.
+        sock.set_rcvlowat(8);
+        assert!(!sock.poll_readiness().readable);
+
+        // Reaching SO_RCVLOWAT (8 bytes) restores readable.
+        {
+            let mut tg = sock.tcp.lock();
+            assert!(tg
+                .as_mut()
+                .unwrap()
+                .control
+                .recv_buffer
+                .try_extend_from_slice(&[0x43u8; 4])
+                .is_ok());
+        }
+        assert!(sock.poll_readiness().readable);
+
+        // Negative SO_RCVLOWAT saturates stored value to i32::MAX, but
+        // poll_readiness clamps effective threshold to TCP_MAX_RECV_BUFFER_BYTES
+        // and FIN still wakes readability immediately.
+        sock.set_rcvlowat(-1);
+        assert_eq!(sock.rcvlowat(), i32::MAX);
+        assert!(!sock.poll_readiness().readable);
+        {
+            let mut tg = sock.tcp.lock();
+            tg.as_mut().unwrap().control.fin_received = true;
+        }
+        assert!(sock.poll_readiness().readable);
+
+        table.close(sock.id);
     }
 }

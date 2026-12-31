@@ -10976,6 +10976,12 @@ where
         let l4_off = ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN;
         let csum_offset: u16 = if proto == Ipv4Proto::Tcp { 16 } else { 6 };
         if frame.len() >= l4_off + usize::from(csum_offset) + 2 {
+            let csum_pos = l4_off + usize::from(csum_offset);
+            // Respect RFC 768 `SO_NO_CHECK` (zero UDPv4 checksum): do not
+            // replace a zero UDP checksum with a hardware offload partial seed.
+            if proto == Ipv4Proto::Udp && frame[csum_pos] == 0 && frame[csum_pos + 1] == 0 {
+                return emit(frame, crate::TxOffload::None);
+            }
             let src_ip = Ipv4Addr([
                 frame[ETH_HEADER_SIZE + 12],
                 frame[ETH_HEADER_SIZE + 13],
@@ -10995,7 +11001,6 @@ where
                 crate::udp::UDP_PROTO
             };
             let partial = compute_ipv4_partial_pseudo_csum(src_ip, dst_ip, proto_u8, l4_len);
-            let csum_pos = l4_off + usize::from(csum_offset);
             frame[csum_pos..csum_pos + 2].copy_from_slice(&partial.to_be_bytes());
             return emit(
                 frame,
@@ -11059,6 +11064,10 @@ fn apply_post_nat_tx_csum_offload(caps: crate::DeviceCaps, buf: &mut NetBuf, pro
         _ => return,
     };
     if data.len() < l4_off + usize::from(csum_offset) + 2 {
+        return;
+    }
+    let csum_pos = l4_off + usize::from(csum_offset);
+    if proto == Ipv4Proto::Udp && data[csum_pos] == 0 && data[csum_pos + 1] == 0 {
         return;
     }
     let src_ip = Ipv4Addr([
@@ -14629,6 +14638,7 @@ fn segment_and_transmit_udp_v4_datagrams(
     }
     let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
     let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
+    let skip_csum = datagram[6] == 0 && datagram[7] == 0;
     let payload = &datagram[crate::udp::UDP_HEADER_LEN..];
     let mss = usize::from(gso_size);
     if payload.len() <= mss {
@@ -14666,9 +14676,11 @@ fn segment_and_transmit_udp_v4_datagrams(
         buf[6] = 0;
         buf[7] = 0;
         buf[crate::udp::UDP_HEADER_LEN..].copy_from_slice(&payload[offset..offset + chunk_len]);
-        let raw_csum = crate::udp::compute_udp_checksum(eff_src, dst_ip, buf);
-        let csum = if raw_csum == 0 { 0xffff } else { raw_csum };
-        buf[6..8].copy_from_slice(&csum.to_be_bytes());
+        if !skip_csum {
+            let raw_csum = crate::udp::compute_udp_checksum(eff_src, dst_ip, buf);
+            let csum = if raw_csum == 0 { 0xffff } else { raw_csum };
+            buf[6..8].copy_from_slice(&csum.to_be_bytes());
+        }
         match transmit_udp_datagram_tos_opts_if(
             src_ip,
             dst_ip,

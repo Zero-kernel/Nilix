@@ -9701,7 +9701,8 @@ fn dispatch_slow_inet_setsockopt_validated_i32(
         })()),
         (IPPROTO_IP, IP_TRANSPARENT) => Some((|| {
             let val = read_i32_opt()?;
-            if !crate::net_namespace::current_has_net_admin()
+            if val != 0
+                && !crate::net_namespace::current_has_net_admin()
                 && !crate::net_namespace::current_has_net_raw()
             {
                 return Err(SyscallError::EPERM);
@@ -10442,14 +10443,43 @@ pub(super) fn sys_setsockopt(
             Ok(0)
         }
         (IPPROTO_IP, IP_FREEBIND) => {
-            let val = read_i32_opt()?;
+            let val = if optlen == 0 {
+                return Err(SyscallError::EINVAL);
+            } else if optlen < 4 {
+                if optval.is_null() {
+                    return Err(SyscallError::EFAULT);
+                }
+                validate_user_ptr(optval, 1)?;
+                let mut b = [0u8; 1];
+                copy_from_user(&mut b, optval)?;
+                i32::from(b[0])
+            } else {
+                read_i32_opt()?
+            };
             socket.set_ip_freebind(val != 0);
             Ok(0)
         }
-        (IPPROTO_IP, IP_TRANSPARENT) => {
-            dispatch_slow_inet_setsockopt_validated_i32(&socket, level, optname, read_i32_opt)
-                .unwrap_or(Err(SyscallError::ENOPROTOOPT))
-        }
+        (IPPROTO_IP, IP_TRANSPARENT) => dispatch_slow_inet_setsockopt_validated_i32(
+            &socket,
+            level,
+            optname,
+            || {
+                if optlen == 0 {
+                    return Err(SyscallError::EINVAL);
+                } else if optlen < 4 {
+                    if optval.is_null() {
+                        return Err(SyscallError::EFAULT);
+                    }
+                    validate_user_ptr(optval, 1)?;
+                    let mut b = [0u8; 1];
+                    copy_from_user(&mut b, optval)?;
+                    Ok(i32::from(b[0]))
+                } else {
+                    read_i32_opt()
+                }
+            },
+        )
+        .unwrap_or(Err(SyscallError::ENOPROTOOPT)),
         (IPPROTO_IP, IP_MULTICAST_IF) => {
             let ns_id = socket.net_ns_id.0;
             if optlen == 0 {
@@ -14438,6 +14468,48 @@ mod tests {
             .expect("fast ok");
             assert_eq!(fast_out.get(), expected);
         }
+
+        // SO_NO_CHECK produces a zero UDPv4 checksum (RFC 768) while default
+        // computes a non-zero checksum.
+        let udp_sock = ScopedSock(
+            net::socket_table()
+                .create_udp_socket_in_domain(
+                    net::SocketDomain::Inet4,
+                    net::SocketLabel {
+                        creator: ctx,
+                        secmark: 0,
+                    },
+                    cap::NamespaceId(0),
+                )
+                .expect("udp socket"),
+        );
+        let dgram_checked = net::socket_table()
+            .send_to_udp_with_bind_ip(
+                &udp_sock.0,
+                &ctx,
+                cap::CapId::from_raw(1),
+                net::Ipv4Addr::LOCALHOST,
+                net::Ipv4Addr::LOCALHOST,
+                net::Ipv4Addr::LOCALHOST,
+                9999,
+                b"hello",
+            )
+            .expect("checked udp datagram");
+        assert_ne!(&dgram_checked[6..8], &[0, 0]);
+        udp_sock.0.set_no_check(true);
+        let dgram_unchecked = net::socket_table()
+            .send_to_udp_with_bind_ip(
+                &udp_sock.0,
+                &ctx,
+                cap::CapId::from_raw(1),
+                net::Ipv4Addr::LOCALHOST,
+                net::Ipv4Addr::LOCALHOST,
+                net::Ipv4Addr::LOCALHOST,
+                9999,
+                b"hello",
+            )
+            .expect("unchecked udp datagram");
+        assert_eq!(&dgram_unchecked[6..8], &[0, 0]);
     }
 
     #[test]

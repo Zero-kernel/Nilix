@@ -6153,6 +6153,85 @@ impl MmState {
         Ok(())
     }
 
+    /// Zero-allocation downward extension of `madv_flags` for `#PF`
+    /// `MAP_GROWSDOWN` expansion (`[new_start, old_start)` inherits all
+    /// `VMA_MADV_*` bits from `old_start` plus `extra_mask`).
+    ///
+    /// Uses only `remove_retaining_capacity` and `insert_unique_reserved` so
+    /// `#PF` never invokes the heap allocator or frees backing under `Process`
+    /// + `MmState` locks with IRQs disabled.
+    pub fn extend_madv_flags_down_in_place(
+        &mut self,
+        old_start: usize,
+        new_start: usize,
+        extra_mask: u8,
+    ) -> Result<(), ()> {
+        if new_start >= old_start {
+            return Ok(());
+        }
+        let Some((&s, &(e, mask))) = self.madv_flags.range(..=old_start).next_back() else {
+            return Err(());
+        };
+        if old_start >= e {
+            return Err(());
+        }
+        let inherited = mask | extra_mask;
+        if s <= new_start {
+            // `[new_start, old_start)` is already covered by `[s, e)`.
+            if inherited == mask {
+                return Ok(());
+            }
+            if s == new_start {
+                let _ = self.madv_flags.remove_retaining_capacity(&s);
+                return self
+                    .madv_flags
+                    .insert_unique_reserved(s, (e, inherited))
+                    .map_err(|_| ());
+            }
+            return Err(());
+        }
+        // Remove any stale intervals strictly inside `[new_start, s)` without
+        // releasing capacity (each removal frees a slot for reuse).
+        loop {
+            let stale = self
+                .madv_flags
+                .range(new_start..s)
+                .next()
+                .map(|(&k, _)| k);
+            let Some(k) = stale else {
+                break;
+            };
+            let _ = self.madv_flags.remove_retaining_capacity(&k);
+        }
+        // Trim any predecessor overlapping `new_start`, or coalesce if adjacent
+        // with identical mask.
+        let mut final_start = new_start;
+        if let Some((&ps, &(pe, pm))) = self.madv_flags.range(..new_start).next_back() {
+            if pe > new_start {
+                let _ = self.madv_flags.remove_retaining_capacity(&ps);
+                if pm == inherited {
+                    final_start = ps;
+                } else if self.madv_flags.insert_unique_reserved(ps, (new_start, pm)).is_err() {
+                    let _ = self.madv_flags.insert_unique_reserved(ps, (pe, pm));
+                    return Err(());
+                }
+            } else if pe == new_start && pm == inherited {
+                let _ = self.madv_flags.remove_retaining_capacity(&ps);
+                final_start = ps;
+            }
+        }
+        let _ = self.madv_flags.remove_retaining_capacity(&s);
+        if self
+            .madv_flags
+            .insert_unique_reserved(final_start, (e, inherited))
+            .is_err()
+        {
+            let _ = self.madv_flags.insert_unique_reserved(s, (e, mask));
+            return Err(());
+        }
+        Ok(())
+    }
+
     /// Clear all `VMA_MADV_*` flags over `[start, end)` with an OOM-safe fallback so
     /// `munmap` / `MAP_FIXED` / `mremap` never leave stale advice flags behind.
     pub fn clear_madv_flags_range(&mut self, start: usize, end: usize) {
@@ -6259,6 +6338,65 @@ impl MmState {
         self.clear_madv_flags_range(old_base, old_end);
         self.clear_madv_flags_range(new_base, new_end);
         for &(s, e, m) in moved.as_slice() {
+            self.update_madv_flags(s, e, m, 0)?;
+        }
+        if tail_mask != 0 && new_len > old_len {
+            self.update_madv_flags(
+                new_base.saturating_add(old_len),
+                new_base.saturating_add(new_len),
+                tail_mask,
+                0,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Copy `VMA_MADV_*` flags from `[old_base, old_base + old_len)` to
+    /// `[new_base, new_base + new_len)` for `MREMAP_DONTUNMAP` without wiping
+    /// flags on the retained empty anonymous source VMA at `old_base`.
+    pub fn copy_madv_flags_for_dontunmap(
+        &mut self,
+        old_base: usize,
+        old_len: usize,
+        new_base: usize,
+        new_len: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        if self.madv_flags.is_empty() || old_len == 0 || new_len == 0 {
+            return Ok(());
+        }
+        let old_end = old_base.saturating_add(old_len);
+        let new_end = new_base.saturating_add(new_len);
+        let tail_mask = if new_len > old_len {
+            self.query_madv_flags(old_end.saturating_sub(1))
+        } else {
+            0
+        };
+        let mut copied: mm::AdmittedVec<(usize, usize, u8)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let copy_len = old_len.min(new_len);
+        let copy_end = old_base.saturating_add(copy_len);
+        if let Some((&_s, &(pe, pm))) = self.madv_flags.range(..old_base).next_back() {
+            if pe > old_base {
+                let seg_end = pe.min(copy_end);
+                copied
+                    .try_push((new_base, new_base + (seg_end - old_base), pm))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+        for (&s, &(e, m)) in self.madv_flags.range(old_base..copy_end) {
+            let seg_end = e.min(copy_end);
+            if seg_end > s {
+                copied
+                    .try_push((
+                        new_base + (s - old_base),
+                        new_base + (seg_end - old_base),
+                        m,
+                    ))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+            }
+        }
+        self.clear_madv_flags_range(new_base, new_end);
+        for &(s, e, m) in copied.as_slice() {
             self.update_madv_flags(s, e, m, 0)?;
         }
         if tail_mask != 0 && new_len > old_len {
@@ -7045,6 +7183,52 @@ impl MmState {
         self.shared_fault_pt_frames
             .try_reserve(additional)
             .map_err(|_| ())
+    }
+
+    /// Zero-allocation `#PF` capacity check for `MAP_GROWSDOWN` expansion:
+    /// verifies `shared_fault_pt_frames` already holds enough pre-reserved
+    /// capacity for the expanded (or newly added) lazy-anon VMA without
+    /// calling into the heap allocator under `#PF`.
+    pub(crate) fn has_shared_fault_pt_capacity_for_growth(
+        &mut self,
+        replaced_lazy_region: Option<(usize, usize)>,
+        new_lazy_region: (usize, usize),
+    ) -> Result<bool, ()> {
+        self.sync_lazy_anon_cache()?;
+        let old_bound = match replaced_lazy_region {
+            Some((base, len)) if len > 0 => Self::shared_pt_bound(base, len).ok_or(())?,
+            _ => 0,
+        };
+        let new_bound = Self::shared_pt_bound(new_lazy_region.0, new_lazy_region.1).ok_or(())?;
+        let mut additional = (self.lazy_pt_bound_slots as usize)
+            .saturating_sub(old_bound)
+            .checked_add(new_bound)
+            .ok_or(())?;
+        for (&base, region) in self.shared_regions.iter() {
+            let length = region.page_count.checked_mul(0x1000).ok_or(())?;
+            additional = additional
+                .checked_add(Self::shared_pt_bound(base, length).ok_or(())?)
+                .ok_or(())?;
+        }
+        for (&base, fr) in self.file_regions.iter() {
+            let demand_eligible = fr.backing.mmio_phys_range().is_none()
+                && !self
+                    .mmap_regions
+                    .get(&base)
+                    .is_some_and(|e| e.is_prot_none())
+                && fr.can_fault_file(false);
+            if demand_eligible && fr.len > 0 {
+                additional = additional
+                    .checked_add(Self::shared_pt_bound(base, fr.len).ok_or(())?)
+                    .ok_or(())?;
+            }
+        }
+        let needed = self
+            .shared_fault_pt_frames
+            .len()
+            .checked_add(additional)
+            .ok_or(())?;
+        Ok(needed <= self.shared_fault_pt_frames.capacity())
     }
 
     /// #PF commit: no allocation or blocking locks. Conservative reservation

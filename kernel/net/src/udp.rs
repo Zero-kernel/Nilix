@@ -425,6 +425,29 @@ pub fn build_udp_datagram(
     Ok(datagram)
 }
 
+/// Build an IPv4 UDP datagram with checksum disabled (`0x0000`, RFC 768) for
+/// sockets with `SO_NO_CHECK` enabled (#471).
+pub fn build_udp_datagram_no_check(
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Result<WirePacket, UdpError> {
+    if payload.len() > UDP_MAX_PAYLOAD {
+        return Err(UdpError::PayloadTooLarge);
+    }
+
+    let udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
+    let mut datagram =
+        WirePacket::try_zeroed(udp_len as usize).map_err(|_| UdpError::PayloadTooLarge)?;
+    datagram[0..2].copy_from_slice(&src_port.to_be_bytes());
+    datagram[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    datagram[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    // Bytes 6..8 stay 0x0000 (checksum omitted per RFC 768).
+    datagram[UDP_HEADER_LEN..].copy_from_slice(payload);
+
+    Ok(datagram)
+}
+
 // ============================================================================
 // UDP Processing Result
 // ============================================================================
