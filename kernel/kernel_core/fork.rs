@@ -3915,7 +3915,7 @@ fn fork_prepare_child_state(
                     && !entry.is_prot_none()
                     && (child_mm.query_madv_flags(base) & crate::process::VMA_FLAG_GROWSDOWN) != 0
                 {
-                    let coalesces = entry.is_lazy_anon();
+                    let coalesces = entry.is_lazy_anon() && !entry.is_mlocked();
                     if !coalesces {
                         non_lazy_growsdown = non_lazy_growsdown.saturating_add(1);
                     }

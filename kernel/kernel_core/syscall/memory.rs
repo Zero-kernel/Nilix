@@ -1656,7 +1656,13 @@ fn admit_lazy_anon_overcommit_nonblocking(requested_pages: usize) -> Result<(), 
         return Ok(());
     }
     let reclaimable = mm::PAGE_CACHE.reclaimable_pages_fast();
-    if check_overcommit_admission(policy, requested_pages, free_pages, reclaimable, total_pages) {
+    if check_overcommit_admission(
+        policy,
+        requested_pages,
+        free_pages,
+        reclaimable,
+        total_pages,
+    ) {
         return Ok(());
     }
     let could_reclaim = !matches!(policy, OvercommitPolicy::Always)
@@ -2363,20 +2369,11 @@ mod map_32bit_tests {
         mm::publish_heap_budgets();
         crate::cgroup::init();
 
-        // 1. validate_mmap_flags accepts file-backed MAP_PRIVATE | MAP_GROWSDOWN
-        //    and anonymous MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, while
-        //    rejecting MAP_SHARED | MAP_GROWSDOWN.
+        // 1. validate_mmap_flags accepts anonymous MAP_PRIVATE | MAP_ANONYMOUS |
+        //    MAP_GROWSDOWN while rejecting file-backed and MAP_SHARED MAP_GROWSDOWN.
         assert_eq!(
             validate_mmap_flags(MAP_PRIVATE | MAP_GROWSDOWN),
-            Ok(MmapShape {
-                anonymous: false,
-                shared: false,
-                exact: false,
-                fixed: false,
-                populate: false,
-                hugetlb: false,
-                growsdown: true,
-            })
+            Err(SyscallError::EINVAL)
         );
         assert_eq!(
             validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN),

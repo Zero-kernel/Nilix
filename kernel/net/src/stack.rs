@@ -88,8 +88,7 @@ use crate::tcp::{
 };
 use crate::udp::{
     parse_udp_allow_zero_checksum, parse_udp_header, verify_udp_checksum_v6, UdpError, UdpHeader,
-    UdpStats,
-    UDP_HEADER_LEN,
+    UdpStats, UDP_HEADER_LEN,
 };
 use crate::WirePacket;
 use crate::{DEFAULT_MTU, ETH_HEADER_SIZE};
@@ -15092,7 +15091,8 @@ pub fn transmit_udp_multicast_tos_opts_if(
                     // Recompute UDP checksum if wire_src differs from resolved_src
                     // (preserve zero checksum when SO_NO_CHECK omitted it).
                     let rebuilt_udp;
-                    let preserve_no_check = datagram.len() >= 8 && datagram[6] == 0 && datagram[7] == 0;
+                    let preserve_no_check =
+                        datagram.len() >= 8 && datagram[6] == 0 && datagram[7] == 0;
                     let wire_dgram: &[u8] = if wire_src != resolved_src && !preserve_no_check {
                         match crate::udp::build_udp_datagram(
                             wire_src,

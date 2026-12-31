@@ -10459,11 +10459,8 @@ pub(super) fn sys_setsockopt(
             socket.set_ip_freebind(val != 0);
             Ok(0)
         }
-        (IPPROTO_IP, IP_TRANSPARENT) => dispatch_slow_inet_setsockopt_validated_i32(
-            &socket,
-            level,
-            optname,
-            || {
+        (IPPROTO_IP, IP_TRANSPARENT) => {
+            dispatch_slow_inet_setsockopt_validated_i32(&socket, level, optname, || {
                 if optlen == 0 {
                     return Err(SyscallError::EINVAL);
                 } else if optlen < 4 {
@@ -10477,9 +10474,9 @@ pub(super) fn sys_setsockopt(
                 } else {
                     read_i32_opt()
                 }
-            },
-        )
-        .unwrap_or(Err(SyscallError::ENOPROTOOPT)),
+            })
+            .unwrap_or(Err(SyscallError::ENOPROTOOPT))
+        }
         (IPPROTO_IP, IP_MULTICAST_IF) => {
             let ns_id = socket.net_ns_id.0;
             if optlen == 0 {

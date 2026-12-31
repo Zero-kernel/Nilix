@@ -6193,11 +6193,7 @@ impl MmState {
         // Remove any stale intervals strictly inside `[new_start, s)` without
         // releasing capacity (each removal frees a slot for reuse).
         loop {
-            let stale = self
-                .madv_flags
-                .range(new_start..s)
-                .next()
-                .map(|(&k, _)| k);
+            let stale = self.madv_flags.range(new_start..s).next().map(|(&k, _)| k);
             let Some(k) = stale else {
                 break;
             };
