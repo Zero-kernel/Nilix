@@ -25725,7 +25725,7 @@ mod tests {
             dst_ip,
             44321,
             443,
-            10_000 + 2 * mss as u32,
+            10_000 + 2 * run_mss as u32,
             99_000,
             TCP_FLAG_ACK,
             32_768,
@@ -25746,7 +25746,7 @@ mod tests {
             .is_none(),
             "PSH on leading segment must end run instead of coalescing"
         );
-        // Mid-run PSH terminates the coalesced run at the PSH segment (`count = 2`).
+        // Mid-run PSH terminates the coalesced run at the PSH segment (`end_idx = 2`).
         let psh_mid = [&batch[0], &batch[1], &s_after_psh];
         let psh_mid_res = coalesce_tcp_v4_gso_run(
             psh_mid.len(),
@@ -25757,7 +25757,7 @@ mod tests {
             max_gso_l4,
         )
         .expect("mid-run PSH must coalesce leading ACK + PSH and stop");
-        assert_eq!(psh_mid_res.count, 2);
+        assert_eq!(psh_mid_res.0, 2);
 
         // URG, CWR, mismatched ACK, reserved header bits, and non-zero urgent_ptr
         // on a trailing segment must all refuse coalescing.
@@ -25766,7 +25766,7 @@ mod tests {
             dst_ip,
             44321,
             443,
-            10_000 + mss as u32,
+            10_000 + run_mss as u32,
             99_000,
             TCP_FLAG_ACK | crate::tcp::TCP_FLAG_URG,
             32_768,
@@ -25779,7 +25779,7 @@ mod tests {
             dst_ip,
             44321,
             443,
-            10_000 + mss as u32,
+            10_000 + run_mss as u32,
             99_000,
             TCP_FLAG_ACK | crate::tcp::TCP_FLAG_CWR,
             32_768,
@@ -25792,7 +25792,7 @@ mod tests {
             dst_ip,
             44321,
             443,
-            10_000 + mss as u32,
+            10_000 + run_mss as u32,
             99_000,
             0,
             32_768,
@@ -25805,7 +25805,7 @@ mod tests {
             dst_ip,
             44321,
             443,
-            10_000 + mss as u32,
+            10_000 + run_mss as u32,
             99_000,
             TCP_FLAG_ACK,
             32_768,
@@ -25819,7 +25819,7 @@ mod tests {
             dst_ip,
             44321,
             443,
-            10_000 + mss as u32,
+            10_000 + run_mss as u32,
             99_000,
             TCP_FLAG_ACK,
             32_768,
