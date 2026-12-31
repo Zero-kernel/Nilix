@@ -714,3 +714,18 @@ pub fn read_durable_audit_sink_at(
 ) -> Result<usize, AuditSinkReadError> {
     audit::durable_sink::read_global_durable_sink(abs_offset, dst)
 }
+
+/// Test-only helper enabling the default rotating global durable audit sink
+/// so hosted VFS `sysfs` tests can exercise `/sys/kernel/audit_sink_log`.
+#[cfg(feature = "host_harness")]
+pub fn enable_durable_audit_sink_for_test() {
+    audit::durable_sink::enable_default_durable_sink();
+}
+
+/// Test-only helper writing one authenticated 256-byte `AGAP` frame into the
+/// global durable audit sink for rotation/overflow tests in hosted `vfs`.
+#[cfg(feature = "host_harness")]
+pub fn record_durable_audit_gap_for_test(first_missing_id: u64, last_missing_id: u64) -> bool {
+    audit::durable_sink::record_gap_if_enabled(first_missing_id, last_missing_id, [0xA5; 32])
+        == audit::durable_sink::DurableExportOutcome::Exported
+}

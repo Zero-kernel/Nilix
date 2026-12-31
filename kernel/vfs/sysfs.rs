@@ -4834,4 +4834,160 @@ mod tests {
         }
         assert!(saw_gov);
     }
+
+    #[test]
+    #[cfg(feature = "host_harness")]
+    fn sysfs_audit_sink_log_open_handle_anchors_base_offset_and_overflows_on_rotation() {
+        use kernel_core::process::{
+            self, Process, ProcessNameSnapshot, CAP_AUDIT_CONTROL, CAP_AUDIT_READ,
+        };
+        use kernel_core::user_namespace::ROOT_USER_NAMESPACE;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Install an authorized root process in the initial user namespace
+        // holding both `CAP_AUDIT_READ` and `CAP_AUDIT_CONTROL`.
+        let [pid] = process::reserve_test_pids::<1>();
+        let pcb = Process::try_new_pcb(
+            pid,
+            1,
+            ProcessNameSnapshot::from_parts("sysfs-audit-log", ""),
+            120,
+        )
+        .expect("create authorized pcb");
+        {
+            let mut p = pcb.lock();
+            p.user_ns = ROOT_USER_NAMESPACE.clone();
+            p.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.cap_effective = (1u64 << CAP_AUDIT_READ) | (1u64 << CAP_AUDIT_CONTROL);
+                c.cap_permitted = c.cap_effective;
+            });
+        }
+        process::insert_process_for_test(pid, pcb.clone());
+        let prev_pid = process::current_pid();
+        struct RestorePid(usize, Option<usize>, kernel_core::process::ProcessArc);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                process::remove_process_for_test(self.0, &self.2);
+            }
+        }
+        let _restore = RestorePid(pid, prev_pid, pcb);
+        process::set_current_pid(Some(pid));
+
+        // Enable the rotating durable audit sink (64 KiB segments, 4 retained =
+        // 256 KiB = 1024 x 256-byte frames) and write enough frames to advance
+        // `base_offset` strictly past 0 BEFORE opening `/sys/kernel/audit_sink_log`.
+        kernel_core::enable_durable_audit_sink_for_test();
+        let initial_base = kernel_core::durable_audit_sink_base_offset()
+            .expect("enabled durable sink must expose base_offset");
+        let mut next_id = 1_000_000u64;
+        while kernel_core::durable_audit_sink_base_offset().unwrap_or(0) <= initial_base {
+            assert!(kernel_core::record_durable_audit_gap_for_test(
+                next_id, next_id
+            ));
+            next_id += 1;
+        }
+        let expected_start_base =
+            kernel_core::durable_audit_sink_base_offset().expect("non-zero base_offset");
+        assert!(
+            expected_start_base > initial_base,
+            "sink must have rotated at least once before open"
+        );
+
+        // Open `/sys/kernel/audit_sink_log` via `SysFsInode::open` -> must yield
+        // a `SysFsAuditLogOpenInode` anchored at `expected_start_base`.
+        let fs = SysFs::try_new().expect("create sysfs");
+        let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+        let root = fs.root_inode();
+        let kernel_dir = fs.lookup(&root, "kernel").expect("kernel dir");
+        let audit_sink_log = fs
+            .lookup(&kernel_dir, "audit_sink_log")
+            .expect("audit_sink_log");
+
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepare audit_sink_log fh")
+            .bind_filesystem(fs_dyn.clone());
+        let fd = audit_sink_log
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepared)
+            .expect("open /sys/kernel/audit_sink_log");
+        let fh = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("FileHandle");
+        let open_inode = fh
+            .inode
+            .as_any()
+            .downcast_ref::<SysFsAuditLogOpenInode>()
+            .expect("open must wrap SysFsAuditLogOpenInode");
+        assert_eq!(open_inode.start_base_offset, expected_start_base);
+
+        // Relative `read_at(0, ...)` must read the frame at `start_base_offset`
+        // (matching direct absolute `read_durable_audit_sink_at(start_base_offset, ...)`).
+        let mut rel_frame = [0u8; 256];
+        let mut abs_frame = [0u8; 256];
+        assert_eq!(fh.inode.read_at(0, &mut rel_frame), Ok(256));
+        assert_eq!(
+            kernel_core::read_durable_audit_sink_at(expected_start_base, &mut abs_frame),
+            Ok(256)
+        );
+        assert_eq!(&rel_frame[0..4], b"AGAP");
+        assert_eq!(
+            rel_frame, abs_frame,
+            "relative read_at(0) must read from anchored start_base_offset"
+        );
+
+        // Relative `read_at(256, ...)` reads the next sequential frame cleanly.
+        let mut second_frame = [0u8; 256];
+        assert_eq!(fh.inode.read_at(256, &mut second_frame), Ok(256));
+        assert_eq!(&second_frame[0..4], b"AGAP");
+        let id0 = u64::from_le_bytes(rel_frame[8..16].try_into().unwrap());
+        let id1 = u64::from_le_bytes(second_frame[8..16].try_into().unwrap());
+        assert_eq!(id1, id0 + 1);
+
+        // Rotate the durable sink strictly past `expected_start_base`.
+        while kernel_core::durable_audit_sink_base_offset().unwrap_or(0) <= expected_start_base {
+            assert!(kernel_core::record_durable_audit_gap_for_test(
+                next_id, next_id
+            ));
+            next_id += 1;
+        }
+        let rotated_base = kernel_core::durable_audit_sink_base_offset().expect("rotated base");
+        assert!(rotated_base > expected_start_base);
+
+        // Any subsequent read on the stale open handle MUST fail with `FsError::Overflow`.
+        assert_eq!(
+            fh.inode.read_at(0, &mut rel_frame),
+            Err(FsError::Overflow),
+            "reading from an open handle whose start_base_offset was evicted must return Overflow"
+        );
+        assert_eq!(
+            fh.inode.read_at(256, &mut rel_frame),
+            Err(FsError::Overflow)
+        );
+
+        // A freshly opened handle anchors at `rotated_base` and reads cleanly again.
+        let fresh_prepared = PreparedFileHandle::try_new()
+            .expect("prepare fresh fh")
+            .bind_filesystem(fs_dyn);
+        let fresh_fd = audit_sink_log
+            .open(OpenFlags(OpenFlags::O_RDONLY), fresh_prepared)
+            .expect("reopen /sys/kernel/audit_sink_log");
+        let fresh_fh = fresh_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("fresh FileHandle");
+        let fresh_open = fresh_fh
+            .inode
+            .as_any()
+            .downcast_ref::<SysFsAuditLogOpenInode>()
+            .expect("fresh SysFsAuditLogOpenInode");
+        assert_eq!(fresh_open.start_base_offset, rotated_base);
+        assert_eq!(fresh_fh.inode.read_at(0, &mut rel_frame), Ok(256));
+        assert_eq!(&rel_frame[0..4], b"AGAP");
+    }
 }

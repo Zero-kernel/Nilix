@@ -5830,6 +5830,172 @@ mod tests {
         close_epoll_instance(ep.id);
         crate::process::remove_process_for_test(target_pid, &target_pcb);
     }
+
+    #[test]
+    fn nested_epoll_graph_check_advances_cursor_across_non_epoll_watches_and_detects_cycles() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Build `ep_grandparent -> ep_parent -> ep_leaf` where `ep_parent` holds
+        // >16 (17 before + 4 after = 21) non-epoll watches alongside its nested
+        // epoll watch. All filler watches share one `WaitKey::EventFd` via
+        // distinct FD numbers (like `dup()`), exercising `inner.watches` cursor
+        // advancement across >16 non-epoll watches without permanently expanding
+        // `WAIT_KEY_HUB`'s `SocketObject` map.
+        const FILLER_EFD_ID: u64 = 882_100;
+        let ep_grandparent = create_epoll_instance().expect("ep_grandparent");
+        let ep_parent = create_epoll_instance().expect("ep_parent");
+        let ep_leaf = create_epoll_instance().expect("ep_leaf");
+
+        // Add 17 non-epoll watches (> 16) before adding the nested epoll watch.
+        for i in 0..17i32 {
+            epoll_ctl_add(
+                &ep_parent,
+                100 + i,
+                WaitKey::EventFd(FILLER_EFD_ID),
+                1,
+                EpollTarget::EventFd {
+                    eventfd_id: FILLER_EFD_ID,
+                },
+                EPOLLIN,
+                (100 + i) as u64,
+            )
+            .expect("add non-epoll pre watch");
+        }
+
+        // Add nested epoll watch `ep_parent -> ep_leaf`.
+        epoll_ctl_add(
+            &ep_parent,
+            500,
+            WaitKey::Epoll(ep_leaf.id),
+            1,
+            EpollTarget::Epoll {
+                epoll_id: ep_leaf.id,
+            },
+            EPOLLIN,
+            500,
+        )
+        .expect("link ep_parent -> ep_leaf");
+
+        // Add 4 more non-epoll watches after the nested epoll watch.
+        for i in 0..4i32 {
+            epoll_ctl_add(
+                &ep_parent,
+                200 + i,
+                WaitKey::EventFd(FILLER_EFD_ID),
+                1,
+                EpollTarget::EventFd {
+                    eventfd_id: FILLER_EFD_ID,
+                },
+                EPOLLIN,
+                (200 + i) as u64,
+            )
+            .expect("add non-epoll post watch");
+        }
+
+        // 1. Linking `ep_grandparent -> ep_parent` exercises
+        //    `check_nested_epoll_acyclic_and_depth` scanning `ep_parent` past all
+        //    44 non-epoll watches to discover `ep_leaf` (depth 2 <= EPOLL_MAX_DEPTH).
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_grandparent,
+                600,
+                WaitKey::Epoll(ep_parent.id),
+                1,
+                EpollTarget::Epoll {
+                    epoll_id: ep_parent.id,
+                },
+                EPOLLIN,
+                600,
+            ),
+            Ok(())
+        );
+
+        // 2. Attempting a cycle back through `ep_parent` (`ep_leaf -> ep_grandparent`
+        //    and `ep_leaf -> ep_parent`) MUST be detected and rejected with ELOOP.
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_leaf,
+                601,
+                WaitKey::Epoll(ep_grandparent.id),
+                1,
+                EpollTarget::Epoll {
+                    epoll_id: ep_grandparent.id,
+                },
+                EPOLLIN,
+                601,
+            ),
+            Err(SyscallError::ELOOP),
+            "cycle ep_leaf -> ep_grandparent -> ep_parent -> ep_leaf must return ELOOP"
+        );
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_leaf,
+                602,
+                WaitKey::Epoll(ep_parent.id),
+                1,
+                EpollTarget::Epoll {
+                    epoll_id: ep_parent.id,
+                },
+                EPOLLIN,
+                602,
+            ),
+            Err(SyscallError::ELOOP),
+            "cycle ep_leaf -> ep_parent -> ep_leaf must return ELOOP"
+        );
+
+        // 3. Depth bound check across `ep_parent` (with its 44 non-epoll watches):
+        //    current chain is ep_grandparent -> ep_parent -> ep_leaf (depth 2).
+        //    Extend upward to depth 5 (`EPOLL_MAX_DEPTH`) -> Ok, then depth 6 -> ELOOP!
+        let ep_d3 = create_epoll_instance().expect("ep_d3");
+        let ep_d4 = create_epoll_instance().expect("ep_d4");
+        let ep_d5 = create_epoll_instance().expect("ep_d5");
+        let ep_d6 = create_epoll_instance().expect("ep_d6");
+        for (parent, child, fd) in [
+            (&ep_d3, &ep_grandparent, 701),
+            (&ep_d4, &ep_d3, 702),
+            (&ep_d5, &ep_d4, 703),
+        ] {
+            assert_eq!(
+                epoll_ctl_add(
+                    parent,
+                    fd,
+                    WaitKey::Epoll(child.id),
+                    1,
+                    EpollTarget::Epoll { epoll_id: child.id },
+                    EPOLLIN,
+                    fd as u64,
+                ),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_d6,
+                704,
+                WaitKey::Epoll(ep_d5.id),
+                1,
+                EpollTarget::Epoll { epoll_id: ep_d5.id },
+                EPOLLIN,
+                704,
+            ),
+            Err(SyscallError::ELOOP),
+            "chain exceeding EPOLL_MAX_DEPTH through non-epoll-heavy ep_parent must return ELOOP"
+        );
+
+        for id in [
+            ep_d6.id,
+            ep_d5.id,
+            ep_d4.id,
+            ep_d3.id,
+            ep_grandparent.id,
+            ep_parent.id,
+            ep_leaf.id,
+        ] {
+            close_epoll_instance(id);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "host_harness"))]

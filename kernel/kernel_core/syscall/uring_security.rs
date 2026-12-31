@@ -64256,4 +64256,163 @@ mod uring_wave4_tests {
             Err(SyscallError::EPERM)
         );
     }
+
+    #[test]
+    fn flat_array_and_percpu_array_update_full_freeze_serialization() {
+        extern crate std;
+        use crate::ebpf::BpfMapRuntime;
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        for (map_type, is_percpu, num_cpus, map_id) in [
+            (BPF_MAP_TYPE_ARRAY, false, 1usize, 99_710u32),
+            (BPF_MAP_TYPE_PERCPU_ARRAY, true, 4usize, 99_711u32),
+        ] {
+            let flat = BpfFlatArrayStorage::try_new(is_percpu, 4, 8, num_cpus as u32)
+                .expect("flat storage");
+            let elem_size = flat.elem_size();
+            assert_eq!(elem_size, 8 * num_cpus);
+
+            let map = Arc::try_new(BpfMapState {
+                id: map_id,
+                map_type,
+                key_size: 4,
+                value_size: 8,
+                max_entries: 4,
+                map_flags: 0,
+                name: [0u8; 16],
+                num_cpus: num_cpus as u32,
+                uref: AtomicUsize::new(1),
+                owner_prog_type: AtomicU32::new(0),
+                owner_net_ns_id: 0,
+                frozen: AtomicBool::new(false),
+                entries: spin::Mutex::new(BpfMapEntries::new()),
+                prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                ringbuf: spin::Once::new(),
+                ringbuf_bytes: AtomicU64::new(0),
+                flat_array: Some(flat),
+            })
+            .expect("flat map");
+
+            let k1 = 1u32.to_ne_bytes();
+            let make_val = |gen: u64| {
+                let mut v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, elem_size)
+                    .expect("val vec");
+                for c in 0..num_cpus {
+                    v.as_mut_slice()[c * 8..(c + 1) * 8].copy_from_slice(&gen.to_ne_bytes());
+                }
+                v
+            };
+
+            // 1. Pre-freeze userspace `update_owned` (`update_full`) succeeds and is readable.
+            let k_init = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                .expect("k_init");
+            assert_eq!(map.update_owned(k_init, make_val(1), BPF_ANY, true), Ok(()));
+            let mut snap = alloc::vec![0u8; elem_size];
+            assert!(map.lookup_full_copy(&k1, &mut snap));
+            for c in 0..num_cpus {
+                assert_eq!(
+                    u64::from_ne_bytes(snap[c * 8..(c + 1) * 8].try_into().unwrap()),
+                    1
+                );
+            }
+
+            // 2. Race concurrent userspace `update_owned` (`update_full`) against
+            //    `freeze()` across threads: `freeze()` must serialize cleanly on
+            //    `entries.lock()`, leaving zero torn multi-CPU values after freeze.
+            struct SignalOnDrop(std::sync::Arc<AtomicBool>);
+            impl Drop for SignalOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let started = std::sync::Arc::new(AtomicBool::new(false));
+            let writer_map = Arc::clone(&map);
+            let writer_started = std::sync::Arc::clone(&started);
+            let writer = std::thread::spawn(move || {
+                let _signal_on_exit = SignalOnDrop(std::sync::Arc::clone(&writer_started));
+                let mut gen = 2u64;
+                loop {
+                    let k = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                        .expect("writer key");
+                    let mut v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, elem_size)
+                        .expect("writer val");
+                    for c in 0..num_cpus {
+                        v.as_mut_slice()[c * 8..(c + 1) * 8].copy_from_slice(&gen.to_ne_bytes());
+                    }
+                    let res = writer_map.update_owned(k, v, BPF_ANY, true);
+                    writer_started.store(true, Ordering::Release);
+                    match res {
+                        Ok(()) => {
+                            gen += 1;
+                            std::thread::yield_now();
+                        }
+                        Err(SyscallError::EPERM) => return gen,
+                        Err(other) => panic!("unexpected error during freeze race: {other:?}"),
+                    }
+                }
+            });
+
+            while !started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            assert_eq!(map.freeze(), Ok(()));
+            let stopped_at_gen = writer.join().expect("writer join");
+            assert!(stopped_at_gen >= 2);
+
+            // Snapshot immediately after `freeze()` must be completely coherent
+            // across all CPU slabs (every CPU carries the exact same generation).
+            let mut frozen_snap = alloc::vec![0u8; elem_size];
+            assert!(map.lookup_full_copy(&k1, &mut frozen_snap));
+            let frozen_gen = u64::from_ne_bytes(frozen_snap[0..8].try_into().unwrap());
+            for c in 1..num_cpus {
+                assert_eq!(
+                    u64::from_ne_bytes(frozen_snap[c * 8..(c + 1) * 8].try_into().unwrap()),
+                    frozen_gen,
+                    "freeze() serialization must prevent torn PERCPU_ARRAY writes"
+                );
+            }
+
+            // 3. Post-freeze userspace `update_owned` and direct `update_full(..., true)`
+            //    reject with EPERM without altering frozen contents; double-freeze -> EBUSY.
+            let k_post = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                .expect("k_post");
+            assert_eq!(
+                map.update_owned(k_post, make_val(999_999), BPF_ANY, true),
+                Err(SyscallError::EPERM)
+            );
+            let direct_val = alloc::vec![0xFFu8; elem_size];
+            assert_eq!(
+                map.flat_array
+                    .as_ref()
+                    .unwrap()
+                    .update_full(1, &direct_val, &map.frozen, true),
+                Err(SyscallError::EPERM)
+            );
+            assert_eq!(map.freeze(), Err(SyscallError::EBUSY));
+
+            let mut verify_snap = alloc::vec![0u8; elem_size];
+            assert!(map.lookup_full_copy(&k1, &mut verify_snap));
+            assert_eq!(
+                verify_snap, frozen_snap,
+                "rejected post-freeze updates must leave map contents unchanged"
+            );
+
+            // 4. Kernel-internal update (`check_frozen == false`) still succeeds on frozen map.
+            let k_kern = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                .expect("k_kern");
+            assert_eq!(
+                map.update_owned(k_kern, make_val(777_777), BPF_ANY, false),
+                Ok(())
+            );
+            assert!(map.lookup_full_copy(&k1, &mut verify_snap));
+            for c in 0..num_cpus {
+                assert_eq!(
+                    u64::from_ne_bytes(verify_snap[c * 8..(c + 1) * 8].try_into().unwrap()),
+                    777_777
+                );
+            }
+        }
+    }
 }
