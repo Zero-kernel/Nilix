@@ -22149,12 +22149,24 @@ pub(super) fn try_secretmem_ftruncate_for_process(
     fd: i32,
     length: u64,
 ) -> Option<Result<(), SyscallError>> {
-    let state = {
+    let (state, pid, rlim_fsize) = {
         let proc = process.lock();
         let desc = proc.get_fd(fd)?;
         let sm = desc.as_any().downcast_ref::<SecretMemFile>()?;
-        Arc::clone(&sm.state)
+        (
+            Arc::clone(&sm.state),
+            proc.pid,
+            proc.rlimits[crate::process::RLIMIT_FSIZE].rlim_cur,
+        )
     };
+    if let Err(e) = crate::process::check_rlimit_fsize_newsize_for_limit(
+        rlim_fsize,
+        state.size(),
+        length,
+        Some(pid),
+    ) {
+        return Some(Err(e));
+    }
     Some(state.ftruncate(length))
 }
 

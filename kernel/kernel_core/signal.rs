@@ -133,6 +133,7 @@ impl Signal {
     pub const SIGTTIN: Signal = Signal(21); // Background read from tty
     pub const SIGTTOU: Signal = Signal(22); // Background write to tty
     pub const SIGURG: Signal = Signal(23); // Urgent condition on socket (POSIX/Linux default: Ignore)
+    pub const SIGXFSZ: Signal = Signal(25); // File size limit exceeded (RLIMIT_FSIZE)
     pub const SIGVTALRM: Signal = Signal(26); // Virtual alarm clock (ITIMER_VIRTUAL)
     pub const SIGPROF: Signal = Signal(27); // Profiling timer expired (ITIMER_PROF)
     pub const SIGWINCH: Signal = Signal(28); // Terminal window size change
@@ -5179,6 +5180,7 @@ pub fn signal_name(signal: Signal) -> &'static str {
         21 => "SIGTTIN",
         22 => "SIGTTOU",
         23 => "SIGURG",
+        25 => "SIGXFSZ",
         26 => "SIGVTALRM",
         27 => "SIGPROF",
         28 => "SIGWINCH",

@@ -15507,6 +15507,7 @@ impl Vfs {
         if !lsm::is_permissive_noop()
             || kernel_core::fs_notify::has_active_watches()
             || kernel_core::syscall::has_active_landlock_fs_domains()
+            || kernel_core::process::current_rlimit_fsize() != kernel_core::process::RLIM_INFINITY
         {
             return Ok(None);
         }
@@ -31746,6 +31747,9 @@ impl Vfs {
         }
         if !context.permits_on_mount(&resolved.mount, &stat, false, true, false) {
             return Err(FsError::PermDenied);
+        }
+        if kernel_core::process::check_rlimit_fsize_newsize(stat.size, len).is_err() {
+            return Err(FsError::FileTooBig);
         }
         let _inode_write_guard = crate::traits::InodeWriteGuard::try_acquire(&resolved.inode)?;
         lsm::hook_file_truncate(&context.subject, stat.ino, len)

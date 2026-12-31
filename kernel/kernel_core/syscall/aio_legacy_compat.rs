@@ -1617,91 +1617,32 @@ pub(super) fn sys_kexec_file_load(
     Ok(0)
 }
 
-fn dispatch_quotactl(fs_key: u64, cmd: u32, id: u32, addr: *mut u8) -> SyscallResult {
+fn dispatch_quotactl(cmd: u32, _id: u32, _addr: *mut u8) -> SyscallResult {
     use crate::quota::{
-        self, IfDqblk, IfDqinfo, Q_GETFMT, Q_GETINFO, Q_GETNEXTQUOTA, Q_GETQUOTA, Q_QUOTAOFF,
-        Q_QUOTAON, Q_SETINFO, Q_SETQUOTA, Q_SYNC,
+        self, Q_GETFMT, Q_GETINFO, Q_GETNEXTQUOTA, Q_GETQUOTA, Q_QUOTAOFF, Q_QUOTAON, Q_SETINFO,
+        Q_SETQUOTA, Q_SYNC,
     };
 
     let subcmd = cmd >> 8;
     let qtype = cmd & 0xff;
     quota::validate_qtype(qtype)?;
 
-    if matches!(subcmd, Q_QUOTAON | Q_QUOTAOFF | Q_SETINFO | Q_SETQUOTA)
-        && !current_has_root_cap(CAP_SYS_ADMIN)?
-    {
-        return Err(SyscallError::EPERM);
-    }
-
     match subcmd {
-        // Quota records are updated synchronously in memory (quota.rs).
-        // There is no dirty quota backing to write. The shutdown callback
-        // tears down live FUSE mounts and is reserved for system shutdown.
+        // No mounted filesystem has active disk quotas, so syncing quotas is a
+        // no-op (matching Linux `quota_sync_all` when no superblock has quotas).
+        // Never invoke the VFS shutdown hook here.
         Q_SYNC => Ok(0),
-        Q_QUOTAON => {
-            if !addr.is_null() {
-                let _ = with_user_path_str(addr as *const u8, |_| Ok(()))?;
+        // Privileged mutating subcommands check CAP_SYS_ADMIN first and then
+        // fail closed with EOPNOTSUPP because no filesystem enforces or accounts
+        // disk quotas yet. Both `quotactl(2)` and `quotactl_fd(2)` share this
+        // single fail-closed path so they always report consistent state.
+        Q_QUOTAON | Q_QUOTAOFF | Q_SETINFO | Q_SETQUOTA => {
+            if !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
             }
-            quota::quota_on(fs_key, qtype, id)?;
-            Ok(0)
+            Err(SyscallError::EOPNOTSUPP)
         }
-        Q_QUOTAOFF => {
-            quota::quota_off(fs_key, qtype)?;
-            Ok(0)
-        }
-        Q_GETFMT => {
-            if addr.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            let fmt = quota::quota_getfmt(fs_key, qtype)?;
-            copy_to_user(addr, &fmt.to_ne_bytes())?;
-            Ok(0)
-        }
-        Q_GETINFO => {
-            if addr.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            let info = quota::quota_getinfo(fs_key, qtype)?;
-            copy_to_user(addr, &info.to_bytes())?;
-            Ok(0)
-        }
-        Q_SETINFO => {
-            if addr.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            let mut raw = [0u8; 24];
-            copy_from_user(&mut raw, addr as *const u8)?;
-            quota::quota_setinfo(fs_key, qtype, IfDqinfo::from_bytes(&raw))?;
-            Ok(0)
-        }
-        Q_GETQUOTA => {
-            if addr.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            let blk = quota::quota_get(fs_key, qtype, id)?;
-            copy_to_user(addr, &blk.to_bytes())?;
-            Ok(0)
-        }
-        Q_SETQUOTA => {
-            if addr.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            let mut raw = [0u8; 72];
-            copy_from_user(&mut raw, addr as *const u8)?;
-            quota::quota_set(fs_key, qtype, id, IfDqblk::from_bytes(&raw))?;
-            Ok(0)
-        }
-        Q_GETNEXTQUOTA => {
-            if addr.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            let (next_id, blk) = quota::quota_get_next(fs_key, qtype, id)?;
-            let mut out = [0u8; 76];
-            out[0..72].copy_from_slice(&blk.to_bytes());
-            out[72..76].copy_from_slice(&next_id.to_ne_bytes());
-            copy_to_user(addr, &out)?;
-            Ok(0)
-        }
+        Q_GETFMT | Q_GETINFO | Q_GETQUOTA | Q_GETNEXTQUOTA => Err(SyscallError::EOPNOTSUPP),
         _ => Err(SyscallError::EINVAL),
     }
 }
@@ -1724,23 +1665,215 @@ fn quota_sync_never_uses_the_shutdown_hook() {
             sys_quotactl(cmd, core::ptr::null(), 0, core::ptr::null_mut()),
             Ok(0)
         );
-        assert_eq!(dispatch_quotactl(7, cmd, 0, core::ptr::null_mut()), Ok(0));
+        assert_eq!(dispatch_quotactl(cmd, 0, core::ptr::null_mut()), Ok(0));
     }
     assert!(!CALLED.load(Ordering::Acquire));
     assert_eq!(
-        dispatch_quotactl(7, (Q_SYNC << 8) | 255, 0, core::ptr::null_mut()),
+        dispatch_quotactl((Q_SYNC << 8) | 255, 0, core::ptr::null_mut()),
         Err(SyscallError::EINVAL)
     );
 }
 
+#[cfg(test)]
+#[test]
+fn audit_444_quotactl_and_quotactl_fd_fail_closed_consistently() {
+    use crate::process::{FileDescriptor, FileOps, Process, ProcessNameSnapshot};
+    use crate::quota::{
+        Q_GETFMT, Q_GETINFO, Q_GETNEXTQUOTA, Q_GETQUOTA, Q_QUOTAOFF, Q_QUOTAON, Q_SETINFO,
+        Q_SETQUOTA, Q_SYNC, USRQUOTA,
+    };
+
+    let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+
+    struct DummyQuotaFd;
+    impl FileOps for DummyQuotaFd {
+        fn clone_box(&self) -> Result<FileDescriptor, ()> {
+            FileDescriptor::try_new(Self, mm::HeapClass::Vfs).map_err(|_| ())
+        }
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+            self
+        }
+        fn type_name(&self) -> &'static str {
+            "DummyQuotaFd"
+        }
+        fn try_stat_fast(&self) -> Option<Result<crate::VfsStat, SyscallError>> {
+            Some(Ok(crate::VfsStat {
+                dev: 42,
+                ino: 1,
+                nlink: 1,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                pad0: 0,
+                rdev: 0,
+                size: 0,
+                blksize: 4096,
+                blocks: 0,
+                atime_sec: 0,
+                atime_nsec: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                ctime_sec: 0,
+                ctime_nsec: 0,
+                unused0: 0,
+                unused1: 0,
+                unused2: 0,
+            }))
+        }
+    }
+
+    let [pid] = crate::process::reserve_test_pids::<1>();
+    let proc_arc = Process::try_new_pcb(
+        pid,
+        1,
+        ProcessNameSnapshot::from_parts("quota-test", ""),
+        120,
+    )
+    .unwrap();
+    let fd = proc_arc
+        .lock()
+        .allocate_fd(FileDescriptor::try_new(DummyQuotaFd, mm::HeapClass::Vfs).unwrap())
+        .unwrap();
+    let prev_pid = crate::process::current_pid();
+    crate::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+    struct RestorePid {
+        prev: Option<crate::process::ProcessId>,
+        pid: crate::process::ProcessId,
+        proc_arc: crate::process::ProcessArc,
+    }
+    impl Drop for RestorePid {
+        fn drop(&mut self) {
+            crate::process::set_current_pid(self.prev);
+            crate::process::remove_process_for_test(self.pid, &self.proc_arc);
+        }
+    }
+    crate::process::set_current_pid(Some(pid));
+    let _restore = RestorePid {
+        prev: prev_pid,
+        pid,
+        proc_arc: Arc::clone(&proc_arc),
+    };
+
+    // Grant root + CAP_SYS_ADMIN explicitly for the privileged quotactl checks.
+    {
+        let creds = proc_arc.lock().shared_credentials();
+        creds
+            .mutate(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.fsuid = 0;
+                c.cap_effective = 1u64 << CAP_SYS_ADMIN;
+                c.cap_permitted = 1u64 << CAP_SYS_ADMIN;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("grant CAP_SYS_ADMIN for privileged quotactl check");
+    }
+
+    // Root with CAP_SYS_ADMIN: Q_QUOTAON, Q_SETQUOTA, and all other quota ops
+    // must fail closed with EOPNOTSUPP identically via both quotactl and quotactl_fd.
+    // Pass `special = null` in hosted unit tests (no active user CR3); non-null
+    // invalid user pointers are checked separately below.
+    for subcmd in [
+        Q_QUOTAON,
+        Q_QUOTAOFF,
+        Q_SETINFO,
+        Q_SETQUOTA,
+        Q_GETFMT,
+        Q_GETINFO,
+        Q_GETQUOTA,
+        Q_GETNEXTQUOTA,
+    ] {
+        let cmd = (subcmd << 8) | USRQUOTA;
+        assert_eq!(
+            sys_quotactl(cmd, core::ptr::null(), 1000, core::ptr::null_mut()),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        assert_eq!(
+            sys_quotactl_fd(fd as u32, cmd, 1000, core::ptr::null_mut()),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+    }
+    // Non-null bad user pointer in `special` still fails with EFAULT.
+    assert_eq!(
+        sys_quotactl(
+            (Q_QUOTAON << 8) | USRQUOTA,
+            0x100usize as *const u8,
+            1000,
+            core::ptr::null_mut()
+        ),
+        Err(SyscallError::EFAULT)
+    );
+    // Q_SYNC remains a no-op Ok(0) on both paths.
+    assert_eq!(
+        sys_quotactl(
+            (Q_SYNC << 8) | USRQUOTA,
+            core::ptr::null(),
+            0,
+            core::ptr::null_mut()
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        sys_quotactl_fd(
+            fd as u32,
+            (Q_SYNC << 8) | USRQUOTA,
+            0,
+            core::ptr::null_mut()
+        ),
+        Ok(0)
+    );
+    // Invalid fd and unknown subcmd still fail with EBADF / EINVAL.
+    assert_eq!(
+        sys_quotactl_fd(999, (Q_QUOTAON << 8) | USRQUOTA, 0, core::ptr::null_mut()),
+        Err(SyscallError::EBADF)
+    );
+    assert_eq!(
+        sys_quotactl_fd(
+            fd as u32,
+            (0x8000 << 8) | USRQUOTA,
+            0,
+            core::ptr::null_mut()
+        ),
+        Err(SyscallError::EINVAL)
+    );
+
+    // Unprivileged caller without CAP_SYS_ADMIN gets EPERM on mutating subcommands.
+    {
+        let creds = proc_arc.lock().shared_credentials();
+        creds
+            .mutate(|c| {
+                c.uid = 1000;
+                c.euid = 1000;
+                c.fsuid = 1000;
+                c.cap_effective = 0;
+                c.cap_permitted = 0;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("drop caps for unprivileged quotactl check");
+    }
+    for subcmd in [Q_QUOTAON, Q_QUOTAOFF, Q_SETINFO, Q_SETQUOTA] {
+        let cmd = (subcmd << 8) | USRQUOTA;
+        assert_eq!(
+            sys_quotactl(cmd, core::ptr::null(), 1000, core::ptr::null_mut()),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(
+            sys_quotactl_fd(fd as u32, cmd, 1000, core::ptr::null_mut()),
+            Err(SyscallError::EPERM)
+        );
+    }
+}
+
 /// quotactl(179) - manipulate disk quotas.
 pub(super) fn sys_quotactl(cmd: u32, special: *const u8, id: u32, addr: *mut u8) -> SyscallResult {
-    let fs_key = if special.is_null() {
-        0u64
-    } else {
-        with_user_path_str(special, |p| Ok(crate::quota::fs_key_from_path(p)))?
-    };
-    dispatch_quotactl(fs_key, cmd, id, addr)
+    if !special.is_null() {
+        with_user_path_str(special, |_| Ok(()))?;
+    }
+    dispatch_quotactl(cmd, id, addr)
 }
 
 /// quotactl_fd(443) - manipulate disk quotas via filesystem file descriptor.
@@ -1754,25 +1887,24 @@ pub(super) fn sys_quotactl_fd(fd: u32, cmd: u32, id: u32, addr: *mut u8) -> Sysc
     // `FileOps::stat()` strictly outside both `PROCESS_TABLE.read()` and `Process.lock()`.
     // Calling `desc.stat()` on a `/proc/<pid>/*` FD while holding `PROCESS_TABLE.read()`
     // deadlocks if procfs or a concurrent writer acquires `PROCESS_TABLE` (P0 Trinity fix).
-    enum QuotaFdStat {
-        Fast(u64),
+    enum QuotaFdCheck {
+        Fast,
         Slow(crate::process::FileDescriptor),
     }
-    let step = crate::process::with_process_ref(pid, |p| -> Result<QuotaFdStat, SyscallError> {
+    let step = crate::process::with_process_ref(pid, |p| -> Result<QuotaFdCheck, SyscallError> {
         let proc = p.lock();
         let desc = proc.get_fd(fd_i32).ok_or(SyscallError::EBADF)?;
-        if let Some(res) = desc.try_stat_fast() {
-            return Ok(QuotaFdStat::Fast(res.map(|st| st.dev).unwrap_or(fd as u64)));
+        if desc.try_stat_fast().is_some() {
+            return Ok(QuotaFdCheck::Fast);
         }
         let cloned = desc.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
-        Ok(QuotaFdStat::Slow(cloned))
+        Ok(QuotaFdCheck::Slow(cloned))
     })
     .ok_or(SyscallError::ESRCH)??;
-    let fs_key = match step {
-        QuotaFdStat::Fast(dev) => dev,
-        QuotaFdStat::Slow(desc) => desc.stat().map(|st| st.dev).unwrap_or(fd as u64),
-    };
-    dispatch_quotactl(fs_key, cmd, id, addr)
+    if let QuotaFdCheck::Slow(desc) = step {
+        let _ = desc.stat();
+    }
+    dispatch_quotactl(cmd, id, addr)
 }
 
 /// uretprobe(335) / uprobe(336) - internal kernel uprobe trampoline syscalls (not user-callable).

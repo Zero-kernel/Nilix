@@ -669,6 +669,7 @@ pub(crate) fn fs_error_to_syscall(err: FsError) -> SyscallError {
         FsError::OpNotSupp => SyscallError::EOPNOTSUPP,
         FsError::Range => SyscallError::ERANGE,
         FsError::Overflow => SyscallError::EOVERFLOW,
+        FsError::FileTooBig => SyscallError::EFBIG,
         FsError::CrossDev => SyscallError::EXDEV,
         FsError::SymlinkLoop => SyscallError::ELOOP,
         FsError::NotSupported => SyscallError::ENOSYS,
@@ -2985,7 +2986,7 @@ fn vfs_truncate_with_context(
     fd: i32,
     length: u64,
 ) -> Result<(), SyscallError> {
-    let file = context
+    let (file, pid, rlim_fsize) = context
         .with_process(|process| {
             let proc = process.lock();
             let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
@@ -3002,12 +3003,24 @@ fn vfs_truncate_with_context(
             if file.pinned_mount().is_some_and(|m| m.is_readonly()) {
                 return Err(SyscallError::EROFS);
             }
-            Ok(file.clone())
+            Ok((
+                file.clone(),
+                proc.pid,
+                proc.rlimits[kernel_core::process::RLIMIT_FSIZE].rlim_cur,
+            ))
         })
         .ok_or(SyscallError::ESRCH)??;
     let stat = file.inode.stat().map_err(fs_error_to_syscall)?;
     if file.inode.is_write_denied() || kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
         return Err(SyscallError::EBUSY);
+    }
+    if stat.mode.is_file() {
+        kernel_core::process::check_rlimit_fsize_newsize_for_limit(
+            rlim_fsize,
+            stat.size,
+            length,
+            Some(pid),
+        )?;
     }
     lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
     file.inode
@@ -3857,7 +3870,7 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
     // `cond_resched()` and inspects process signal/cgroup state, which must
     // never execute under a held descriptor-table spinlock.
     let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
-    let file = context
+    let (file, pid, rlim_fsize) = context
         .with_process(|process| {
             let proc = process.lock();
             let handle = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
@@ -3874,7 +3887,11 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
             if file.pinned_mount().is_some_and(|m| m.is_readonly()) {
                 return Err(SyscallError::EROFS);
             }
-            Ok(file.clone())
+            Ok((
+                file.clone(),
+                proc.pid,
+                proc.rlimits[kernel_core::process::RLIMIT_FSIZE].rlim_cur,
+            ))
         })
         .ok_or(SyscallError::ESRCH)??;
 
@@ -3894,6 +3911,14 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
     } else {
         stat.size.max(end)
     };
+    if !keep_size {
+        kernel_core::process::check_rlimit_fsize_newsize_for_limit(
+            rlim_fsize,
+            stat.size,
+            target_size,
+            Some(pid),
+        )?;
+    }
     lsm::hook_file_truncate(&context.subject, stat.ino, target_size)
         .map_err(|_| SyscallError::EPERM)?;
 
@@ -4447,5 +4472,149 @@ mod manager_tests {
         root_no_caps.fsuid = Some(0);
         root_no_caps.cap_effective = 1u64 << 1; // CAP_DAC_OVERRIDE
         assert!(root_no_caps.permits(&file_stat, true, true, false));
+    }
+
+    #[test]
+    fn audit_444_vfs_rlimit_fsize_truncate_fallocate_and_direct_writes() {
+        use crate::traits::PreparedFileHandle;
+        use kernel_core::process::{Process, ProcessNameSnapshot, RLIMIT_FSIZE, RLIM_INFINITY};
+        use kernel_core::signal::Signal;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = kernel_core::process::reserve_test_pids::<1>();
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            0,
+            ProcessNameSnapshot::from_parts("vfs-fsize", ""),
+            120,
+        )
+        .unwrap();
+        let prev_pid = kernel_core::process::current_pid();
+        kernel_core::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        struct Restore {
+            prev: Option<kernel_core::process::ProcessId>,
+            pid: kernel_core::process::ProcessId,
+            proc_arc: kernel_core::process::ProcessArc,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(self.prev);
+                kernel_core::process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        kernel_core::process::set_current_pid(Some(pid));
+        let _restore = Restore {
+            prev: prev_pid,
+            pid,
+            proc_arc: Arc::clone(&proc_arc),
+        };
+
+        let vfs = Vfs::new();
+        let ramfs = crate::ramfs::RamFs::try_new().unwrap();
+        let root = ramfs.root_inode();
+        vfs.mount_in_namespace(
+            &kernel_core::mount_namespace::ROOT_MNT_NAMESPACE,
+            "/",
+            ramfs.clone(),
+        )
+        .unwrap();
+        let trusted_fs = vfs
+            .trusted_context(&kernel_core::mount_namespace::ROOT_MNT_NAMESPACE)
+            .unwrap()
+            .fs;
+        let _ = proc_arc.lock().fs.replace(trusted_fs);
+        let inode: Arc<dyn crate::traits::Inode> = ramfs
+            .create(
+                &root,
+                "f",
+                FileMode::regular(0o644),
+                &crate::topology::write().setup(65534, 65534),
+            )
+            .unwrap();
+        let fd_obj = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(ramfs as Arc<dyn crate::traits::FileSystem>)
+            .finalize(Arc::clone(&inode), OpenFlags::new(OpenFlags::O_RDWR), true);
+        let direct = fd_obj.direct_rw_arm().unwrap();
+        assert!(direct.is_regular_file());
+        let fd = proc_arc.lock().allocate_fd(fd_obj).unwrap();
+
+        proc_arc.lock().blocked |= Signal::SIGXFSZ.bit();
+        let clear_sig = || {
+            proc_arc.lock().pending_signals.clear(Signal::SIGXFSZ);
+        };
+        let has_sig = || proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ);
+
+        // Set RLIMIT_FSIZE = 4096.
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+
+        // 1. Direct write straddling limit returns 4096; next write raises SIGXFSZ + EFBIG.
+        clear_sig();
+        let buf_8k = [0x5Au8; 8192];
+        assert_eq!(direct.write_flags(&buf_8k, 0), Ok(4096));
+        assert_eq!(inode.stat().unwrap().size, 4096);
+        assert!(!has_sig());
+        assert_eq!(
+            direct.write_flags(&buf_8k[..16], 0),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(has_sig());
+
+        // 2. O_APPEND / RWF_APPEND write at EOF == 4096 raises SIGXFSZ + EFBIG.
+        clear_sig();
+        assert_eq!(
+            direct.pwrite_flags(0, &buf_8k[..16], 0x10 /* RWF_APPEND */),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(has_sig());
+
+        // 3. ftruncate growing past 4096 fails with EFBIG + SIGXFSZ; shrinking succeeds.
+        clear_sig();
+        assert_eq!(vfs_truncate_callback(fd, 8192), Err(SyscallError::EFBIG));
+        assert!(has_sig());
+        assert_eq!(inode.stat().unwrap().size, 4096);
+
+        clear_sig();
+        assert_eq!(vfs_truncate_callback(fd, 2048), Ok(()));
+        assert!(!has_sig());
+        assert_eq!(inode.stat().unwrap().size, 2048);
+
+        // 4. fallocate mode 0 growing past 4096 fails with EFBIG + SIGXFSZ;
+        //    FALLOC_FL_KEEP_SIZE (0x01) does not grow i_size and succeeds.
+        clear_sig();
+        assert_eq!(
+            vfs_fallocate_callback(fd, 0, 0, 8192),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(has_sig());
+        assert_eq!(inode.stat().unwrap().size, 2048);
+
+        clear_sig();
+        assert_eq!(vfs_fallocate_callback(fd, 0x01, 0, 8192), Ok(()));
+        assert!(!has_sig());
+        assert_eq!(inode.stat().unwrap().size, 2048);
+
+        // 5. Lowering limit below current size still allows shrinking via ftruncate,
+        //    while path-based `truncate("/f", ...)` growing past limit returns FileTooBig + SIGXFSZ.
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 1024;
+        clear_sig();
+        assert_eq!(vfs_truncate_callback(fd, 1500), Ok(()));
+        assert!(!has_sig());
+        assert_eq!(inode.stat().unwrap().size, 1500);
+
+        clear_sig();
+        assert_eq!(vfs.truncate_path("/f", 4096), Err(FsError::FileTooBig));
+        assert!(has_sig());
+        assert_eq!(inode.stat().unwrap().size, 1500);
+
+        clear_sig();
+        assert_eq!(vfs.truncate_path("/f", 512), Ok(()));
+        assert!(!has_sig());
+        assert_eq!(inode.stat().unwrap().size, 512);
+
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = RLIM_INFINITY;
+        let _ = proc_arc.lock().remove_fd(fd);
     }
 }

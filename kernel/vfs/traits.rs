@@ -4910,6 +4910,28 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         self.inode.is_console_device()
     }
 
+    #[inline]
+    fn is_regular_file(&self) -> bool {
+        self.seekable && !self.is_dir && !self.is_special && !self.inode.is_console_device()
+    }
+
+    fn current_write_offset(&self, rwf_flags: u32) -> Option<u64> {
+        const RWF_APPEND: u32 = 0x0000_0010;
+        const RWF_NOAPPEND: u32 = 0x0000_0020;
+        if !self.is_regular_file() {
+            return None;
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
+            && (rwf_flags & RWF_NOAPPEND == 0);
+        if append {
+            self.inode.stat().ok().map(|st| st.size)
+        } else {
+            Some(*self.offset.lock())
+        }
+    }
+
     fn direct_io_align(&self) -> Option<usize> {
         let status = self.offset.status().load(Ordering::Relaxed);
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
@@ -5500,6 +5522,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
         }
+        let rlim_fsize = if self.is_regular_file() && !buf.is_empty() {
+            kernel_core::process::current_rlimit_fsize()
+        } else {
+            kernel_core::process::RLIM_INFINITY
+        };
         let io_lease = cgroup_io_begin(
             &self.inode,
             buf.len(),
@@ -5519,6 +5546,18 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             None
         };
         if append && self.seekable {
+            let buf = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+                let eof = self.inode.stat().map_err(SyscallError::from)?.size;
+                if eof >= rlim_fsize {
+                    drop(_pos_guard);
+                    drop(io_lease);
+                    kernel_core::process::deliver_sigxfsz_current();
+                    return Err(SyscallError::EFBIG);
+                }
+                &buf[..(rlim_fsize - eof).min(buf.len() as u64) as usize]
+            } else {
+                buf
+            };
             let (written, final_offset) = if direct_align.is_some() {
                 self.inode.append_write_direct(buf, false)
             } else if sync {
@@ -5545,6 +5584,17 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             return Ok(written);
         }
         let write_pos = *self.offset.lock();
+        let buf = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            if write_pos >= rlim_fsize {
+                drop(_pos_guard);
+                drop(io_lease);
+                kernel_core::process::deliver_sigxfsz_current();
+                return Err(SyscallError::EFBIG);
+            }
+            &buf[..(rlim_fsize - write_pos).min(buf.len() as u64) as usize]
+        } else {
+            buf
+        };
         let written = if let Some(align) = direct_align {
             if !buf.is_empty() && !write_pos.is_multiple_of(align as u64) {
                 return Err(SyscallError::EINVAL);
@@ -5717,6 +5767,27 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
         }
+        let data = if self.is_regular_file() && !data.is_empty() {
+            let rlim_fsize = kernel_core::process::current_rlimit_fsize();
+            if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+                let eff_off = if append {
+                    self.inode.stat().map_err(SyscallError::from)?.size
+                } else {
+                    offset
+                };
+                let allowed = kernel_core::process::check_rlimit_fsize_write_for_limit(
+                    rlim_fsize,
+                    eff_off,
+                    data.len(),
+                    kernel_core::process::current_pid(),
+                )?;
+                &data[..allowed]
+            } else {
+                data
+            }
+        } else {
+            data
+        };
         let io_lease = cgroup_io_begin(
             &self.inode,
             data.len(),

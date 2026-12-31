@@ -870,6 +870,12 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
                     }
                     if total_read < count {
                         crate::scheduler_hook::cond_resched();
+                        if current_pid()
+                            .and_then(crate::signal::pending_fatal_signal)
+                            .is_some()
+                        {
+                            return Ok(total_read);
+                        }
                     }
                 }
                 Err(e) => {
@@ -973,6 +979,95 @@ pub(super) fn sys_pwrite64_with_flags(
     )
 }
 
+/// Compute the effective byte budget for a regular-file positioned write
+/// (`pwrite64` / `pwritev` / `pwritev2`) under the caller's `RLIMIT_FSIZE`.
+fn check_rlimit_fsize_positioned_write(
+    target: &PositionedFd,
+    offset: u64,
+    len: usize,
+    rwf_flags: u32,
+) -> Result<usize, SyscallError> {
+    if len == 0 || crate::process::current_rlimit_fsize() == crate::process::RLIM_INFINITY {
+        return Ok(len);
+    }
+    match target {
+        PositionedFd::Direct(direct) => {
+            if !direct.is_regular_file() {
+                return Ok(len);
+            }
+            let append = (direct.is_append_mode() || (rwf_flags & RWF_APPEND != 0))
+                && (rwf_flags & RWF_NOAPPEND == 0);
+            let eff_off = if append {
+                direct.current_write_offset(rwf_flags).unwrap_or(offset)
+            } else {
+                offset
+            };
+            crate::process::check_rlimit_fsize_write(eff_off, len)
+        }
+        PositionedFd::Fallback(file) => {
+            let Ok(st) = file.stat() else {
+                return Ok(len);
+            };
+            if (st.mode & S_IFMT_MASK) != S_IFREG_MODE {
+                return Ok(len);
+            }
+            let is_append = (file.status_flags().unwrap_or(0) & O_APPEND_FLAG) != 0
+                || (rwf_flags & RWF_APPEND) != 0;
+            let append = is_append && (rwf_flags & RWF_NOAPPEND == 0);
+            let eff_off = if append {
+                u64::try_from(st.size).unwrap_or(0)
+            } else {
+                offset
+            };
+            crate::process::check_rlimit_fsize_write(eff_off, len)
+        }
+    }
+}
+
+/// Compute the effective byte budget for a current-offset regular-file write
+/// (`write` / `writev` / `pwritev2(..., -1)`) under the caller's `RLIMIT_FSIZE`.
+fn check_rlimit_fsize_pinned_write(
+    target: &PinnedWrite,
+    len: usize,
+    rwf_flags: u32,
+) -> Result<usize, SyscallError> {
+    if len == 0 || crate::process::current_rlimit_fsize() == crate::process::RLIM_INFINITY {
+        return Ok(len);
+    }
+    match target {
+        PinnedWrite::Console(_) => Ok(len),
+        PinnedWrite::Direct { rw: direct, .. } => {
+            if !direct.is_regular_file() {
+                return Ok(len);
+            }
+            let Some(eff_off) = direct.current_write_offset(rwf_flags) else {
+                return Ok(len);
+            };
+            crate::process::check_rlimit_fsize_write(eff_off, len)
+        }
+        PinnedWrite::File(file) => {
+            if file.fuse_dev_endpoint().is_some() || file.atomic_write_limit() > 0 {
+                return Ok(len);
+            }
+            let Ok(st) = file.stat() else {
+                return Ok(len);
+            };
+            if (st.mode & S_IFMT_MASK) != S_IFREG_MODE {
+                return Ok(len);
+            }
+            let is_append = (file.status_flags().unwrap_or(0) & O_APPEND_FLAG) != 0
+                || (rwf_flags & RWF_APPEND) != 0;
+            let append = is_append && (rwf_flags & RWF_NOAPPEND == 0);
+            let eff_off = if append {
+                u64::try_from(st.size).unwrap_or(0)
+            } else {
+                seek_pinned_cur(file, 0)?
+            };
+            crate::process::check_rlimit_fsize_write(eff_off, len)
+        }
+    }
+}
+
 fn pwrite_pinned_with_flags(
     target: &PositionedFd,
     offset: u64,
@@ -983,6 +1078,7 @@ fn pwrite_pinned_with_flags(
     if count == 0 {
         return Ok(0);
     }
+    let count = check_rlimit_fsize_positioned_write(target, offset, count, rwf_flags)?;
     // stack-inline <= 4 KiB (zero heap, no redundant pre-zeroing),
     // admitted heap otherwise. Stream > 64 KiB in 32 KiB chunks to stay
     // below the per-thread-group BlockingIo scratch ceiling.
@@ -1195,6 +1291,12 @@ fn preadv_stream_iovecs(
                     }
                     if total_read >= 65536 {
                         crate::scheduler_hook::cond_resched();
+                        if current_pid()
+                            .and_then(crate::signal::pending_fatal_signal)
+                            .is_some()
+                        {
+                            return Ok(total_read);
+                        }
                     }
                 }
                 Err(e) => {
@@ -1245,6 +1347,10 @@ fn sys_preadv_common(
     allow_cur_offset: bool,
     flags: u32,
 ) -> SyscallResult {
+    // Reject unsupported flags (`RWF_NOWAIT`, `RWF_HIPRI`, unknown bits) with
+    // `EOPNOTSUPP`. The remaining supported flags (`RWF_DSYNC`, `RWF_SYNC`,
+    // `RWF_APPEND`, `RWF_NOAPPEND`) are write-side modifiers that Linux accepts
+    // as no-ops on read in `kiocb_set_rw_flags`.
     let _rwf_flags = validate_rwf_flags(flags)?;
     if allow_cur_offset && offset == -1 {
         return sys_readv(fd, iov, iovcnt);
@@ -1279,9 +1385,15 @@ fn pwritev_small_buffered(
     target: PositionedFd,
     rwf_flags: u32,
 ) -> SyscallResult {
+    let mut rem_validate = total_req;
     for entry in iovs.iter() {
+        if rem_validate == 0 {
+            break;
+        }
         if entry.iov_len != 0 {
-            validate_user_ptr(entry.iov_base, entry.iov_len)?;
+            let take = entry.iov_len.min(rem_validate);
+            validate_user_ptr(entry.iov_base, take)?;
+            rem_validate -= take;
         }
     }
     let tmp = IoScratchBuffer::try_from_user_iovecs(iovs, total_req)?;
@@ -1326,16 +1438,21 @@ fn pwritev_stream_iovecs(
     let mut total_written: usize = 0;
 
     'iovs: for entry in iovs.iter() {
+        if total_written >= total_req {
+            break 'iovs;
+        }
         if entry.iov_len == 0 {
             continue;
         }
-        if entry.iov_len > MAX_RW_SIZE {
+        let budget_left = total_req - total_written;
+        let seg_len = entry.iov_len.min(budget_left);
+        if seg_len > MAX_RW_SIZE {
             if total_written > 0 {
                 break 'iovs;
             }
             return Err(SyscallError::E2BIG);
         }
-        if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
+        if let Err(e) = validate_user_ptr(entry.iov_base, seg_len) {
             if total_written > 0 {
                 break 'iovs;
             }
@@ -1345,7 +1462,11 @@ fn pwritev_stream_iovecs(
             Some(buf) => buf,
             None => chunk_buf.insert(try_admitted_zeroed_io_buffer(buf_cap)?),
         };
-        let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
+        let capped_entry = Iovec {
+            iov_base: entry.iov_base,
+            iov_len: seg_len,
+        };
+        let mut iter = UserIovIter::new(core::slice::from_ref(&capped_entry))?;
         while !iter.is_empty() {
             let chunk = iter.remaining().min(buf_cap);
             let copied = match iter.copy_from_iter(&mut buf.as_mut_slice()[..chunk]) {
@@ -1435,11 +1556,13 @@ fn sys_pwritev_common(
             validate_direct_io_iovecs(align, &iov_array, None)?;
         }
     }
+    let write_budget =
+        check_rlimit_fsize_positioned_write(&target, offset as u64, total_req, rwf_flags)?;
 
-    let res = if total_req <= SMALL_IO_STACK_BUF {
-        pwritev_small_buffered(&iov_array, total_req, offset as u64, target, rwf_flags)
+    let res = if write_budget <= SMALL_IO_STACK_BUF {
+        pwritev_small_buffered(&iov_array, write_budget, offset as u64, target, rwf_flags)
     } else {
-        pwritev_stream_iovecs(&iov_array, total_req, offset as u64, target, rwf_flags)
+        pwritev_stream_iovecs(&iov_array, write_budget, offset as u64, target, rwf_flags)
     };
     if matches!(res, Ok(n) if n > 0) {
         crate::bdi_flush::balance_dirty_pages();
@@ -1589,15 +1712,114 @@ fn lookup_tty_ioctl_target(fd: i32) -> Result<Option<bool>, SyscallError> {
     Ok(None)
 }
 
+const POSIX_READ_CHUNK_TRIGGER: usize = 64 * 1024;
+const POSIX_READ_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Copyout sink abstraction shared by `read`/`readv` direct paths so production
+/// usercopy and hosted tests share the exact chunk-loop vs single-chunk policy.
+trait DirectReadSink {
+    fn copy_chunk(&self, offset: usize, bytes: &[u8]) -> Result<(), SyscallError>;
+    fn advance(&mut self, n: usize);
+}
+
+struct UserBufReadSink(*mut u8);
+
+impl DirectReadSink for UserBufReadSink {
+    #[inline]
+    fn copy_chunk(&self, offset: usize, bytes: &[u8]) -> Result<(), SyscallError> {
+        let dst = (self.0 as usize)
+            .checked_add(offset)
+            .ok_or(SyscallError::EFAULT)? as *mut u8;
+        copy_to_user(dst, bytes)
+    }
+
+    #[inline]
+    fn advance(&mut self, _n: usize) {}
+}
+
+impl DirectReadSink for UserIovIter<'_> {
+    #[inline]
+    fn copy_chunk(&self, _offset: usize, bytes: &[u8]) -> Result<(), SyscallError> {
+        let mut cursor = *self;
+        cursor.copy_to_iter(bytes).map(|_| ())
+    }
+
+    #[inline]
+    fn advance(&mut self, n: usize) {
+        UserIovIter::advance(self, n);
+    }
+}
+
+/// Unified direct-read dispatch for `read(2)` and `readv(2)`:
+/// - Regular files with `count > 64 KiB` loop in 32 KiB chunks until `count`
+///   bytes, EOF, partial read, error, or a pending fatal signal (calling
+///   `cond_resched()` between chunks so large reads never return spurious
+///   32 KiB short reads while keeping BlockingIo scratch bounded).
+/// - Non-regular streams (pipes, char devices, TTYs) and requests `<= 64 KiB`
+///   issue ONE single underlying `read_with_commit` (clamped to 32 KiB when
+///   `> 64 KiB`), preserving POSIX non-blocking-after-progress semantics.
+fn read_direct_dispatch_with_sink<S: DirectReadSink>(
+    direct: &crate::poll::OwnedDirectRw,
+    count: usize,
+    sink: &mut S,
+) -> SyscallResult {
+    if count > POSIX_READ_CHUNK_TRIGGER && direct.is_regular_file() {
+        let mut tmp = IoScratchBuffer::try_zeroed(POSIX_READ_CHUNK_BYTES)?;
+        let mut total_read = 0usize;
+        while total_read < count {
+            let chunk = (count - total_read).min(POSIX_READ_CHUNK_BYTES);
+            match direct.read_with_commit(&mut tmp.as_mut_slice()[..chunk], &mut |bytes| {
+                sink.copy_chunk(total_read, bytes)
+            }) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let n = n.min(chunk);
+                    sink.advance(n);
+                    total_read += n;
+                    if n < chunk {
+                        break;
+                    }
+                    if total_read < count {
+                        crate::scheduler_hook::cond_resched();
+                        if current_pid()
+                            .and_then(crate::signal::pending_fatal_signal)
+                            .is_some()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if total_read > 0 {
+                        return Ok(total_read);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        return Ok(total_read);
+    }
+
+    let effective_count = if count > POSIX_READ_CHUNK_TRIGGER {
+        POSIX_READ_CHUNK_BYTES
+    } else {
+        count
+    };
+    let mut tmp = IoScratchBuffer::try_zeroed(effective_count)?;
+    let n = direct.read_with_commit(tmp.as_mut_slice(), &mut |bytes| sink.copy_chunk(0, bytes))?;
+    let n = n.min(effective_count);
+    sink.advance(n);
+    Ok(n)
+}
+
 #[inline(never)]
 fn read_direct_buffered(
     direct: &crate::poll::OwnedDirectRw,
     buf: *mut u8,
-    effective_count: usize,
+    count: usize,
 ) -> SyscallResult {
-    let mut tmp = IoScratchBuffer::try_zeroed(effective_count)?;
-    let n = direct.read_with_commit(tmp.as_mut_slice(), &mut |bytes| copy_to_user(buf, bytes))?;
-    Ok(n.min(effective_count))
+    let mut sink = UserBufReadSink(buf);
+    read_direct_dispatch_with_sink(direct, count, &mut sink)
 }
 
 #[inline(never)]
@@ -1830,12 +2052,25 @@ const WRITE_CHUNK_BYTES: usize = 32 * 1024;
 fn write_segments(
     iovs: &[Iovec],
     single_limit: usize,
+    write: impl FnMut(*const u8, usize) -> SyscallResult,
+) -> SyscallResult {
+    write_segments_capped(iovs, single_limit, usize::MAX, write)
+}
+
+fn write_segments_capped(
+    iovs: &[Iovec],
+    single_limit: usize,
+    max_total: usize,
     mut write: impl FnMut(*const u8, usize) -> SyscallResult,
 ) -> SyscallResult {
     let mut total = 0usize;
     let mut entries = iovs.iter().filter(|v| v.iov_len != 0).peekable();
     while let Some(entry) = entries.next() {
-        let len = entry.iov_len.min(MAX_RW_SIZE);
+        if total >= max_total {
+            break;
+        }
+        let budget_left = max_total - total;
+        let len = entry.iov_len.min(MAX_RW_SIZE).min(budget_left);
         if let Err(e) = validate_user_ptr(entry.iov_base, len) {
             return if total == 0 { Err(e) } else { Ok(total) };
         }
@@ -1861,7 +2096,9 @@ fn write_segments(
             if n < chunk {
                 return Ok(total);
             }
-            if offset < len || (total >= WRITE_CHUNK_TRIGGER && entries.peek().is_some()) {
+            if offset < len
+                || (total >= WRITE_CHUNK_TRIGGER && total < max_total && entries.peek().is_some())
+            {
                 crate::scheduler_hook::cond_resched();
                 if current_pid()
                     .and_then(crate::signal::pending_fatal_signal)
@@ -1883,6 +2120,17 @@ fn write_pinned_buffers(
     target: &PinnedWrite,
     iovs: &[Iovec],
     rwf_flags: u32,
+    stage: impl FnMut(*const u8, usize) -> Result<IoScratchBuffer, SyscallError>,
+) -> SyscallResult {
+    write_pinned_buffers_capped(target, iovs, rwf_flags, usize::MAX, stage)
+}
+
+#[inline(never)]
+fn write_pinned_buffers_capped(
+    target: &PinnedWrite,
+    iovs: &[Iovec],
+    rwf_flags: u32,
+    max_total: usize,
     mut stage: impl FnMut(*const u8, usize) -> Result<IoScratchBuffer, SyscallError>,
 ) -> SyscallResult {
     // Short FIFO vectors have already been gathered into one record.
@@ -1896,7 +2144,7 @@ fn write_pinned_buffers(
     } else {
         WRITE_CHUNK_TRIGGER
     };
-    let written = write_segments(iovs, limit, |ptr, len| {
+    let written = write_segments_capped(iovs, limit, max_total, |ptr, len| {
         let tmp = stage(ptr, len)?;
         let data = tmp.as_slice();
         #[cfg(feature = "kcov")]
@@ -2001,22 +2249,14 @@ fn sys_read_inner(
                         return Err(SyscallError::EINVAL);
                     }
                 }
-                const POSIX_READ_CHUNK_TRIGGER: usize = 64 * 1024;
-                const POSIX_READ_CHUNK_BYTES: usize = 32 * 1024;
-                let effective_count = if count > POSIX_READ_CHUNK_TRIGGER {
-                    POSIX_READ_CHUNK_BYTES
-                } else {
-                    count
-                };
-                if effective_count <= 64 {
+                if count <= 64 {
                     let mut small = [0u8; 64];
-                    let n = direct
-                        .read_with_commit(&mut small[..effective_count], &mut |bytes| {
-                            copy_to_user(buf, bytes)
-                        })?;
-                    return Ok(n.min(effective_count));
+                    let n = direct.read_with_commit(&mut small[..count], &mut |bytes| {
+                        copy_to_user(buf, bytes)
+                    })?;
+                    return Ok(n.min(count));
                 }
-                return read_direct_buffered(&direct, buf, effective_count);
+                return read_direct_buffered(&direct, buf, count);
             }
             FastRwLookup::EventFd { id, rights, cached } => {
                 if !rights.contains(cap::CapRights::READ) {
@@ -2235,8 +2475,15 @@ fn sys_read_inner(
         }
     }
 
-    const POSIX_READ_CHUNK_TRIGGER: usize = 64 * 1024;
-    const POSIX_READ_CHUNK_BYTES: usize = 32 * 1024;
+    if let Some(ref direct) = direct_rw {
+        if count <= 64 {
+            let mut small = [0u8; 64];
+            let n = direct
+                .read_with_commit(&mut small[..count], &mut |bytes| copy_to_user(buf, bytes))?;
+            return Ok(n.min(count));
+        }
+        return read_direct_buffered(direct, buf, count);
+    }
     let effective_count = if count > POSIX_READ_CHUNK_TRIGGER {
         POSIX_READ_CHUNK_BYTES
     } else {
@@ -2245,15 +2492,11 @@ fn sys_read_inner(
     if effective_count <= 64 {
         let mut small = [0u8; 64];
         let slice = &mut small[..effective_count];
-        let bytes_read = if let Some(direct) = direct_rw {
-            direct.read_with_commit(slice, &mut |bytes| copy_to_user(buf, bytes))?
-        } else {
-            let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
-            read_fn(fd, slice, &mut |bytes| copy_to_user(buf, bytes), entry_proc)?
-        };
+        let read_fn = get_fd_read_callback().ok_or(SyscallError::EBADF)?;
+        let bytes_read = read_fn(fd, slice, &mut |bytes| copy_to_user(buf, bytes), entry_proc)?;
         return Ok(bytes_read.min(effective_count));
     }
-    read_slow_buffered(fd, buf, effective_count, direct_rw, entry_proc)
+    read_slow_buffered(fd, buf, effective_count, None, entry_proc)
 }
 
 /// sys_write - 向文件描述符写入数据
@@ -2407,6 +2650,13 @@ fn dispatch_pinned_write_with_flags(
                 return Err(SyscallError::EINVAL);
             }
         }
+    }
+    let count = check_rlimit_fsize_pinned_write(&target, count, rwf_flags)?;
+    let entry = Iovec {
+        iov_base: buf,
+        iov_len: count,
+    };
+    if let PinnedWrite::Direct { rw: direct, .. } = &target {
         if count <= WRITE_CHUNK_TRIGGER {
             #[cfg(feature = "kcov")]
             coverage::trace_pc(1013);
@@ -2628,18 +2878,28 @@ pub(super) fn sys_writev_with_flags(
             if let Some(align) = direct.direct_io_align() {
                 validate_direct_io_iovecs(align, &iov_array, None)?;
             }
-            let res = if total_req <= SMALL_IO_STACK_BUF {
-                writev_direct_small(&direct, &iov_array, total_req, rwf_flags)
-            } else if _pipe.is_some() && total_req <= 4096 {
+            let write_budget = if direct.is_regular_file()
+                && crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY
+            {
+                match direct.current_write_offset(rwf_flags) {
+                    Some(eff_off) => crate::process::check_rlimit_fsize_write(eff_off, total_req)?,
+                    None => total_req,
+                }
+            } else {
+                total_req
+            };
+            let res = if write_budget <= SMALL_IO_STACK_BUF {
+                writev_direct_small(&direct, &iov_array, write_budget, rwf_flags)
+            } else if _pipe.is_some() && write_budget <= 4096 {
                 // Preserve POSIX PIPE_BUF (4096 B) atomicity for anonymous-pipe
                 // `writev` by gathering all non-empty iovecs into one record.
                 for entry in iov_array.iter().filter(|v| v.iov_len != 0) {
                     validate_user_ptr(entry.iov_base, entry.iov_len)?;
                 }
-                let record = IoScratchBuffer::try_from_user_iovecs(&iov_array, total_req)?;
+                let record = IoScratchBuffer::try_from_user_iovecs(&iov_array, write_budget)?;
                 write_direct_flags_checked(&direct, record.as_slice(), rwf_flags)
             } else {
-                writev_direct_stream(&direct, &iov_array, total_req, rwf_flags)
+                writev_direct_stream(&direct, &iov_array, write_budget, rwf_flags)
             };
             if direct.is_buffered_file() && matches!(res, Ok(n) if n > 0) {
                 crate::bdi_flush::balance_dirty_pages();
@@ -2794,10 +3054,13 @@ pub(super) fn sys_writev_with_flags(
                 }
                 return Ok(written);
             }
-            write_pinned_buffers(
-                &PinnedWrite::File(file),
+            let target = PinnedWrite::File(file);
+            let write_budget = check_rlimit_fsize_pinned_write(&target, total_req, rwf_flags)?;
+            write_pinned_buffers_capped(
+                &target,
                 &iov_array,
                 rwf_flags,
+                write_budget,
                 IoScratchBuffer::try_from_user,
             )
         }
@@ -2893,9 +3156,15 @@ fn writev_direct_small(
     total_req: usize,
     rwf_flags: u32,
 ) -> SyscallResult {
+    let mut rem_validate = total_req;
     for entry in iovs.iter() {
+        if rem_validate == 0 {
+            break;
+        }
         if entry.iov_len != 0 {
-            validate_user_ptr(entry.iov_base, entry.iov_len)?;
+            let take = entry.iov_len.min(rem_validate);
+            validate_user_ptr(entry.iov_base, take)?;
+            rem_validate -= take;
         }
     }
     let tmp = IoScratchBuffer::try_from_user_iovecs(iovs, total_req)?;
@@ -2928,14 +3197,19 @@ fn writev_direct_stream(
 
     let mut non_empty = iovs.iter().filter(|entry| entry.iov_len != 0).peekable();
     'iovs: while let Some(entry) = non_empty.next() {
-        let has_more_iovecs = non_empty.peek().is_some();
-        if entry.iov_len > MAX_RW_SIZE {
+        if total_written >= total_req {
+            break 'iovs;
+        }
+        let budget_left = total_req - total_written;
+        let seg_len = entry.iov_len.min(budget_left);
+        let has_more_iovecs = seg_len < budget_left && non_empty.peek().is_some();
+        if seg_len > MAX_RW_SIZE {
             if total_written > 0 || carry_len > 0 {
                 break 'iovs;
             }
             return Err(SyscallError::E2BIG);
         }
-        if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
+        if let Err(e) = validate_user_ptr(entry.iov_base, seg_len) {
             if total_written > 0 || carry_len > 0 {
                 break 'iovs;
             }
@@ -2945,7 +3219,11 @@ fn writev_direct_stream(
             Some(buf) => buf,
             None => chunk_buf.insert(try_admitted_zeroed_io_buffer(buf_cap)?),
         };
-        let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
+        let capped_entry = Iovec {
+            iov_base: entry.iov_base,
+            iov_len: seg_len,
+        };
+        let mut iter = UserIovIter::new(core::slice::from_ref(&capped_entry))?;
         while !iter.is_empty() {
             if carry_len > 0 {
                 buf.as_mut_slice()[..carry_len].copy_from_slice(&utf8_carry[..carry_len]);
@@ -3461,14 +3739,26 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
         RwFdLookup::PidFd => return Err(SyscallError::EINVAL),
     };
 
-    const POSIX_READV_CHUNK_TRIGGER: usize = 64 * 1024;
-    const POSIX_READV_CHUNK_BYTES: usize = 32 * 1024;
-    let effective_cap = if read_cap > POSIX_READV_CHUNK_TRIGGER {
-        POSIX_READV_CHUNK_BYTES
+    if let Some(ref direct) = direct_rw {
+        return readv_direct_buffered(direct, &iov_array, read_cap);
+    }
+    let effective_cap = if read_cap > POSIX_READ_CHUNK_TRIGGER {
+        POSIX_READ_CHUNK_BYTES
     } else {
         read_cap
     };
-    readv_buffered(fd, &iov_array, effective_cap, direct_rw)
+    readv_buffered(fd, &iov_array, effective_cap, None)
+}
+
+#[inline(never)]
+fn readv_direct_buffered(
+    direct: &crate::poll::OwnedDirectRw,
+    iovs: &[Iovec],
+    read_cap: usize,
+) -> SyscallResult {
+    let mut iter = UserIovIter::new(iovs)?;
+    let total_cap = read_cap.min(iter.remaining());
+    read_direct_dispatch_with_sink(direct, total_cap, &mut iter)
 }
 
 #[inline(never)]
@@ -6214,9 +6504,25 @@ fn sys_sendfile_resolved(
                         && (st.rdev == ((5 << 8) | 0) || st.rdev == ((5 << 8) | 1))
                 })));
 
+    let out_is_buffered_file = matches!(
+        out_target.as_ref(),
+        Some(PinnedIoTarget::Direct(d)) if d.is_buffered_file() && d.is_regular_file()
+    );
+
     let mut remaining = count.min(MAX_KERNEL_TRANSFER);
     if remaining == 0 {
         return Ok(0);
+    }
+    if let Some(PinnedIoTarget::Direct(ref d)) = out_target {
+        if d.is_regular_file()
+            && crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY
+        {
+            let out_off = match d.current_write_offset(0) {
+                Some(off) => off,
+                None => seek_pinned_cur(out_desc, 0)?,
+            };
+            remaining = crate::process::check_rlimit_fsize_write(out_off, remaining)?;
+        }
     }
 
     let mut buf = [0u8; 4096];
@@ -6303,6 +6609,9 @@ fn sys_sendfile_resolved(
         since_yield += written_chunk;
         if since_yield >= 65536 {
             since_yield = 0;
+            if out_is_buffered_file {
+                crate::bdi_flush::balance_dirty_pages();
+            }
             crate::scheduler_hook::cond_resched();
         }
     }
@@ -6316,6 +6625,9 @@ fn sys_sendfile_resolved(
     if total > 0 {
         if let Some(ref target) = out_target {
             target.sync_barrier()?;
+        }
+        if out_is_buffered_file {
+            crate::bdi_flush::balance_dirty_pages();
         }
     }
     if let Some(e) = off_err {
@@ -6416,7 +6728,9 @@ fn sys_copy_file_range_resolved(
     {
         return Err(SyscallError::EFBIG);
     }
+    remaining = crate::process::check_rlimit_fsize_write(start_out, remaining)?;
 
+    let out_is_buffered_file = out_direct.is_buffered_file();
     let mut buf = [0u8; 4096];
     let mut total: usize = 0;
     let mut since_yield: usize = 0;
@@ -6489,6 +6803,9 @@ fn sys_copy_file_range_resolved(
         since_yield += written_chunk;
         if since_yield >= 65536 {
             since_yield = 0;
+            if out_is_buffered_file {
+                crate::bdi_flush::balance_dirty_pages();
+            }
             crate::scheduler_hook::cond_resched();
         }
     }
@@ -6506,6 +6823,9 @@ fn sys_copy_file_range_resolved(
     }
     if total > 0 {
         out_direct.sync_barrier(0)?;
+        if out_is_buffered_file {
+            crate::bdi_flush::balance_dirty_pages();
+        }
     }
     if let Some(e) = copyout_err {
         return Err(e);
@@ -6667,6 +6987,11 @@ fn sys_splice_resolved(
                         && (st.rdev == ((5 << 8) | 0) || st.rdev == ((5 << 8) | 1))
                 })));
 
+    let out_is_buffered_file = matches!(
+        out_target.as_ref(),
+        Some(PinnedIoTarget::Direct(d)) if d.is_buffered_file() && d.is_regular_file()
+    );
+
     if out_is_console && user_off_out.is_some() {
         return Err(SyscallError::ESPIPE);
     }
@@ -6674,6 +6999,22 @@ fn sys_splice_resolved(
     let mut remaining = len.min(MAX_KERNEL_TRANSFER);
     if remaining == 0 {
         return Ok((0, user_off_in, user_off_out, None));
+    }
+    if out_pipe.is_none() {
+        if let Some(PinnedIoTarget::Direct(ref d)) = out_target {
+            if d.is_regular_file()
+                && crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY
+            {
+                let out_off = match user_off_out {
+                    Some(off) => off,
+                    None => match d.current_write_offset(0) {
+                        Some(off) => off,
+                        None => seek_pinned_cur(&out_desc, 0)?,
+                    },
+                };
+                remaining = crate::process::check_rlimit_fsize_write(out_off, remaining)?;
+            }
+        }
     }
 
     // R2-P0-1 & R2-P0-2 FIX: destination writes inside a read transaction are
@@ -7147,16 +7488,23 @@ fn sys_splice_resolved(
 
         if since_yield >= 65536 {
             since_yield = 0;
+            if out_is_buffered_file {
+                crate::bdi_flush::balance_dirty_pages();
+            }
             crate::reschedule_if_needed();
         }
     }
 
     let barrier_err = if total > 0 {
-        if let Some(ref target) = out_target {
+        let err = if let Some(ref target) = out_target {
             target.sync_barrier().err()
         } else {
             None
+        };
+        if out_is_buffered_file {
+            crate::bdi_flush::balance_dirty_pages();
         }
+        err
     } else {
         None
     };
@@ -7450,6 +7798,9 @@ pub(super) fn sys_ftruncate_fast_on_cpu(
     fd: i32,
     length: i64,
 ) -> Option<SyscallResult> {
+    if crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY {
+        return None;
+    }
     if fd < 0 {
         return Some(Err(SyscallError::EBADF));
     }
@@ -7779,6 +8130,9 @@ pub(super) fn sys_sendfile_fast_on_cpu(
     offset_ptr: *mut i64,
     count: usize,
 ) -> Option<SyscallResult> {
+    if crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY {
+        return None;
+    }
     if files_ptr == 0
         || out_fd < 0
         || in_fd < 0
@@ -7845,6 +8199,8 @@ pub(super) fn sys_sendfile_fast_on_cpu(
         Ok((written, pipe_id)) => {
             if pipe_id != 0 && crate::wait_key::has_active_waiters() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_id));
+            } else if pipe_id == 0 && written > 0 {
+                crate::bdi_flush::balance_dirty_pages();
             }
             let next_off = user_off.saturating_add(written as u64);
             if next_off > i64::MAX as u64 {
@@ -7881,6 +8237,9 @@ pub(super) fn sys_copy_file_range_fast_on_cpu(
     len: usize,
     flags: u32,
 ) -> Option<SyscallResult> {
+    if crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY {
+        return None;
+    }
     if flags != 0
         || files_ptr == 0
         || fd_in < 0
@@ -7974,6 +8333,9 @@ pub(super) fn sys_copy_file_range_fast_on_cpu(
     }?;
     match step {
         Ok(written) => {
+            if written > 0 {
+                crate::bdi_flush::balance_dirty_pages();
+            }
             let next_in = off_in.saturating_add(written as u64);
             let next_out = off_out.saturating_add(written as u64);
             if next_in > i64::MAX as u64 || next_out > i64::MAX as u64 {
@@ -9537,6 +9899,9 @@ pub(super) fn sys_pwrite64_fast_on_cpu(
     count: usize,
     offset: i64,
 ) -> Option<SyscallResult> {
+    if crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY {
+        return None;
+    }
     if fd < 0 || offset < 0 || count == 0 || count > 4096 || files_ptr == 0 {
         return None;
     }
@@ -9759,6 +10124,9 @@ pub(super) fn sys_pwritev_fast_on_cpu(
     pos_h: u64,
     rwf_flags: u32,
 ) -> Option<SyscallResult> {
+    if crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY {
+        return None;
+    }
     const RWF_NOAPPEND: u32 = 0x20;
     if (rwf_flags & !RWF_NOAPPEND) != 0 {
         return None;
@@ -10356,6 +10724,9 @@ pub(super) fn sys_write_fast_on_cpu(
     files_ptr: usize,
     cap_ptr: usize,
 ) -> Option<SyscallResult> {
+    if crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY {
+        return None;
+    }
     if fd < 0 || count == 0 {
         return None;
     }
@@ -10649,6 +11020,9 @@ pub(super) fn sys_writev_fast_on_cpu(
     iov_ptr: *const Iovec,
     iovcnt: i32,
 ) -> Option<SyscallResult> {
+    if crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY {
+        return None;
+    }
     if fd < 0 || iovcnt <= 0 || iovcnt > 8 || iov_ptr.is_null() || files_ptr == 0 {
         return None;
     }
@@ -11385,6 +11759,71 @@ pub(super) fn sys_rename_abs_fast(
     }
 }
 
+/// Reserve an FD slot BEFORE running `create_fn` (`O_CREAT` / `O_TRUNC` fast path),
+/// committing on success and cancelling via RAII Drop on `Ok(None)` or `Err(_)`.
+fn fast_open_create_with_reservation(
+    files_ptr: usize,
+    cloexec: bool,
+    rlim_nofile_cur: u32,
+    create_fn: impl FnOnce() -> Result<Option<crate::process::FileDescriptor>, SyscallError>,
+) -> Option<SyscallResult> {
+    let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
+    let reserved_fd = match unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            files.reserve_fd_no_cap_fast(cloexec, limit)
+        })
+    } {
+        Ok(fd) => fd,
+        Err(Some(err)) => return Some(Err(err)),
+        Err(None) => return None,
+    };
+    struct FastFdReservationGuard {
+        files_ptr: usize,
+        fd: i32,
+        active: bool,
+    }
+    impl Drop for FastFdReservationGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    crate::process::with_files_ptr_locked(self.files_ptr, |files| {
+                        let _ = files.cancel_fd_reservation(self.fd);
+                    });
+                }
+            }
+        }
+    }
+    let mut guard = FastFdReservationGuard {
+        files_ptr,
+        fd: reserved_fd,
+        active: true,
+    };
+    let fd_obj = match create_fn() {
+        Ok(Some(fd)) => fd,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
+    let committed = unsafe {
+        crate::process::with_files_ptr_locked(files_ptr, |files| {
+            match files.try_commit_reserved_fd(guard.fd, fd_obj) {
+                Ok(()) => true,
+                Err(rejected) => {
+                    rejected_fd = Some(rejected);
+                    false
+                }
+            }
+        })
+    };
+    if committed {
+        guard.active = false;
+        return Some(Ok(guard.fd as usize));
+    }
+    drop(guard);
+    drop(rejected_fd);
+    Some(Err(SyscallError::EMFILE))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_open_at_fast_on_cpu(
@@ -11413,7 +11852,11 @@ pub(super) fn sys_open_at_fast_on_cpu(
     }
     let is_creat = (open_flags & O_CREAT) != 0;
     if is_creat {
-        if dirfd != AT_FDCWD || (open_flags & !CREAT_ALLOWED) != 0 {
+        if dirfd != AT_FDCWD
+            || (open_flags & !CREAT_ALLOWED) != 0
+            || files_ptr == 0
+            || cgroup_id != 0
+        {
             return None;
         }
     } else if (open_flags & !RDONLY_ALLOWED) != 0
@@ -11445,26 +11888,10 @@ pub(super) fn sys_open_at_fast_on_cpu(
     };
     let cloexec = (open_flags & 0o2000000) != 0;
     if is_creat {
-        let fd_obj = match (cb.fast_open_create_abs)(
-            path_str, open_flags, mode, umask, euid, egid, event_seq,
-        ) {
-            Ok(Some(fd)) => fd,
-            Ok(None) => return None,
-            Err(e) => return Some(Err(e)),
-        };
-        let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
-        let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
-        let res = crate::process::with_current_files_locked_on_cpu(cpu, pid, |files| {
-            match files.allocate_fd_no_cap_fast(fd_obj, cloexec, limit) {
-                Ok(fd) => Ok(fd as usize),
-                Err(rejected) => {
-                    rejected_fd = Some(rejected);
-                    Err(SyscallError::EMFILE)
-                }
-            }
+        let _ = cpu;
+        return fast_open_create_with_reservation(files_ptr, cloexec, rlim_nofile_cur, || {
+            (cb.fast_open_create_abs)(path_str, open_flags, mode, umask, euid, egid, event_seq)
         });
-        drop(rejected_fd);
-        return res;
     }
     let dir_desc = match clone_dirfd_for_fast_at(files_ptr, dirfd, is_abs) {
         Ok(d) => d,
@@ -11661,6 +12088,9 @@ pub(super) fn sys_truncate_abs_fast(
     egid: u32,
     event_seq: u64,
 ) -> Option<SyscallResult> {
+    if crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY {
+        return None;
+    }
     if path.is_null() {
         return Some(Err(SyscallError::EFAULT));
     }
@@ -12585,6 +13015,15 @@ mod vfs_abi_tests {
         assert_eq!(validate_rwf_flags(0), Ok(0));
         assert_eq!(validate_rwf_flags(RWF_NOAPPEND), Ok(RWF_NOAPPEND));
         assert_eq!(validate_rwf_flags(RWF_SUPPORTED), Ok(RWF_SUPPORTED));
+        assert_eq!(
+            validate_rwf_flags(RWF_NOWAIT),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        assert_eq!(validate_rwf_flags(RWF_HIPRI), Err(SyscallError::EOPNOTSUPP));
+        assert_eq!(
+            validate_rwf_flags(RWF_DSYNC | RWF_NOWAIT),
+            Err(SyscallError::EOPNOTSUPP)
+        );
         assert_eq!(validate_rwf_flags(0x40), Err(SyscallError::EOPNOTSUPP));
         assert_eq!(validate_rwf_flags(u32::MAX), Err(SyscallError::EOPNOTSUPP));
     }
@@ -14340,5 +14779,1085 @@ mod vfs_abi_tests {
             assert_eq!(res2, Err(SyscallError::EIO));
             assert_eq!(dst_st.lock().barriers, 1);
         }
+    }
+
+    #[test]
+    fn audit_444_large_read_and_readv_loop_regular_files_only() {
+        use crate::process::{FileDescriptor, FileOps, Process, ProcessNameSnapshot};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct MemFileState {
+            data: Vec<u8>,
+            pos: usize,
+            read_calls: usize,
+            is_regular: bool,
+        }
+        struct MemFileDirect(Arc<spin::Mutex<MemFileState>>);
+        impl crate::poll::DirectRwInline for MemFileDirect {
+            fn is_regular_file(&self) -> bool {
+                self.0.lock().is_regular
+            }
+            fn read_with_commit(
+                &self,
+                out: &mut [u8],
+                commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+            ) -> SyscallResult {
+                let mut st = self.0.lock();
+                st.read_calls += 1;
+                let avail = st.data.len().saturating_sub(st.pos).min(out.len());
+                out[..avail].copy_from_slice(&st.data[st.pos..st.pos + avail]);
+                commit(&out[..avail])?;
+                st.pos += avail;
+                Ok(avail)
+            }
+            fn write(&self, _buf: &[u8]) -> SyscallResult {
+                Err(SyscallError::EBADF)
+            }
+        }
+        struct MemFile(Arc<spin::Mutex<MemFileState>>);
+        impl FileOps for MemFile {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(Self(Arc::clone(&self.0)), mm::HeapClass::Vfs)
+                    .map_err(|_| ())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "Audit444MemFile"
+            }
+            fn status_flags(&self) -> Result<u32, SyscallError> {
+                Ok(0) // O_RDONLY
+            }
+            fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+                Some(crate::poll::OwnedDirectRw::from_inline_ops(MemFileDirect(
+                    Arc::clone(&self.0),
+                )))
+            }
+        }
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            ProcessNameSnapshot::from_parts("read-loop", ""),
+            120,
+        )
+        .unwrap();
+        let prev_pid = crate::process::current_pid();
+        crate::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        struct Restore {
+            prev: Option<ProcessId>,
+            pid: ProcessId,
+            proc_arc: ProcessArc,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev);
+                crate::process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        crate::process::set_current_pid(Some(pid));
+        let _restore = Restore {
+            prev: prev_pid,
+            pid,
+            proc_arc: Arc::clone(&proc_arc),
+        };
+
+        struct HostSliceSink<'a>(core::cell::RefCell<&'a mut [u8]>);
+        impl DirectReadSink for HostSliceSink<'_> {
+            fn copy_chunk(&self, offset: usize, bytes: &[u8]) -> Result<(), SyscallError> {
+                let mut buf = self.0.borrow_mut();
+                buf[offset..offset + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            }
+            fn advance(&mut self, _n: usize) {}
+        }
+
+        struct HostScatterSink<'a> {
+            segs: core::cell::RefCell<[&'a mut [u8]; 2]>,
+            pos: usize,
+        }
+        impl DirectReadSink for HostScatterSink<'_> {
+            fn copy_chunk(&self, _offset: usize, bytes: &[u8]) -> Result<(), SyscallError> {
+                let mut segs = self.segs.borrow_mut();
+                let mut cursor = self.pos;
+                let mut rem = bytes;
+                for seg in segs.iter_mut() {
+                    if cursor >= seg.len() {
+                        cursor -= seg.len();
+                        continue;
+                    }
+                    let take = rem.len().min(seg.len() - cursor);
+                    seg[cursor..cursor + take].copy_from_slice(&rem[..take]);
+                    rem = &rem[take..];
+                    cursor = 0;
+                    if rem.is_empty() {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            fn advance(&mut self, n: usize) {
+                self.pos += n;
+            }
+        }
+
+        // 1) Regular 1 MiB file: read(256 KiB) returns full 262144 bytes (8 x 32 KiB chunks).
+        let payload: Vec<u8> = (0..(1024 * 1024))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let reg_st = Arc::new(spin::Mutex::new(MemFileState {
+            data: payload.clone(),
+            pos: 0,
+            read_calls: 0,
+            is_regular: true,
+        }));
+        let reg_direct =
+            crate::poll::OwnedDirectRw::from_inline_ops(MemFileDirect(Arc::clone(&reg_st)));
+        let reg_fd = proc_arc
+            .lock()
+            .allocate_fd(
+                FileDescriptor::try_new(MemFile(Arc::clone(&reg_st)), mm::HeapClass::Vfs).unwrap(),
+            )
+            .unwrap();
+        let mut out_256k = alloc::vec![0u8; 256 * 1024];
+        {
+            let mut sink = HostSliceSink(core::cell::RefCell::new(out_256k.as_mut_slice()));
+            assert_eq!(
+                read_direct_dispatch_with_sink(&reg_direct, 256 * 1024, &mut sink),
+                Ok(256 * 1024)
+            );
+        }
+        assert_eq!(out_256k.as_slice(), &payload[..256 * 1024]);
+        assert_eq!(reg_st.lock().pos, 256 * 1024);
+        assert_eq!(reg_st.lock().read_calls, 8);
+
+        // 2) Regular file: readv(100 KiB + 156 KiB = 256 KiB) returns full 262144 bytes.
+        let mut seg_a = alloc::vec![0u8; 100 * 1024];
+        let mut seg_b = alloc::vec![0u8; 156 * 1024];
+        {
+            let mut scatter = HostScatterSink {
+                segs: core::cell::RefCell::new([seg_a.as_mut_slice(), seg_b.as_mut_slice()]),
+                pos: 0,
+            };
+            assert_eq!(
+                read_direct_dispatch_with_sink(&reg_direct, 256 * 1024, &mut scatter),
+                Ok(256 * 1024)
+            );
+        }
+        assert_eq!(seg_a.as_slice(), &payload[256 * 1024..356 * 1024]);
+        assert_eq!(seg_b.as_slice(), &payload[356 * 1024..512 * 1024]);
+
+        // 3) Regular file shorter than request (100 KiB): read(256 KiB) stops cleanly at EOF.
+        let short_st = Arc::new(spin::Mutex::new(MemFileState {
+            data: payload[..100 * 1024].to_vec(),
+            pos: 0,
+            read_calls: 0,
+            is_regular: true,
+        }));
+        let short_direct =
+            crate::poll::OwnedDirectRw::from_inline_ops(MemFileDirect(Arc::clone(&short_st)));
+        let short_fd = proc_arc
+            .lock()
+            .allocate_fd(
+                FileDescriptor::try_new(MemFile(Arc::clone(&short_st)), mm::HeapClass::Vfs)
+                    .unwrap(),
+            )
+            .unwrap();
+        {
+            let mut sink = HostSliceSink(core::cell::RefCell::new(out_256k.as_mut_slice()));
+            assert_eq!(
+                read_direct_dispatch_with_sink(&short_direct, 256 * 1024, &mut sink),
+                Ok(100 * 1024)
+            );
+        }
+        assert_eq!(&out_256k[..100 * 1024], &payload[..100 * 1024]);
+
+        // 4) Non-regular stream (char dev / pipe-like): read(256 KiB) and readv(256 KiB)
+        //    must NOT loop past the first 32 KiB chunk (prevents blocking after progress).
+        let stream_st = Arc::new(spin::Mutex::new(MemFileState {
+            data: payload[..128 * 1024].to_vec(),
+            pos: 0,
+            read_calls: 0,
+            is_regular: false,
+        }));
+        let stream_direct =
+            crate::poll::OwnedDirectRw::from_inline_ops(MemFileDirect(Arc::clone(&stream_st)));
+        let stream_fd = proc_arc
+            .lock()
+            .allocate_fd(
+                FileDescriptor::try_new(MemFile(Arc::clone(&stream_st)), mm::HeapClass::Vfs)
+                    .unwrap(),
+            )
+            .unwrap();
+        {
+            let mut sink = HostSliceSink(core::cell::RefCell::new(out_256k.as_mut_slice()));
+            assert_eq!(
+                read_direct_dispatch_with_sink(&stream_direct, 256 * 1024, &mut sink),
+                Ok(32 * 1024)
+            );
+        }
+        assert_eq!(
+            stream_st.lock().read_calls,
+            1,
+            "non-regular stream read must issue only ONE underlying read"
+        );
+        {
+            let mut scatter = HostScatterSink {
+                segs: core::cell::RefCell::new([seg_a.as_mut_slice(), seg_b.as_mut_slice()]),
+                pos: 0,
+            };
+            assert_eq!(
+                read_direct_dispatch_with_sink(&stream_direct, 256 * 1024, &mut scatter),
+                Ok(32 * 1024)
+            );
+        }
+        assert_eq!(
+            stream_st.lock().read_calls,
+            2,
+            "non-regular stream readv must issue only ONE underlying read"
+        );
+
+        // 5) kc-fs-syscalls-8: preadv2 / pwritev2 with RWF_NOWAIT or RWF_HIPRI must fail
+        //    closed with EOPNOTSUPP immediately without invoking the descriptor.
+        let calls_before = reg_st.lock().read_calls;
+        let single_iov = [Iovec {
+            iov_base: out_256k.as_mut_ptr() as *const u8,
+            iov_len: 4096,
+        }];
+        for unsupported in [RWF_NOWAIT, RWF_HIPRI, RWF_NOWAIT | RWF_DSYNC] {
+            assert_eq!(
+                sys_preadv2(reg_fd, single_iov.as_ptr(), 1, 0, 0, unsupported),
+                Err(SyscallError::EOPNOTSUPP)
+            );
+            assert_eq!(
+                sys_preadv2(
+                    reg_fd,
+                    single_iov.as_ptr(),
+                    1,
+                    (-1i64) as u64,
+                    u64::MAX,
+                    unsupported
+                ),
+                Err(SyscallError::EOPNOTSUPP)
+            );
+            assert_eq!(
+                sys_pwritev2(reg_fd, single_iov.as_ptr(), 1, 0, 0, unsupported),
+                Err(SyscallError::EOPNOTSUPP)
+            );
+        }
+        assert_eq!(
+            reg_st.lock().read_calls,
+            calls_before,
+            "unsupported RWF_* flags must fail closed before touching the file"
+        );
+
+        // 6) kc-fs-syscalls-11: fast_open_create_with_reservation must reserve the fd slot
+        //    BEFORE calling fast_open_create_abs, preventing orphaned files on EMFILE and
+        //    cancelling reservations cleanly on create error / Ok(None).
+        let files_ptr = {
+            let proc = proc_arc.lock();
+            Arc::as_ptr(&proc.files) as usize
+        };
+        let occupied = proc_arc.lock().total_fd_charge_count();
+        let full_limit = occupied as u32;
+        let create_calls = AtomicUsize::new(0);
+        let res_full = fast_open_create_with_reservation(files_ptr, true, full_limit, || {
+            // lint-fetch-add: allow (test invocation counter)
+            create_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(Some(
+                FileDescriptor::try_new(MemFile(Arc::clone(&short_st)), mm::HeapClass::Vfs)
+                    .unwrap(),
+            ))
+        });
+        assert_eq!(res_full, Some(Err(SyscallError::EMFILE)));
+        assert_eq!(
+            create_calls.load(Ordering::Acquire),
+            0,
+            "EMFILE must return BEFORE creating the file on disk"
+        );
+        assert_eq!(proc_arc.lock().total_fd_charge_count(), occupied);
+
+        // With 1 free slot, EEXIST and Ok(None) must cancel the reservation cleanly.
+        let one_free_limit = (occupied + 1) as u32;
+        assert_eq!(
+            fast_open_create_with_reservation(files_ptr, true, one_free_limit, || {
+                Err(SyscallError::EEXIST)
+            }),
+            Some(Err(SyscallError::EEXIST))
+        );
+        assert_eq!(proc_arc.lock().total_fd_charge_count(), occupied);
+
+        assert_eq!(
+            fast_open_create_with_reservation(files_ptr, true, one_free_limit, || Ok(None)),
+            None
+        );
+        assert_eq!(proc_arc.lock().total_fd_charge_count(), occupied);
+
+        // Successful creation commits into the reserved slot with CLOEXEC honored.
+        let ok_fd = fast_open_create_with_reservation(files_ptr, true, one_free_limit, || {
+            Ok(Some(
+                FileDescriptor::try_new(MemFile(Arc::clone(&short_st)), mm::HeapClass::Vfs)
+                    .unwrap(),
+            ))
+        })
+        .expect("fast open must return Some")
+        .expect("fast open must succeed") as i32;
+        assert_eq!(proc_arc.lock().total_fd_charge_count(), occupied + 1);
+        assert!(proc_arc.lock().is_fd_cloexec(ok_fd));
+        let _ = proc_arc.lock().remove_fd(ok_fd);
+        let _ = proc_arc.lock().remove_fd(reg_fd);
+        let _ = proc_arc.lock().remove_fd(short_fd);
+        let _ = proc_arc.lock().remove_fd(stream_fd);
+    }
+
+    #[test]
+    fn audit_444_copy_loops_dirty_throttle_and_rlimit_fsize_enforcement() {
+        use crate::process::{FileDescriptor, FileOps, Process, ProcessNameSnapshot, RLIMIT_FSIZE};
+
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct MemRwState {
+            ino: u64,
+            buf: Vec<u8>,
+            pos: usize,
+            is_regular: bool,
+        }
+        struct MemRwDirect(Arc<spin::Mutex<MemRwState>>);
+        impl crate::poll::DirectRwInline for MemRwDirect {
+            fn is_regular_file(&self) -> bool {
+                self.0.lock().is_regular
+            }
+            fn current_write_offset(&self, _rwf_flags: u32) -> Option<u64> {
+                let st = self.0.lock();
+                if st.is_regular {
+                    Some(st.pos as u64)
+                } else {
+                    None
+                }
+            }
+            fn read_with_commit(
+                &self,
+                out: &mut [u8],
+                commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+            ) -> SyscallResult {
+                let mut st = self.0.lock();
+                let avail = st.buf.len().saturating_sub(st.pos).min(out.len());
+                out[..avail].copy_from_slice(&st.buf[st.pos..st.pos + avail]);
+                commit(&out[..avail])?;
+                st.pos += avail;
+                Ok(avail)
+            }
+            fn pread(&self, offset: u64, out: &mut [u8]) -> SyscallResult {
+                let st = self.0.lock();
+                let start = offset as usize;
+                let avail = st.buf.len().saturating_sub(start).min(out.len());
+                out[..avail].copy_from_slice(&st.buf[start..start + avail]);
+                Ok(avail)
+            }
+            fn write(&self, data: &[u8]) -> SyscallResult {
+                let mut st = self.0.lock();
+                let start = st.pos;
+                let end = start + data.len();
+                if st.buf.len() < end {
+                    st.buf.resize(end, 0);
+                }
+                st.buf[start..end].copy_from_slice(data);
+                st.pos = end;
+                Ok(data.len())
+            }
+            fn write_flags(&self, data: &[u8], _rwf_flags: u32) -> SyscallResult {
+                self.write(data)
+            }
+            fn pwrite(&self, offset: u64, data: &[u8]) -> SyscallResult {
+                let mut st = self.0.lock();
+                let start = offset as usize;
+                let end = start + data.len();
+                if st.buf.len() < end {
+                    st.buf.resize(end, 0);
+                }
+                st.buf[start..end].copy_from_slice(data);
+                Ok(data.len())
+            }
+            fn pwrite_flags(&self, offset: u64, data: &[u8], _rwf_flags: u32) -> SyscallResult {
+                self.pwrite(offset, data)
+            }
+        }
+        struct MemRwFile(Arc<spin::Mutex<MemRwState>>);
+        impl FileOps for MemRwFile {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(Self(Arc::clone(&self.0)), mm::HeapClass::Vfs)
+                    .map_err(|_| ())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "Audit444MemRwFile"
+            }
+            fn status_flags(&self) -> Result<u32, SyscallError> {
+                Ok(0o2) // O_RDWR
+            }
+            fn stat(&self) -> Result<crate::VfsStat, SyscallError> {
+                let st = self.0.lock();
+                let mode = if st.is_regular {
+                    S_IFREG_MODE | 0o644
+                } else {
+                    0o020000 | 0o666
+                };
+                Ok(crate::VfsStat {
+                    dev: 1,
+                    ino: st.ino,
+                    nlink: 1,
+                    mode,
+                    uid: 0,
+                    gid: 0,
+                    pad0: 0,
+                    rdev: 0,
+                    size: st.buf.len() as i64,
+                    blksize: 4096,
+                    blocks: st.buf.len().div_ceil(512) as i64,
+                    atime_sec: 0,
+                    atime_nsec: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    ctime_sec: 0,
+                    ctime_nsec: 0,
+                    unused0: 0,
+                    unused1: 0,
+                    unused2: 0,
+                })
+            }
+            fn try_seek_fast(&self, delta: i64, whence: i32) -> Option<Result<u64, SyscallError>> {
+                if whence != 1 {
+                    return None;
+                }
+                let mut st = self.0.lock();
+                let next = (st.pos as i64).saturating_add(delta).max(0) as usize;
+                st.pos = next;
+                Some(Ok(next as u64))
+            }
+            fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+                Some(crate::poll::OwnedDirectRw::from_inline_ops(MemRwDirect(
+                    Arc::clone(&self.0),
+                )))
+            }
+        }
+        struct MockPipeRead {
+            id: u64,
+            queue: Arc<spin::Mutex<Vec<u8>>>,
+        }
+        impl FileOps for MockPipeRead {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(
+                    Self {
+                        id: self.id,
+                        queue: Arc::clone(&self.queue),
+                    },
+                    mm::HeapClass::Vfs,
+                )
+                .map_err(|_| ())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "Audit444MockPipeRead"
+            }
+            fn pipe_id(&self) -> Option<u64> {
+                Some(self.id)
+            }
+            fn pipe_is_read_end(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn pipe_read_with_partial_commit_opt_nonblock(
+                &self,
+                buf: &mut [u8],
+                _nonblock: bool,
+                commit: &mut dyn FnMut(&[u8]) -> Result<usize, SyscallError>,
+            ) -> Result<usize, SyscallError> {
+                let take = {
+                    let q = self.queue.lock();
+                    if q.is_empty() {
+                        return Ok(0);
+                    }
+                    let n = q.len().min(buf.len());
+                    buf[..n].copy_from_slice(&q[..n]);
+                    n
+                };
+                let accepted = commit(&buf[..take])?;
+                let mut q = self.queue.lock();
+                let drop_n = accepted.min(q.len());
+                q.drain(..drop_n);
+                Ok(accepted)
+            }
+        }
+        struct MockPipeWrite {
+            id: u64,
+            written: Arc<spin::Mutex<Vec<u8>>>,
+        }
+        impl FileOps for MockPipeWrite {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(
+                    Self {
+                        id: self.id,
+                        written: Arc::clone(&self.written),
+                    },
+                    mm::HeapClass::Vfs,
+                )
+                .map_err(|_| ())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "Audit444MockPipeWrite"
+            }
+            fn status_flags(&self) -> Result<u32, SyscallError> {
+                Ok(0o1) // O_WRONLY
+            }
+            fn pipe_id(&self) -> Option<u64> {
+                Some(self.id)
+            }
+            fn pipe_is_read_end(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn pipe_write_partial_opt_nonblock(
+                &self,
+                data: &[u8],
+                _nonblock: bool,
+            ) -> Result<usize, SyscallError> {
+                self.written.lock().extend_from_slice(data);
+                Ok(data.len())
+            }
+        }
+
+        let make_reg = |ino: u64, data: Vec<u8>, is_regular: bool| {
+            let st = Arc::new(spin::Mutex::new(MemRwState {
+                ino,
+                buf: data,
+                pos: 0,
+                is_regular,
+            }));
+            let fd =
+                FileDescriptor::try_new(MemRwFile(Arc::clone(&st)), mm::HeapClass::Vfs).unwrap();
+            (st, fd)
+        };
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            ProcessNameSnapshot::from_parts("fsize-bdi", ""),
+            120,
+        )
+        .unwrap();
+        let prev_pid = crate::process::current_pid();
+        crate::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        struct RestoreProc {
+            prev: Option<ProcessId>,
+            pid: ProcessId,
+            proc_arc: ProcessArc,
+        }
+        impl Drop for RestoreProc {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev);
+                crate::process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        crate::process::set_current_pid(Some(pid));
+        let _restore_proc = RestoreProc {
+            prev: prev_pid,
+            pid,
+            proc_arc: Arc::clone(&proc_arc),
+        };
+
+        // ---- Part A (kc-fs-syscalls-9): sendfile, copy_file_range, splice invoke balance_dirty_pages ----
+        {
+            fn noop_wb(_target: usize, _nonblocking: bool) -> usize {
+                0
+            }
+            mm::page_cache::register_writeback_hook(noop_wb);
+            let max_pages = mm::page_cache::PAGE_CACHE.max_pages().max(1);
+            mm::page_cache::add_external_dirty_pages(max_pages);
+            struct CleanupDirty(u64);
+            impl Drop for CleanupDirty {
+                fn drop(&mut self) {
+                    mm::page_cache::sub_external_dirty_pages(self.0);
+                }
+            }
+            let _cleanup_dirty = CleanupDirty(max_pages);
+            assert!(mm::page_cache::needs_dirty_throttle());
+
+            let big = alloc::vec![0x7Au8; 128 * 1024];
+
+            // 1. copy_file_range -> buffered regular file triggers dirty throttling (>= 2: yield + exit)
+            let (_, src_cfr) = make_reg(501, big.clone(), true);
+            let (_, dst_cfr) = make_reg(502, Vec::new(), true);
+            let t0 = mm::page_cache::dirty_throttle_events();
+            assert_eq!(
+                sys_copy_file_range_resolved(
+                    &src_cfr,
+                    &dst_cfr,
+                    Some(0),
+                    Some(0),
+                    big.len(),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                ),
+                Ok(big.len())
+            );
+            let t1 = mm::page_cache::dirty_throttle_events();
+            assert!(
+                t1 >= t0 + 2,
+                "copy_file_range(128 KiB) must invoke balance_dirty_pages at 64 KiB yield and exit (delta={})",
+                t1 - t0
+            );
+
+            // 2. sendfile -> buffered regular file triggers dirty throttling
+            let (_, src_sf) = make_reg(503, big.clone(), true);
+            let (_, dst_sf) = make_reg(504, Vec::new(), true);
+            let t2 = mm::page_cache::dirty_throttle_events();
+            assert_eq!(
+                sys_sendfile_resolved(&src_sf, &dst_sf, Some(0), big.len(), |_| Ok(())),
+                Ok(big.len())
+            );
+            let t3 = mm::page_cache::dirty_throttle_events();
+            assert!(
+                t3 >= t2 + 2,
+                "sendfile(128 KiB) to regular file must invoke balance_dirty_pages (delta={})",
+                t3 - t2
+            );
+
+            // 3. sendfile -> pipe does NOT trigger dirty-page throttling
+            let (_, src_sf_pipe) = make_reg(505, big.clone(), true);
+            let pipe_sink = FileDescriptor::try_new(
+                MockPipeWrite {
+                    id: 777,
+                    written: Arc::new(spin::Mutex::new(Vec::new())),
+                },
+                mm::HeapClass::Vfs,
+            )
+            .unwrap();
+            let t4 = mm::page_cache::dirty_throttle_events();
+            assert_eq!(
+                sys_sendfile_resolved(&src_sf_pipe, &pipe_sink, Some(0), big.len(), |_| Ok(())),
+                Ok(big.len())
+            );
+            assert_eq!(
+                mm::page_cache::dirty_throttle_events(),
+                t4,
+                "sendfile to a pipe must not trigger file dirty-page throttling"
+            );
+
+            // 4. splice (pipe -> buffered regular file) triggers dirty throttling
+            let pipe_src = FileDescriptor::try_new(
+                MockPipeRead {
+                    id: 778,
+                    queue: Arc::new(spin::Mutex::new(big.clone())),
+                },
+                mm::HeapClass::Vfs,
+            )
+            .unwrap();
+            let (_, dst_sp) = make_reg(506, Vec::new(), true);
+            let t5 = mm::page_cache::dirty_throttle_events();
+            let (sp_n, _, _, sp_err) = sys_splice_resolved(
+                pipe_src,
+                Some(778),
+                None,
+                dst_sp,
+                None,
+                Some(0),
+                big.len(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(sp_n, big.len());
+            assert_eq!(sp_err, None);
+            let t6 = mm::page_cache::dirty_throttle_events();
+            assert!(
+                t6 >= t5 + 2,
+                "splice(128 KiB) to regular file must invoke balance_dirty_pages (delta={})",
+                t6 - t5
+            );
+        }
+
+        // ---- Part B (kc-fs-syscalls-10): RLIMIT_FSIZE enforcement (SIGXFSZ + EFBIG) ----
+        assert_eq!(crate::signal::Signal::SIGXFSZ.as_i32(), 25);
+        assert_eq!(
+            crate::signal::signal_name(crate::signal::Signal::SIGXFSZ),
+            "SIGXFSZ"
+        );
+
+        // Block SIGXFSZ during multi-step assertions so `pending_kill` does not
+        // abort subsequent sub-cases with EINTR; unblocked default-Terminate
+        // behavior (`term_sig == 25`, `pending_kill == true`) is verified below.
+        proc_arc.lock().blocked |= crate::signal::Signal::SIGXFSZ.bit();
+        let clear_sigxfsz = || {
+            let mut p = proc_arc.lock();
+            p.discard_pending(crate::signal::Signal::SIGXFSZ);
+            p.pending_kill
+                .store(false, core::sync::atomic::Ordering::Release);
+            p.group_fatal = false;
+            p.term_sig = 0;
+        };
+        let is_sigxfsz_pending = || {
+            proc_arc
+                .lock()
+                .pending_signals
+                .is_pending(crate::signal::Signal::SIGXFSZ)
+        };
+
+        // Safe host-memory copy_in helper matching the hosted test harness pattern
+        // (no active user CR3 in hosted unit tests).
+        fn copy_from_host_slice(
+            backing: &[u8],
+        ) -> impl FnMut(&mut [u8], *const u8) -> Result<(), SyscallError> + '_ {
+            move |dst, src| {
+                let off = (src as usize).saturating_sub(backing.as_ptr() as usize);
+                dst.copy_from_slice(&backing[off..off + dst.len()]);
+                Ok(())
+            }
+        }
+
+        // 1. Classic regression test from issue #444:
+        //    RLIMIT_FSIZE = 4096 -> write(8192) returns 4096 (no SIGXFSZ),
+        //    next write returns EFBIG with SIGXFSZ pending.
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+        clear_sigxfsz();
+        let (w_st, w_file) = make_reg(601, Vec::new(), true);
+        let w_fd = proc_arc.lock().allocate_fd(w_file).unwrap();
+        let buf_8k = alloc::vec![0xABu8; 8192];
+        assert_eq!(
+            dispatch_pinned_write_with_flags(
+                pin_write_fd(w_fd, Some(&proc_arc)).unwrap(),
+                buf_8k.as_ptr(),
+                buf_8k.len(),
+                buf_8k.len(),
+                0,
+                copy_from_host_slice(&buf_8k),
+            ),
+            Ok(4096)
+        );
+        assert_eq!(w_st.lock().buf.len(), 4096);
+        assert!(
+            !is_sigxfsz_pending(),
+            "partial write clamped to RLIMIT_FSIZE must not raise SIGXFSZ yet"
+        );
+        assert_eq!(
+            dispatch_pinned_write_with_flags(
+                pin_write_fd(w_fd, Some(&proc_arc)).unwrap(),
+                buf_8k.as_ptr(),
+                16,
+                16,
+                0,
+                copy_from_host_slice(&buf_8k),
+            ),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(
+            is_sigxfsz_pending(),
+            "write starting at/past RLIMIT_FSIZE must raise SIGXFSZ"
+        );
+        let _ = proc_arc.lock().remove_fd(w_fd);
+
+        // 2. Multi-chunk boundary case: RLIMIT_FSIZE == 32768 (exact WRITE_CHUNK_BYTES),
+        //    write(96 KiB) and pwrite(0, 96 KiB) must return 32768 WITHOUT spurious SIGXFSZ.
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 32 * 1024;
+        clear_sigxfsz();
+        let (w32_st, w32_file) = make_reg(602, Vec::new(), true);
+        let w32_fd = proc_arc.lock().allocate_fd(w32_file).unwrap();
+        let buf_96k = alloc::vec![0xCDu8; 96 * 1024];
+        assert_eq!(
+            dispatch_pinned_write_with_flags(
+                pin_write_fd(w32_fd, Some(&proc_arc)).unwrap(),
+                buf_96k.as_ptr(),
+                buf_96k.len(),
+                buf_96k.len(),
+                0,
+                copy_from_host_slice(&buf_96k),
+            ),
+            Ok(32 * 1024)
+        );
+        assert_eq!(w32_st.lock().buf.len(), 32 * 1024);
+        assert!(!is_sigxfsz_pending());
+        assert_eq!(
+            dispatch_pinned_write_with_flags(
+                pin_write_fd(w32_fd, Some(&proc_arc)).unwrap(),
+                buf_96k.as_ptr(),
+                1,
+                1,
+                0,
+                copy_from_host_slice(&buf_96k),
+            ),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(is_sigxfsz_pending());
+        clear_sigxfsz();
+        let w32_pos = classify_positioned_fd(w32_fd).unwrap();
+        assert_eq!(
+            pwrite_pinned_with_flags(&w32_pos, 0, buf_96k.len(), 0, |dst, off| {
+                dst.copy_from_slice(&buf_96k[off..off + dst.len()]);
+                Ok(())
+            }),
+            Ok(32 * 1024)
+        );
+        assert!(!is_sigxfsz_pending());
+        let _ = proc_arc.lock().remove_fd(w32_fd);
+
+        // 3. writev, pwrite64, pwritev2 enforce RLIMIT_FSIZE
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+        clear_sigxfsz();
+        let (wv_st, wv_file) = make_reg(603, Vec::new(), true);
+        let wv_fd = proc_arc.lock().allocate_fd(wv_file).unwrap();
+        let seg_3k = alloc::vec![0x11u8; 3000];
+        let wv_iovs = [
+            Iovec {
+                iov_base: seg_3k.as_ptr(),
+                iov_len: seg_3k.len(),
+            },
+            Iovec {
+                iov_base: seg_3k.as_ptr(),
+                iov_len: seg_3k.len(),
+            },
+        ];
+        {
+            let WriteFd::Buffered(target) = pin_write_fd(wv_fd, Some(&proc_arc)).unwrap() else {
+                panic!("expected buffered write target");
+            };
+            let budget = check_rlimit_fsize_pinned_write(&target, 6000, 0).unwrap();
+            assert_eq!(budget, 4096);
+            assert_eq!(
+                write_pinned_buffers_capped(&target, &wv_iovs, 0, budget, |ptr, len| {
+                    let mut tmp = IoScratchBuffer::try_zeroed(len)?;
+                    copy_from_host_slice(&seg_3k)(tmp.as_mut_slice(), ptr)?;
+                    Ok(tmp)
+                }),
+                Ok(4096)
+            );
+            assert_eq!(wv_st.lock().buf.len(), 4096);
+            assert!(!is_sigxfsz_pending());
+            assert_eq!(
+                check_rlimit_fsize_pinned_write(&target, 3000, 0),
+                Err(SyscallError::EFBIG)
+            );
+            assert!(is_sigxfsz_pending());
+        }
+
+        let wv_pos = classify_positioned_fd(wv_fd).unwrap();
+        clear_sigxfsz();
+        assert_eq!(
+            pwrite_pinned_with_flags(&wv_pos, 2048, 4096, 0, |dst, off| {
+                dst.copy_from_slice(&buf_8k[off..off + dst.len()]);
+                Ok(())
+            }),
+            Ok(2048)
+        );
+        assert!(!is_sigxfsz_pending());
+        assert_eq!(
+            pwrite_pinned_with_flags(&wv_pos, 4096, 100, 0, |dst, off| {
+                dst.copy_from_slice(&buf_8k[off..off + dst.len()]);
+                Ok(())
+            }),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(is_sigxfsz_pending());
+
+        clear_sigxfsz();
+        assert_eq!(
+            check_rlimit_fsize_positioned_write(&wv_pos, 3000, 6000, 0),
+            Ok(1096)
+        );
+        assert!(!is_sigxfsz_pending());
+        assert_eq!(
+            check_rlimit_fsize_positioned_write(&wv_pos, 4096, 3000, 0),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(is_sigxfsz_pending());
+        let _ = proc_arc.lock().remove_fd(wv_fd);
+
+        // 4. sendfile, copy_file_range, splice enforce RLIMIT_FSIZE on regular-file destinations
+        let (_, src_8k) = make_reg(604, buf_8k.clone(), true);
+        let (dst_sf_st, dst_sf_fd) = make_reg(605, Vec::new(), true);
+        clear_sigxfsz();
+        assert_eq!(
+            sys_sendfile_resolved(&src_8k, &dst_sf_fd, Some(0), 8192, |_| Ok(())),
+            Ok(4096)
+        );
+        assert_eq!(dst_sf_st.lock().buf.len(), 4096);
+        assert!(!is_sigxfsz_pending());
+        assert_eq!(
+            sys_sendfile_resolved(&src_8k, &dst_sf_fd, Some(0), 8192, |_| Ok(())),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(is_sigxfsz_pending());
+
+        let (dst_cfr_st, dst_cfr_fd) = make_reg(606, Vec::new(), true);
+        clear_sigxfsz();
+        assert_eq!(
+            sys_copy_file_range_resolved(
+                &src_8k,
+                &dst_cfr_fd,
+                Some(0),
+                Some(1024),
+                8192,
+                |_| Ok(()),
+                |_| Ok(()),
+            ),
+            Ok(3072)
+        );
+        assert_eq!(dst_cfr_st.lock().buf.len(), 4096);
+        assert!(!is_sigxfsz_pending());
+        assert_eq!(
+            sys_copy_file_range_resolved(
+                &src_8k,
+                &dst_cfr_fd,
+                Some(0),
+                Some(4096),
+                64,
+                |_| Ok(()),
+                |_| Ok(()),
+            ),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(is_sigxfsz_pending());
+
+        let sp_queue = Arc::new(spin::Mutex::new(buf_8k.clone()));
+        let sp_pipe = FileDescriptor::try_new(
+            MockPipeRead {
+                id: 779,
+                queue: Arc::clone(&sp_queue),
+            },
+            mm::HeapClass::Vfs,
+        )
+        .unwrap();
+        let (dst_sp_st, dst_sp_fd) = make_reg(607, Vec::new(), true);
+        clear_sigxfsz();
+        let (sp_n, _, _, _) = sys_splice_resolved(
+            sp_pipe.try_clone().unwrap(),
+            Some(779),
+            None,
+            dst_sp_fd.try_clone().unwrap(),
+            None,
+            Some(0),
+            8192,
+            false,
+        )
+        .unwrap();
+        assert_eq!(sp_n, 4096);
+        assert_eq!(dst_sp_st.lock().buf.len(), 4096);
+        assert_eq!(sp_queue.lock().len(), 4096);
+        assert!(!is_sigxfsz_pending());
+        assert_eq!(
+            sys_splice_resolved(
+                sp_pipe,
+                Some(779),
+                None,
+                dst_sp_fd,
+                None,
+                Some(4096),
+                64,
+                false
+            ),
+            Err(SyscallError::EFBIG)
+        );
+        assert_eq!(
+            sp_queue.lock().len(),
+            4096,
+            "splice failing with EFBIG must not consume pipe bytes"
+        );
+        assert!(is_sigxfsz_pending());
+
+        // 5. Non-regular file writes ignore RLIMIT_FSIZE (matching Linux S_ISREG check)
+        clear_sigxfsz();
+        let (_, dev_file) = make_reg(608, Vec::new(), false);
+        let dev_fd = proc_arc.lock().allocate_fd(dev_file).unwrap();
+        assert_eq!(
+            dispatch_pinned_write_with_flags(
+                pin_write_fd(dev_fd, Some(&proc_arc)).unwrap(),
+                buf_8k.as_ptr(),
+                buf_8k.len(),
+                buf_8k.len(),
+                0,
+                copy_from_host_slice(&buf_8k),
+            ),
+            Ok(8192)
+        );
+        assert!(!is_sigxfsz_pending());
+        let _ = proc_arc.lock().remove_fd(dev_fd);
+
+        // 6. Fast-leaf write/truncate/copy entry points bail out (`None`) under finite RLIMIT_FSIZE
+        let files_ptr = {
+            let proc = proc_arc.lock();
+            Arc::as_ptr(&proc.files) as usize
+        };
+        assert!(sys_write_fast_on_cpu(0, pid, 0, buf_8k.as_ptr(), 64, files_ptr, 1).is_none());
+        assert!(sys_pwrite64_fast_on_cpu(0, pid, files_ptr, 0, buf_8k.as_ptr(), 64, 0).is_none());
+        assert!(sys_writev_fast_on_cpu(files_ptr, 0, wv_iovs.as_ptr(), 1).is_none());
+        assert!(
+            sys_pwritev_fast_on_cpu(0, pid, files_ptr, 0, wv_iovs.as_ptr(), 1, 0, 0, 0).is_none()
+        );
+        assert!(sys_ftruncate_fast_on_cpu(0, pid, 0, 8192).is_none());
+        assert!(sys_truncate_abs_fast(b"/tmp/x\0".as_ptr(), 8192, 0, 0, 0).is_none());
+        let mut off0 = 0i64;
+        assert!(sys_sendfile_fast_on_cpu(0, pid, files_ptr, 0, 1, &mut off0, 64).is_none());
+        let mut off1 = 0i64;
+        assert!(sys_copy_file_range_fast_on_cpu(
+            0, pid, files_ptr, 0, &mut off0, 1, &mut off1, 64, 0
+        )
+        .is_none());
+
+        // 7. Helper newsize check: growing > limit fails with SIGXFSZ + EFBIG; shrinking succeeds.
+        clear_sigxfsz();
+        assert_eq!(
+            crate::process::check_rlimit_fsize_newsize(8192, 6000),
+            Ok(())
+        );
+        assert!(!is_sigxfsz_pending());
+        assert_eq!(
+            crate::process::check_rlimit_fsize_newsize(1024, 4096),
+            Ok(())
+        );
+        assert!(!is_sigxfsz_pending());
+        assert_eq!(
+            crate::process::check_rlimit_fsize_newsize(1024, 4097),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(is_sigxfsz_pending());
+
+        // 8. Unblocked default SIGXFSZ disposition triggers fatal termination
+        //    metadata (`term_sig == 25`, `pending_kill == true`) alongside EFBIG.
+        clear_sigxfsz();
+        proc_arc.lock().blocked &= !crate::signal::Signal::SIGXFSZ.bit();
+        assert_eq!(
+            crate::process::check_rlimit_fsize_newsize(1024, 4097),
+            Err(SyscallError::EFBIG)
+        );
+        {
+            let p = proc_arc.lock();
+            assert!(p.pending_signals.is_pending(crate::signal::Signal::SIGXFSZ));
+            assert!(p.pending_kill.load(core::sync::atomic::Ordering::Acquire));
+            assert_eq!(p.term_sig, 25);
+        }
+
+        // Restore RLIMIT_FSIZE to RLIM_INFINITY cleanly.
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = crate::process::RLIM_INFINITY;
     }
 }
