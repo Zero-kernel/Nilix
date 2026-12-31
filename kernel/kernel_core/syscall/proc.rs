@@ -5289,54 +5289,85 @@ mod selective_wait_tests {
             p.bump_task_slow_event_seq();
         }
 
-        // Case 3 (exact `poll(pidfd)` + `waitid(P_PIDFD, ..., WNOHANG)` race):
-        // `live() == 0` already published, `teardown_done` still false while
-        // `terminate_process()` finishes.
+        // Case 3: `teardown_done == false` (even with `live() == 0`) must NOT
+        // block `WNOHANG` (teardown can sleep on swap I/O or `UPROBE_ADMIN`),
+        // and `PidFdInstance::poll_readiness()` must likewise stay non-readable
+        // until `teardown_done && members() == 1 && !ptrace_exit_pending_reap`.
+        let pfd = crate::event_fd::create_pidfd(child_pid, child.lock().generation, true)
+            .expect("create pidfd");
+        struct PidFdCleanup(u64);
+        impl Drop for PidFdCleanup {
+            fn drop(&mut self) {
+                crate::event_fd::close_pidfd(self.0);
+            }
+        }
+        let _pfd_cleanup = PidFdCleanup(pfd.id);
         {
             let c = child.lock();
             c.teardown_done
                 .store(false, core::sync::atomic::Ordering::Release);
             c.on_cpu.store(true, core::sync::atomic::Ordering::Release);
+            assert!(!is_exiting_zombie_in_flight(&c, child_pid));
         }
-        std::thread::scope(|threads| {
-            let parent_ref = &parent;
-            let child_ref = &child;
-            let finisher = threads.spawn(move || {
-                let deadline = Instant::now() + HANDOFF_TIMEOUT;
-                while parent_ref.lock().state != ProcessState::Blocked {
-                    assert!(Instant::now() < deadline);
-                    std::thread::yield_now();
-                }
-                {
-                    let c = child_ref.lock();
-                    c.teardown_done
-                        .store(true, core::sync::atomic::Ordering::Release);
-                    c.on_cpu.store(false, core::sync::atomic::Ordering::Release);
-                }
-                assert!(parent_ref.lock().wake_for_child_exit(child_pid, 2));
-            });
-            let outcome = wait_reap_core_with_parent(
-                WaitTarget::Pid(child_pid),
-                true,
-                true,
-                |_| Ok(()),
-                Some(parent.clone()),
-            )
-            .expect("WNOHANG must settle teardown_done when live()==0")
-            .expect("WNOHANG must report exited child");
-            finisher.join().unwrap();
-            assert_eq!(outcome.global_pid, child_pid);
-        });
+        assert!(
+            !pfd.poll_readiness().readable,
+            "pidfd must not become readable while teardown_done is false"
+        );
+        assert!(wait_reap_core_with_parent(
+            WaitTarget::Pid(child_pid),
+            true,
+            true,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+
+        // Restore `teardown_done = true`; now pidfd becomes readable and
+        // `opts.exited == false` (`WSTOPPED | WNOHANG`) must still return
+        // `Ok(None)` immediately without settling the exiting zombie.
+        {
+            let c = child.lock();
+            c.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+            assert!(is_exiting_zombie_in_flight(&c, child_pid));
+        }
+        assert!(
+            pfd.poll_readiness().readable,
+            "pidfd must become readable once teardown_done && members()==1 && !ptrace_exit_pending_reap"
+        );
+        assert!(wait_reap_core_opts(
+            WaitTarget::Pid(child_pid),
+            WaitOptions {
+                nohang: true,
+                nowait: true,
+                exited: false,
+                stopped: true,
+                continued: false,
+                clone_filter: WaitCloneFilter::NonCloneOnly,
+                no_thread: false,
+            },
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+        child
+            .lock()
+            .on_cpu
+            .store(false, core::sync::atomic::Ordering::Release);
 
         // Case 4: Reserved for a non-child tracer (`ptrace_exit_pending_reap=true`)
-        // or a Zombie leader whose sibling thread is still alive
-        // (`members()==2, live()==1`) must return `Ok(None)` immediately under
-        // WNOHANG without blocking.
+        // or a Zombie leader with another member still in the thread group
+        // (`members()==2`, whether live or still being reaped) must return
+        // `Ok(None)` immediately under WNOHANG without blocking, and keep pidfd
+        // non-readable.
         {
             let mut c = child.lock();
             c.ptrace_exit_pending_reap = true;
             assert!(!is_exiting_zombie_in_flight(&c, child_pid));
         }
+        assert!(!pfd.poll_readiness().readable);
         assert!(wait_reap_core_with_parent(
             WaitTarget::Pid(child_pid),
             true,
@@ -5354,6 +5385,26 @@ mod selective_wait_tests {
             assert_eq!(c.thread_group.live(), 1);
             assert!(!is_exiting_zombie_in_flight(&c, child_pid));
         }
+        assert!(!pfd.poll_readiness().readable);
+        assert!(wait_reap_core_with_parent(
+            WaitTarget::Pid(child_pid),
+            true,
+            true,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+        // Even after the second thread drops `live()` to 0, `members() == 2`
+        // still means `cleanup_zombie` has not finished; WNOHANG must not block.
+        {
+            let c = child.lock();
+            assert!(c.thread_group.leave_live());
+            assert_eq!(c.thread_group.members(), 2);
+            assert_eq!(c.thread_group.live(), 0);
+            assert!(!is_exiting_zombie_in_flight(&c, child_pid));
+        }
+        assert!(!pfd.poll_readiness().readable);
         assert!(wait_reap_core_with_parent(
             WaitTarget::Pid(child_pid),
             true,
@@ -5380,6 +5431,14 @@ mod selective_wait_tests {
                 .store(true, core::sync::atomic::Ordering::Release);
             assert!(t.thread_group.leave_live());
         }
+        // Also verify pending non-fatal SIGUSR1 does not cause EINTR on group WNOHANG.
+        {
+            let mut c = fx.caller.lock();
+            let idx = (crate::signal::Signal::SIGUSR1.as_u8() - 1) as usize;
+            c.sigactions.lock()[idx].handler = 0x40_1000;
+            c.pending_signals.set(crate::signal::Signal::SIGUSR1);
+            c.bump_task_slow_event_seq();
+        }
         std::thread::scope(|threads| {
             let target_ref = &fx.target;
             let finisher = threads.spawn(move || {
@@ -5401,6 +5460,32 @@ mod selective_wait_tests {
             finisher.join().unwrap();
             fx.assert_target(res);
         });
+        {
+            let mut c = fx.caller.lock();
+            c.pending_signals.clear(crate::signal::Signal::SIGUSR1);
+            c.bump_task_slow_event_seq();
+        }
+
+        // With `teardown_done == false`, group WNOHANG must return `Ok(None)` immediately.
+        fx.target
+            .lock()
+            .teardown_done
+            .store(false, core::sync::atomic::Ordering::Release);
+        assert!(wait_reap_group(
+            WaitTarget::Pid(4),
+            true,
+            true,
+            |_| Ok(()),
+            fx.base + 1,
+            &fx.caller,
+            &fx.group,
+        )
+        .unwrap()
+        .is_none());
+        fx.target
+            .lock()
+            .teardown_done
+            .store(true, core::sync::atomic::Ordering::Release);
 
         // With a live sibling thread still running in the target's group,
         // multi-threaded WNOHANG must return `Ok(None)` immediately.
@@ -5497,30 +5582,29 @@ fn has_matching_ptrace_exit_report(
     })
 }
 
-/// Returns `true` when a matched Zombie group leader has no live threads left
-/// in its thread group (`live() == 0`, or sole remaining member with
-/// `teardown_done == true`) and is only waiting on bounded in-kernel exit
-/// teardown, dead non-leader autoreap, or `finish_pending_prev()` switch-out
-/// (`!on_cpu && !switch_reap_pending`) before becoming reapable.
+/// True if `child` is a natural child group leader that has completed exit
+/// teardown as the sole remaining member of its thread group (`teardown_done &&
+/// members() == 1 && !autoreap && !ptrace_exit_pending_reap`).
 ///
-/// Mirrors Linux `wait_task_zombie()` (`smp_cond_load_acquire(&p->on_cpu, !VAL)`):
-/// once `SIGCHLD` or `pidfd` `POLLIN` can be observed for an exiting child,
-/// `wait4`/`waitid(..., WNOHANG)` must settle this microsecond switch-out window
-/// and reap the child rather than returning `0` and stranding callers like GNU
-/// `timeout` (`waitpid(WNOHANG)` + `sigsuspend`). A Zombie leader whose sibling
-/// threads are still alive (`live() > 0 && members() > 1`) returns `false` so
-/// `WNOHANG` never blocks on running user-space threads.
+/// Callers consult this only after `!reapable` confirms `on_cpu ||
+/// switch_reap_pending`, mirroring Linux `wait_task_zombie()`
+/// (`smp_cond_load_acquire(&p->on_cpu, !VAL)`) so `wait4`/`waitid(..., WNOHANG)`
+/// settles the terminal switch-out handoff after `SIGCHLD` / `pidfd` `POLLIN`
+/// instead of returning `0` and stranding callers like GNU `timeout`.
+///
+/// Deliberately excludes `teardown_done == false` and `members() > 1` so
+/// `WNOHANG` never blocks across sleepable teardown (swap I/O, `UPROBE_ADMIN`,
+/// cgroup-throttled sibling cleanup) or livelocks `SCHED_FIFO`/`SCHED_RR` callers.
 #[inline]
 fn is_exiting_zombie_in_flight(child: &crate::process::Process, child_pid: ProcessId) -> bool {
     child.state == ProcessState::Zombie
         && child.tgid == child_pid
         && !child.autoreap
         && !child.ptrace_exit_pending_reap
-        && (child.thread_group.live() == 0
-            || (child
-                .teardown_done
-                .load(core::sync::atomic::Ordering::Acquire)
-                && child.thread_group.members() == 1))
+        && child
+            .teardown_done
+            .load(core::sync::atomic::Ordering::Acquire)
+        && child.thread_group.members() == 1
 }
 
 pub(super) fn wait_reap_core_opts<W>(
@@ -5664,6 +5748,7 @@ where
         FastWaitCheck::SlowPath => {}
     }
 
+    let mut unprepped_inflight_spins: u32 = 0;
     loop {
         // C3 repair 3 (#90): this CPU's wait sequence before the pass, for the
         // halt at the end of it.
@@ -6112,10 +6197,10 @@ where
         // A selected zombie whose teardown/switch-out is still in flight: the
         // wake was genuine, only early (wake_reaper_after_switch follows).
         let mut selected_zombie_pending = false;
-        // Subset of `selected_zombie_pending` strictly bounded to an exiting
-        // thread group (`live() == 0` / sole torn-down member) or transient
-        // non-child ptrace exit handoff, which `WNOHANG` must settle rather
-        // than returning `0` after `SIGCHLD` / `pidfd` `POLLIN`.
+        // Subset of `selected_zombie_pending` strictly bounded to a sole
+        // torn-down exiting leader finishing its switch-out (`on_cpu` /
+        // `switch_reap_pending`), which `WNOHANG` settles rather than returning
+        // `0` after `SIGCHLD` / `pidfd` `POLLIN`.
         let mut nohang_zombie_in_flight = false;
         // `(child_pid, event, view_pid, is_ptrace_only, child_gen, uid)` —
         // `is_ptrace_only` is true for ptrace stops AND non-child ptrace exit reports (never reap).
@@ -6540,11 +6625,11 @@ where
 
         // WNOHANG — nothing reapable right now, so undo the published Blocked
         // state and report "nothing yet" instead of blocking, EXCEPT when a
-        // matched exiting zombie is still finishing its bounded in-kernel
-        // teardown / switch-out (`!on_cpu && !switch_reap_pending`). Returning
-        // 0 after `SIGCHLD` or `pidfd` `POLLIN` was already delivered violates
-        // POSIX and strands `waitpid(..., WNOHANG)` + `sigsuspend` loops such
-        // as GNU `timeout`.
+        // matched torn-down sole-member zombie is still finishing its terminal
+        // switch-out (`on_cpu || switch_reap_pending`). Returning 0 after
+        // `SIGCHLD` or `pidfd` `POLLIN` was already delivered violates POSIX
+        // and strands `waitpid(..., WNOHANG)` + `sigsuspend` loops such as GNU
+        // `timeout`.
         if nohang && !nohang_zombie_in_flight {
             let mut proc = parent.lock();
             proc.enter_ready_at(crate::get_ticks());
@@ -6555,10 +6640,17 @@ where
         if !prepared {
             // A child may have been adopted between identity resolution and
             // this scan, or `WNOHANG` stayed Ready because a non-fatal signal
-            // is pending while settling an in-flight exiting zombie.
+            // is pending while settling a torn-down zombie's switch-out.
             if nohang && nohang_zombie_in_flight {
-                crate::force_reschedule();
-                core::hint::spin_loop();
+                unprepped_inflight_spins = unprepped_inflight_spins.saturating_add(1);
+                if unprepped_inflight_spins <= 16 {
+                    crate::force_reschedule();
+                    for _ in 0..16 {
+                        core::hint::spin_loop();
+                    }
+                } else {
+                    yield_and_halt();
+                }
             }
             continue;
         }
@@ -6682,6 +6774,7 @@ where
     };
     group.note_child_waiter(true);
     let _waiter = ChildWaiter(group);
+    let mut inflight_spins: u32 = 0;
     loop {
         // C3 repair 3 (#90): this CPU's wait sequence before the pass.
         let snapshot = crate::wait_kick::snapshot();
@@ -6713,8 +6806,8 @@ where
         let mut grew = false;
         // A candidate that becomes reapable without a report: poll for it.
         let mut transient = false;
-        // Unclaimed in-flight exiting zombie (or non-child ptrace exit handoff)
-        // that `WNOHANG` must settle rather than returning `0`.
+        // Sole torn-down exiting leader still finishing switch-out (`on_cpu` /
+        // `switch_reap_pending`) that `WNOHANG` settles rather than returning `0`.
         let mut nohang_zombie_in_flight = false;
         // (child, event, view pid, ptrace_owner, child_gen, cached_uid)
         let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
@@ -6875,7 +6968,7 @@ where
                             .switch_reap_pending
                             .load(core::sync::atomic::Ordering::Acquire);
                     if !reapable {
-                        transient |= reportable || in_flight;
+                        transient |= reportable;
                         nohang_zombie_in_flight |= in_flight;
                         if child.thread_group.live() == 0 {
                             continue;
@@ -7206,7 +7299,15 @@ where
             return Ok(None);
         }
         if transient || nohang_zombie_in_flight {
-            yield_and_halt();
+            if nohang && nohang_zombie_in_flight && inflight_spins < 16 {
+                inflight_spins += 1;
+                crate::force_reschedule();
+                for _ in 0..16 {
+                    core::hint::spin_loop();
+                }
+            } else {
+                yield_and_halt();
+            }
             continue;
         }
         let mut pre_block_abort = false;

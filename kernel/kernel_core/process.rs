@@ -36247,12 +36247,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // Probe and descriptor cleanup already completed while schedulable.
         crate::time::cleanup_thread_posix_timers(pid, generation);
         if last_live {
-            // Wake any poll/select/epoll waiters watching a pidfd for this thread group.
-            if crate::wait_key::has_active_waiters() {
-                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));
-            }
             // Reclaim all interval timers, POSIX timers, and POSIX MQ notifications
-            // owned by this process.
+            // owned by this process. (PidFd `POLLIN` readiness is notified once
+            // `teardown_done && members() == 1 && !ptrace_exit_pending_reap` in
+            // `notify_parent_of_group_exit` so `poll(pidfd)` + `waitid(P_PIDFD,
+            // WNOHANG)` never observes `POLLIN` mid-teardown.)
             own_group.disarm_cpu_itimers();
             crate::time::cleanup_all_timers_for_process(tgid);
             crate::ipc_sysv::cleanup_mq_notify_for_process(tgid, own_group.id());
@@ -37095,6 +37094,17 @@ fn notify_parent_of_group_exit(
     leader_group: &Arc<ThreadGroup>,
     self_exit_on_cpu: bool,
 ) {
+    // Wake any poll/select/epoll/io_uring waiters watching a pidfd for this
+    // thread group unconditionally at entry — strictly outside `PROCESS_TABLE`
+    // and BEFORE the cross-process adoption stand-down check below, so a
+    // concurrent `reparent_orphans` -> `transfer_notified_parent_locked` can
+    // never cause `WaitKey::PidFd` notification to be skipped. Every caller
+    // has already published `Zombie && teardown_done && members() == 1 &&
+    // !ptrace_exit_pending_reap` prior to claiming parent notification.
+    if crate::wait_key::has_active_waiters() {
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(leader_pid as u64));
+    }
+
     struct LiveLeaderHandle {
         leader_arc: ProcessArc,
         can_autoreap: bool,
