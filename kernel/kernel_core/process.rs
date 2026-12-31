@@ -40000,23 +40000,14 @@ pub(crate) fn request_namespace_exit_locked(
     post
 }
 
-/// G8: claim zombie `pid` for one waiter; false when another waiter of
-/// the parent's group already holds it. Released by `release_wait_reap` when
-/// the report fails, so the zombie stays reapable.
-pub(crate) fn claim_wait_reap(pid: ProcessId) -> bool {
-    get_process(pid).is_some_and(|child| {
-        child
-            .lock()
-            .wait_claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    })
-}
-
-/// G8: undo `claim_wait_reap` after a failed report.
-pub(crate) fn release_wait_reap(pid: ProcessId) {
+/// G8: undo a locked `wait_claimed` CAS after a failed report, validating
+/// `expected_generation` so a recycled PID can never have its flag mutated.
+pub(crate) fn release_wait_reap_with_generation(pid: ProcessId, expected_generation: u64) {
     if let Some(child) = get_process(pid) {
-        child.lock().wait_claimed.store(false, Ordering::Release);
+        let g = child.lock();
+        if g.generation == expected_generation {
+            g.wait_claimed.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -40253,18 +40244,25 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
                 None
             }
         };
-        // Membership follows the table slot. When the last
-        // non-leader leaves a group whose leader is already a torn-down zombie,
-        // this removal is what makes the group reportable to its parent.
+        // Membership follows the table slot. When the last non-leader leaves a
+        // group whose leader is already a torn-down zombie, finalize the
+        // leader's `autoreap` / coredump metadata BEFORE `leave_locked()` drops
+        // `members` from 2 -> 1 so a concurrent lockless `DirectCandidate` /
+        // `WNOWAIT` waiter cannot observe `members() == 1 && !autoreap` before
+        // the parent's `SIGCHLD = SIG_IGN` / `SA_NOCLDWAIT` decision commits.
         let group_report =
             result
                 .as_ref()
                 .and_then(|(_, _, reaped_pid, _, tgid, _, _, group, _)| {
+                    let becoming_last = *tgid != *reaped_pid && group.members() == 2;
+                    let report = if becoming_last {
+                        claim_group_exit_report_locked(&table, *tgid, group)
+                    } else {
+                        None
+                    };
                     let remaining = group.leave_locked();
-                    if *tgid == *reaped_pid || remaining != 1 {
-                        return None;
-                    }
-                    claim_group_exit_report_locked(&table, *tgid, group)
+                    debug_assert!(!becoming_last || remaining == 1);
+                    report
                 });
         let retired = result
             .as_ref()
