@@ -32,6 +32,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 TOOLCHAIN = "nightly-2025-12-08"
 ELF_MAGIC = b"\x7fELF"
@@ -1193,6 +1194,165 @@ ffffffff8010056c: call 0xffffffff80200000 <__stack_chk_fail>
             raise AssertionError("uninstrumented disassembly was not rejected")
         except OracleError:
             pass
+
+    # End-to-end synthetic ELF64 tests for `verify_stack_protector_elf` covering
+    # `.symtab` + `.rela.dyn` extraction and rejection of missing or wrong-flag
+    # `__stack_chk_guard` / `__stack_chk_fail` symbols.
+    def _build_synthetic_sp_elf(
+        *,
+        guard_flags: int = SHF_ALLOC | SHF_WRITE,
+        fail_flags: int = SHF_ALLOC | SHF_EXECINSTR,
+        include_guard: bool = True,
+        include_fail: bool = True,
+        include_rela: bool = True,
+    ) -> bytes:
+        guard_va = 0xFFFFFFFF81200000
+        fail_va = 0xFFFFFFFF80200000
+        guard_got_va = 0xFFFFFFFF81001000
+        fail_got_va = 0xFFFFFFFF81001008
+
+        def _s64(val: int) -> int:
+            return struct.unpack("<q", struct.pack("<Q", val))[0]
+
+        shstrtab = b"\x00.text\x00.data\x00.strtab\x00.symtab\x00.rela.dyn\x00.shstrtab\x00"
+        sh_name_text = shstrtab.index(b".text\x00")
+        sh_name_data = shstrtab.index(b".data\x00")
+        sh_name_strtab = shstrtab.index(b".strtab\x00")
+        sh_name_symtab = shstrtab.index(b".symtab\x00")
+        sh_name_rela = shstrtab.index(b".rela.dyn\x00")
+        sh_name_shstrtab = shstrtab.index(b".shstrtab\x00")
+
+        strtab = b"\x00__stack_chk_guard\x00__stack_chk_fail\x00"
+        sym_name_guard = strtab.index(b"__stack_chk_guard\x00")
+        sym_name_fail = strtab.index(b"__stack_chk_fail\x00")
+
+        symtab_entries = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]
+        if include_guard:
+            symtab_entries.append(
+                struct.pack("<IBBHQQ", sym_name_guard, (1 << 4) | STT_OBJECT, 0, 2, guard_va, 8)
+            )
+        if include_fail:
+            symtab_entries.append(
+                struct.pack("<IBBHQQ", sym_name_fail, (1 << 4) | STT_FUNC, 0, 1, fail_va, 16)
+            )
+        symtab = b"".join(symtab_entries)
+
+        if include_rela:
+            rela = b"".join(
+                [
+                    struct.pack("<QQq", guard_got_va, R_X86_64_RELATIVE, _s64(guard_va)),
+                    struct.pack("<QQq", fail_got_va, R_X86_64_RELATIVE, _s64(fail_va)),
+                ]
+            )
+        else:
+            rela = b""
+
+        text_bytes = b"\x90" * 16
+        data_bytes = b"\x00" * 8
+
+        # Layout: ELF64 header (64B) | section payloads | section header table (7 * 64B)
+        off = 64
+        text_off = off
+        off += len(text_bytes)
+        data_off = off
+        off += len(data_bytes)
+        strtab_off = off
+        off += len(strtab)
+        symtab_off = off
+        off += len(symtab)
+        rela_off = off
+        off += len(rela)
+        shstrtab_off = off
+        off += len(shstrtab)
+        shoff = off
+
+        def _shdr(
+            name: int,
+            sh_type: int,
+            flags: int,
+            addr: int,
+            file_off: int,
+            size: int,
+            link: int = 0,
+            entsize: int = 0,
+        ) -> bytes:
+            return struct.pack(
+                "<IIQQQQIIQQ",
+                name,
+                sh_type,
+                flags,
+                addr,
+                file_off,
+                size,
+                link,
+                0,
+                8,
+                entsize,
+            )
+
+        SHT_PROGBITS = 1
+        SHT_STRTAB = 3
+        shdrs = b"".join(
+            [
+                _shdr(0, 0, 0, 0, 0, 0),
+                _shdr(sh_name_text, SHT_PROGBITS, fail_flags, fail_va, text_off, len(text_bytes)),
+                _shdr(sh_name_data, SHT_PROGBITS, guard_flags, guard_va, data_off, len(data_bytes)),
+                _shdr(sh_name_strtab, SHT_STRTAB, 0, 0, strtab_off, len(strtab)),
+                _shdr(sh_name_symtab, SHT_SYMTAB, 0, 0, symtab_off, len(symtab), link=3, entsize=24),
+                _shdr(sh_name_rela, SHT_RELA, 0, 0, rela_off, len(rela), entsize=24),
+                _shdr(sh_name_shstrtab, SHT_STRTAB, 0, 0, shstrtab_off, len(shstrtab)),
+            ]
+        )
+
+        e_ident = ELF_MAGIC + bytes([ELFCLASS64, ELFDATA2LSB, 1]) + (b"\x00" * 9)
+        ehdr = struct.pack(
+            "<16sHHIQQQIHHHHHH",
+            e_ident,
+            3,  # ET_DYN
+            EM_X86_64,
+            1,
+            0,
+            0,
+            shoff,
+            0,
+            64,
+            0,
+            0,
+            64,
+            7,
+            6,
+        )
+        return ehdr + text_bytes + data_bytes + strtab + symtab + rela + shstrtab + shdrs
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        valid_elf = tmp / "valid_sp.elf"
+        valid_elf.write_bytes(_build_synthetic_sp_elf())
+        elf_report = verify_stack_protector_elf(valid_elf, sp_good)
+        assert elf_report["guard_addr"] == "0xffffffff81200000"
+        assert elf_report["fail_addr"] == "0xffffffff80200000"
+        assert elf_report["guard_refs"] == 1 and elf_report["fail_refs"] == 1
+
+        negative_elf_cases = [
+            ("missing __stack_chk_guard", dict(include_guard=False)),
+            ("missing __stack_chk_fail", dict(include_fail=False)),
+            ("non-writable __stack_chk_guard", dict(guard_flags=SHF_ALLOC)),
+            (
+                "executable __stack_chk_guard",
+                dict(guard_flags=SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR),
+            ),
+            ("non-executable __stack_chk_fail", dict(fail_flags=SHF_ALLOC | SHF_WRITE)),
+            ("non-alloc __stack_chk_fail", dict(fail_flags=SHF_EXECINSTR)),
+            ("missing .rela.dyn GOT slots", dict(include_rela=False)),
+        ]
+        for idx, (label, kwargs) in enumerate(negative_elf_cases):
+            bad_elf = tmp / f"bad_sp_{idx}.elf"
+            bad_elf.write_bytes(_build_synthetic_sp_elf(**kwargs))
+            try:
+                verify_stack_protector_elf(bad_elf, sp_good)
+                raise AssertionError(f"synthetic ELF case was not rejected: {label}")
+            except OracleError:
+                pass
 
     print("STACK-FRAME-ORACLE SELF-TEST PASS")
 

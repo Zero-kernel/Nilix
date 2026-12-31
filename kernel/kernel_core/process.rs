@@ -742,6 +742,86 @@ fn console_has_exactly_one_input_owner() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn console_input_allowed_respects_ring0_debug_shell_toggle_for_fg_pid1() {
+    struct RestoreConsoleFixture {
+        prev_shell: bool,
+        prev_tty: JobGroup,
+        prev_pid: Option<ProcessId>,
+        prev_slot_1: Option<ProcessArc>,
+    }
+    impl Drop for RestoreConsoleFixture {
+        fn drop(&mut self) {
+            set_ring0_debug_shell_active(self.prev_shell);
+            set_current_pid(self.prev_pid);
+            let _ = set_console_tty_owner_for_test(self.prev_tty);
+            let replaced = {
+                let mut table = PROCESS_TABLE.lock();
+                if table.len() > 1 {
+                    core::mem::replace(&mut table[1], self.prev_slot_1.take())
+                } else {
+                    None
+                }
+            };
+            drop(replaced);
+        }
+    }
+
+    let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    force_init_current_pid();
+
+    let init_pcb = Process::try_new_pcb(1, 0, ProcessNameSnapshot::from_parts("init", ""), 10)
+        .expect("allocate foreground PID 1 PCB");
+    let fg_job = JobGroup::new_session(1);
+    let init_gen = {
+        let mut p = init_pcb.lock();
+        p.state = ProcessState::Ready;
+        p.thread_group.set_job(fg_job);
+        let _ = p.thread_group.try_claim_ctty_console();
+        p.generation
+    };
+
+    let prev_slot_1 = {
+        let mut table = PROCESS_TABLE.lock();
+        if table.len() <= 1 {
+            let missing = 2 - table.len();
+            table
+                .try_reserve_exact(missing)
+                .expect("reserve pid 1 slot");
+            while table.len() <= 1 {
+                table.push_reserved(None).expect("push pid slot");
+            }
+        }
+        table[1].replace(Arc::clone(&init_pcb))
+    };
+    let prev_shell = ring0_debug_shell_active();
+    let prev_tty = set_console_tty_owner_for_test(fg_job);
+    let prev_pid = current_pid();
+    let _restore = RestoreConsoleFixture {
+        prev_shell,
+        prev_tty,
+        prev_pid,
+        prev_slot_1,
+    };
+    set_current_pid(Some(1));
+
+    // With Ring-0 debug shell inactive, foreground PID 1 is allowed on both APIs.
+    set_ring0_debug_shell_active(false);
+    assert!(console_input_allowed());
+    assert!(console_input_allowed_for_pid_gen(1, init_gen));
+    assert!(!console_input_allowed_for_pid_gen(
+        1,
+        init_gen.wrapping_add(1)
+    ));
+
+    // With Ring-0 debug shell active, both APIs reject foreground Ring-3 PID 1.
+    set_ring0_debug_shell_active(true);
+    assert!(!console_input_allowed());
+    assert!(!console_input_allowed_for_pid_gen(1, init_gen));
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ConsoleFile {
     pub(crate) readable: bool,
