@@ -5929,6 +5929,28 @@ impl Inode for Fat32Inode {
         fs.write_at_with_io_lock(self.ino, None, Some(align), data)
     }
 
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        _sync: bool,
+    ) -> Result<(usize, u64), FsError> {
+        if self.is_dir {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let _io = self.io_lock.write();
+        let eof = {
+            let st = fs.state.lock();
+            u64::from(st.metas.get(&self.ino).ok_or(FsError::NotFound)?.size)
+        };
+        let allowed =
+            crate::traits::rlimit_fsize_clamp_len(max_file_size, eof, data.len(), direct_align)
+                .ok_or(FsError::FileTooBig)?;
+        fs.write_at_with_io_lock(self.ino, None, None, &data[..allowed])
+    }
+
     fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
         if self.is_dir {
             return Err(FsError::IsDir);

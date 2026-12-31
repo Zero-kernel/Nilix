@@ -987,12 +987,13 @@ fn check_rlimit_fsize_positioned_write(
     len: usize,
     rwf_flags: u32,
 ) -> Result<usize, SyscallError> {
-    if len == 0 || crate::process::current_rlimit_fsize() == crate::process::RLIM_INFINITY {
+    let rlim = crate::process::current_rlimit_fsize();
+    if len == 0 || rlim == crate::process::RLIM_INFINITY {
         return Ok(len);
     }
     match target {
         PositionedFd::Direct(direct) => {
-            if !direct.is_regular_file() {
+            if !direct.enforces_rlimit_fsize() {
                 return Ok(len);
             }
             let append = (direct.is_append_mode() || (rwf_flags & RWF_APPEND != 0))
@@ -1002,7 +1003,13 @@ fn check_rlimit_fsize_positioned_write(
             } else {
                 offset
             };
-            crate::process::check_rlimit_fsize_write(eff_off, len)
+            crate::process::check_rlimit_fsize_write_aligned(
+                rlim,
+                eff_off,
+                len,
+                direct.direct_io_align(),
+                current_pid(),
+            )
         }
         PositionedFd::Fallback(file) => {
             let Ok(st) = file.stat() else {
@@ -1019,7 +1026,13 @@ fn check_rlimit_fsize_positioned_write(
             } else {
                 offset
             };
-            crate::process::check_rlimit_fsize_write(eff_off, len)
+            crate::process::check_rlimit_fsize_write_aligned(
+                rlim,
+                eff_off,
+                len,
+                None,
+                current_pid(),
+            )
         }
     }
 }
@@ -1031,19 +1044,26 @@ fn check_rlimit_fsize_pinned_write(
     len: usize,
     rwf_flags: u32,
 ) -> Result<usize, SyscallError> {
-    if len == 0 || crate::process::current_rlimit_fsize() == crate::process::RLIM_INFINITY {
+    let rlim = crate::process::current_rlimit_fsize();
+    if len == 0 || rlim == crate::process::RLIM_INFINITY {
         return Ok(len);
     }
     match target {
         PinnedWrite::Console(_) => Ok(len),
         PinnedWrite::Direct { rw: direct, .. } => {
-            if !direct.is_regular_file() {
+            if !direct.enforces_rlimit_fsize() {
                 return Ok(len);
             }
             let Some(eff_off) = direct.current_write_offset(rwf_flags) else {
                 return Ok(len);
             };
-            crate::process::check_rlimit_fsize_write(eff_off, len)
+            crate::process::check_rlimit_fsize_write_aligned(
+                rlim,
+                eff_off,
+                len,
+                direct.direct_io_align(),
+                current_pid(),
+            )
         }
         PinnedWrite::File(file) => {
             if file.fuse_dev_endpoint().is_some() || file.atomic_write_limit() > 0 {
@@ -1063,7 +1083,13 @@ fn check_rlimit_fsize_pinned_write(
             } else {
                 seek_pinned_cur(file, 0)?
             };
-            crate::process::check_rlimit_fsize_write(eff_off, len)
+            crate::process::check_rlimit_fsize_write_aligned(
+                rlim,
+                eff_off,
+                len,
+                None,
+                current_pid(),
+            )
         }
     }
 }
@@ -1092,19 +1118,27 @@ fn pwrite_pinned_with_flags(
             let chunk = (count - total_written).min(PWRITE_CHUNK_BYTES);
             if let Err(e) = copy_in(&mut tmp.as_mut_slice()[..chunk], total_written) {
                 if total_written > 0 {
+                    crate::bdi_flush::balance_dirty_pages();
                     match target {
                         PositionedFd::Direct(direct) => direct.sync_barrier(rwf_flags)?,
                         PositionedFd::Fallback(file) => fallback_fsync_pinned(file, rwf_flags)?,
                     }
-                    crate::bdi_flush::balance_dirty_pages();
                     return Ok(total_written);
                 }
                 return Err(e);
             }
             let res = match target {
-                PositionedFd::Direct(direct) => {
-                    direct.pwrite_flags(cur_off, &tmp.as_slice()[..chunk], rwf_flags)
-                }
+                PositionedFd::Direct(direct) => direct.pwrite_flags_with_rlimit(
+                    cur_off,
+                    &tmp.as_slice()[..chunk],
+                    rwf_flags,
+                    crate::process::current_rlimit_fsize(),
+                    if total_written == 0 {
+                        current_pid()
+                    } else {
+                        None
+                    },
+                ),
                 PositionedFd::Fallback(file) => {
                     fallback_pwrite_pinned(file, &tmp.as_slice()[..chunk], cur_off)
                 }
@@ -1126,11 +1160,11 @@ fn pwrite_pinned_with_flags(
                 }
                 Err(e) => {
                     if total_written > 0 {
+                        crate::bdi_flush::balance_dirty_pages();
                         match target {
                             PositionedFd::Direct(direct) => direct.sync_barrier(rwf_flags)?,
                             PositionedFd::Fallback(file) => fallback_fsync_pinned(file, rwf_flags)?,
                         }
-                        crate::bdi_flush::balance_dirty_pages();
                         return Ok(total_written);
                     }
                     return Err(e);
@@ -1138,11 +1172,11 @@ fn pwrite_pinned_with_flags(
             }
         }
         if total_written > 0 {
+            crate::bdi_flush::balance_dirty_pages();
             match target {
                 PositionedFd::Direct(direct) => direct.sync_barrier(rwf_flags)?,
                 PositionedFd::Fallback(file) => fallback_fsync_pinned(file, rwf_flags)?,
             }
-            crate::bdi_flush::balance_dirty_pages();
         }
         return Ok(total_written);
     }
@@ -1151,10 +1185,11 @@ fn pwrite_pinned_with_flags(
     copy_in(tmp.as_mut_slice(), 0)?;
 
     // Call positioned write (does not mutate fd offset)
-    let res = match target {
+    match target {
         PositionedFd::Direct(direct) => {
             let n = direct.pwrite_flags(offset, tmp.as_slice(), rwf_flags)?;
             if n > 0 {
+                crate::bdi_flush::balance_dirty_pages();
                 direct.sync_barrier(rwf_flags)?;
             }
             Ok(n)
@@ -1162,15 +1197,12 @@ fn pwrite_pinned_with_flags(
         PositionedFd::Fallback(file) => {
             let n = fallback_pwrite_pinned(file, tmp.as_slice(), offset)?;
             if n > 0 {
+                crate::bdi_flush::balance_dirty_pages();
                 fallback_fsync_pinned(file, rwf_flags)?;
             }
             Ok(n)
         }
-    };
-    if matches!(res, Ok(n) if n > 0) {
-        crate::bdi_flush::balance_dirty_pages();
     }
-    res
 }
 
 /// Reconstruct 64-bit signed file offset from Linux x86-64 `(pos_l, pos_h)` pair.
@@ -1403,6 +1435,7 @@ fn pwritev_small_buffered(
                 .pwrite_flags(offset, tmp.as_slice(), rwf_flags)?
                 .min(total_req);
             if n > 0 {
+                crate::bdi_flush::balance_dirty_pages();
                 direct.sync_barrier(rwf_flags)?;
             }
             n
@@ -1413,6 +1446,7 @@ fn pwritev_small_buffered(
             }
             let n = fallback_pwrite_pinned(file, tmp.as_slice(), offset)?.min(total_req);
             if n > 0 {
+                crate::bdi_flush::balance_dirty_pages();
                 fallback_fsync_pinned(file, rwf_flags)?;
             }
             n
@@ -1479,9 +1513,17 @@ fn pwritev_stream_iovecs(
                 }
             };
             let res = match &target {
-                PositionedFd::Direct(direct) => {
-                    direct.pwrite_flags(cur_off, &buf.as_slice()[..copied], rwf_flags)
-                }
+                PositionedFd::Direct(direct) => direct.pwrite_flags_with_rlimit(
+                    cur_off,
+                    &buf.as_slice()[..copied],
+                    rwf_flags,
+                    crate::process::current_rlimit_fsize(),
+                    if total_written == 0 {
+                        current_pid()
+                    } else {
+                        None
+                    },
+                ),
                 PositionedFd::Fallback(file) => {
                     if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
                         Err(SyscallError::EOPNOTSUPP)
@@ -1516,6 +1558,7 @@ fn pwritev_stream_iovecs(
         }
     }
     if total_written > 0 {
+        crate::bdi_flush::balance_dirty_pages();
         match &target {
             PositionedFd::Direct(direct) => {
                 direct.sync_barrier(rwf_flags)?;
@@ -1559,15 +1602,11 @@ fn sys_pwritev_common(
     let write_budget =
         check_rlimit_fsize_positioned_write(&target, offset as u64, total_req, rwf_flags)?;
 
-    let res = if write_budget <= SMALL_IO_STACK_BUF {
+    if write_budget <= SMALL_IO_STACK_BUF {
         pwritev_small_buffered(&iov_array, write_budget, offset as u64, target, rwf_flags)
     } else {
         pwritev_stream_iovecs(&iov_array, write_budget, offset as u64, target, rwf_flags)
-    };
-    if matches!(res, Ok(n) if n > 0) {
-        crate::bdi_flush::balance_dirty_pages();
     }
-    res
 }
 
 /// sys_preadv(295) - vectored positioned read (does not modify fd offset).
@@ -1764,40 +1803,12 @@ fn read_direct_dispatch_with_sink<S: DirectReadSink>(
     sink: &mut S,
 ) -> SyscallResult {
     if count > POSIX_READ_CHUNK_TRIGGER && direct.is_regular_file() {
-        let mut tmp = IoScratchBuffer::try_zeroed(POSIX_READ_CHUNK_BYTES)?;
-        let mut total_read = 0usize;
-        while total_read < count {
-            let chunk = (count - total_read).min(POSIX_READ_CHUNK_BYTES);
-            match direct.read_with_commit(&mut tmp.as_mut_slice()[..chunk], &mut |bytes| {
-                sink.copy_chunk(total_read, bytes)
-            }) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let n = n.min(chunk);
-                    sink.advance(n);
-                    total_read += n;
-                    if n < chunk {
-                        break;
-                    }
-                    if total_read < count {
-                        crate::scheduler_hook::cond_resched();
-                        if current_pid()
-                            .and_then(crate::signal::pending_fatal_signal)
-                            .is_some()
-                        {
-                            break;
-                        }
-                    }
-                }
-                Err(e) => {
-                    if total_read > 0 {
-                        return Ok(total_read);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        return Ok(total_read);
+        let mut tmp = try_admitted_zeroed_io_buffer(POSIX_READ_CHUNK_BYTES)?;
+        return direct.read_chunked_with_commit(tmp.as_mut_slice(), count, &mut |off, bytes| {
+            sink.copy_chunk(off, bytes)?;
+            sink.advance(bytes.len());
+            Ok(())
+        });
     }
 
     let effective_count = if count > POSIX_READ_CHUNK_TRIGGER {
@@ -1844,13 +1855,6 @@ fn read_slow_buffered(
         )?
     };
     Ok(bytes_read.min(effective_count))
-}
-
-#[inline]
-fn write_direct_checked(direct: &crate::poll::OwnedDirectRw, slice: &[u8]) -> SyscallResult {
-    direct.write(slice).inspect_err(|&e| {
-        deliver_sigpipe_if_epipe(e);
-    })
 }
 
 fn write_direct_flags_checked(
@@ -2144,6 +2148,7 @@ fn write_pinned_buffers_capped(
     } else {
         WRITE_CHUNK_TRIGGER
     };
+    let mut written_so_far = 0usize;
     let written = write_segments_capped(iovs, limit, max_total, |ptr, len| {
         let tmp = stage(ptr, len)?;
         let data = tmp.as_slice();
@@ -2156,7 +2161,16 @@ fn write_pinned_buffers_capped(
         let (n, buffered) = match target {
             PinnedWrite::Console(console) => return write_console_chunk(console, data),
             PinnedWrite::Direct { rw: direct, .. } => (
-                direct.write_flags(data, rwf_flags)?,
+                direct.write_flags_with_rlimit(
+                    data,
+                    rwf_flags,
+                    crate::process::current_rlimit_fsize(),
+                    if written_so_far == 0 {
+                        current_pid()
+                    } else {
+                        None
+                    },
+                )?,
                 direct.is_buffered_file(),
             ),
             PinnedWrite::File(file) => {
@@ -2172,6 +2186,7 @@ fn write_pinned_buffers_capped(
                 (n, atomic_limit == 0)
             }
         };
+        written_so_far = written_so_far.saturating_add(n);
         if n > 0 && buffered {
             crate::bdi_flush::balance_dirty_pages();
         }
@@ -2664,33 +2679,23 @@ fn dispatch_pinned_write_with_flags(
                 let mut small = [0u8; 64];
                 copy_in(&mut small[..count], buf)?;
                 let slice = &small[..count];
-                let n = if rwf_flags == 0 {
-                    write_direct_checked(direct, slice)?.min(count)
-                } else {
-                    let n = write_direct_flags_checked(direct, slice, rwf_flags)?.min(count);
-                    if n > 0 {
-                        direct.sync_barrier(rwf_flags)?;
+                let n = write_direct_flags_checked(direct, slice, rwf_flags)?.min(count);
+                if n > 0 {
+                    if direct.is_buffered_file() {
+                        crate::bdi_flush::balance_dirty_pages();
                     }
-                    n
-                };
-                if n > 0 && direct.is_buffered_file() {
-                    crate::bdi_flush::balance_dirty_pages();
+                    direct.sync_barrier(rwf_flags)?;
                 }
                 return Ok(n);
             }
             let mut tmp = IoScratchBuffer::try_zeroed(count)?;
             copy_in(tmp.as_mut_slice(), buf)?;
-            let n = if rwf_flags == 0 {
-                write_direct_checked(direct, tmp.as_slice())?.min(count)
-            } else {
-                let n = write_direct_flags_checked(direct, tmp.as_slice(), rwf_flags)?.min(count);
-                if n > 0 {
-                    direct.sync_barrier(rwf_flags)?;
+            let n = write_direct_flags_checked(direct, tmp.as_slice(), rwf_flags)?.min(count);
+            if n > 0 {
+                if direct.is_buffered_file() {
+                    crate::bdi_flush::balance_dirty_pages();
                 }
-                n
-            };
-            if n > 0 && direct.is_buffered_file() {
-                crate::bdi_flush::balance_dirty_pages();
+                direct.sync_barrier(rwf_flags)?;
             }
             return Ok(n);
         }
@@ -2878,17 +2883,24 @@ pub(super) fn sys_writev_with_flags(
             if let Some(align) = direct.direct_io_align() {
                 validate_direct_io_iovecs(align, &iov_array, None)?;
             }
-            let write_budget = if direct.is_regular_file()
-                && crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY
+            let rlim = crate::process::current_rlimit_fsize();
+            let write_budget = if direct.enforces_rlimit_fsize()
+                && rlim != crate::process::RLIM_INFINITY
             {
                 match direct.current_write_offset(rwf_flags) {
-                    Some(eff_off) => crate::process::check_rlimit_fsize_write(eff_off, total_req)?,
+                    Some(eff_off) => crate::process::check_rlimit_fsize_write_aligned(
+                        rlim,
+                        eff_off,
+                        total_req,
+                        direct.direct_io_align(),
+                        current_pid(),
+                    )?,
                     None => total_req,
                 }
             } else {
                 total_req
             };
-            let res = if write_budget <= SMALL_IO_STACK_BUF {
+            if write_budget <= SMALL_IO_STACK_BUF {
                 writev_direct_small(&direct, &iov_array, write_budget, rwf_flags)
             } else if _pipe.is_some() && write_budget <= 4096 {
                 // Preserve POSIX PIPE_BUF (4096 B) atomicity for anonymous-pipe
@@ -2900,11 +2912,7 @@ pub(super) fn sys_writev_with_flags(
                 write_direct_flags_checked(&direct, record.as_slice(), rwf_flags)
             } else {
                 writev_direct_stream(&direct, &iov_array, write_budget, rwf_flags)
-            };
-            if direct.is_buffered_file() && matches!(res, Ok(n) if n > 0) {
-                crate::bdi_flush::balance_dirty_pages();
             }
-            res
         }
         WriteFd::Socket(
             ResolvedSocketFd::Unix {
@@ -3170,6 +3178,9 @@ fn writev_direct_small(
     let tmp = IoScratchBuffer::try_from_user_iovecs(iovs, total_req)?;
     let written = write_direct_flags_checked(direct, tmp.as_slice(), rwf_flags)?.min(total_req);
     if written > 0 {
+        if direct.is_buffered_file() {
+            crate::bdi_flush::balance_dirty_pages();
+        }
         direct.sync_barrier(rwf_flags)?;
     }
     Ok(written)
@@ -3261,7 +3272,16 @@ fn writev_direct_stream(
                 }
             }
             if flush_len > 0 {
-                match direct.write_flags(&buf.as_slice()[..flush_len], rwf_flags) {
+                match direct.write_flags_with_rlimit(
+                    &buf.as_slice()[..flush_len],
+                    rwf_flags,
+                    crate::process::current_rlimit_fsize(),
+                    if total_written == 0 {
+                        current_pid()
+                    } else {
+                        None
+                    },
+                ) {
                     Ok(w) => {
                         let w = w.min(flush_len);
                         total_written = total_written
@@ -3288,7 +3308,16 @@ fn writev_direct_stream(
         }
     }
     if carry_len > 0 {
-        match direct.write_flags(&utf8_carry[..carry_len], rwf_flags) {
+        match direct.write_flags_with_rlimit(
+            &utf8_carry[..carry_len],
+            rwf_flags,
+            crate::process::current_rlimit_fsize(),
+            if total_written == 0 {
+                current_pid()
+            } else {
+                None
+            },
+        ) {
             Ok(w) => {
                 total_written = total_written
                     .checked_add(w.min(carry_len))
@@ -3303,6 +3332,9 @@ fn writev_direct_stream(
         }
     }
     if total_written > 0 {
+        if direct.is_buffered_file() {
+            crate::bdi_flush::balance_dirty_pages();
+        }
         direct.sync_barrier(rwf_flags)?;
     }
     Ok(total_written)
@@ -6424,12 +6456,20 @@ impl PinnedIoTarget {
         }
     }
 
-    fn write_slice_deferred(&self, data: &[u8], nonblock_override: bool) -> SyscallResult {
+    fn write_slice_deferred_with_rlimit(
+        &self,
+        data: &[u8],
+        nonblock_override: bool,
+        rlimit_fsize: u64,
+        sigxfsz_pid: Option<crate::process::ProcessId>,
+    ) -> SyscallResult {
         match self {
             Self::Console(_) | Self::Socket(_) => self.write_slice(data, nonblock_override),
-            Self::Direct(direct) => direct.write_flags(data, 0).inspect_err(|&e| {
-                deliver_sigpipe_if_epipe(e);
-            }),
+            Self::Direct(direct) => direct
+                .write_flags_with_rlimit(data, 0, rlimit_fsize, sigxfsz_pid)
+                .inspect_err(|&e| {
+                    deliver_sigpipe_if_epipe(e);
+                }),
         }
     }
 
@@ -6514,14 +6554,19 @@ fn sys_sendfile_resolved(
         return Ok(0);
     }
     if let Some(PinnedIoTarget::Direct(ref d)) = out_target {
-        if d.is_regular_file()
-            && crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY
-        {
+        let rlim = crate::process::current_rlimit_fsize();
+        if d.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
             let out_off = match d.current_write_offset(0) {
                 Some(off) => off,
                 None => seek_pinned_cur(out_desc, 0)?,
             };
-            remaining = crate::process::check_rlimit_fsize_write(out_off, remaining)?;
+            remaining = crate::process::check_rlimit_fsize_write_aligned(
+                rlim,
+                out_off,
+                remaining,
+                d.direct_io_align(),
+                current_pid(),
+            )?;
         }
     }
 
@@ -6575,7 +6620,16 @@ fn sys_sendfile_resolved(
                 out_target
                     .as_ref()
                     .expect("non-pipe out_target")
-                    .write_slice_deferred(slice, w_nonblock)
+                    .write_slice_deferred_with_rlimit(
+                        slice,
+                        w_nonblock,
+                        crate::process::current_rlimit_fsize(),
+                        if total == 0 && written_chunk == 0 {
+                            current_pid()
+                        } else {
+                            None
+                        },
+                    )
             };
             match w_res {
                 Ok(0) => {
@@ -6623,11 +6677,11 @@ fn sys_sendfile_resolved(
         }
     }
     if total > 0 {
-        if let Some(ref target) = out_target {
-            target.sync_barrier()?;
-        }
         if out_is_buffered_file {
             crate::bdi_flush::balance_dirty_pages();
+        }
+        if let Some(ref target) = out_target {
+            target.sync_barrier()?;
         }
     }
     if let Some(e) = off_err {
@@ -6728,7 +6782,18 @@ fn sys_copy_file_range_resolved(
     {
         return Err(SyscallError::EFBIG);
     }
-    remaining = crate::process::check_rlimit_fsize_write(start_out, remaining)?;
+    if out_direct.enforces_rlimit_fsize() {
+        let rlim = crate::process::current_rlimit_fsize();
+        if rlim != crate::process::RLIM_INFINITY {
+            remaining = crate::process::check_rlimit_fsize_write_aligned(
+                rlim,
+                start_out,
+                remaining,
+                out_direct.direct_io_align(),
+                current_pid(),
+            )?;
+        }
+    }
 
     let out_is_buffered_file = out_direct.is_buffered_file();
     let mut buf = [0u8; 4096];
@@ -6763,13 +6828,21 @@ fn sys_copy_file_range_resolved(
         let mut written_chunk = 0usize;
         let mut write_err: Option<SyscallError> = None;
         while written_chunk < n {
+            let rlim = crate::process::current_rlimit_fsize();
+            let sig_pid = if total == 0 && written_chunk == 0 {
+                current_pid()
+            } else {
+                None
+            };
             let w_res = match user_off_out {
-                Some(off) => out_direct.pwrite_flags(
+                Some(off) => out_direct.pwrite_flags_with_rlimit(
                     off.saturating_add(written_chunk as u64),
                     &buf[written_chunk..n],
                     0,
+                    rlim,
+                    sig_pid,
                 ),
-                None => out_direct.write_flags(&buf[written_chunk..n], 0),
+                None => out_direct.write_flags_with_rlimit(&buf[written_chunk..n], 0, rlim, sig_pid),
             };
             match w_res {
                 Ok(0) => {
@@ -6822,10 +6895,10 @@ fn sys_copy_file_range_resolved(
         }
     }
     if total > 0 {
-        out_direct.sync_barrier(0)?;
         if out_is_buffered_file {
             crate::bdi_flush::balance_dirty_pages();
         }
+        out_direct.sync_barrier(0)?;
     }
     if let Some(e) = copyout_err {
         return Err(e);
@@ -7002,9 +7075,8 @@ fn sys_splice_resolved(
     }
     if out_pipe.is_none() {
         if let Some(PinnedIoTarget::Direct(ref d)) = out_target {
-            if d.is_regular_file()
-                && crate::process::current_rlimit_fsize() != crate::process::RLIM_INFINITY
-            {
+            let rlim = crate::process::current_rlimit_fsize();
+            if d.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
                 let out_off = match user_off_out {
                     Some(off) => off,
                     None => match d.current_write_offset(0) {
@@ -7012,7 +7084,13 @@ fn sys_splice_resolved(
                         None => seek_pinned_cur(&out_desc, 0)?,
                     },
                 };
-                remaining = crate::process::check_rlimit_fsize_write(out_off, remaining)?;
+                remaining = crate::process::check_rlimit_fsize_write_aligned(
+                    rlim,
+                    out_off,
+                    remaining,
+                    d.direct_io_align(),
+                    current_pid(),
+                )?;
             }
         }
     }
@@ -7155,10 +7233,12 @@ fn sys_splice_resolved(
                         } else {
                             None
                         };
+                        let rlim = crate::process::current_rlimit_fsize();
+                        let sig_pid = if total == 0 { current_pid() } else { None };
                         let r = if let Some(off) = user_off_out {
                             match out_target.as_ref() {
                                 Some(PinnedIoTarget::Direct(direct)) => {
-                                    direct.pwrite_flags(off, data, 0)
+                                    direct.pwrite_flags_with_rlimit(off, data, 0, rlim, sig_pid)
                                 }
                                 _ => Err(SyscallError::ESPIPE),
                             }
@@ -7166,7 +7246,7 @@ fn sys_splice_resolved(
                             out_target
                                 .as_ref()
                                 .expect("non-pipe out_target")
-                                .write_slice_deferred(data, true)
+                                .write_slice_deferred_with_rlimit(data, true, rlim, sig_pid)
                         };
                         if let Some(g) = pre_scope {
                             lease_used = !g.was_mismatched();
@@ -15593,7 +15673,14 @@ mod vfs_abi_tests {
             fn noop_wb(_target: usize, _nonblocking: bool) -> usize {
                 0
             }
-            mm::page_cache::register_writeback_hook(noop_wb);
+            let prev_wb = mm::page_cache::swap_writeback_hook_raw(noop_wb as usize);
+            struct RestoreWritebackHook(usize);
+            impl Drop for RestoreWritebackHook {
+                fn drop(&mut self) {
+                    mm::page_cache::swap_writeback_hook_raw(self.0);
+                }
+            }
+            let _restore_wb = RestoreWritebackHook(prev_wb);
             let max_pages = mm::page_cache::PAGE_CACHE.max_pages().max(1);
             mm::page_cache::add_external_dirty_pages(max_pages);
             struct CleanupDirty(u64);
@@ -16055,6 +16142,149 @@ mod vfs_abi_tests {
             assert!(p.pending_kill.load(core::sync::atomic::Ordering::Acquire));
             assert_eq!(p.term_sig, 25);
         }
+
+        // 9. O_DIRECT aligned RLIMIT_FSIZE clamping: rounds down to alignment
+        //    instead of returning an unaligned length (which would trigger EINVAL),
+        //    and returns EFBIG + SIGXFSZ when remaining headroom < align.
+        clear_sigxfsz();
+        proc_arc.lock().blocked |= crate::signal::Signal::SIGXFSZ.bit();
+        assert_eq!(
+            crate::process::check_rlimit_fsize_write_aligned(5000, 0, 8192, Some(4096), Some(pid)),
+            Ok(4096)
+        );
+        assert!(!is_sigxfsz_pending());
+        assert_eq!(
+            crate::process::check_rlimit_fsize_write_aligned(5000, 4096, 4096, Some(4096), Some(pid)),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(is_sigxfsz_pending());
+
+        // 10. Pseudo-filesystem regular files (`enforces_rlimit_fsize() == false`)
+        //     remain writable even when `RLIMIT_FSIZE == 0` (e.g. `/proc/<pid>/mem`).
+        clear_sigxfsz();
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 0;
+        struct PseudoRegDirect(Arc<spin::Mutex<MemRwState>>);
+        impl crate::poll::DirectRwInline for PseudoRegDirect {
+            fn is_regular_file(&self) -> bool {
+                true
+            }
+            fn enforces_rlimit_fsize(&self) -> bool {
+                false
+            }
+            fn current_write_offset(&self, _rwf_flags: u32) -> Option<u64> {
+                Some(self.0.lock().pos as u64)
+            }
+            fn write(&self, data: &[u8]) -> SyscallResult {
+                let mut st = self.0.lock();
+                st.buf.extend_from_slice(data);
+                st.pos += data.len();
+                Ok(data.len())
+            }
+            fn write_flags(&self, data: &[u8], _rwf_flags: u32) -> SyscallResult {
+                self.write(data)
+            }
+            fn pwrite(&self, offset: u64, data: &[u8]) -> SyscallResult {
+                let mut st = self.0.lock();
+                let end = offset as usize + data.len();
+                if st.buf.len() < end {
+                    st.buf.resize(end, 0);
+                }
+                st.buf[offset as usize..end].copy_from_slice(data);
+                Ok(data.len())
+            }
+            fn pwrite_flags(&self, offset: u64, data: &[u8], _rwf_flags: u32) -> SyscallResult {
+                self.pwrite(offset, data)
+            }
+        }
+        let pseudo_st = Arc::new(spin::Mutex::new(MemRwState {
+            ino: 699,
+            buf: Vec::new(),
+            pos: 0,
+            is_regular: true,
+        }));
+        let pseudo_direct = crate::poll::OwnedDirectRw::from_inline_ops(PseudoRegDirect(
+            Arc::clone(&pseudo_st),
+        ));
+        assert!(!pseudo_direct.enforces_rlimit_fsize());
+        let pseudo_target = PinnedWrite::Direct {
+            rw: pseudo_direct,
+            _pipe: None,
+        };
+        assert_eq!(check_rlimit_fsize_pinned_write(&pseudo_target, 128, 0), Ok(128));
+        assert!(!is_sigxfsz_pending());
+
+        // 11. Multi-chunk continuation write hitting RLIMIT_FSIZE after partial
+        //     progress returns `Ok(partial)` WITHOUT delivering `SIGXFSZ`.
+        clear_sigxfsz();
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 96 * 1024;
+        struct ChunkLimitDirect(Arc<spin::Mutex<MemRwState>>);
+        impl crate::poll::DirectRwInline for ChunkLimitDirect {
+            fn is_regular_file(&self) -> bool {
+                true
+            }
+            fn current_write_offset(&self, _rwf_flags: u32) -> Option<u64> {
+                Some(self.0.lock().pos as u64)
+            }
+            fn pwrite_flags_with_rlimit(
+                &self,
+                offset: u64,
+                data: &[u8],
+                _rwf_flags: u32,
+                rlimit_fsize: u64,
+                sigxfsz_pid: Option<crate::process::ProcessId>,
+            ) -> SyscallResult {
+                // Simulate a concurrent limit drop after the first 32 KiB chunk.
+                let eff_limit = if offset >= 32 * 1024 {
+                    32 * 1024
+                } else {
+                    rlimit_fsize
+                };
+                let allowed = crate::process::check_rlimit_fsize_write_aligned(
+                    eff_limit,
+                    offset,
+                    data.len(),
+                    None,
+                    sigxfsz_pid,
+                )?;
+                let mut st = self.0.lock();
+                let end = offset as usize + allowed;
+                if st.buf.len() < end {
+                    st.buf.resize(end, 0);
+                }
+                st.buf[offset as usize..end].copy_from_slice(&data[..allowed]);
+                Ok(allowed)
+            }
+            fn pwrite(&self, offset: u64, data: &[u8]) -> SyscallResult {
+                self.pwrite_flags_with_rlimit(
+                    offset,
+                    data,
+                    0,
+                    crate::process::current_rlimit_fsize(),
+                    current_pid(),
+                )
+            }
+        }
+        let chunk_st = Arc::new(spin::Mutex::new(MemRwState {
+            ino: 700,
+            buf: Vec::new(),
+            pos: 0,
+            is_regular: true,
+        }));
+        let chunk_pos = PositionedFd::Direct(crate::poll::OwnedDirectRw::from_inline_ops(
+            ChunkLimitDirect(Arc::clone(&chunk_st)),
+        ));
+        let buf_96k = alloc::vec![0x5Au8; 96 * 1024];
+        assert_eq!(
+            pwrite_pinned_with_flags(&chunk_pos, 0, buf_96k.len(), 0, |dst, off| {
+                dst.copy_from_slice(&buf_96k[off..off + dst.len()]);
+                Ok(())
+            }),
+            Ok(32 * 1024)
+        );
+        assert!(
+            !is_sigxfsz_pending(),
+            "continuation chunk hitting RLIMIT_FSIZE after partial progress must not raise SIGXFSZ"
+        );
 
         // Restore RLIMIT_FSIZE to RLIM_INFINITY cleanly.
         proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = crate::process::RLIM_INFINITY;

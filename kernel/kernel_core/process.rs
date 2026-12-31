@@ -24410,10 +24410,11 @@ pub fn deliver_sigxfsz_current() {
 /// - `offset < limit` -> returns `Ok(min(len, limit - offset))` without raising
 ///   `SIGXFSZ` (a subsequent write starting at `limit` raises `SIGXFSZ` + `EFBIG`).
 #[inline]
-pub fn check_rlimit_fsize_write_for_limit(
+pub fn check_rlimit_fsize_write_aligned(
     limit: u64,
     offset: u64,
     len: usize,
+    direct_align: Option<usize>,
     pid_for_signal: Option<ProcessId>,
 ) -> Result<usize, SyscallError> {
     if len == 0 || limit == RLIM_INFINITY {
@@ -24425,7 +24426,29 @@ pub fn check_rlimit_fsize_write_for_limit(
         }
         return Err(SyscallError::EFBIG);
     }
-    Ok((limit - offset).min(len as u64) as usize)
+    let mut allowed = (limit - offset).min(len as u64) as usize;
+    if let Some(align) = direct_align {
+        if align > 1 {
+            allowed -= allowed % align;
+            if allowed == 0 {
+                if let Some(pid) = pid_for_signal {
+                    deliver_sigxfsz_to_pid(pid);
+                }
+                return Err(SyscallError::EFBIG);
+            }
+        }
+    }
+    Ok(allowed)
+}
+
+#[inline]
+pub fn check_rlimit_fsize_write_for_limit(
+    limit: u64,
+    offset: u64,
+    len: usize,
+    pid_for_signal: Option<ProcessId>,
+) -> Result<usize, SyscallError> {
+    check_rlimit_fsize_write_aligned(limit, offset, len, None, pid_for_signal)
 }
 
 /// Enforce the calling task's soft `RLIMIT_FSIZE` for a regular-file write of

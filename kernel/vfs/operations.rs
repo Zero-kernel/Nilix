@@ -31748,12 +31748,14 @@ impl Vfs {
         if !context.permits_on_mount(&resolved.mount, &stat, false, true, false) {
             return Err(FsError::PermDenied);
         }
-        if kernel_core::process::check_rlimit_fsize_newsize(stat.size, len).is_err() {
-            return Err(FsError::FileTooBig);
-        }
         let _inode_write_guard = crate::traits::InodeWriteGuard::try_acquire(&resolved.inode)?;
         lsm::hook_file_truncate(&context.subject, stat.ino, len)
             .map_err(|_| FsError::PermDenied)?;
+        if resolved.mount.fs.enforces_rlimit_fsize()
+            && kernel_core::process::check_rlimit_fsize_newsize(stat.size, len).is_err()
+        {
+            return Err(FsError::FileTooBig);
+        }
         let res = resolved.inode.truncate_unlocked(len);
         if res.is_ok() {
             crate::traits::maybe_clear_setid_on_modify_with_cap(

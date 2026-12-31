@@ -525,6 +525,7 @@ enum Ext2WriteMode {
     Positioned(u64),
     Append,
     AppendAligned(u64),
+    AppendLimited(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -22040,8 +22041,14 @@ impl Ext2Inode {
     }
 
     /// Direct (`O_DIRECT | O_APPEND`) atomic append validating EOF alignment
-    /// under `self.write_lock` after flushing buffered dirty data.
-    fn append_write_direct_impl(&self, data: &[u8], sync: bool) -> Result<(usize, u64), FsError> {
+    /// (and optional `RLIMIT_FSIZE` ceiling) under `self.write_lock` after
+    /// flushing buffered dirty data.
+    fn append_write_direct_impl(
+        &self,
+        data: &[u8],
+        sync: bool,
+        max_file_size: Option<u64>,
+    ) -> Result<(usize, u64), FsError> {
         if !self.is_file_inner() {
             return Err(self.non_regular_io_error());
         }
@@ -22057,8 +22064,12 @@ impl Ext2Inode {
         if data.is_empty() {
             return Ok((0, self.size.load(Ordering::Acquire)));
         }
+        let mode = match max_file_size {
+            Some(limit) => Ext2WriteMode::AppendLimited(limit),
+            None => Ext2WriteMode::Append,
+        };
         let (written, end_offset) =
-            self.write_mutation_inner(Ext2WriteMode::Append, data, false, Some(align), None)?;
+            self.write_mutation_inner(mode, data, false, Some(align), None)?;
         if written > 0 {
             let start_off = end_offset.saturating_sub(written as u64);
             let first_page = start_off / PAGE_SIZE as u64;
@@ -24042,9 +24053,9 @@ impl Ext2Inode {
         if mapped_source.is_none() && data.is_empty() {
             let offset = match mode {
                 Ext2WriteMode::Positioned(offset) => offset,
-                Ext2WriteMode::Append | Ext2WriteMode::AppendAligned(_) => {
-                    self.size.load(Ordering::Acquire)
-                }
+                Ext2WriteMode::Append
+                | Ext2WriteMode::AppendAligned(_)
+                | Ext2WriteMode::AppendLimited(_) => self.size.load(Ordering::Acquire),
             };
             return Ok((0, offset));
         }
@@ -24078,7 +24089,7 @@ impl Ext2Inode {
             let current_size = self.size.load(Ordering::Acquire);
             let offset = match mode {
                 Ext2WriteMode::Positioned(offset) => offset,
-                Ext2WriteMode::Append => current_size,
+                Ext2WriteMode::Append | Ext2WriteMode::AppendLimited(_) => current_size,
                 Ext2WriteMode::AppendAligned(align) => {
                     if align == 0 {
                         return Err(FsError::Invalid);
@@ -24111,6 +24122,10 @@ impl Ext2Inode {
                     return Ok((0, offset));
                 }
                 (valid_len, gen)
+            } else if let Ext2WriteMode::AppendLimited(limit) = mode {
+                let allowed = crate::traits::rlimit_fsize_clamp_len(limit, offset, data.len(), None)
+                    .ok_or(FsError::FileTooBig)?;
+                (allowed, None)
             } else {
                 (data.len(), None)
             };
@@ -24409,9 +24424,9 @@ impl Ext2Inode {
         if mapped_source.is_none() && data.is_empty() {
             let offset = match mode {
                 Ext2WriteMode::Positioned(offset) => offset,
-                Ext2WriteMode::Append | Ext2WriteMode::AppendAligned(_) => {
-                    self.size.load(Ordering::Acquire)
-                }
+                Ext2WriteMode::Append
+                | Ext2WriteMode::AppendAligned(_)
+                | Ext2WriteMode::AppendLimited(_) => self.size.load(Ordering::Acquire),
             };
             return Ok((0, offset));
         }
@@ -24440,7 +24455,7 @@ impl Ext2Inode {
         let current_size = self.size.load(Ordering::Acquire);
         let offset = match mode {
             Ext2WriteMode::Positioned(offset) => offset,
-            Ext2WriteMode::Append => current_size,
+            Ext2WriteMode::Append | Ext2WriteMode::AppendLimited(_) => current_size,
             Ext2WriteMode::AppendAligned(align) => {
                 if align == 0 {
                     return Err(FsError::Invalid);
@@ -24484,6 +24499,14 @@ impl Ext2Inode {
         {
             return Err(FsError::PermDenied);
         }
+        let data = if let Ext2WriteMode::AppendLimited(limit) = mode {
+            let allowed =
+                crate::traits::rlimit_fsize_clamp_len(limit, offset, data.len(), direct_align)
+                    .ok_or(FsError::FileTooBig)?;
+            &data[..allowed]
+        } else {
+            data
+        };
         let inode_target = fs.inode_write_target(self.ino)?;
         let journal_inum = fs.superblock.read().journal_inum;
         let mut journal_guard = fs.journal.lock();
@@ -26302,7 +26325,23 @@ impl Inode for Ext2Inode {
     }
 
     fn append_write_direct(&self, data: &[u8], sync: bool) -> Result<(usize, u64), FsError> {
-        self.append_write_direct_impl(data, sync)
+        self.append_write_direct_impl(data, sync, None)
+    }
+
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        sync: bool,
+    ) -> Result<(usize, u64), FsError> {
+        if direct_align.is_some() {
+            self.append_write_direct_impl(data, sync, Some(max_file_size))
+        } else if sync {
+            self.write_mutation(Ext2WriteMode::AppendLimited(max_file_size), data)
+        } else {
+            self.write_buffered_mutation(Ext2WriteMode::AppendLimited(max_file_size), data)
+        }
     }
 
     fn supports_readahead(&self) -> bool {

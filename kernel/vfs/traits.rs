@@ -247,6 +247,17 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether regular files on this filesystem are subject to POSIX
+    /// `RLIMIT_FSIZE` enforcement (`EFBIG` + `SIGXFSZ`).
+    ///
+    /// Kernel control pseudo-filesystems (`procfs`, `sysfs`, `cgroupfs`,
+    /// `tracefs`) override this to `false` so writes to `/proc/<pid>/mem`,
+    /// `/proc/self/oom_score_adj`, `/proc/self/uid_map`, and `cgroup.procs`
+    /// remain unaffected by a low or zero `RLIMIT_FSIZE`.
+    fn enforces_rlimit_fsize(&self) -> bool {
+        true
+    }
+
     /// Whether this filesystem is inherently read-only regardless of mount flags
     /// (for example, a lower-only OverlayFS mount with no `upperdir`).
     /// `MS_REMOUNT` refuses to clear `MS_RDONLY` on inherently read-only filesystems.
@@ -1160,6 +1171,36 @@ pub trait Inode: Send + Sync {
     /// Direct (`O_DIRECT | O_APPEND`) atomic append bypassing the page cache.
     fn append_write_direct(&self, data: &[u8], _sync: bool) -> Result<(usize, u64), FsError> {
         self.append_write(data)
+    }
+
+    /// Atomic `O_APPEND` write enforcing `RLIMIT_FSIZE` (`max_file_size`)
+    /// against the live inode EOF under the inode's write serialization lock.
+    ///
+    /// Returns `Err(FsError::FileTooBig)` without modifying the file when live
+    /// EOF is already at or above `max_file_size` (or when `direct_align`
+    /// rounds the remaining headroom down to zero).
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        sync: bool,
+    ) -> Result<(usize, u64), FsError> {
+        let slice = if max_file_size == u64::MAX || data.is_empty() {
+            data
+        } else {
+            let eof = self.stat()?.size;
+            let allowed = rlimit_fsize_clamp_len(max_file_size, eof, data.len(), direct_align)
+                .ok_or(FsError::FileTooBig)?;
+            &data[..allowed]
+        };
+        if direct_align.is_some() {
+            self.append_write_direct(slice, sync)
+        } else if sync {
+            self.append_write(slice)
+        } else {
+            self.append_write_buffered(slice)
+        }
     }
 
     /// Whether this inode supports speculative page-cache readahead via
@@ -3213,6 +3254,7 @@ impl PreparedFileHandle {
             && owner.filesystem().is_volatile_noop_fsync()
             && inode.is_fsync_eligible();
         let leaf_safe = inode.stat_is_leaf_safe();
+        let enforces_rlimit_fsize = owner.filesystem().enforces_rlimit_fsize();
         // Special files (e.g. /dev/null on a read-only devfs) neither fail
         // writes with EROFS nor hold mount writer reservations against RO remount.
         let track_writable_mount = flags.is_writable() && !flags.is_path() && !is_special;
@@ -3239,6 +3281,9 @@ impl PreparedFileHandle {
         if !self.landlock_allow_truncate {
             cached_bits |= FILE_HANDLE_BIT_LANDLOCK_NO_TRUNCATE;
         }
+        if enforces_rlimit_fsize {
+            cached_bits |= FILE_HANDLE_BIT_ENFORCES_RLIMIT_FSIZE;
+        }
         self.descriptor.finalize(FileHandle {
             inode,
             offset: self.offset,
@@ -3255,6 +3300,35 @@ const FILE_HANDLE_BIT_FSYNC_NOOP_RAMFS: u8 = 1 << 1;
 const FILE_HANDLE_BIT_IS_SPECIAL: u8 = 1 << 2;
 const FILE_HANDLE_BIT_LEAF_SAFE: u8 = 1 << 3;
 const FILE_HANDLE_BIT_LANDLOCK_NO_TRUNCATE: u8 = 1 << 4;
+const FILE_HANDLE_BIT_ENFORCES_RLIMIT_FSIZE: u8 = 1 << 5;
+
+/// Compute the maximum write length allowed at `offset` under `RLIMIT_FSIZE`
+/// `limit` (aligning down to `direct_align` for `O_DIRECT`). Returns `None`
+/// when no bytes may be written (`EFBIG`).
+#[inline]
+pub(crate) fn rlimit_fsize_clamp_len(
+    limit: u64,
+    offset: u64,
+    len: usize,
+    direct_align: Option<usize>,
+) -> Option<usize> {
+    if len == 0 || limit == u64::MAX {
+        return Some(len);
+    }
+    if offset >= limit {
+        return None;
+    }
+    let mut allowed = (limit - offset).min(len as u64) as usize;
+    if let Some(align) = direct_align {
+        if align > 1 {
+            allowed -= allowed % align;
+            if allowed == 0 {
+                return None;
+            }
+        }
+    }
+    Some(allowed)
+}
 
 #[non_exhaustive]
 pub struct FileHandle {
@@ -3641,6 +3715,11 @@ impl FileHandle {
     #[inline(always)]
     fn is_leaf_safe_cached(&self) -> bool {
         (self.cached_bits & FILE_HANDLE_BIT_LEAF_SAFE) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn enforces_rlimit_fsize(&self) -> bool {
+        (self.cached_bits & FILE_HANDLE_BIT_ENFORCES_RLIMIT_FSIZE) != 0
     }
 
     #[inline(always)]
@@ -4709,6 +4788,7 @@ struct FileDirectRw {
     seekable: bool,
     is_dir: bool,
     is_special: bool,
+    enforces_rlimit_fsize: bool,
 }
 
 const READAHEAD_QUEUE_CAP: usize = 32;
@@ -4913,6 +4993,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
     #[inline]
     fn is_regular_file(&self) -> bool {
         self.seekable && !self.is_dir && !self.is_special && !self.inode.is_console_device()
+    }
+
+    #[inline]
+    fn enforces_rlimit_fsize(&self) -> bool {
+        self.is_regular_file() && self.enforces_rlimit_fsize
     }
 
     fn current_write_offset(&self, rwf_flags: u32) -> Option<u64> {
@@ -5462,6 +5547,319 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         Ok(count)
     }
 
+    fn read_chunked_with_commit(
+        &self,
+        scratch: &mut [u8],
+        total_count: usize,
+        copyout: &mut dyn FnMut(usize, &[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        if !self.seekable && self.inode.is_dir() {
+            return Err(SyscallError::EISDIR);
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_readable() {
+            return Err(SyscallError::EBADF);
+        }
+        if total_count == 0 || scratch.is_empty() {
+            return Ok(0);
+        }
+        let read_inode = self
+            .inode
+            .pin_data_backing()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
+        let direct_align = if cur_flags.is_direct() {
+            read_inode.direct_io_align()
+        } else {
+            None
+        };
+        let chunk_cap = if let Some(align) = direct_align {
+            if !total_count.is_multiple_of(align) {
+                return Err(SyscallError::EINVAL);
+            }
+            let cap = if align > 1 {
+                scratch.len() - (scratch.len() % align)
+            } else {
+                scratch.len()
+            };
+            if cap == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            cap
+        } else {
+            scratch.len()
+        };
+        let throttled =
+            inode_is_block_io_throttled(&read_inode, kernel_core::cgroup::IoDirection::Read);
+        let mut snap_off = *self.offset.lock();
+        if let Some(align) = direct_align {
+            if !snap_off.is_multiple_of(align as u64) {
+                return Err(SyscallError::EINVAL);
+            }
+        }
+        let max_progress_retries = total_count
+            .div_ceil(4096)
+            .saturating_add(1)
+            .max(2048)
+            .saturating_add(64) as u32;
+        let mut no_progress_retries = 0u32;
+        let mut total_prefault_retries = 0u32;
+        let mut backing_attempt = 0u32;
+
+        let (initial_start, total_read) = loop {
+            let charge_len = if throttled {
+                estimate_read_charge_bytes(
+                    &read_inode,
+                    snap_off,
+                    total_count,
+                    direct_align,
+                    self.is_special,
+                )
+            } else {
+                total_count
+            };
+            let io_lease = if charge_len > 0 {
+                cgroup_io_begin_inner(
+                    &read_inode,
+                    charge_len,
+                    kernel_core::cgroup::IoDirection::Read,
+                    true,
+                    backing_attempt == 0,
+                )
+                .map_err(SyscallError::from)?
+            } else {
+                None
+            };
+            // Hold a single sleepable per-OFD `_pos_guard` across all chunks so
+            // concurrent `read`/`write`/`lseek` on the same open file description
+            // observe POSIX-atomic offset advancement across > 64 KiB reads.
+            let no_sleep_guard = if self.seekable {
+                Some(kernel_core::cgroup::NonBlockingIoThrottleGuard::try_enter()?)
+            } else {
+                None
+            };
+            let _pos_guard = if self.seekable {
+                Some(self.offset.lock_pos())
+            } else {
+                None
+            };
+            let initial_start = *self.offset.lock();
+            if let Some(align) = direct_align {
+                if !initial_start.is_multiple_of(align as u64) {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            if throttled && charge_len == 0 {
+                let live_est = estimate_read_charge_bytes(
+                    &read_inode,
+                    initial_start,
+                    total_count,
+                    direct_align,
+                    self.is_special,
+                );
+                if live_est == 0 {
+                    drop(_pos_guard);
+                    drop(no_sleep_guard);
+                    return Ok(0);
+                }
+                drop(_pos_guard);
+                drop(no_sleep_guard);
+                snap_off = initial_start;
+                continue;
+            }
+
+            let target_len = charge_len.min(total_count);
+            let mut cur_off = initial_start;
+            let mut total_read = 0usize;
+            let mut total_backing = 0usize;
+            let mut retry_prefault: Option<kernel_core::cgroup::DeferredNestedIoThrottle> = None;
+            let mut fatal_err: Option<SyscallError> = None;
+
+            while total_read < target_len {
+                let mut chunk = (target_len - total_read).min(chunk_cap);
+                if let Some(align) = direct_align {
+                    if align > 1 {
+                        chunk -= chunk % align;
+                        if chunk == 0 {
+                            break;
+                        }
+                    }
+                }
+                let slice = &mut scratch[..chunk];
+                let mut commit_error = None;
+                let mut committed_len = None;
+                let mut backing_read_len = 0usize;
+                let mut committed_next_offset = None;
+                let staging_capacity = slice.len();
+                let mut commit = |bytes: &[u8]| {
+                    if committed_len.is_some() {
+                        return Err(FsError::Io);
+                    }
+                    if bytes.len() > staging_capacity {
+                        commit_error = Some(SyscallError::EIO);
+                        return Err(FsError::Io);
+                    }
+                    backing_read_len = bytes.len();
+                    let advance = match u64::try_from(bytes.len()) {
+                        Ok(advance) => advance,
+                        Err(_) => {
+                            commit_error = Some(SyscallError::EOVERFLOW);
+                            return Err(FsError::Io);
+                        }
+                    };
+                    let next_offset = match cur_off.checked_add(advance) {
+                        Some(next) => next,
+                        None => {
+                            commit_error = Some(SyscallError::EOVERFLOW);
+                            return Err(FsError::Io);
+                        }
+                    };
+                    let _suspend_pre_admitted =
+                        kernel_core::cgroup::SuspendPreAdmittedIoGuard::enter();
+                    let copy_res = copyout(total_read, bytes);
+                    drop(_suspend_pre_admitted);
+                    match copy_res {
+                        Ok(()) => {
+                            committed_len = Some(bytes.len());
+                            committed_next_offset = Some(next_offset);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            commit_error = Some(error);
+                            Err(FsError::Io)
+                        }
+                    }
+                };
+                let count_result = if direct_align.is_some() {
+                    match read_inode.read_direct_at(cur_off, slice) {
+                        Ok(n) => {
+                            let n = n.min(slice.len());
+                            if n > 0 {
+                                commit(&slice[..n]).map(|()| n)
+                            } else {
+                                Ok(0)
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    read_inode.read_at_with_commit(cur_off, slice, &mut commit)
+                };
+                drop(commit);
+                total_backing = total_backing.saturating_add(backing_read_len);
+                let deferred_nested = no_sleep_guard.as_ref().and_then(|g| g.take_deferred());
+                if let Some(error) = commit_error {
+                    if total_read == 0 {
+                        if let Some(def) = deferred_nested {
+                            if no_progress_retries < 64
+                                && total_prefault_retries < max_progress_retries
+                            {
+                                retry_prefault = Some(def);
+                            } else {
+                                fatal_err = Some(error);
+                            }
+                        } else {
+                            fatal_err = Some(error);
+                        }
+                    }
+                    break;
+                }
+                let n = match (count_result, committed_len) {
+                    (Ok(0), None) => break,
+                    (Ok(_), Some(committed)) | (Err(_), Some(committed)) => {
+                        committed.min(slice.len())
+                    }
+                    (Ok(_), None) => {
+                        if total_read == 0 {
+                            fatal_err = Some(SyscallError::from(FsError::Io));
+                        }
+                        break;
+                    }
+                    (Err(error), None) => {
+                        if total_read == 0 {
+                            fatal_err = Some(SyscallError::from(error));
+                        }
+                        break;
+                    }
+                };
+                total_read = total_read.saturating_add(n);
+                if let Some(next_offset) = committed_next_offset {
+                    cur_off = next_offset;
+                    if self.seekable {
+                        *self.offset.lock() = next_offset;
+                    }
+                }
+                if n < slice.len() {
+                    break;
+                }
+                if total_read < target_len {
+                    if kernel_core::current_pid()
+                        .and_then(kernel_core::signal::pending_fatal_signal)
+                        .is_some()
+                    {
+                        break;
+                    }
+                    kernel_core::scheduler_hook::cond_resched();
+                }
+            }
+
+            drop(_pos_guard);
+            drop(no_sleep_guard);
+            if let Some(def) = retry_prefault {
+                if total_backing > 0 {
+                    cgroup_io_finish(io_lease, total_backing);
+                }
+                total_prefault_retries += 1;
+                backing_attempt = backing_attempt.saturating_add(1);
+                let faulted = if let Some((va, len, is_write)) = def.user_range {
+                    kernel_core::usercopy::prefault_user_range_blocking_for_target(
+                        def.target, va, len, is_write,
+                    )?
+                } else {
+                    0
+                };
+                if faulted > 0 {
+                    no_progress_retries = 0;
+                } else {
+                    no_progress_retries += 1;
+                    kernel_core::cgroup::sleep_deferred_io_throttle_outside_locks(def.wait_until_ns)
+                        .map_err(|st| match st {
+                            kernel_core::cgroup::IoThrottleStatus::Interrupted => {
+                                SyscallError::EINTR
+                            }
+                            kernel_core::cgroup::IoThrottleStatus::OutOfMemory => {
+                                SyscallError::ENOMEM
+                            }
+                            _ => SyscallError::EAGAIN,
+                        })?;
+                }
+                snap_off = *self.offset.lock();
+                continue;
+            }
+            if let Some(error) = fatal_err {
+                if total_backing > 0 {
+                    cgroup_io_finish(io_lease, total_backing);
+                }
+                return Err(error);
+            }
+            cgroup_io_finish(io_lease, total_backing.max(total_read));
+            break (initial_start, total_read);
+        };
+
+        if total_read > 0 {
+            if direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir {
+                trigger_adaptive_readahead(&self.inode, &self.offset, initial_start, total_read);
+            }
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_ACCESS,
+            );
+        }
+        Ok(total_read)
+    }
+
     fn write(&self, buf: &[u8]) -> Result<usize, SyscallError> {
         let written = self.write_flags(buf, 0)?;
         if written > 0 {
@@ -5471,6 +5869,21 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
     }
 
     fn write_flags(&self, buf: &[u8], rwf_flags: u32) -> Result<usize, SyscallError> {
+        self.write_flags_with_rlimit(
+            buf,
+            rwf_flags,
+            kernel_core::process::current_rlimit_fsize(),
+            kernel_core::process::current_pid(),
+        )
+    }
+
+    fn write_flags_with_rlimit(
+        &self,
+        buf: &[u8],
+        rwf_flags: u32,
+        rlimit_fsize: u64,
+        sigxfsz_pid: Option<kernel_core::process::ProcessId>,
+    ) -> Result<usize, SyscallError> {
         // Linux RWF_* bitmask values (uapi/linux/fs.h)
         const RWF_DSYNC: u32 = 0x0000_0002;
         const RWF_SYNC: u32 = 0x0000_0004;
@@ -5522,14 +5935,36 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
         }
-        let rlim_fsize = if self.is_regular_file() && !buf.is_empty() {
-            kernel_core::process::current_rlimit_fsize()
+        let rlim_fsize = if self.enforces_rlimit_fsize() && !buf.is_empty() {
+            rlimit_fsize
         } else {
             kernel_core::process::RLIM_INFINITY
         };
+        if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            if append && self.seekable {
+                let eof = self.inode.stat().map_err(SyscallError::from)?.size;
+                if rlimit_fsize_clamp_len(rlim_fsize, eof, buf.len(), direct_align).is_none() {
+                    if let Some(pid) = sigxfsz_pid {
+                        kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                    }
+                    return Err(SyscallError::EFBIG);
+                }
+            } else if rlim_fsize == 0 {
+                if let Some(pid) = sigxfsz_pid {
+                    kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                }
+                return Err(SyscallError::EFBIG);
+            }
+        }
+        let charge_len = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            buf.len()
+                .min(usize::try_from(rlim_fsize).unwrap_or(usize::MAX))
+        } else {
+            buf.len()
+        };
         let io_lease = cgroup_io_begin(
             &self.inode,
-            buf.len(),
+            charge_len,
             kernel_core::cgroup::IoDirection::Write,
             true,
         )
@@ -5546,26 +5981,28 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             None
         };
         if append && self.seekable {
-            let buf = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
-                let eof = self.inode.stat().map_err(SyscallError::from)?.size;
-                if eof >= rlim_fsize {
-                    drop(_pos_guard);
-                    drop(io_lease);
-                    kernel_core::process::deliver_sigxfsz_current();
-                    return Err(SyscallError::EFBIG);
-                }
-                &buf[..(rlim_fsize - eof).min(buf.len() as u64) as usize]
-            } else {
-                buf
-            };
-            let (written, final_offset) = if direct_align.is_some() {
+            let append_res = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+                self.inode
+                    .append_write_limited(buf, rlim_fsize, direct_align, sync)
+            } else if direct_align.is_some() {
                 self.inode.append_write_direct(buf, false)
             } else if sync {
                 self.inode.append_write(buf)
             } else {
                 self.inode.append_write_buffered(buf)
-            }
-            .map_err(SyscallError::from)?;
+            };
+            let (written, final_offset) = match append_res {
+                Ok(pair) => pair,
+                Err(FsError::FileTooBig) => {
+                    drop(_pos_guard);
+                    drop(io_lease);
+                    if let Some(pid) = sigxfsz_pid {
+                        kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                    }
+                    return Err(SyscallError::EFBIG);
+                }
+                Err(e) => return Err(SyscallError::from(e)),
+            };
             if self.seekable {
                 *self.offset.lock() = final_offset;
             }
@@ -5584,21 +6021,35 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             return Ok(written);
         }
         let write_pos = *self.offset.lock();
-        let buf = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
-            if write_pos >= rlim_fsize {
-                drop(_pos_guard);
-                drop(io_lease);
-                kernel_core::process::deliver_sigxfsz_current();
-                return Err(SyscallError::EFBIG);
-            }
-            &buf[..(rlim_fsize - write_pos).min(buf.len() as u64) as usize]
-        } else {
-            buf
-        };
-        let written = if let Some(align) = direct_align {
+        if let Some(align) = direct_align {
             if !buf.is_empty() && !write_pos.is_multiple_of(align as u64) {
                 return Err(SyscallError::EINVAL);
             }
+        }
+        let buf = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            match kernel_core::process::check_rlimit_fsize_write_aligned(
+                rlim_fsize,
+                write_pos,
+                buf.len(),
+                direct_align,
+                None,
+            ) {
+                Ok(allowed) => &buf[..allowed],
+                Err(e) => {
+                    drop(_pos_guard);
+                    drop(io_lease);
+                    if e == SyscallError::EFBIG {
+                        if let Some(pid) = sigxfsz_pid {
+                            kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            buf
+        };
+        let written = if direct_align.is_some() {
             self.inode.write_direct_at(write_pos, buf, false)
         } else if !self.seekable && cur_flags.is_nonblock() {
             self.inode.write_at_nonblock(write_pos, buf)
@@ -5718,6 +6169,23 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         data: &[u8],
         rwf_flags: u32,
     ) -> Result<usize, SyscallError> {
+        self.pwrite_flags_with_rlimit(
+            offset,
+            data,
+            rwf_flags,
+            kernel_core::process::current_rlimit_fsize(),
+            kernel_core::process::current_pid(),
+        )
+    }
+
+    fn pwrite_flags_with_rlimit(
+        &self,
+        offset: u64,
+        data: &[u8],
+        rwf_flags: u32,
+        rlimit_fsize: u64,
+        sigxfsz_pid: Option<kernel_core::process::ProcessId>,
+    ) -> Result<usize, SyscallError> {
         // Linux RWF_* bitmask values (uapi/linux/fs.h)
         const RWF_DSYNC: u32 = 0x0000_0002;
         const RWF_SYNC: u32 = 0x0000_0004;
@@ -5767,36 +6235,50 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
         }
-        let data = if self.is_regular_file() && !data.is_empty() {
-            let rlim_fsize = kernel_core::process::current_rlimit_fsize();
-            if rlim_fsize != kernel_core::process::RLIM_INFINITY {
-                let eff_off = if append {
-                    self.inode.stat().map_err(SyscallError::from)?.size
-                } else {
-                    offset
-                };
-                let allowed = kernel_core::process::check_rlimit_fsize_write_for_limit(
-                    rlim_fsize,
-                    eff_off,
-                    data.len(),
-                    kernel_core::process::current_pid(),
-                )?;
-                &data[..allowed]
+        let rlim_fsize = if self.enforces_rlimit_fsize() && !data.is_empty() {
+            rlimit_fsize
+        } else {
+            kernel_core::process::RLIM_INFINITY
+        };
+        let (data, charge_len) = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            if append {
+                let eof = self.inode.stat().map_err(SyscallError::from)?.size;
+                if rlimit_fsize_clamp_len(rlim_fsize, eof, data.len(), direct_align).is_none() {
+                    if let Some(pid) = sigxfsz_pid {
+                        kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                    }
+                    return Err(SyscallError::EFBIG);
+                }
+                let cap = data
+                    .len()
+                    .min(usize::try_from(rlim_fsize).unwrap_or(usize::MAX));
+                (data, cap)
             } else {
-                data
+                let allowed = kernel_core::process::check_rlimit_fsize_write_aligned(
+                    rlim_fsize,
+                    offset,
+                    data.len(),
+                    direct_align,
+                    sigxfsz_pid,
+                )?;
+                (&data[..allowed], allowed)
             }
         } else {
-            data
+            (data, data.len())
         };
         let io_lease = cgroup_io_begin(
             &self.inode,
-            data.len(),
+            charge_len,
             kernel_core::cgroup::IoDirection::Write,
             true,
         )
         .map_err(SyscallError::from)?;
-        let count = if append {
-            if direct_align.is_some() {
+        let res = if append {
+            if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+                self.inode
+                    .append_write_limited(data, rlim_fsize, direct_align, sync)
+                    .map(|(c, _)| c)
+            } else if direct_align.is_some() {
                 self.inode.append_write_direct(data, false).map(|(c, _)| c)
             } else if sync {
                 self.inode.append_write(data).map(|(c, _)| c)
@@ -5809,8 +6291,18 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             self.inode.write_at(offset, data)
         } else {
             self.inode.write_buffered_at(offset, data)
-        }
-        .map_err(SyscallError::from)?;
+        };
+        let count = match res {
+            Ok(c) => c,
+            Err(FsError::FileTooBig) => {
+                drop(io_lease);
+                if let Some(pid) = sigxfsz_pid {
+                    kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                }
+                return Err(SyscallError::EFBIG);
+            }
+            Err(e) => return Err(SyscallError::from(e)),
+        };
         if count > data.len() {
             return Err(SyscallError::EIO);
         }
@@ -5860,6 +6352,7 @@ impl FileOps for FileHandle {
                 seekable: self.seekable,
                 is_dir: self.is_dir_cached(),
                 is_special: self.is_special_cached(),
+                enforces_rlimit_fsize: self.enforces_rlimit_fsize(),
             },
         ))
     }

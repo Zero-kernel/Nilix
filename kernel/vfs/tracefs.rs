@@ -1580,6 +1580,10 @@ impl TraceFs {
 }
 
 impl FileSystem for TraceFs {
+    fn enforces_rlimit_fsize(&self) -> bool {
+        false
+    }
+
     fn fs_id(&self) -> u64 {
         self.fs_id
     }

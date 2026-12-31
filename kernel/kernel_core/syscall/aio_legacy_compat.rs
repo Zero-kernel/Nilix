@@ -1883,27 +1883,12 @@ pub(super) fn sys_quotactl_fd(fd: u32, cmd: u32, id: u32, addr: *mut u8) -> Sysc
         return Err(SyscallError::EBADF);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    // Resolve leaf-safe stat inline or clone the descriptor out before calling
-    // `FileOps::stat()` strictly outside both `PROCESS_TABLE.read()` and `Process.lock()`.
-    // Calling `desc.stat()` on a `/proc/<pid>/*` FD while holding `PROCESS_TABLE.read()`
-    // deadlocks if procfs or a concurrent writer acquires `PROCESS_TABLE` (P0 Trinity fix).
-    enum QuotaFdCheck {
-        Fast,
-        Slow(crate::process::FileDescriptor),
-    }
-    let step = crate::process::with_process_ref(pid, |p| -> Result<QuotaFdCheck, SyscallError> {
+    crate::process::with_process_ref(pid, |p| {
         let proc = p.lock();
-        let desc = proc.get_fd(fd_i32).ok_or(SyscallError::EBADF)?;
-        if desc.try_stat_fast().is_some() {
-            return Ok(QuotaFdCheck::Fast);
-        }
-        let cloned = desc.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
-        Ok(QuotaFdCheck::Slow(cloned))
+        proc.get_fd(fd_i32).ok_or(SyscallError::EBADF)?;
+        Ok(())
     })
     .ok_or(SyscallError::ESRCH)??;
-    if let QuotaFdCheck::Slow(desc) = step {
-        let _ = desc.stat();
-    }
     dispatch_quotactl(cmd, id, addr)
 }
 

@@ -3014,7 +3014,8 @@ fn vfs_truncate_with_context(
     if file.inode.is_write_denied() || kernel_core::swap::is_active_swap_inode(stat.dev, stat.ino) {
         return Err(SyscallError::EBUSY);
     }
-    if stat.mode.is_file() {
+    lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
+    if stat.mode.is_file() && file.enforces_rlimit_fsize() {
         kernel_core::process::check_rlimit_fsize_newsize_for_limit(
             rlim_fsize,
             stat.size,
@@ -3022,7 +3023,6 @@ fn vfs_truncate_with_context(
             Some(pid),
         )?;
     }
-    lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
     file.inode
         .truncate_unlocked(length)
         .map_err(fs_error_to_syscall)?;
@@ -3911,7 +3911,9 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
     } else {
         stat.size.max(end)
     };
-    if !keep_size {
+    lsm::hook_file_truncate(&context.subject, stat.ino, target_size)
+        .map_err(|_| SyscallError::EPERM)?;
+    if !keep_size && file.enforces_rlimit_fsize() {
         kernel_core::process::check_rlimit_fsize_newsize_for_limit(
             rlim_fsize,
             stat.size,
@@ -3919,8 +3921,6 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
             Some(pid),
         )?;
     }
-    lsm::hook_file_truncate(&context.subject, stat.ino, target_size)
-        .map_err(|_| SyscallError::EPERM)?;
 
     // Delegate atomically to inode-level fallocate so read-only FS checks,
     // memfd seals, and grow-only semantics are enforced under inode locking.

@@ -4606,6 +4606,7 @@ impl RamFsInode {
         data_in: &[u8],
         direct_align: Option<usize>,
         eof_align: Option<u64>,
+        max_file_size: Option<u64>,
     ) -> Result<(usize, u64), FsError> {
         if let Some(align) = direct_align {
             if !data_in.is_empty() && !data_in.len().is_multiple_of(align) {
@@ -4623,8 +4624,8 @@ impl RamFsInode {
                 if charge_cgroup_id != 0 && !data_in.is_empty() {
                     self.ensure_registered_for_cgroup_reparent()?;
                 }
-                // Lock file data (inode-level) for atomic EOF + write
-                let mut state = loop {
+                // Lock file data (inode-level) for atomic EOF + RLIMIT_FSIZE + write
+                let (mut state, data_in) = loop {
                     let guard = state_lock.write();
                     let off = guard.len();
                     if let Some(align) = direct_align {
@@ -4637,9 +4638,21 @@ impl RamFsInode {
                             return Err(FsError::Io);
                         }
                     }
-                    if !data_in.is_empty() && self.swapped_pages.load(Ordering::Acquire) > 0 {
+                    let slice = if let Some(limit) = max_file_size {
+                        let allowed = crate::traits::rlimit_fsize_clamp_len(
+                            limit,
+                            off,
+                            data_in.len(),
+                            direct_align,
+                        )
+                        .ok_or(FsError::FileTooBig)?;
+                        &data_in[..allowed]
+                    } else {
+                        data_in
+                    };
+                    if !slice.is_empty() && self.swapped_pages.load(Ordering::Acquire) > 0 {
                         let end = off
-                            .checked_add(data_in.len() as u64)
+                            .checked_add(slice.len() as u64)
                             .ok_or(FsError::Invalid)?;
                         let start_pg = off / RAMFS_PAGE_SIZE as u64;
                         let end_pg = end.div_ceil(RAMFS_PAGE_SIZE as u64);
@@ -4649,7 +4662,7 @@ impl RamFsInode {
                             continue;
                         }
                     }
-                    break guard;
+                    break (guard, slice);
                 };
                 let offset = state.len();
                 let required_len = offset
@@ -5928,15 +5941,26 @@ impl Inode for RamFsInode {
 
     // Atomic append write with inode-level serialization
     fn append_write(&self, data_in: &[u8]) -> Result<(usize, u64), FsError> {
-        self.append_write_inner(data_in, None, None)
+        self.append_write_inner(data_in, None, None, None)
     }
 
     fn append_write_aligned(&self, data_in: &[u8], align: u64) -> Result<(usize, u64), FsError> {
-        self.append_write_inner(data_in, None, Some(align))
+        self.append_write_inner(data_in, None, Some(align), None)
     }
 
     fn append_write_direct(&self, data: &[u8], _sync: bool) -> Result<(usize, u64), FsError> {
-        self.append_write_inner(data, self.direct_io_align(), None)
+        self.append_write_inner(data, self.direct_io_align(), None, None)
+    }
+
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        _sync: bool,
+    ) -> Result<(usize, u64), FsError> {
+        let align = direct_align.and_then(|_| self.direct_io_align());
+        self.append_write_inner(data, align, None, Some(max_file_size))
     }
 
     fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {

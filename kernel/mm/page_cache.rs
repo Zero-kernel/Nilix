@@ -8761,6 +8761,13 @@ pub fn register_writeback_hook(hook: DirtyWritebackHook) {
     DIRTY_WRITEBACK_HOOK.store(hook as usize, Ordering::Release);
 }
 
+/// Swap the global dirty-page writeback hook, returning the previous raw hook
+/// address (`0` if none was installed). Used by hosted tests to restore the
+/// previous hook via an RAII guard instead of leaking a no-op hook.
+pub fn swap_writeback_hook_raw(raw_hook: usize) -> usize {
+    DIRTY_WRITEBACK_HOOK.swap(raw_hook, Ordering::AcqRel)
+}
+
 /// Signal that dirty pages should be written back on the next safe top-level
 /// deferred-work pass (callable from any lock or IRQ context).
 #[inline]
