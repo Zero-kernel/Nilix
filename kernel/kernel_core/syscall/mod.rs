@@ -7845,6 +7845,26 @@ fn finish_syscall(
     } else {
         None
     };
+    if dispatched && crate::process::active_ptrace_count() > 0 {
+        // Backfill `ptrace_orig_rax` if a tracer attached via `PTRACE_SEIZE`
+        // after syscall entry so `PTRACE_INTERRUPT` can transparently restart
+        // an in-progress interruptible syscall (#469).
+        if let Some(ref arc) = entry_proc {
+            let mut proc = arc.lock();
+            if proc.tracer_pid.is_some() && !proc.ptrace_syscall_orig_valid {
+                proc.ptrace_orig_rax = syscall_num;
+                proc.ptrace_syscall_orig_valid = true;
+            }
+        } else if let Some(pid) = current_pid() {
+            if let Some(arc) = get_process(pid) {
+                let mut proc = arc.lock();
+                if proc.tracer_pid.is_some() && !proc.ptrace_syscall_orig_valid {
+                    proc.ptrace_orig_rax = syscall_num;
+                    proc.ptrace_syscall_orig_valid = true;
+                }
+            }
+        }
+    }
     finish_syscall_tail(
         result,
         voluntary_yield,
@@ -10035,5 +10055,114 @@ mod extended_syscall_tests {
         assert_eq!(HITS.load(Ordering::Acquire), 1);
         assert_eq!(LAST_NR.load(Ordering::Acquire), 219);
         assert_eq!(LAST_ARG0.load(Ordering::Acquire), 0x55aa);
+    }
+
+    #[test]
+    fn finish_syscall_backfills_ptrace_orig_rax_when_attached_mid_syscall() {
+        use crate::process::set_current_pid;
+
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct Cleanup {
+            saved_pid: Option<ProcessId>,
+            pid: ProcessId,
+            arc: ProcessArc,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_current_pid(self.saved_pid);
+                crate::process::dec_active_ptrace_count();
+                crate::process::remove_process_for_test(self.pid, &self.arc);
+            }
+        }
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let task = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("seize-backfill", ""),
+            120,
+        )
+        .expect("test pcb");
+        {
+            let mut p = task.lock();
+            p.state = ProcessState::Running;
+            p.tracer_pid = Some(999);
+            p.ptrace_seized = true;
+            p.ptrace_orig_rax = 0;
+            p.ptrace_syscall_orig_valid = false;
+        }
+        crate::process::insert_process_for_test(pid, Arc::clone(&task));
+        crate::process::inc_active_ptrace_count();
+        let _cleanup = Cleanup {
+            saved_pid: current_pid(),
+            pid,
+            arc: Arc::clone(&task),
+        };
+        set_current_pid(Some(pid));
+
+        // 1. With `entry_proc = Some(...)`: `finish_syscall` backfills
+        //    `ptrace_orig_rax` and sets `ptrace_syscall_orig_valid = true`.
+        let seq = crate::process::syscall_slow_event_seq();
+        let ret = finish_syscall(
+            35, // SYS_nanosleep
+            &[0; 6],
+            pid,
+            None,
+            None,
+            Ok(0),
+            true,
+            Some(Arc::clone(&task)),
+            true,
+            seq,
+        );
+        assert_eq!(ret, 0);
+        {
+            let p = task.lock();
+            assert_eq!(p.ptrace_orig_rax, 35);
+            assert!(p.ptrace_syscall_orig_valid);
+        }
+
+        // 2. When already valid, `finish_syscall` preserves the existing `ptrace_orig_rax`.
+        let seq2 = crate::process::syscall_slow_event_seq();
+        let _ = finish_syscall(
+            39,
+            &[0; 6],
+            pid,
+            None,
+            None,
+            Ok(0),
+            true,
+            Some(Arc::clone(&task)),
+            true,
+            seq2,
+        );
+        assert_eq!(task.lock().ptrace_orig_rax, 35);
+
+        // 3. With `entry_proc = None` (fallback via `current_pid()`): backfills too.
+        {
+            let mut p = task.lock();
+            p.ptrace_orig_rax = 0;
+            p.ptrace_syscall_orig_valid = false;
+        }
+        let seq3 = crate::process::syscall_slow_event_seq();
+        let _ = finish_syscall(
+            34, // SYS_pause
+            &[0; 6],
+            pid,
+            None,
+            None,
+            Ok(0),
+            true,
+            None,
+            true,
+            seq3,
+        );
+        {
+            let p = task.lock();
+            assert_eq!(p.ptrace_orig_rax, 34);
+            assert!(p.ptrace_syscall_orig_valid);
+        }
     }
 }
