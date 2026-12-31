@@ -2316,7 +2316,8 @@ impl Ext2Fs {
 }
 
 #[derive(Clone, Copy)]
-struct DirectorySlot {
+pub(super) struct DirectorySlot {
+    pub(super) block_index: u32,
     home: u32,
     offset: u32,
     previous: u32,
@@ -2359,6 +2360,23 @@ impl Ext2Fs {
     where
         F: FnMut(DirectorySlot, &[u8], &[u8]) -> Result<(), FsError>,
     {
+        self.walk_namespace_directory_range(raw, 0, u32::MAX, scratch, |slot, name, block| {
+            visit(slot, name, block)?;
+            Ok(false)
+        })
+    }
+
+    fn walk_namespace_directory_range<F>(
+        &self,
+        raw: &Ext2InodeRaw,
+        start_block: u32,
+        end_block: u32,
+        scratch: &mut Ext2MutationScratch,
+        mut visit: F,
+    ) -> Result<(), FsError>
+    where
+        F: FnMut(DirectorySlot, &[u8], &[u8]) -> Result<bool, FsError>,
+    {
         if raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR {
             return Err(FsError::NotDir);
         }
@@ -2371,7 +2389,9 @@ impl Ext2Fs {
         {
             return Err(FsError::NotSupported);
         }
-        for index in 0..blocks as u32 {
+        let inodes_count = self.superblock.read().inodes_count;
+        let stop_block = (blocks as u32).min(end_block);
+        for index in start_block..stop_block {
             let home = self
                 .map_file_block_with_scratch(raw, index, scratch)?
                 .ok_or(FsError::Invalid)?;
@@ -2383,6 +2403,7 @@ impl Ext2Fs {
             let mut offset = 0usize;
             let mut previous = NO_PREVIOUS;
             let mut previous_length = 0u16;
+            let mut stop_after_block = false;
             while offset < bytes.len() {
                 let head = bytes.get(offset..offset + 8).ok_or(FsError::Invalid)?;
                 let inode = u32::from_le_bytes(head[..4].try_into().map_err(|_| FsError::Invalid)?);
@@ -2398,12 +2419,13 @@ impl Ext2Fs {
                     || length % 4 != 0
                     || end > bytes.len()
                     || name_end > end
-                    || inode > self.superblock.read().inodes_count
+                    || inode > inodes_count
                 {
                     return Err(FsError::Invalid);
                 }
-                visit(
+                if visit(
                     DirectorySlot {
+                        block_index: index,
                         home,
                         offset: offset as u32,
                         previous,
@@ -2414,30 +2436,37 @@ impl Ext2Fs {
                     },
                     &bytes[offset + 8..name_end],
                     bytes,
-                )?;
+                )? {
+                    stop_after_block = true;
+                }
                 previous = offset as u32;
                 previous_length = length;
                 offset = end;
+            }
+            if stop_after_block {
+                break;
             }
         }
         Ok(())
     }
 
-    fn find_namespace_entry(
+    pub(super) fn find_namespace_entry(
         &self,
         raw: &Ext2InodeRaw,
         name: &str,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<DirectorySlot, FsError> {
+        let stop_on_match = self.namespace_links_verified.load(Ordering::Acquire);
         let mut found = None;
-        self.walk_namespace_directory(raw, scratch, |slot, bytes, _block| {
+        self.walk_namespace_directory_range(raw, 0, u32::MAX, scratch, |slot, bytes, _block| {
             if slot.inode != 0 && bytes == name.as_bytes() {
                 if found.is_some() {
                     return Err(FsError::Invalid);
                 }
                 found = Some(slot);
+                return Ok(stop_on_match);
             }
-            Ok(())
+            Ok(false)
         })?;
         found.ok_or(FsError::NotFound)
     }
@@ -2971,6 +3000,9 @@ impl Ext2Fs {
             committed.store(true, Ordering::Release);
         }
         *parent_raw = next_parent;
+        parent
+            .dir_free_hint
+            .fetch_min(slot.block_index, Ordering::AcqRel);
         *child_raw = next_child;
         if use_unlink_free {
             child.unlinked.store(true, Ordering::Release);
@@ -3344,6 +3376,7 @@ impl Ext2Fs {
             return Err(FsError::PermDenied);
         }
         let fs = old_parent.fs.upgrade().ok_or(FsError::Invalid)?;
+        let quota = Ext2AllocationQuota::capture_for(&fs);
         let src_inode = fs.load_inode(source_ino)?;
 
         let _orphan = fs.orphan_lock.lock();
@@ -3383,38 +3416,49 @@ impl Ext2Fs {
             let mut journal = self.journal.lock();
             let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
             let exclude = Some((old_slot.home, old_slot.offset, old_slot.previous));
-            let dest_slot =
-                match self.insertion_slot_excluding(&parent_raw, new_name, exclude, &mut scratch) {
-                    Ok(slot) => slot,
-                    Err(FsError::NoSpace) => {
-                        // Preflight journal capacity for both `grow_directory`
-                        // (5 metadata blocks when growing a non-extent directory
-                        // into an indirect block or growing an extent directory
-                        // with an external tree, 4 for direct/inline growth) and
-                        // the post-growth same-dir `RENAME_DIR` transaction
-                        // (4 metadata blocks), plus descriptor and commit, so we
-                        // never mutate the parent if the move cannot fit.
-                        let next_logical = parent_raw.size_lo / self.block_size;
-                        let needs_five_meta = if (parent_raw.flags & EXT4_EXTENTS_FL) == 0 {
-                            next_logical >= EXT2_NDIR_BLOCKS as u32
-                        } else {
-                            let root = extents::root_bytes(&parent_raw);
-                            let hdr = extents::decode_header(&root)?;
-                            hdr.depth > 0
-                        };
-                        let needed_meta: u32 = if needs_five_meta { 5 } else { 4 };
-                        if journal
-                            .first
-                            .checked_add(needed_meta + 2)
-                            .is_none_or(|end| end > journal.max_len)
-                        {
-                            return Err(FsError::NotSupported);
-                        }
-                        self.grow_directory(old_parent, &mut parent_raw, journal, &mut scratch)?;
-                        self.insertion_slot_excluding(&parent_raw, new_name, exclude, &mut scratch)?
+            let dest_slot = match self.insertion_slot_excluding_for_dir(
+                old_parent,
+                &parent_raw,
+                new_name,
+                exclude,
+                &mut scratch,
+            ) {
+                Ok(slot) => slot,
+                Err(FsError::NoSpace) => {
+                    // Preflight journal capacity for both `grow_directory`
+                    // (5 metadata blocks when growing a non-extent directory
+                    // into an indirect block or growing an extent directory
+                    // with an external tree, 4 for direct/inline growth) and
+                    // the post-growth same-dir `RENAME_DIR` transaction
+                    // (4 metadata blocks), plus descriptor and commit, so we
+                    // never mutate the parent if the move cannot fit.
+                    let next_logical = parent_raw.size_lo / self.block_size;
+                    let needs_five_meta = if (parent_raw.flags & EXT4_EXTENTS_FL) == 0 {
+                        next_logical >= EXT2_NDIR_BLOCKS as u32
+                    } else {
+                        let root = extents::root_bytes(&parent_raw);
+                        let hdr = extents::decode_header(&root)?;
+                        hdr.depth > 0
+                    };
+                    let needed_meta: u32 = if needs_five_meta { 5 } else { 4 };
+                    if journal
+                        .first
+                        .checked_add(needed_meta + 2)
+                        .is_none_or(|end| end > journal.max_len)
+                    {
+                        return Err(FsError::NotSupported);
                     }
-                    Err(err) => return Err(err),
-                };
+                    self.grow_directory(old_parent, &mut parent_raw, journal, quota, &mut scratch)?;
+                    self.insertion_slot_excluding_for_dir(
+                        old_parent,
+                        &parent_raw,
+                        new_name,
+                        exclude,
+                        &mut scratch,
+                    )?
+                }
+                Err(err) => return Err(err),
+            };
 
             let old_head = self.superblock.read().last_orphan;
             let now = super::ext2_now_timestamp();
@@ -3485,6 +3529,9 @@ impl Ext2Fs {
                 ctx.mark_rename_committed();
             }
             *parent_raw = next_parent;
+            old_parent
+                .dir_free_hint
+                .fetch_min(old_slot.block_index, Ordering::AcqRel);
             drop(src_raw);
             return match result {
                 Ok(()) => Ok(()),
@@ -3594,7 +3641,12 @@ impl Ext2Fs {
 
         let mut journal = self.journal.lock();
         let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
-        let dest_slot = match self.insertion_slot(&new_parent_raw, new_name, &mut scratch) {
+        let dest_slot = match self.insertion_slot_for_dir(
+            new_parent,
+            &new_parent_raw,
+            new_name,
+            &mut scratch,
+        ) {
             Ok(slot) => slot,
             Err(FsError::NoSpace) => {
                 // Preflight journal capacity for the post-growth cross-dir
@@ -3613,8 +3665,14 @@ impl Ext2Fs {
                 {
                     return Err(FsError::NotSupported);
                 }
-                self.grow_directory(new_parent, &mut new_parent_raw, journal, &mut scratch)?;
-                self.insertion_slot(&new_parent_raw, new_name, &mut scratch)?
+                self.grow_directory(
+                    new_parent,
+                    &mut new_parent_raw,
+                    journal,
+                    quota,
+                    &mut scratch,
+                )?;
+                self.insertion_slot_for_dir(new_parent, &new_parent_raw, new_name, &mut scratch)?
             }
             Err(err) => return Err(err),
         };
@@ -3696,6 +3754,9 @@ impl Ext2Fs {
             ctx.mark_rename_committed();
         }
         *old_parent_raw = next_old_parent;
+        old_parent
+            .dir_free_hint
+            .fetch_min(old_slot.block_index, Ordering::AcqRel);
         *new_parent_raw = next_new_parent;
         drop(src_raw);
         match result {
@@ -3934,6 +3995,9 @@ impl Ext2Fs {
         context.mark_target_removed();
         context.mark_rename_committed();
         *old_p_raw = next_old_parent;
+        old_p
+            .dir_free_hint
+            .fetch_min(old_slot.block_index, Ordering::AcqRel);
         new_p_raw.mtime = now;
         new_p_raw.ctime = now;
         *dest_raw = next_dest;
@@ -3980,6 +4044,7 @@ impl Ext2Fs {
         if parent.fs_id != self.fs_id || target.fs_id != self.fs_id {
             return Err(FsError::CrossDev);
         }
+        let quota = Ext2AllocationQuota::capture_for(self);
         let sb_snap = *self.superblock.read();
         let has_resize = sb_snap.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
         if target.ino == parent.ino
@@ -4032,11 +4097,11 @@ impl Ext2Fs {
 
         let mut journal = self.journal.lock();
         let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
-        let slot = match self.insertion_slot(&parent_raw, name, &mut scratch) {
+        let slot = match self.insertion_slot_for_dir(parent, &parent_raw, name, &mut scratch) {
             Ok(slot) => slot,
             Err(FsError::NoSpace) => {
-                self.grow_directory(parent, &mut parent_raw, journal, &mut scratch)?;
-                self.insertion_slot(&parent_raw, name, &mut scratch)?
+                self.grow_directory(parent, &mut parent_raw, journal, quota, &mut scratch)?;
+                self.insertion_slot_for_dir(parent, &parent_raw, name, &mut scratch)?
             }
             Err(error) => return Err(error),
         };
@@ -4572,36 +4637,39 @@ impl Ext2Fs {
 }
 
 impl Ext2Fs {
-    fn insertion_slot(
+    fn insertion_slot_for_dir(
         &self,
+        parent_inode: &Ext2Inode,
         parent: &Ext2InodeRaw,
         name: &str,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<DirectorySlot, FsError> {
-        self.insertion_slot_excluding(parent, name, None, scratch)
+        self.insertion_slot_excluding_for_dir(parent_inode, parent, name, None, scratch)
     }
 
-    fn insertion_slot_excluding(
+    fn insertion_slot_excluding_for_dir(
         &self,
+        parent_inode: &Ext2Inode,
         parent: &Ext2InodeRaw,
         name: &str,
         exclude: Option<(u32, u32, u32)>,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<DirectorySlot, FsError> {
+        let blocks = parent.size_lo / self.block_size;
+        let hint = parent_inode
+            .dir_free_hint
+            .load(Ordering::Acquire)
+            .min(blocks.saturating_sub(1));
         let needed = (8 + name.len() + 3) & !3;
-        let mut selected = None;
-        self.walk_namespace_directory(parent, scratch, |slot, bytes, block| {
-            if slot.inode != 0 && bytes == name.as_bytes() {
-                return Err(FsError::Exists);
-            }
-            if selected.is_some() {
-                return Ok(());
-            }
+        let try_carve = |slot: DirectorySlot,
+                         bytes: &[u8],
+                         block: &[u8]|
+         -> Result<Option<DirectorySlot>, FsError> {
             if let Some((ex_home, ex_off, ex_prev)) = exclude {
                 if slot.home == ex_home
                     && (slot.offset == ex_off || (ex_prev != NO_PREVIOUS && slot.offset == ex_prev))
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             let minimum = (8 + bytes.len() + 3) & !3;
@@ -4614,6 +4682,7 @@ impl Ext2Fs {
                     })
                 } else if slot.inode != 0 && usize::from(slot.length) >= minimum + needed {
                     Some(DirectorySlot {
+                        block_index: slot.block_index,
                         home: slot.home,
                         offset: slot.offset + minimum as u32,
                         previous: slot.offset,
@@ -4638,12 +4707,45 @@ impl Ext2Fs {
                     .ok_or(FsError::Invalid)?
                     == &expected[..8 + name.len()]
                 {
-                    selected = Some(candidate);
+                    return Ok(Some(candidate));
                 }
             }
-            Ok(())
+            Ok(None)
+        };
+
+        let mut selected: Option<DirectorySlot> = None;
+        self.walk_namespace_directory_range(parent, 0, u32::MAX, scratch, |slot, bytes, block| {
+            if slot.inode != 0 && bytes == name.as_bytes() {
+                return Err(FsError::Exists);
+            }
+            if selected.is_some() || slot.block_index < hint {
+                return Ok(false);
+            }
+            if let Some(candidate) = try_carve(slot, bytes, block)? {
+                selected = Some(candidate);
+            }
+            Ok(false)
         })?;
-        selected.ok_or(FsError::NoSpace)
+        if selected.is_none() && hint > 0 {
+            self.walk_namespace_directory_range(parent, 0, hint, scratch, |slot, bytes, block| {
+                if selected.is_some() {
+                    return Ok(true);
+                }
+                if let Some(candidate) = try_carve(slot, bytes, block)? {
+                    selected = Some(candidate);
+                    return Ok(true);
+                }
+                Ok(false)
+            })?;
+        }
+        if let Some(slot) = selected {
+            parent_inode
+                .dir_free_hint
+                .store(slot.block_index, Ordering::Release);
+            Ok(slot)
+        } else {
+            Err(FsError::NoSpace)
+        }
     }
 
     fn vacant_namespace_inode(
@@ -4771,7 +4873,8 @@ impl Ext2Fs {
             let sb = self.superblock.read();
             let needs_block = directory || target.is_some_and(|value| value.len() >= 60);
             sb.last_orphan != 0
-                && (sb.free_inodes_count == 0 || (needs_block && sb.free_blocks_count == 0))
+                && (sb.free_inodes_count == 0
+                    || (needs_block && sb.free_blocks_count <= sb.r_blocks_count))
         };
         if under_pressure {
             if let OrphanScan::Found { ino, .. } = self.find_reclaimable_orphan() {
@@ -4779,6 +4882,7 @@ impl Ext2Fs {
                 self.ensure_io_healthy()?;
             }
         }
+        let quota = Ext2AllocationQuota::capture_for(self);
         let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
         let mut orphans = self.orphan_lock.lock();
         let _parent_write = parent.write_lock.lock();
@@ -4804,11 +4908,11 @@ impl Ext2Fs {
             self.ensure_io_healthy()?;
             let mut journal = self.journal.lock();
             let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
-            let slot = match self.insertion_slot(&parent_raw, name, &mut scratch) {
+            let slot = match self.insertion_slot_for_dir(parent, &parent_raw, name, &mut scratch) {
                 Ok(slot) => slot,
                 Err(FsError::NoSpace) => {
-                    self.grow_directory(parent, &mut parent_raw, journal, &mut scratch)?;
-                    self.insertion_slot(&parent_raw, name, &mut scratch)?
+                    self.grow_directory(parent, &mut parent_raw, journal, quota, &mut scratch)?;
+                    self.insertion_slot_for_dir(parent, &parent_raw, name, &mut scratch)?
                 }
                 Err(error) => return Err(error),
             };

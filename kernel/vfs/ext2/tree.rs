@@ -160,16 +160,27 @@ impl TreeCursor {
             fs.validate_block(edge.physical)?.ok_or(FsError::Invalid)?;
             if edge.level != 0 {
                 self.nodes = self.nodes.checked_add(1).ok_or(FsError::Invalid)?;
-                if self.nodes > MAX_OWNERSHIP_MAPPING_BYTES / fs.block_size as usize {
+                if self.nodes > fs.mapping_budget_bytes() / fs.block_size as usize {
                     return Err(FsError::NotSupported);
                 }
                 if self.depth == self.frames.len() {
                     return Err(FsError::Invalid);
                 }
-                self.frames[self.depth] = Frame {
-                    edge,
-                    next: if self.reverse { pointers as i32 - 1 } else { 0 },
+                let child_span = pointers.pow(u32::from(edge.level - 1));
+                let edge_start = u64::from(edge.logical);
+                let next = if self.reverse {
+                    let last_slot = pointers - 1;
+                    if self.end > edge_start {
+                        ((self.end - 1 - edge_start) / child_span).min(last_slot) as i32
+                    } else {
+                        -1
+                    }
+                } else if self.first > edge_start {
+                    ((self.first - edge_start) / child_span).min(pointers) as i32
+                } else {
+                    0
                 };
+                self.frames[self.depth] = Frame { edge, next };
                 self.depth += 1;
             }
             return Ok(Some((edge, false)));
@@ -178,42 +189,87 @@ impl TreeCursor {
 }
 
 impl Ext2Fs {
-    pub(super) fn mapping_usage_after(&self, delta: i8) -> Result<usize, FsError> {
+    pub(super) fn mapping_usage_after_for(
+        &self,
+        delta: i8,
+        quota: Ext2AllocationQuota,
+        inode_uid: u32,
+    ) -> Result<usize, FsError> {
         let current = self.mapping_bytes.load(Ordering::Acquire);
         let bytes = self.block_size as usize;
         match delta {
-            1 => self.check_mapping_budget(1),
+            1 => self.check_mapping_budget_for(1, quota, inode_uid),
             -1 => current.checked_sub(bytes).ok_or(FsError::Invalid),
             0 => Ok(current),
             _ => Err(FsError::Invalid),
         }
     }
 
-    /// Return the committed usage after growth, leaving all other promises intact.
-    pub(super) fn check_mapping_budget(&self, blocks: usize) -> Result<usize, FsError> {
+    /// Return the committed usage after growth, enforcing the scaled filesystem
+    /// ceiling, initial-namespace root reserve, and S7 per-UID fair share.
+    pub(super) fn check_mapping_budget_for(
+        &self,
+        blocks: usize,
+        quota: Ext2AllocationQuota,
+        inode_uid: u32,
+    ) -> Result<usize, FsError> {
         let bytes = blocks
             .checked_mul(self.block_size as usize)
             .ok_or(FsError::NoSpace)?;
+        let current = self.mapping_bytes.load(Ordering::Acquire);
         let reserved = self.reserved_mapping_bytes.load(Ordering::Acquire);
-        self.mapping_bytes
-            .load(Ordering::Acquire)
-            .checked_add(bytes)
-            .filter(|next| {
-                next.checked_add(reserved)
-                    .is_some_and(|total| total <= MAX_OWNERSHIP_MAPPING_BYTES)
-            })
-            .ok_or(FsError::NoSpace)
+        let next = current.checked_add(bytes).ok_or(FsError::NoSpace)?;
+        let total_after = next.checked_add(reserved).ok_or(FsError::NoSpace)?;
+        let global_limit = self.mapping_budget_bytes();
+        if total_after > global_limit {
+            return Err(FsError::NoSpace);
+        }
+        if bytes == 0 || quota.from_reservation {
+            return Ok(next);
+        }
+        if !quota.principal.eligible_for_root_reserve() {
+            let root_reserve = self.mapping_root_reserve_bytes();
+            let unpriv_cap = global_limit.saturating_sub(root_reserve);
+            if total_after > unpriv_cap {
+                return Err(FsError::NoSpace);
+            }
+            let per_uid = self.mapping_per_uid_budget_bytes() as u64;
+            let add = bytes as u64;
+            let inode_owner = mm::OwnerKey::FsHostUid(inode_uid);
+            let inode_used = self.mapping_ledger.owner_used(inode_owner);
+            if inode_used.checked_add(add).is_none_or(|v| v > per_uid) {
+                return Err(FsError::NoSpace);
+            }
+            if quota.principal.owner != inode_owner {
+                let caller_used = self.mapping_ledger.owner_used(quota.principal.owner);
+                if caller_used.checked_add(add).is_none_or(|v| v > per_uid) {
+                    return Err(FsError::NoSpace);
+                }
+            }
+        }
+        Ok(next)
     }
 
     /// Full ownership admission accounts for every allocated bitmap bit.
-    /// Preserve its reference limit as runtime allocation consumes free space.
-    pub(super) fn check_allocation_budget(&self, blocks: u32) -> Result<(), FsError> {
+    /// Preserve both the ownership reference limit and `sb.r_blocks_count`
+    /// (for callers without `CAP_SYS_RESOURCE` / `s_def_resuid` / `s_def_resgid`).
+    pub(super) fn check_allocation_budget_with_reserve(
+        &self,
+        blocks: u32,
+        may_use_reserve: bool,
+    ) -> Result<(), FsError> {
         let sb = self.superblock.read();
-        let free_floor = sb
+        let ownership_floor = sb
             .blocks_count
             .checked_sub(sb.first_data_block)
             .ok_or(FsError::Invalid)?
             .saturating_sub(MAX_OWNERSHIP_REFERENCES as u32);
+        let reserve_floor = if may_use_reserve {
+            0
+        } else {
+            sb.r_blocks_count
+        };
+        let free_floor = ownership_floor.max(reserve_floor);
         let reserved = u32::try_from(self.reserved_blocks.load(Ordering::Acquire))
             .map_err(|_| FsError::NoSpace)?;
         sb.free_blocks_count
@@ -253,13 +309,16 @@ impl Ext2Fs {
         &self,
         raw: &Ext2InodeRaw,
         logical: u32,
+        quota: Ext2AllocationQuota,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<usize, FsError> {
         let (physical, missing) = self.tree_allocation_need(raw, logical, scratch)?;
         if physical == 0 {
-            self.check_mapping_budget(missing)?;
+            let creator_os = self.superblock.read().creator_os;
+            let inode_uid = raw.owner_ids(creator_os).0;
+            self.check_mapping_budget_for(missing, quota, inode_uid)?;
             let blocks = missing as u32 + 1;
-            self.check_allocation_budget(blocks)?;
+            self.check_allocation_budget_with_reserve(blocks, quota.may_use_reserve)?;
             raw.blocks_lo
                 .checked_add(blocks * (self.block_size / 512))
                 .ok_or(FsError::Invalid)?;
@@ -635,6 +694,7 @@ impl Ext2Fs {
     /// The caller holds inode/raw -> metadata -> journal locks. Every mapping
     /// block is fully initialized before attaching it; published size stays put.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn ensure_tree_path(
         &self,
         inode: &Ext2Inode,
@@ -643,11 +703,14 @@ impl Ext2Fs {
         journal: &mut Ext2Journal,
         scratch: &mut Ext2MutationScratch,
         timestamp_override: Option<u32>,
+        quota: Ext2AllocationQuota,
     ) -> Result<(), FsError> {
-        self.check_tree_allocation_budget(raw, logical, scratch)?;
+        self.check_tree_allocation_budget(raw, logical, quota, scratch)?;
         let path = self.block_path(logical)?;
         let target = self.inode_write_target(inode.ino)?;
         let p = u64::from(self.block_size / 4);
+        let creator_os = self.superblock.read().creator_os;
+        let inode_uid = raw.owner_ids(creator_os).0;
         for level in (1..=path.depth).rev() {
             let (root_base, _) = self.tree_root_geometry(path.root)?;
             let span = p.pow(u32::from(level));
@@ -658,7 +721,7 @@ impl Ext2Fs {
             }
             // Reject before even initializing the still-unallocated block.
             // The commit path rechecks and publishes the same budget delta.
-            self.mapping_usage_after(1)?;
+            self.mapping_usage_after_for(1, quota, inode_uid)?;
             let mut next = *raw;
             next.mtime = timestamp_override.unwrap_or_else(super::ext2_now_timestamp);
             next.ctime = next.mtime;
@@ -670,6 +733,7 @@ impl Ext2Fs {
                 edge.parent.is_none().then_some(edge.root),
                 target,
                 journal,
+                quota,
                 scratch,
             )?;
             let plan = self.tree_metadata_plan(&block, edge, ATTACH, journal)?;
@@ -694,7 +758,7 @@ impl Ext2Fs {
                     error
                 });
             }
-            let result = self.commit_metadata_transaction(journal, metadata, scratch);
+            let result = self.commit_metadata_transaction_quota(journal, metadata, quota, scratch);
             self.publish_tree_step(raw, &block, result)?;
         }
         Ok(())
@@ -726,6 +790,7 @@ impl Ext2Fs {
         parent: &Ext2Inode,
         raw: &mut Ext2InodeRaw,
         journal: &mut Ext2Journal,
+        quota: Ext2AllocationQuota,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), FsError> {
         self.check_directory_shape(raw)?;
@@ -766,13 +831,15 @@ impl Ext2Fs {
                     preserve_mapped_cache: false,
                     expected_dirty_gen: None,
                 }),
+                quota,
             )?;
             if let Some(error) = outcome.post_commit_err {
                 return Err(error);
             }
+            parent.dir_free_hint.store(logical, Ordering::Release);
             return Ok(());
         }
-        self.ensure_tree_path(parent, raw, logical, journal, scratch, None)?;
+        self.ensure_tree_path(parent, raw, logical, journal, scratch, None, quota)?;
         let edge = self.tree_edge(raw, logical, 0, &[], &[], scratch)?;
         if edge.physical != 0 {
             return Err(FsError::Invalid);
@@ -789,6 +856,7 @@ impl Ext2Fs {
             edge.parent.is_none().then_some(edge.root),
             self.inode_write_target(parent.ino)?,
             journal,
+            quota,
             scratch,
         )?;
         let plan = self.tree_metadata_plan(&block, edge, DIR_GROW, journal)?;
@@ -809,10 +877,17 @@ impl Ext2Fs {
                 error
             });
         }
-        let result =
-            self.commit_metadata_transaction(journal, JournalMetadataPlan::Tree(&plan), scratch);
+        let result = self.commit_metadata_transaction_quota(
+            journal,
+            JournalMetadataPlan::Tree(&plan),
+            quota,
+            scratch,
+        );
         let result = self.publish_tree_step(raw, &block, result);
         parent.size.store(u64::from(raw.size_lo), Ordering::Release);
+        if result.is_ok() {
+            parent.dir_free_hint.store(logical, Ordering::Release);
+        }
         result
     }
 
