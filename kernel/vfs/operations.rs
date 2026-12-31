@@ -667,15 +667,21 @@ enum UnlockedMutationKind {
     },
 }
 
+enum DeferredBreadcrumbDrop {
+    Inode(Arc<dyn Inode>),
+    Breadcrumb(Arc<crate::traits::OpenFdBreadcrumb>),
+}
+
 /// Deferred post-topology cleanup for [`Vfs::notify_open_fd_renamed`] and
 /// [`Vfs::notify_open_fd_exchanged`]. Breadcrumb locations are updated while
 /// `TOPOLOGY` (or `UnlockedEntryGuard`) is still held so concurrent renames
-/// apply in exact commit order, while displaced parent `Arc<dyn Inode>` drops
-/// and dead-weak pruning run strictly after releasing `TOPOLOGY`.
+/// apply in exact commit order, while upgraded `Arc<OpenFdBreadcrumb>` handles,
+/// displaced parent `Arc<dyn Inode>` references, and dead-weak pruning run
+/// strictly after releasing `TOPOLOGY` and `open_fd_locations`.
 struct OpenFdBreadcrumbCleanup {
-    inline: [Option<Arc<dyn Inode>>; 8],
+    inline: [Option<DeferredBreadcrumbDrop>; 4],
     inline_len: usize,
-    overflow: mm::AdmittedVec<Arc<dyn Inode>>,
+    overflow: mm::AdmittedVec<DeferredBreadcrumbDrop>,
     saw_dead: bool,
 }
 
@@ -683,29 +689,62 @@ impl OpenFdBreadcrumbCleanup {
     #[inline]
     fn new() -> Self {
         Self {
-            inline: [const { None }; 8],
+            inline: [const { None }; 4],
             inline_len: 0,
             overflow: mm::AdmittedVec::new(HeapClass::Vfs),
             saw_dead: false,
         }
     }
 
+    #[inline(never)]
+    fn try_reserve_for_inode(
+        &mut self,
+        shared: &crate::manager::VfsSharedRegistry,
+        fs_id: u64,
+        src_ino: u64,
+    ) -> Result<(), FsError> {
+        let count = {
+            let map = shared.open_fd_locations.read();
+            if map.is_empty() {
+                return Ok(());
+            }
+            map.range((fs_id, src_ino, 0)..=(fs_id, src_ino, u64::MAX))
+                .count()
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        // Reserve capacity for both the upgraded breadcrumb Arc and any
+        // displaced parent inode Arc per registered open FD BEFORE committing
+        // the rename/exchange so no Arc is ever dropped under locks on OOM.
+        let needed = count.saturating_mul(2);
+        let inline_spare = self.inline.len().saturating_sub(self.inline_len);
+        let overflow_need = needed.saturating_sub(inline_spare);
+        if overflow_need > 0 {
+            self.overflow
+                .try_reserve(overflow_need)
+                .map_err(|_| FsError::NoMem)?;
+        }
+        Ok(())
+    }
+
     #[inline]
-    fn push_displaced(&mut self, inode: Arc<dyn Inode>) {
+    fn push_deferred(&mut self, item: DeferredBreadcrumbDrop) {
         if self.inline_len < self.inline.len() {
-            self.inline[self.inline_len] = Some(inode);
+            self.inline[self.inline_len] = Some(item);
             self.inline_len += 1;
         } else {
-            let _ = self.overflow.try_push(inode);
+            let _ = self.overflow.try_push(item);
         }
     }
 
+    #[inline(never)]
     fn finish(mut self, shared: Option<&crate::manager::VfsSharedRegistry>) {
         for slot in self.inline.iter_mut().take(self.inline_len) {
             drop(slot.take());
         }
-        while let Some(inode) = self.overflow.pop() {
-            drop(inode);
+        while let Some(item) = self.overflow.pop() {
+            drop(item);
         }
         if let Some(shared) = shared {
             if self.saw_dead
@@ -4270,7 +4309,7 @@ impl Vfs {
             .or_else(|| target.trim_end_matches('/').rsplit('/').next())
             .filter(|s| !s.is_empty());
         if let Some(parent) = covered_parent {
-            if !parent.mount.fs.is_userspace_blocking() {
+            if !is_unlocked_mutation_fs(&*parent.mount.fs) {
                 let Some(leaf_s) = leaf_str else {
                     if !cur.inode.is_dir() && cur.inode.ino() != cur.mount.root_inode().ino() {
                         return Err(FsError::Again);
@@ -4293,7 +4332,8 @@ impl Vfs {
             // placement so entry-scoped coverage never degrades to inode-wide matching.
             return Err(FsError::Again);
         }
-        if cur.inode.ino() == cur.mount.root_inode().ino() && !cur.mount.fs.is_userspace_blocking()
+        if cur.inode.ino() == cur.mount.root_inode().ino()
+            && !is_unlocked_mutation_fs(&*cur.mount.fs)
         {
             if let Some(src_entry) = cur.mount.root_source_entry() {
                 let looked = cur
@@ -4465,18 +4505,19 @@ impl Vfs {
         shared: &crate::manager::VfsSharedRegistry,
         fs_id: u64,
         src_ino: u64,
-        old_parent_ino: u64,
+        old_parent: &Arc<dyn Inode>,
         old_name: &str,
         new_parent: &Arc<dyn Inode>,
         new_name: &str,
         case_insensitive: bool,
     ) -> OpenFdBreadcrumbCleanup {
         let mut cleanup = OpenFdBreadcrumbCleanup::new();
+        let _ = cleanup.try_reserve_for_inode(shared, fs_id, src_ino);
         Self::notify_open_fd_renamed_into(
             shared,
             fs_id,
             src_ino,
-            old_parent_ino,
+            old_parent,
             old_name,
             new_parent,
             new_name,
@@ -4486,17 +4527,18 @@ impl Vfs {
         cleanup
     }
 
-    /// Update all registered open-FD breadcrumbs matching `(fs_id, src_ino, old_parent_ino, old_name)`
+    /// Update all registered open-FD breadcrumbs matching `(fs_id, src_ino, old_parent, old_name)`
     /// directly under `shared.open_fd_locations.read()` so callers holding `TOPOLOGY` or
     /// `UnlockedEntryGuard` serialize concurrent renames in exact commit order with zero dropped
-    /// breadcrumbs, deferring displaced parent-inode drops and dead-entry pruning until
-    /// `OpenFdBreadcrumbCleanup::finish()` runs outside topology locks.
+    /// breadcrumbs, deferring upgraded breadcrumb Arcs, displaced parent-inode drops, and
+    /// dead-entry pruning until `OpenFdBreadcrumbCleanup::finish()` runs outside locks.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn notify_open_fd_renamed_into(
         shared: &crate::manager::VfsSharedRegistry,
         fs_id: u64,
         src_ino: u64,
-        old_parent_ino: u64,
+        old_parent: &Arc<dyn Inode>,
         old_name: &str,
         new_parent: &Arc<dyn Inode>,
         new_name: &str,
@@ -4506,6 +4548,7 @@ impl Vfs {
         let Some(new_leaf) = crate::traits::PinnedLeafName::from_name(new_name) else {
             return;
         };
+        let old_parent_ino = old_parent.ino();
         let map = shared.open_fd_locations.read();
         if map.is_empty() {
             return;
@@ -4520,9 +4563,16 @@ impl Vfs {
                         new_leaf,
                         case_insensitive,
                     ) {
-                        cleanup.push_displaced(displaced);
+                        if !Arc::ptr_eq(&displaced, old_parent)
+                            && !Arc::ptr_eq(&displaced, new_parent)
+                        {
+                            cleanup.push_deferred(DeferredBreadcrumbDrop::Inode(displaced));
+                        }
                     }
-                    drop(bc);
+                    // Defer dropping `bc` until outside `open_fd_locations.read()`
+                    // and `TOPOLOGY::write` so a concurrent FD close cannot drop
+                    // the breadcrumb's retained parent inode under locks.
+                    cleanup.push_deferred(DeferredBreadcrumbDrop::Breadcrumb(bc));
                 }
                 None => cleanup.saw_dead = true,
             }
@@ -4530,29 +4580,29 @@ impl Vfs {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn notify_open_fd_renamed(
+    fn notify_open_fd_renamed_with_cleanup(
         &self,
         fs_id: u64,
         src_ino: u64,
-        old_parent_ino: u64,
+        old_parent: &Arc<dyn Inode>,
         old_name: &str,
         new_parent: &Arc<dyn Inode>,
         new_name: &str,
         case_insensitive: bool,
-    ) -> OpenFdBreadcrumbCleanup {
+        cleanup: &mut OpenFdBreadcrumbCleanup,
+    ) {
         if let Some(shared) = self.shared_if_init() {
-            Self::notify_open_fd_renamed_shared(
+            Self::notify_open_fd_renamed_into(
                 shared,
                 fs_id,
                 src_ino,
-                old_parent_ino,
+                old_parent,
                 old_name,
                 new_parent,
                 new_name,
                 case_insensitive,
-            )
-        } else {
-            OpenFdBreadcrumbCleanup::new()
+                cleanup,
+            );
         }
     }
 
@@ -4569,11 +4619,15 @@ impl Vfs {
         case_insensitive: bool,
     ) -> OpenFdBreadcrumbCleanup {
         let mut cleanup = OpenFdBreadcrumbCleanup::new();
+        let _ = cleanup.try_reserve_for_inode(shared, fs_id, ino_a);
+        if ino_b != ino_a {
+            let _ = cleanup.try_reserve_for_inode(shared, fs_id, ino_b);
+        }
         Self::notify_open_fd_renamed_into(
             shared,
             fs_id,
             ino_a,
-            parent_a.ino(),
+            parent_a,
             name_a,
             parent_b,
             name_b,
@@ -4585,7 +4639,7 @@ impl Vfs {
                 shared,
                 fs_id,
                 ino_b,
-                parent_b.ino(),
+                parent_b,
                 name_b,
                 parent_a,
                 name_a,
@@ -4597,7 +4651,7 @@ impl Vfs {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn notify_open_fd_exchanged(
+    fn notify_open_fd_exchanged_with_cleanup(
         &self,
         fs_id: u64,
         ino_a: u64,
@@ -4607,21 +4661,33 @@ impl Vfs {
         parent_b: &Arc<dyn Inode>,
         name_b: &str,
         case_insensitive: bool,
-    ) -> OpenFdBreadcrumbCleanup {
+        cleanup: &mut OpenFdBreadcrumbCleanup,
+    ) {
         if let Some(shared) = self.shared_if_init() {
-            Self::notify_open_fd_exchanged_shared(
+            Self::notify_open_fd_renamed_into(
                 shared,
                 fs_id,
                 ino_a,
                 parent_a,
                 name_a,
-                ino_b,
                 parent_b,
                 name_b,
                 case_insensitive,
-            )
-        } else {
-            OpenFdBreadcrumbCleanup::new()
+                cleanup,
+            );
+            if ino_b != ino_a {
+                Self::notify_open_fd_renamed_into(
+                    shared,
+                    fs_id,
+                    ino_b,
+                    parent_b,
+                    name_b,
+                    parent_a,
+                    name_a,
+                    case_insensitive,
+                    cleanup,
+                );
+            }
         }
     }
 
@@ -7257,18 +7323,19 @@ impl Vfs {
                 {
                     continue;
                 }
-                let _ = view.for_each_child_of(m.id, |child| -> Result<(), ()> {
+                view.for_each_child_of(m.id, |child| -> Result<(), SyscallError> {
                     if child.is_unmounting() || !child.is_locked() {
                         return Ok(());
                     }
                     if let Some(covered) = child.covered.as_ref() {
                         if covered.is_dir() && covered.ino() != m.root.ino() {
-                            let _ =
-                                to_probe.try_push((child.id, covered.ino(), Arc::clone(covered)));
+                            to_probe
+                                .try_push((child.id, covered.ino(), Arc::clone(covered)))
+                                .map_err(|_| SyscallError::ENOMEM)?;
                         }
                     }
                     Ok(())
-                });
+                })?;
             }
         }
         let mut empty_children: mm::AdmittedVec<(u64, u64)> = mm::AdmittedVec::new(HeapClass::Vfs);
@@ -7279,6 +7346,7 @@ impl Vfs {
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
         }
+        empty_children.as_mut_slice().sort_unstable();
         Ok(empty_children)
     }
 
@@ -7340,7 +7408,10 @@ impl Vfs {
                     masked = true;
                     return Err(());
                 }
-                if !known_empty_locked.contains(&(child.id, covered.ino())) {
+                if known_empty_locked
+                    .binary_search(&(child.id, covered.ino()))
+                    .is_err()
+                {
                     masked = true;
                     return Err(());
                 }
@@ -16840,6 +16911,12 @@ impl Vfs {
                 new_name,
             )?;
         }
+        let mut bc_cleanup = OpenFdBreadcrumbCleanup::new();
+        if !same_inode_noop && !source.is_dir() {
+            if let Some(shared) = self.shared_if_init() {
+                bc_cleanup.try_reserve_for_inode(shared, source.fs_id(), source.ino())?;
+            }
+        }
         let mutation = topology.setup(euid, egid);
         crate::cache::invalidate_for_rename(
             &old_parent.mount.fs,
@@ -16937,19 +17014,18 @@ impl Vfs {
         }
         self.commit_foreign_detach_locked(&mut foreign_detach);
         let ci = old_parent.mount.fs.is_case_insensitive();
-        let bc_cleanup = if !effective_noop && !source.is_dir() {
-            self.notify_open_fd_renamed(
+        if !effective_noop && !source.is_dir() {
+            self.notify_open_fd_renamed_with_cleanup(
                 source.fs_id(),
                 source.ino(),
-                old_parent.inode.ino(),
+                &old_parent.inode,
                 old_name,
                 &new_parent.inode,
                 new_name,
                 ci,
-            )
-        } else {
-            OpenFdBreadcrumbCleanup::new()
-        };
+                &mut bc_cleanup,
+            );
+        }
         drop(mutation);
         drop(topology);
         foreign_detach.finish_with_vfs(self);
@@ -19246,7 +19322,7 @@ impl Vfs {
             table,
             base_handle,
             name,
-            flags,
+            loop_flags,
             resolve,
             final_link,
             prepared,
@@ -21223,7 +21299,7 @@ impl Vfs {
                             &shared,
                             source.fs_id(),
                             source.ino(),
-                            old_parent.inode.ino(),
+                            &old_parent.inode,
                             old_name.as_str(),
                             &new_parent.inode,
                             new_name.as_str(),
@@ -23164,6 +23240,16 @@ impl Vfs {
                     &current_new_name,
                 )?;
             }
+            let mut bc_cleanup = OpenFdBreadcrumbCleanup::new();
+            if !same_inode_noop && !current_source.is_dir() {
+                if let Some(shared) = self.shared_if_init() {
+                    bc_cleanup.try_reserve_for_inode(
+                        shared,
+                        current_source.fs_id(),
+                        current_source.ino(),
+                    )?;
+                }
+            }
             crate::cache::invalidate_for_rename(
                 &current_old.mount.fs,
                 current_old.inode.ino(),
@@ -23217,19 +23303,18 @@ impl Vfs {
                 let new_parent_ino = current_new.inode.ino();
                 let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
                 let ci = current_old.mount.fs.is_case_insensitive();
-                let bc_cleanup = if err_outcome.rename_committed && !src_is_dir {
-                    self.notify_open_fd_renamed(
+                if err_outcome.rename_committed && !src_is_dir {
+                    self.notify_open_fd_renamed_with_cleanup(
                         fs_id,
                         src_ino,
-                        old_parent_ino,
+                        &current_old.inode,
                         &current_old_name,
                         &current_new.inode,
                         &current_new_name,
                         ci,
-                    )
-                } else {
-                    OpenFdBreadcrumbCleanup::new()
-                };
+                        &mut bc_cleanup,
+                    );
+                }
                 drop(mutation);
                 drop(topology);
                 foreign_detach.finish_with_vfs(self);
@@ -23381,19 +23466,18 @@ impl Vfs {
             }
             self.commit_foreign_detach_locked(&mut foreign_detach);
             let ci = current_old.mount.fs.is_case_insensitive();
-            let bc_cleanup = if !effective_noop && !src_is_dir {
-                self.notify_open_fd_renamed(
+            if !effective_noop && !src_is_dir {
+                self.notify_open_fd_renamed_with_cleanup(
                     fs_id,
                     src_ino,
-                    old_parent_ino,
+                    &current_old.inode,
                     &current_old_name,
                     &current_new.inode,
                     &current_new_name,
                     ci,
-                )
-            } else {
-                OpenFdBreadcrumbCleanup::new()
-            };
+                    &mut bc_cleanup,
+                );
+            }
             drop(mutation);
             drop(topology);
             foreign_detach.finish_with_vfs(self);
@@ -27872,6 +27956,25 @@ impl Vfs {
             let prepared_exec_old = Some(crate::path::ExecEntryName::try_new(&current_old_name)?);
             let src_is_dir = current_source.is_dir();
             let dest_is_dir = current_dest.is_dir();
+            let mut bc_cleanup = OpenFdBreadcrumbCleanup::new();
+            if !src_is_dir || !dest_is_dir {
+                if let Some(shared) = self.shared_if_init() {
+                    if !src_is_dir {
+                        bc_cleanup.try_reserve_for_inode(
+                            shared,
+                            current_source.fs_id(),
+                            current_source.ino(),
+                        )?;
+                    }
+                    if !dest_is_dir && current_dest.ino() != current_source.ino() {
+                        bc_cleanup.try_reserve_for_inode(
+                            shared,
+                            current_dest.fs_id(),
+                            current_dest.ino(),
+                        )?;
+                    }
+                }
+            }
             crate::cache::invalidate_for_rename_exchange(
                 &current_old.mount.fs,
                 current_old.inode.ino(),
@@ -27941,8 +28044,8 @@ impl Vfs {
                 );
             }
             let ci = current_old.mount.fs.is_case_insensitive();
-            let bc_cleanup = if !src_is_dir || !dest_is_dir {
-                self.notify_open_fd_exchanged(
+            if !src_is_dir || !dest_is_dir {
+                self.notify_open_fd_exchanged_with_cleanup(
                     fs_id,
                     src_ino,
                     &current_old.inode,
@@ -27951,10 +28054,9 @@ impl Vfs {
                     &current_new.inode,
                     current_new_name.as_str(),
                     ci,
-                )
-            } else {
-                OpenFdBreadcrumbCleanup::new()
-            };
+                    &mut bc_cleanup,
+                );
+            }
             drop(mutation);
             drop(topology);
             foreign_detach.finish_with_vfs(self);
@@ -28477,6 +28579,16 @@ impl Vfs {
                     .filter(|d| d.ino() != current_source.ino())
                     .map(|d| (d.ino(), d.is_dir())),
             );
+            let mut bc_cleanup = OpenFdBreadcrumbCleanup::new();
+            if !same_inode_noop && !current_source.is_dir() {
+                if let Some(shared) = self.shared_if_init() {
+                    bc_cleanup.try_reserve_for_inode(
+                        shared,
+                        current_source.fs_id(),
+                        current_source.ino(),
+                    )?;
+                }
+            }
             let rename_res: Result<(), FsError> = if whiteout {
                 match current_old.mount.fs.rename_whiteout(
                     &current_old.inode,
@@ -28540,19 +28652,18 @@ impl Vfs {
                 let new_parent_ino = current_new.inode.ino();
                 let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
                 let ci = current_old.mount.fs.is_case_insensitive();
-                let bc_cleanup = if err_outcome.rename_committed && !src_is_dir {
-                    self.notify_open_fd_renamed(
+                if err_outcome.rename_committed && !src_is_dir {
+                    self.notify_open_fd_renamed_with_cleanup(
                         fs_id,
                         src_ino,
-                        old_parent_ino,
+                        &current_old.inode,
                         &current_old_name,
                         &current_new.inode,
                         &current_new_name,
                         ci,
-                    )
-                } else {
-                    OpenFdBreadcrumbCleanup::new()
-                };
+                        &mut bc_cleanup,
+                    );
+                }
                 drop(mutation);
                 drop(topology);
                 foreign_detach.finish_with_vfs(self);
@@ -28704,19 +28815,18 @@ impl Vfs {
             }
             self.commit_foreign_detach_locked(&mut foreign_detach);
             let ci = current_old.mount.fs.is_case_insensitive();
-            let bc_cleanup = if !effective_noop && !src_is_dir {
-                self.notify_open_fd_renamed(
+            if !effective_noop && !src_is_dir {
+                self.notify_open_fd_renamed_with_cleanup(
                     fs_id,
                     src_ino,
-                    old_parent_ino,
+                    &current_old.inode,
                     &current_old_name,
                     &current_new.inode,
                     &current_new_name,
                     ci,
-                )
-            } else {
-                OpenFdBreadcrumbCleanup::new()
-            };
+                    &mut bc_cleanup,
+                );
+            }
             drop(mutation);
             drop(topology);
             foreign_detach.finish_with_vfs(self);
@@ -30276,24 +30386,38 @@ impl Vfs {
         }
 
         let mut ids: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        let mut reach_cache: mm::AdmittedMap<u64, bool> =
-            mm::AdmittedMap::new(mm::HeapClass::Vfs);
+        let mut reach_cache: mm::AdmittedMap<u64, bool> = mm::AdmittedMap::new(mm::HeapClass::Vfs);
+        let mut walk_trail: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         for (id, m) in candidates.as_slice().iter() {
             let reachable = if !filter_chroot || *id == root_path.mount.id {
                 true
+            } else if let Some(&cached) = reach_cache.get(id) {
+                cached
             } else {
-                // Memoize reachability per direct child of `root_path.mount.id`
-                // so chrooted `listmount` stays O(N) instead of O(N * depth).
-                let direct_child_id = {
+                // Memoize reachability across every ancestor on the walk to
+                // `root_path.mount.id` so chrooted `listmount` visits each
+                // mount at most once (true O(N) total across all candidates).
+                walk_trail.clear();
+                enum WalkOutcome {
+                    Cached(bool),
+                    DirectChild(u64),
+                    Unreachable,
+                }
+                let outcome = {
                     let view = locks.view();
                     let mut cur_id = *id;
-                    let mut found = None;
+                    let mut res = WalkOutcome::Unreachable;
                     for _ in 0..=crate::mount_namespace::MAX_MOUNTS_PER_NS {
+                        if let Some(&cached) = reach_cache.get(&cur_id) {
+                            res = WalkOutcome::Cached(cached);
+                            break;
+                        }
                         let Some(cur) = view.mounts.get(&cur_id) else {
                             break;
                         };
+                        let _ = walk_trail.try_push(cur_id);
                         if cur.parent_id == root_path.mount.id && cur.id != root_path.mount.id {
-                            found = Some(cur.id);
+                            res = WalkOutcome::DirectChild(cur.id);
                             break;
                         }
                         if cur.parent_id == 0 || cur.parent_id == cur.id {
@@ -30301,21 +30425,19 @@ impl Vfs {
                         }
                         cur_id = cur.parent_id;
                     }
-                    found
+                    res
                 };
-                match direct_child_id {
-                    None => false,
-                    Some(child_id) => {
-                        if let Some(&cached) = reach_cache.get(&child_id) {
-                            cached
-                        } else {
-                            let ok =
-                                Self::is_mount_reachable_from_root(m, &root_path, &mut locks)?;
-                            let _ = reach_cache.try_insert(child_id, ok);
-                            ok
-                        }
+                let ok = match outcome {
+                    WalkOutcome::Cached(v) => v,
+                    WalkOutcome::Unreachable => false,
+                    WalkOutcome::DirectChild(_) => {
+                        Self::is_mount_reachable_from_root(m, &root_path, &mut locks)?
                     }
+                };
+                for &ancestor_id in walk_trail.as_slice() {
+                    let _ = reach_cache.try_insert(ancestor_id, ok);
                 }
+                ok
             };
             if reachable {
                 ids.try_push(*id).map_err(|_| FsError::NoMem)?;
@@ -31581,7 +31703,7 @@ impl Vfs {
                     if !parent_node.root_inode.is_dir() || !cov_inode.is_dir() {
                         return Err(SyscallError::EINVAL);
                     }
-                    if parent_node.fs.is_userspace_blocking() {
+                    if is_unlocked_mutation_fs(&*parent_node.fs) {
                         blocking_descendants
                             .try_push(BlockingDescendantCheck::Dir {
                                 parent_fs: parent_node.fs.clone(),
@@ -31609,7 +31731,7 @@ impl Vfs {
                 let Some(parent_dir) = node.covered_parent.clone() else {
                     return Err(SyscallError::ENOENT);
                 };
-                if parent_node.fs.is_userspace_blocking() {
+                if is_unlocked_mutation_fs(&*parent_node.fs) {
                     blocking_descendants
                         .try_push(BlockingDescendantCheck::SingleFile {
                             parent_fs: parent_node.fs.clone(),
@@ -31749,7 +31871,7 @@ impl Vfs {
                             return Err(FsError::NotFound);
                         }
                     } else if found.mount.covered_leaf_track().is_none() {
-                        let blocking = found.mount.fs.is_userspace_blocking();
+                        let blocking = is_unlocked_mutation_fs(&*found.mount.fs);
                         let mount_root = found.mount.root_inode();
                         locks.with_released_if(blocking, || {
                             Self::verify_single_file_dest_uniqueness_unlocked(
@@ -31771,7 +31893,7 @@ impl Vfs {
                     if !path::is_inode_beneath_mount_root_locks(&r.mount, &parent_inode, locks)? {
                         return Err(FsError::NotFound);
                     }
-                    let fs_blocking = r.mount.fs.is_userspace_blocking();
+                    let fs_blocking = is_unlocked_mutation_fs(&*r.mount.fs);
                     let epoch_before = locks.view().epoch;
                     let track = crate::devpts::register_mount_leaf_tracker(
                         parent_inode.fs_id(),
@@ -32515,7 +32637,7 @@ impl Vfs {
         // invalidated/unlinked/escaped/multi-link descendants atomically across
         // the entire detached tree.
         for node in nodes_guard.as_slice().iter() {
-            if !node.fs.is_userspace_blocking() {
+            if !is_unlocked_mutation_fs(&*node.fs) {
                 if let Some(ref src_entry) = node.root_source_entry {
                     let cur = node
                         .fs
@@ -32541,7 +32663,7 @@ impl Vfs {
                     if !parent_node.root_inode.is_dir() || !cov_inode.is_dir() {
                         return Err(SyscallError::EINVAL);
                     }
-                    if parent_node.fs.is_userspace_blocking() {
+                    if is_unlocked_mutation_fs(&*parent_node.fs) {
                         if topology.prev_structural_sequence() != structural_seq_before
                             || topology::has_inflight_unlocked_mutations()
                         {
@@ -32578,7 +32700,7 @@ impl Vfs {
                     {
                         return Err(SyscallError::EINVAL);
                     }
-                    if !parent_node.fs.is_userspace_blocking() {
+                    if !is_unlocked_mutation_fs(&*parent_node.fs) {
                         if let Some(ref entry) = node.covered_entry {
                             let cur = parent_node
                                 .fs
@@ -32619,7 +32741,7 @@ impl Vfs {
                         return Err(SyscallError::ENOENT);
                     }
                 }
-                if parent_node.fs.is_userspace_blocking() {
+                if is_unlocked_mutation_fs(&*parent_node.fs) {
                     if topology.prev_structural_sequence() != structural_seq_before
                         || topology::has_inflight_unlocked_mutations()
                     {

@@ -1678,22 +1678,22 @@ pub fn mediate_file_open_lazy_hash(
     #[cfg(feature = "lsm")]
     {
         let p = policy();
-        let mut computed_hash: Option<u64> = None;
-        let path_hash = if p.has_path_hash_hooks() {
-            let h = compute_hash();
-            computed_hash = Some(h);
-            h
+        let (res, audit_hash) = if p.has_path_hash_hooks() {
+            let path_hash = compute_hash();
+            let ctx = FileCtx::new(inode, mode, path_hash);
+            (p.file_open(task, inode, flags, &ctx), path_hash)
         } else {
-            0
+            let ctx = FileCtx::new(inode, mode, 0);
+            let res = p.file_open(task, inode, flags, &ctx);
+            let audit_hash = if res.is_err() { compute_hash() } else { 0 };
+            (res, audit_hash)
         };
-        let ctx = FileCtx::new(inode, mode, path_hash);
-        let res = p.file_open(task, inode, flags, &ctx);
         if let Err(ref err) = res {
             let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
-                inode: ctx.inode,
-                mode: ctx.mode,
-                path_hash: computed_hash.unwrap_or_else(compute_hash),
+                inode,
+                mode,
+                path_hash: audit_hash,
             };
             emit_denial_audit(subject, object, "file_open", err);
         }
@@ -1720,21 +1720,20 @@ pub fn mediate_file_create_lazy_hash(
     #[cfg(feature = "lsm")]
     {
         let p = policy();
-        let mut computed_hash: Option<u64> = None;
-        let name_hash = if p.has_path_hash_hooks() {
-            let h = compute_hash();
-            computed_hash = Some(h);
-            h
+        let (res, audit_hash) = if p.has_path_hash_hooks() {
+            let name_hash = compute_hash();
+            (p.file_create(task, parent_inode, name_hash, mode), name_hash)
         } else {
-            0
+            let res = p.file_create(task, parent_inode, 0, mode);
+            let audit_hash = if res.is_err() { compute_hash() } else { 0 };
+            (res, audit_hash)
         };
-        let res = p.file_create(task, parent_inode, name_hash, mode);
         if let Err(ref err) = res {
             let subject = audit_subject_from_process_ctx(task);
             let object = AuditObject::Path {
                 inode: parent_inode,
                 mode,
-                path_hash: computed_hash.unwrap_or_else(compute_hash),
+                path_hash: audit_hash,
             };
             emit_denial_audit(subject, object, "file_create", err);
         }
@@ -2945,20 +2944,18 @@ mod syscall_fastpath_tests {
         assert!(!has_path_hash_hooks());
         let subject = ProcessCtx::new(99, 99, 1000, 1000, 0, 0);
         let hash_calls = AtomicUsize::new(0);
-        assert!(
-            mediate_file_open_lazy_hash(&subject, 42, OpenFlags::from_raw(0), 0, || {
-                hash_calls.fetch_add(1, Ordering::Relaxed);
-                0xdead_beef
-            })
-            .is_ok()
-        );
-        assert!(
-            mediate_file_create_lazy_hash(&subject, 42, 0o644, || {
-                hash_calls.fetch_add(1, Ordering::Relaxed);
-                0xdead_beef
-            })
-            .is_ok()
-        );
+        assert!(mediate_file_open_lazy_hash(&subject, 42, OpenFlags(0), 0, || {
+            // Test-only counter, never an identity. lint-fetch-add: allow
+            hash_calls.fetch_add(1, Ordering::Relaxed);
+            0xdead_beef
+        })
+        .is_ok());
+        assert!(mediate_file_create_lazy_hash(&subject, 42, 0o644, || {
+            // Test-only counter, never an identity. lint-fetch-add: allow
+            hash_calls.fetch_add(1, Ordering::Relaxed);
+            0xdead_beef
+        })
+        .is_ok());
         assert_eq!(
             hash_calls.load(Ordering::Relaxed),
             0,
@@ -2967,13 +2964,12 @@ mod syscall_fastpath_tests {
 
         set_policy(&DENY_ALL);
         assert!(has_path_hash_hooks());
-        assert!(
-            mediate_file_open_lazy_hash(&subject, 42, OpenFlags::from_raw(0), 0, || {
-                hash_calls.fetch_add(1, Ordering::Relaxed);
-                0x1234_5678
-            })
-            .is_err()
-        );
+        assert!(mediate_file_open_lazy_hash(&subject, 42, OpenFlags(0), 0, || {
+            // Test-only counter, never an identity. lint-fetch-add: allow
+            hash_calls.fetch_add(1, Ordering::Relaxed);
+            0x1234_5678
+        })
+        .is_err());
         assert_eq!(
             hash_calls.load(Ordering::Relaxed),
             1,

@@ -4880,6 +4880,13 @@ impl FileSystem for Fat32Fs {
             None
         };
 
+        // Pre-reserve 1 slot in `st.metas` BEFORE deleting the directory slot
+        // so the synchronous `!still_live` watch-retirement path can always
+        // hold a retiring-identity reservation across `drop(st)` without OOM.
+        if !st.metas.contains_key(&live_ino) {
+            st.metas.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
+
         let dir_chain = self.collect_chain(dir_cluster)?;
         st.dir_cache = None;
         let (short_outcome, del_res) = self.mark_slots_deleted_in_chain_tracked(
@@ -4926,8 +4933,35 @@ impl FileSystem for Fat32Fs {
             st.inodes.remove(&live_ino);
             let cluster_to_free = if let Some(meta) = st.metas.get_mut(&live_ino) {
                 meta.unlinked = true;
-                meta.first_cluster
+                core::mem::replace(&mut meta.first_cluster, 0)
             } else {
+                // Retain a retiring-identity reservation in `st.metas` while
+                // `notify_inode_destroyed` runs outside `self.state.lock()` so
+                // a concurrent `create()` reusing the freed 0xE5 slot cannot
+                // recycle `live_ino` before its watches are retired.
+                let _ = st.metas.try_insert(
+                    live_ino,
+                    Fat32InodeMeta {
+                        ino: live_ino,
+                        is_root: false,
+                        is_dir,
+                        attr: entry.attr,
+                        first_cluster: 0,
+                        size: 0,
+                        parent_cluster: dir_cluster,
+                        first_slot: entry.first_slot,
+                        short_slot: entry.short_slot,
+                        atime: TimeSpec::default(),
+                        mtime: TimeSpec::default(),
+                        ctime: TimeSpec::default(),
+                        unlinked: true,
+                        deleted_name: None,
+                        deleted_parent: None,
+                        cluster_cursor: None,
+                        tail_cluster: None,
+                        parent_slot_cluster: None,
+                    },
+                );
                 entry.first_cluster
             };
             if cluster_to_free != 0 {
@@ -5192,6 +5226,11 @@ impl FileSystem for Fat32Fs {
         if src_is_dir && cur_cluster != 0 {
             st.dir_info.try_reserve(1).map_err(|_| FsError::NoMem)?;
         }
+        if let Some((_, _, _, dst_ino, _)) = replacing_dst {
+            if !st.metas.contains_key(&dst_ino) {
+                st.metas.try_reserve(1).map_err(|_| FsError::NoMem)?;
+            }
+        }
         let prepared_dotdot = if src_is_dir && !same_dir && cur_cluster != 0 {
             let child_chain = self.collect_chain(cur_cluster)?;
             if child_chain.is_empty() {
@@ -5445,8 +5484,31 @@ impl FileSystem for Fat32Fs {
                     st.inodes.remove(&dst_ino);
                     let to_free = if let Some(meta) = st.metas.get_mut(&dst_ino) {
                         meta.unlinked = true;
-                        meta.first_cluster
+                        core::mem::replace(&mut meta.first_cluster, 0)
                     } else {
+                        let _ = st.metas.try_insert(
+                            dst_ino,
+                            Fat32InodeMeta {
+                                ino: dst_ino,
+                                is_root: false,
+                                is_dir: dst_is_dir,
+                                attr: if dst_is_dir { ATTR_DIRECTORY } else { 0 },
+                                first_cluster: 0,
+                                size: 0,
+                                parent_cluster: new_dir_cluster,
+                                first_slot: dst_first_slot,
+                                short_slot: dst_short_slot,
+                                atime: TimeSpec::default(),
+                                mtime: TimeSpec::default(),
+                                ctime: TimeSpec::default(),
+                                unlinked: true,
+                                deleted_name: None,
+                                deleted_parent: None,
+                                cluster_cursor: None,
+                                tail_cluster: None,
+                                parent_slot_cluster: None,
+                            },
+                        );
                         dst_first_cluster
                     };
                     if to_free != 0 {

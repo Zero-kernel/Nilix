@@ -855,14 +855,19 @@ impl ProcRootInode {
                 _heap_charge: Some(charge),
             })?),
             _ => {
-                // Try to parse as PID
-                if let Ok(ns_pid) = name.parse::<u32>() {
-                    let identity = bind_named_proc_identity_in(ns_pid, self.pid_ns.clone())?;
-                    return Ok(try_new_procfs_arc(|charge| ProcPidDirInode {
-                        fs_id: self.fs_id,
-                        identity,
-                        _heap_charge: Some(charge),
-                    })?);
+                // Try to parse as canonical decimal PID (reject "+1", "01", "0").
+                if !name.is_empty()
+                    && !name.starts_with('0')
+                    && name.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let Ok(ns_pid) = name.parse::<u32>() {
+                        let identity = bind_named_proc_identity_in(ns_pid, self.pid_ns.clone())?;
+                        return Ok(try_new_procfs_arc(|charge| ProcPidDirInode {
+                            fs_id: self.fs_id,
+                            identity,
+                            _heap_charge: Some(charge),
+                        })?);
+                    }
                 }
                 Err(FsError::NotFound)
             }

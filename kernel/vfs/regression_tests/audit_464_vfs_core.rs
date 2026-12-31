@@ -1533,8 +1533,6 @@ impl lsm::LsmPolicy for PathHashObserverPolicy {
 
 static PATH_HASH_OBSERVER: PathHashObserverPolicy = PathHashObserverPolicy;
 
-static TEST_PERMISSIVE: lsm::policy::PermissivePolicy = lsm::policy::PermissivePolicy;
-
 #[test]
 fn crypto_compliance_4_path_hashing_skipped_unless_lsm_policy_requests_it() {
     let _serial = crate::HEAP_TEST_LOCK.lock();
