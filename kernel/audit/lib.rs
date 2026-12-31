@@ -7959,6 +7959,34 @@ mod tests {
         let mut ring = AUDIT_RING.lock();
         *ring = prev_ring.take();
     }
+
+    #[test]
+    fn audit_all_boot_cmdline_tokens_match_case_insensitively_and_default_false() {
+        assert!(!parse_audit_all_cmdline(""));
+        assert!(!parse_audit_all_cmdline(
+            "root=/dev/vda selftest=0 audit=0 audit_all=0 audit=all_extra"
+        ));
+        assert!(parse_audit_all_cmdline(
+            "root=/dev/vda audit=all selftest=1"
+        ));
+        assert!(parse_audit_all_cmdline("AUDIT=ALL"));
+        assert!(parse_audit_all_cmdline("audit_all=1"));
+        assert!(parse_audit_all_cmdline("quiet AUDIT_ALL=1 init=/bin/sh"));
+    }
+}
+
+/// Return `true` iff a single whitespace-delimited kernel command-line token
+/// enables full-syscall auditing (`SyscallAuditMode::All`, `#863`).
+#[inline]
+pub fn is_audit_all_cmdline_token(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("audit=all") || tok.eq_ignore_ascii_case("audit_all=1")
+}
+
+/// Return `true` iff `cmdline` enables full-syscall auditing via `audit=all` or `audit_all=1`.
+pub fn parse_audit_all_cmdline(cmdline: &str) -> bool {
+    cmdline
+        .split_ascii_whitespace()
+        .any(is_audit_all_cmdline_token)
 }
 
 #[cfg(test)]

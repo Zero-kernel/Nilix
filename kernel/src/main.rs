@@ -368,7 +368,7 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
             if !trimmed.is_empty() {
                 opts.root_dev = Some(alloc::string::String::from(trimmed));
             }
-        } else if tok.eq_ignore_ascii_case("audit=all") || tok.eq_ignore_ascii_case("audit_all=1") {
+        } else if audit::is_audit_all_cmdline_token(tok) {
             opts.audit_all = true;
         } else if let Some(val) = boot_program::parse_debug_shell_cmdline_token(tok) {
             opts.debug_shell = Some(val);
@@ -464,19 +464,14 @@ fn test_block_write(device: &alloc::sync::Arc<dyn block::BlockDevice>) -> bool {
 /// Restricted to CPU 0 at 10 Hz (every 100 ticks) so APs do not perform
 /// uncached `FSTS` MMIO reads or contend on `pipeline_claim` every tick (#438).
 fn iommu_fault_capture_tick() {
-    if kernel_core::current_cpu_id() != 0 {
-        return;
-    }
     static NEXT_POLL_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    const IOMMU_POLL_INTERVAL_TICKS: u64 = 100;
-    let now = kernel_core::get_ticks();
-    if now < NEXT_POLL_TICK.load(core::sync::atomic::Ordering::Relaxed) {
+    if !iommu::should_poll_iommu_faults(
+        kernel_core::current_cpu_id(),
+        kernel_core::get_ticks,
+        &NEXT_POLL_TICK,
+    ) {
         return;
     }
-    NEXT_POLL_TICK.store(
-        now.saturating_add(IOMMU_POLL_INTERVAL_TICKS),
-        core::sync::atomic::Ordering::Relaxed,
-    );
     if iommu::capture_dma_faults_irq() {
         kernel_core::request_soft_progress_from_irq();
         kernel_core::request_resched_from_irq();

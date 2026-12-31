@@ -29294,6 +29294,92 @@ mod ext2_fastpath_tests {
     }
 
     #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying #515 mount-time orphan chain validation)
+    fn ext3_mount_rejects_cyclic_and_out_of_range_orphan_chains() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let make_orphan_image = |head: u32, ino12_next: u32, ino13_next: u32| -> Vec<u8> {
+            let mut image = synthetic_4k_ext3_image();
+            // Patch superblock last_orphan = head and mark inode 13 allocated too.
+            let mut sb: Ext2Superblock = unsafe {
+                core::ptr::read_unaligned(
+                    image.as_ptr().add(SUPERBLOCK_OFFSET as usize) as *const Ext2Superblock
+                )
+            };
+            sb.last_orphan = head;
+            sb.free_inodes_count = 32 - 12; // inodes 1..=10, 12, 13 allocated
+            copy_struct(&mut image, SUPERBLOCK_OFFSET as usize, &sb);
+
+            let mut gd: Ext2GroupDesc = unsafe {
+                core::ptr::read_unaligned(image.as_ptr().add(BLK) as *const Ext2GroupDesc)
+            };
+            gd.free_inodes_count = (32 - 12) as u16;
+            copy_struct(&mut image, BLK, &gd);
+
+            // Mark inode 13 allocated in inode bitmap (block 3).
+            let bit13 = 13u32 - 1;
+            image[3 * BLK + (bit13 / 8) as usize] |= 1u8 << (bit13 % 8);
+
+            // Make inodes 12 and 13 zero-link orphan regular files with controlled dtime links.
+            let mut ino12 = Ext2InodeRaw::default();
+            ino12.mode = EXT2_S_IFREG | 0o644;
+            ino12.links_count = 0;
+            ino12.dtime = ino12_next;
+            copy_struct(
+                &mut image,
+                4 * BLK + (12usize - 1) * size_of::<Ext2InodeRaw>(),
+                &ino12,
+            );
+
+            let mut ino13 = Ext2InodeRaw::default();
+            ino13.mode = EXT2_S_IFREG | 0o644;
+            ino13.links_count = 0;
+            ino13.dtime = ino13_next;
+            copy_struct(
+                &mut image,
+                4 * BLK + (13usize - 1) * size_of::<Ext2InodeRaw>(),
+                &ino13,
+            );
+
+            // Remove root directory entry pointing to FILE_INO (12) so namespace matches links_count=0.
+            let dir = &mut image[5 * BLK..6 * BLK];
+            // Extend ".." entry (at offset 12) to cover the remainder of the 4 KiB directory block.
+            let dotdot_reclen = (BLK - 12) as u16;
+            dir[12 + 4..12 + 6].copy_from_slice(&dotdot_reclen.to_le_bytes());
+
+            image
+        };
+
+        // 1. Self-cycle (12 -> 12) rejected at mount.
+        let dev = Arc::try_new(CoalescingCrashDevice::new(make_orphan_image(12, 12, 0))).unwrap();
+        assert_eq!(Ext2Fs::mount(dev).err(), Some(FsError::Invalid));
+
+        // 2. Two-node cycle (12 -> 13 -> 12) rejected at mount.
+        let dev = Arc::try_new(CoalescingCrashDevice::new(make_orphan_image(12, 13, 12))).unwrap();
+        assert_eq!(Ext2Fs::mount(dev).err(), Some(FsError::Invalid));
+
+        // 3. Mid-chain invalid next pointers: journal_inum (8), < first_ino (2), > inodes_count (33).
+        for bad_next in [JOURNAL_INO, 2u32, 33u32] {
+            let dev = Arc::try_new(CoalescingCrashDevice::new(make_orphan_image(
+                12, bad_next, 0,
+            )))
+            .unwrap();
+            assert_eq!(
+                Ext2Fs::mount(dev).err(),
+                Some(FsError::Invalid),
+                "mid-chain orphan pointer {bad_next} must be rejected"
+            );
+        }
+
+        // 4. Valid acyclic 2-node orphan chain (12 -> 13 -> 0) mounts cleanly and reaps both.
+        let dev = Arc::try_new(CoalescingCrashDevice::new(make_orphan_image(12, 13, 0))).unwrap();
+        let fs = Ext2Fs::mount(dev).expect("valid acyclic orphan chain must mount");
+        assert_eq!(fs.superblock.read().last_orphan, 0);
+        assert_eq!(fs.superblock.read().free_inodes_count, 32 - 10);
+    }
+
+    #[test]
     fn orphan_retry_state_machine_prevents_lost_retries_and_preserves_pass_failures() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
