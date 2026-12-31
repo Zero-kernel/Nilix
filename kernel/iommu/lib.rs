@@ -739,6 +739,9 @@ pub type IommuResult<T> = Result<T, IommuError>;
 
 mod init_state;
 use init_state::InitPublicationPhase;
+pub use init_state::{
+    raw_pci_dma_policy, should_poll_iommu_faults, IOMMU_FAULT_POLL_INTERVAL_TICKS,
+};
 
 fn install_fail_closed_dma_hooks() -> IommuResult<()> {
     mm::dma::register_iommu_ops(mm::dma::IommuOps {

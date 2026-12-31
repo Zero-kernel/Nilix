@@ -3835,7 +3835,7 @@ pub(super) static AUDIT_EXPORT_LIMITER: spin::Mutex<AuditExportTokenBucket> =
 /// # ABI
 ///
 /// The buffer is filled with:
-/// - [`audit::AuditExportHeader`] (96 bytes): magic `"ZAUD"`, version 4, record_count, next cursor,
+/// - [`audit::AuditExportHeader`] (96 bytes): magic `"ZAUD"`, version 5, record_count, next cursor,
 ///   tail_hash, dropped_since_cursor, ring_usage, backpressure_high_water_bps, batch_first_prev_hash
 /// - [`audit::AuditExportRecord`] array (136 bytes each): fixed-size per-event records (includes `user_ns_id`)
 ///

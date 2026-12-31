@@ -42,9 +42,13 @@ def evidence_passes(content, stderr, status, case):
         "KSA-001-MMIO-PROBES PASS allocation_boundaries=4 retained_capacity=1 invalid_ownership=5 exclusive=1 occupied_readonly=1 unmapped=1 restoration=exact",
         "KSA-001-REGISTER-OWNER PASS prefix_removed=1 foreign_suffix_preserved=1 slots_restored=1 scratch_reclaimed=1",
         f"KSA-001-INIT BEGIN case={case}",
+        f"PCI-DMA-POLICY PASS case={case} early=denied failure=denied",
         f"KSA-001-INIT PASS case={case} published=0 snapshot=0 dma_rejected=1 attach_rejected=1 sticky=1 retained=1",
     ]
-    observed = [line for line in content.splitlines() if "KSA-001-" in line]
+    observed = [
+        line for line in content.splitlines()
+        if "KSA-001-" in line or "PCI-DMA-POLICY " in line
+    ]
     constructor_error = case != "constructor" or re.search(
         r"^\[IOMMU\]   Failed to initialize unit at 0x[0-9a-f]+: RegisterMappingFailed$",
         content, re.MULTILINE,
@@ -100,7 +104,7 @@ def main():
             "CARGO_TARGET_DIR": str(root / "kernel-target/iommu-probe"),
             "RUSTFLAGS": f"-C link-arg=-T{root}/kernel/kernel.ld -C link-arg=-nostdlib "
                          "-C link-arg=-static -C link-arg=-pie -C relocation-model=pie "
-                         "-C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline",
+                         "-C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong",
         })
         build = ["cargo", "build", "--release", "--target", "x86_64-unknown-none",
                  "-Z", "build-std=core,alloc,compiler_builtins", "--features", "retpoline,iommu_init_probe"]
