@@ -1623,12 +1623,33 @@ impl ConntrackTable {
         self.demoted_ns_overflow.store(true, Ordering::Release);
     }
 
+    fn clear_ns_demoted(&self, ns_id: u64) {
+        if let Some(encoded) = ns_id.checked_add(1) {
+            for slot in &self.demoted_ns_slots {
+                if slot.load(Ordering::Acquire) == encoded {
+                    let _ = slot.compare_exchange(encoded, 0, Ordering::AcqRel, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     fn take_ns_demoted(&self, ns_id: u64) -> (bool, bool) {
         let overflow = if self.demoted_ns_overflow.load(Ordering::Acquire) {
             self.demoted_ns_overflow.swap(false, Ordering::AcqRel)
         } else {
             false
         };
+        if overflow {
+            // The caller will run a global protected/pinned resync across all
+            // namespaces; reclaim every occupied slot now so stale namespaces
+            // cannot wedge `demoted_ns_slots` in permanent overflow.
+            for slot in &self.demoted_ns_slots {
+                if slot.load(Ordering::Acquire) != 0 {
+                    slot.store(0, Ordering::Release);
+                }
+            }
+            return (true, true);
+        }
         let mut this_ns = false;
         if let Some(encoded) = ns_id.checked_add(1) {
             for slot in &self.demoted_ns_slots {
@@ -1641,7 +1662,7 @@ impl ConntrackTable {
                 }
             }
         }
-        (this_ns, overflow)
+        (this_ns, false)
     }
 
     #[cfg(test)]
@@ -2880,6 +2901,15 @@ impl ConntrackTable {
                             incarnation,
                         );
                         entry.local_origin = true;
+                        // Index at the entry's nominal unpinned tier BEFORE
+                        // attaching `pending_egress` so normal creating-egress
+                        // completions never churn `EVICT_TIER_PINNED` or mark
+                        // `demoted_ns_slots` unless an eviction actually visits
+                        // the entry mid-`queue()` and lazily promotes it.
+                        let evict_ok = {
+                            let mut evict_index = self.evict_index.lock();
+                            Self::evict_index_insert_locked(&mut evict_index, &mut entry).is_ok()
+                        };
                         entry.pending_egress = Some(PendingEgress {
                             token,
                             creating: true,
@@ -2890,10 +2920,6 @@ impl ConntrackTable {
                             now_ms,
                             tcp_handshake,
                         });
-                        let evict_ok = {
-                            let mut evict_index = self.evict_index.lock();
-                            Self::evict_index_insert_locked(&mut evict_index, &mut entry).is_ok()
-                        };
                         if !evict_ok {
                             if let Some(victim) = victim {
                                 let victim_evict_ok = {
@@ -2904,11 +2930,18 @@ impl ConntrackTable {
                                     )
                                     .is_ok()
                                 };
-                                if !victim_evict_ok
-                                    || entries
-                                        .insert_unique_reserved(victim.key, victim.entry)
-                                        .is_err()
+                                if !victim_evict_ok {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::StateLost { queued: false };
+                                }
+                                if let Err((_k, failed_victim)) =
+                                    entries.insert_unique_reserved(victim.key, victim.entry)
                                 {
+                                    let mut evict_index = self.evict_index.lock();
+                                    Self::evict_index_remove_locked(
+                                        &mut evict_index,
+                                        &mut failed_victim.lock(),
+                                    );
                                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                                     return CtEgressResult::StateLost { queued: false };
                                 }
@@ -2939,11 +2972,18 @@ impl ConntrackTable {
                                     )
                                     .is_ok()
                                 };
-                                if !victim_evict_ok
-                                    || entries
-                                        .insert_unique_reserved(victim.key, victim.entry)
-                                        .is_err()
+                                if !victim_evict_ok {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::StateLost { queued: false };
+                                }
+                                if let Err((_k, failed_victim)) =
+                                    entries.insert_unique_reserved(victim.key, victim.entry)
                                 {
+                                    let mut evict_index = self.evict_index.lock();
+                                    Self::evict_index_remove_locked(
+                                        &mut evict_index,
+                                        &mut failed_victim.lock(),
+                                    );
                                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
                                     return CtEgressResult::StateLost { queued: false };
                                 }
@@ -3072,10 +3112,20 @@ impl ConntrackTable {
                                     )
                                     .is_ok()
                                 };
-                                evict_ok
-                                    && entries
-                                        .insert_unique_reserved(victim.key, victim.entry)
-                                        .is_ok()
+                                if !evict_ok {
+                                    false
+                                } else if let Err((_k, failed_victim)) =
+                                    entries.insert_unique_reserved(victim.key, victim.entry)
+                                {
+                                    let mut evict_index = self.evict_index.lock();
+                                    Self::evict_index_remove_locked(
+                                        &mut evict_index,
+                                        &mut failed_victim.lock(),
+                                    );
+                                    false
+                                } else {
+                                    true
+                                }
                             } else {
                                 true
                             };
@@ -3423,7 +3473,6 @@ impl ConntrackTable {
                 }
             };
         entry.state = final_state;
-        self.note_possible_demotion(&entry);
         entry.tcp_local_handshake = final_handshake;
         if entry.tcp_generation == 0 && final_handshake != TcpLocalHandshake::None {
             entry.tcp_generation = pending.token;
@@ -4620,7 +4669,9 @@ impl ConntrackTable {
                         if entry.evict_slot != Some(slot) {
                             evict.remove_slot(slot);
                         }
-                        let _ = Self::evict_index_insert_locked(&mut evict, &mut entry);
+                        let rekey_ok =
+                            Self::evict_index_insert_locked(&mut evict, &mut entry).is_ok();
+                        debug_assert!(rekey_ok, "AVL lazy rekey must reuse freed slot");
                     }
                 } else {
                     evict.remove_slot(slot);
@@ -4646,7 +4697,9 @@ impl ConntrackTable {
                         if entry.evict_slot != Some(slot) {
                             evict.remove_slot(slot);
                         }
-                        let _ = Self::evict_index_insert_locked(&mut evict, &mut entry);
+                        let rekey_ok =
+                            Self::evict_index_insert_locked(&mut evict, &mut entry).is_ok();
+                        debug_assert!(rekey_ok, "AVL lazy rekey must reuse freed slot");
                     }
                 } else {
                     evict.remove_slot(slot);
@@ -4679,7 +4732,8 @@ impl ConntrackTable {
                 if entry.evict_slot != Some(slot) {
                     evict.remove_slot(slot);
                 }
-                let _ = Self::evict_index_insert_locked(&mut evict, &mut entry);
+                let rekey_ok = Self::evict_index_insert_locked(&mut evict, &mut entry).is_ok();
+                debug_assert!(rekey_ok, "AVL lazy rekey must reuse freed slot");
                 continue;
             }
             if cur_key.tier > EVICT_TIER_UDP_STREAM {
@@ -4827,18 +4881,21 @@ impl ConntrackTable {
         // unrelated namespaces or stalls packet processing across the whole
         // table (#457 `net-filter-l2l3-1`).
         //
-        // Cursor only advances past retained pinned entries (never deleted rows)
-        // and `ns_entry_counts` is decremented strictly via
-        // `dec_ns_entry_count_locked` (never unconditionally removed), so
-        // concurrent egress rollbacks or inserts between batches cannot orphan
-        // live flows or drop active namespace accounting.
+        // Every lock hold inspects at most `limit` rows. Cursor advances only
+        // past retained pinned entries; once the end of `ns_id` is reached
+        // after skipping pinned entries, a bounded batch-by-batch prefix pass
+        // sweeps `[ns_min..=ns_max]` so any unpinned rollback OR newly inserted
+        // pinned entry behind the cursor is removed or marked `pending_drain`.
+        // `ns_entry_counts` is decremented strictly via
+        // `dec_ns_entry_count_locked` (never unconditionally removed).
         let limit = batch_limit.max(1);
         let mut removed: u64 = 0;
         let mut pinned_cursor: Option<FlowKey> = None;
-        let mut wrap_passes = 0usize;
-        const MAX_WRAP_PASSES: usize = 8;
+        let mut pass_made_progress = false;
+        let mut full_sweep_started = false;
         loop {
             let mut batch_removed: u64 = 0;
+            let mut batch_newly_marked = false;
             let mut continue_draining = false;
             {
                 let mut entries = self.entries.write();
@@ -4871,7 +4928,10 @@ impl ConntrackTable {
                             if entry.is_eviction_pinned() {
                                 // Mark every pinned entry for immediate deferred teardown
                                 // when its last pin clears (R4-A3 / B4-1).
-                                entry.pending_drain = true;
+                                if !entry.pending_drain {
+                                    entry.pending_drain = true;
+                                    batch_newly_marked = true;
+                                }
                                 last_pinned = Some(*key);
                                 return true;
                             }
@@ -4884,23 +4944,24 @@ impl ConntrackTable {
                     if let Some(pinned_key) = last_pinned {
                         pinned_cursor = Some(pinned_key);
                     }
+                    if batch_removed > 0 || batch_newly_marked {
+                        pass_made_progress = true;
+                    }
                     if reached_limit {
                         continue_draining = true;
                     }
                 }
                 if !continue_draining {
-                    if let Some(prev_pinned) = pinned_cursor {
-                        // Re-check prefix `[ns_min..=prev_pinned]` for any unpinned
-                        // flow restored by a concurrent rollback while locks were
-                        // released between batches.
-                        let prefix_has_unpinned = entries
-                            .range(FlowKey::ns_min(ns_id)..=prev_pinned)
-                            .any(|(_, entry_lock)| !entry_lock.lock().is_eviction_pinned());
-                        if prefix_has_unpinned && wrap_passes < MAX_WRAP_PASSES {
-                            pinned_cursor = None;
-                            wrap_passes += 1;
-                            continue_draining = true;
-                        }
+                    // If we skipped over pinned entries earlier in this pass,
+                    // run one bounded full sweep from `ns_min` (and repeat as
+                    // long as any pass removes a rolled-back victim or marks a
+                    // newly arrived pinned entry) so nothing behind the cursor
+                    // can escape cleanup or `pending_drain` marking.
+                    if pinned_cursor.is_some() && (!full_sweep_started || pass_made_progress) {
+                        pinned_cursor = None;
+                        pass_made_progress = false;
+                        full_sweep_started = true;
+                        continue_draining = true;
                     }
                 }
             }
@@ -4919,6 +4980,7 @@ impl ConntrackTable {
                 break;
             }
         }
+        self.clear_ns_demoted(ns_id);
         removed as usize
     }
 
@@ -9488,7 +9550,7 @@ mod tests {
         assert_eq!(table.flow_count_for_test(ns_a), Some(share));
 
         // Reset visit counter, then admit one more flow via egress (plan + commit):
-        // O(1) eviction index + planned-victim reuse must visit a constant number of
+        // O(log N) arena-AVL eviction index must visit a constant number of
         // entries instead of 2 * share.
         table.lru_victim_visits.store(0, Ordering::Relaxed);
         let egress = table.update_on_egress_transaction(
@@ -9764,6 +9826,99 @@ mod tests {
         assert!(table.reclaim_deferred_drained_entry(&pinned_key, pinned_inc));
         assert_eq!(table.flow_count_for_test(ns), None);
         assert_eq!(table.len(), 0);
+        assert_eq!(table.evict_index.lock().len(), 0);
+        table.evict_index.lock().verify_avl_invariants();
+    }
+
+    #[test]
+    fn conntrack_avl_demotion_slot_reclaim_and_mixed_egress_no_tier2_storm() {
+        let table = ConntrackTable::new();
+        let local = Ipv4Addr::new(10, 45, 10, 1);
+        let remote = Ipv4Addr::new(10, 45, 10, 2);
+        let syn = L4Meta::new(0x02, 0);
+        let udp = L4Meta::new(0, 16);
+
+        // 1. Overflow (> CT_DEMOTED_NS_SLOTS) and drain_ns reclaim all slots.
+        for i in 0..(CT_DEMOTED_NS_SLOTS as u64 + 4) {
+            table.mark_ns_demoted(457_500 + i);
+        }
+        assert!(table.demoted_ns_overflow.load(Ordering::Acquire));
+        let (this_ns, overflow) = table.take_ns_demoted(457_500);
+        assert!(this_ns && overflow);
+        assert!(!table.demoted_ns_overflow.load(Ordering::Acquire));
+        assert!(
+            table
+                .demoted_ns_slots
+                .iter()
+                .all(|s| s.load(Ordering::Acquire) == 0),
+            "overflow sweep must reclaim all demoted_ns_slots"
+        );
+        table.mark_ns_demoted(457_600);
+        assert!(table.has_demoted_ns_for_test(457_600));
+        assert_eq!(table.drain_ns(457_600), 0);
+        assert!(
+            !table.has_demoted_ns_for_test(457_600),
+            "drain_ns must clear torn-down namespace from demoted_ns_slots"
+        );
+
+        // 2. Mixed established TCP + creating egress churn must NOT mark
+        //    demoted_ns_slots on normal egress completion or rescan tier 2.
+        let ns_mix = 457_700u64;
+        let share = ct_effective_max_entries_per_ns();
+        let est_count = share - 2;
+        for i in 0..est_count {
+            let port = 12_000 + i as u16;
+            let r = table.update_on_packet(
+                ns_mix,
+                IPPROTO_TCP,
+                local,
+                remote,
+                port,
+                443,
+                &syn,
+                1_000 + i as u64,
+            );
+            assert!(!r.resource_exhausted);
+            let k = FlowKey::from_packet(ns_mix, IPPROTO_TCP, local, remote, port, 443).0;
+            table.entries.read().get(&k).unwrap().lock().state =
+                CtProtoState::Tcp(TcpCtState::Established);
+        }
+        // Two replaceable UDP flows fill the remaining share.
+        for i in 0..2u16 {
+            let r = table.update_on_packet(
+                ns_mix,
+                IPPROTO_UDP,
+                local,
+                remote,
+                22_000 + i,
+                53,
+                &udp,
+                2_000 + i as u64,
+            );
+            assert!(!r.resource_exhausted);
+        }
+        // Repeated creating egress transactions replace replaceable UDP flows
+        // without ever promoting to EVICT_TIER_PINNED or setting demoted_ns_slots.
+        for i in 0..8u16 {
+            let res = table.update_on_egress_transaction(
+                ns_mix,
+                IPPROTO_UDP,
+                local,
+                remote,
+                32_000 + i,
+                53,
+                &udp,
+                3_000 + i as u64,
+                || Ok::<(), ()>(()),
+            );
+            assert!(matches!(res, CtEgressResult::Committed(_)));
+            assert!(
+                !table.has_demoted_ns_for_test(ns_mix),
+                "normal creating egress must not trigger demoted_ns_slots"
+            );
+        }
+        table.evict_index.lock().verify_avl_invariants();
+        assert_eq!(table.drain_ns(ns_mix), share);
         assert_eq!(table.evict_index.lock().len(), 0);
         table.evict_index.lock().verify_avl_invariants();
     }
