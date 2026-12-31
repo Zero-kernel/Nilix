@@ -2673,15 +2673,15 @@ enum PendingStopPark {
 fn park_pending_ptrace_request_stop(
     pid: ProcessId,
     publish_ret_val: Option<i64>,
-) -> PendingStopPark {
+) -> (PendingStopPark, u8) {
     let (tracer_pid, generation, stop_sig, stop_event) = loop {
         let refresh_creds = {
             let Some(proc_arc) = get_process(pid) else {
-                return PendingStopPark::NotCommitted;
+                return (PendingStopPark::NotCommitted, 0);
             };
             let mut proc = proc_arc.lock();
             let Some(tpid) = proc.tracer_pid else {
-                return PendingStopPark::NotCommitted;
+                return (PendingStopPark::NotCommitted, 0);
             };
             if proc.ptrace_request_stop_sig == 0
                 || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
@@ -2689,7 +2689,7 @@ fn park_pending_ptrace_request_stop(
                     .pending_kill
                     .load(core::sync::atomic::Ordering::Acquire)
             {
-                return PendingStopPark::NotCommitted;
+                return (PendingStopPark::NotCommitted, 0);
             }
             if proc.ptrace_siginfo_uid_pending {
                 if let Some(creds) = proc.shared_credentials().try_read() {
@@ -2706,10 +2706,10 @@ fn park_pending_ptrace_request_stop(
                     proc.saved_frame_owner = owner;
                 }
                 let Some(fp) = tracee_saved_frame_mut(&proc) else {
-                    return PendingStopPark::NotCommitted;
+                    return (PendingStopPark::NotCommitted, 0);
                 };
                 if !crate::process::try_mark_ptrace_stopped_locked(&mut proc) {
-                    return PendingStopPark::NotCommitted;
+                    return (PendingStopPark::NotCommitted, 0);
                 }
                 if !proc.ptrace_syscall_orig_valid {
                     // Capture the in-flight syscall number from the live frame BEFORE
@@ -2762,7 +2762,7 @@ fn park_pending_ptrace_request_stop(
             sync_current_debug_regs(active_dr);
         }
     }
-    PendingStopPark::Committed(fatal)
+    (PendingStopPark::Committed(fatal), stop_event)
 }
 
 /// Decision returned to interruptible syscall wait loops after checking for
@@ -2851,7 +2851,7 @@ pub(crate) fn maybe_handle_ptrace_stop_in_wait(pid: ProcessId) -> WaitPtraceActi
     match probe {
         WaitProbe::None => WaitPtraceAction::None,
         WaitProbe::InterruptUnderSyscall => WaitPtraceAction::AbortToSyscallExit,
-        WaitProbe::PendingRequest => match park_pending_ptrace_request_stop(pid, None) {
+        WaitProbe::PendingRequest => match park_pending_ptrace_request_stop(pid, None).0 {
             PendingStopPark::NotCommitted => WaitPtraceAction::None,
             PendingStopPark::Committed(Some(_fatal)) => WaitPtraceAction::AbortToSyscallExit,
             PendingStopPark::Committed(None) => finish_wait_after_ptrace_resume(pid),
@@ -3133,7 +3133,7 @@ pub(crate) fn maybe_ptrace_syscall_entry_stop(
     }
 
     let mut stopped = false;
-    match park_pending_ptrace_request_stop(pid, None) {
+    match park_pending_ptrace_request_stop(pid, None).0 {
         PendingStopPark::NotCommitted => {}
         PendingStopPark::Committed(Some(code)) => return PtraceSyscallEntryOutcome::Fatal(code),
         PendingStopPark::Committed(None) => stopped = true,
@@ -3272,7 +3272,6 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
         interrupt_syscall_first,
         entered_with_syscall_stop,
         mut entered_with_single_step,
-        req_is_event_stop,
         pre_req_rip,
     ) = {
         let Some(proc_arc) = get_process(pid) else {
@@ -3302,19 +3301,20 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
             proc.ptrace_interrupt_restart && proc.ptrace_syscall_stop,
             proc.ptrace_syscall_stop,
             proc.ptrace_single_step,
-            proc.ptrace_request_stop_sig != 0 && proc.ptrace_stop_event_code == PTRACE_EVENT_STOP,
             pre_rip,
         )
     };
 
     let mut request_stop_ran = false;
+    let mut req_is_event_stop = false;
     if !interrupt_syscall_first {
         let pre_req_ret = *ret_val;
         match park_pending_ptrace_request_stop(pid, Some(*ret_val)) {
-            PendingStopPark::NotCommitted => {}
-            PendingStopPark::Committed(Some(code)) => return Some(code),
-            PendingStopPark::Committed(None) => {
+            (PendingStopPark::NotCommitted, _) => {}
+            (PendingStopPark::Committed(Some(code)), _) => return Some(code),
+            (PendingStopPark::Committed(None), committed_event) => {
                 request_stop_ran = true;
+                req_is_event_stop = committed_event == PTRACE_EVENT_STOP;
                 // Resuming an exit-time event/interrupt stop with `PTRACE_SINGLESTEP`
                 // steps the next user instruction rather than re-stopping here.
                 entered_with_single_step = false;
