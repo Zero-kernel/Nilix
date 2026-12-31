@@ -107,6 +107,45 @@ fn audit_weak_isn_observation(count: u32) {
 /// locks: arms the NAPI reschedule hint, raises `SoftirqVec::NetRx`, and
 /// requests an immediate reschedule so incoming packets drain without waiting
 /// for the fallback timer interval.
+static BLOCK_IO_WAIT_QUEUES: [net::WaitQueue; 16] = [const { net::WaitQueue::new_const() }; 16];
+
+fn block_io_can_sleep() -> bool {
+    kernel_core::scheduler_hook::process_deferred_work_ready()
+        && x86_64::instructions::interrupts::are_enabled()
+        && arch::current_cpu().preemptible()
+        && !arch::current_cpu().in_irq()
+        && !arch::current_cpu().in_soft_progress()
+        && !kernel_core::softirq::in_softirq()
+        && kernel_core::current_pid().is_some()
+}
+
+fn block_io_wake_epoch(channel: u64) -> u64 {
+    BLOCK_IO_WAIT_QUEUES[(channel as usize) & 15].wake_epoch()
+}
+
+fn block_io_wait_since(channel: u64, expected_epoch: u64, timeout_ns: u64) -> block::BlockWaitStep {
+    if !block_io_can_sleep() {
+        return block::BlockWaitStep::NotSleepable;
+    }
+    match BLOCK_IO_WAIT_QUEUES[(channel as usize) & 15].wait_since(expected_epoch, Some(timeout_ns))
+    {
+        net::WaitOutcome::Woken => block::BlockWaitStep::Woken,
+        net::WaitOutcome::TimedOut => block::BlockWaitStep::TimedOut,
+        net::WaitOutcome::Interrupted | net::WaitOutcome::NoProcess | net::WaitOutcome::Closed => {
+            if block_io_can_sleep() {
+                let _ = kernel_core::scheduler_hook::try_yield_if_preemptible();
+                block::BlockWaitStep::TimedOut
+            } else {
+                block::BlockWaitStep::NotSleepable
+            }
+        }
+    }
+}
+
+fn block_io_wake_all(channel: u64) {
+    BLOCK_IO_WAIT_QUEUES[(channel as usize) & 15].wake_all();
+}
+
 fn virtio_net_msi_irq_handler(_vector: u8) {
     net::mark_rx_napi_resched_pending();
     kernel_core::softirq::raise_softirq_irqoff(kernel_core::softirq::SoftirqVec::NetRx);
@@ -1674,6 +1713,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     });
     kernel_core::kexec::register_machine_kexec_hooks(arch::kexec::machine_kexec_hooks());
     block::register_monotonic_ns_clock(kernel_core::time::monotonic_ns);
+    block::register_cpu_topology_hooks(arch::num_online_cpus, arch::current_cpu_id);
     security::rng::register_monotonic_ns_clock(kernel_core::time::monotonic_ns);
     block::init();
     #[cfg(feature = "block_probe")]
@@ -2595,6 +2635,16 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // starting `ksoftirqd/N`.
     block::register_block_softirq_raiser(|| {
         kernel_core::softirq::raise_softirq(kernel_core::softirq::SoftirqVec::Block);
+    });
+    block::register_block_irq_softirq_raiser(|| {
+        kernel_core::softirq::raise_softirq_irqoff(kernel_core::softirq::SoftirqVec::Block);
+        kernel_core::request_resched_from_irq();
+    });
+    block::register_block_io_wait_hooks(block::BlockIoWaitHooks {
+        can_sleep: block_io_can_sleep,
+        wake_epoch: block_io_wake_epoch,
+        wait_since: block_io_wait_since,
+        wake_all: block_io_wake_all,
     });
     block::register_dm_wait_yield(|| {
         if !kernel_core::scheduler_hook::try_yield_if_preemptible() {

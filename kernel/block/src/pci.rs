@@ -613,6 +613,22 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
 pub fn probe_virtio_blk(
     iommu_required: bool,
 ) -> Option<(PciDeviceId, VirtioPciAddrs, &'static str, bool)> {
+    probe_virtio_blk_with_msix(iommu_required)
+        .map(|(id, addrs, name, iommu, _)| (id, addrs, name, iommu))
+}
+
+/// Probe PCI buses for the first virtio-blk device, also capturing any
+/// pre-probed MSI-X table BAR while MSE/BME are still disabled so the driver
+/// can arm MSI-X without sizing BARs on a live device.
+pub fn probe_virtio_blk_with_msix(
+    iommu_required: bool,
+) -> Option<(
+    PciDeviceId,
+    VirtioPciAddrs,
+    &'static str,
+    bool,
+    Option<crate::pcie::PreprobedMsixBar>,
+)> {
     // Acquire shared PCI config lock to prevent concurrent
     // access with IOMMU's PCI operations on SMP.
     let mut pci_lock = iommu::PCI_CONFIG_LOCK.lock();
@@ -737,6 +753,9 @@ pub fn probe_virtio_blk(
                 // Memory Space decode is still off. Enable decode/DMA only after
                 // that containment proof succeeds.
                 if let Some(mut caps) = read_virtio_pci_caps(bus, dev, func) {
+                    let preprobed_msix = crate::pcie::preprobe_msix_bar_under_pci_lock(
+                        crate::pcie::PciBdf::new(0, bus, dev, func),
+                    );
                     let mut cmd = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET)
                         & 0xFFFF) as u16;
                     cmd |= PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
@@ -788,7 +807,7 @@ pub fn probe_virtio_blk(
                         caps.common_cfg.phys()
                     );
                     let _ = pci_lock;
-                    return Some((pci_id, caps, "vda", iommu_attached));
+                    return Some((pci_id, caps, "vda", iommu_attached, preprobed_msix));
                 } else {
                     // Keep both decoders disabled when capability validation
                     // fails; verify the fail-closed state before continuing.

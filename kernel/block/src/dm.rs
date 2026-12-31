@@ -4,9 +4,9 @@
 //! - **`DmTargetKind::Linear`**: Maps a contiguous logical sector range onto a
 //!   backing [`BlockDevice`] starting at `physical_start_sector` (supports
 //!   concatenating multiple backing devices / partitions into one logical volume).
-//! - **`DmTargetKind::Crypt`**: IEEE 1619 AES-128-XTS sector encryption
-//!   (constant-time bitsliced, zero lookup tables) layered transparently over a
-//!   backing [`BlockDevice`].
+//! - **`DmTargetKind::Crypt`**: IEEE 1619 AES-128-XTS / AES-256-XTS sector
+//!   encryption (constant-time bitsliced, zero lookup tables) layered
+//!   transparently over a backing [`BlockDevice`].
 //! - **`DmTargetKind::Zero`**: Reads return all zeroes; writes are discarded.
 //! - **`DmTargetKind::Error`**: All reads and writes fail closed with `BlockError::Io`.
 //!
@@ -92,6 +92,112 @@ impl PtrVisitedSet {
     }
 }
 
+/// Cipher and IV-tweak specification for a `dm-crypt` target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmCryptCipher {
+    /// Standard Linux `dm-crypt` `aes-xts-plain64`:
+    /// - 32-byte key (64 hex chars) -> IEEE 1619 AES-128-XTS
+    /// - 64-byte key (128 hex chars) -> IEEE 1619 AES-256-XTS
+    /// - 512-byte encryption units with target-relative `plain64` tweak:
+    ///   `iv_offset.wrapping_add(logical_byte_offset_from_target_start / 512)`.
+    AesXtsPlain64,
+    /// Legacy Nilix AES-128-XTS format (32-byte key, device-logical-sector
+    /// tweak `iv_offset.wrapping_add(logical_sector)` over one logical sector).
+    /// Accepted on input as `"nilix-aes128-xts"` or deprecated alias
+    /// `"nilix-chacha20-plain"`, and reported in `DM_TABLE_STATUS` as
+    /// `"nilix-aes128-xts"`.
+    NilixAes128Xts,
+}
+
+impl DmCryptCipher {
+    /// Parse a `dm-crypt` cipher specification string from `DM_TABLE_LOAD`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "aes-xts-plain64" => Some(Self::AesXtsPlain64),
+            "nilix-aes128-xts" | "nilix-chacha20-plain" => Some(Self::NilixAes128Xts),
+            _ => None,
+        }
+    }
+
+    /// Canonical algorithm identifier emitted in `DM_TABLE_STATUS`.
+    #[inline]
+    pub const fn status_name(self) -> &'static str {
+        match self {
+            Self::AesXtsPlain64 => "aes-xts-plain64",
+            Self::NilixAes128Xts => "nilix-aes128-xts",
+        }
+    }
+
+    /// True iff `key_bytes` is a supported raw XTS key length for this cipher.
+    #[inline]
+    pub const fn accepts_key_len(self, key_bytes: usize) -> bool {
+        match self {
+            Self::AesXtsPlain64 => key_bytes == 32 || key_bytes == 64,
+            Self::NilixAes128Xts => key_bytes == 32,
+        }
+    }
+}
+
+/// Key material for a `dm-crypt` target, volatile-zeroized on [`Drop`].
+pub enum DmCryptKey {
+    /// 32-byte key (two 128-bit AES keys for IEEE 1619 AES-128-XTS).
+    Aes128Xts([u8; 32]),
+    /// 64-byte key (two 256-bit AES keys for IEEE 1619 AES-256-XTS).
+    Aes256Xts([u8; 64]),
+}
+
+impl DmCryptKey {
+    /// Raw key length in bytes (`32` for AES-128-XTS, `64` for AES-256-XTS).
+    #[inline]
+    pub const fn key_len(&self) -> usize {
+        match self {
+            Self::Aes128Xts(_) => 32,
+            Self::Aes256Xts(_) => 64,
+        }
+    }
+
+    #[inline]
+    const fn redacted_hex(&self) -> &'static str {
+        match self {
+            Self::Aes128Xts(_) => {
+                "0000000000000000000000000000000000000000000000000000000000000000"
+            }
+            Self::Aes256Xts(_) => {
+                "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            }
+        }
+    }
+
+    fn ct_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Aes128Xts(a), Self::Aes128Xts(b)) => {
+                let mut diff = 0u8;
+                for i in 0..32 {
+                    diff |= a[i] ^ b[i];
+                }
+                diff == 0
+            }
+            (Self::Aes256Xts(a), Self::Aes256Xts(b)) => {
+                let mut diff = 0u8;
+                for i in 0..64 {
+                    diff |= a[i] ^ b[i];
+                }
+                diff == 0
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Drop for DmCryptKey {
+    fn drop(&mut self) {
+        match self {
+            Self::Aes128Xts(key) => zeroize_stack(key),
+            Self::Aes256Xts(key) => zeroize_stack(key),
+        }
+    }
+}
+
 /// A single device-mapper target behavior.
 pub enum DmTargetKind {
     /// Linear mapping to `target` starting at `start_sector`.
@@ -103,22 +209,14 @@ pub enum DmTargetKind {
     Crypt {
         target: Arc<dyn BlockDevice>,
         start_sector: u64,
-        key: [u8; 32],
+        cipher: DmCryptCipher,
+        key: DmCryptKey,
         iv_offset: u64,
     },
     /// Reads return zeroes; writes succeed as no-ops.
     Zero,
     /// All I/O returns `BlockError::Io`.
     Error,
-}
-
-impl Drop for DmTargetKind {
-    fn drop(&mut self) {
-        if let DmTargetKind::Crypt { key, .. } = self {
-            // Volatile-zeroize dm-crypt key material before deallocation.
-            zeroize_stack(key);
-        }
-    }
 }
 
 /// One contiguous segment in a device-mapper mapping table.
@@ -206,9 +304,9 @@ struct DmTable {
     entries: Vec<DmTableEntry>,
     /// Bitmask of `Crypt` target indices (`0..entries.len()`).
     crypt_mask: u64,
-    /// Compactly packed AES-128-XTS key schedules for `Crypt` targets ONLY
+    /// Compactly packed AES-XTS key schedules for `Crypt` targets ONLY
     /// (zero heap allocation for linear/zero/error tables), wiped on `Drop`.
-    crypt_schedules: Vec<Aes128XtsSchedule>,
+    crypt_schedules: Vec<AesXtsSchedule>,
     /// Deduplicated backing `DmDevice` references held by this table (preserving
     /// exact backing device identity for dependency leases and mount protection).
     unique_backing_dms: Vec<Arc<dyn BlockDevice>>,
@@ -466,8 +564,13 @@ impl DmTable {
                 DmTargetKind::Crypt {
                     target,
                     start_sector,
+                    cipher,
+                    key,
                     ..
                 } => {
+                    if !cipher.accepts_key_len(key.key_len()) {
+                        return Err(BlockError::Invalid);
+                    }
                     let phys_end = start_sector.checked_add(entry.sector_count);
                     if target.sector_size() != sector_size
                         || phys_end.is_none_or(|e| e > target.capacity_sectors())
@@ -507,7 +610,7 @@ impl DmTable {
         let entries_bytes =
             mm::heap_admission::vec_charge_bytes::<DmTableEntry>(entries.capacity())
                 .map_err(|_| BlockError::NoMem)?;
-        let schedule_bytes = mm::heap_admission::vec_charge_bytes::<Aes128XtsSchedule>(crypt_count)
+        let schedule_bytes = mm::heap_admission::vec_charge_bytes::<AesXtsSchedule>(crypt_count)
             .map_err(|_| BlockError::NoMem)?;
         let leases_bytes = mm::heap_admission::vec_charge_bytes::<PartitionLease>(part_count)
             .map_err(|_| BlockError::NoMem)?;
@@ -596,14 +699,14 @@ impl DmTable {
                         });
                     }
                     crypt_mask |= 1u64 << idx;
-                    crypt_schedules.push(Aes128XtsSchedule::new(key));
+                    crypt_schedules.push(AesXtsSchedule::from_key(key));
                 }
                 DmTargetKind::Zero | DmTargetKind::Error => {}
             }
         }
 
         let actual_schedule_bytes =
-            mm::heap_admission::vec_charge_bytes::<Aes128XtsSchedule>(crypt_schedules.capacity())
+            mm::heap_admission::vec_charge_bytes::<AesXtsSchedule>(crypt_schedules.capacity())
                 .map_err(|_| BlockError::NoMem)?;
         let actual_leases_bytes =
             mm::heap_admission::vec_charge_bytes::<PartitionLease>(partition_leases.capacity())
@@ -647,13 +750,56 @@ impl DmTable {
     }
 
     #[inline]
-    fn crypt_schedule(&self, entry_idx: usize) -> Option<&Aes128XtsSchedule> {
+    fn crypt_schedule(&self, entry_idx: usize) -> Option<&AesXtsSchedule> {
         let bit = 1u64 << entry_idx;
         if (self.crypt_mask & bit) == 0 {
             return None;
         }
         let packed_idx = (self.crypt_mask & (bit - 1)).count_ones() as usize;
         self.crypt_schedules.get(packed_idx)
+    }
+
+    /// Encrypt or decrypt `chunk_sectors` logical sectors starting at `cur_sector`
+    /// within a single `Crypt` table entry according to its [`DmCryptCipher`].
+    #[allow(clippy::too_many_arguments)]
+    fn crypt_entry_range(
+        &self,
+        entry: &DmTableEntry,
+        sched: &AesXtsSchedule,
+        cipher: DmCryptCipher,
+        iv_offset: u64,
+        cur_sector: u64,
+        chunk_sectors: u64,
+        buf: &mut [u8],
+        encrypt: bool,
+    ) {
+        match cipher {
+            DmCryptCipher::AesXtsPlain64 => {
+                // Standard Linux dm-crypt `aes-xts-plain64`: 512-byte encryption
+                // units with target-relative plain64 tweak:
+                //   iv = iv_offset + (logical_byte_offset_from_target_start / 512).
+                let unit_bytes = DEFAULT_SECTOR_SIZE as usize;
+                let units_per_sector = (self.sector_size / DEFAULT_SECTOR_SIZE) as u64;
+                let offset_in_entry = cur_sector - entry.logical_start;
+                let base_unit_512 = offset_in_entry.wrapping_mul(units_per_sector);
+                let total_units_512 = chunk_sectors.wrapping_mul(units_per_sector);
+                for u in 0..total_units_512 {
+                    let u_off = (u as usize) * unit_bytes;
+                    let iv = iv_offset.wrapping_add(base_unit_512.wrapping_add(u));
+                    sched.crypt_sector(iv, &mut buf[u_off..u_off + unit_bytes], encrypt);
+                }
+            }
+            DmCryptCipher::NilixAes128Xts => {
+                // Legacy Nilix numbering: device-logical-sector tweak over one
+                // logical sector unit (`iv = iv_offset + cur_sector + s`).
+                let ssz = self.sector_size as usize;
+                for s in 0..chunk_sectors {
+                    let s_off = (s as usize) * ssz;
+                    let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
+                    sched.crypt_sector(iv, &mut buf[s_off..s_off + ssz], encrypt);
+                }
+            }
+        }
     }
 
     fn durability(&self) -> DurabilityGuarantee {
@@ -777,6 +923,7 @@ impl DmTable {
                 DmTargetKind::Crypt {
                     target,
                     start_sector,
+                    cipher,
                     iv_offset,
                     ..
                 } => {
@@ -788,11 +935,16 @@ impl DmTable {
                     if n != slice.len() {
                         return Err(BlockError::Io);
                     }
-                    for s in 0..chunk_sectors {
-                        let s_off = (s as usize) * ssz;
-                        let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
-                        sched.decrypt_sector(iv, &mut slice[s_off..s_off + ssz]);
-                    }
+                    self.crypt_entry_range(
+                        entry,
+                        sched,
+                        *cipher,
+                        *iv_offset,
+                        cur_sector,
+                        chunk_sectors,
+                        slice,
+                        false,
+                    );
                 }
                 DmTargetKind::Zero => {
                     slice.fill(0);
@@ -992,14 +1144,22 @@ impl DmTable {
             let chunk_sectors = (total_req_sectors - done_sectors).min(avail);
             let byte_start = (done_sectors as usize) * ssz;
             let byte_end = byte_start + (chunk_sectors as usize) * ssz;
-            if let DmTargetKind::Crypt { iv_offset, .. } = &entry.kind {
+            if let DmTargetKind::Crypt {
+                cipher, iv_offset, ..
+            } = &entry.kind
+            {
                 let sched = self.crypt_schedule(entry_idx).ok_or(BlockError::Invalid)?;
                 let dst = &mut buf[byte_start..byte_end];
-                for s in 0..chunk_sectors {
-                    let s_off = (s as usize) * ssz;
-                    let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
-                    sched.encrypt_sector(iv, &mut dst[s_off..s_off + ssz]);
-                }
+                self.crypt_entry_range(
+                    entry,
+                    sched,
+                    *cipher,
+                    *iv_offset,
+                    cur_sector,
+                    chunk_sectors,
+                    dst,
+                    true,
+                );
             }
             cur_sector += chunk_sectors;
             done_sectors += chunk_sectors;
@@ -1155,18 +1315,28 @@ impl DmTable {
                 DmTargetKind::Crypt {
                     target,
                     start_sector,
+                    cipher,
+                    key,
                     iv_offset,
-                    ..
                 } => {
                     let mut s = String::new();
                     if want_table {
                         let name = target.name();
-                        // prefix (86) + u64 (20) + " /dev/" (6) + name + " " (1) + u64 (20)
-                        s.try_reserve_exact(name.len().saturating_add(136))
+                        let cipher_name = cipher.status_name();
+                        let redacted_key = key.redacted_hex();
+                        // cipher + " "(1) + redacted_key + " "(1) + u64(20) + " /dev/"(6) + name + " "(1) + u64(20)
+                        let reserve_len = cipher_name
+                            .len()
+                            .saturating_add(redacted_key.len())
+                            .saturating_add(name.len())
+                            .saturating_add(50);
+                        s.try_reserve_exact(reserve_len)
                             .map_err(|_| BlockError::NoMem)?;
                         let _ = write!(
                             s,
-                            "nilix-chacha20-plain 0000000000000000000000000000000000000000000000000000000000000000 {} /dev/{} {}",
+                            "{} {} {} /dev/{} {}",
+                            cipher_name,
+                            redacted_key,
                             iv_offset,
                             name,
                             start_sector.saturating_mul(factor)
@@ -1600,12 +1770,46 @@ fn aes128_expand_key_into(key: &[u8; 16], rk: &mut [[u8; 16]; 11]) {
     }
 }
 
-/// Constant-time single-block AES-128 encryption (used for XTS initial tweak
-/// and tail blocks when sector size is not a multiple of 64 bytes).
-fn aes128_encrypt_block(rk: &[[u8; 16]; 11], s: [u8; 16]) -> [u8; 16] {
+fn aes256_expand_key_into(key: &[u8; 32], rk: &mut [[u8; 16]; 15]) {
+    #[inline(always)]
+    fn get_word(rk: &[[u8; 16]; 15], w: usize) -> [u8; 4] {
+        let r = w / 4;
+        let o = (w % 4) * 4;
+        [rk[r][o], rk[r][o + 1], rk[r][o + 2], rk[r][o + 3]]
+    }
+    #[inline(always)]
+    fn put_word(rk: &mut [[u8; 16]; 15], w: usize, val: [u8; 4]) {
+        let r = w / 4;
+        let o = (w % 4) * 4;
+        rk[r][o..o + 4].copy_from_slice(&val);
+    }
+
+    rk[0].copy_from_slice(&key[0..16]);
+    rk[1].copy_from_slice(&key[16..32]);
+    for i in 8..60 {
+        let mut temp = get_word(rk, i - 1);
+        if i % 8 == 0 {
+            temp = ct_sub_word([temp[1], temp[2], temp[3], temp[0]]);
+            temp[0] ^= AES_RCON[(i / 8) - 1];
+        } else if i % 8 == 4 {
+            temp = ct_sub_word(temp);
+        }
+        let base = get_word(rk, i - 8);
+        let mut out = [0u8; 4];
+        for b in 0..4 {
+            out[b] = base[b] ^ temp[b];
+        }
+        put_word(rk, i, out);
+        zeroize_stack(&mut temp);
+        zeroize_stack(&mut out);
+    }
+}
+
+/// Constant-time single-block AES (128 or 256) encryption.
+fn aes_encrypt_block(rk: &[[u8; 16]], s: [u8; 16]) -> [u8; 16] {
     let mut blocks = [[0u8; 16]; 4];
     blocks[0] = s;
-    aes128_encrypt_4blocks(rk, &mut blocks);
+    aes_encrypt_4blocks(rk, &mut blocks);
     let out = blocks[0];
     for blk in blocks.iter_mut() {
         zeroize_stack(blk);
@@ -1613,11 +1817,11 @@ fn aes128_encrypt_block(rk: &[[u8; 16]; 11], s: [u8; 16]) -> [u8; 16] {
     out
 }
 
-/// Constant-time single-block AES-128 decryption.
-fn aes128_decrypt_block(rk: &[[u8; 16]; 11], s: [u8; 16]) -> [u8; 16] {
+/// Constant-time single-block AES (128 or 256) decryption.
+fn aes_decrypt_block(rk: &[[u8; 16]], s: [u8; 16]) -> [u8; 16] {
     let mut blocks = [[0u8; 16]; 4];
     blocks[0] = s;
-    aes128_decrypt_4blocks(rk, &mut blocks);
+    aes_decrypt_4blocks(rk, &mut blocks);
     let out = blocks[0];
     for blk in blocks.iter_mut() {
         zeroize_stack(blk);
@@ -1625,8 +1829,10 @@ fn aes128_decrypt_block(rk: &[[u8; 16]; 11], s: [u8; 16]) -> [u8; 16] {
     out
 }
 
-/// Constant-time 4-block parallel bitsliced AES-128 encryption (64 bytes/call).
-fn aes128_encrypt_4blocks(rk: &[[u8; 16]; 11], blocks: &mut [[u8; 16]; 4]) {
+/// Constant-time 4-block parallel bitsliced AES encryption (AES-128: 11 round
+/// keys / 10 rounds; AES-256: 15 round keys / 14 rounds; 64 bytes/call).
+fn aes_encrypt_4blocks(rk: &[[u8; 16]], blocks: &mut [[u8; 16]; 4]) {
+    let nr = rk.len() - 1;
     for blk in blocks.iter_mut() {
         for i in 0..16 {
             blk[i] ^= rk[0][i];
@@ -1647,7 +1853,7 @@ fn aes128_encrypt_4blocks(rk: &[[u8; 16]; 11], blocks: &mut [[u8; 16]; 4]) {
                 s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
                 s[1], s[6], s[11],
             ];
-            if round < 10 {
+            if round < nr {
                 mix_columns_block(&mut st);
             }
             for i in 0..16 {
@@ -1661,17 +1867,18 @@ fn aes128_encrypt_4blocks(rk: &[[u8; 16]; 11], blocks: &mut [[u8; 16]; 4]) {
     zeroize_stack(&mut st);
 }
 
-/// Constant-time 4-block parallel bitsliced AES-128 decryption (64 bytes/call).
-fn aes128_decrypt_4blocks(rk: &[[u8; 16]; 11], blocks: &mut [[u8; 16]; 4]) {
+/// Constant-time 4-block parallel bitsliced AES decryption (AES-128 or AES-256).
+fn aes_decrypt_4blocks(rk: &[[u8; 16]], blocks: &mut [[u8; 16]; 4]) {
+    let nr = rk.len() - 1;
     for blk in blocks.iter_mut() {
         for i in 0..16 {
-            blk[i] ^= rk[10][i];
+            blk[i] ^= rk[nr][i];
         }
     }
     let mut flat = [0u8; 64];
     let mut sub = [0u8; 64];
     let mut st = [0u8; 16];
-    for round in (0..10).rev() {
+    for round in (0..nr).rev() {
         for b in 0..4 {
             let s = &blocks[b];
             // InvShiftRows
@@ -1698,34 +1905,68 @@ fn aes128_decrypt_4blocks(rk: &[[u8; 16]; 11], blocks: &mut [[u8; 16]; 4]) {
     zeroize_stack(&mut st);
 }
 
-/// Pre-expanded AES-128-XTS key schedules cached inside [`DmTable`] and
-/// volatile-zeroized on [`Drop`].
-struct Aes128XtsSchedule {
-    rk1: [[u8; 16]; 11],
-    rk2: [[u8; 16]; 11],
+/// Pre-expanded AES-128-XTS or AES-256-XTS key schedules cached inside
+/// [`DmTable`] and volatile-zeroized on [`Drop`].
+enum AesXtsSchedule {
+    Aes128 {
+        rk1: [[u8; 16]; 11],
+        rk2: [[u8; 16]; 11],
+    },
+    Aes256 {
+        rk1: [[u8; 16]; 15],
+        rk2: [[u8; 16]; 15],
+    },
 }
 
-impl Aes128XtsSchedule {
-    fn new(key: &[u8; 32]) -> Self {
+impl AesXtsSchedule {
+    fn from_key(key: &DmCryptKey) -> Self {
+        match key {
+            DmCryptKey::Aes128Xts(k) => Self::new_aes128(k),
+            DmCryptKey::Aes256Xts(k) => Self::new_aes256(k),
+        }
+    }
+
+    fn new_aes128(key: &[u8; 32]) -> Self {
         let mut k1 = [0u8; 16];
         let mut k2 = [0u8; 16];
         k1.copy_from_slice(&key[0..16]);
         k2.copy_from_slice(&key[16..32]);
-        let mut sched = Self {
-            rk1: [[0u8; 16]; 11],
-            rk2: [[0u8; 16]; 11],
-        };
-        aes128_expand_key_into(&k1, &mut sched.rk1);
-        aes128_expand_key_into(&k2, &mut sched.rk2);
+        let mut rk1 = [[0u8; 16]; 11];
+        let mut rk2 = [[0u8; 16]; 11];
+        aes128_expand_key_into(&k1, &mut rk1);
+        aes128_expand_key_into(&k2, &mut rk2);
         zeroize_stack(&mut k1);
         zeroize_stack(&mut k2);
-        sched
+        Self::Aes128 { rk1, rk2 }
+    }
+
+    fn new_aes256(key: &[u8; 64]) -> Self {
+        let mut k1 = [0u8; 32];
+        let mut k2 = [0u8; 32];
+        k1.copy_from_slice(&key[0..32]);
+        k2.copy_from_slice(&key[32..64]);
+        let mut rk1 = [[0u8; 16]; 15];
+        let mut rk2 = [[0u8; 16]; 15];
+        aes256_expand_key_into(&k1, &mut rk1);
+        aes256_expand_key_into(&k2, &mut rk2);
+        zeroize_stack(&mut k1);
+        zeroize_stack(&mut k2);
+        Self::Aes256 { rk1, rk2 }
+    }
+
+    #[inline]
+    fn round_keys(&self) -> (&[[u8; 16]], &[[u8; 16]]) {
+        match self {
+            Self::Aes128 { rk1, rk2 } => (rk1.as_slice(), rk2.as_slice()),
+            Self::Aes256 { rk1, rk2 } => (rk1.as_slice(), rk2.as_slice()),
+        }
     }
 
     fn crypt_sector(&self, sector_iv: u64, sector_buf: &mut [u8], encrypt: bool) {
+        let (rk1, rk2) = self.round_keys();
         let mut tweak_in = [0u8; 16];
         tweak_in[0..8].copy_from_slice(&sector_iv.to_le_bytes());
-        let mut tweak = aes128_encrypt_block(&self.rk2, tweak_in);
+        let mut tweak = aes_encrypt_block(rk2, tweak_in);
         zeroize_stack(&mut tweak_in);
 
         let mut tweaks = [[0u8; 16]; 4];
@@ -1741,9 +1982,9 @@ impl Aes128XtsSchedule {
                 xts_mul_alpha(&mut tweak);
             }
             if encrypt {
-                aes128_encrypt_4blocks(&self.rk1, &mut blocks);
+                aes_encrypt_4blocks(rk1, &mut blocks);
             } else {
-                aes128_decrypt_4blocks(&self.rk1, &mut blocks);
+                aes_decrypt_4blocks(rk1, &mut blocks);
             }
             for b in 0..4 {
                 let off = b * 16;
@@ -1765,9 +2006,9 @@ impl Aes128XtsSchedule {
                 blk[i] = chunk16[i] ^ tweak[i];
             }
             blk = if encrypt {
-                aes128_encrypt_block(&self.rk1, blk)
+                aes_encrypt_block(rk1, blk)
             } else {
-                aes128_decrypt_block(&self.rk1, blk)
+                aes_decrypt_block(rk1, blk)
             };
             for i in 0..16 {
                 chunk16[i] = blk[i] ^ tweak[i];
@@ -1778,24 +2019,38 @@ impl Aes128XtsSchedule {
         zeroize_stack(&mut tweak);
     }
 
+    #[cfg(test)]
     #[inline]
     fn encrypt_sector(&self, sector_iv: u64, sector_buf: &mut [u8]) {
         self.crypt_sector(sector_iv, sector_buf, true);
     }
 
+    #[cfg(test)]
     #[inline]
     fn decrypt_sector(&self, sector_iv: u64, sector_buf: &mut [u8]) {
         self.crypt_sector(sector_iv, sector_buf, false);
     }
 }
 
-impl Drop for Aes128XtsSchedule {
+impl Drop for AesXtsSchedule {
     fn drop(&mut self) {
-        for round in self.rk1.iter_mut() {
-            zeroize_stack(round);
-        }
-        for round in self.rk2.iter_mut() {
-            zeroize_stack(round);
+        match self {
+            Self::Aes128 { rk1, rk2 } => {
+                for round in rk1.iter_mut() {
+                    zeroize_stack(round);
+                }
+                for round in rk2.iter_mut() {
+                    zeroize_stack(round);
+                }
+            }
+            Self::Aes256 { rk1, rk2 } => {
+                for round in rk1.iter_mut() {
+                    zeroize_stack(round);
+                }
+                for round in rk2.iter_mut() {
+                    zeroize_stack(round);
+                }
+            }
         }
     }
 }
@@ -1819,8 +2074,38 @@ fn zeroize_stack(buf: &mut [u8]) {
 }
 
 fn xts_crypt_sector(key: &[u8; 32], sector_iv: u64, sector_buf: &mut [u8], encrypt: bool) {
-    let sched = Aes128XtsSchedule::new(key);
+    let sched = AesXtsSchedule::new_aes128(key);
     sched.crypt_sector(sector_iv, sector_buf, encrypt);
+}
+
+/// Fallible IEEE 1619 AES-256-XTS sector encryption rejecting empty or
+/// non-16-byte-aligned buffers.
+pub fn try_crypt_encrypt_sector_256(
+    key: &[u8; 64],
+    sector_iv: u64,
+    sector_buf: &mut [u8],
+) -> Result<(), BlockError> {
+    if sector_buf.is_empty() || (sector_buf.len() % 16) != 0 {
+        return Err(BlockError::Invalid);
+    }
+    let sched = AesXtsSchedule::new_aes256(key);
+    sched.crypt_sector(sector_iv, sector_buf, true);
+    Ok(())
+}
+
+/// Fallible IEEE 1619 AES-256-XTS sector decryption rejecting empty or
+/// non-16-byte-aligned buffers.
+pub fn try_crypt_decrypt_sector_256(
+    key: &[u8; 64],
+    sector_iv: u64,
+    sector_buf: &mut [u8],
+) -> Result<(), BlockError> {
+    if sector_buf.is_empty() || (sector_buf.len() % 16) != 0 {
+        return Err(BlockError::Invalid);
+    }
+    let sched = AesXtsSchedule::new_aes256(key);
+    sched.crypt_sector(sector_iv, sector_buf, false);
+    Ok(())
 }
 
 /// Fallible IEEE 1619 AES-128-XTS sector encryption rejecting empty or
@@ -3043,14 +3328,6 @@ impl DmDevice {
         }
     }
 
-    fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-        let mut diff = 0u8;
-        for i in 0..32 {
-            diff |= a[i] ^ b[i];
-        }
-        diff == 0
-    }
-
     /// Return `true` iff `next` preserves the exact target mapping semantics of
     /// `cur` for every logical sector in `[0, cur.total_sectors)`.
     ///
@@ -3063,6 +3340,7 @@ impl DmDevice {
         if next.total_sectors < cur.total_sectors || next.sector_size != cur.sector_size {
             return false;
         }
+        let factor = (cur.sector_size / DEFAULT_SECTOR_SIZE) as u64;
         let mut pos = 0u64;
         let mut ci = 0usize;
         let mut ni = 0usize;
@@ -3096,20 +3374,32 @@ impl DmDevice {
                     DmTargetKind::Crypt {
                         target: t1,
                         start_sector: s1,
+                        cipher: c1,
                         key: k1,
                         iv_offset: iv1,
                     },
                     DmTargetKind::Crypt {
                         target: t2,
                         start_sector: s2,
+                        cipher: c2,
                         key: k2,
                         iv_offset: iv2,
                     },
                 ) => {
+                    let iv_matches = match (*c1, *c2) {
+                        (DmCryptCipher::AesXtsPlain64, DmCryptCipher::AesXtsPlain64) => {
+                            iv1.wrapping_add(cur_off.wrapping_mul(factor))
+                                == iv2.wrapping_add(next_off.wrapping_mul(factor))
+                        }
+                        (DmCryptCipher::NilixAes128Xts, DmCryptCipher::NilixAes128Xts) => {
+                            iv1 == iv2
+                        }
+                        _ => false,
+                    };
                     core::ptr::eq(Arc::as_ptr(t1) as *const (), Arc::as_ptr(t2) as *const ())
                         && s1.checked_add(cur_off) == s2.checked_add(next_off)
-                        && iv1 == iv2
-                        && Self::ct_eq_32(k1, k2)
+                        && iv_matches
+                        && k1.ct_eq(k2)
                 }
                 (DmTargetKind::Zero, DmTargetKind::Zero)
                 | (DmTargetKind::Error, DmTargetKind::Error) => true,
@@ -4852,7 +5142,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: backing.clone(),
                     start_sector: 0,
-                    key,
+                    cipher: DmCryptCipher::AesXtsPlain64,
+                    key: DmCryptKey::Aes128Xts(key),
                     iv_offset: 100,
                 },
             },
@@ -5727,7 +6018,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: backing_64k,
                     start_sector: 0,
-                    key,
+                    cipher: DmCryptCipher::NilixAes128Xts,
+                    key: DmCryptKey::Aes128Xts(key),
                     iv_offset: 7,
                 },
             }],
@@ -5752,7 +6044,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: backing_bio,
                     start_sector: 0,
-                    key,
+                    cipher: DmCryptCipher::AesXtsPlain64,
+                    key: DmCryptKey::Aes128Xts(key),
                     iv_offset: 0,
                 },
             }],
@@ -5814,7 +6107,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: Arc::new(ShortDev),
                     start_sector: 0,
-                    key,
+                    cipher: DmCryptCipher::AesXtsPlain64,
+                    key: DmCryptKey::Aes128Xts(key),
                     iv_offset: 0,
                 },
             }],
@@ -5852,7 +6146,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: backing_64k,
                     start_sector: 0,
-                    key,
+                    cipher: DmCryptCipher::NilixAes128Xts,
+                    key: DmCryptKey::Aes128Xts(key),
                     iv_offset: 3,
                 },
             }],
@@ -6374,7 +6669,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: backing,
                     start_sector: 0,
-                    key: [0x11u8; 32],
+                    cipher: DmCryptCipher::NilixAes128Xts,
+                    key: DmCryptKey::Aes128Xts([0x11u8; 32]),
                     iv_offset: 1,
                 },
             }],
@@ -6390,7 +6686,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: dm_inner,
                     start_sector: 0,
-                    key: [0x22u8; 32],
+                    cipher: DmCryptCipher::NilixAes128Xts,
+                    key: DmCryptKey::Aes128Xts([0x22u8; 32]),
                     iv_offset: 2,
                 },
             }],
@@ -6554,7 +6851,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: dev.clone(),
                     start_sector: 0,
-                    key: [0x99u8; 32],
+                    cipher: DmCryptCipher::AesXtsPlain64,
+                    key: DmCryptKey::Aes128Xts([0x99u8; 32]),
                     iv_offset: 0,
                 },
             }],
@@ -6601,7 +6899,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: backing,
                     start_sector: 0,
-                    key: [0x7Au8; 32],
+                    cipher: DmCryptCipher::NilixAes128Xts,
+                    key: DmCryptKey::Aes128Xts([0x7Au8; 32]),
                     iv_offset: 5,
                 },
             }],
@@ -6844,7 +7143,7 @@ mod tests {
             0xeb, 0x4a, 0x42, 0x7d, 0x19, 0x23, 0xce, 0x3f, 0xf2, 0x62, 0x73, 0x57, 0x79, 0xa4, 0x18, 0xf2,
             0x0a, 0x28, 0x2d, 0xf9, 0x20, 0x14, 0x7b, 0xea, 0xbe, 0x42, 0x1e, 0xe5, 0x31, 0x9d, 0x05, 0x68,
         ];
-        let sched = Aes128XtsSchedule::new(&key_v4);
+        let sched = AesXtsSchedule::new_aes128(&key_v4);
         sched.encrypt_sector(0, &mut vec4_buf);
         assert_eq!(
             vec4_buf, expected_ieee_v4,
@@ -7022,7 +7321,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: backing.clone(),
                     start_sector: i * 2,
-                    key: [0xA5u8; 32],
+                    cipher: DmCryptCipher::AesXtsPlain64,
+                    key: DmCryptKey::Aes128Xts([0xA5u8; 32]),
                     iv_offset: i * 2,
                 },
             })
@@ -7030,7 +7330,7 @@ mod tests {
         let dm = DmDevice::try_new("dm-charge-crypt", 512, false, entries)
             .expect("create charged crypt dm");
         let during = mm::heap_admission::class_snapshot(HeapClass::Device).committed_bytes;
-        let min_expected = 8 * core::mem::size_of::<Aes128XtsSchedule>();
+        let min_expected = 8 * core::mem::size_of::<AesXtsSchedule>();
         assert!(
             during.saturating_sub(before) >= min_expected,
             "retained crypt schedules must be charged to HeapClass::Device (delta={}, min={})",
@@ -7170,7 +7470,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: backing.clone(),
                     start_sector: 0,
-                    key,
+                    cipher: DmCryptCipher::NilixAes128Xts,
+                    key: DmCryptKey::Aes128Xts(key),
                     iv_offset: 0,
                 },
             }],
@@ -7186,7 +7487,8 @@ mod tests {
         dm.try_acquire_mount_holder().expect("mount crypt dm");
 
         // 1) Splitting [0..8) into [0..4) (iv_offset=0) + [4..8) (iv_offset=4)
-        //    would shift effective IV on sector 4 from 4 to 8 -> MUST be rejected!
+        //    under legacy device-sector numbering would shift effective IV on
+        //    sector 4 from 4 to 8 -> MUST be rejected!
         dm.stage_inactive_table(
             512,
             false,
@@ -7197,7 +7499,8 @@ mod tests {
                     kind: DmTargetKind::Crypt {
                         target: backing.clone(),
                         start_sector: 0,
-                        key,
+                        cipher: DmCryptCipher::NilixAes128Xts,
+                        key: DmCryptKey::Aes128Xts(key),
                         iv_offset: 0,
                     },
                 },
@@ -7207,7 +7510,8 @@ mod tests {
                     kind: DmTargetKind::Crypt {
                         target: backing.clone(),
                         start_sector: 4,
-                        key,
+                        cipher: DmCryptCipher::NilixAes128Xts,
+                        key: DmCryptKey::Aes128Xts(key),
                         iv_offset: 4,
                     },
                 },
@@ -7228,7 +7532,8 @@ mod tests {
                     kind: DmTargetKind::Crypt {
                         target: backing.clone(),
                         start_sector: 0,
-                        key,
+                        cipher: DmCryptCipher::NilixAes128Xts,
+                        key: DmCryptKey::Aes128Xts(key),
                         iv_offset: 0,
                     },
                 },
@@ -7238,7 +7543,8 @@ mod tests {
                     kind: DmTargetKind::Crypt {
                         target: backing.clone(),
                         start_sector: 4,
-                        key,
+                        cipher: DmCryptCipher::NilixAes128Xts,
+                        key: DmCryptKey::Aes128Xts(key),
                         iv_offset: 0,
                     },
                 },
@@ -7266,7 +7572,8 @@ mod tests {
                 kind: DmTargetKind::Crypt {
                     target: backing.clone(),
                     start_sector: 0,
-                    key,
+                    cipher: DmCryptCipher::NilixAes128Xts,
+                    key: DmCryptKey::Aes128Xts(key),
                     iv_offset: 0,
                 },
             }],
@@ -7657,5 +7964,374 @@ mod tests {
             1,
             "writable->read-only reload flush must cover all completed writes"
         );
+    }
+
+    #[test]
+    fn block8_dm_crypt_aes_xts_plain64_status_vectors_and_legacy_alias() {
+        let _serial = crate::tests::BIO_TEST_LOCK.lock();
+
+        // 1) Cipher string parsing and canonical DM_TABLE_STATUS reporting.
+        assert_eq!(
+            DmCryptCipher::parse("aes-xts-plain64"),
+            Some(DmCryptCipher::AesXtsPlain64)
+        );
+        assert_eq!(
+            DmCryptCipher::parse("nilix-aes128-xts"),
+            Some(DmCryptCipher::NilixAes128Xts)
+        );
+        assert_eq!(
+            DmCryptCipher::parse("nilix-chacha20-plain"),
+            Some(DmCryptCipher::NilixAes128Xts)
+        );
+        assert_eq!(DmCryptCipher::parse("chacha20-plain"), None);
+        assert_eq!(
+            DmCryptCipher::AesXtsPlain64.status_name(),
+            "aes-xts-plain64"
+        );
+        assert_eq!(
+            DmCryptCipher::NilixAes128Xts.status_name(),
+            "nilix-aes128-xts"
+        );
+
+        // 2) Standard `aes-xts-plain64` (AES-128-XTS) at a NON-ZERO target start:
+        //    tweak counts 512-byte sectors from target start (`iv_offset + (logical - target_start)`).
+        let key_v4: [u8; 32] = [
+            0x27, 0x18, 0x28, 0x18, 0x28, 0x45, 0x90, 0x45, 0x23, 0x53, 0x60, 0x28, 0x74, 0x71,
+            0x35, 0x26, 0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93, 0x23, 0x84, 0x62, 0x64,
+            0x33, 0x83, 0x27, 0x95,
+        ];
+        let backing_512 = MemBlockDev::new("b8-disk512", 16);
+        let dm_std = DmDevice::try_new(
+            "dm-b8-std128",
+            512,
+            false,
+            alloc::vec![
+                DmTableEntry {
+                    logical_start: 0,
+                    sector_count: 4,
+                    kind: DmTargetKind::Zero,
+                },
+                DmTableEntry {
+                    logical_start: 4,
+                    sector_count: 8,
+                    kind: DmTargetKind::Crypt {
+                        target: backing_512.clone(),
+                        start_sector: 2,
+                        cipher: DmCryptCipher::AesXtsPlain64,
+                        key: DmCryptKey::Aes128Xts(key_v4),
+                        iv_offset: 0,
+                    },
+                },
+            ],
+        )
+        .expect("create standard aes-xts-plain64 dm");
+
+        // DM_TABLE_STATUS must report real cipher name `aes-xts-plain64` + 64 zero hex digits.
+        let specs = dm_std.active_table_specs(true);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[1].target_type, "crypt");
+        assert_eq!(
+            specs[1].params,
+            "aes-xts-plain64 0000000000000000000000000000000000000000000000000000000000000000 0 /dev/b8-disk512 2"
+        );
+
+        // Logical sector 4 is target-relative sector 0 -> tweak = 0 + 0 = 0 (IEEE 1619 Vector 4!).
+        let mut vec4_plain = [0u8; 512];
+        for (i, b) in vec4_plain.iter_mut().enumerate() {
+            *b = (i & 0xFF) as u8;
+        }
+        assert_eq!(dm_std.write_sync(4, &vec4_plain), Ok(512));
+        let mut raw_ct = [0u8; 512];
+        assert_eq!(backing_512.read_sync(2, &mut raw_ct), Ok(512));
+        let mut expected_v4 = vec4_plain;
+        crypt_encrypt_sector(&key_v4, 0, &mut expected_v4);
+        assert_eq!(
+            raw_ct, expected_v4,
+            "aes-xts-plain64 at non-zero target_start must use target-relative tweak 0"
+        );
+        // Verify first 16 bytes against published IEEE 1619-2007 Vector 4 directly.
+        assert_eq!(
+            &raw_ct[..16],
+            &[
+                0x27, 0xa7, 0x47, 0x9b, 0xef, 0xa1, 0xd4, 0x76, 0x48, 0x9f, 0x30, 0x8c, 0xd4, 0xcf,
+                0xa6, 0xe2
+            ]
+        );
+        let mut readback = [0u8; 512];
+        assert_eq!(dm_std.read_sync(4, &mut readback), Ok(512));
+        assert_eq!(readback, vec4_plain);
+
+        // 3) Multi-sector 4 KiB I/O on a 4096-byte logical sector device under `aes-xts-plain64`:
+        //    each 512-byte encryption unit MUST get its own sequential plain64 tweak
+        //    `iv_offset + (offset_in_target_bytes / 512)`.
+        let backing_4k = MemBlockDev::new_with_sector_size("b8-disk4k", 4096, 8);
+        let dm_4k = DmDevice::try_new(
+            "dm-b8-4k",
+            4096,
+            false,
+            alloc::vec![
+                DmTableEntry {
+                    logical_start: 0,
+                    sector_count: 1,
+                    kind: DmTargetKind::Zero,
+                },
+                DmTableEntry {
+                    logical_start: 1,
+                    sector_count: 4,
+                    kind: DmTargetKind::Crypt {
+                        target: backing_4k.clone(),
+                        start_sector: 2,
+                        cipher: DmCryptCipher::AesXtsPlain64,
+                        key: DmCryptKey::Aes128Xts(key_v4),
+                        iv_offset: 100,
+                    },
+                },
+            ],
+        )
+        .expect("create 4k aes-xts-plain64 dm");
+
+        // Write 8 KiB (2 x 4 KiB logical sectors = 16 x 512B encryption units) starting at
+        // logical sector 2 (target-relative logical sector 1 => 8 units of 512B -> tweaks 108..124).
+        let mut payload_8k = alloc::vec![0u8; 8192];
+        for (i, b) in payload_8k.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37)) ^ 0xA5) as u8;
+        }
+        assert_eq!(dm_4k.write_sync(2, &payload_8k), Ok(8192));
+        let mut raw_8k = alloc::vec![0u8; 8192];
+        assert_eq!(backing_4k.read_sync(3, &mut raw_8k), Ok(8192));
+        for u in 0..16usize {
+            let mut expected_unit = [0u8; 512];
+            expected_unit.copy_from_slice(&payload_8k[u * 512..(u + 1) * 512]);
+            crypt_encrypt_sector(&key_v4, 100 + 8 + u as u64, &mut expected_unit);
+            assert_eq!(
+                &raw_8k[u * 512..(u + 1) * 512],
+                &expected_unit[..],
+                "512B unit {u} in 4KiB aes-xts-plain64 I/O must use sequential tweak {}",
+                108 + u
+            );
+        }
+        let mut dec_8k = alloc::vec![0u8; 8192];
+        assert_eq!(dm_4k.read_sync(2, &mut dec_8k), Ok(8192));
+        assert_eq!(dec_8k, payload_8k);
+
+        // 4) AES-256-XTS (64-byte key) IEEE 1619-2007 Vector 10 + DM_TABLE_STATUS 128-zero key.
+        let key_v10: [u8; 64] = [
+            0x27, 0x18, 0x28, 0x18, 0x28, 0x45, 0x90, 0x45, 0x23, 0x53, 0x60, 0x28, 0x74, 0x71,
+            0x35, 0x26, 0x62, 0x49, 0x77, 0x57, 0x24, 0x70, 0x93, 0x69, 0x99, 0x59, 0x57, 0x49,
+            0x66, 0x96, 0x76, 0x27, 0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93, 0x23, 0x84,
+            0x62, 0x64, 0x33, 0x83, 0x27, 0x95, 0x02, 0x88, 0x41, 0x97, 0x16, 0x93, 0x99, 0x37,
+            0x51, 0x05, 0x82, 0x09, 0x74, 0x94, 0x45, 0x92,
+        ];
+        let backing_256 = MemBlockDev::new("b8-disk256", 8);
+        let dm_256 = DmDevice::try_new(
+            "dm-b8-std256",
+            512,
+            false,
+            alloc::vec![DmTableEntry {
+                logical_start: 0,
+                sector_count: 4,
+                kind: DmTargetKind::Crypt {
+                    target: backing_256.clone(),
+                    start_sector: 0,
+                    cipher: DmCryptCipher::AesXtsPlain64,
+                    key: DmCryptKey::Aes256Xts(key_v10),
+                    iv_offset: 0x12_3456_789a,
+                },
+            }],
+        )
+        .expect("create AES-256-XTS dm");
+        let specs_256 = dm_256.active_table_specs(true);
+        assert_eq!(
+            specs_256[0].params,
+            "aes-xts-plain64 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 78187493530 /dev/b8-disk256 0"
+        );
+        assert_eq!(dm_256.write_sync(0, &vec4_plain), Ok(512));
+        let mut raw_256 = [0u8; 512];
+        assert_eq!(backing_256.read_sync(0, &mut raw_256), Ok(512));
+        // Verified against IEEE 1619-2007 Vector 10 / OpenSSL EVP_aes_256_xts:
+        assert_eq!(
+            &raw_256[..32],
+            &[
+                0x50, 0xea, 0x7b, 0x0e, 0x72, 0xda, 0x79, 0x12, 0x89, 0x2b, 0xcd, 0x0c, 0x74, 0x96,
+                0xba, 0xa4, 0xb3, 0x46, 0x52, 0x31, 0x20, 0xaf, 0x29, 0x9d, 0xac, 0x5b, 0x99, 0x60,
+                0xae, 0xd5, 0x21, 0xfb
+            ]
+        );
+        assert_eq!(
+            &raw_256[480..512],
+            &[
+                0x81, 0x88, 0xc6, 0x45, 0x24, 0x4e, 0x66, 0x95, 0x4f, 0x46, 0x75, 0x24, 0x20, 0x8c,
+                0xd4, 0x5a, 0xa9, 0x55, 0x1a, 0x82, 0x31, 0x84, 0x63, 0xbf, 0x68, 0xba, 0x78, 0x65,
+                0xc0, 0xed, 0x31, 0xec
+            ]
+        );
+        let mut dec_256 = [0u8; 512];
+        assert_eq!(dm_256.read_sync(0, &mut dec_256), Ok(512));
+        assert_eq!(dec_256, vec4_plain);
+
+        // Legacy `NilixAes128Xts` MUST reject 64-byte AES-256 keys.
+        assert_eq!(
+            DmDevice::try_new(
+                "dm-b8-legacy-badkey",
+                512,
+                false,
+                alloc::vec![DmTableEntry {
+                    logical_start: 0,
+                    sector_count: 4,
+                    kind: DmTargetKind::Crypt {
+                        target: backing_256.clone(),
+                        start_sector: 0,
+                        cipher: DmCryptCipher::NilixAes128Xts,
+                        key: DmCryptKey::Aes256Xts(key_v10),
+                        iv_offset: 0,
+                    },
+                }],
+            )
+            .err(),
+            Some(BlockError::Invalid)
+        );
+
+        // 5) Deprecated `"nilix-chacha20-plain"` alias preserves legacy device-sector
+        //    tweak numbering so existing volumes remain readable, while reporting
+        //    `"nilix-aes128-xts"` in DM_TABLE_STATUS.
+        let legacy_cipher =
+            DmCryptCipher::parse("nilix-chacha20-plain").expect("legacy alias accepted");
+        let backing_legacy = MemBlockDev::new("b8-legacy", 16);
+        // Simulate pre-existing volume encrypted with legacy tweak = iv_offset(10) + logical(4) = 14.
+        let mut legacy_ct = vec4_plain;
+        crypt_encrypt_sector(&key_v4, 14, &mut legacy_ct);
+        assert_eq!(backing_legacy.write_sync(2, &legacy_ct), Ok(512));
+        let dm_legacy = DmDevice::try_new(
+            "dm-b8-legacy",
+            512,
+            false,
+            alloc::vec![
+                DmTableEntry {
+                    logical_start: 0,
+                    sector_count: 4,
+                    kind: DmTargetKind::Zero,
+                },
+                DmTableEntry {
+                    logical_start: 4,
+                    sector_count: 8,
+                    kind: DmTargetKind::Crypt {
+                        target: backing_legacy,
+                        start_sector: 2,
+                        cipher: legacy_cipher,
+                        key: DmCryptKey::Aes128Xts(key_v4),
+                        iv_offset: 10,
+                    },
+                },
+            ],
+        )
+        .expect("create legacy alias dm");
+        let legacy_specs = dm_legacy.active_table_specs(true);
+        assert!(legacy_specs[1].params.starts_with("nilix-aes128-xts "));
+        assert!(!legacy_specs[1].params.contains("chacha20"));
+        let mut legacy_dec = [0u8; 512];
+        assert_eq!(dm_legacy.read_sync(4, &mut legacy_dec), Ok(512));
+        assert_eq!(
+            legacy_dec, vec4_plain,
+            "deprecated nilix-chacha20-plain alias must remain readable with legacy tweak"
+        );
+
+        // 6) Mounted live split for `aes-xts-plain64`: target-relative tweak requires
+        //    second half `[4..8)` to use `iv_offset = 4` (and rejects `iv_offset = 0`).
+        let backing_split = MemBlockDev::new("b8-split", 16);
+        let dm_split = DmDevice::try_new(
+            "dm-b8-split",
+            512,
+            false,
+            alloc::vec![DmTableEntry {
+                logical_start: 0,
+                sector_count: 8,
+                kind: DmTargetKind::Crypt {
+                    target: backing_split.clone(),
+                    start_sector: 0,
+                    cipher: DmCryptCipher::AesXtsPlain64,
+                    key: DmCryptKey::Aes128Xts(key_v4),
+                    iv_offset: 0,
+                },
+            }],
+        )
+        .expect("create split dm");
+        let split_plain = alloc::vec![0x6Du8; 8 * 512];
+        assert_eq!(dm_split.write_sync(0, &split_plain), Ok(split_plain.len()));
+        dm_split.try_acquire_mount_holder().expect("mount");
+
+        // Unshifted iv_offset=0 on [4..8) changes target-relative tweak -> rejected.
+        dm_split
+            .stage_inactive_table(
+                512,
+                false,
+                alloc::vec![
+                    DmTableEntry {
+                        logical_start: 0,
+                        sector_count: 4,
+                        kind: DmTargetKind::Crypt {
+                            target: backing_split.clone(),
+                            start_sector: 0,
+                            cipher: DmCryptCipher::AesXtsPlain64,
+                            key: DmCryptKey::Aes128Xts(key_v4),
+                            iv_offset: 0,
+                        },
+                    },
+                    DmTableEntry {
+                        logical_start: 4,
+                        sector_count: 4,
+                        kind: DmTargetKind::Crypt {
+                            target: backing_split.clone(),
+                            start_sector: 4,
+                            cipher: DmCryptCipher::AesXtsPlain64,
+                            key: DmCryptKey::Aes128Xts(key_v4),
+                            iv_offset: 0,
+                        },
+                    },
+                ],
+            )
+            .expect("stage invalid split");
+        assert_eq!(dm_split.reload_inactive_table(), Err(BlockError::Busy));
+
+        // Target-relative iv_offset=4 on [4..8) preserves exact plaintext -> succeeds!
+        dm_split
+            .stage_inactive_table(
+                512,
+                false,
+                alloc::vec![
+                    DmTableEntry {
+                        logical_start: 0,
+                        sector_count: 4,
+                        kind: DmTargetKind::Crypt {
+                            target: backing_split.clone(),
+                            start_sector: 0,
+                            cipher: DmCryptCipher::AesXtsPlain64,
+                            key: DmCryptKey::Aes128Xts(key_v4),
+                            iv_offset: 0,
+                        },
+                    },
+                    DmTableEntry {
+                        logical_start: 4,
+                        sector_count: 4,
+                        kind: DmTargetKind::Crypt {
+                            target: backing_split,
+                            start_sector: 4,
+                            cipher: DmCryptCipher::AesXtsPlain64,
+                            key: DmCryptKey::Aes128Xts(key_v4),
+                            iv_offset: 4,
+                        },
+                    },
+                ],
+            )
+            .expect("stage valid split");
+        dm_split
+            .reload_inactive_table()
+            .expect("aes-xts-plain64 target-relative split succeeds");
+        let mut split_actual = alloc::vec![0u8; 8 * 512];
+        assert_eq!(
+            dm_split.read_sync(0, &mut split_actual),
+            Ok(split_actual.len())
+        );
+        assert_eq!(split_actual, split_plain);
+        dm_split.release_mount_holder();
     }
 }

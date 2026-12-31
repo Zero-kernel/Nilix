@@ -14,7 +14,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{
+    compiler_fence, AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use spin::Mutex;
 
 use iommu::PciDeviceId;
@@ -27,6 +29,11 @@ use super::{
     VringUsedElem, VIRTIO_DEVICE_BLK, VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE,
     VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK,
     VIRTIO_VERSION_MODERN, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+};
+use crate::pcie::{MsiAllocation, MsiMode, PciBdf, PreprobedMsixBar};
+use crate::request_wait::{
+    can_sleep_for_io, io_wake_epoch, signal_io_wake_from_irq, wait_io_since, wake_io_waiters,
+    IoWaitMode, RequestWait, IO_SLEEP_QUANTUM_NS, VIRTIO_BLK_WAIT_CHANNEL,
 };
 use crate::{Bio, BioOp, BioResult, BlockDevice, BlockError, BlockGeometry};
 
@@ -63,7 +70,24 @@ const SUPPORTED_FEATURES: u64 = VIRTIO_F_VERSION_1
 //
 // This counter tracks how many request resources are currently pinned due to
 // timeouts (should return to 0 after successful recovery).
-use core::sync::atomic::AtomicUsize;
+/// VirtIO available-ring interrupt-suppression flag (VirtIO 1.2 §2.7.6).
+const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1;
+
+/// Global IRQ counter incremented by the lock-free virtio-blk MSI-X handler.
+static VIRTIO_BLK_MSI_IRQ_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+fn virtio_blk_msi_irq_handler(_vector: u8) {
+    let _ = VIRTIO_BLK_MSI_IRQ_EVENTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        Some(v.wrapping_add(1))
+    });
+    signal_io_wake_from_irq(VIRTIO_BLK_WAIT_CHANNEL);
+}
+
+/// Return cumulative virtio-blk MSI-X interrupts observed across devices.
+pub fn virtio_blk_msi_irq_events() -> u64 {
+    VIRTIO_BLK_MSI_IRQ_EVENTS.load(Ordering::Acquire)
+}
+
 static TIMEOUT_LEAKED_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Get the number of requests that have leaked due to timeouts.
@@ -72,7 +96,6 @@ pub fn timeout_leaked_count() -> usize {
     TIMEOUT_LEAKED_REQUESTS.load(Ordering::Relaxed)
 }
 
-use crate::request_wait::RequestWait;
 pub use crate::request_wait::{register_monotonic_ns_clock, MonotonicNsClock};
 #[cfg(test)]
 use crate::request_wait::{
@@ -356,6 +379,23 @@ impl VirtQueue {
         self.free_list.lock().len()
     }
 
+    /// Update `avail.flags` (`VRING_AVAIL_F_NO_INTERRUPT`) to suppress device
+    /// interrupts while no task is sleeping and arm them before parking.
+    fn set_interrupts_enabled(&self, enabled: bool) {
+        if self.avail.is_null() || self.fatal.load(Ordering::Acquire) {
+            return;
+        }
+        let flags = if enabled {
+            0
+        } else {
+            VRING_AVAIL_F_NO_INTERRUPT
+        };
+        unsafe {
+            write_volatile(&mut (*self.avail).flags, flags);
+        }
+        mb();
+    }
+
     /// Push a descriptor chain to the available ring.
     unsafe fn push_avail(&self, head: u16) {
         // Runtime bounds check (defense-in-depth).
@@ -543,6 +583,325 @@ fn read_geometry(
     Err(BlockError::Io)
 }
 
+/// Per-slot request lifecycle states stored in lock-free `slot_states`.
+const SLOT_FREE: u8 = 0;
+const SLOT_IN_FLIGHT: u8 = 1;
+const SLOT_COMPLETED: u8 = 2;
+const SLOT_ABANDONED: u8 = 3;
+
+/// Persistent DMA buffer pool capacities (fixed-size inline arrays; zero heap).
+const DMA_POOL_HEADER_SLOTS: usize = 16;
+const DMA_POOL_DATA_4K_SLOTS: usize = 16;
+const DMA_POOL_DATA_64K_SLOTS: usize = 4;
+const DMA_POOL_LARGE_BYTES: usize = 64 * 1024;
+
+/// Abstract DMA buffer interface enabling the exact same persistent DMA pool
+/// and multi-in-flight request core to run over `mm::dma::DmaBuffer` in the
+/// kernel and fake DMA buffers in host unit tests.
+trait PoolDmaBuf: Sized {
+    fn iova(&self) -> u64;
+    fn virt_ptr(&self) -> *mut u8;
+    fn size(&self) -> usize;
+    fn is_iommu_mapped(&self) -> bool;
+    fn scrub_all(&self);
+}
+
+#[inline]
+unsafe fn scrub_volatile_zero(ptr: *mut u8, len: usize) {
+    let mut p = ptr;
+    let mut rem = len;
+    while rem > 0 && (p as usize) & 7 != 0 {
+        write_volatile(p, 0);
+        p = p.add(1);
+        rem -= 1;
+    }
+    let mut p64 = p as *mut u64;
+    let qwords = rem / 8;
+    for _ in 0..qwords {
+        write_volatile(p64, 0u64);
+        p64 = p64.add(1);
+    }
+    p = p64 as *mut u8;
+    rem &= 7;
+    for i in 0..rem {
+        write_volatile(p.add(i), 0);
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+impl PoolDmaBuf for DmaBuffer {
+    #[inline]
+    fn iova(&self) -> u64 {
+        DmaBuffer::iova(self)
+    }
+
+    #[inline]
+    fn virt_ptr(&self) -> *mut u8 {
+        DmaBuffer::virt_ptr(self)
+    }
+
+    #[inline]
+    fn size(&self) -> usize {
+        DmaBuffer::size(self)
+    }
+
+    #[inline]
+    fn is_iommu_mapped(&self) -> bool {
+        DmaBuffer::is_iommu_mapped(self)
+    }
+
+    #[inline]
+    fn scrub_all(&self) {
+        // SAFETY: `self` exclusively owns `self.size()` mapped bytes at `virt_ptr()`.
+        unsafe { scrub_volatile_zero(self.virt_ptr(), self.size()) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DmaPoolMode {
+    Legacy,
+    IommuActive,
+    Bypass,
+}
+
+#[inline]
+fn current_dma_pool_mode() -> DmaPoolMode {
+    if mm::dma::is_iommu_enabled() {
+        DmaPoolMode::IommuActive
+    } else if mm::dma::is_iommu_legacy() {
+        DmaPoolMode::Legacy
+    } else {
+        DmaPoolMode::Bypass
+    }
+}
+
+/// Bounded persistent DMA bounce-buffer pool active in BOTH Legacy and
+/// IOMMU-enabled modes. Every buffer returned to the pool is scrubbed to zero
+/// before insertion, and freshly allocated buffers are already zeroed by
+/// `mm::dma::alloc_dma_buffer`, so callers never need redundant pre-read zeroing.
+struct DmaBufferPool<B> {
+    mode_iommu: bool,
+    quarantined: bool,
+    headers: [Option<B>; DMA_POOL_HEADER_SLOTS],
+    data_4k: [Option<B>; DMA_POOL_DATA_4K_SLOTS],
+    data_64k: [Option<B>; DMA_POOL_DATA_64K_SLOTS],
+}
+
+impl<B: PoolDmaBuf> DmaBufferPool<B> {
+    const fn new() -> Self {
+        Self {
+            mode_iommu: false,
+            quarantined: false,
+            headers: [const { None }; DMA_POOL_HEADER_SLOTS],
+            data_4k: [const { None }; DMA_POOL_DATA_4K_SLOTS],
+            data_64k: [const { None }; DMA_POOL_DATA_64K_SLOTS],
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.quarantined {
+            self.quarantine();
+            return;
+        }
+        for slot in &mut self.headers {
+            *slot = None;
+        }
+        for slot in &mut self.data_4k {
+            *slot = None;
+        }
+        for slot in &mut self.data_64k {
+            *slot = None;
+        }
+    }
+
+    fn quarantine(&mut self) {
+        self.quarantined = true;
+        for slot in &mut self.headers {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+        for slot in &mut self.data_4k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+        for slot in &mut self.data_64k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+    }
+
+    fn try_pop(&mut self, mode: DmaPoolMode, size: usize, is_header: bool) -> Option<B> {
+        if self.quarantined {
+            return None;
+        }
+        let want_iommu = match mode {
+            DmaPoolMode::Legacy => false,
+            DmaPoolMode::IommuActive => true,
+            DmaPoolMode::Bypass => {
+                self.clear();
+                return None;
+            }
+        };
+        if self.mode_iommu != want_iommu {
+            self.clear();
+            self.mode_iommu = want_iommu;
+        }
+        let tier: &mut [Option<B>] = if is_header && size <= 4096 {
+            &mut self.headers
+        } else if !is_header && size <= 4096 {
+            &mut self.data_4k
+        } else if !is_header && size <= DMA_POOL_LARGE_BYTES {
+            &mut self.data_64k
+        } else {
+            return None;
+        };
+        for slot in tier.iter_mut() {
+            if let Some(buf) = slot.take() {
+                if buf.is_iommu_mapped() == want_iommu && buf.size() >= size {
+                    return Some(buf);
+                }
+                drop(buf);
+            }
+        }
+        None
+    }
+
+    fn can_accept(
+        &self,
+        mode: DmaPoolMode,
+        buf_size: usize,
+        buf_iommu: bool,
+        is_header: bool,
+    ) -> bool {
+        if self.quarantined {
+            return false;
+        }
+        let want_iommu = match mode {
+            DmaPoolMode::Legacy => false,
+            DmaPoolMode::IommuActive => true,
+            DmaPoolMode::Bypass => return false,
+        };
+        if buf_iommu != want_iommu {
+            return false;
+        }
+        if is_header && buf_size == 4096 {
+            self.headers.iter().any(Option::is_none)
+        } else if !is_header && buf_size == 4096 {
+            self.data_4k.iter().any(Option::is_none)
+        } else if !is_header && buf_size == DMA_POOL_LARGE_BYTES {
+            self.data_64k.iter().any(Option::is_none)
+        } else {
+            false
+        }
+    }
+
+    fn push_scrubbed(&mut self, mode: DmaPoolMode, buf: B, is_header: bool) {
+        if self.quarantined {
+            core::mem::forget(buf);
+            return;
+        }
+        let want_iommu = match mode {
+            DmaPoolMode::Legacy => false,
+            DmaPoolMode::IommuActive => true,
+            DmaPoolMode::Bypass => {
+                drop(buf);
+                return;
+            }
+        };
+        if buf.is_iommu_mapped() != want_iommu {
+            drop(buf);
+            return;
+        }
+        if self.mode_iommu != want_iommu {
+            self.clear();
+            self.mode_iommu = want_iommu;
+        }
+        let tier: Option<&mut [Option<B>]> = if is_header && buf.size() == 4096 {
+            Some(&mut self.headers)
+        } else if !is_header && buf.size() == 4096 {
+            Some(&mut self.data_4k)
+        } else if !is_header && buf.size() == DMA_POOL_LARGE_BYTES {
+            Some(&mut self.data_64k)
+        } else {
+            None
+        };
+        if let Some(slots) = tier {
+            for slot in slots.iter_mut() {
+                if slot.is_none() {
+                    *slot = Some(buf);
+                    return;
+                }
+            }
+        }
+        drop(buf);
+    }
+}
+
+/// Multi-in-flight virtio-blk request core supporting concurrent submissions,
+/// out-of-order completions, persistent IOMMU/Legacy DMA pooling, and optional
+/// interrupt-driven sleeping waits.
+struct VirtioBlkCore<B: PoolDmaBuf> {
+    queue: VirtQueue,
+    /// Short-held synchronization lock for descriptor/ring submission, brief
+    /// used-ring reaping, and device reset. NEVER held while waiting for the
+    /// device to complete a request.
+    lock: Mutex<()>,
+    /// Set when the device has failed or is being reset to reject new I/O quickly.
+    device_failed: AtomicBool,
+    /// Set permanently on an unacknowledged reset so no DMA page from this
+    /// device can ever be returned to the physical page allocator.
+    dma_quarantined: AtomicBool,
+    /// Monotonic request generation counter preventing slot ABA confusion.
+    next_req_gen: AtomicU64,
+    /// Number of callers currently parked in sleepable waits on `wait_channel`.
+    sleeping_waiters: AtomicUsize,
+    /// Per-slot lock-free state array (`SLOT_*`) for fast completion polling.
+    slot_states: [AtomicU8; MAX_PENDING],
+    /// Request slots (header, metadata while in-flight, completion once reaped).
+    req_buffers: Mutex<Vec<RequestSlot<RequestMeta<B>, RequestCompletion<B>>>>,
+    /// Persistent DMA bounce buffer pool (active in both Legacy and IOMMU modes).
+    dma_pool: Mutex<DmaBufferPool<B>>,
+    /// Wait channel ID for `BlockIoWaitHooks`.
+    wait_channel: u64,
+    /// True when MSI-X queue vector 0 is armed and drives `VIRTIO_BLK_WAIT_CHANNEL`.
+    has_msix: AtomicBool,
+}
+
+/// RAII guard tracking a sleeping waiter and dynamically enabling virtqueue
+/// interrupts while at least one sleeper is parked.
+struct SleepWaiterGuard<'a, B: PoolDmaBuf> {
+    core: &'a VirtioBlkCore<B>,
+}
+
+impl<'a, B: PoolDmaBuf> SleepWaiterGuard<'a, B> {
+    fn enter(core: &'a VirtioBlkCore<B>) -> Self {
+        let prev = core
+            .sleeping_waiters
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
+            .unwrap_or(0);
+        if prev == 0 && core.has_msix.load(Ordering::Acquire) {
+            core.queue.set_interrupts_enabled(true);
+        }
+        Self { core }
+    }
+}
+
+impl<B: PoolDmaBuf> Drop for SleepWaiterGuard<'_, B> {
+    fn drop(&mut self) {
+        let prev = self
+            .core
+            .sleeping_waiters
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .unwrap_or(1);
+        if prev == 1 && self.core.has_msix.load(Ordering::Acquire) {
+            self.core.queue.set_interrupts_enabled(false);
+        }
+    }
+}
+
 /// VirtIO block device.
 pub struct VirtioBlkDevice {
     /// Device name.
@@ -555,13 +914,14 @@ pub struct VirtioBlkDevice {
     /// Whether this PCI device was attached to the IOMMU during discovery so
     /// unacknowledged reset / stuck-BME containment can retire its context entry.
     iommu_attached: bool,
+    /// Optional PCI MSI-X allocation (declared BEFORE `virtqueue_dma` and `core`
+    /// so normal `Drop` disables interrupts before freeing DMA buffers).
+    msi: Mutex<Option<MsiAllocation>>,
     /// Owned DMA buffer for virtqueue memory.
     /// Keeps the IOMMU mapping alive for the device's lifetime without mem::forget,
     /// and can be permanently quarantined on unacknowledged runtime reset so a
     /// final `Arc<VirtioBlkDevice>` drop never returns live ring pages to the buddy.
     virtqueue_dma: Mutex<Option<DmaBuffer>>,
-    /// Virtqueue for requests.
-    queue: VirtQueue,
     /// Checked byte capacity and logical-sector units.
     geometry: BlockGeometry,
     /// Physical block size in bytes, validated alongside the logical geometry.
@@ -570,81 +930,48 @@ pub struct VirtioBlkDevice {
     read_only: bool,
     /// Negotiated features.
     features: u64,
-    /// Lock for synchronous operations.
-    lock: Mutex<()>,
-    /// Set when the device has failed or is being reset to reject new I/O quickly.
-    device_failed: AtomicBool,
-    /// Request buffers (header + status).
-    req_buffers: Mutex<Vec<RequestBuffer>>,
-    /// Legacy-only (no IOMMU active) single-slot reusable DMA bounce buffers
-    /// avoiding per-I/O buddy alloc/scrub/free when `mm::dma::is_iommu_legacy()`.
-    /// Cleared and bypassed immediately whenever IOMMU is probing/active/failed.
-    legacy_dma_pool: Mutex<LegacyDmaPool>,
+    /// Multi-in-flight queue, slot table, and persistent DMA buffer pool.
+    core: VirtioBlkCore<DmaBuffer>,
     /// Aggregate charge for every ordinary-heap allocation owned
     /// by this device. Kept last so owned buffers are destroyed first.
     _heap_charge: HeapCharge,
 }
 
-struct LegacyDmaPool {
-    headers: [Option<DmaBuffer>; 2],
-    data_4k: Option<DmaBuffer>,
-    /// Reusable 64 KiB (16 x 4 KiB) bounce buffer for coalesced multi-block
-    /// journal/checkpoint writes (e.g., 9-10 block `FileCreate`/`unlink` JBD2
-    /// precommits) in Legacy mode (`mm::dma::is_iommu_legacy()`).
-    data_64k: Option<DmaBuffer>,
-}
-
-impl LegacyDmaPool {
-    const fn new() -> Self {
-        Self {
-            headers: [None, None],
-            data_4k: None,
-            data_64k: None,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.headers[0] = None;
-        self.headers[1] = None;
-        self.data_4k = None;
-        self.data_64k = None;
-    }
-}
-
 /// Buffer for a single request.
-struct RequestSlot<M = RequestMeta> {
+struct RequestSlot<M = RequestMeta<DmaBuffer>, C = RequestCompletion<DmaBuffer>> {
     /// Request header.
     header: VirtioBlkReqHeader,
     /// Status byte.
     status: u8,
     /// In use flag.
     in_use: bool,
+    /// Monotonic generation tag assigned on submit.
+    generation: u64,
     /// In-flight tracking metadata for safe completion handling.
     pending: Option<M>,
+    /// Reaped completion awaiting harvest by the submitting thread.
+    completion: Option<C>,
 }
 
-type RequestBuffer = RequestSlot<RequestMeta>;
+type RequestBuffer = RequestSlot<RequestMeta<DmaBuffer>, RequestCompletion<DmaBuffer>>;
 
 /// Metadata tracked per in-flight request to safely pair completions.
 ///
 /// This structure stores all information needed to correctly free resources
 /// when a completion arrives, preventing UAF on stale completions.
-///
-/// Enhancement: Uses DmaBuffer for automatic IOMMU mapping management.
-/// When DmaBuffer is dropped, the IOMMU mapping is automatically removed.
-struct RequestMeta {
+struct RequestMeta<B = DmaBuffer> {
     /// Head descriptor index (matches used.id from the device).
     head: u16,
     /// Descriptor indices used by this request.
     desc_chain: [u16; 3],
     /// Number of valid descriptors in desc_chain.
     desc_count: usize,
-    /// DMA buffer for header + status (replaces raw phys/virt addresses).
-    header_status_dma: DmaBuffer,
+    /// DMA buffer for header + status.
+    header_status_dma: B,
     /// Size of the request header in bytes.
     header_size: usize,
     /// Request kind (I/O or flush) with data buffer tracking.
-    kind: RequestKind<DmaBuffer>,
+    kind: RequestKind<B>,
     /// Marked when timed out so late completions are treated as stale.
     abandoned: bool,
 }
@@ -691,6 +1018,1269 @@ fn validate_reset_geometry(
     })
 }
 
+impl<B: PoolDmaBuf> VirtioBlkCore<B> {
+    fn new(
+        queue: VirtQueue,
+        req_buffers: Vec<RequestSlot<RequestMeta<B>, RequestCompletion<B>>>,
+        wait_channel: u64,
+    ) -> Self {
+        Self {
+            queue,
+            lock: Mutex::new(()),
+            device_failed: AtomicBool::new(false),
+            dma_quarantined: AtomicBool::new(false),
+            next_req_gen: AtomicU64::new(1),
+            sleeping_waiters: AtomicUsize::new(0),
+            slot_states: [const { AtomicU8::new(SLOT_FREE) }; MAX_PENDING],
+            req_buffers: Mutex::new(req_buffers),
+            dma_pool: Mutex::new(DmaBufferPool::new()),
+            wait_channel,
+            has_msix: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn alloc_req_gen(&self) -> u64 {
+        self.next_req_gen
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |g| {
+                Some(g.wrapping_add(1).max(1))
+            })
+            .unwrap_or(1)
+    }
+
+    /// Acquire a zeroed DMA bounce buffer from the persistent pool (both Legacy
+    /// and IOMMU-active modes) or allocate a fresh zeroed buffer on miss.
+    fn acquire_dma_buffer<E>(
+        &self,
+        mode: DmaPoolMode,
+        size: usize,
+        is_header: bool,
+        alloc_fn: impl FnOnce(usize) -> Result<B, E>,
+    ) -> Result<B, E> {
+        if let Some(buf) = self.dma_pool.lock().try_pop(mode, size, is_header) {
+            return Ok(buf);
+        }
+        let alloc_size = if !is_header
+            && mode != DmaPoolMode::Bypass
+            && size > 4096
+            && size <= DMA_POOL_LARGE_BYTES
+        {
+            DMA_POOL_LARGE_BYTES
+        } else {
+            size
+        };
+        alloc_fn(alloc_size)
+    }
+
+    /// Scrub and return a cleanly retired DMA buffer to the persistent pool
+    /// (both Legacy and IOMMU-active modes), or quarantine/drop it if unsafe.
+    fn recycle_dma_buffer(&self, mode: DmaPoolMode, buf: B, is_header: bool) {
+        if self.dma_quarantined.load(Ordering::Acquire) {
+            core::mem::forget(buf);
+            return;
+        }
+        if self.device_failed.load(Ordering::Acquire) || mode == DmaPoolMode::Bypass {
+            drop(buf);
+            return;
+        }
+        let can_pool =
+            self.dma_pool
+                .lock()
+                .can_accept(mode, buf.size(), buf.is_iommu_mapped(), is_header);
+        if can_pool {
+            // Scrub OUTSIDE both `self.lock` and `self.dma_pool` so every buffer
+            // sitting in the pool is guaranteed 100% zeroed for the next request
+            // without holding any spinlock across a 4 KiB / 64 KiB memset.
+            buf.scrub_all();
+            if self.dma_quarantined.load(Ordering::Acquire) {
+                core::mem::forget(buf);
+                return;
+            }
+            self.dma_pool.lock().push_scrubbed(mode, buf, is_header);
+        } else {
+            drop(buf);
+        }
+    }
+
+    /// Reap up to 4 completed used-ring entries while holding `self.lock`,
+    /// populating each slot's `completion` (out-of-order safe!) and returning
+    /// cleanly retired DMA buffers to be scrubbed/recycled OUTSIDE `self.lock`.
+    fn drain_used_batch_locked(
+        &self,
+        _lock_proof: &spin::MutexGuard<'_, ()>,
+    ) -> (usize, usize, [Option<(B, bool)>; 8]) {
+        const MAX_BATCH: usize = 4;
+        let mut reaped = 0usize;
+        let mut completed_live = 0usize;
+        let mut to_recycle: [Option<(B, bool)>; 8] = [const { None }; 8];
+        let mut recycle_len = 0usize;
+
+        while reaped < MAX_BATCH {
+            let Some(used) = self.queue.pop_used() else {
+                break;
+            };
+            reaped += 1;
+
+            let (slot_idx, meta) = {
+                let mut buffers = self.req_buffers.lock();
+                let found = buffers.iter_mut().enumerate().find(|(_, b)| {
+                    b.in_use
+                        && b.pending
+                            .as_ref()
+                            .map(|meta| meta.head as u32 == used.id)
+                            .unwrap_or(false)
+                });
+                let Some((idx, buffer)) = found else {
+                    drop(buffers);
+                    self.queue.reject_unknown_completion(used.id);
+                    break;
+                };
+                let Some(meta) = buffer.pending.take() else {
+                    klog!(
+                        Error,
+                        "[virtio-blk] completion for descriptor head={} without metadata",
+                        used.id
+                    );
+                    continue;
+                };
+                (idx, meta)
+            };
+
+            let RequestMeta {
+                head,
+                desc_chain,
+                desc_count,
+                header_status_dma,
+                header_size,
+                kind,
+                abandoned,
+            } = meta;
+
+            // Ensure device DMA writes are visible before volatile status load.
+            rmb();
+            let raw_status =
+                unsafe { read_volatile(header_status_dma.virt_ptr().add(header_size)) };
+            let (status, protocol_violation) =
+                completion::validate_used_len(&kind, raw_status, used.len);
+            if protocol_violation {
+                klog!(
+                    Error,
+                    "[virtio-blk] SECURITY: used.len={} exceeded writable span for head={}; quarantining queue",
+                    used.len,
+                    head
+                );
+                self.queue.reject_unknown_completion(used.id);
+            }
+
+            let comp = finish_request_with_recycle(kind, status, abandoned, |data_dma| {
+                if recycle_len < to_recycle.len() {
+                    to_recycle[recycle_len] = Some((data_dma, false));
+                    recycle_len += 1;
+                } else {
+                    drop(data_dma);
+                }
+            });
+
+            // Free descriptors immediately so concurrent submitters can reuse them.
+            for idx in desc_chain.iter().take(desc_count) {
+                self.queue.free_desc(*idx);
+            }
+
+            if !abandoned && status == 0 && !protocol_violation && recycle_len < to_recycle.len() {
+                to_recycle[recycle_len] = Some((header_status_dma, true));
+                recycle_len += 1;
+            } else {
+                drop(header_status_dma);
+            }
+
+            if abandoned {
+                let _ = TIMEOUT_LEAKED_REQUESTS.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |v| v.checked_sub(1),
+                );
+                klog!(
+                    Warn,
+                    "[virtio-blk] late completion for abandoned request head={} status={}",
+                    head,
+                    status
+                );
+                let mut buffers = self.req_buffers.lock();
+                buffers[slot_idx].in_use = false;
+                buffers[slot_idx].completion = None;
+                self.slot_states[slot_idx].store(SLOT_FREE, Ordering::Release);
+            } else {
+                let mut buffers = self.req_buffers.lock();
+                buffers[slot_idx].completion = comp;
+                self.slot_states[slot_idx].store(SLOT_COMPLETED, Ordering::Release);
+                completed_live += 1;
+            }
+        }
+
+        (reaped, completed_live, to_recycle)
+    }
+
+    fn finish_recycled_batch(&self, mode: DmaPoolMode, mut batch: [Option<(B, bool)>; 8]) {
+        for item in &mut batch {
+            if let Some((buf, is_header)) = item.take() {
+                self.recycle_dma_buffer(mode, buf, is_header);
+            }
+        }
+    }
+
+    /// Drain all currently available used-ring entries without holding `self.lock`
+    /// across DMA buffer scrubbing or waitqueue wakeups.
+    fn drain_used(&self, mode: DmaPoolMode, blocking: bool) -> usize {
+        let mut total_live = 0usize;
+        loop {
+            let (reaped, live, recycled) = if blocking {
+                let guard = self.lock.lock();
+                self.drain_used_batch_locked(&guard)
+            } else if let Some(guard) = self.lock.try_lock() {
+                self.drain_used_batch_locked(&guard)
+            } else {
+                break;
+            };
+            self.finish_recycled_batch(mode, recycled);
+            total_live += live;
+            if reaped < 4 {
+                break;
+            }
+        }
+        if total_live > 0 || self.queue.is_fatal() {
+            wake_io_waiters(self.wait_channel);
+        }
+        total_live
+    }
+
+    /// Harvest a completed slot's owned completion and return the slot to `Free`
+    /// (unless permanently quarantined).
+    fn harvest_completed_slot(
+        &self,
+        buf_idx: usize,
+        expected_gen: u64,
+    ) -> Option<RequestCompletion<B>> {
+        let mut buffers = self.req_buffers.lock();
+        let slot = buffers.get_mut(buf_idx)?;
+        if slot.generation != expected_gen {
+            return None;
+        }
+        let comp = slot.completion.take();
+        if comp.is_some() {
+            if !self.dma_quarantined.load(Ordering::Acquire) {
+                slot.in_use = false;
+                self.slot_states[buf_idx].store(SLOT_FREE, Ordering::Release);
+            } else {
+                // Keep slot unavailable on permanently quarantined device.
+                self.slot_states[buf_idx].store(SLOT_ABANDONED, Ordering::Release);
+            }
+        }
+        comp
+    }
+
+    /// Wait for `buf_idx` to complete WITHOUT holding `self.lock` so concurrent
+    /// requests can submit and complete out of order on the same virtqueue.
+    fn wait_for_slot(
+        &self,
+        buf_idx: usize,
+        req_gen: u64,
+        wait_mode: IoWaitMode,
+        pool_mode: DmaPoolMode,
+        wait: &mut RequestWait,
+    ) -> Option<RequestCompletion<B>> {
+        loop {
+            if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
+                return self.harvest_completed_slot(buf_idx, req_gen);
+            }
+            if !wait_should_continue(
+                true,
+                self.queue.is_fatal() || self.device_failed.load(Ordering::Acquire),
+                wait.expired(),
+            ) {
+                return None;
+            }
+
+            let _ = self.drain_used(pool_mode, false);
+
+            if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
+                return self.harvest_completed_slot(buf_idx, req_gen);
+            }
+            if self.queue.is_fatal() || self.device_failed.load(Ordering::Acquire) {
+                return None;
+            }
+
+            if !wait.spend() {
+                return None;
+            }
+
+            if wait_mode == IoWaitMode::SleepIfPreemptible && can_sleep_for_io() {
+                let _sleep_guard = SleepWaiterGuard::enter(self);
+                let epoch = io_wake_epoch(self.wait_channel);
+                let _ = self.drain_used(pool_mode, true);
+                if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
+                    return self.harvest_completed_slot(buf_idx, req_gen);
+                }
+                if self.queue.is_fatal() || self.device_failed.load(Ordering::Acquire) {
+                    return None;
+                }
+                let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Reclaim all in-flight and abandoned slots after hardware reset is
+    /// acknowledged (DMA proven stopped). Any OTHER waiting thread's in-flight
+    /// slot is completed with `Err(BlockError::Io)` so it wakes cleanly without
+    /// triggering a redundant device reset; already-`Completed` slots retain
+    /// their valid payloads for their waiting owners to harvest.
+    fn reclaim_on_acked_reset_locked(&self, _lock_proof: &spin::MutexGuard<'_, ()>) -> usize {
+        self.dma_pool.lock().clear();
+        let mut recovered_leaked = 0usize;
+        {
+            let mut buffers = self.req_buffers.lock();
+            for (idx, buffer) in buffers.iter_mut().enumerate() {
+                if !buffer.in_use {
+                    continue;
+                }
+                // Preserve already-reaped completions whose descriptors were
+                // already freed so their waiting threads can still harvest them.
+                if self.slot_states[idx].load(Ordering::Acquire) == SLOT_COMPLETED {
+                    continue;
+                }
+                let Some(meta) = buffer.pending.take() else {
+                    buffer.in_use = false;
+                    self.slot_states[idx].store(SLOT_FREE, Ordering::Release);
+                    continue;
+                };
+
+                let RequestMeta {
+                    desc_chain,
+                    desc_count,
+                    header_status_dma,
+                    kind,
+                    abandoned,
+                    ..
+                } = meta;
+
+                if abandoned {
+                    recovered_leaked += 1;
+                }
+
+                // Scrub DMA buffers before dropping (prevent data leakage).
+                header_status_dma.scrub_all();
+                let is_flush = matches!(kind, RequestKind::Flush);
+                match kind {
+                    RequestKind::Read { data_dma, .. } | RequestKind::Write { data_dma, .. } => {
+                        data_dma.scrub_all();
+                        drop(data_dma);
+                    }
+                    RequestKind::Flush => {}
+                }
+                drop(header_status_dma);
+
+                for d in desc_chain.iter().take(desc_count) {
+                    self.queue.free_desc(*d);
+                }
+
+                if abandoned {
+                    buffer.in_use = false;
+                    buffer.completion = None;
+                    self.slot_states[idx].store(SLOT_FREE, Ordering::Release);
+                } else {
+                    // Another concurrent waiter owns this slot: fail it cleanly
+                    // so it wakes and returns `BlockError::Io` without resetting again.
+                    buffer.completion = Some(if is_flush {
+                        RequestCompletion::Flush(Err(BlockError::Io))
+                    } else {
+                        RequestCompletion::Io(Err(BlockError::Io))
+                    });
+                    self.slot_states[idx].store(SLOT_COMPLETED, Ordering::Release);
+                }
+            }
+        }
+        recovered_leaked
+    }
+
+    /// Quarantine the DMA pool and every in-flight/abandoned request permanently
+    /// when a device refuses to acknowledge reset. Waiting concurrent threads
+    /// are woken with `Err(BlockError::Offline)` without touching quarantined DMA.
+    fn quarantine_on_unacked_reset_locked(&self, _lock_proof: &spin::MutexGuard<'_, ()>) {
+        self.device_failed.store(true, Ordering::Release);
+        self.dma_quarantined.store(true, Ordering::Release);
+        self.dma_pool.lock().quarantine();
+        let mut buffers = self.req_buffers.lock();
+        for (idx, buffer) in buffers.iter_mut().enumerate() {
+            if !buffer.in_use {
+                continue;
+            }
+            if let Some(meta) = buffer.pending.take() {
+                let is_flush = matches!(meta.kind, RequestKind::Flush);
+                let abandoned = meta.abandoned;
+                core::mem::forget(meta);
+                if !abandoned {
+                    buffer.completion = Some(if is_flush {
+                        RequestCompletion::Flush(Err(BlockError::Offline))
+                    } else {
+                        RequestCompletion::Io(Err(BlockError::Offline))
+                    });
+                    self.slot_states[idx].store(SLOT_COMPLETED, Ordering::Release);
+                }
+            } else if let Some(comp) = buffer.completion.take() {
+                let is_flush = matches!(comp, RequestCompletion::Flush(_));
+                core::mem::forget(comp);
+                buffer.completion = Some(if is_flush {
+                    RequestCompletion::Flush(Err(BlockError::Offline))
+                } else {
+                    RequestCompletion::Io(Err(BlockError::Offline))
+                });
+                self.slot_states[idx].store(SLOT_COMPLETED, Ordering::Release);
+            }
+        }
+    }
+
+    /// Submit one synchronous I/O request, releasing `self.lock` across the
+    /// hardware wait so multiple requests execute concurrently on the virtqueue.
+    #[allow(clippy::too_many_arguments)]
+    fn do_request_with<E, FMode, FAlloc, FNotify, FReset>(
+        &self,
+        sector: u64,
+        header_sector: u64,
+        mut data: SyncRequestData<'_>,
+        wait_mode: IoWaitMode,
+        pool_mode_fn: FMode,
+        mut alloc_fn: FAlloc,
+        notify_fn: FNotify,
+        reset_fn: FReset,
+    ) -> Result<usize, BlockError>
+    where
+        FMode: Fn() -> DmaPoolMode,
+        FAlloc: FnMut(usize) -> Result<B, E>,
+        FNotify: FnOnce(),
+        FReset: Fn(&spin::MutexGuard<'_, ()>) -> Result<(), BlockError>,
+    {
+        if self.device_failed.load(Ordering::Acquire) {
+            return Err(BlockError::Offline);
+        }
+        let is_write = data.is_write();
+        let buf_len = data.len();
+        let pool_mode = pool_mode_fn();
+
+        // Allocate DMA bounce buffers and stage write data OUTSIDE `self.lock`.
+        // Both fresh allocations (`alloc_dma_buffer`) and recycled pool buffers
+        // are already 100% zeroed, so reads require ZERO pre-DMA memset and
+        // writes require ZERO tail zeroing!
+        let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
+        let header_status_dma_size = (header_size + 1).max(32);
+        let header_status_dma = self
+            .acquire_dma_buffer(pool_mode, header_status_dma_size, true, &mut alloc_fn)
+            .map_err(|_| {
+                log_request_failure(
+                    request_op_name(is_write),
+                    sector,
+                    buf_len,
+                    BlockError::NoMem,
+                )
+            })?;
+        let data_dma = match self.acquire_dma_buffer(pool_mode, buf_len, false, &mut alloc_fn) {
+            Ok(dma) => dma,
+            Err(_) => {
+                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
+                return Err(log_request_failure(
+                    request_op_name(is_write),
+                    sector,
+                    buf_len,
+                    BlockError::NoMem,
+                ));
+            }
+        };
+
+        let header = VirtioBlkReqHeader {
+            req_type: if is_write {
+                blk_types::VIRTIO_BLK_T_OUT
+            } else {
+                blk_types::VIRTIO_BLK_T_IN
+            },
+            reserved: 0,
+            sector: header_sector,
+        };
+        unsafe {
+            core::ptr::write(
+                header_status_dma.virt_ptr() as *mut VirtioBlkReqHeader,
+                header,
+            );
+            core::ptr::write(header_status_dma.virt_ptr().add(header_size), 0xFFu8);
+            if let SyncRequestData::Write(buf) = &data {
+                core::ptr::copy_nonoverlapping(buf.as_ptr(), data_dma.virt_ptr(), buf_len);
+            }
+        }
+        let header_phys = header_status_dma.iova();
+        let status_phys = header_status_dma.iova() + header_size as u64;
+        let data_phys = data_dma.iova();
+
+        let request_kind = match &data {
+            SyncRequestData::Read(_) => RequestKind::Read {
+                data_dma,
+                data_len: buf_len,
+            },
+            SyncRequestData::Write(_) => RequestKind::Write {
+                data_dma,
+                data_len: buf_len,
+            },
+        };
+
+        // Short critical section: claim slot + descriptors, wire chain, push avail, ring doorbell.
+        let (buf_idx, req_gen, desc0) = {
+            let lock = self.lock.lock();
+            if self.device_failed.load(Ordering::Acquire) {
+                drop(lock);
+                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
+                return Err(BlockError::Offline);
+            }
+            if self.queue.is_fatal() {
+                if let Err(e) = reset_fn(&lock) {
+                    drop(lock);
+                    wake_io_waiters(self.wait_channel);
+                    self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
+                    return Err(e);
+                }
+                wake_io_waiters(self.wait_channel);
+            }
+
+            // Reap any completed entries first if slots or descriptors are tight.
+            let mut buffers = self.req_buffers.lock();
+            let free_slot = buffers.iter().position(|b| !b.in_use);
+            let Some(slot_idx) = free_slot else {
+                drop(buffers);
+                drop(lock);
+                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
+                return Err(BlockError::Busy);
+            };
+            if self.queue.available_descs() < 3 {
+                drop(buffers);
+                drop(lock);
+                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
+                return Err(BlockError::Busy);
+            }
+            let Some(desc0) = self.queue.alloc_desc() else {
+                drop(buffers);
+                drop(lock);
+                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
+                return Err(BlockError::Busy);
+            };
+            let Some(desc1) = self.queue.alloc_desc() else {
+                self.queue.free_desc(desc0);
+                drop(buffers);
+                drop(lock);
+                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
+                return Err(BlockError::Busy);
+            };
+            let Some(desc2) = self.queue.alloc_desc() else {
+                self.queue.free_desc(desc0);
+                self.queue.free_desc(desc1);
+                drop(buffers);
+                drop(lock);
+                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
+                return Err(BlockError::Busy);
+            };
+
+            unsafe {
+                let d0 = self.queue.desc(desc0);
+                d0.addr = header_phys;
+                d0.len = header_size as u32;
+                d0.flags = VRING_DESC_F_NEXT;
+                d0.next = desc1;
+
+                let d1 = self.queue.desc(desc1);
+                d1.addr = data_phys;
+                d1.len = buf_len as u32;
+                d1.flags = VRING_DESC_F_NEXT | if is_write { 0 } else { VRING_DESC_F_WRITE };
+                d1.next = desc2;
+
+                let d2 = self.queue.desc(desc2);
+                d2.addr = status_phys;
+                d2.len = 1;
+                d2.flags = VRING_DESC_F_WRITE;
+                d2.next = 0;
+            }
+
+            let req_gen = self.alloc_req_gen();
+            let slot = &mut buffers[slot_idx];
+            slot.in_use = true;
+            slot.header = header;
+            slot.status = 0xFF;
+            slot.generation = req_gen;
+            slot.completion = None;
+            slot.pending = Some(RequestMeta {
+                head: desc0,
+                desc_chain: [desc0, desc1, desc2],
+                desc_count: 3,
+                header_status_dma,
+                header_size,
+                kind: request_kind,
+                abandoned: false,
+            });
+            self.slot_states[slot_idx].store(SLOT_IN_FLIGHT, Ordering::Release);
+            drop(buffers);
+
+            unsafe {
+                self.queue.push_avail(desc0);
+            }
+            mb();
+            notify_fn();
+            (slot_idx, req_gen, desc0)
+        };
+        // `self.lock` is RELEASED here! Wait concurrently for our slot.
+
+        let mut wait = RequestWait::start();
+        let mut comp = self.wait_for_slot(buf_idx, req_gen, wait_mode, pool_mode_fn(), &mut wait);
+
+        if comp.is_none() {
+            // Reacquire `self.lock` for one final drain + timeout/reset check so
+            // a completion that raced with timeout or another thread's reset
+            // never triggers a redundant reset.
+            let (final_comp, reset_err, recycled) = {
+                let lock = self.lock.lock();
+                let (_, _, recycled) = self.drain_used_batch_locked(&lock);
+                if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
+                    (
+                        self.harvest_completed_slot(buf_idx, req_gen),
+                        None,
+                        recycled,
+                    )
+                } else {
+                    let mut should_reset = false;
+                    {
+                        let mut buffers = self.req_buffers.lock();
+                        if buffers[buf_idx].generation == req_gen {
+                            if let Some(meta) = buffers[buf_idx].pending.as_mut() {
+                                if !meta.abandoned {
+                                    meta.abandoned = true;
+                                    self.slot_states[buf_idx]
+                                        .store(SLOT_ABANDONED, Ordering::Release);
+                                    should_reset = true;
+                                }
+                            }
+                        }
+                    }
+                    let err = if should_reset {
+                        let leaked = TIMEOUT_LEAKED_REQUESTS
+                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                                Some(v.saturating_add(1))
+                            })
+                            .unwrap_or(0)
+                            + 1;
+                        let spins_spent = wait.spins_spent();
+                        if self.queue.is_fatal() {
+                            klog!(
+                                Error,
+                                "[virtio-blk] request aborted by used-ring quarantine head={} sector={} bytes={} spins={}, \
+                                 buffers pinned (reset required, total leaked={})",
+                                desc0,
+                                sector,
+                                buf_len,
+                                spins_spent,
+                                leaked
+                            );
+                        } else {
+                            klog!(
+                                Error,
+                                "[virtio-blk] request wait budget expired head={} sector={} bytes={} spins={}, \
+                                 buffers pinned (reset required, total leaked={})",
+                                desc0,
+                                sector,
+                                buf_len,
+                                spins_spent,
+                                leaked
+                            );
+                        }
+                        if let Err(BlockError::Offline) = reset_fn(&lock) {
+                            BlockError::Offline
+                        } else {
+                            BlockError::Io
+                        }
+                    } else if self.device_failed.load(Ordering::Acquire) {
+                        BlockError::Offline
+                    } else {
+                        BlockError::Io
+                    };
+                    (None, Some(err), recycled)
+                }
+            };
+            self.finish_recycled_batch(pool_mode_fn(), recycled);
+            wake_io_waiters(self.wait_channel);
+            if let Some(err) = reset_err {
+                return Err(err);
+            }
+            comp = final_comp;
+        }
+
+        match comp {
+            Some(RequestCompletion::Io(res)) => res.and_then(|completed| match (&mut data, completed) {
+                (
+                    SyncRequestData::Read(destination),
+                    CompletedIo::Read { data_dma, data_len },
+                ) => {
+                    if data_len > data_dma.size() {
+                        klog!(
+                            Error,
+                            "[virtio-blk] read completion exceeds DMA payload data_len={} dma_size={}",
+                            data_len,
+                            data_dma.size()
+                        );
+                        if self.dma_quarantined.load(Ordering::Acquire) {
+                            core::mem::forget(data_dma);
+                        }
+                        return Err(BlockError::Io);
+                    }
+                    // SAFETY: the used chain retired before this owned buffer was returned.
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(data_dma.virt_ptr() as *const u8, data_len)
+                    };
+                    let copied = copy_read_result(destination, bytes).inspect_err(|_| {
+                        klog!(
+                            Error,
+                            "[virtio-blk] read completion length mismatch data_len={} expected={}",
+                            data_len,
+                            destination.len()
+                        );
+                    });
+                    if copied.is_ok() {
+                        self.recycle_dma_buffer(pool_mode_fn(), data_dma, false);
+                    } else if self.dma_quarantined.load(Ordering::Acquire) {
+                        core::mem::forget(data_dma);
+                    }
+                    copied
+                }
+                (SyncRequestData::Write(_), CompletedIo::Write(count)) => Ok(count),
+                _ => {
+                    klog!(
+                        Error,
+                        "[virtio-blk] completion kind does not match the submitted request"
+                    );
+                    Err(BlockError::Io)
+                }
+            }),
+            Some(RequestCompletion::Flush(Err(e))) => Err(e),
+            _ => Err(BlockError::Io),
+        }
+    }
+
+    fn recycle_unsubmitted_io(&self, mode: DmaPoolMode, header_dma: B, kind: RequestKind<B>) {
+        self.recycle_dma_buffer(mode, header_dma, true);
+        match kind {
+            RequestKind::Read { data_dma, .. } | RequestKind::Write { data_dma, .. } => {
+                self.recycle_dma_buffer(mode, data_dma, false);
+            }
+            RequestKind::Flush => {}
+        }
+    }
+
+    /// Pipeline two independent synchronous writes in one virtqueue notify
+    /// round-trip while releasing `self.lock` across the wait.
+    #[allow(clippy::too_many_arguments)]
+    fn do_write_pair_with<E, FMode, FAlloc, FNotify, FReset>(
+        &self,
+        header_sectors: [u64; 2],
+        reqs: [(u64, &[u8]); 2],
+        wait_mode: IoWaitMode,
+        pool_mode_fn: FMode,
+        mut alloc_fn: FAlloc,
+        notify_fn: FNotify,
+        reset_fn: FReset,
+    ) -> Result<(), BlockError>
+    where
+        FMode: Fn() -> DmaPoolMode,
+        FAlloc: FnMut(usize) -> Result<B, E>,
+        FNotify: FnOnce(),
+        FReset: Fn(&spin::MutexGuard<'_, ()>) -> Result<(), BlockError>,
+    {
+        if self.device_failed.load(Ordering::Acquire) {
+            return Err(BlockError::Offline);
+        }
+        let pool_mode = pool_mode_fn();
+        let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
+        let header_status_dma_size = (header_size + 1).max(32);
+
+        // Allocate & populate both requests' DMA buffers OUTSIDE `self.lock`.
+        let mut hdr_dmas: [Option<B>; 2] = [None, None];
+        let mut data_dmas: [Option<B>; 2] = [None, None];
+        let mut headers = [VirtioBlkReqHeader::default(); 2];
+        for i in 0..2 {
+            let hdr = match self.acquire_dma_buffer(
+                pool_mode,
+                header_status_dma_size,
+                true,
+                &mut alloc_fn,
+            ) {
+                Ok(b) => b,
+                Err(_) => {
+                    for h in hdr_dmas.into_iter().flatten() {
+                        self.recycle_dma_buffer(pool_mode, h, true);
+                    }
+                    for d in data_dmas.into_iter().flatten() {
+                        self.recycle_dma_buffer(pool_mode, d, false);
+                    }
+                    return Err(BlockError::NoMem);
+                }
+            };
+            let data_buf = reqs[i].1;
+            let data =
+                match self.acquire_dma_buffer(pool_mode, data_buf.len(), false, &mut alloc_fn) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        self.recycle_dma_buffer(pool_mode, hdr, true);
+                        for h in hdr_dmas.into_iter().flatten() {
+                            self.recycle_dma_buffer(pool_mode, h, true);
+                        }
+                        for d in data_dmas.into_iter().flatten() {
+                            self.recycle_dma_buffer(pool_mode, d, false);
+                        }
+                        return Err(BlockError::NoMem);
+                    }
+                };
+            headers[i] = VirtioBlkReqHeader {
+                req_type: blk_types::VIRTIO_BLK_T_OUT,
+                reserved: 0,
+                sector: header_sectors[i],
+            };
+            unsafe {
+                core::ptr::write(hdr.virt_ptr() as *mut VirtioBlkReqHeader, headers[i]);
+                core::ptr::write(hdr.virt_ptr().add(header_size), 0xFFu8);
+                core::ptr::copy_nonoverlapping(data_buf.as_ptr(), data.virt_ptr(), data_buf.len());
+            }
+            hdr_dmas[i] = Some(hdr);
+            data_dmas[i] = Some(data);
+        }
+
+        // Short critical section: claim 2 slots + 6 descriptors, submit both chains, ring doorbell ONCE.
+        let (buf_indices, req_gens) = {
+            let lock = self.lock.lock();
+            if self.device_failed.load(Ordering::Acquire) {
+                drop(lock);
+                for h in hdr_dmas.into_iter().flatten() {
+                    self.recycle_dma_buffer(pool_mode, h, true);
+                }
+                for d in data_dmas.into_iter().flatten() {
+                    self.recycle_dma_buffer(pool_mode, d, false);
+                }
+                return Err(BlockError::Offline);
+            }
+            if self.queue.is_fatal() {
+                if let Err(e) = reset_fn(&lock) {
+                    drop(lock);
+                    wake_io_waiters(self.wait_channel);
+                    for h in hdr_dmas.into_iter().flatten() {
+                        self.recycle_dma_buffer(pool_mode, h, true);
+                    }
+                    for d in data_dmas.into_iter().flatten() {
+                        self.recycle_dma_buffer(pool_mode, d, false);
+                    }
+                    return Err(e);
+                }
+                wake_io_waiters(self.wait_channel);
+            }
+
+            let mut buffers = self.req_buffers.lock();
+            let mut buf_indices = [0usize; 2];
+            let mut found = 0usize;
+            for (idx, b) in buffers.iter().enumerate() {
+                if !b.in_use {
+                    buf_indices[found] = idx;
+                    found += 1;
+                    if found == 2 {
+                        break;
+                    }
+                }
+            }
+            if found < 2 || self.queue.available_descs() < 6 {
+                drop(buffers);
+                drop(lock);
+                for h in hdr_dmas.into_iter().flatten() {
+                    self.recycle_dma_buffer(pool_mode, h, true);
+                }
+                for d in data_dmas.into_iter().flatten() {
+                    self.recycle_dma_buffer(pool_mode, d, false);
+                }
+                return Err(BlockError::Busy);
+            }
+
+            let mut descs = [[0u16; 3]; 2];
+            let mut alloc_total = 0usize;
+            for i in 0..2 {
+                for k in 0..3 {
+                    if let Some(d) = self.queue.alloc_desc() {
+                        descs[i][k] = d;
+                        alloc_total += 1;
+                    } else {
+                        for idx in 0..alloc_total {
+                            self.queue.free_desc(descs[idx / 3][idx % 3]);
+                        }
+                        drop(buffers);
+                        drop(lock);
+                        for h in hdr_dmas.into_iter().flatten() {
+                            self.recycle_dma_buffer(pool_mode, h, true);
+                        }
+                        for d in data_dmas.into_iter().flatten() {
+                            self.recycle_dma_buffer(pool_mode, d, false);
+                        }
+                        return Err(BlockError::Busy);
+                    }
+                }
+            }
+
+            let mut req_gens = [0u64; 2];
+            for i in 0..2 {
+                let hdr_dma = hdr_dmas[i].take().unwrap();
+                let data_dma = data_dmas[i].take().unwrap();
+                let buf_len = reqs[i].1.len();
+                unsafe {
+                    let [desc0, desc1, desc2] = descs[i];
+                    let d0 = self.queue.desc(desc0);
+                    d0.addr = hdr_dma.iova();
+                    d0.len = header_size as u32;
+                    d0.flags = VRING_DESC_F_NEXT;
+                    d0.next = desc1;
+
+                    let d1 = self.queue.desc(desc1);
+                    d1.addr = data_dma.iova();
+                    d1.len = buf_len as u32;
+                    d1.flags = VRING_DESC_F_NEXT;
+                    d1.next = desc2;
+
+                    let d2 = self.queue.desc(desc2);
+                    d2.addr = hdr_dma.iova() + header_size as u64;
+                    d2.len = 1;
+                    d2.flags = VRING_DESC_F_WRITE;
+                    d2.next = 0;
+                }
+                let gen = self.alloc_req_gen();
+                req_gens[i] = gen;
+                let slot_idx = buf_indices[i];
+                let slot = &mut buffers[slot_idx];
+                slot.in_use = true;
+                slot.header = headers[i];
+                slot.status = 0xFF;
+                slot.generation = gen;
+                slot.completion = None;
+                slot.pending = Some(RequestMeta {
+                    head: descs[i][0],
+                    desc_chain: descs[i],
+                    desc_count: 3,
+                    header_status_dma: hdr_dma,
+                    header_size,
+                    kind: RequestKind::Write {
+                        data_dma,
+                        data_len: buf_len,
+                    },
+                    abandoned: false,
+                });
+                self.slot_states[slot_idx].store(SLOT_IN_FLIGHT, Ordering::Release);
+            }
+            drop(buffers);
+
+            unsafe {
+                self.queue.push_avail(descs[0][0]);
+                self.queue.push_avail(descs[1][0]);
+            }
+            mb();
+            notify_fn();
+            (buf_indices, req_gens)
+        };
+        // `self.lock` is RELEASED here!
+
+        let mut wait = RequestWait::start();
+        let mut results: [Option<RequestCompletion<B>>; 2] = [None, None];
+        for i in 0..2 {
+            results[i] = self.wait_for_slot(
+                buf_indices[i],
+                req_gens[i],
+                wait_mode,
+                pool_mode_fn(),
+                &mut wait,
+            );
+        }
+
+        if results[0].is_none() || results[1].is_none() {
+            let (reset_err, recycled) = {
+                let lock = self.lock.lock();
+                let (_, _, recycled) = self.drain_used_batch_locked(&lock);
+                for i in 0..2 {
+                    if results[i].is_none()
+                        && self.slot_states[buf_indices[i]].load(Ordering::Acquire)
+                            == SLOT_COMPLETED
+                    {
+                        results[i] = self.harvest_completed_slot(buf_indices[i], req_gens[i]);
+                    }
+                }
+                if results[0].is_some() && results[1].is_some() {
+                    (None, recycled)
+                } else {
+                    let mut abandoned_now = 0usize;
+                    {
+                        let mut buffers = self.req_buffers.lock();
+                        for i in 0..2 {
+                            if results[i].is_none()
+                                && buffers[buf_indices[i]].generation == req_gens[i]
+                            {
+                                if let Some(meta) = buffers[buf_indices[i]].pending.as_mut() {
+                                    if !meta.abandoned {
+                                        meta.abandoned = true;
+                                        self.slot_states[buf_indices[i]]
+                                            .store(SLOT_ABANDONED, Ordering::Release);
+                                        abandoned_now += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let err = if abandoned_now > 0 {
+                        let _ = TIMEOUT_LEAKED_REQUESTS.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |v| v.checked_add(abandoned_now),
+                        );
+                        if let Err(BlockError::Offline) = reset_fn(&lock) {
+                            BlockError::Offline
+                        } else {
+                            BlockError::Io
+                        }
+                    } else if self.device_failed.load(Ordering::Acquire) {
+                        BlockError::Offline
+                    } else {
+                        BlockError::Io
+                    };
+                    (Some(err), recycled)
+                }
+            };
+            self.finish_recycled_batch(pool_mode_fn(), recycled);
+            wake_io_waiters(self.wait_channel);
+            if let Some(err) = reset_err {
+                return Err(err);
+            }
+        }
+
+        for r in results {
+            match r {
+                Some(RequestCompletion::Io(Ok(CompletedIo::Write(_)))) => {}
+                Some(RequestCompletion::Io(Err(e))) | Some(RequestCompletion::Flush(Err(e))) => {
+                    return Err(e);
+                }
+                _ => return Err(BlockError::Io),
+            }
+        }
+        Ok(())
+    }
+
+    /// Submit one synchronous flush request, releasing `self.lock` across the wait.
+    fn flush_with<E, FMode, FAlloc, FNotify, FReset>(
+        &self,
+        wait_mode: IoWaitMode,
+        pool_mode_fn: FMode,
+        mut alloc_fn: FAlloc,
+        notify_fn: FNotify,
+        reset_fn: FReset,
+    ) -> Result<(), BlockError>
+    where
+        FMode: Fn() -> DmaPoolMode,
+        FAlloc: FnMut(usize) -> Result<B, E>,
+        FNotify: FnOnce(),
+        FReset: Fn(&spin::MutexGuard<'_, ()>) -> Result<(), BlockError>,
+    {
+        if self.device_failed.load(Ordering::Acquire) {
+            return Err(BlockError::Offline);
+        }
+        let pool_mode = pool_mode_fn();
+        let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
+        let header_status_dma_size = (header_size + 1).max(32);
+        let header_status_dma = self
+            .acquire_dma_buffer(pool_mode, header_status_dma_size, true, &mut alloc_fn)
+            .map_err(|_| log_request_failure("flush", 0, 0, BlockError::NoMem))?;
+
+        let header = VirtioBlkReqHeader {
+            req_type: blk_types::VIRTIO_BLK_T_FLUSH,
+            reserved: 0,
+            sector: 0,
+        };
+        unsafe {
+            core::ptr::write(
+                header_status_dma.virt_ptr() as *mut VirtioBlkReqHeader,
+                header,
+            );
+            core::ptr::write(header_status_dma.virt_ptr().add(header_size), 0xFFu8);
+        }
+        let header_phys = header_status_dma.iova();
+        let status_phys = header_status_dma.iova() + header_size as u64;
+
+        let (buf_idx, req_gen, desc0) = {
+            let lock = self.lock.lock();
+            if self.device_failed.load(Ordering::Acquire) {
+                drop(lock);
+                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
+                return Err(BlockError::Offline);
+            }
+            if self.queue.is_fatal() {
+                if let Err(e) = reset_fn(&lock) {
+                    drop(lock);
+                    wake_io_waiters(self.wait_channel);
+                    self.recycle_dma_buffer(pool_mode, header_status_dma, true);
+                    return Err(e);
+                }
+                wake_io_waiters(self.wait_channel);
+            }
+
+            let mut buffers = self.req_buffers.lock();
+            let Some(slot_idx) = buffers.iter().position(|b| !b.in_use) else {
+                drop(buffers);
+                drop(lock);
+                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
+                return Err(BlockError::Busy);
+            };
+            if self.queue.available_descs() < 2 {
+                drop(buffers);
+                drop(lock);
+                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
+                return Err(BlockError::Busy);
+            }
+            let Some(desc0) = self.queue.alloc_desc() else {
+                drop(buffers);
+                drop(lock);
+                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
+                return Err(BlockError::Busy);
+            };
+            let Some(desc1) = self.queue.alloc_desc() else {
+                self.queue.free_desc(desc0);
+                drop(buffers);
+                drop(lock);
+                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
+                return Err(BlockError::Busy);
+            };
+
+            unsafe {
+                let d0 = self.queue.desc(desc0);
+                d0.addr = header_phys;
+                d0.len = header_size as u32;
+                d0.flags = VRING_DESC_F_NEXT;
+                d0.next = desc1;
+
+                let d1 = self.queue.desc(desc1);
+                d1.addr = status_phys;
+                d1.len = 1;
+                d1.flags = VRING_DESC_F_WRITE;
+                d1.next = 0;
+            }
+
+            let req_gen = self.alloc_req_gen();
+            let slot = &mut buffers[slot_idx];
+            slot.in_use = true;
+            slot.header = header;
+            slot.status = 0xFF;
+            slot.generation = req_gen;
+            slot.completion = None;
+            slot.pending = Some(RequestMeta {
+                head: desc0,
+                desc_chain: [desc0, desc1, 0],
+                desc_count: 2,
+                header_status_dma,
+                header_size,
+                kind: RequestKind::Flush,
+                abandoned: false,
+            });
+            self.slot_states[slot_idx].store(SLOT_IN_FLIGHT, Ordering::Release);
+            drop(buffers);
+
+            unsafe {
+                self.queue.push_avail(desc0);
+            }
+            mb();
+            notify_fn();
+            (slot_idx, req_gen, desc0)
+        };
+        // `self.lock` is RELEASED here!
+
+        let mut wait = RequestWait::start();
+        let mut comp = self.wait_for_slot(buf_idx, req_gen, wait_mode, pool_mode_fn(), &mut wait);
+
+        if comp.is_none() {
+            let (final_comp, reset_err, recycled) = {
+                let lock = self.lock.lock();
+                let (_, _, recycled) = self.drain_used_batch_locked(&lock);
+                if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
+                    (
+                        self.harvest_completed_slot(buf_idx, req_gen),
+                        None,
+                        recycled,
+                    )
+                } else {
+                    let mut should_reset = false;
+                    {
+                        let mut buffers = self.req_buffers.lock();
+                        if buffers[buf_idx].generation == req_gen {
+                            if let Some(meta) = buffers[buf_idx].pending.as_mut() {
+                                if !meta.abandoned {
+                                    meta.abandoned = true;
+                                    self.slot_states[buf_idx]
+                                        .store(SLOT_ABANDONED, Ordering::Release);
+                                    should_reset = true;
+                                }
+                            }
+                        }
+                    }
+                    let err = if should_reset {
+                        let leaked = TIMEOUT_LEAKED_REQUESTS
+                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                                Some(v.saturating_add(1))
+                            })
+                            .unwrap_or(0)
+                            + 1;
+                        let spins_spent = wait.spins_spent();
+                        if self.queue.is_fatal() {
+                            klog!(
+                                Error,
+                                "[virtio-blk] flush aborted by used-ring quarantine head={} spins={}, buffers pinned (reset required, total leaked={})",
+                                desc0,
+                                spins_spent,
+                                leaked
+                            );
+                        } else {
+                            klog!(
+                                Error,
+                                "[virtio-blk] flush wait budget expired head={} spins={}, buffers pinned (reset required, total leaked={})",
+                                desc0,
+                                spins_spent,
+                                leaked
+                            );
+                        }
+                        if let Err(BlockError::Offline) = reset_fn(&lock) {
+                            BlockError::Offline
+                        } else {
+                            BlockError::Io
+                        }
+                    } else if self.device_failed.load(Ordering::Acquire) {
+                        BlockError::Offline
+                    } else {
+                        BlockError::Io
+                    };
+                    (None, Some(err), recycled)
+                }
+            };
+            self.finish_recycled_batch(pool_mode_fn(), recycled);
+            wake_io_waiters(self.wait_channel);
+            if let Some(err) = reset_err {
+                return Err(err);
+            }
+            comp = final_comp;
+        }
+
+        match comp {
+            Some(RequestCompletion::Flush(res)) => res,
+            Some(RequestCompletion::Io(Err(e))) => Err(e),
+            _ => Err(BlockError::Io),
+        }
+    }
+}
+
 impl VirtioBlkDevice {
     /// Probe for a virtio-blk device using MMIO transport.
     ///
@@ -729,6 +2319,7 @@ impl VirtioBlkDevice {
             false,
             virt_offset,
             name,
+            None,
         )
     }
 
@@ -750,6 +2341,22 @@ impl VirtioBlkDevice {
         virt_offset: u64,
         name: &str,
     ) -> Result<Arc<Self>, BlockError> {
+        Self::probe_pci_with_msix(pci_id, iommu_attached, pci_addrs, virt_offset, name, None)
+    }
+
+    /// Probe for a virtio-blk device using virtio-pci modern transport with an
+    /// optional pre-probed MSI-X BAR for interrupt-driven sleepable waits.
+    ///
+    /// # Safety
+    /// Caller must ensure the MMIO windows are mapped.
+    pub unsafe fn probe_pci_with_msix(
+        pci_id: PciDeviceId,
+        iommu_attached: bool,
+        pci_addrs: VirtioPciAddrs,
+        virt_offset: u64,
+        name: &str,
+        preprobed_msix: Option<PreprobedMsixBar>,
+    ) -> Result<Arc<Self>, BlockError> {
         let transport = VirtioPciTransport::from_addrs(pci_addrs, virt_offset)
             .ok_or(BlockError::NotSupported)?;
         Self::probe_with_transport(
@@ -758,6 +2365,7 @@ impl VirtioBlkDevice {
             iommu_attached,
             virt_offset,
             name,
+            preprobed_msix,
         )
     }
 
@@ -768,6 +2376,7 @@ impl VirtioBlkDevice {
         iommu_attached: bool,
         virt_offset: u64,
         name: &str,
+        preprobed_msix: Option<PreprobedMsixBar>,
     ) -> Result<Arc<Self>, BlockError> {
         // Check device type
         let device_id = transport.device_id();
@@ -781,7 +2390,14 @@ impl VirtioBlkDevice {
             return Err(BlockError::NotSupported);
         }
 
-        Self::init_device(transport, pci_id, iommu_attached, virt_offset, name)
+        Self::init_device(
+            transport,
+            pci_id,
+            iommu_attached,
+            virt_offset,
+            name,
+            preprobed_msix,
+        )
     }
 
     /// Initialize the device.
@@ -791,6 +2407,7 @@ impl VirtioBlkDevice {
         iommu_attached: bool,
         virt_offset: u64,
         name: &str,
+        preprobed_msix: Option<PreprobedMsixBar>,
     ) -> Result<Arc<Self>, BlockError> {
         // BME is already enabled when PCI probing reaches this
         // function.  Do not negotiate against a device that merely accepted a
@@ -955,7 +2572,9 @@ impl VirtioBlkDevice {
                 header: VirtioBlkReqHeader::default(),
                 status: 0,
                 in_use: false,
+                generation: 0,
                 pending: None,
+                completion: None,
             });
         }
 
@@ -1057,21 +2676,21 @@ impl VirtioBlkDevice {
         // retain a reset handle for the allocation-failure path after the value
         // itself has moved into `Self`.
         let reset_transport = transport;
+        let core = VirtioBlkCore::new(queue, req_buffers, VIRTIO_BLK_WAIT_CHANNEL);
+        // Suppress virtqueue interrupts until a sleepable waiter parks.
+        core.queue.set_interrupts_enabled(false);
         let device = match Arc::try_new(Self {
             name: owned_name,
             transport,
             pci_id,
             iommu_attached,
+            msi: Mutex::new(None),
             virtqueue_dma: Mutex::new(Some(virtqueue_dma)),
-            queue,
             geometry,
             physical_block_size,
             read_only,
             features: driver_features,
-            lock: Mutex::new(()),
-            device_failed: AtomicBool::new(false),
-            req_buffers: Mutex::new(req_buffers),
-            legacy_dma_pool: Mutex::new(LegacyDmaPool::new()),
+            core,
             _heap_charge: heap_charge,
         }) {
             Ok(device) => device,
@@ -1086,13 +2705,34 @@ impl VirtioBlkDevice {
             }
         };
 
+        // Arm optional PCI MSI-X vector 0 for interrupt-driven sleepable waits
+        // BEFORE publishing queue readiness and DRIVER_OK (VirtIO 1.2 §4.1.4.3).
+        if let Some(id) = pci_id {
+            let bdf = PciBdf::new(id.segment, id.bus, id.device, id.function);
+            if let Ok(alloc) = crate::pcie::enable_device_msi(
+                bdf,
+                Some(virtio_blk_msi_irq_handler),
+                None,
+                preprobed_msix,
+            ) {
+                if alloc.mode() == MsiMode::MsiX
+                    && device.transport.configure_pci_msix_queue_vector(0, 0)
+                {
+                    *device.msi.lock() = Some(alloc);
+                    device.core.has_msix.store(true, Ordering::Release);
+                } else {
+                    drop(alloc);
+                }
+            }
+        }
+
         // Only now publish queue addresses and readiness to the device.
         device.transport.setup_queue(
             0,
             queue_size,
-            device.queue.desc_phys,
-            device.queue.avail_phys,
-            device.queue.used_phys,
+            device.core.queue.desc_phys,
+            device.core.queue.avail_phys,
+            device.core.queue.used_phys,
         );
         device.transport.queue_ready(0, true);
 
@@ -1107,11 +2747,14 @@ impl VirtioBlkDevice {
         mb();
         let final_status = device.transport.status();
         if final_status & VIRTIO_STATUS_DRIVER_OK == 0 || final_status & VIRTIO_STATUS_FAILED != 0 {
-            device.device_failed.store(true, Ordering::Release);
+            device.core.device_failed.store(true, Ordering::Release);
             const INIT_RESET_ACK_SPINS: u32 = 1_000_000;
             let reset_acked = device.transport.reset_and_await_ack(INIT_RESET_ACK_SPINS);
             mb();
             if !reset_acked {
+                if let Some(msi) = device.msi.lock().take() {
+                    msi.quarantine();
+                }
                 let pci_id = device.pci_id;
                 let teardown = contain_unacked_pci_reset(
                     pci_id,
@@ -1223,123 +2866,8 @@ impl VirtioBlkDevice {
     /// Notify the device of new available descriptors.
     fn notify(&self) {
         unsafe {
-            self.transport.notify(0, self.queue.notify_off);
+            self.transport.notify(0, self.core.queue.notify_off);
         }
-    }
-
-    /// Match a used ring entry to the correct request and complete it.
-    ///
-    /// This method finds the request that corresponds to the given `used.id`,
-    /// frees its resources correctly, and returns the completion result.
-    /// For abandoned (timed-out) requests, it cleans up silently and returns None.
-    ///
-    /// Enhancement: DmaBuffer is now dropped automatically when RequestMeta
-    /// goes out of scope, ensuring IOMMU mappings are cleaned up properly.
-    fn complete_used_entry(&self, used: VringUsedElem) -> Option<RequestCompletion<DmaBuffer>> {
-        let mut buffers = self.req_buffers.lock();
-
-        // Find the request buffer matching this completion's head descriptor
-        let (_idx, buffer) = match buffers.iter_mut().enumerate().find(|(_, b)| {
-            b.in_use
-                && b.pending
-                    .as_ref()
-                    .map(|meta| meta.head as u32 == used.id)
-                    .unwrap_or(false)
-        }) {
-            Some(entry) => entry,
-            None => {
-                // An unreconcilable completion is a device protocol
-                // violation, not something to skip.  Skipping it drains the
-                // inner used-ring loop without charging the watchdog, so a
-                // hostile device could hold this loop (and the device lock)
-                // forever instead of failing closed into the reset path.
-                self.queue.reject_unknown_completion(used.id);
-                return None;
-            }
-        };
-
-        // Take ownership of the metadata (DmaBuffers will be dropped when meta goes out of scope)
-        let meta = match buffer.pending.take() {
-            Some(m) => m,
-            None => {
-                klog!(
-                    Error,
-                    "[virtio-blk] completion for descriptor head={} without metadata",
-                    used.id
-                );
-                return None;
-            }
-        };
-
-        // Detach metadata and release the slot before any DMA owner is dropped.
-        // All callers hold the synchronous device lock, so no new live request
-        // can reuse the slot while this completed chain is retired.
-        buffer.in_use = false;
-        drop(buffers);
-
-        let RequestMeta {
-            head,
-            desc_chain,
-            desc_count,
-            header_status_dma,
-            header_size,
-            kind,
-            abandoned,
-        } = meta;
-
-        // Ensure DMA writes from the device are observed before reading the
-        // device-written status byte with volatile semantics, and validate
-        // `used.len` against the descriptor writable span.
-        rmb();
-        let raw_status =
-            unsafe { core::ptr::read_volatile(header_status_dma.virt_ptr().add(header_size)) };
-        let (status, protocol_violation) =
-            completion::validate_used_len(&kind, raw_status, used.len);
-        if protocol_violation {
-            klog!(
-                Error,
-                "[virtio-blk] SECURITY: used.len={} exceeded writable span for head={}; quarantining queue",
-                used.len,
-                head
-            );
-            self.queue.reject_unknown_completion(used.id);
-        }
-
-        // Only owned DMA leaves completion. Caller copy-back happens
-        // later through do_request's still-live mutable slice, never a raw address.
-        let completion = finish_request_with_recycle(kind, status, abandoned, |data_dma| {
-            self.recycle_dma_buffer(data_dma, false);
-        });
-
-        // Free descriptors back to the pool
-        for idx in desc_chain.iter().take(desc_count) {
-            self.queue.free_desc(*idx);
-        }
-
-        // Recycle header DMA buffer in Legacy mode on clean completion; otherwise
-        // drop immediately so IOMMU unmapping + scrub run.
-        if !abandoned && status == 0 {
-            self.recycle_dma_buffer(header_status_dma, true);
-        } else {
-            drop(header_status_dma);
-        }
-
-        // Handle abandoned requests (late completions)
-        if abandoned {
-            // Decrement leaked counter since we've now recovered the resources
-            let _ =
-                TIMEOUT_LEAKED_REQUESTS
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
-            klog!(
-                Warn,
-                "[virtio-blk] late completion for abandoned request head={} status={}",
-                head,
-                status
-            );
-            return None;
-        }
-
-        completion
     }
 
     /// Reset and reinitialize the virtio-blk device to recover from timeouts.
@@ -1347,15 +2875,16 @@ impl VirtioBlkDevice {
     /// This is called when an I/O request times out. It:
     /// 1. Sets `device_failed` to block new I/O
     /// 2. Resets the device via VirtIO status register (writing 0)
-    /// 3. Reclaims all in-flight DMA buffers (scrubbed for security)
+    /// 3. Reclaims all in-flight DMA buffers (scrubbed for security) and wakes
+    ///    any other concurrent waiters with `Err(BlockError::Io)`
     /// 4. Resets virtqueue descriptor/ring state
     /// 5. Re-initializes the device through the standard VirtIO init sequence
     /// 6. Clears `device_failed` on successful recovery
     ///
-    /// Caller must hold `self.lock` (enforced by the guard parameter).
-    fn reset_device(&self, _lock_proof: &spin::MutexGuard<'_, ()>) -> Result<(), BlockError> {
+    /// Caller must hold `self.core.lock` (enforced by the guard parameter).
+    fn reset_device(&self, lock_proof: &spin::MutexGuard<'_, ()>) -> Result<(), BlockError> {
         // Block new I/O immediately.
-        self.device_failed.store(true, Ordering::Release);
+        self.core.device_failed.store(true, Ordering::Release);
 
         klog!(
             Warn,
@@ -1391,33 +2920,17 @@ impl VirtioBlkDevice {
                 self.name,
                 outcome
             );
-            // Permanently quarantine the virtqueue ring DMA buffer and any
-            // cached legacy bounce buffers so dropping the final Arc never
-            // returns DMA-reachable pages to the buddy allocator.
+            if let Some(msi) = self.msi.lock().take() {
+                msi.quarantine();
+            }
+            self.core.has_msix.store(false, Ordering::Release);
+            // Permanently quarantine the virtqueue ring DMA buffer, cached
+            // DMA pool buffers, and all in-flight/reaped request buffers so
+            // dropping the final Arc never returns DMA-reachable pages to the buddy.
             if let Some(ring_dma) = self.virtqueue_dma.lock().take() {
                 core::mem::forget(ring_dma);
             }
-            {
-                let mut pool = self.legacy_dma_pool.lock();
-                for hdr in &mut pool.headers {
-                    if let Some(dma) = hdr.take() {
-                        core::mem::forget(dma);
-                    }
-                }
-                if let Some(dma) = pool.data_4k.take() {
-                    core::mem::forget(dma);
-                }
-                if let Some(dma) = pool.data_64k.take() {
-                    core::mem::forget(dma);
-                }
-            }
-            // Quarantine: forget RequestMeta so DmaBuffers are never Drop'd into
-            // the buddy. Leave in_use=true so slots are not refilled while the
-            // device is sticky-failed (descriptor indices stay allocated too —
-            // correct because device_failed blocks new I/O permanently here).
-            let mut buffers = self.req_buffers.lock();
-            quarantine_in_flight_buffers(&mut buffers);
-            drop(buffers);
+            self.core.quarantine_on_unacked_reset_locked(lock_proof);
             if let (Some(id), Some((bme_outcome, iommu_detached))) = (self.pci_id, outcome) {
                 crate::pci::panic_if_uncontained_bme(
                     id,
@@ -1429,94 +2942,43 @@ impl VirtioBlkDevice {
             return Err(BlockError::Offline);
         }
 
-        // Reclaim all in-use request buffers and their DMA resources.
-        self.legacy_dma_pool.lock().clear();
-        let mut recovered_leaked = 0usize;
-        {
-            let mut buffers = self.req_buffers.lock();
-            for buffer in buffers.iter_mut() {
-                if !buffer.in_use {
-                    continue;
-                }
-
-                let meta = match buffer.pending.take() {
-                    Some(m) => m,
-                    None => {
-                        // No metadata — just release the slot.
-                        buffer.in_use = false;
-                        continue;
-                    }
-                };
-
-                let RequestMeta {
-                    desc_chain,
-                    desc_count,
-                    header_status_dma,
-                    kind,
-                    abandoned,
-                    ..
-                } = meta;
-
-                if abandoned {
-                    recovered_leaked += 1;
-                }
-
-                // Scrub DMA buffers before dropping (prevent data leakage).
-                unsafe {
-                    core::ptr::write_bytes(
-                        header_status_dma.virt_ptr(),
-                        0,
-                        header_status_dma.size(),
-                    );
-                }
-
-                match kind {
-                    RequestKind::Read { data_dma, .. } | RequestKind::Write { data_dma, .. } => unsafe {
-                        core::ptr::write_bytes(data_dma.virt_ptr(), 0, data_dma.size());
-                        // data_dma dropped here → IOMMU unmap
-                    },
-                    RequestKind::Flush => {}
-                }
-                // header_status_dma dropped here → IOMMU unmap
-
-                // Free descriptors back to the queue pool.
-                for idx in desc_chain.iter().take(desc_count) {
-                    self.queue.free_desc(*idx);
-                }
-
-                buffer.in_use = false;
-            }
-        }
+        // Reclaim all in-use request buffers and clear the persistent DMA pool.
+        let recovered_leaked = self.core.reclaim_on_acked_reset_locked(lock_proof);
 
         // Reset virtqueue software state: used index, descriptor allocation.
-        self.queue.last_used_idx.store(0, Ordering::Relaxed);
-        self.queue.clear_fatal();
+        self.core.queue.last_used_idx.store(0, Ordering::Relaxed);
+        self.core.queue.clear_fatal();
 
         {
-            let qsz = self.queue.size as usize;
+            let qsz = self.core.queue.size as usize;
 
             // Lock ordering: alloc_bitmap → free_list (consistent with alloc/free paths).
-            let mut alloc = self.queue.alloc_bitmap.lock();
+            // Both vectors already hold pre-allocated capacity `qsz` from init_device.
+            let mut alloc = self.core.queue.alloc_bitmap.lock();
             alloc.clear();
             alloc.resize(qsz, false);
 
-            let mut free = self.queue.free_list.lock();
+            let mut free = self.core.queue.free_list.lock();
             free.clear();
-            free.reserve(qsz);
-            for i in (0..self.queue.size).rev() {
+            for i in (0..self.core.queue.size).rev() {
                 free.push(i);
             }
         }
 
         // Clear ring memory so used/avail indices restart from 0.
         unsafe {
-            let qsz = self.queue.size;
-            core::ptr::write_bytes(self.queue.desc, 0, qsz as usize);
+            let qsz = self.core.queue.size;
+            core::ptr::write_bytes(self.core.queue.desc, 0, qsz as usize);
             let avail_bytes = 4 + 2 * qsz as usize + 2;
-            core::ptr::write_bytes(self.queue.avail as *mut u8, 0, avail_bytes);
+            core::ptr::write_bytes(self.core.queue.avail as *mut u8, 0, avail_bytes);
             let used_bytes = 4 + 8 * qsz as usize + 2;
-            core::ptr::write_bytes(self.queue.used as *mut u8, 0, used_bytes);
+            core::ptr::write_bytes(self.core.queue.used as *mut u8, 0, used_bytes);
         }
+
+        // Restore avail-ring interrupt flag to match current sleepable waiters.
+        let enable_irqs = self.core.has_msix.load(Ordering::Acquire)
+            && self.core.sleeping_waiters.load(Ordering::Acquire) > 0;
+        self.core.queue.set_interrupts_enabled(enable_irqs);
 
         // Decrement global leaked counter for resources we recovered.
         if recovered_leaked != 0 {
@@ -1594,24 +3056,33 @@ impl VirtioBlkDevice {
 
             // Validate queue size is still compatible.
             let queue_size_max = self.transport.queue_max(0);
-            if self.queue.size == 0 || self.queue.size > queue_size_max {
+            if self.core.queue.size == 0 || self.core.queue.size > queue_size_max {
                 let status = self.transport.status();
                 self.transport.set_status(status | VIRTIO_STATUS_FAILED);
                 klog!(
                     Error,
                     "[virtio-blk] R106-3: queue size {} exceeds max {} after reset",
-                    self.queue.size,
+                    self.core.queue.size,
                     queue_size_max
                 );
                 return Err(BlockError::NotSupported);
             }
 
+            // Re-arm PCI MSI-X queue vector 0 after reset if previously configured.
+            if self.core.has_msix.load(Ordering::Acquire)
+                && !self.transport.configure_pci_msix_queue_vector(0, 0)
+            {
+                self.core.has_msix.store(false, Ordering::Release);
+                self.core.queue.set_interrupts_enabled(false);
+                drop(self.msi.lock().take());
+            }
+
             self.transport.setup_queue(
                 0,
-                self.queue.size,
-                self.queue.desc_phys,
-                self.queue.avail_phys,
-                self.queue.used_phys,
+                self.core.queue.size,
+                self.core.queue.desc_phys,
+                self.core.queue.avail_phys,
+                self.core.queue.used_phys,
             );
             self.transport.queue_ready(0, true);
 
@@ -1643,7 +3114,7 @@ impl VirtioBlkDevice {
         }
 
         // Recovery is hardware-acknowledged; only this point may reopen I/O.
-        self.device_failed.store(false, Ordering::Release);
+        self.core.device_failed.store(false, Ordering::Release);
         klog!(
             Warn,
             "[virtio-blk] R106-3: device {} reset successful, recovered {} abandoned requests",
@@ -1653,425 +3124,44 @@ impl VirtioBlkDevice {
         Ok(())
     }
 
-    /// Acquire a DMA bounce buffer, reusing a cached Legacy-mode buffer when
-    /// IOMMU is strictly inactive (`mm::dma::is_iommu_legacy()`). Any IOMMU
-    /// probing/active/failed state drops cached buffers and delegates to
-    /// on-demand `alloc_dma_buffer()`.
-    fn acquire_dma_buffer(
+    /// Process a single synchronous request without holding `self.core.lock`
+    /// across the hardware wait.
+    fn do_request(
         &self,
-        size: usize,
-        is_header: bool,
-    ) -> Result<DmaBuffer, mm::dma::DmaError> {
-        const LARGE_POOL_BYTES: usize = 64 * 1024;
-        if mm::dma::is_iommu_legacy() {
-            if is_header && size <= 4096 {
-                let mut pool = self.legacy_dma_pool.lock();
-                for slot in &mut pool.headers {
-                    if let Some(buf) = slot.take() {
-                        if !buf.is_iommu_mapped() && buf.size() >= size {
-                            return Ok(buf);
-                        }
-                        drop(buf);
-                    }
-                }
-            } else if !is_header && size <= 4096 {
-                let mut pool = self.legacy_dma_pool.lock();
-                if let Some(buf) = pool.data_4k.take() {
-                    if !buf.is_iommu_mapped() && buf.size() >= size {
-                        return Ok(buf);
-                    }
-                    drop(buf);
-                }
-            } else if !is_header && size <= LARGE_POOL_BYTES {
-                let mut pool = self.legacy_dma_pool.lock();
-                if let Some(buf) = pool.data_64k.take() {
-                    if !buf.is_iommu_mapped() && buf.size() >= size {
-                        return Ok(buf);
-                    }
-                    drop(buf);
-                }
-                drop(pool);
-                // Allocate the full 64 KiB pool size so coalesced multi-block
-                // journal/checkpoint writes up to 16 blocks (including 9-10
-                // block FileCreate/unlink precommits) hit the cached slot.
-                return alloc_dma_buffer(LARGE_POOL_BYTES);
-            }
-        } else {
-            self.legacy_dma_pool.lock().clear();
-        }
-        alloc_dma_buffer(size)
-    }
-
-    /// Return a cleanly retired Legacy-mode 4 KiB or 64 KiB DMA buffer to the
-    /// pool. IOMMU-mapped or other-sized buffers are always dropped so
-    /// `DmaBuffer::drop()` unmaps and scrubs them immediately.
-    fn recycle_dma_buffer(&self, buf: DmaBuffer, is_header: bool) {
-        const LARGE_POOL_BYTES: usize = 64 * 1024;
-        if !buf.is_iommu_mapped() && mm::dma::is_iommu_legacy() {
-            if is_header && buf.size() == 4096 {
-                let mut pool = self.legacy_dma_pool.lock();
-                for slot in &mut pool.headers {
-                    if slot.is_none() {
-                        *slot = Some(buf);
-                        return;
-                    }
-                }
-            } else if !is_header && buf.size() == 4096 {
-                let mut pool = self.legacy_dma_pool.lock();
-                if pool.data_4k.is_none() {
-                    pool.data_4k = Some(buf);
-                    return;
-                }
-            } else if !is_header && buf.size() == LARGE_POOL_BYTES {
-                let mut pool = self.legacy_dma_pool.lock();
-                if pool.data_64k.is_none() {
-                    pool.data_64k = Some(buf);
-                    return;
-                }
-            }
-        }
-        drop(buf);
-    }
-
-    /// Process a single synchronous request.
-    fn do_request(&self, sector: u64, mut data: SyncRequestData<'_>) -> Result<usize, BlockError> {
-        // Reject I/O immediately if device is failed/resetting.
-        if self.device_failed.load(Ordering::Acquire) {
+        sector: u64,
+        data: SyncRequestData<'_>,
+        wait_mode: IoWaitMode,
+    ) -> Result<usize, BlockError> {
+        if self.core.device_failed.load(Ordering::Acquire) {
             return Err(BlockError::Offline);
         }
-        let is_write = data.is_write();
-        let buf_len = data.len();
-        if is_write && self.read_only {
+        if data.is_write() && self.read_only {
             return Err(BlockError::ReadOnly);
         }
-
-        if buf_len > u32::MAX as usize {
+        if data.len() > u32::MAX as usize {
             return Err(BlockError::Invalid);
         }
-        // One checked conversion from public logical LBA to wire units.
-        let header_sector = self.geometry.virtio_header_sector(sector, buf_len)?;
-
-        let _lock = self.lock.lock();
-        // Pair the optimistic fast rejection above with a serialized check.
-        // A publication rollback/reset can set the sticky failure bit while a
-        // request waits for this lock; it must not submit after reset completes.
-        if self.device_failed.load(Ordering::Acquire) {
-            return Err(BlockError::Offline);
-        }
-
-        // A malformed used-ring entry poisons the queue even
-        // when no request is currently outstanding. Reset before allocating a
-        // new request so a fatal queue cannot degrade into a permanent Busy
-        // response with no recovery trigger.
-        if self.queue.is_fatal() {
-            self.reset_device(&_lock)?;
-        }
-
-        // Get a request buffer
-        let buf_idx = {
-            let mut buffers = self.req_buffers.lock();
-            let idx = buffers.iter().position(|b| !b.in_use);
-            match idx {
-                Some(i) => {
-                    buffers[i].in_use = true;
-                    buffers[i].header.req_type = if is_write {
-                        blk_types::VIRTIO_BLK_T_OUT
-                    } else {
-                        blk_types::VIRTIO_BLK_T_IN
-                    };
-                    buffers[i].header.reserved = 0;
-                    buffers[i].header.sector = header_sector; // Use 512-byte sector units
-                    buffers[i].status = 0xFF; // Invalid status
-                    i
-                }
-                None => return Err(BlockError::Busy),
-            }
-        };
-
-        // DMA bounce buffer for header/status with on-demand IOMMU mapping
-        let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
-        let header_status_dma_size = if header_size + 1 < 32 {
-            32
-        } else {
-            header_size + 1
-        };
-        let header_status_dma = match self.acquire_dma_buffer(header_status_dma_size, true) {
-            Ok(buf) => buf,
-            Err(_) => {
-                self.req_buffers.lock()[buf_idx].in_use = false;
-                return Err(log_request_failure(
-                    request_op_name(is_write),
-                    sector,
-                    buf_len,
-                    BlockError::NoMem,
-                ));
-            }
-        };
-
-        // Copy header to DMA buffer and initialize status to 0xFF (invalid)
-        unsafe {
-            let header = {
-                let buffers = self.req_buffers.lock();
-                buffers[buf_idx].header
-            };
-            core::ptr::write(
-                header_status_dma.virt_ptr() as *mut VirtioBlkReqHeader,
-                header,
-            );
-            core::ptr::write(header_status_dma.virt_ptr().add(header_size), 0xFFu8);
-        }
-        let header_phys = header_status_dma.iova();
-        let status_phys = header_status_dma.iova() + header_size as u64;
-
-        // DMA bounce buffer for data with on-demand IOMMU mapping
-        let data_dma = match self.acquire_dma_buffer(buf_len, false) {
-            Ok(dma) => dma,
-            Err(_) => {
-                // header_status_dma is dropped automatically here, unmapping from IOMMU
-                self.req_buffers.lock()[buf_idx].in_use = false;
-                return Err(log_request_failure(
-                    request_op_name(is_write),
-                    sector,
-                    buf_len,
-                    BlockError::NoMem,
-                ));
-            }
-        };
-
-        // For writes: copy caller bytes and zero any unused tail bytes.
-        // For reads: zero the target range so a partial device write cannot
-        // expose prior sector data from a recycled Legacy buffer.
-        match &data {
-            SyncRequestData::Write(buf) => unsafe {
-                core::ptr::copy_nonoverlapping(buf.as_ptr(), data_dma.virt_ptr(), buf_len);
-                if buf_len < data_dma.size() {
-                    core::ptr::write_bytes(
-                        data_dma.virt_ptr().add(buf_len),
-                        0,
-                        data_dma.size() - buf_len,
-                    );
-                }
-            },
-            SyncRequestData::Read(_) => unsafe {
-                core::ptr::write_bytes(data_dma.virt_ptr(), 0, buf_len);
-            },
-        }
-
-        // Allocate 3 descriptors
-        let desc0 = match self.queue.alloc_desc() {
-            Some(d) => d,
-            None => {
-                // DmaBuffers are dropped automatically here
-                self.req_buffers.lock()[buf_idx].in_use = false;
-                return Err(BlockError::Busy);
-            }
-        };
-        let desc1 = match self.queue.alloc_desc() {
-            Some(d) => d,
-            None => {
-                self.queue.free_desc(desc0);
-                // DmaBuffers are dropped automatically here
-                self.req_buffers.lock()[buf_idx].in_use = false;
-                return Err(BlockError::Busy);
-            }
-        };
-        let desc2 = match self.queue.alloc_desc() {
-            Some(d) => d,
-            None => {
-                self.queue.free_desc(desc0);
-                self.queue.free_desc(desc1);
-                // DmaBuffers are dropped automatically here
-                self.req_buffers.lock()[buf_idx].in_use = false;
-                return Err(BlockError::Busy);
-            }
-        };
-
-        unsafe {
-            // Descriptor 0: Header (device reads)
-            let d0 = self.queue.desc(desc0);
-            d0.addr = header_phys;
-            d0.len = core::mem::size_of::<VirtioBlkReqHeader>() as u32;
-            d0.flags = VRING_DESC_F_NEXT;
-            d0.next = desc1;
-
-            // Descriptor 1: Data buffer (use DMA bounce buffer)
-            let d1 = self.queue.desc(desc1);
-            d1.addr = data_dma.iova();
-            d1.len = buf_len as u32;
-            d1.flags = VRING_DESC_F_NEXT | if is_write { 0 } else { VRING_DESC_F_WRITE };
-            d1.next = desc2;
-
-            // Descriptor 2: Status (device writes)
-            let d2 = self.queue.desc(desc2);
-            d2.addr = status_phys;
-            d2.len = 1;
-            d2.flags = VRING_DESC_F_WRITE;
-            d2.next = 0;
-        }
-
-        let request_kind = match &mut data {
-            SyncRequestData::Read(buf) => RequestKind::Read {
-                data_dma,
-                data_len: buf_len,
-            },
-            SyncRequestData::Write(_) => RequestKind::Write {
-                data_dma,
-                data_len: buf_len,
-            },
-        };
-
-        // Store request metadata BEFORE pushing to available ring.
-        // DmaBuffers are moved into RequestMeta, ownership transferred.
-        {
-            let mut buffers = self.req_buffers.lock();
-            buffers[buf_idx].pending = Some(RequestMeta {
-                head: desc0,
-                desc_chain: [desc0, desc1, desc2],
-                desc_count: 3,
-                header_status_dma,
-                header_size,
-                kind: request_kind,
-                abandoned: false,
-            });
-        }
-
-        unsafe {
-            // Push to available ring
-            self.queue.push_avail(desc0);
-        }
-
-        // Notify device
-        mb();
-        self.notify();
-
-        // Poll for completion using proper request matching
-        let mut wait = RequestWait::start();
-        let mut completion: Option<Result<usize, BlockError>> = None;
-
-        while wait_should_continue(completion.is_none(), self.queue.is_fatal(), wait.expired()) {
-            // Process all pending completions
-            while let Some(used) = self.queue.pop_used() {
-                match self.complete_used_entry(used) {
-                    Some(RequestCompletion::Io(res)) => {
-                        completion = Some(res.and_then(|completed| match (&mut data, completed) {
-                            (
-                                SyncRequestData::Read(destination),
-                                CompletedIo::Read { data_dma, data_len },
-                            ) => {
-                                if data_len > data_dma.size() {
-                                    klog!(
-                                        Error,
-                                        "[virtio-blk] read completion exceeds DMA payload data_len={} dma_size={}",
-                                        data_len,
-                                        data_dma.size()
-                                    );
-                                    return Err(BlockError::Io);
-                                }
-                                // SAFETY: the used chain retired before this owned
-                                // buffer was returned; no device/caller alias remains.
-                                let bytes = unsafe { data_dma.as_slice() };
-                                let copied = copy_read_result(destination, &bytes[..data_len]).inspect_err(|error| {
-                                    klog!(
-                                        Error,
-                                        "[virtio-blk] read completion length mismatch data_len={} expected={}",
-                                        data_len,
-                                        destination.len()
-                                    );
-                                });
-                                if copied.is_ok() {
-                                    self.recycle_dma_buffer(data_dma, false);
-                                }
-                                copied
-                            }
-                            (SyncRequestData::Write(_), CompletedIo::Write(count)) => Ok(count),
-                            _ => {
-                                klog!(
-                                    Error,
-                                    "[virtio-blk] completion kind does not match the submitted request"
-                                );
-                                Err(BlockError::Io)
-                            }
-                        }));
-                        break;
-                    }
-                    Some(RequestCompletion::Flush(_)) => {
-                        // Unexpected flush completion during I/O wait
-                        klog!(Error,
-                            "[virtio-blk] unexpected flush completion while waiting for I/O head={}",
-                            desc0
-                        );
-                    }
-                    None => {
-                        // Stale completion handled, continue polling
-                    }
-                }
-            }
-
-            if completion.is_some() {
-                break;
-            }
-
-            let _ = wait.spend();
-            core::hint::spin_loop();
-        }
-
-        // Handle timeout by marking request as abandoned
-        let result = match completion {
-            Some(res) => res,
-            None => {
-                // Timeout - mark request as abandoned (resources freed on late completion)
-                let leaked = TIMEOUT_LEAKED_REQUESTS.fetch_add(1, Ordering::Relaxed) + 1;
-                {
-                    let mut buffers = self.req_buffers.lock();
-                    if let Some(meta) = buffers[buf_idx].pending.as_mut() {
-                        meta.abandoned = true;
-                    }
-                }
-                let spins_spent = wait.spins_spent();
-                if self.queue.is_fatal() {
-                    klog!(
-                        Error,
-                        "[virtio-blk] request aborted by used-ring quarantine head={} sector={} bytes={} spins={}, \
-                         buffers pinned (reset required, total leaked={})",
-                        desc0,
-                        sector,
-                        buf_len,
-                        spins_spent,
-                        leaked
-                    );
-                } else {
-                    klog!(
-                        Error,
-                        "[virtio-blk] request wait budget expired head={} sector={} bytes={} spins={}, \
-                         buffers pinned (reset required, total leaked={})",
-                        desc0,
-                        sector,
-                        buf_len,
-                        spins_spent,
-                        leaked
-                    );
-                }
-                // Leave req_buffers[buf_idx].in_use = true to prevent reuse until device completes
-                // Attempt device reset to recover resources.
-                if let Err(BlockError::Offline) = self.reset_device(&_lock) {
-                    return Err(BlockError::Offline);
-                }
-                return Err(BlockError::Io);
-            }
-        };
-
-        // Resources are now freed by complete_used_entry()
-        // No need to free DMA buffers or release buffer slot here
-
-        result
+        let header_sector = self.geometry.virtio_header_sector(sector, data.len())?;
+        self.core.do_request_with(
+            sector,
+            header_sector,
+            data,
+            wait_mode,
+            current_dma_pool_mode,
+            alloc_dma_buffer,
+            || self.notify(),
+            |lock| self.reset_device(lock),
+        )
     }
 
     /// Pipeline two independent synchronous writes in one virtqueue notify
-    /// round-trip (VirtIO 1.2 compliant: both complete before any subsequent
-    /// flush barrier is submitted). Falls back cleanly to sequential writes
-    /// if resource allocation fails before submission.
-    fn do_write_pair(&self, reqs: [(u64, &[u8]); 2]) -> Result<(), BlockError> {
-        if self.device_failed.load(Ordering::Acquire) {
+    /// round-trip while releasing `self.core.lock` across the wait.
+    fn do_write_pair(
+        &self,
+        reqs: [(u64, &[u8]); 2],
+        wait_mode: IoWaitMode,
+    ) -> Result<(), BlockError> {
+        if self.core.device_failed.load(Ordering::Acquire) {
             return Err(BlockError::Offline);
         }
         if self.read_only {
@@ -2085,231 +3175,32 @@ impl VirtioBlkDevice {
             }
             header_sectors[i] = self.geometry.virtio_header_sector(sector, buf.len())?;
         }
+        self.core.do_write_pair_with(
+            header_sectors,
+            reqs,
+            wait_mode,
+            current_dma_pool_mode,
+            alloc_dma_buffer,
+            || self.notify(),
+            |lock| self.reset_device(lock),
+        )
+    }
 
-        let _lock = self.lock.lock();
-        if self.device_failed.load(Ordering::Acquire) {
+    /// Submit a flush barrier with the requested wait mode.
+    fn flush_with_mode(&self, wait_mode: IoWaitMode) -> Result<(), BlockError> {
+        if self.core.device_failed.load(Ordering::Acquire) {
             return Err(BlockError::Offline);
         }
-        if self.queue.is_fatal() {
-            self.reset_device(&_lock)?;
+        if self.features & blk_features::VIRTIO_BLK_F_FLUSH == 0 {
+            return Ok(()); // No flush support, assume write-through
         }
-
-        // Acquire two request buffer slots atomically before allocating DMA/descs.
-        let mut buf_indices = [0usize; 2];
-        {
-            let mut buffers = self.req_buffers.lock();
-            let mut found = 0usize;
-            for (idx, b) in buffers.iter().enumerate() {
-                if !b.in_use {
-                    buf_indices[found] = idx;
-                    found += 1;
-                    if found == 2 {
-                        break;
-                    }
-                }
-            }
-            if found < 2 {
-                return Err(BlockError::Busy);
-            }
-            for i in 0..2 {
-                let slot = &mut buffers[buf_indices[i]];
-                slot.in_use = true;
-                slot.header.req_type = blk_types::VIRTIO_BLK_T_OUT;
-                slot.header.reserved = 0;
-                slot.header.sector = header_sectors[i];
-                slot.status = 0xFF;
-            }
-        }
-
-        let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
-        let header_status_dma_size = if header_size + 1 < 32 {
-            32
-        } else {
-            header_size + 1
-        };
-
-        let mut hdr_dmas: [Option<DmaBuffer>; 2] = [None, None];
-        let mut data_dmas: [Option<DmaBuffer>; 2] = [None, None];
-        let mut descs: [[u16; 3]; 2] = [[0; 3]; 2];
-        let mut desc_allocated = [0usize; 2];
-
-        let release_pre_submit =
-            |buf_indices: [usize; 2], descs: [[u16; 3]; 2], desc_allocated: [usize; 2]| {
-                for i in 0..2 {
-                    for k in 0..desc_allocated[i] {
-                        self.queue.free_desc(descs[i][k]);
-                    }
-                }
-                let mut buffers = self.req_buffers.lock();
-                for i in 0..2 {
-                    buffers[buf_indices[i]].in_use = false;
-                }
-            };
-
-        for i in 0..2 {
-            let hdr = match self.acquire_dma_buffer(header_status_dma_size, true) {
-                Ok(b) => b,
-                Err(_) => {
-                    release_pre_submit(buf_indices, descs, desc_allocated);
-                    return Err(BlockError::NoMem);
-                }
-            };
-            let data_buf = reqs[i].1;
-            let data = match self.acquire_dma_buffer(data_buf.len(), false) {
-                Ok(b) => b,
-                Err(_) => {
-                    drop(hdr);
-                    release_pre_submit(buf_indices, descs, desc_allocated);
-                    return Err(BlockError::NoMem);
-                }
-            };
-            for k in 0..3 {
-                match self.queue.alloc_desc() {
-                    Some(d) => {
-                        descs[i][k] = d;
-                        desc_allocated[i] = k + 1;
-                    }
-                    None => {
-                        drop(data);
-                        drop(hdr);
-                        release_pre_submit(buf_indices, descs, desc_allocated);
-                        return Err(BlockError::Busy);
-                    }
-                }
-            }
-            hdr_dmas[i] = Some(hdr);
-            data_dmas[i] = Some(data);
-        }
-
-        // Populate headers, copy payloads, wire descriptor chains, and publish metadata.
-        for i in 0..2 {
-            let hdr_dma = hdr_dmas[i].take().unwrap();
-            let data_dma = data_dmas[i].take().unwrap();
-            let buf = reqs[i].1;
-            let buf_len = buf.len();
-            unsafe {
-                let header = self.req_buffers.lock()[buf_indices[i]].header;
-                core::ptr::write(hdr_dma.virt_ptr() as *mut VirtioBlkReqHeader, header);
-                core::ptr::write(hdr_dma.virt_ptr().add(header_size), 0xFFu8);
-                core::ptr::copy_nonoverlapping(buf.as_ptr(), data_dma.virt_ptr(), buf_len);
-                if buf_len < data_dma.size() {
-                    core::ptr::write_bytes(
-                        data_dma.virt_ptr().add(buf_len),
-                        0,
-                        data_dma.size() - buf_len,
-                    );
-                }
-                let [desc0, desc1, desc2] = descs[i];
-                let d0 = self.queue.desc(desc0);
-                d0.addr = hdr_dma.iova();
-                d0.len = header_size as u32;
-                d0.flags = VRING_DESC_F_NEXT;
-                d0.next = desc1;
-
-                let d1 = self.queue.desc(desc1);
-                d1.addr = data_dma.iova();
-                d1.len = buf_len as u32;
-                d1.flags = VRING_DESC_F_NEXT;
-                d1.next = desc2;
-
-                let d2 = self.queue.desc(desc2);
-                d2.addr = hdr_dma.iova() + header_size as u64;
-                d2.len = 1;
-                d2.flags = VRING_DESC_F_WRITE;
-                d2.next = 0;
-            }
-            let mut buffers = self.req_buffers.lock();
-            buffers[buf_indices[i]].pending = Some(RequestMeta {
-                head: descs[i][0],
-                desc_chain: descs[i],
-                desc_count: 3,
-                header_status_dma: hdr_dma,
-                header_size,
-                kind: RequestKind::Write {
-                    data_dma,
-                    data_len: buf_len,
-                },
-                abandoned: false,
-            });
-        }
-
-        // Push both chains to avail ring and ring doorbell ONCE.
-        unsafe {
-            self.queue.push_avail(descs[0][0]);
-            self.queue.push_avail(descs[1][0]);
-        }
-        mb();
-        self.notify();
-
-        let mut wait = RequestWait::start();
-        let mut completed_count = 0usize;
-        let mut first_err: Option<BlockError> = None;
-
-        while wait_should_continue(completed_count < 2, self.queue.is_fatal(), wait.expired()) {
-            while let Some(used) = self.queue.pop_used() {
-                match self.complete_used_entry(used) {
-                    Some(RequestCompletion::Io(res)) => {
-                        completed_count += 1;
-                        match res {
-                            Ok(CompletedIo::Write(_)) => {}
-                            Ok(_) => {
-                                if first_err.is_none() {
-                                    first_err = Some(BlockError::Io);
-                                }
-                            }
-                            Err(e) => {
-                                if first_err.is_none() {
-                                    first_err = Some(e);
-                                }
-                            }
-                        }
-                    }
-                    Some(RequestCompletion::Flush(_)) => {
-                        klog!(
-                            Error,
-                            "[virtio-blk] unexpected flush completion during batched write wait"
-                        );
-                    }
-                    None => {}
-                }
-            }
-            if completed_count >= 2 {
-                break;
-            }
-            let _ = wait.spend();
-            core::hint::spin_loop();
-        }
-
-        if completed_count < 2 {
-            let mut abandoned_now = 0usize;
-            {
-                let mut buffers = self.req_buffers.lock();
-                for &idx in &buf_indices {
-                    if let Some(meta) = buffers[idx].pending.as_mut() {
-                        if !meta.abandoned {
-                            meta.abandoned = true;
-                            abandoned_now += 1;
-                        }
-                    }
-                }
-            }
-            if abandoned_now > 0 {
-                let _ = TIMEOUT_LEAKED_REQUESTS.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |v| v.checked_add(abandoned_now),
-                );
-            }
-            if let Err(BlockError::Offline) = self.reset_device(&_lock) {
-                return Err(BlockError::Offline);
-            }
-            return Err(BlockError::Io);
-        }
-
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.core.flush_with(
+            wait_mode,
+            current_dma_pool_mode,
+            alloc_dma_buffer,
+            || self.notify(),
+            |lock| self.reset_device(lock),
+        )
     }
 }
 
@@ -2389,7 +3280,7 @@ impl BlockDevice for VirtioBlkDevice {
                     // Single vector - use directly
                     // The request exclusively owns its writable destination.
                     let buf = bio.vecs[0].as_mut_slice();
-                    self.do_request(bio.sector, SyncRequestData::Read(buf))
+                    self.do_request(bio.sector, SyncRequestData::Read(buf), IoWaitMode::PollOnly)
                 } else {
                     // Multi-vector scatter-gather: process sequentially
                     let mut current_sector = bio.sector;
@@ -2410,7 +3301,11 @@ impl BlockDevice for VirtioBlkDevice {
 
                         // This vector remains owned by the request across the call.
                         let buf = bv.as_mut_slice();
-                        match self.do_request(current_sector, SyncRequestData::Read(buf)) {
+                        match self.do_request(
+                            current_sector,
+                            SyncRequestData::Read(buf),
+                            IoWaitMode::PollOnly,
+                        ) {
                             Ok(n) => {
                                 total_bytes += n;
                                 match current_sector.checked_add(sectors) {
@@ -2437,7 +3332,11 @@ impl BlockDevice for VirtioBlkDevice {
                 } else if bio.vecs.len() == 1 {
                     // Borrow initialized bytes from the owned vector.
                     let buf = bio.vecs[0].as_slice();
-                    self.do_request(bio.sector, SyncRequestData::Write(buf))
+                    self.do_request(
+                        bio.sector,
+                        SyncRequestData::Write(buf),
+                        IoWaitMode::PollOnly,
+                    )
                 } else {
                     // Multi-vector scatter-gather: process sequentially
                     let mut current_sector = bio.sector;
@@ -2458,7 +3357,11 @@ impl BlockDevice for VirtioBlkDevice {
 
                         // Borrow initialized bytes from the owned vector.
                         let buf = bv.as_slice();
-                        match self.do_request(current_sector, SyncRequestData::Write(buf)) {
+                        match self.do_request(
+                            current_sector,
+                            SyncRequestData::Write(buf),
+                            IoWaitMode::PollOnly,
+                        ) {
                             Ok(n) => {
                                 total_bytes += n;
                                 match current_sector.checked_add(sectors) {
@@ -2494,16 +3397,32 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
-        self.do_request(sector, SyncRequestData::Read(buf))
+        self.do_request(sector, SyncRequestData::Read(buf), IoWaitMode::PollOnly)
+    }
+
+    fn read_sync_sleepable(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        self.do_request(
+            sector,
+            SyncRequestData::Read(buf),
+            IoWaitMode::SleepIfPreemptible,
+        )
     }
 
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
-        self.do_request(sector, SyncRequestData::Write(buf))
+        self.do_request(sector, SyncRequestData::Write(buf), IoWaitMode::PollOnly)
+    }
+
+    fn write_sync_sleepable(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        self.do_request(
+            sector,
+            SyncRequestData::Write(buf),
+            IoWaitMode::SleepIfPreemptible,
+        )
     }
 
     fn write_batch_sync(&self, writes: &[(u64, &[u8])]) -> Result<(), BlockError> {
-        if writes.len() == 2 && mm::dma::is_iommu_legacy() {
-            match self.do_write_pair([writes[0], writes[1]]) {
+        if writes.len() == 2 && current_dma_pool_mode() != DmaPoolMode::Bypass {
+            match self.do_write_pair([writes[0], writes[1]], IoWaitMode::PollOnly) {
                 Ok(()) => return Ok(()),
                 Err(BlockError::Busy | BlockError::NoMem) => {
                     // Fall through to sequential single-request path under pressure.
@@ -2512,11 +3431,14 @@ impl BlockDevice for VirtioBlkDevice {
             }
         }
         for (idx, &(sector, buf)) in writes.iter().enumerate() {
-            let written = match self.do_request(sector, SyncRequestData::Write(buf)) {
-                Ok(written) => written,
-                Err(BlockError::NoMem | BlockError::Busy) if idx > 0 => return Err(BlockError::Io),
-                Err(e) => return Err(e),
-            };
+            let written =
+                match self.do_request(sector, SyncRequestData::Write(buf), IoWaitMode::PollOnly) {
+                    Ok(written) => written,
+                    Err(BlockError::NoMem | BlockError::Busy) if idx > 0 => {
+                        return Err(BlockError::Io)
+                    }
+                    Err(e) => return Err(e),
+                };
             if written != buf.len() {
                 return Err(BlockError::Io);
             }
@@ -2540,208 +3462,17 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        // Reject I/O immediately if device is failed/resetting.
-        if self.device_failed.load(Ordering::Acquire) {
-            return Err(BlockError::Offline);
+        self.flush_with_mode(IoWaitMode::PollOnly)
+    }
+
+    fn flush_sleepable(&self) -> Result<(), BlockError> {
+        self.flush_with_mode(IoWaitMode::SleepIfPreemptible)
+    }
+
+    fn commit_published(&self) {
+        if let Some(msi) = self.msi.lock().as_mut() {
+            msi.commit_mmio();
         }
-
-        if self.features & blk_features::VIRTIO_BLK_F_FLUSH == 0 {
-            return Ok(()); // No flush support, assume write-through
-        }
-
-        let _lock = self.lock.lock();
-        if self.device_failed.load(Ordering::Acquire) {
-            return Err(BlockError::Offline);
-        }
-
-        // Recover a poisoned queue before issuing a standalone
-        // flush; otherwise a malformed completion with no pending I/O would
-        // leave every later flush permanently Busy.
-        if self.queue.is_fatal() {
-            self.reset_device(&_lock)?;
-        }
-
-        // Acquire a request buffer slot
-        let buf_idx = {
-            let mut buffers = self.req_buffers.lock();
-            let idx = buffers.iter().position(|b| !b.in_use);
-            match idx {
-                Some(i) => {
-                    buffers[i].in_use = true;
-                    buffers[i].header.req_type = blk_types::VIRTIO_BLK_T_FLUSH;
-                    buffers[i].header.reserved = 0;
-                    buffers[i].header.sector = 0; // Sector is ignored for flush
-                    buffers[i].status = 0xFF;
-                    i
-                }
-                None => return Err(BlockError::Busy),
-            }
-        };
-
-        // DMA buffer for header + status with on-demand IOMMU mapping
-        let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
-        let header_status_dma_size = if header_size + 1 < 32 {
-            32
-        } else {
-            header_size + 1
-        };
-        let header_status_dma = match self.acquire_dma_buffer(header_status_dma_size, true) {
-            Ok(buf) => buf,
-            Err(_) => {
-                self.req_buffers.lock()[buf_idx].in_use = false;
-                return Err(log_request_failure("flush", 0, 0, BlockError::NoMem));
-            }
-        };
-
-        // Write header and initialize status byte
-        unsafe {
-            let header = {
-                let buffers = self.req_buffers.lock();
-                buffers[buf_idx].header
-            };
-            core::ptr::write(
-                header_status_dma.virt_ptr() as *mut VirtioBlkReqHeader,
-                header,
-            );
-            core::ptr::write(header_status_dma.virt_ptr().add(header_size), 0xFFu8);
-        }
-        let header_phys = header_status_dma.iova();
-        let status_phys = header_status_dma.iova() + header_size as u64;
-
-        // Allocate descriptors (header + status, no data buffer for flush)
-        let desc0 = match self.queue.alloc_desc() {
-            Some(d) => d,
-            None => {
-                // DmaBuffer is dropped automatically here
-                self.req_buffers.lock()[buf_idx].in_use = false;
-                return Err(BlockError::Busy);
-            }
-        };
-        let desc1 = match self.queue.alloc_desc() {
-            Some(d) => d,
-            None => {
-                self.queue.free_desc(desc0);
-                // DmaBuffer is dropped automatically here
-                self.req_buffers.lock()[buf_idx].in_use = false;
-                return Err(BlockError::Busy);
-            }
-        };
-
-        unsafe {
-            // Descriptor 0: Header (device reads)
-            let d0 = self.queue.desc(desc0);
-            d0.addr = header_phys;
-            d0.len = core::mem::size_of::<VirtioBlkReqHeader>() as u32;
-            d0.flags = VRING_DESC_F_NEXT;
-            d0.next = desc1;
-
-            // Descriptor 1: Status (device writes)
-            let d1 = self.queue.desc(desc1);
-            d1.addr = status_phys;
-            d1.len = 1;
-            d1.flags = VRING_DESC_F_WRITE;
-            d1.next = 0;
-        }
-
-        // Store request metadata BEFORE pushing to available ring
-        // DmaBuffer is moved into RequestMeta, ownership transferred
-        {
-            let mut buffers = self.req_buffers.lock();
-            buffers[buf_idx].pending = Some(RequestMeta {
-                head: desc0,
-                desc_chain: [desc0, desc1, 0], // Only 2 descriptors for flush
-                desc_count: 2,
-                header_status_dma,
-                header_size,
-                kind: RequestKind::Flush,
-                abandoned: false,
-            });
-        }
-
-        unsafe {
-            // Push to available ring
-            self.queue.push_avail(desc0);
-        }
-
-        // Notify device
-        mb();
-        self.notify();
-
-        // Poll for completion using proper request matching
-        let mut wait = RequestWait::start();
-        let mut completion: Option<Result<(), BlockError>> = None;
-
-        while wait_should_continue(completion.is_none(), self.queue.is_fatal(), wait.expired()) {
-            // Process all pending completions
-            while let Some(used) = self.queue.pop_used() {
-                match self.complete_used_entry(used) {
-                    Some(RequestCompletion::Flush(res)) => {
-                        completion = Some(res);
-                        break;
-                    }
-                    Some(RequestCompletion::Io(_)) => {
-                        // Unexpected I/O completion during flush wait
-                        klog!(Error,
-                            "[virtio-blk] unexpected I/O completion while waiting for flush head={}",
-                            desc0
-                        );
-                    }
-                    None => {
-                        // Stale completion handled, continue polling
-                    }
-                }
-            }
-
-            if completion.is_some() {
-                break;
-            }
-
-            let _ = wait.spend();
-            core::hint::spin_loop();
-        }
-
-        // Handle timeout by marking request as abandoned
-        let result = match completion {
-            Some(res) => res,
-            None => {
-                // Timeout - mark request as abandoned (resources freed on late completion)
-                let leaked = TIMEOUT_LEAKED_REQUESTS.fetch_add(1, Ordering::Relaxed) + 1;
-                {
-                    let mut buffers = self.req_buffers.lock();
-                    if let Some(meta) = buffers[buf_idx].pending.as_mut() {
-                        meta.abandoned = true;
-                    }
-                }
-                let spins_spent = wait.spins_spent();
-                if self.queue.is_fatal() {
-                    klog!(
-                        Error,
-                        "[virtio-blk] flush aborted by used-ring quarantine head={} spins={}, buffers pinned (reset required, total leaked={})",
-                        desc0,
-                        spins_spent,
-                        leaked
-                    );
-                } else {
-                    klog!(
-                        Error,
-                        "[virtio-blk] flush wait budget expired head={} spins={}, buffers pinned (reset required, total leaked={})",
-                        desc0,
-                        spins_spent,
-                        leaked
-                    );
-                }
-                // Attempt device reset to recover resources.
-                if let Err(BlockError::Offline) = self.reset_device(&_lock) {
-                    return Err(BlockError::Offline);
-                }
-                return Err(BlockError::Io);
-            }
-        };
-
-        // Resources are now freed by complete_used_entry()
-        // No need to free DMA buffers or release buffer slot here
-
-        result
     }
 
     fn rollback_unpublished(&self) -> Result<(), BlockError> {
@@ -2749,8 +3480,8 @@ impl BlockDevice for VirtioBlkDevice {
         // If block-registry or devfs admission fails after DRIVER_OK, serialize
         // against I/O, make failure sticky, and prove DMA quiescence before the
         // RAII probe guard releases queue/IOMMU ownership.
-        let _lock = self.lock.lock();
-        self.device_failed.store(true, Ordering::Release);
+        let lock = self.core.lock.lock();
+        self.core.device_failed.store(true, Ordering::Release);
 
         const PUBLICATION_RESET_ACK_SPINS: u32 = 1_000_000;
         let reset_acked = unsafe {
@@ -2759,6 +3490,8 @@ impl BlockDevice for VirtioBlkDevice {
         };
         mb();
         if reset_acked {
+            self.core.has_msix.store(false, Ordering::Release);
+            drop(self.msi.lock().take());
             return Ok(());
         }
 
@@ -2768,9 +3501,14 @@ impl BlockDevice for VirtioBlkDevice {
         // error and makes the probe guard quarantine the final Arc. We still
         // disable BME, detach any IOMMU entry, and quarantine the ring DMA as
         // defense in depth.
+        self.core.has_msix.store(false, Ordering::Release);
+        if let Some(msi) = self.msi.lock().take() {
+            msi.quarantine();
+        }
         if let Some(ring_dma) = self.virtqueue_dma.lock().take() {
             core::mem::forget(ring_dma);
         }
+        self.core.quarantine_on_unacked_reset_locked(&lock);
         let teardown = contain_unacked_pci_reset(
             self.pci_id,
             self.iommu_attached,
@@ -2866,13 +3604,16 @@ where
 /// Quarantine every in-flight request slot so its `DmaBuffer`s are never
 /// returned to the page allocator while a failed/unacked device might still
 /// hold stale references.
-fn quarantine_in_flight_buffers<T>(buffers: &mut [RequestSlot<T>]) {
+fn quarantine_in_flight_buffers<M, C>(buffers: &mut [RequestSlot<M, C>]) {
     for buffer in buffers.iter_mut() {
         if !buffer.in_use {
             continue;
         }
         if let Some(m) = buffer.pending.take() {
             core::mem::forget(m);
+        }
+        if let Some(c) = buffer.completion.take() {
+            core::mem::forget(c);
         }
         // Keep in_use=true: slot must not look free while descs/DMA are
         // quarantined.
@@ -2881,6 +3622,7 @@ fn quarantine_in_flight_buffers<T>(buffers: &mut [RequestSlot<T>]) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use alloc::vec;
 
@@ -3253,11 +3995,13 @@ mod tests {
         // Case (a): surprise-removed device whose PCI config reads return 0xFFFF.
         let drops_gone = AtomicUsize::new(0);
         let detached_gone = AtomicUsize::new(0);
-        let mut slots_gone = [RequestSlot {
+        let mut slots_gone = [RequestSlot::<_, ()> {
             header: VirtioBlkReqHeader::default(),
             status: 0,
             in_use: true,
+            generation: 0,
             pending: Some(DropTrackedDma(&drops_gone)),
+            completion: None,
         }];
         let outcome_gone = contain_unacked_pci_reset(
             Some(pci_id),
@@ -3302,11 +4046,13 @@ mod tests {
         // Case (b): hostile/faulty device whose BME stays set on readback and IOMMU detach fails.
         let drops_stuck = AtomicUsize::new(0);
         let detached_stuck = AtomicUsize::new(0);
-        let mut slots_stuck = [RequestSlot {
+        let mut slots_stuck = [RequestSlot::<_, ()> {
             header: VirtioBlkReqHeader::default(),
             status: 0,
             in_use: true,
+            generation: 0,
             pending: Some(DropTrackedDma(&drops_stuck)),
+            completion: None,
         }];
         let outcome_stuck = contain_unacked_pci_reset(
             Some(pci_id),
@@ -3341,5 +4087,621 @@ mod tests {
             |_id| unreachable!("MMIO has no IOMMU PCI id"),
         );
         assert_eq!(outcome_mmio, None);
+    }
+
+    struct FakeDmaBuf {
+        storage: alloc::boxed::Box<[u8]>,
+        iommu_mapped: bool,
+        scrubs: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl FakeDmaBuf {
+        fn new(
+            size: usize,
+            iommu_mapped: bool,
+            fill_byte: u8,
+            scrubs: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        ) -> Self {
+            let rounded = size.max(4096).next_multiple_of(4096);
+            let storage = vec![fill_byte; rounded].into_boxed_slice();
+            Self {
+                storage,
+                iommu_mapped,
+                scrubs,
+                drops,
+            }
+        }
+    }
+
+    impl PoolDmaBuf for FakeDmaBuf {
+        fn iova(&self) -> u64 {
+            self.storage.as_ptr() as u64
+        }
+
+        fn virt_ptr(&self) -> *mut u8 {
+            self.storage.as_ptr() as *mut u8
+        }
+
+        fn size(&self) -> usize {
+            self.storage.len()
+        }
+
+        fn is_iommu_mapped(&self) -> bool {
+            self.iommu_mapped
+        }
+
+        fn scrub_all(&self) {
+            self.scrubs.fetch_add(1, Ordering::SeqCst);
+            unsafe {
+                scrub_volatile_zero(self.virt_ptr(), self.size());
+            }
+        }
+    }
+
+    impl Drop for FakeDmaBuf {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct HostVirtQueueBacking {
+        _desc_mem: alloc::boxed::Box<[VringDesc]>,
+        _avail_mem: alloc::boxed::Box<[u16]>,
+        _used_mem: alloc::boxed::Box<[u64]>,
+    }
+
+    unsafe impl Send for HostVirtQueueBacking {}
+    unsafe impl Sync for HostVirtQueueBacking {}
+
+    fn build_host_virtio_core(
+        queue_size: u16,
+    ) -> (Arc<VirtioBlkCore<FakeDmaBuf>>, HostVirtQueueBacking) {
+        let mut desc_mem = vec![
+            VringDesc {
+                addr: 0,
+                len: 0,
+                flags: 0,
+                next: 0,
+            };
+            queue_size as usize
+        ]
+        .into_boxed_slice();
+        let avail_u16s = (4 + 2 * queue_size as usize + 2).div_ceil(2);
+        let mut avail_mem = vec![0u16; avail_u16s].into_boxed_slice();
+        let used_u64s = (4 + 8 * queue_size as usize + 2).div_ceil(8);
+        let mut used_mem = vec![0u64; used_u64s].into_boxed_slice();
+
+        let desc_ptr = desc_mem.as_mut_ptr();
+        let avail_ptr = avail_mem.as_mut_ptr() as *mut VringAvail;
+        let used_ptr = used_mem.as_mut_ptr() as *mut VringUsed;
+
+        let mut free_list = Vec::with_capacity(queue_size as usize);
+        for i in (0..queue_size).rev() {
+            free_list.push(i);
+        }
+        let alloc_bitmap = vec![false; queue_size as usize];
+
+        let queue = VirtQueue {
+            size: queue_size,
+            notify_off: 0,
+            desc: desc_ptr,
+            avail: avail_ptr,
+            used: used_ptr,
+            free_head: AtomicU16::new(0),
+            free_list: Mutex::new(free_list),
+            alloc_bitmap: Mutex::new(alloc_bitmap),
+            last_used_idx: AtomicU16::new(0),
+            desc_phys: desc_ptr as u64,
+            avail_phys: avail_ptr as u64,
+            used_phys: used_ptr as u64,
+            fatal: AtomicBool::new(false),
+        };
+        let mut slots = Vec::with_capacity(MAX_PENDING);
+        for _ in 0..MAX_PENDING {
+            slots.push(RequestSlot {
+                header: VirtioBlkReqHeader::default(),
+                status: 0,
+                in_use: false,
+                generation: 0,
+                pending: None,
+                completion: None,
+            });
+        }
+        let core = Arc::new(VirtioBlkCore::new(queue, slots, VIRTIO_BLK_WAIT_CHANNEL));
+        core.queue.set_interrupts_enabled(false);
+        (
+            core,
+            HostVirtQueueBacking {
+                _desc_mem: desc_mem,
+                _avail_mem: avail_mem,
+                _used_mem: used_mem,
+            },
+        )
+    }
+
+    #[test]
+    fn block6_virtio_blk_iommu_dma_pool_reuses_and_scrubs_and_quarantines() {
+        let (core, _backing) = build_host_virtio_core(32);
+        let allocs = Arc::new(AtomicUsize::new(0));
+        let scrubs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let make_buf = |sz: usize| -> Result<FakeDmaBuf, ()> {
+            allocs.fetch_add(1, Ordering::SeqCst);
+            Ok(FakeDmaBuf::new(
+                sz,
+                true,
+                0,
+                Arc::clone(&scrubs),
+                Arc::clone(&drops),
+            ))
+        };
+
+        // First acquire in IOMMU-active mode allocates 1 header + 1 4KiB data buffer.
+        let hdr = core
+            .acquire_dma_buffer(DmaPoolMode::IommuActive, 32, true, make_buf)
+            .unwrap();
+        let data = core
+            .acquire_dma_buffer(DmaPoolMode::IommuActive, 4096, false, make_buf)
+            .unwrap();
+        assert_eq!(allocs.load(Ordering::SeqCst), 2);
+
+        // Dirty both buffers with secret bytes, then recycle into IOMMU pool.
+        unsafe {
+            core::ptr::write_bytes(hdr.virt_ptr(), 0xA5, hdr.size());
+            core::ptr::write_bytes(data.virt_ptr(), 0x5A, data.size());
+        }
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, hdr, true);
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, data, false);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "IOMMU buffers must remain persistently pooled instead of unmapped every request"
+        );
+        assert_eq!(
+            scrubs.load(Ordering::SeqCst),
+            2,
+            "recycled IOMMU buffers must be scrubbed before re-entering the pool"
+        );
+
+        // Re-acquiring must hit the pool (zero new allocations) and yield all-zero buffers.
+        let hdr2 = core
+            .acquire_dma_buffer(DmaPoolMode::IommuActive, 32, true, make_buf)
+            .unwrap();
+        let data2 = core
+            .acquire_dma_buffer(DmaPoolMode::IommuActive, 4096, false, make_buf)
+            .unwrap();
+        assert_eq!(allocs.load(Ordering::SeqCst), 2);
+        let hdr_slice = unsafe { core::slice::from_raw_parts(hdr2.virt_ptr(), hdr2.size()) };
+        let data_slice = unsafe { core::slice::from_raw_parts(data2.virt_ptr(), data2.size()) };
+        assert!(hdr_slice.iter().all(|&b| b == 0));
+        assert!(data_slice.iter().all(|&b| b == 0));
+
+        // Return to pool and quarantine: buffers must be forgotten (never dropped/freed).
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, hdr2, true);
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, data2, false);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        {
+            let lock = core.lock.lock();
+            core.quarantine_on_unacked_reset_locked(&lock);
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "quarantined IOMMU pool buffers must never drop back to allocator"
+        );
+        // Any late recycle after quarantine must also forget instead of dropping.
+        let late = FakeDmaBuf::new(4096, true, 0, Arc::clone(&scrubs), Arc::clone(&drops));
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, late, false);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn block6_virtio_blk_multi_inflight_out_of_order_and_no_redundant_read_zeroing() {
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let (core, _backing) = build_host_virtio_core(32);
+        let allocs = Arc::new(AtomicUsize::new(0));
+        let scrubs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let notifies = Arc::new(AtomicUsize::new(0));
+
+        // Wave 1: 3 concurrent IOMMU-mode reads simultaneously in flight.
+        // Stamp freshly allocated buffers with sentinel 0x5E so the mock device
+        // can verify `do_request_with` did NOT redundantly memset read bounce
+        // buffers before submission (freshly allocated/recycled buffers are
+        // already zeroed in production).
+        let core_dev = Arc::clone(&core);
+        let dev_handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut heads = [0u16; 3];
+            // Wait until ALL 3 requests are simultaneously posted to the avail ring
+            // before publishing ANY completion. This fails if `self.lock` is held
+            // across the wait.
+            loop {
+                let avail_idx = unsafe { read_volatile(&(*core_dev.queue.avail).idx) };
+                if avail_idx >= 3 {
+                    for (i, head) in heads.iter_mut().enumerate() {
+                        *head =
+                            unsafe { read_volatile((*core_dev.queue.avail).ring.as_ptr().add(i)) };
+                    }
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for 3 simultaneous in-flight virtio-blk requests (avail.idx={})",
+                    avail_idx
+                );
+                thread::yield_now();
+            }
+
+            // Verify all 3 chains, confirm read bounce buffers were NOT pre-zeroed,
+            // fill unique sector payloads, and complete in REVERSE (out-of-order) sequence!
+            for (pos, &head) in heads.iter().rev().enumerate() {
+                unsafe {
+                    let d0 = *core_dev.queue.desc(head);
+                    let d1 = *core_dev.queue.desc(d0.next);
+                    let d2 = *core_dev.queue.desc(d1.next);
+                    let hdr = read_volatile(d0.addr as *const VirtioBlkReqHeader);
+                    assert_eq!(hdr.req_type, blk_types::VIRTIO_BLK_T_IN);
+                    let data_ptr = d1.addr as *mut u8;
+                    assert_eq!(
+                        read_volatile(data_ptr),
+                        0x5E,
+                        "read path must not redundantly zero pre-cleaned DMA bounce buffer"
+                    );
+                    let fill = (hdr.sector as u8).wrapping_mul(3).wrapping_add(1);
+                    core::ptr::write_bytes(data_ptr, fill, d1.len as usize);
+                    write_volatile(d2.addr as *mut u8, 0u8);
+
+                    let used = core_dev.queue.used;
+                    let slot = (*used).ring.as_mut_ptr().add(pos);
+                    write_volatile(
+                        slot,
+                        VringUsedElem {
+                            id: u32::from(head),
+                            len: d1.len + 1,
+                        },
+                    );
+                    mb();
+                    write_volatile(&mut (*used).idx, (pos + 1) as u16);
+                }
+            }
+
+            // Wave 2: 3 more concurrent reads to prove 100% persistent IOMMU pool reuse.
+            let mut heads2 = [0u16; 3];
+            loop {
+                let avail_idx = unsafe { read_volatile(&(*core_dev.queue.avail).idx) };
+                if avail_idx >= 6 {
+                    for (i, head) in heads2.iter_mut().enumerate() {
+                        *head = unsafe {
+                            read_volatile(
+                                (*core_dev.queue.avail)
+                                    .ring
+                                    .as_ptr()
+                                    .add((3 + i) % core_dev.queue.size as usize),
+                            )
+                        };
+                    }
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for wave-2 requests"
+                );
+                thread::yield_now();
+            }
+
+            for (pos, &head) in heads2.iter().rev().enumerate() {
+                unsafe {
+                    let d0 = *core_dev.queue.desc(head);
+                    let d1 = *core_dev.queue.desc(d0.next);
+                    let d2 = *core_dev.queue.desc(d1.next);
+                    let hdr = read_volatile(d0.addr as *const VirtioBlkReqHeader);
+                    let data_ptr = d1.addr as *mut u8;
+                    // Recycled pool buffers were scrubbed to 0x00 on return.
+                    assert_eq!(read_volatile(data_ptr), 0x00);
+                    let fill = (hdr.sector as u8).wrapping_add(0x40);
+                    core::ptr::write_bytes(data_ptr, fill, d1.len as usize);
+                    write_volatile(d2.addr as *mut u8, 0u8);
+
+                    let used = core_dev.queue.used;
+                    let idx = (3 + pos) % core_dev.queue.size as usize;
+                    write_volatile(
+                        (*used).ring.as_mut_ptr().add(idx),
+                        VringUsedElem {
+                            id: u32::from(head),
+                            len: d1.len + 1,
+                        },
+                    );
+                    mb();
+                    write_volatile(&mut (*used).idx, (4 + pos) as u16);
+                }
+            }
+        });
+
+        let mut wave1 = Vec::new();
+        for sector in [10u64, 20, 30] {
+            let core_t = Arc::clone(&core);
+            let allocs_t = Arc::clone(&allocs);
+            let scrubs_t = Arc::clone(&scrubs);
+            let drops_t = Arc::clone(&drops);
+            let notifies_t = Arc::clone(&notifies);
+            wave1.push(thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                let res = core_t.do_request_with(
+                    sector,
+                    sector,
+                    SyncRequestData::Read(&mut buf),
+                    IoWaitMode::PollOnly,
+                    || DmaPoolMode::IommuActive,
+                    |sz| -> Result<FakeDmaBuf, ()> {
+                        allocs_t.fetch_add(1, Ordering::SeqCst);
+                        Ok(FakeDmaBuf::new(
+                            sz,
+                            true,
+                            0x5E,
+                            Arc::clone(&scrubs_t),
+                            Arc::clone(&drops_t),
+                        ))
+                    },
+                    || {
+                        notifies_t.fetch_add(1, Ordering::SeqCst);
+                    },
+                    |_| Err(BlockError::Offline),
+                );
+                (sector, res, buf)
+            }));
+        }
+
+        for handle in wave1 {
+            let (sector, res, buf) = handle.join().unwrap();
+            assert_eq!(res, Ok(512));
+            let expected = (sector as u8).wrapping_mul(3).wrapping_add(1);
+            assert!(
+                buf.iter().all(|&b| b == expected),
+                "sector {} got mismatched payload byte {:#x} (expected {:#x})",
+                sector,
+                buf[0],
+                expected
+            );
+        }
+        let allocs_after_wave1 = allocs.load(Ordering::SeqCst);
+        assert_eq!(
+            allocs_after_wave1, 6,
+            "3 headers + 3 data buffers in wave 1"
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let mut wave2 = Vec::new();
+        for sector in [40u64, 50, 60] {
+            let core_t = Arc::clone(&core);
+            let allocs_t = Arc::clone(&allocs);
+            let scrubs_t = Arc::clone(&scrubs);
+            let drops_t = Arc::clone(&drops);
+            let notifies_t = Arc::clone(&notifies);
+            wave2.push(thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                let res = core_t.do_request_with(
+                    sector,
+                    sector,
+                    SyncRequestData::Read(&mut buf),
+                    IoWaitMode::PollOnly,
+                    || DmaPoolMode::IommuActive,
+                    |sz| -> Result<FakeDmaBuf, ()> {
+                        allocs_t.fetch_add(1, Ordering::SeqCst);
+                        Ok(FakeDmaBuf::new(
+                            sz,
+                            true,
+                            0x5E,
+                            Arc::clone(&scrubs_t),
+                            Arc::clone(&drops_t),
+                        ))
+                    },
+                    || {
+                        notifies_t.fetch_add(1, Ordering::SeqCst);
+                    },
+                    |_| Err(BlockError::Offline),
+                );
+                (sector, res, buf)
+            }));
+        }
+
+        for handle in wave2 {
+            let (sector, res, buf) = handle.join().unwrap();
+            assert_eq!(res, Ok(512));
+            let expected = (sector as u8).wrapping_add(0x40);
+            assert!(buf.iter().all(|&b| b == expected));
+        }
+        dev_handle.join().unwrap();
+
+        assert_eq!(
+            allocs.load(Ordering::SeqCst),
+            allocs_after_wave1,
+            "wave 2 must reuse persistent IOMMU DMA pool with ZERO new allocations"
+        );
+        assert!(scrubs.load(Ordering::SeqCst) >= 12);
+    }
+
+    #[test]
+    fn block6_virtio_blk_sleepable_wait_uses_msix_and_poll_only_never_sleeps() {
+        use crate::request_wait::{install_test_wait_hooks, BlockIoWaitHooks, BlockWaitStep};
+        use std::sync::{Condvar, Mutex as StdMutex};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        static MOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
+        static MOCK_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static MOCK_WAKE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static MOCK_CV: std::sync::LazyLock<(StdMutex<u64>, Condvar)> =
+            std::sync::LazyLock::new(|| (StdMutex::new(0), Condvar::new()));
+
+        fn mock_can_sleep() -> bool {
+            true
+        }
+        fn mock_epoch(_ch: u64) -> u64 {
+            MOCK_EPOCH.load(Ordering::Acquire)
+        }
+        fn mock_wait_since(_ch: u64, expected: u64, _timeout_ns: u64) -> BlockWaitStep {
+            MOCK_WAIT_CALLS.fetch_add(1, Ordering::SeqCst);
+            let (lock, cv) = &*MOCK_CV;
+            let mut guard = lock.lock().unwrap();
+            if *guard == expected {
+                let (g, _) = cv.wait_timeout(guard, Duration::from_millis(50)).unwrap();
+                guard = g;
+            }
+            if *guard != expected {
+                BlockWaitStep::Woken
+            } else {
+                BlockWaitStep::TimedOut
+            }
+        }
+        fn mock_wake_all(_ch: u64) {
+            MOCK_WAKE_CALLS.fetch_add(1, Ordering::SeqCst);
+            let (lock, cv) = &*MOCK_CV;
+            let mut guard = lock.lock().unwrap();
+            *guard = guard.wrapping_add(1);
+            MOCK_EPOCH.store(*guard, Ordering::Release);
+            cv.notify_all();
+        }
+
+        MOCK_WAIT_CALLS.store(0, Ordering::SeqCst);
+        MOCK_WAKE_CALLS.store(0, Ordering::SeqCst);
+        let _hook_guard = install_test_wait_hooks(BlockIoWaitHooks {
+            can_sleep: mock_can_sleep,
+            wake_epoch: mock_epoch,
+            wait_since: mock_wait_since,
+            wake_all: mock_wake_all,
+        });
+
+        let (core, _backing) = build_host_virtio_core(16);
+        core.has_msix.store(true, Ordering::Release);
+        core.queue.set_interrupts_enabled(false);
+        let scrubs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        // 1) PollOnly must NEVER sleep or unmask avail interrupts, even when can_sleep() == true.
+        let core_poll = Arc::clone(&core);
+        let poll_dev = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while unsafe { read_volatile(&(*core_poll.queue.avail).idx) } < 1 {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(2));
+            let flags = unsafe { read_volatile(&(*core_poll.queue.avail).flags) };
+            assert_ne!(
+                flags & VRING_AVAIL_F_NO_INTERRUPT,
+                0,
+                "PollOnly must keep VRING_AVAIL_F_NO_INTERRUPT set"
+            );
+            unsafe {
+                let head = read_volatile((*core_poll.queue.avail).ring.as_ptr());
+                let d0 = *core_poll.queue.desc(head);
+                let d1 = *core_poll.queue.desc(d0.next);
+                write_volatile(d1.addr as *mut u8, 0u8);
+                write_volatile(
+                    (*core_poll.queue.used).ring.as_mut_ptr(),
+                    VringUsedElem {
+                        id: u32::from(head),
+                        len: 1,
+                    },
+                );
+                mb();
+                write_volatile(&mut (*core_poll.queue.used).idx, 1);
+            }
+        });
+
+        let s1 = Arc::clone(&scrubs);
+        let d1 = Arc::clone(&drops);
+        core.flush_with(
+            IoWaitMode::PollOnly,
+            || DmaPoolMode::IommuActive,
+            move |sz| -> Result<FakeDmaBuf, ()> {
+                Ok(FakeDmaBuf::new(
+                    sz,
+                    true,
+                    0,
+                    Arc::clone(&s1),
+                    Arc::clone(&d1),
+                ))
+            },
+            || {},
+            |_| Err(BlockError::Offline),
+        )
+        .expect("PollOnly flush must succeed");
+        poll_dev.join().unwrap();
+        assert_eq!(
+            MOCK_WAIT_CALLS.load(Ordering::SeqCst),
+            0,
+            "PollOnly must never invoke sleepable wait hooks"
+        );
+
+        // 2) SleepIfPreemptible must unmask interrupts while parked, sleep via hook,
+        //    wake cleanly on IRQ wake, and re-suppress interrupts afterward.
+        let core_sleep = Arc::clone(&core);
+        let sleep_dev = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while MOCK_WAIT_CALLS.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for SleepIfPreemptible waiter to park"
+                );
+                thread::yield_now();
+            }
+            let flags = unsafe { read_volatile(&(*core_sleep.queue.avail).flags) };
+            assert_eq!(
+                flags & VRING_AVAIL_F_NO_INTERRUPT,
+                0,
+                "SleepIfPreemptible must unmask MSI-X interrupts while parked"
+            );
+            unsafe {
+                let head = read_volatile((*core_sleep.queue.avail).ring.as_ptr().add(1));
+                let d0 = *core_sleep.queue.desc(head);
+                let d1 = *core_sleep.queue.desc(d0.next);
+                write_volatile(d1.addr as *mut u8, 0u8);
+                write_volatile(
+                    (*core_sleep.queue.used).ring.as_mut_ptr().add(1),
+                    VringUsedElem {
+                        id: u32::from(head),
+                        len: 1,
+                    },
+                );
+                mb();
+                write_volatile(&mut (*core_sleep.queue.used).idx, 2);
+            }
+            // Simulate MSI-X IRQ + SoftirqVec::Block wake.
+            mock_wake_all(VIRTIO_BLK_WAIT_CHANNEL);
+        });
+
+        let s2 = Arc::clone(&scrubs);
+        let d2 = Arc::clone(&drops);
+        core.flush_with(
+            IoWaitMode::SleepIfPreemptible,
+            || DmaPoolMode::IommuActive,
+            move |sz| -> Result<FakeDmaBuf, ()> {
+                Ok(FakeDmaBuf::new(
+                    sz,
+                    true,
+                    0,
+                    Arc::clone(&s2),
+                    Arc::clone(&d2),
+                ))
+            },
+            || {},
+            |_| Err(BlockError::Offline),
+        )
+        .expect("SleepIfPreemptible flush must succeed");
+        sleep_dev.join().unwrap();
+        assert!(MOCK_WAIT_CALLS.load(Ordering::SeqCst) >= 1);
+        let flags_after = unsafe { read_volatile(&(*core.queue.avail).flags) };
+        assert_ne!(
+            flags_after & VRING_AVAIL_F_NO_INTERRUPT,
+            0,
+            "interrupts must be re-suppressed once no sleepable waiters remain"
+        );
     }
 }

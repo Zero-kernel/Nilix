@@ -948,6 +948,12 @@ fn probe_mmio_bar_locked(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
 /// outside BAR0) while MSE/BME are still disabled during controller bring-up.
 pub fn preprobe_msix_bar(bdf: PciBdf) -> Option<PreprobedMsixBar> {
     let _guard = iommu::PCI_CONFIG_LOCK.lock();
+    preprobe_msix_bar_under_pci_lock(bdf)
+}
+
+/// Same as [`preprobe_msix_bar`], for callers already holding
+/// `iommu::PCI_CONFIG_LOCK` (e.g., `block::pci::probe_virtio_blk_with_msix`).
+pub(crate) fn preprobe_msix_bar_under_pci_lock(bdf: PciBdf) -> Option<PreprobedMsixBar> {
     let cap = walk_standard_capabilities(|off| config_read32_locked(bdf, off), PCI_CAP_ID_MSIX)?;
     if (cap as u16) + 12 > 0x100 {
         return None;
