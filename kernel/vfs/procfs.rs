@@ -3231,9 +3231,7 @@ impl ProcPidMapsOpenInode {
             .map(|(lo, hi)| {
                 let madv = match self.kind {
                     MapsStreamKind::Maps => 0u8,
-                    MapsStreamKind::Smaps => {
-                        range_madv_flags_union(&mm, lo as usize, hi as usize)
-                    }
+                    MapsStreamKind::Smaps => range_madv_flags_union(&mm, lo as usize, hi as usize),
                 };
                 (lo, hi, madv)
             })
