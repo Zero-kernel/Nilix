@@ -236,12 +236,21 @@ impl Ext2Fs {
             let per_uid = self.mapping_per_uid_budget_bytes() as u64;
             let add = bytes as u64;
             let inode_owner = mm::OwnerKey::FsHostUid(inode_uid);
-            let inode_used = self.mapping_ledger.owner_used(inode_owner);
+            let inode_used = self
+                .mapping_ledger
+                .owner_used(inode_owner)
+                .saturating_add(self.buffered_mapping_ledger.owner_used(inode_owner));
             if inode_used.checked_add(add).is_none_or(|v| v > per_uid) {
                 return Err(FsError::NoSpace);
             }
             if quota.principal.owner != inode_owner {
-                let caller_used = self.mapping_ledger.owner_used(quota.principal.owner);
+                let caller_used = self
+                    .mapping_ledger
+                    .owner_used(quota.principal.owner)
+                    .saturating_add(
+                        self.buffered_mapping_ledger
+                            .owner_used(quota.principal.owner),
+                    );
                 if caller_used.checked_add(add).is_none_or(|v| v > per_uid) {
                     return Err(FsError::NoSpace);
                 }

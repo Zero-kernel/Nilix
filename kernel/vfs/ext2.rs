@@ -785,6 +785,11 @@ pub fn run_ext2_mutation_scratch_self_test() {
                 HeapClass::Vfs,
             ))
             .expect("trace ext2 mapping ledger"),
+            buffered_mapping_ledger: Arc::try_new(mm::ResourceLedger::new(
+                mm::ResourceClass::Ext2MappingBytes,
+                HeapClass::Vfs,
+            ))
+            .expect("trace ext2 buffered mapping ledger"),
             reserved_blocks: AtomicUsize::new(0),
             reserved_mapping_bytes: AtomicUsize::new(0),
             self_ref: Mutex::new(None),
@@ -5309,13 +5314,13 @@ impl Ext2AllocationQuota {
 // A weak reference avoids a cycle via dirty_inodes.
 struct BufferedBlockReservation {
     owner: Weak<Ext2Fs>,
-    inode_uid: u32,
     mapping_blocks: usize,
     mapping_guard: Option<mm::ArcLedgerGuard>,
     held: bool,
 }
 
 impl BufferedBlockReservation {
+    #[inline(never)]
     fn try_new(
         fs: &Arc<Ext2Fs>,
         raw: &Ext2InodeRaw,
@@ -5350,7 +5355,7 @@ impl BufferedBlockReservation {
                 root_bypasses_per_owner: false,
                 transfer_policy: mm::TransferPolicy::CreationOwnerOnly,
             };
-            match fs.mapping_ledger.try_reserve_arc(
+            match fs.buffered_mapping_ledger.try_reserve_arc(
                 mm::ResourcePrincipal::fs_host_uid(inode_uid, false),
                 mapping_bytes,
                 track_policy,
@@ -5364,7 +5369,6 @@ impl BufferedBlockReservation {
         };
         let mut reservation = Self {
             owner: Arc::downgrade(fs),
-            inode_uid,
             mapping_blocks,
             mapping_guard,
             held: false,
@@ -5385,30 +5389,14 @@ impl BufferedBlockReservation {
     }
 
     fn charge(&mut self, fs: &Ext2Fs) {
-        let mapping_bytes = self.mapping_blocks.saturating_mul(fs.block_size as usize) as u64;
-        if mapping_bytes > 0 && self.mapping_guard.is_none() {
-            let track_policy = mm::QuotaPolicy {
-                global_limit: None,
-                root_reserve: 0,
-                per_owner_limit: None,
-                root_bypasses_per_owner: false,
-                transfer_policy: mm::TransferPolicy::CreationOwnerOnly,
-            };
-            self.mapping_guard = fs
-                .mapping_ledger
-                .try_reserve_arc(
-                    mm::ResourcePrincipal::fs_host_uid(self.inode_uid, false),
-                    mapping_bytes,
-                    track_policy,
-                )
-                .ok();
-        }
+        // `mapping_guard` stays retained across temporary `release()` during
+        // flush attempts so recoverable writeback rollback is 100% allocation-free
+        // and can never lose its per-UID ledger token.
         self.charge_counters(fs);
     }
 
     fn release(&mut self, fs: &Ext2Fs) {
         debug_assert!(self.held);
-        self.mapping_guard = None;
         fs.reserved_mapping_bytes.fetch_sub(
             self.mapping_blocks * fs.block_size as usize,
             Ordering::AcqRel,
@@ -7128,6 +7116,11 @@ pub fn run_ext2_inode_cache_self_test() {
             HeapClass::Vfs,
         ))
         .expect("synthetic ext2 mapping ledger"),
+        buffered_mapping_ledger: Arc::try_new(mm::ResourceLedger::new(
+            mm::ResourceClass::Ext2MappingBytes,
+            HeapClass::Vfs,
+        ))
+        .expect("synthetic ext2 buffered mapping ledger"),
         reserved_blocks: AtomicUsize::new(0),
         reserved_mapping_bytes: AtomicUsize::new(0),
         self_ref: Mutex::new(None),
@@ -9465,11 +9458,14 @@ pub struct Ext2Fs {
     /// meta_lock serializes checks and committed updates; replay initializes it
     /// from the proved post-image rather than applying a second delta.
     mapping_bytes: AtomicUsize,
-    /// S7 per-UID accounting of committed and buffered-reserved mapping bytes
-    /// (`OwnerKey::FsHostUid(inode_uid)`). Seeded at mount and updated under
-    /// `meta_lock` / RAII reservations so one unprivileged UID cannot starve
-    /// other users or exhaust the root mapping reserve (#465 vfs-ext2-11).
+    /// S7 per-UID accounting of committed persistent on-disk mapping bytes
+    /// (`OwnerKey::FsHostUid(inode_uid)`). Strictly separated from
+    /// `buffered_mapping_ledger` so `clear_persistent()` and `transfer_persistent()`
+    /// never collide with active RAII `ArcLedgerGuard` reservations.
     mapping_ledger: Arc<mm::ResourceLedger>,
+    /// S7 per-UID RAII accounting of live buffered-reserved mapping bytes held
+    /// by `BufferedBlockReservation` (`ArcLedgerGuard`).
+    buffered_mapping_ledger: Arc<mm::ResourceLedger>,
     /// Promised to buffered holes. Admission and conversion hold meta_lock.
     /// An abandoned page can release its reservation without taking that lock.
     reserved_blocks: AtomicUsize,
@@ -9652,6 +9648,11 @@ impl Ext2Fs {
             HeapClass::Vfs,
         ))
         .map_err(|_| FsError::NoMem)?;
+        let buffered_mapping_ledger = Arc::try_new(mm::ResourceLedger::new(
+            mm::ResourceClass::Ext2MappingBytes,
+            HeapClass::Vfs,
+        ))
+        .map_err(|_| FsError::NoMem)?;
         let dirty_pages_ledger = Arc::try_new(mm::ResourceLedger::new(
             mm::ResourceClass::Ext2DirtyPages,
             HeapClass::Vfs,
@@ -9687,6 +9688,7 @@ impl Ext2Fs {
             namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
             mapping_ledger,
+            buffered_mapping_ledger,
             reserved_blocks: AtomicUsize::new(0),
             reserved_mapping_bytes: AtomicUsize::new(0),
             self_ref: Mutex::new(None),
@@ -19082,68 +19084,166 @@ impl Ext2Fs {
 
     /// Count on-disk mapping bytes currently owned by `raw` (used on `chown`
     /// to transfer S7 per-UID mapping charges cleanly).
+    ///
+    /// Uses a bounded iterative depth-5 extent walk validated by
+    /// `extents::validate_node` and an L2/L3-only classic indirect walk (zero
+    /// recursion, zero L1 reads).
+    #[inline(never)]
     fn count_inode_mapping_bytes(
         &self,
         raw: &Ext2InodeRaw,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<usize, FsError> {
         let bs = self.block_size as usize;
+        let first_data = self.superblock.read().first_data_block;
+        let max_nodes = MAX_OWNERSHIP_REFERENCES;
         if (raw.flags & EXT4_EXTENTS_FL) != 0 {
             let root = extents::root_bytes(raw);
-            let hdr = extents::decode_header(&root)?;
-            if hdr.depth == 0 {
+            let root_hdr = extents::validate_node(&root, None, self.blocks_count, first_data)?;
+            if root_hdr.depth == 0 {
                 return Ok(0);
             }
-            if hdr.depth == 1 {
-                return Ok(usize::from(hdr.entries).saturating_mul(bs));
+            if root_hdr.depth == 1 {
+                return Ok(usize::from(root_hdr.entries).saturating_mul(bs));
             }
-            // Depth >= 2: count all external index/leaf nodes recursively.
-            fn count_ext_subtree(
-                fs: &Ext2Fs,
-                block: u32,
-                expected_depth: u16,
-            ) -> Result<usize, FsError> {
-                if expected_depth == 0 {
-                    return Ok(1);
-                }
-                let mut local = Ext2BlockBuf::try_new_zeroed(fs.block_size as usize)?;
-                fs.read_physical_block(block, &mut local)?;
-                let hdr = extents::decode_header(&local)?;
-                let mut total = 1usize;
-                for idx in 0..usize::from(hdr.entries) {
-                    let entry = extents::decode_idx(&local, idx)?;
-                    if entry.leaf_hi != 0 || entry.leaf_lo == 0 {
+            // Depth 2..=EXT4_EXT_MAX_DEPTH (5): iterative DFS over internal
+            // index nodes only; depth-1 nodes count `1 + entries` directly
+            // without reading depth-0 leaf blocks.
+            const MAX_INTERNAL_LEVELS: usize = extents::EXT4_EXT_MAX_DEPTH as usize;
+            let mut level_bufs: [Option<Ext2BlockBuf>; MAX_INTERNAL_LEVELS] =
+                [const { None }; MAX_INTERNAL_LEVELS];
+            let mut stack: [(u16, u16, u16); MAX_INTERNAL_LEVELS] = [(0, 0, 0); MAX_INTERNAL_LEVELS];
+            let mut nodes = 0usize;
+
+            for root_idx in 0..usize::from(root_hdr.entries) {
+                let entry = extents::decode_idx(&root, root_idx)?;
+                let child_block = entry.leaf_block()?;
+                let child_depth = root_hdr.depth - 1;
+                let mut sp = 0usize;
+
+                let mut cur_block = child_block;
+                let mut cur_depth = child_depth;
+                loop {
+                    let slot = level_bufs[sp].get_or_insert(Ext2BlockBuf::try_new_zeroed(bs)?);
+                    self.read_physical_block(cur_block, slot)?;
+                    let hdr = extents::validate_node(
+                        slot,
+                        Some(cur_depth),
+                        self.blocks_count,
+                        first_data,
+                    )?;
+                    nodes = nodes.checked_add(1).ok_or(FsError::Invalid)?;
+                    if nodes > max_nodes {
                         return Err(FsError::Invalid);
                     }
-                    total = total
-                        .checked_add(count_ext_subtree(fs, entry.leaf_lo, expected_depth - 1)?)
-                        .ok_or(FsError::Invalid)?;
+                    if cur_depth == 1 {
+                        nodes = nodes
+                            .checked_add(usize::from(hdr.entries))
+                            .ok_or(FsError::Invalid)?;
+                        if nodes > max_nodes {
+                            return Err(FsError::Invalid);
+                        }
+                        // Unwind to the next pending sibling on the stack.
+                        let mut pushed_next = false;
+                        while sp > 0 {
+                            let parent_sp = sp - 1;
+                            let (p_depth, p_next, p_total) = stack[parent_sp];
+                            if p_next < p_total {
+                                stack[parent_sp].1 = p_next + 1;
+                                let p_buf = level_bufs[parent_sp].as_ref().ok_or(FsError::Invalid)?;
+                                let idx_entry = extents::decode_idx(p_buf, usize::from(p_next))?;
+                                cur_block = idx_entry.leaf_block()?;
+                                cur_depth = p_depth - 1;
+                                pushed_next = true;
+                                break;
+                            }
+                            sp = parent_sp;
+                        }
+                        if !pushed_next {
+                            break;
+                        }
+                    } else {
+                        stack[sp] = (cur_depth, 1, hdr.entries);
+                        let first_child = extents::decode_idx(slot, 0)?;
+                        cur_block = first_child.leaf_block()?;
+                        cur_depth -= 1;
+                        sp += 1;
+                    }
                 }
-                Ok(total)
-            }
-            let mut nodes = 0usize;
-            for idx in 0..usize::from(hdr.entries) {
-                let entry = extents::decode_idx(&root, idx)?;
-                if entry.leaf_hi != 0 || entry.leaf_lo == 0 {
-                    return Err(FsError::Invalid);
-                }
-                nodes = nodes
-                    .checked_add(count_ext_subtree(self, entry.leaf_lo, hdr.depth - 1)?)
-                    .ok_or(FsError::Invalid)?;
             }
             return Ok(nodes.saturating_mul(bs));
         }
-        if raw.block[EXT2_IND_BLOCK] == 0
-            && raw.block[EXT2_DIND_BLOCK] == 0
-            && raw.block[EXT2_TIND_BLOCK] == 0
-        {
-            return Ok(0);
-        }
-        let mut cursor = TreeCursor::new(EXT2_NDIR_BLOCKS as u64, u64::from(u32::MAX) + 1, false);
+
+        // Classic indirect tree: count L1/L2/L3 metadata blocks without reading
+        // any L1 indirect block (entries inside L1 point to data blocks only).
+        let ptrs_per_block = bs / 4;
+        let check_blk = |blk: u32| -> Result<(), FsError> {
+            if blk < first_data || blk >= self.blocks_count {
+                return Err(FsError::Invalid);
+            }
+            Ok(())
+        };
         let mut nodes = 0usize;
-        while let Some((edge, exiting)) = cursor.next(self, raw, scratch)? {
-            if !exiting && edge.level > 0 {
-                nodes = nodes.saturating_add(1);
+        let ind = raw.block[EXT2_IND_BLOCK];
+        if ind != 0 {
+            check_blk(ind)?;
+            nodes += 1;
+        }
+        let dind = raw.block[EXT2_DIND_BLOCK];
+        if dind != 0 {
+            check_blk(dind)?;
+            nodes += 1;
+            self.read_physical_block(dind, scratch.block_mut())?;
+            for i in 0..ptrs_per_block {
+                let l1 = u32::from_le_bytes(
+                    scratch.block()[i * 4..i * 4 + 4]
+                        .try_into()
+                        .map_err(|_| FsError::Invalid)?,
+                );
+                if l1 != 0 {
+                    check_blk(l1)?;
+                    nodes = nodes.checked_add(1).ok_or(FsError::Invalid)?;
+                    if nodes > max_nodes {
+                        return Err(FsError::Invalid);
+                    }
+                }
+            }
+        }
+        let tind = raw.block[EXT2_TIND_BLOCK];
+        if tind != 0 {
+            check_blk(tind)?;
+            nodes += 1;
+            let mut tind_buf = Ext2BlockBuf::try_new_zeroed(bs)?;
+            self.read_physical_block(tind, &mut tind_buf)?;
+            for i in 0..ptrs_per_block {
+                let l2 = u32::from_le_bytes(
+                    tind_buf[i * 4..i * 4 + 4]
+                        .try_into()
+                        .map_err(|_| FsError::Invalid)?,
+                );
+                if l2 == 0 {
+                    continue;
+                }
+                check_blk(l2)?;
+                nodes = nodes.checked_add(1).ok_or(FsError::Invalid)?;
+                if nodes > max_nodes {
+                    return Err(FsError::Invalid);
+                }
+                self.read_physical_block(l2, scratch.block_mut())?;
+                for j in 0..ptrs_per_block {
+                    let l1 = u32::from_le_bytes(
+                        scratch.block()[j * 4..j * 4 + 4]
+                            .try_into()
+                            .map_err(|_| FsError::Invalid)?,
+                    );
+                    if l1 != 0 {
+                        check_blk(l1)?;
+                        nodes = nodes.checked_add(1).ok_or(FsError::Invalid)?;
+                        if nodes > max_nodes {
+                            return Err(FsError::Invalid);
+                        }
+                    }
+                }
             }
         }
         Ok(nodes.saturating_mul(bs))
@@ -22997,8 +23097,16 @@ impl Ext2Inode {
         }
         let new_uid = next_raw.owner_ids(creator_os).0;
         let chown_mapping_bytes = if old_uid != new_uid {
-            fs.count_inode_mapping_bytes(&committed_raw, &mut scratch)
-                .unwrap_or(0)
+            let bytes = fs.count_inode_mapping_bytes(&committed_raw, &mut scratch)?;
+            if bytes > 0 {
+                // Pre-reserve the destination owner row under `fs.meta_lock`
+                // BEFORE committing the journal transaction so post-commit
+                // `transfer_persistent` cannot fail with OOM.
+                fs.mapping_ledger
+                    .try_reserve_owner_slot(mm::OwnerKey::FsHostUid(new_uid))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+            bytes
         } else {
             0
         };
@@ -24873,6 +24981,39 @@ impl Ext2Inode {
                             &fs, &raw_guard, block_idx, quota, scratch,
                         ) {
                             Ok(reservation) => Some(reservation),
+                            Err(FsError::NoSpace) => {
+                                // Conservative per-page buffered indirect
+                                // reservations can hit per-UID or global mapping
+                                // caps while shared indirect blocks are still
+                                // unallocated. Flush dirty pages so conservative
+                                // reservations collapse to exact on-disk usage
+                                // before reporting ENOSPC.
+                                let has_local_dirty = !self.dirty.read().pages.is_empty();
+                                drop(dirty_charge);
+                                drop(frame);
+                                drop(raw_guard);
+                                if !has_local_dirty
+                                    && written == 0
+                                    && fs.reserved_mapping_bytes.load(Ordering::Acquire) > 0
+                                {
+                                    drop(inode_guard);
+                                    fs.writeback_dirty(4, false);
+                                    fs.ensure_io_healthy()?;
+                                    if mapped_page.is_none() {
+                                        return self.write_mutation_inner_with_quota(
+                                            mode,
+                                            data,
+                                            false,
+                                            None,
+                                            None,
+                                            Some(quota),
+                                        );
+                                    }
+                                    let _reacquired = self.write_lock.lock();
+                                    return finish(scratch_opt);
+                                }
+                                return finish(scratch_opt);
+                            }
                             Err(error) => return rollback_page(error),
                         },
                         Err(error) => return rollback_page(error),
@@ -25001,6 +25142,26 @@ impl Ext2Inode {
         direct_align: Option<usize>,
         mapped_source: Option<(&PageCacheEntry, &mut [u8; PAGE_SIZE])>,
     ) -> Result<(usize, u64), FsError> {
+        self.write_mutation_inner_with_quota(
+            mode,
+            data,
+            initializing,
+            direct_align,
+            mapped_source,
+            None,
+        )
+    }
+
+    #[inline(never)]
+    fn write_mutation_inner_with_quota(
+        &self,
+        mode: Ext2WriteMode,
+        data: &[u8],
+        initializing: bool,
+        direct_align: Option<usize>,
+        mapped_source: Option<(&PageCacheEntry, &mut [u8; PAGE_SIZE])>,
+        quota_override: Option<Ext2AllocationQuota>,
+    ) -> Result<(usize, u64), FsError> {
         if !initializing && !self.is_file_inner() {
             return Err(self.non_regular_io_error());
         }
@@ -25019,7 +25180,7 @@ impl Ext2Inode {
         if fs.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        let quota = Ext2AllocationQuota::capture_for(&fs);
+        let quota = quota_override.unwrap_or_else(|| Ext2AllocationQuota::capture_for(&fs));
         let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
         let _inode_guard = self.write_lock.lock();
         if !initializing && !self.dirty.read().is_empty() {
@@ -28180,6 +28341,11 @@ mod barrier_tests {
                 HeapClass::Vfs,
             ))
             .expect("synthetic ext2 mapping ledger"),
+            buffered_mapping_ledger: Arc::try_new(mm::ResourceLedger::new(
+                mm::ResourceClass::Ext2MappingBytes,
+                HeapClass::Vfs,
+            ))
+            .expect("synthetic ext2 buffered mapping ledger"),
             reserved_blocks: AtomicUsize::new(0),
             reserved_mapping_bytes: AtomicUsize::new(0),
             self_ref: Mutex::new(None),
@@ -36635,6 +36801,11 @@ mod ext2_fastpath_tests {
             namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
             mapping_ledger: Arc::try_new(mm::ResourceLedger::new(
+                mm::ResourceClass::Ext2MappingBytes,
+                HeapClass::Vfs,
+            ))
+            .unwrap(),
+            buffered_mapping_ledger: Arc::try_new(mm::ResourceLedger::new(
                 mm::ResourceClass::Ext2MappingBytes,
                 HeapClass::Vfs,
             ))

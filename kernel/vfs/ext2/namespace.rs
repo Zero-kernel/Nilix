@@ -2750,6 +2750,15 @@ impl Ext2Fs {
         if count > MAX_OWNERSHIP_REFERENCES as u64 {
             return Err(FsError::NotSupported);
         }
+        // Track entry names across ALL blocks of this directory so
+        // `namespace_links_verified == true` provably certifies unique names
+        // across blocks (making `find_namespace_entry`'s early-stop sound for
+        // JBD2 crash recovery). Any duplicate name, hash collision, or OOM
+        // conservatively invalidates `link_tally`.
+        let mut track_unique_names = count_links && link_tally.is_some();
+        let mut name_arena: mm::AdmittedVec<u8> = mm::AdmittedVec::new(HeapClass::Vfs);
+        let mut seen_names: mm::AdmittedMap<u64, (usize, u8)> =
+            mm::AdmittedMap::new(HeapClass::Vfs);
         for index in 0..count {
             // Directory trees are immutable to the existing writer except for
             // namespace data homes. Map the accepted inode, then read the overlay.
@@ -2822,6 +2831,39 @@ impl Ext2Fs {
                     if count_links {
                         if let Some(tally) = link_tally.as_deref_mut() {
                             tally.record_reference(child);
+                            if track_unique_names {
+                                // 64-bit FNV-1a hash + exact byte check in `name_arena`.
+                                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                                for &b in name {
+                                    hash ^= u64::from(b);
+                                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                                }
+                                let duplicate_or_oom = if let Some(&(off, len)) =
+                                    seen_names.get(&hash)
+                                {
+                                    // Either an exact duplicate name or a 64-bit hash
+                                    // collision: conservatively invalidate in both cases
+                                    // so `namespace_links_verified` never over-claims.
+                                    let _ = (off, len);
+                                    true
+                                } else {
+                                    let arena_off = name_arena.len();
+                                    let name_len_u8 = u8::try_from(name.len()).unwrap_or(u8::MAX);
+                                    if name_arena.try_extend_from_slice(name).is_err()
+                                        || seen_names
+                                            .try_insert(hash, (arena_off, name_len_u8))
+                                            .is_err()
+                                    {
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if duplicate_or_oom {
+                                    tally.invalidate();
+                                    track_unique_names = false;
+                                }
+                            }
                         }
                     }
                 }
@@ -4714,11 +4756,20 @@ impl Ext2Fs {
         };
 
         let mut selected: Option<DirectorySlot> = None;
+        let mut fallback_before_hint: Option<DirectorySlot> = None;
         self.walk_namespace_directory_range(parent, 0, u32::MAX, scratch, |slot, bytes, block| {
             if slot.inode != 0 && bytes == name.as_bytes() {
                 return Err(FsError::Exists);
             }
-            if selected.is_some() || slot.block_index < hint {
+            if selected.is_some() {
+                return Ok(false);
+            }
+            if slot.block_index < hint {
+                if fallback_before_hint.is_none() {
+                    if let Some(candidate) = try_carve(slot, bytes, block)? {
+                        fallback_before_hint = Some(candidate);
+                    }
+                }
                 return Ok(false);
             }
             if let Some(candidate) = try_carve(slot, bytes, block)? {
@@ -4726,19 +4777,7 @@ impl Ext2Fs {
             }
             Ok(false)
         })?;
-        if selected.is_none() && hint > 0 {
-            self.walk_namespace_directory_range(parent, 0, hint, scratch, |slot, bytes, block| {
-                if selected.is_some() {
-                    return Ok(true);
-                }
-                if let Some(candidate) = try_carve(slot, bytes, block)? {
-                    selected = Some(candidate);
-                    return Ok(true);
-                }
-                Ok(false)
-            })?;
-        }
-        if let Some(slot) = selected {
+        if let Some(slot) = selected.or(fallback_before_hint) {
             parent_inode
                 .dir_free_hint
                 .store(slot.block_index, Ordering::Release);
@@ -5015,19 +5054,27 @@ impl Ext2Fs {
             bytes[19] = self.disk_dirent_type(EXT2_FT_DIR);
             bytes[20..22].copy_from_slice(b"..");
             let written = child
-                .write_mutation_inner(Ext2WriteMode::Positioned(0), bytes, true, None, None)?
+                .write_mutation_inner_with_quota(
+                    Ext2WriteMode::Positioned(0),
+                    bytes,
+                    true,
+                    None,
+                    None,
+                    Some(quota),
+                )?
                 .0;
             if written != bytes.len() {
                 return Err(FsError::Io);
             }
         } else if let Some(target) = target.filter(|target| target.len() >= 60) {
             if child
-                .write_mutation_inner(
+                .write_mutation_inner_with_quota(
                     Ext2WriteMode::Positioned(0),
                     target.as_bytes(),
                     true,
                     None,
                     None,
+                    Some(quota),
                 )?
                 .0
                 != target.len()

@@ -796,6 +796,36 @@ impl ResourceLedger {
         }
     }
 
+    /// Pre-reserve capacity in the owner table for `owner` so a subsequent
+    /// post-commit `transfer_persistent` or `try_charge_persistent` for `owner`
+    /// under an external serializer (e.g. `Ext2Fs::meta_lock`) cannot fail with
+    /// OOM. Drops any retired table backing strictly outside the ledger lock.
+    pub fn try_reserve_owner_slot(&self, owner: OwnerKey) -> Result<(), LedgerError> {
+        if owner.is_kernel_internal() {
+            return Ok(());
+        }
+        let mut retired: Option<RetiredAdmittedMapCapacity<OwnerKey, u64>> = None;
+        {
+            let mut inner = self.inner.lock();
+            if !inner.owners.contains_key(&owner) {
+                if let Some(prepared) = inner
+                    .owners
+                    .prepare_capacity_for(1)
+                    .map_err(|_| LedgerError::OutOfMemory)?
+                {
+                    retired = Some(
+                        inner
+                            .owners
+                            .install_prepared_deferred(prepared)
+                            .map_err(|_| LedgerError::OutOfMemory)?,
+                    );
+                }
+            }
+        }
+        drop(retired);
+        Ok(())
+    }
+
     /// Transfer a persistent (disk-backed) charge from `from` to `to` (e.g.
     /// `chown` on a file owning on-disk mapping blocks). Best-effort on table
     /// growth OOM: still debits `from` so ownership cannot leak.
