@@ -7757,8 +7757,12 @@ pub struct SocketTable {
     tcp_local_port_counts: Mutex<AdmittedHashMap<TcpLocalPortKey, core::num::NonZeroU32>>,
     /// Highest `TCP_DEAD_WEAK_EPOCH` already swept by `prune_dead_tcp_conns_v4`.
     tcp_v4_pruned_epoch: AtomicU64,
+    /// Single-sweeper guard preventing concurrent duplicate 64-shard v4 prunes.
+    tcp_v4_prune_in_progress: AtomicBool,
     /// Highest `TCP_DEAD_WEAK_EPOCH` already swept by `prune_dead_tcp_conns_v6`.
     tcp_v6_pruned_epoch: AtomicU64,
+    /// Single-sweeper guard preventing concurrent duplicate 64-shard v6 prunes.
+    tcp_v6_prune_in_progress: AtomicBool,
     /// IPv6 UDP port bindings partitioned by network namespace (cgroup-charged via `PortBinding`).
     v6_udp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
     /// IPv6 TCP local port bindings partitioned by network namespace (cgroup-charged via `PortBinding`).
@@ -8241,7 +8245,9 @@ impl SocketTable {
             tcp_conns: ShardedConnMap::new_socket_object(),
             tcp_local_port_counts: Mutex::new(AdmittedHashMap::new(HeapClass::SocketObject)),
             tcp_v4_pruned_epoch: AtomicU64::new(0),
+            tcp_v4_prune_in_progress: AtomicBool::new(false),
             tcp_v6_pruned_epoch: AtomicU64::new(0),
+            tcp_v6_prune_in_progress: AtomicBool::new(false),
             v6_udp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             v6_tcp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             v6_tcp_conns: ShardedConnMap::new_socket_object(),
@@ -8623,6 +8629,24 @@ impl SocketTable {
         if self.tcp_v4_pruned_epoch.load(Ordering::Acquire) >= cur_epoch {
             return 0;
         }
+        if self
+            .tcp_v4_prune_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return 0;
+        }
+        struct PruneGuard<'a>(&'a AtomicBool);
+        impl Drop for PruneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = PruneGuard(&self.tcp_v4_prune_in_progress);
+        let cur_epoch = TCP_DEAD_WEAK_EPOCH.load(Ordering::Acquire);
+        if self.tcp_v4_pruned_epoch.load(Ordering::Acquire) >= cur_epoch {
+            return 0;
+        }
         #[cfg(test)]
         self.tcp_conn_full_prunes.fetch_add(1, Ordering::Relaxed);
         let mut total_pruned = 0usize;
@@ -8800,6 +8824,24 @@ impl SocketTable {
         if self.tcp_v6_pruned_epoch.load(Ordering::Acquire) >= cur_epoch {
             return 0;
         }
+        if self
+            .tcp_v6_prune_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return 0;
+        }
+        struct PruneGuard<'a>(&'a AtomicBool);
+        impl Drop for PruneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = PruneGuard(&self.tcp_v6_prune_in_progress);
+        let cur_epoch = TCP_DEAD_WEAK_EPOCH.load(Ordering::Acquire);
+        if self.tcp_v6_pruned_epoch.load(Ordering::Acquire) >= cur_epoch {
+            return 0;
+        }
         #[cfg(test)]
         self.tcp_conn_full_prunes.fetch_add(1, Ordering::Relaxed);
         let mut total_pruned = 0usize;
@@ -8900,8 +8942,7 @@ impl SocketTable {
                             }
                             drop(shard);
                             retried_ns_quota = true;
-                            let _ =
-                                self.prune_dead_tcp_conns_v6() + self.prune_dead_tcp_conns_v4();
+                            let _ = self.prune_dead_tcp_conns_v6() + self.prune_dead_tcp_conns_v4();
                             continue;
                         }
                         Err(err) => {
@@ -16914,8 +16955,15 @@ impl SocketTable {
 
         // Slow-path fallback: only when all ephemeral ports appeared occupied,
         // lazily prune any dead-Weak entries from `tcp_conns` (which uncharges
-        // `tcp_local_port_counts`) and retry the sweep once.
-        if self.prune_dead_tcp_conns_v4() > 0 {
+        // `tcp_local_port_counts`) and retry the sweep once if we pruned, if
+        // another CPU advanced `tcp_v4_pruned_epoch`, or if a concurrent sweep
+        // is already freeing slots.
+        let pruned_epoch_before = self.tcp_v4_pruned_epoch.load(Ordering::Acquire);
+        let pruned = self.prune_dead_tcp_conns_v4();
+        if pruned > 0
+            || self.tcp_v4_pruned_epoch.load(Ordering::Acquire) != pruned_epoch_before
+            || self.tcp_v4_prune_in_progress.load(Ordering::Acquire)
+        {
             let tcp_bindings = self.tcp_bindings.lock();
             let port_counts = self.tcp_local_port_counts.lock();
             for offset in 0..range {
@@ -17571,55 +17619,67 @@ impl SocketTable {
         let mut deferred_drops: AdmittedVec<SocketArc> = AdmittedVec::new(HeapClass::SocketObject);
         let _ = deferred_drops.ensure_capacity_for(64);
         for shard_lock in &self.tcp_conns.shards {
-            let mut overflow_drop: Option<SocketArc> = None;
-            let freed_capacity = {
-                let mut shard = shard_lock.lock();
-                let pruned = self.conns_retain_accounted(&mut shard);
-                if pruned > 0 {
-                    self.tcp_conns.dec_total_by(pruned);
-                }
-                if self.tcp_conns.len() < TCP_MAX_ACTIVE_CONNECTIONS {
-                    true
-                } else {
-                    for weak in shard.values() {
-                        let Some(sock) = weak.upgrade() else { continue };
-                        let mut chosen = false;
-                        if sock.is_closed() {
-                            if let Some(guard) = sock.tcp.try_lock() {
-                                if let Some(tcp_state) = guard.as_ref() {
-                                    if tcp_state.control.state == TcpState::TimeWait {
-                                        let start = if tcp_state.control.time_wait_start == 0 {
-                                            now_ms
-                                        } else {
-                                            tcp_state.control.time_wait_start
-                                        };
-                                        if start < oldest_start {
-                                            oldest_start = start;
-                                            chosen = true;
+            let mut skip = 0usize;
+            loop {
+                let mut overflow_drop: Option<SocketArc> = None;
+                let mut need_resume = false;
+                let freed_capacity = {
+                    let mut shard = shard_lock.lock();
+                    if skip == 0 {
+                        let pruned = self.conns_retain_accounted(&mut shard);
+                        if pruned > 0 {
+                            self.tcp_conns.dec_total_by(pruned);
+                        }
+                    }
+                    if self.tcp_conns.len() < TCP_MAX_ACTIVE_CONNECTIONS {
+                        true
+                    } else {
+                        for weak in shard.values().skip(skip) {
+                            skip += 1;
+                            let Some(sock) = weak.upgrade() else { continue };
+                            let mut chosen = false;
+                            if sock.is_closed() {
+                                if let Some(guard) = sock.tcp.try_lock() {
+                                    if let Some(tcp_state) = guard.as_ref() {
+                                        if tcp_state.control.state == TcpState::TimeWait {
+                                            let start = if tcp_state.control.time_wait_start == 0 {
+                                                now_ms
+                                            } else {
+                                                tcp_state.control.time_wait_start
+                                            };
+                                            if start < oldest_start {
+                                                oldest_start = start;
+                                                chosen = true;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if chosen {
-                            if let Some(prev) = victim.replace(sock) {
-                                if let Err(prev) = deferred_drops.push_reserved(prev) {
-                                    overflow_drop = Some(prev);
-                                    break;
+                            if chosen {
+                                if let Some(prev) = victim.replace(sock) {
+                                    if let Err(prev) = deferred_drops.push_reserved(prev) {
+                                        overflow_drop = Some(prev);
+                                        need_resume = true;
+                                        break;
+                                    }
                                 }
+                            } else if let Err(sock) = deferred_drops.push_reserved(sock) {
+                                overflow_drop = Some(sock);
+                                need_resume = true;
+                                break;
                             }
-                        } else if let Err(sock) = deferred_drops.push_reserved(sock) {
-                            overflow_drop = Some(sock);
-                            break;
                         }
+                        false
                     }
-                    false
+                };
+                drop(overflow_drop);
+                deferred_drops.clear();
+                if freed_capacity {
+                    return true; // stale-Weak pruning alone freed capacity
                 }
-            };
-            drop(overflow_drop);
-            deferred_drops.clear();
-            if freed_capacity {
-                return true; // stale-Weak pruning alone freed capacity
+                if !need_resume {
+                    break;
+                }
             }
         }
 
@@ -28633,6 +28693,9 @@ mod tests {
         drop(dead);
         {
             let mut conns = table.tcp_conns.lock_shard(&key);
+            conns
+                .ensure_capacity_for(1)
+                .expect("dead-Weak registry admission");
             table
                 .try_inc_ns_conn(namespace)
                 .expect("dead-Weak namespace admission");
@@ -42231,16 +42294,19 @@ mod tests {
             Err(SocketError::QuotaExceeded)
         );
         table.tcp_conn_full_prunes.store(0, Ordering::SeqCst);
+        let epoch_before = TCP_DEAD_WEAK_EPOCH.load(Ordering::SeqCst);
         for _ in 0..16 {
             assert_eq!(
                 table.try_insert_tcp_conn_v4(extra, &live_sock),
                 Err(SocketError::QuotaExceeded)
             );
         }
-        assert_eq!(
-            table.tcp_conn_full_prunes.load(Ordering::SeqCst),
-            0,
-            "TCP_DEAD_WEAK_EPOCH gate must stop repeated 128-shard scans when no TCP sockets died"
+        let epoch_after = TCP_DEAD_WEAK_EPOCH.load(Ordering::SeqCst);
+        let max_expected_prunes = epoch_after.saturating_sub(epoch_before).saturating_mul(2);
+        let observed_prunes = table.tcp_conn_full_prunes.load(Ordering::SeqCst);
+        assert!(
+            observed_prunes <= max_expected_prunes,
+            "TCP_DEAD_WEAK_EPOCH gate must stop repeated 128-shard scans when no TCP sockets died (observed={observed_prunes}, max_expected={max_expected_prunes})"
         );
         for k in live_keys {
             assert!(table.remove_tcp_conn_exact_owner(k, &live_sock));

@@ -1448,8 +1448,10 @@ impl<K: Eq + Hash, V> AdmittedHashMap<K, V> {
         Some(removed)
     }
 
-    /// Zero-allocation in-place `retain`: evaluates `keep` strictly once per
-    /// entry and restores canonical linear-probing invariants in O(capacity).
+    /// In-place `retain`: evaluates `keep` strictly once per entry, restores
+    /// canonical linear-probing invariants in O(capacity), and releases or
+    /// fallibly shrinks backing storage when occupancy falls below the
+    /// hysteresis threshold.
     pub(crate) fn retain<F>(&mut self, mut keep: F)
     where
         F: FnMut(&K, &V) -> bool,
