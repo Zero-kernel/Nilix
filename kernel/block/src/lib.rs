@@ -2161,11 +2161,13 @@ pub(crate) fn map_single_mmio_window(
 }
 
 /// Probe PCIe / PCI buses for NVMe block devices (`01:08:02`).
+#[inline(never)]
 pub fn probe_nvme_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
     nvme::probe_nvme_device(iommu_required)
 }
 
 /// Probe PCIe / PCI buses for AHCI/SATA disk (`/dev/sd*`) and ATAPI optical (`/dev/sr*`) devices (`01:06:01`).
+#[inline(never)]
 pub fn probe_ahci_devices(iommu_required: bool) -> Vec<ProbedBlockDevice> {
     ahci::probe_ahci_devices(iommu_required)
 }
@@ -2365,6 +2367,7 @@ unsafe fn map_block_pci_mmio(
 ///
 /// # Returns
 /// A pending device guard if found. Dropping it resets/quarantines the device.
+#[inline(never)]
 pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
     // Known virtio-mmio addresses to try (used by some VMs)
     const VIRTIO_MMIO_BASES: [u64; 2] = [

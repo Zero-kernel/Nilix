@@ -873,6 +873,7 @@ fn fault_unit(index: usize) -> Option<&'static VtdUnit> {
 ///
 /// This should be called early in boot, before PCI devices are initialized.
 /// If IOMMU is not available, the kernel can still operate in bypass mode.
+#[inline(never)]
 pub fn init(rsdp_phys: u64) -> IommuResult<u32> {
     if IOMMU_INIT_DONE.load(Ordering::Acquire) || IOMMU_INIT_FAILED.load(Ordering::Acquire) {
         return Err(IommuError::NotInitialized);
