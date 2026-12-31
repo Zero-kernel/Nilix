@@ -1706,12 +1706,14 @@ pub fn mediate_file_open_lazy_hash(
     }
 }
 
+/// Hook: file create.
+///
 /// Mediates `file_create` against a single atomic snapshot of the active LSM
 /// policy, computing the name hash eagerly when that policy reports
 /// `has_path_hash_hooks() == true` and lazily (only on denial for audit)
 /// otherwise.
 #[inline]
-pub fn mediate_file_create_lazy_hash(
+pub fn hook_file_create(
     task: &ProcessCtx,
     parent_inode: u64,
     mode: u32,
@@ -1745,35 +1747,6 @@ pub fn mediate_file_create_lazy_hash(
     #[cfg(not(feature = "lsm"))]
     {
         let _ = (task, parent_inode, mode, compute_hash);
-        Ok(())
-    }
-}
-
-/// Hook: file create.
-#[inline]
-pub fn hook_file_create(
-    task: &ProcessCtx,
-    parent_inode: u64,
-    name_hash: u64,
-    mode: u32,
-) -> LsmResult {
-    #[cfg(feature = "lsm")]
-    {
-        let res = policy().file_create(task, parent_inode, name_hash, mode);
-        if let Err(ref err) = res {
-            let subject = audit_subject_from_process_ctx(task);
-            let object = AuditObject::Path {
-                inode: parent_inode,
-                mode,
-                path_hash: name_hash,
-            };
-            emit_denial_audit(subject, object, "file_create", err);
-        }
-        res
-    }
-    #[cfg(not(feature = "lsm"))]
-    {
-        let _ = (task, parent_inode, name_hash, mode);
         Ok(())
     }
 }
@@ -2955,7 +2928,7 @@ mod syscall_fastpath_tests {
             })
             .is_ok()
         );
-        assert!(mediate_file_create_lazy_hash(&subject, 42, 0o644, || {
+        assert!(hook_file_create(&subject, 42, 0o644, || {
             // Test-only counter, never an identity. lint-fetch-add: allow
             hash_calls.fetch_add(1, Ordering::Relaxed);
             0xdead_beef
@@ -2981,6 +2954,17 @@ mod syscall_fastpath_tests {
             hash_calls.load(Ordering::Relaxed),
             1,
             "policy with has_path_hash_hooks() == true must compute path hash exactly once"
+        );
+        assert!(hook_file_create(&subject, 42, 0o644, || {
+            // Test-only counter, never an identity. lint-fetch-add: allow
+            hash_calls.fetch_add(1, Ordering::Relaxed);
+            0x1234_5678
+        })
+        .is_err());
+        assert_eq!(
+            hash_calls.load(Ordering::Relaxed),
+            2,
+            "hook_file_create must compute name hash exactly once when policy uses path hashes"
         );
     }
 }

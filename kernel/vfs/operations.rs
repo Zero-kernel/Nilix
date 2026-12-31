@@ -132,7 +132,7 @@ fn lsm_check_file_create(
     if lsm::is_permissive_noop() {
         return Ok(());
     }
-    lsm::mediate_file_create_lazy_hash(subject, parent_inode, mode, || hash_path(name))
+    lsm::hook_file_create(subject, parent_inode, mode, || hash_path(name))
         .map_err(|_| FsError::PermDenied)
 }
 
