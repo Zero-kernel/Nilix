@@ -211,7 +211,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quota_fail_closed_and_abi_roundtrip() {
+    fn quota_lifecycle_and_abi_roundtrip() {
         let mut blk = IfDqblk::default();
         blk.dqb_bhardlimit = 1024;
         blk.dqb_bsoftlimit = 512;
