@@ -130,6 +130,34 @@ ffffffff80100347: ret
 ffffffff80100360 <<vfs::ext2::Ext2Fs>::commit_metadata_transaction_inner>:
 ffffffff80100360: sub rsp, 0x700
 ffffffff80100367: ret
+
+ffffffff80100380 <<vfs::ext2::Ext2Fs>::create_regular>:
+ffffffff80100380: sub rsp, 0x720
+ffffffff80100387: ret
+
+ffffffff801003a0 <<vfs::manager::Vfs>::open_at_prepared_with_stat>:
+ffffffff801003a0: sub rsp, 0x3a0
+ffffffff801003a7: ret
+
+ffffffff801003c0 <<vfs::manager::Vfs>::try_open_existing_fast_path>:
+ffffffff801003c0: sub rsp, 0x370
+ffffffff801003c7: ret
+
+ffffffff801003e0 <<vfs::manager::Vfs>::open_at_slow_path>:
+ffffffff801003e0: sub rsp, 0x4a0
+ffffffff801003e7: ret
+
+ffffffff80100400 <<vfs::manager::Vfs>::open_slow_create_targeted>:
+ffffffff80100400: sub rsp, 0x620
+ffffffff80100407: ret
+
+ffffffff80100420 <<vfs::manager::Vfs>::open_slow_create_userspace_blocking>:
+ffffffff80100420: sub rsp, 0x7c0
+ffffffff80100427: ret
+
+ffffffff80100440 <<vfs::manager::Vfs>::finish_open_resolved>:
+ffffffff80100440: sub rsp, 0x920
+ffffffff80100447: ret
 """
 
 

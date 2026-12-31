@@ -89,6 +89,13 @@ CRITICAL_SYMBOL_FRAME_CAPS: tuple[tuple[str, int, bool], ...] = (
     ("<vfs::ext2::Ext2Inode>::write_buffered_mutation_inner", 5632, True),
     ("<vfs::ext2::Ext2Inode>::write_mutation_inner", 2048, True),
     ("<vfs::ext2::Ext2Fs>::commit_metadata_transaction_inner", 3072, True),
+    ("<vfs::ext2::Ext2Fs>::create_regular", 3072, True),
+    ("<vfs::manager::Vfs>::open_at_prepared_with_stat", 2048, True),
+    ("<vfs::manager::Vfs>::try_open_existing_fast_path", 2048, True),
+    ("<vfs::manager::Vfs>::open_at_slow_path", 2560, True),
+    ("<vfs::manager::Vfs>::open_slow_create_targeted", 3072, True),
+    ("<vfs::manager::Vfs>::open_slow_create_userspace_blocking", 3584, True),
+    ("<vfs::manager::Vfs>::finish_open_resolved", 3584, True),
 )
 
 # Forbidden direct call / tail-jump edges that previously caused catastrophic

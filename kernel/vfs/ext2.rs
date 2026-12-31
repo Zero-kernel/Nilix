@@ -6335,7 +6335,7 @@ enum FileCreateHomeRole {
 /// the pre-flight gates (all-zero new-inode slot, clean dir tail, distinct
 /// homes, journal capacity) that make the recovery preimage reversal exact.
 #[derive(Clone, Copy)]
-struct FileCreatePlan {
+struct FileCreatePlan<'a> {
     new_ino: u32,
     parent_ino: u32,
     group: usize,
@@ -6347,9 +6347,10 @@ struct FileCreatePlan {
     group_desc_target: GroupDescWriteTarget,
     old_group_desc: Ext2GroupDesc,
     new_group_desc: Ext2GroupDesc,
-    // superblock home
-    old_superblock: Ext2Superblock,
-    new_superblock: Ext2Superblock,
+    // superblock home (only `free_inodes_count` changes, matching `DirectAllocationPlan`
+    // and avoiding two 1 KiB `Ext2Superblock` copies on `create_regular`'s kernel stack)
+    old_super_free_inodes: u32,
+    new_super_free_inodes: u32,
     // new-inode table home (also carries the parent edit when `coalesced`)
     new_inode_target: InodeWriteTarget,
     new_inode_raw: Ext2InodeRaw,
@@ -6368,9 +6369,8 @@ struct FileCreatePlan {
     dir_minimal_rec_len: u16,
     dir_new_off: usize,
     dir_new_rec_len: u16,
-    dir_name_len: u8,
-    /// New dirent name bytes (exactly `dir_name_len` are meaningful).
-    dir_name: [u8; 255],
+    /// New dirent name bytes (validated <= 255 bytes by `namespace::valid_name`).
+    dir_name: &'a [u8],
 }
 
 /// Map a FileCreate home index to its role, independent of the plan struct so
@@ -6390,7 +6390,7 @@ fn file_create_role(coalesced: bool, index: usize) -> Option<FileCreateHomeRole>
     }
 }
 
-impl FileCreatePlan {
+impl FileCreatePlan<'_> {
     #[inline]
     fn home_count(&self) -> usize {
         if self.coalesced {
@@ -6490,7 +6490,7 @@ enum JournalMetadataPlan<'a> {
         old_inode: Ext2InodeRaw,
         new_inode: Ext2InodeRaw,
     },
-    FileCreate(&'a FileCreatePlan),
+    FileCreate(&'a FileCreatePlan<'a>),
     Rename(&'a RenamePlan),
     /// EXT2-MUT: the exact inverse of `DirectAllocation`. `phys_block` is the
     /// block being freed and `new_inode` no longer references it.
@@ -15913,18 +15913,13 @@ impl Ext2Fs {
                             .copy_from_slice(bytes);
                     }
                     FileCreateHomeRole::Superblock => {
-                        let (_, offset) = self.superblock_home_target();
-                        let bytes = unsafe {
-                            core::slice::from_raw_parts(
-                                &plan.new_superblock as *const _ as *const u8,
-                                size_of::<Ext2Superblock>(),
-                            )
-                        };
-                        let end = offset.checked_add(bytes.len()).ok_or(FsError::Invalid)?;
-                        block
-                            .get_mut(offset..end)
-                            .ok_or(FsError::Invalid)?
-                            .copy_from_slice(bytes);
+                        let offset = self.superblock_home_target().1
+                            + core::mem::offset_of!(Ext2Superblock, free_inodes_count);
+                        let bytes = block.get_mut(offset..offset + 4).ok_or(FsError::Invalid)?;
+                        if bytes != plan.old_super_free_inodes.to_le_bytes() {
+                            return Err(FsError::Invalid);
+                        }
+                        bytes.copy_from_slice(&plan.new_super_free_inodes.to_le_bytes());
                     }
                     FileCreateHomeRole::NewInode | FileCreateHomeRole::CoalescedInode => {
                         // Zero the full on-disk inode slot, initialize `i_extra_isize`
@@ -16020,7 +16015,7 @@ impl Ext2Fs {
     /// zero and the preimage reversal is exact.
     fn write_file_create_dirent(
         &self,
-        plan: &FileCreatePlan,
+        plan: &FileCreatePlan<'_>,
         block: &mut [u8],
     ) -> Result<(), FsError> {
         let rec_len_off = plan
@@ -16039,16 +16034,17 @@ impl Ext2Fs {
             .get_mut(plan.dir_new_off..new_end)
             .ok_or(FsError::Invalid)?;
         slot.fill(0);
+        let name_len = plan.dir_name.len();
+        let name_len_u8 = u8::try_from(name_len).map_err(|_| FsError::Invalid)?;
         // Ext2DirEntryHead: inode@0, rec_len@4, name_len@6, file_type@7
         slot[0..4].copy_from_slice(&plan.new_ino.to_le_bytes());
         slot[4..6].copy_from_slice(&plan.dir_new_rec_len.to_le_bytes());
-        slot[6] = plan.dir_name_len;
+        slot[6] = name_len_u8;
         slot[7] = self.disk_dirent_type(EXT2_FT_REG_FILE);
-        let name_len = usize::from(plan.dir_name_len);
         let name_end = 8usize.checked_add(name_len).ok_or(FsError::Invalid)?;
         slot.get_mut(8..name_end)
             .ok_or(FsError::Invalid)?
-            .copy_from_slice(&plan.dir_name[..name_len]);
+            .copy_from_slice(plan.dir_name);
         Ok(())
     }
 
@@ -16235,17 +16231,10 @@ impl Ext2Fs {
                             .copy_from_slice(bytes);
                     }
                     FileCreateHomeRole::Superblock => {
-                        let (_, offset) = self.superblock_home_target();
-                        let bytes = unsafe {
-                            core::slice::from_raw_parts(
-                                &plan.old_superblock as *const _ as *const u8,
-                                size_of::<Ext2Superblock>(),
-                            )
-                        };
-                        let end = offset.checked_add(bytes.len()).ok_or(FsError::Invalid)?;
-                        pre.get_mut(offset..end)
-                            .ok_or(FsError::Invalid)?
-                            .copy_from_slice(bytes);
+                        let offset = self.superblock_home_target().1
+                            + core::mem::offset_of!(Ext2Superblock, free_inodes_count);
+                        let bytes = pre.get_mut(offset..offset + 4).ok_or(FsError::Invalid)?;
+                        bytes.copy_from_slice(&plan.old_super_free_inodes.to_le_bytes());
                     }
                     FileCreateHomeRole::NewInode | FileCreateHomeRole::CoalescedInode => {
                         // Pre-image slot was all zero (all-zero-slot gate).
@@ -19640,17 +19629,10 @@ impl Ext2Fs {
                 .ok_or(FsError::Invalid)?,
             ..old_group_desc
         };
-        let (old_superblock, new_superblock) = {
-            let sb = *fs.superblock.read();
-            let new_sb = Ext2Superblock {
-                free_inodes_count: sb
-                    .free_inodes_count
-                    .checked_sub(1)
-                    .ok_or(FsError::Invalid)?,
-                ..sb
-            };
-            (sb, new_sb)
-        };
+        let old_super_free_inodes = fs.superblock.read().free_inodes_count;
+        let new_super_free_inodes = old_super_free_inodes
+            .checked_sub(1)
+            .ok_or(FsError::Invalid)?;
 
         let parent_inode_target = fs.inode_write_target(parent_ino)?;
         let group_desc_target = fs.group_desc_write_target(new_group)?;
@@ -19702,9 +19684,6 @@ impl Ext2Fs {
         }
 
         // Build the plan and commit atomically.
-        let mut dir_name = [0u8; 255];
-        dir_name[..name.len()].copy_from_slice(name.as_bytes());
-        let new_inode_raw_for_publish = new_inode_raw;
         let plan = FileCreatePlan {
             new_ino,
             parent_ino,
@@ -19715,8 +19694,8 @@ impl Ext2Fs {
             group_desc_target,
             old_group_desc,
             new_group_desc,
-            old_superblock,
-            new_superblock,
+            old_super_free_inodes,
+            new_super_free_inodes,
             new_inode_target,
             new_inode_raw,
             parent_inode_target,
@@ -19729,13 +19708,12 @@ impl Ext2Fs {
             dir_minimal_rec_len,
             dir_new_off,
             dir_new_rec_len,
-            dir_name_len: name.len() as u8,
-            dir_name,
+            dir_name: name.as_bytes(),
         };
         // Pre-allocate the candidate inode and reserve one `inode_cache` slot
         // BEFORE committing so post-commit publication cannot fail with `NoMem`
         // after the directory entry is already on disk.
-        let candidate_inode = fs.new_inode_from_raw(new_ino, new_inode_raw_for_publish)?;
+        let candidate_inode = fs.new_inode_from_raw(new_ino, plan.new_inode_raw)?;
         fs.inode_cache.prepare_insert_slot()?;
 
         let transaction_failure = match fs.commit_metadata_transaction(
@@ -19754,7 +19732,7 @@ impl Ext2Fs {
         };
 
         // Publish the in-memory state recovery will reconstruct.
-        *fs.superblock.write() = new_superblock;
+        fs.superblock.write().free_inodes_count = new_super_free_inodes;
         fs.group_descs.write()[new_group] = new_group_desc;
         *raw_guard = new_parent_inode;
         let new_inode = fs.inode_cache.insert_prepared(new_ino, candidate_inode);

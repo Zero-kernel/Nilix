@@ -1924,6 +1924,9 @@ impl Deref for NamespaceTableRef<'_> {
     }
 }
 
+/// Compact `(dev, ino, mode_raw)` stat summary returned alongside opened FDs.
+type OpenStatSummary = (u64, u64, u32);
+
 impl Vfs {
     pub const fn new() -> Self {
         Self {
@@ -17070,7 +17073,7 @@ impl Vfs {
         context: OperationContext,
         authorize_is_noop: bool,
         mut authorize: H,
-    ) -> Result<(FileDescriptor, Option<(u64, u64, u32)>), FsError>
+    ) -> Result<(FileDescriptor, Option<OpenStatSummary>), FsError>
     where
         P: FnOnce() -> Result<PreparedFileHandle, FsError>,
         H: FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
@@ -17102,6 +17105,91 @@ impl Vfs {
             );
         }
         let prepared = prepare()?;
+        self.open_at_prepared_with_stat(
+            base_handle,
+            name,
+            flags,
+            mode,
+            resolve,
+            prepared,
+            context,
+            authorize_is_noop,
+            &mut authorize,
+        )
+    }
+
+    fn check_open_path(
+        flags: OpenFlags,
+        context: &OperationContext,
+        path: &ResolvedPath,
+        created: bool,
+    ) -> Result<
+        (
+            crate::traits::OpenStat,
+            Option<crate::path::MountWriterGuard>,
+        ),
+        FsError,
+    > {
+        path.mount.clear_expire_mark();
+        let stat = path.inode.open_stat()?;
+        if flags.is_directory() && !stat.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if stat.is_dir() && flags.is_writable() {
+            return Err(FsError::IsDir);
+        }
+        let is_special = matches!(
+            stat.file_type,
+            FileType::CharDevice | FileType::BlockDevice | FileType::Fifo | FileType::Socket
+        );
+        let needs_writer_guard =
+            !flags.is_path() && (flags.is_writable() || flags.is_truncate()) && !is_special;
+        if needs_writer_guard && path.mount.is_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        if !flags.is_path()
+            && matches!(stat.file_type, FileType::CharDevice | FileType::BlockDevice)
+            && path.mount.is_nodev()
+        {
+            return Err(FsError::PermDenied);
+        }
+        if !created
+            && !flags.is_path()
+            && !context.permits_dac_on_mount(
+                &path.mount,
+                &stat.dac,
+                flags.is_readable(),
+                flags.is_writable(),
+                false,
+            )
+        {
+            return Err(FsError::PermDenied);
+        }
+        // Atomically reserve the mount active-writer slot via
+        // `MountState::writer_gate`, serializing lock-free against
+        // concurrent `MS_REMOUNT | MS_RDONLY` before `finalize` / `O_TRUNC`.
+        let writer_guard = if needs_writer_guard {
+            Some(crate::path::MountWriterGuard::try_acquire(&path.mount)?)
+        } else {
+            None
+        };
+        Ok((stat, writer_guard))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn open_at_prepared_with_stat(
+        &self,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        mode: u16,
+        resolve: ResolveFlags,
+        prepared: PreparedFileHandle,
+        context: OperationContext,
+        authorize_is_noop: bool,
+        authorize: &mut dyn FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
+    ) -> Result<(FileDescriptor, Option<OpenStatSummary>), FsError> {
         let final_link = if (flags.is_create() && flags.is_exclusive())
             || (flags.is_path() && flags.is_nofollow())
         {
@@ -17111,53 +17199,6 @@ impl Vfs {
         } else {
             FinalLink::Follow
         };
-        let check_open = |path: &ResolvedPath, created: bool| {
-            path.mount.clear_expire_mark();
-            let stat = path.inode.open_stat()?;
-            if flags.is_directory() && !stat.is_dir() {
-                return Err(FsError::NotDir);
-            }
-            if stat.is_dir() && flags.is_writable() {
-                return Err(FsError::IsDir);
-            }
-            let is_special = matches!(
-                stat.file_type,
-                FileType::CharDevice | FileType::BlockDevice | FileType::Fifo | FileType::Socket
-            );
-            let needs_writer_guard =
-                !flags.is_path() && (flags.is_writable() || flags.is_truncate()) && !is_special;
-            if needs_writer_guard && path.mount.is_readonly() {
-                return Err(FsError::ReadOnly);
-            }
-            if !flags.is_path()
-                && matches!(stat.file_type, FileType::CharDevice | FileType::BlockDevice)
-                && path.mount.is_nodev()
-            {
-                return Err(FsError::PermDenied);
-            }
-            if !created
-                && !flags.is_path()
-                && !context.permits_dac_on_mount(
-                    &path.mount,
-                    &stat.dac,
-                    flags.is_readable(),
-                    flags.is_writable(),
-                    false,
-                )
-            {
-                return Err(FsError::PermDenied);
-            }
-            // Atomically reserve the mount active-writer slot via
-            // `MountState::writer_gate`, serializing lock-free against
-            // concurrent `MS_REMOUNT | MS_RDONLY` before `finalize` / `O_TRUNC`.
-            let writer_guard = if needs_writer_guard {
-                Some(crate::path::MountWriterGuard::try_acquire(&path.mount)?)
-            } else {
-                None
-            };
-            Ok((stat, writer_guard))
-        };
-        let check_file = |path: &ResolvedPath| check_open(path, false);
         let table = self.resolve_namespace_table(&context)?;
 
         // IMA resolves executable mapping identities from the pinned parent.
@@ -17177,970 +17218,497 @@ impl Vfs {
                 .as_deref()
                 .is_none_or(|d| !d.has_fs_restrictions())
         {
-            // Lockless RCU-walk attempt (zero `TOPOLOGY.read()`, zero `table.view.read()`).
-            // Also handles Linux 5.12 `ResolveFlags::RESOLVE_CACHED` directly: succeeds
-            // on cached hits (including `O_PATH`) and returns `FsError::Again` on miss.
-            let rcu_base = base_handle.and_then(|h| {
-                if !h.inode().is_dir() {
-                    return None;
-                }
-                let pinned = h.pinned_mount()?;
-                if pinned.is_detached()
-                    || pinned.owner_ns_id() != table.ns_id()
-                    || pinned.fs.is_userspace_blocking()
-                    || pinned.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled
-                    || h.inode().fs_id() != pinned.fs.fs_id()
-                {
-                    return None;
-                }
-                Some(ResolvedPath {
-                    mount: pinned.clone(),
-                    inode: h.inode().clone(),
-                    epoch: table.rcu_epoch(),
-                })
-            });
-            let rcu_seq_before = topology::sequence();
-            let mut rcu_parent_dir: Option<Arc<dyn Inode>> = None;
-            let rcu_hit = if base_handle.is_none() || rcu_base.is_some() {
-                match path::try_resolve_rcu_walk_context_with_parent(
-                    &context,
+            if let Some((resolved, stat_summary, writer_guard, fast_parent_dir, open_entry_track)) =
+                self.try_open_existing_fast_path(
                     &table,
-                    rcu_base.as_ref(),
+                    base_handle,
                     name,
+                    flags,
                     resolve,
                     final_link,
+                    need_open_parent,
+                    &context,
+                )?
+            {
+                return self.finish_open_resolved(
+                    &table,
+                    base_handle,
+                    name,
+                    flags,
+                    resolve,
+                    final_link,
+                    prepared,
+                    context,
+                    resolved,
+                    false,
+                    None,
+                    writer_guard,
+                    fast_parent_dir,
+                    None,
+                    open_entry_track,
                     true,
-                    need_open_parent.then_some(&mut rcu_parent_dir),
-                ) {
-                    path::RcuWalkOutcome::Found(resolved_path) => {
-                        let (open_stat, guard) = check_file(&resolved_path)?;
-                        let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
-                        Some((resolved_path, summary, guard, rcu_parent_dir))
-                    }
-                    path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
-                    path::RcuWalkOutcome::Err(err) => return Err(err),
-                    path::RcuWalkOutcome::Fallback => {
-                        if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
-                            return Err(FsError::Again);
-                        }
-                        None
-                    }
-                }
-            } else {
-                if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
-                    return Err(FsError::Again);
-                }
-                None
-            };
-            let fast_resolved = if let Some(hit) = rcu_hit {
-                Some(hit)
-            } else if !need_open_parent {
-                let _topology = topology::read();
-                let view = table.view.read();
-                // Re-check after acquiring `topology::read()` so a concurrent
-                // `mount -t fuse` cannot race past the pre-lock check.
-                if crate::fuse::has_active_fuse_mounts() {
-                    None
-                } else {
-                    context.revalidate()?;
-                    const CAP_DAC_OVERRIDE: u32 = 1;
-                    const CAP_DAC_READ_SEARCH: u32 = 2;
-                    let cache_key =
-                        if let (Some(fsuid), Some(fsgid)) = (context.fsuid, context.fsgid) {
-                            let fsuid_is_root = fsuid == 0;
-                            let caps_match_fsuid = context.has_root_cap(CAP_DAC_OVERRIDE)
-                                == fsuid_is_root
-                                && context.has_root_cap(CAP_DAC_READ_SEARCH) == fsuid_is_root;
-                            let cache_eligible = base_handle.is_none()
-                                && resolve == ResolveFlags::empty()
-                                && context.is_root_mount_ns()
-                                && context.groups.is_empty()
-                                && caps_match_fsuid
-                                && name.starts_with('/')
-                                && !name.ends_with('/')
-                                && name.len() <= OPEN_PATH_CACHE_MAX_LEN
-                                && !name.contains('\0');
-                            if cache_eligible {
-                                path::root_identity(&context.fs.root, &view).map(
-                                    |(root_mnt_id, root_ino)| {
-                                        (topology::sequence(), root_mnt_id, root_ino, fsuid, fsgid)
-                                    },
-                                )
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                    let resolved_fast =
-                        if let Some((seq, root_mnt_id, root_ino, fsuid, fsgid)) = cache_key {
-                            if let Some(hit) = probe_open_path_cache(
-                                seq,
-                                view.epoch,
-                                root_mnt_id,
-                                root_ino,
-                                fsuid,
-                                fsgid,
-                                matches!(final_link, FinalLink::Follow),
-                                false,
-                                name,
-                            ) {
-                                let (st, g) = check_file(&hit)?;
-                                Some((hit, st, g))
-                            } else {
-                                match path::resolve_at_tracked(
-                                    &context, &view, None, name, resolve, final_link, false,
-                                ) {
-                                    Ok((plan, static_no_symlink)) => {
-                                        let resolved_path = plan.found()?;
-                                        let (st, g) = check_file(&resolved_path)?;
-                                        if static_no_symlink
-                                            && !resolved_path.mount.is_idmapped()
-                                            && st.file_type == FileType::Regular
-                                            && !resolved_path
-                                                .inode
-                                                .as_any()
-                                                .is::<crate::devfs::DevFdEntryInode>()
-                                            && !resolved_path
-                                                .inode
-                                                .as_any()
-                                                .is::<crate::devfs::DevFdSpecialTargetInode>()
-                                        {
-                                            insert_open_path_cache(
-                                                seq,
-                                                view.epoch,
-                                                root_mnt_id,
-                                                root_ino,
-                                                fsuid,
-                                                fsgid,
-                                                matches!(final_link, FinalLink::Follow),
-                                                false,
-                                                name,
-                                                &resolved_path,
-                                            );
-                                        }
-                                        Some((resolved_path, st, g))
-                                    }
-                                    Err(FsError::Again) => None,
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                        } else {
-                            let base = match base_handle {
-                                Some(h) => Some(h.resolved_path(&view)?),
-                                None => None,
-                            };
-                            match path::resolve_at_tracked(
-                                &context,
-                                &view,
-                                base.as_ref(),
-                                name,
-                                resolve,
-                                final_link,
-                                false,
-                            ) {
-                                Ok((plan, _)) => {
-                                    let resolved_path = plan.found()?;
-                                    let (st, g) = check_file(&resolved_path)?;
-                                    Some((resolved_path, st, g))
-                                }
-                                Err(FsError::Again) => None,
-                                Err(e) => return Err(e),
-                            }
-                        };
-                    resolved_fast.map(|(path, open_stat, guard)| {
-                        let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
-                        (path, summary, guard, None)
-                    })
-                }
-            } else {
-                None
-            };
-            if let Some((resolved, stat_summary, writer_guard, fast_parent_dir)) = fast_resolved {
-                Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
-                let notify_info =
-                    if kernel_core::fs_notify::has_active_watches() && !flags.is_path() {
-                        Some((
-                            resolved.inode.fs_id(),
-                            resolved.mount.id,
-                            resolved.inode.ino(),
-                            resolved.inode.is_dir(),
-                            crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode),
-                        ))
-                    } else {
-                        None
-                    };
-                let open_leaf = fast_parent_dir
-                    .as_ref()
-                    .and_then(|_| crate::traits::PinnedLeafName::from_path(name));
-                let mut fast_open_ok = true;
-                let open_entry_track = if flags.is_path() && !resolved.inode.is_dir() {
-                    match (fast_parent_dir.as_ref(), open_leaf) {
-                        (Some(pdir), Some(leaf)) => {
-                            let track = crate::devpts::register_mount_leaf_tracker(
-                                pdir.fs_id(),
-                                pdir.ino(),
-                                resolved.inode.ino(),
-                                Some(leaf),
-                            )?;
-                            // Pair with writer `TOPOLOGY_SEQ.fetch_add` -> tracker
-                            // notification so no concurrent mutation can finish
-                            // observing an empty tracker set while we still read
-                            // `rcu_seq_before`.
-                            core::sync::atomic::fence(Ordering::SeqCst);
-                            if (rcu_seq_before & 1) == 0
-                                || topology::sequence() != rcu_seq_before
-                                || topology::has_inflight_unlocked_mutations()
-                            {
-                                if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
-                                    return Err(FsError::Again);
-                                }
-                                fast_open_ok = false;
-                                None
-                            } else {
-                                Some(track)
-                            }
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if fast_open_ok {
-                    let prepared = prepared
-                        .with_writer_guard(writer_guard)
-                        .try_with_parent_dir(fast_parent_dir)?
-                        .try_with_parent_leaf(open_leaf)?
-                        .try_with_entry_track(open_entry_track)?;
-                    let need_open_context = (flags.is_truncate() && flags.is_writable())
-                        || resolved
-                            .inode
-                            .as_any()
-                            .is::<crate::devfs::DevFdSpecialTargetInode>()
-                        || (!flags.is_path()
-                            && resolved
-                                .inode
-                                .as_any()
-                                .is::<crate::devfs::DevFdEntryInode>());
-                    let prepared =
-                        if !flags.is_path() && Self::needs_sibling_devpts_binding(&resolved) {
-                            let binding = self.resolve_sibling_devpts_for_ptmx(
-                                &table,
-                                &context,
-                                base_handle,
-                                name,
-                                resolve,
-                                final_link,
-                                &resolved,
-                            );
-                            prepared.with_devpts_binding(binding)
-                        } else {
-                            prepared
-                        };
-                    let prepared = if need_open_context {
-                        prepared.try_bind_path(&resolved, context)?
-                    } else {
-                        prepared.bind_mount_only_owned(resolved.mount)
-                    };
-                    let fd = resolved.inode.open(flags, prepared)?;
-                    if let Some((fs_id, mount_id, ino, is_dir, obj)) = notify_info {
-                        let mut open_mask = kernel_core::fs_notify::IN_OPEN;
-                        if is_dir {
-                            open_mask |= kernel_core::fs_notify::IN_ISDIR;
-                        }
-                        kernel_core::fs_notify::emit_vfs_event_with_object(
-                            fs_id,
-                            mount_id,
-                            ino,
-                            None,
-                            open_mask,
-                            0,
-                            None,
-                            obj.clone(),
-                        );
-                        if flags.is_truncate() && flags.is_writable() && !is_dir {
-                            kernel_core::fs_notify::emit_vfs_event_with_object(
-                                fs_id,
-                                mount_id,
-                                ino,
-                                None,
-                                kernel_core::fs_notify::IN_MODIFY,
-                                0,
-                                None,
-                                obj,
-                            );
-                        }
-                    }
-                    return Ok((fd, Some(stat_summary)));
-                }
+                    Some(stat_summary),
+                );
             }
         }
-        const MAX_CREATE_RACE_RETRIES: usize = 4;
-        let mut prepared = prepared;
-        let mut reserved_extra = false;
-        let mut create_race_retries = 0usize;
-        let (
-            resolved,
-            created,
-            created_parent_info,
-            writer_guard,
-            mut open_parent_dir,
-            mut open_parent_leaf,
-            mut open_entry_track,
-            landlock_allow_truncate,
-            mut authorized_stat_summary,
-        ) = loop {
-            let (
-                plan,
-                static_no_symlink,
-                seq_before,
-                pass1_structural_seq,
-                mut open_parent_dir,
-                mut open_parent_leaf,
-                mut landlock_allow_truncate,
-                pass1_touched_blocking,
-            ) = {
-                let mut locks = path::ViewLock::new_releasable(&table);
-                let seq = topology::sequence();
-                let structural_seq = topology::structural_sequence();
-                context.revalidate()?;
-                let base = match base_handle {
-                    Some(h) => Some(h.resolved_path(locks.view())?),
-                    None => None,
-                };
-                let (plan, stable, parent_dir, resolved_leaf) =
-                    path::resolve_at_tracked_with_parent_locks(
-                        &context,
-                        &mut locks,
-                        base.as_ref(),
-                        name,
-                        resolve,
-                        final_link,
-                        flags.is_create(),
-                        need_open_parent,
-                    )?;
-                let allow_trunc = match &plan {
-                    Resolution::Found(path) => Self::landlock_check_path_with_truncate(
-                        &context,
-                        locks.view(),
-                        path,
-                        parent_dir.as_ref(),
-                        Self::landlock_open_access(flags, path.inode.is_dir()),
-                        !flags.is_path() && !path.inode.is_dir(),
-                    )?,
-                    Resolution::Missing { parent, .. } => {
-                        let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
-                            | Self::landlock_open_access(flags, false);
-                        Self::landlock_check_path_with_truncate(
-                            &context,
-                            locks.view(),
-                            parent,
-                            None,
-                            required,
-                            !flags.is_path(),
-                        )?
-                    }
-                };
-                let captured_parent = match &plan {
-                    Resolution::Found(_) => parent_dir.map(|p| p.inode),
-                    Resolution::Missing { parent, .. } => Some(Arc::clone(&parent.inode)),
-                };
-                let captured_leaf = match &plan {
-                    Resolution::Found(_) => resolved_leaf,
-                    Resolution::Missing { name, .. } => {
-                        crate::traits::PinnedLeafName::from_path(name.as_str())
-                    }
-                };
-                let touched_blocking = locks.touched_blocking();
-                (
-                    plan,
-                    stable,
-                    seq,
-                    structural_seq,
-                    captured_parent,
-                    captured_leaf,
-                    allow_trunc,
-                    touched_blocking,
-                )
-            };
-            let mut authorized_mode = None;
-            let mut authorized_stat_summary: Option<(u64, u64, u32)> = None;
-            match &plan {
-                Resolution::Found(path) => {
-                    path.mount.clear_expire_mark();
-                    if flags.is_create() && flags.is_exclusive() {
-                        return Err(FsError::Exists);
-                    }
-                    let stat = path.inode.stat()?;
-                    if flags.is_directory() && !stat.mode.is_dir() {
-                        return Err(FsError::NotDir);
-                    }
-                    if stat.mode.is_dir() && flags.is_writable() {
-                        return Err(FsError::IsDir);
-                    }
-                    if !flags.is_path()
-                        && (flags.is_writable() || flags.is_truncate())
-                        && path.mount.is_readonly()
-                        && !matches!(
-                            stat.mode.file_type,
-                            FileType::CharDevice
-                                | FileType::BlockDevice
-                                | FileType::Fifo
-                                | FileType::Socket
-                        )
-                    {
-                        return Err(FsError::ReadOnly);
-                    }
-                    if !flags.is_path()
-                        && matches!(
-                            stat.mode.file_type,
-                            FileType::CharDevice | FileType::BlockDevice
-                        )
-                        && path.mount.is_nodev()
-                    {
-                        return Err(FsError::PermDenied);
-                    }
-                    if !flags.is_path()
-                        && !context.permits_on_mount(
-                            &path.mount,
-                            &stat,
-                            flags.is_readable(),
-                            flags.is_writable(),
-                            false,
-                        )
-                    {
-                        return Err(FsError::PermDenied);
-                    }
-                    authorize(&context, path, &stat)?;
-                    authorized_mode = Some(stat.mode.to_raw());
-                    authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
-                }
-                Resolution::Missing { parent, name } => {
-                    parent.mount.clear_expire_mark();
-                    if parent.mount.is_readonly() {
-                        return Err(FsError::ReadOnly);
-                    }
-                    let stat = parent.inode.stat()?;
-                    if !context.permits_on_mount(&parent.mount, &stat, false, true, true) {
-                        return Err(FsError::PermDenied);
-                    }
-                    let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
-                    lsm::hook_file_create(
-                        &context.subject,
-                        stat.ino,
-                        hash_path(name),
-                        mode.to_raw(),
-                    )
-                    .map_err(|_| FsError::PermDenied)?;
-                }
+        self.open_at_slow_path(
+            &table,
+            base_handle,
+            name,
+            flags,
+            mode,
+            resolve,
+            final_link,
+            need_open_parent,
+            prepared,
+            context,
+            authorize_is_noop,
+            authorize,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn try_open_existing_fast_path(
+        &self,
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        need_open_parent: bool,
+        context: &OperationContext,
+    ) -> Result<
+        Option<(
+            ResolvedPath,
+            (u64, u64, u32),
+            Option<crate::path::MountWriterGuard>,
+            Option<Arc<dyn Inode>>,
+            Option<crate::devpts::ExternalPtmxLeafTrack>,
+        )>,
+        FsError,
+    > {
+        // Lockless RCU-walk attempt (zero `TOPOLOGY.read()`, zero `table.view.read()`).
+        // Also handles Linux 5.12 `ResolveFlags::RESOLVE_CACHED` directly: succeeds
+        // on cached hits (including `O_PATH`) and returns `FsError::Again` on miss.
+        let rcu_base = base_handle.and_then(|h| {
+            if !h.inode().is_dir() {
+                return None;
             }
-            // Pre-allocate `SharedFileExtra` before either `O_CREAT` branch creates
-            // the directory entry, so `try_with_parent_dir` cannot fail with `NoMem`
-            // after externally visible inode creation (which would turn a retried
-            // `O_CREAT | O_EXCL` into `EEXIST`).
-            if !reserved_extra && matches!(&plan, Resolution::Missing { .. }) {
-                prepared = prepared.try_reserve_extra()?;
-                reserved_extra = true;
+            let pinned = h.pinned_mount()?;
+            if pinned.is_detached()
+                || pinned.owner_ns_id() != table.ns_id()
+                || pinned.fs.is_userspace_blocking()
+                || pinned.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled
+                || h.inode().fs_id() != pinned.fs.fs_id()
+            {
+                return None;
             }
-            let mut open_entry_track: Option<crate::devpts::ExternalPtmxLeafTrack> = None;
-            let (resolved, created, created_parent_info, writer_guard) = if let Resolution::Found(
-                expected,
-            ) = &plan
-            {
-                // Existing-file open performs zero topology mutation: revalidate
-                // under a shared `topology::read()` lock (releasing around any
-                // userspace-blocking FUSE RPC) instead of serializing all CPUs
-                // behind `topology::write()`. Register any `O_PATH` non-dir
-                // tracker strictly while `locks` is held so no concurrent
-                // rename/unlink can escape observation between resolution and
-                // tracker registration.
-                let mut locks = path::ViewLock::new_releasable(&table);
-                context.revalidate()?;
-                if static_no_symlink
-                    && base_handle.is_none()
-                    && topology::sequence() == seq_before
-                    && locks.view().epoch == expected.epoch
-                {
-                    let blocking = expected.mount.fs.is_userspace_blocking();
-                    let (_, guard) = locks.with_released_if(blocking, || check_file(expected))?;
-                    if flags.is_path() && !expected.inode.is_dir() {
-                        let resolved_leaf = open_parent_leaf
-                            .or_else(|| crate::traits::PinnedLeafName::from_path(name));
-                        if let (Some(pdir), Some(leaf)) = (open_parent_dir.as_ref(), resolved_leaf)
-                        {
-                            let track = crate::devpts::register_mount_leaf_tracker(
-                                pdir.fs_id(),
-                                pdir.ino(),
-                                expected.inode.ino(),
-                                Some(leaf),
-                            )?;
-                            if blocking {
-                                match crate::devpts::verify_tracked_ptmx_leaf(
-                                    &track,
-                                    &mut locks,
-                                    true,
-                                    &expected.mount.fs,
-                                    pdir,
-                                    &expected.inode,
-                                ) {
-                                    Ok(()) => {}
-                                    Err(FsError::NoSuchDevice) => return Err(FsError::Again),
-                                    Err(err) => return Err(err),
-                                }
-                            } else if topology::sequence() != seq_before {
-                                return Err(FsError::Again);
-                            }
-                            open_entry_track = Some(track);
-                        }
-                    }
-                    (expected.clone(), false, None, guard)
-                } else {
-                    let base = match base_handle {
-                        Some(h) => Some(h.resolved_path(locks.view())?),
-                        None => None,
-                    };
-                    let (current, _, cur_parent, cur_leaf) =
-                        path::resolve_at_tracked_with_parent_locks(
-                            &context,
-                            &mut locks,
-                            base.as_ref(),
-                            name,
-                            resolve,
-                            final_link,
-                            false,
-                            need_open_parent,
-                        )?;
-                    match current {
-                        Resolution::Found(current) if expected.same(&current) => {
-                            let check_trunc = !flags.is_path() && !current.inode.is_dir();
-                            let allow_trunc = Self::landlock_check_path_with_truncate(
-                                &context,
-                                locks.view(),
-                                &current,
-                                cur_parent.as_ref(),
-                                Self::landlock_open_access(flags, current.inode.is_dir()),
-                                check_trunc,
-                            )?;
-                            if check_trunc {
-                                landlock_allow_truncate = allow_trunc;
-                            }
-                            if let Some(p) = cur_parent {
-                                open_parent_dir = Some(p.inode);
-                            }
-                            if cur_leaf.is_some() {
-                                open_parent_leaf = cur_leaf;
-                            }
-                            let blocking = current.mount.fs.is_userspace_blocking();
-                            let (stat, guard) =
-                                locks.with_released_if(blocking, || check_file(&current))?;
-                            if Some(stat.mode_raw()) != authorized_mode {
-                                return Err(FsError::Again);
-                            }
-                            if flags.is_path() && !current.inode.is_dir() {
-                                let resolved_leaf = open_parent_leaf
-                                    .or_else(|| crate::traits::PinnedLeafName::from_path(name));
-                                if let (Some(pdir), Some(leaf)) =
-                                    (open_parent_dir.as_ref(), resolved_leaf)
-                                {
-                                    let track = crate::devpts::register_mount_leaf_tracker(
-                                        pdir.fs_id(),
-                                        pdir.ino(),
-                                        current.inode.ino(),
-                                        Some(leaf),
-                                    )?;
-                                    if blocking {
-                                        match crate::devpts::verify_tracked_ptmx_leaf(
-                                            &track,
-                                            &mut locks,
-                                            true,
-                                            &current.mount.fs,
-                                            pdir,
-                                            &current.inode,
-                                        ) {
-                                            Ok(()) => {}
-                                            Err(FsError::NoSuchDevice) => {
-                                                return Err(FsError::Again);
-                                            }
-                                            Err(err) => return Err(err),
-                                        }
-                                    }
-                                    open_entry_track = Some(track);
-                                }
-                            }
-                            authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode_raw()));
-                            (current, false, None, guard)
-                        }
-                        _ => return Err(FsError::Again),
-                    }
+            Some(ResolvedPath {
+                mount: pinned.clone(),
+                inode: h.inode().clone(),
+                epoch: table.rcu_epoch(),
+            })
+        });
+        let rcu_seq_before = topology::sequence();
+        let mut rcu_parent_dir: Option<Arc<dyn Inode>> = None;
+        let rcu_hit = if base_handle.is_none() || rcu_base.is_some() {
+            match path::try_resolve_rcu_walk_context_with_parent(
+                context,
+                table,
+                rcu_base.as_ref(),
+                name,
+                resolve,
+                final_link,
+                true,
+                need_open_parent.then_some(&mut rcu_parent_dir),
+            ) {
+                path::RcuWalkOutcome::Found(resolved_path) => {
+                    let (open_stat, guard) =
+                        Self::check_open_path(flags, context, &resolved_path, false)?;
+                    let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
+                    Some((resolved_path, summary, guard, rcu_parent_dir))
                 }
-            } else if matches!(&plan, Resolution::Missing { parent, .. } if parent.mount.fs.is_userspace_blocking())
-            {
-                let (parent, create_name, view_epoch) = {
-                    let mut locks = path::ViewLock::new_releasable(&table);
-                    context.revalidate()?;
-                    let base = match base_handle {
-                        Some(h) => Some(h.resolved_path(locks.view())?),
-                        None => None,
-                    };
-                    let current = path::resolve_at_locks(
-                        &context,
-                        &mut locks,
-                        base.as_ref(),
-                        name,
-                        resolve,
-                        final_link,
-                        flags.is_create(),
-                    )?;
-                    match (&plan, current) {
-                        (
-                            Resolution::Missing {
-                                parent: expected,
-                                name: expected_name,
-                            },
-                            Resolution::Missing { parent, name },
-                        ) if parent.same(expected) && name == *expected_name => {
-                            if parent.mount.is_readonly() {
-                                return Err(FsError::ReadOnly);
-                            }
-                            let parent_stat = locks.with_released_if(
-                                parent.mount.fs.is_userspace_blocking(),
-                                || parent.inode.stat(),
-                            )?;
-                            if !context.permits_on_mount(
-                                &parent.mount,
-                                &parent_stat,
-                                false,
-                                true,
-                                true,
-                            ) {
-                                return Err(FsError::PermDenied);
-                            }
-                            let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
-                                | Self::landlock_open_access(flags, false);
-                            let allow_trunc = Self::landlock_check_path_with_truncate(
-                                &context,
-                                locks.view(),
-                                &parent,
-                                None,
-                                required,
-                                !flags.is_path(),
-                            )?;
-                            if !flags.is_path() {
-                                landlock_allow_truncate = allow_trunc;
-                            }
-                            let epoch = locks.view().epoch;
-                            (parent, name, epoch)
-                        }
-                        (_, Resolution::Found(_)) if flags.is_exclusive() => {
-                            return Err(FsError::Exists);
-                        }
-                        (_, Resolution::Found(_))
-                            if create_race_retries < MAX_CREATE_RACE_RETRIES =>
-                        {
-                            create_race_retries += 1;
-                            continue;
-                        }
-                        _ => return Err(FsError::Again),
-                    }
-                };
-                open_parent_dir = Some(Arc::clone(&parent.inode));
-                let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
-                let fs_id = parent.inode.fs_id();
-                let mount_id = parent.mount.id;
-                let parent_ino = parent.inode.ino();
-                let shared = Arc::clone(self.ensure_shared()?);
-                let create_exec_name = crate::path::ExecEntryName::try_new(&create_name)?;
-                let create_entry_guard = UnlockedEntryGuard::acquire_one(
-                    &shared,
-                    UnlockedEntryKey::new(
-                        fs_id,
-                        parent_ino,
-                        create_exec_name.clone(),
-                        parent.mount.fs.is_case_insensitive(),
-                    ),
-                )?;
-                let create_writer_guard =
-                    crate::path::MountWriterGuard::try_acquire(&parent.mount)?;
-                let unlocked = topology::unlocked_for_userspace_fs();
-                let mutation = unlocked.try_create_context_on_mount(&context, &parent.mount)?;
-                let create_plan = UnlockedCommitPlan {
-                    shared,
-                    caller_ns_id: context.mount_namespace().id(),
-                    emitter: kernel_core::fs_notify::FanotifyEmitter::current(),
-                    kind: UnlockedMutationKind::Create {
-                        parent_mount: Arc::clone(&parent.mount),
-                        fs_id,
-                        mount_id,
-                        parent_ino,
-                        name: create_exec_name,
-                        is_dir: false,
-                        emit_fs_notify: true,
-                        created_inode: None,
-                        created_nodeid: None,
-                    },
-                    _writer_guard: create_writer_guard,
-                    _entry_guard: create_entry_guard,
-                };
-                let inode = match Self::execute_unlocked_create_with_late_commit(
-                    &mutation,
-                    create_plan,
-                    || {
-                        parent
-                            .mount
-                            .fs
-                            .create(&parent.inode, &create_name, mode, &mutation)
-                    },
-                ) {
-                    Ok(inode) => inode,
-                    Err(FsError::Exists) if !flags.is_exclusive() => {
-                        // FUSE_CREATE requests exclusivity internally. When a
-                        // competing creator wins the race, retry path resolution
-                        // and open the winning file through normal DAC/open checks
-                        // instead of exposing a spurious EAGAIN.
-                        if create_race_retries < MAX_CREATE_RACE_RETRIES {
-                            create_race_retries += 1;
-                            continue;
-                        }
+                path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
+                path::RcuWalkOutcome::Err(err) => return Err(err),
+                path::RcuWalkOutcome::Fallback => {
+                    if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
                         return Err(FsError::Again);
                     }
-                    Err(other) => return Err(other),
-                };
-                (
-                    ResolvedPath {
-                        mount: parent.mount,
-                        inode,
-                        epoch: view_epoch,
-                    },
-                    true,
-                    // `IN_CREATE` was already emitted inside `commit_unlocked_plan`
-                    // while holding `create_entry_guard`; pass `None` here so
-                    // post-open notification emits only `IN_OPEN`.
-                    None,
-                    None,
-                )
+                    None
+                }
+            }
+        } else {
+            if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
+                return Err(FsError::Again);
+            }
+            None
+        };
+        let fast_resolved = if let Some(hit) = rcu_hit {
+            Some(hit)
+        } else if !need_open_parent {
+            let _topology = topology::read();
+            let view = table.view.read();
+            // Re-check after acquiring `topology::read()` so a concurrent
+            // `mount -t fuse` cannot race past the pre-lock check.
+            if crate::fuse::has_active_fuse_mounts() {
+                None
             } else {
-                let topology = topology::write_targeted();
-                let view = table.view.read();
                 context.revalidate()?;
-                let (current, cur_parent, cur_leaf) = if pass1_touched_blocking {
-                    match &plan {
-                        Resolution::Missing { parent, name } => {
-                            let cur_parent = view.canonical_same_mount(parent)?;
-                            if cur_parent.mount.fs.lookup(&cur_parent.inode, name).is_ok() {
-                                return Err(FsError::Again);
+                const CAP_DAC_OVERRIDE: u32 = 1;
+                const CAP_DAC_READ_SEARCH: u32 = 2;
+                let cache_key = if let (Some(fsuid), Some(fsgid)) = (context.fsuid, context.fsgid) {
+                    let fsuid_is_root = fsuid == 0;
+                    let caps_match_fsuid = context.has_root_cap(CAP_DAC_OVERRIDE) == fsuid_is_root
+                        && context.has_root_cap(CAP_DAC_READ_SEARCH) == fsuid_is_root;
+                    let cache_eligible = base_handle.is_none()
+                        && resolve == ResolveFlags::empty()
+                        && context.is_root_mount_ns()
+                        && context.groups.is_empty()
+                        && caps_match_fsuid
+                        && name.starts_with('/')
+                        && !name.ends_with('/')
+                        && name.len() <= OPEN_PATH_CACHE_MAX_LEN
+                        && !name.contains('\0');
+                    if cache_eligible {
+                        path::root_identity(&context.fs.root, &view).map(
+                            |(root_mnt_id, root_ino)| {
+                                (topology::sequence(), root_mnt_id, root_ino, fsuid, fsgid)
+                            },
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let resolved_fast = if let Some((seq, root_mnt_id, root_ino, fsuid, fsgid)) =
+                    cache_key
+                {
+                    if let Some(hit) = probe_open_path_cache(
+                        seq,
+                        view.epoch,
+                        root_mnt_id,
+                        root_ino,
+                        fsuid,
+                        fsgid,
+                        matches!(final_link, FinalLink::Follow),
+                        false,
+                        name,
+                    ) {
+                        let (st, g) = Self::check_open_path(flags, context, &hit, false)?;
+                        Some((hit, st, g))
+                    } else {
+                        match path::resolve_at_tracked(
+                            context, &view, None, name, resolve, final_link, false,
+                        ) {
+                            Ok((plan, static_no_symlink)) => {
+                                let resolved_path = plan.found()?;
+                                let (st, g) =
+                                    Self::check_open_path(flags, context, &resolved_path, false)?;
+                                if static_no_symlink
+                                    && !resolved_path.mount.is_idmapped()
+                                    && st.file_type == FileType::Regular
+                                    && !resolved_path
+                                        .inode
+                                        .as_any()
+                                        .is::<crate::devfs::DevFdEntryInode>()
+                                    && !resolved_path
+                                        .inode
+                                        .as_any()
+                                        .is::<crate::devfs::DevFdSpecialTargetInode>()
+                                {
+                                    insert_open_path_cache(
+                                        seq,
+                                        view.epoch,
+                                        root_mnt_id,
+                                        root_ino,
+                                        fsuid,
+                                        fsgid,
+                                        matches!(final_link, FinalLink::Follow),
+                                        false,
+                                        name,
+                                        &resolved_path,
+                                    );
+                                }
+                                Some((resolved_path, st, g))
                             }
-                            (
-                                Resolution::Missing {
-                                    parent: cur_parent,
-                                    name: name.clone(),
-                                },
-                                None,
-                                None,
-                            )
+                            Err(FsError::Again) => None,
+                            Err(e) => return Err(e),
                         }
-                        _ => return Err(FsError::Again),
                     }
                 } else {
                     let base = match base_handle {
                         Some(h) => Some(h.resolved_path(&view)?),
                         None => None,
                     };
-                    let mut borrowed = path::ViewLock::Borrowed(&view);
-                    let (res, _, c_parent, c_leaf) = path::resolve_at_tracked_with_parent_locks(
-                        &context,
-                        &mut borrowed,
+                    match path::resolve_at_tracked(
+                        context,
+                        &view,
                         base.as_ref(),
                         name,
                         resolve,
                         final_link,
-                        flags.is_create(),
-                        need_open_parent,
-                    )?;
-                    (res, c_parent, c_leaf)
+                        false,
+                    ) {
+                        Ok((plan, _)) => {
+                            let resolved_path = plan.found()?;
+                            let (st, g) =
+                                Self::check_open_path(flags, context, &resolved_path, false)?;
+                            Some((resolved_path, st, g))
+                        }
+                        Err(FsError::Again) => None,
+                        Err(e) => return Err(e),
+                    }
                 };
-                match (&plan, current) {
-                    (
-                        Resolution::Missing {
-                            parent: expected,
-                            name: expected_name,
-                        },
-                        Resolution::Missing { parent, name },
-                    ) if parent.same(expected) && name == *expected_name => {
-                        if parent.mount.is_readonly() {
-                            return Err(FsError::ReadOnly);
-                        }
-                        if !context.permits_on_mount(
-                            &parent.mount,
-                            &parent.inode.stat()?,
-                            false,
-                            true,
-                            true,
-                        ) {
-                            return Err(FsError::PermDenied);
-                        }
-                        let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
-                            | Self::landlock_open_access(flags, false);
-                        if pass1_touched_blocking
-                            || topology.prev_structural_sequence() != pass1_structural_seq
-                        {
-                            let allow_trunc = Self::landlock_check_path_with_truncate(
-                                &context,
-                                &view,
-                                &parent,
-                                None,
-                                required,
-                                !flags.is_path(),
-                            )?;
-                            if !flags.is_path() {
-                                landlock_allow_truncate = allow_trunc;
-                            }
-                        }
-                        let mutation =
-                            topology.try_create_context_on_mount(&context, &parent.mount)?;
-                        open_parent_dir = Some(Arc::clone(&parent.inode));
-                        let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
-                        let parent_ino = parent.inode.ino();
-                        crate::cache::invalidate_for_create(&parent.mount.fs, parent_ino, &name);
-                        let inode =
-                            parent
-                                .mount
-                                .fs
-                                .create(&parent.inode, &name, mode, &mutation)?;
-                        crate::cache::on_inode_created(
-                            &parent.mount.fs,
-                            inode.ino(),
-                            inode.is_dir(),
-                        );
-                        (
-                            ResolvedPath {
-                                mount: parent.mount,
-                                inode,
-                                epoch: view.epoch,
-                            },
-                            true,
-                            Some((parent_ino, name)),
-                            None,
-                        )
-                    }
-                    (Resolution::Missing { .. }, Resolution::Found(found_path))
-                        if authorize_is_noop =>
-                    {
-                        // Another thread/process raced and created the file between
-                        // pass 1 and pass 2 (e.g. concurrent `creat()` in `stress-ng --fcntl`).
-                        // Enforce `O_EXCL`, validate permissions/landlock, and open the
-                        // existing inode directly instead of leaking spurious `EAGAIN`.
-                        if flags.is_exclusive() {
-                            return Err(FsError::Exists);
-                        }
-                        found_path.mount.clear_expire_mark();
-                        let (found_stat, guard) = check_file(&found_path)?;
-                        if !flags.is_path() {
-                            let required = Self::landlock_open_access(flags, found_stat.is_dir());
-                            landlock_allow_truncate = Self::landlock_check_path_with_truncate(
-                                &context,
-                                &view,
-                                &found_path,
-                                None,
-                                required,
-                                true,
-                            )?;
-                        }
-                        if let Some(p) = cur_parent {
-                            open_parent_dir = Some(p.inode);
-                        }
-                        if cur_leaf.is_some() {
-                            open_parent_leaf = cur_leaf;
-                        }
-                        if flags.is_path() && !found_path.inode.is_dir() {
-                            let resolved_leaf = open_parent_leaf
-                                .or_else(|| crate::traits::PinnedLeafName::from_path(name));
-                            if let (Some(pdir), Some(leaf)) =
-                                (open_parent_dir.as_ref(), resolved_leaf)
-                            {
-                                open_entry_track =
-                                    Some(crate::devpts::register_mount_leaf_tracker(
-                                        pdir.fs_id(),
-                                        pdir.ino(),
-                                        found_path.inode.ino(),
-                                        Some(leaf),
-                                    )?);
-                            }
-                        }
-                        authorized_stat_summary =
-                            Some((found_stat.dev, found_stat.ino, found_stat.mode_raw()));
-                        (found_path, false, None, guard)
-                    }
-                    _ => return Err(FsError::Again),
-                }
-            };
-            break (
-                resolved,
-                created,
-                created_parent_info,
-                writer_guard,
-                open_parent_dir,
-                open_parent_leaf,
-                open_entry_track,
-                landlock_allow_truncate,
-                authorized_stat_summary,
-            );
+                resolved_fast.map(|(path, open_stat, guard)| {
+                    let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
+                    (path, summary, guard, None)
+                })
+            }
+        } else {
+            None
         };
-        let mut writer_guard = writer_guard;
-        if created {
-            resolved.mount.clear_expire_mark();
-            let stat = resolved.inode.stat()?;
-            if flags.is_directory() && !stat.mode.is_dir() {
-                return Err(FsError::NotDir);
+        let Some((resolved, stat_summary, writer_guard, fast_parent_dir)) = fast_resolved else {
+            return Ok(None);
+        };
+        Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
+        let open_entry_track = if flags.is_path() && !resolved.inode.is_dir() {
+            let open_leaf = fast_parent_dir
+                .as_ref()
+                .and_then(|_| crate::traits::PinnedLeafName::from_path(name));
+            match (fast_parent_dir.as_ref(), open_leaf) {
+                (Some(pdir), Some(leaf)) => {
+                    let track = crate::devpts::register_mount_leaf_tracker(
+                        pdir.fs_id(),
+                        pdir.ino(),
+                        resolved.inode.ino(),
+                        Some(leaf),
+                    )?;
+                    // Pair with writer `TOPOLOGY_SEQ.fetch_add` -> tracker
+                    // notification so no concurrent mutation can finish
+                    // observing an empty tracker set while we still read
+                    // `rcu_seq_before`.
+                    core::sync::atomic::fence(Ordering::SeqCst);
+                    if (rcu_seq_before & 1) == 0
+                        || topology::sequence() != rcu_seq_before
+                        || topology::has_inflight_unlocked_mutations()
+                    {
+                        if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
+                            return Err(FsError::Again);
+                        }
+                        return Ok(None);
+                    }
+                    Some(track)
+                }
+                _ => None,
             }
-            // #464 vfs-core-12: the parent authorized creation. The new mode
-            // governs subsequent opens, even when it is 0000. Only a freshly
-            // created regular file qualifies, never an O_CREAT lookup hit.
-            if !stat.mode.is_file() {
-                return Err(FsError::Io);
+        } else {
+            None
+        };
+        Ok(Some((
+            resolved,
+            stat_summary,
+            writer_guard,
+            fast_parent_dir,
+            open_entry_track,
+        )))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn open_slow_pass1(
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        need_open_parent: bool,
+        context: &OperationContext,
+        open_parent_dir: &mut Option<Arc<dyn Inode>>,
+        open_parent_leaf: &mut Option<crate::traits::PinnedLeafName>,
+        landlock_allow_truncate: &mut bool,
+    ) -> Result<(Resolution, bool, u64, u64, bool), FsError> {
+        let mut locks = path::ViewLock::new_releasable(table);
+        let seq = topology::sequence();
+        let structural_seq = topology::structural_sequence();
+        context.revalidate()?;
+        let base = match base_handle {
+            Some(h) => Some(h.resolved_path(locks.view())?),
+            None => None,
+        };
+        let (plan, stable, parent_dir, resolved_leaf) = path::resolve_at_tracked_with_parent_locks(
+            context,
+            &mut locks,
+            base.as_ref(),
+            name,
+            resolve,
+            final_link,
+            flags.is_create(),
+            need_open_parent,
+        )?;
+        *landlock_allow_truncate = match &plan {
+            Resolution::Found(path) => Self::landlock_check_path_with_truncate(
+                context,
+                locks.view(),
+                path,
+                parent_dir.as_ref(),
+                Self::landlock_open_access(flags, path.inode.is_dir()),
+                !flags.is_path() && !path.inode.is_dir(),
+            )?,
+            Resolution::Missing { parent, .. } => {
+                let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                    | Self::landlock_open_access(flags, false);
+                Self::landlock_check_path_with_truncate(
+                    context,
+                    locks.view(),
+                    parent,
+                    None,
+                    required,
+                    !flags.is_path(),
+                )?
             }
-            // Run the open hook unlocked and revalidate its target before use.
-            authorize(&context, &resolved, &stat)?;
-            let mut locks = path::ViewLock::new_releasable(&table);
-            context.revalidate()?;
-            let base = match base_handle {
-                Some(h) => Some(h.resolved_path(locks.view())?),
-                None => None,
-            };
-            let (current_res, _, cur_parent, cur_leaf) =
-                path::resolve_at_tracked_with_parent_locks(
-                    &context,
-                    &mut locks,
-                    base.as_ref(),
-                    name,
-                    resolve,
-                    final_link,
-                    false,
-                    need_open_parent,
-                )?;
-            let current = current_res.found()?;
-            if !current.same(&resolved) {
-                return Err(FsError::Again);
+        };
+        *open_parent_dir = match &plan {
+            Resolution::Found(_) => parent_dir.map(|p| p.inode),
+            Resolution::Missing { parent, .. } => Some(Arc::clone(&parent.inode)),
+        };
+        *open_parent_leaf = match &plan {
+            Resolution::Found(_) => resolved_leaf,
+            Resolution::Missing { name, .. } => {
+                crate::traits::PinnedLeafName::from_path(name.as_str())
             }
-            if let Some(p) = cur_parent {
-                open_parent_dir = Some(p.inode);
+        };
+        let touched_blocking = locks.touched_blocking();
+        Ok((plan, stable, seq, structural_seq, touched_blocking))
+    }
+
+    #[inline(never)]
+    fn open_slow_authorize_pass1(
+        plan: &Resolution,
+        flags: OpenFlags,
+        mode: u16,
+        context: &OperationContext,
+        authorize: &mut dyn FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
+    ) -> Result<(Option<u32>, Option<OpenStatSummary>), FsError> {
+        match plan {
+            Resolution::Found(path) => {
+                path.mount.clear_expire_mark();
+                if flags.is_create() && flags.is_exclusive() {
+                    return Err(FsError::Exists);
+                }
+                let stat = path.inode.stat()?;
+                if flags.is_directory() && !stat.mode.is_dir() {
+                    return Err(FsError::NotDir);
+                }
+                if stat.mode.is_dir() && flags.is_writable() {
+                    return Err(FsError::IsDir);
+                }
+                if !flags.is_path()
+                    && (flags.is_writable() || flags.is_truncate())
+                    && path.mount.is_readonly()
+                    && !matches!(
+                        stat.mode.file_type,
+                        FileType::CharDevice
+                            | FileType::BlockDevice
+                            | FileType::Fifo
+                            | FileType::Socket
+                    )
+                {
+                    return Err(FsError::ReadOnly);
+                }
+                if !flags.is_path()
+                    && matches!(
+                        stat.mode.file_type,
+                        FileType::CharDevice | FileType::BlockDevice
+                    )
+                    && path.mount.is_nodev()
+                {
+                    return Err(FsError::PermDenied);
+                }
+                if !flags.is_path()
+                    && !context.permits_on_mount(
+                        &path.mount,
+                        &stat,
+                        flags.is_readable(),
+                        flags.is_writable(),
+                        false,
+                    )
+                {
+                    return Err(FsError::PermDenied);
+                }
+                authorize(context, path, &stat)?;
+                Ok((
+                    Some(stat.mode.to_raw()),
+                    Some((stat.dev, stat.ino, stat.mode.to_raw())),
+                ))
             }
-            if cur_leaf.is_some() {
-                open_parent_leaf = cur_leaf;
+            Resolution::Missing { parent, name } => {
+                parent.mount.clear_expire_mark();
+                if parent.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                let stat = parent.inode.stat()?;
+                if !context.permits_on_mount(&parent.mount, &stat, false, true, true) {
+                    return Err(FsError::PermDenied);
+                }
+                let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
+                lsm::hook_file_create(&context.subject, stat.ino, hash_path(name), mode.to_raw())
+                    .map_err(|_| FsError::PermDenied)?;
+                Ok((None, None))
             }
-            let blocking = current.mount.fs.is_userspace_blocking();
-            let (cur_stat, guard) =
-                locks.with_released_if(blocking, || check_open(&current, created))?;
-            if cur_stat.mode_raw() != stat.mode.to_raw() {
-                return Err(FsError::Again);
-            }
-            if flags.is_path() && !current.inode.is_dir() {
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn open_slow_revalidate_existing(
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        need_open_parent: bool,
+        context: &OperationContext,
+        expected: &ResolvedPath,
+        static_no_symlink: bool,
+        seq_before: u64,
+        authorized_mode: Option<u32>,
+        open_parent_dir: &mut Option<Arc<dyn Inode>>,
+        open_parent_leaf: &mut Option<crate::traits::PinnedLeafName>,
+        open_entry_track: &mut Option<crate::devpts::ExternalPtmxLeafTrack>,
+        landlock_allow_truncate: &mut bool,
+        authorized_stat_summary: &mut Option<(u64, u64, u32)>,
+    ) -> Result<(ResolvedPath, Option<crate::path::MountWriterGuard>), FsError> {
+        // Existing-file open performs zero topology mutation: revalidate
+        // under a shared `topology::read()` lock (releasing around any
+        // userspace-blocking FUSE RPC) instead of serializing all CPUs
+        // behind `topology::write()`. Register any `O_PATH` non-dir
+        // tracker strictly while `locks` is held so no concurrent
+        // rename/unlink can escape observation between resolution and
+        // tracker registration.
+        let mut locks = path::ViewLock::new_releasable(table);
+        context.revalidate()?;
+        if static_no_symlink
+            && base_handle.is_none()
+            && topology::sequence() == seq_before
+            && locks.view().epoch == expected.epoch
+        {
+            let blocking = expected.mount.fs.is_userspace_blocking();
+            let (_, guard) = locks.with_released_if(blocking, || {
+                Self::check_open_path(flags, context, expected, false)
+            })?;
+            if flags.is_path() && !expected.inode.is_dir() {
                 let resolved_leaf =
-                    open_parent_leaf.or_else(|| crate::traits::PinnedLeafName::from_path(name));
+                    (*open_parent_leaf).or_else(|| crate::traits::PinnedLeafName::from_path(name));
                 if let (Some(pdir), Some(leaf)) = (open_parent_dir.as_ref(), resolved_leaf) {
                     let track = crate::devpts::register_mount_leaf_tracker(
                         pdir.fs_id(),
                         pdir.ino(),
-                        current.inode.ino(),
+                        expected.inode.ino(),
                         Some(leaf),
                     )?;
                     if blocking {
@@ -18148,22 +17716,707 @@ impl Vfs {
                             &track,
                             &mut locks,
                             true,
-                            &current.mount.fs,
+                            &expected.mount.fs,
                             pdir,
-                            &current.inode,
+                            &expected.inode,
                         ) {
                             Ok(()) => {}
                             Err(FsError::NoSuchDevice) => return Err(FsError::Again),
                             Err(err) => return Err(err),
                         }
+                    } else if topology::sequence() != seq_before {
+                        return Err(FsError::Again);
                     }
-                    open_entry_track = Some(track);
+                    *open_entry_track = Some(track);
                 }
             }
-            writer_guard = guard;
-            authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
+            return Ok((expected.clone(), guard));
         }
-        let notify_info = if kernel_core::fs_notify::has_active_watches() {
+        let base = match base_handle {
+            Some(h) => Some(h.resolved_path(locks.view())?),
+            None => None,
+        };
+        let (current, _, cur_parent, cur_leaf) = path::resolve_at_tracked_with_parent_locks(
+            context,
+            &mut locks,
+            base.as_ref(),
+            name,
+            resolve,
+            final_link,
+            false,
+            need_open_parent,
+        )?;
+        match current {
+            Resolution::Found(current) if expected.same(&current) => {
+                let check_trunc = !flags.is_path() && !current.inode.is_dir();
+                let allow_trunc = Self::landlock_check_path_with_truncate(
+                    context,
+                    locks.view(),
+                    &current,
+                    cur_parent.as_ref(),
+                    Self::landlock_open_access(flags, current.inode.is_dir()),
+                    check_trunc,
+                )?;
+                if check_trunc {
+                    *landlock_allow_truncate = allow_trunc;
+                }
+                if let Some(p) = cur_parent {
+                    *open_parent_dir = Some(p.inode);
+                }
+                if cur_leaf.is_some() {
+                    *open_parent_leaf = cur_leaf;
+                }
+                let blocking = current.mount.fs.is_userspace_blocking();
+                let (stat, guard) = locks.with_released_if(blocking, || {
+                    Self::check_open_path(flags, context, &current, false)
+                })?;
+                if Some(stat.mode_raw()) != authorized_mode {
+                    return Err(FsError::Again);
+                }
+                if flags.is_path() && !current.inode.is_dir() {
+                    let resolved_leaf = (*open_parent_leaf)
+                        .or_else(|| crate::traits::PinnedLeafName::from_path(name));
+                    if let (Some(pdir), Some(leaf)) = (open_parent_dir.as_ref(), resolved_leaf) {
+                        let track = crate::devpts::register_mount_leaf_tracker(
+                            pdir.fs_id(),
+                            pdir.ino(),
+                            current.inode.ino(),
+                            Some(leaf),
+                        )?;
+                        if blocking {
+                            match crate::devpts::verify_tracked_ptmx_leaf(
+                                &track,
+                                &mut locks,
+                                true,
+                                &current.mount.fs,
+                                pdir,
+                                &current.inode,
+                            ) {
+                                Ok(()) => {}
+                                Err(FsError::NoSuchDevice) => {
+                                    return Err(FsError::Again);
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        *open_entry_track = Some(track);
+                    }
+                }
+                *authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode_raw()));
+                Ok((current, guard))
+            }
+            _ => Err(FsError::Again),
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn open_slow_create_userspace_blocking(
+        &self,
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        mode: u16,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        context: &OperationContext,
+        expected: &ResolvedPath,
+        expected_name: &str,
+        can_retry_race: bool,
+        open_parent_dir: &mut Option<Arc<dyn Inode>>,
+        landlock_allow_truncate: &mut bool,
+    ) -> Result<Option<ResolvedPath>, FsError> {
+        let (parent, create_name, view_epoch) = {
+            let mut locks = path::ViewLock::new_releasable(table);
+            context.revalidate()?;
+            let base = match base_handle {
+                Some(h) => Some(h.resolved_path(locks.view())?),
+                None => None,
+            };
+            let current = path::resolve_at_locks(
+                context,
+                &mut locks,
+                base.as_ref(),
+                name,
+                resolve,
+                final_link,
+                flags.is_create(),
+            )?;
+            match current {
+                Resolution::Missing { parent, name }
+                    if parent.same(expected) && name == expected_name =>
+                {
+                    if parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
+                    }
+                    let parent_stat = locks
+                        .with_released_if(parent.mount.fs.is_userspace_blocking(), || {
+                            parent.inode.stat()
+                        })?;
+                    if !context.permits_on_mount(&parent.mount, &parent_stat, false, true, true) {
+                        return Err(FsError::PermDenied);
+                    }
+                    let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                        | Self::landlock_open_access(flags, false);
+                    let allow_trunc = Self::landlock_check_path_with_truncate(
+                        context,
+                        locks.view(),
+                        &parent,
+                        None,
+                        required,
+                        !flags.is_path(),
+                    )?;
+                    if !flags.is_path() {
+                        *landlock_allow_truncate = allow_trunc;
+                    }
+                    let epoch = locks.view().epoch;
+                    (parent, name, epoch)
+                }
+                Resolution::Found(_) if flags.is_exclusive() => {
+                    return Err(FsError::Exists);
+                }
+                Resolution::Found(_) if can_retry_race => {
+                    return Ok(None);
+                }
+                _ => return Err(FsError::Again),
+            }
+        };
+        *open_parent_dir = Some(Arc::clone(&parent.inode));
+        let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
+        let fs_id = parent.inode.fs_id();
+        let mount_id = parent.mount.id;
+        let parent_ino = parent.inode.ino();
+        let shared = Arc::clone(self.ensure_shared()?);
+        let create_exec_name = crate::path::ExecEntryName::try_new(&create_name)?;
+        let create_entry_guard = UnlockedEntryGuard::acquire_one(
+            &shared,
+            UnlockedEntryKey::new(
+                fs_id,
+                parent_ino,
+                create_exec_name.clone(),
+                parent.mount.fs.is_case_insensitive(),
+            ),
+        )?;
+        let create_writer_guard = crate::path::MountWriterGuard::try_acquire(&parent.mount)?;
+        let unlocked = topology::unlocked_for_userspace_fs();
+        let mutation = unlocked.try_create_context_on_mount(context, &parent.mount)?;
+        let create_plan = UnlockedCommitPlan {
+            shared,
+            caller_ns_id: context.mount_namespace().id(),
+            emitter: kernel_core::fs_notify::FanotifyEmitter::current(),
+            kind: UnlockedMutationKind::Create {
+                parent_mount: Arc::clone(&parent.mount),
+                fs_id,
+                mount_id,
+                parent_ino,
+                name: create_exec_name,
+                is_dir: false,
+                emit_fs_notify: true,
+                created_inode: None,
+                created_nodeid: None,
+            },
+            _writer_guard: create_writer_guard,
+            _entry_guard: create_entry_guard,
+        };
+        let inode =
+            match Self::execute_unlocked_create_with_late_commit(&mutation, create_plan, || {
+                parent
+                    .mount
+                    .fs
+                    .create(&parent.inode, &create_name, mode, &mutation)
+            }) {
+                Ok(inode) => inode,
+                Err(FsError::Exists) if !flags.is_exclusive() => {
+                    // FUSE_CREATE requests exclusivity internally. When a
+                    // competing creator wins the race, retry path resolution
+                    // and open the winning file through normal DAC/open checks
+                    // instead of exposing a spurious EAGAIN.
+                    if can_retry_race {
+                        return Ok(None);
+                    }
+                    return Err(FsError::Again);
+                }
+                Err(other) => return Err(other),
+            };
+        Ok(Some(ResolvedPath {
+            mount: parent.mount,
+            inode,
+            epoch: view_epoch,
+        }))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn open_slow_create_targeted(
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        mode: u16,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        need_open_parent: bool,
+        context: &OperationContext,
+        authorize_is_noop: bool,
+        expected: ResolvedPath,
+        expected_name: String,
+        pass1_touched_blocking: bool,
+        pass1_structural_seq: u64,
+        open_parent_dir: &mut Option<Arc<dyn Inode>>,
+        open_parent_leaf: &mut Option<crate::traits::PinnedLeafName>,
+        open_entry_track: &mut Option<crate::devpts::ExternalPtmxLeafTrack>,
+        landlock_allow_truncate: &mut bool,
+        authorized_stat_summary: &mut Option<(u64, u64, u32)>,
+    ) -> Result<
+        (
+            ResolvedPath,
+            bool,
+            Option<(u64, String)>,
+            Option<crate::path::MountWriterGuard>,
+        ),
+        FsError,
+    > {
+        let topology = topology::write_targeted();
+        let view = table.view.read();
+        context.revalidate()?;
+        let (current, cur_parent, cur_leaf, expected_name_check) = if pass1_touched_blocking {
+            let cur_parent = view.canonical_same_mount(&expected)?;
+            if cur_parent
+                .mount
+                .fs
+                .lookup(&cur_parent.inode, &expected_name)
+                .is_ok()
+            {
+                return Err(FsError::Again);
+            }
+            (
+                Resolution::Missing {
+                    parent: cur_parent,
+                    name: expected_name,
+                },
+                None,
+                None,
+                None,
+            )
+        } else {
+            let base = match base_handle {
+                Some(h) => Some(h.resolved_path(&view)?),
+                None => None,
+            };
+            let mut borrowed = path::ViewLock::Borrowed(&view);
+            let (res, _, c_parent, c_leaf) = path::resolve_at_tracked_with_parent_locks(
+                context,
+                &mut borrowed,
+                base.as_ref(),
+                name,
+                resolve,
+                final_link,
+                flags.is_create(),
+                need_open_parent,
+            )?;
+            (res, c_parent, c_leaf, Some(expected_name))
+        };
+        match current {
+            Resolution::Missing { parent, name }
+                if parent.same(&expected)
+                    && expected_name_check.as_deref().is_none_or(|exp| name == exp) =>
+            {
+                if parent.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                if !context.permits_on_mount(
+                    &parent.mount,
+                    &parent.inode.stat()?,
+                    false,
+                    true,
+                    true,
+                ) {
+                    return Err(FsError::PermDenied);
+                }
+                let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                    | Self::landlock_open_access(flags, false);
+                if pass1_touched_blocking
+                    || topology.prev_structural_sequence() != pass1_structural_seq
+                {
+                    let allow_trunc = Self::landlock_check_path_with_truncate(
+                        context,
+                        &view,
+                        &parent,
+                        None,
+                        required,
+                        !flags.is_path(),
+                    )?;
+                    if !flags.is_path() {
+                        *landlock_allow_truncate = allow_trunc;
+                    }
+                }
+                let mutation = topology.try_create_context_on_mount(context, &parent.mount)?;
+                *open_parent_dir = Some(Arc::clone(&parent.inode));
+                let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
+                let parent_ino = parent.inode.ino();
+                crate::cache::invalidate_for_create(&parent.mount.fs, parent_ino, &name);
+                let inode = parent
+                    .mount
+                    .fs
+                    .create(&parent.inode, &name, mode, &mutation)?;
+                crate::cache::on_inode_created(&parent.mount.fs, inode.ino(), inode.is_dir());
+                Ok((
+                    ResolvedPath {
+                        mount: parent.mount,
+                        inode,
+                        epoch: view.epoch,
+                    },
+                    true,
+                    Some((parent_ino, name)),
+                    None,
+                ))
+            }
+            Resolution::Found(found_path) if authorize_is_noop => {
+                // Another thread/process raced and created the file between
+                // pass 1 and pass 2 (e.g. concurrent `creat()` in `stress-ng --fcntl`).
+                // Enforce `O_EXCL`, validate permissions/landlock, and open the
+                // existing inode directly instead of leaking spurious `EAGAIN`.
+                if flags.is_exclusive() {
+                    return Err(FsError::Exists);
+                }
+                found_path.mount.clear_expire_mark();
+                let (found_stat, guard) =
+                    Self::check_open_path(flags, context, &found_path, false)?;
+                if !flags.is_path() {
+                    let required = Self::landlock_open_access(flags, found_stat.is_dir());
+                    *landlock_allow_truncate = Self::landlock_check_path_with_truncate(
+                        context,
+                        &view,
+                        &found_path,
+                        None,
+                        required,
+                        true,
+                    )?;
+                }
+                if let Some(p) = cur_parent {
+                    *open_parent_dir = Some(p.inode);
+                }
+                if cur_leaf.is_some() {
+                    *open_parent_leaf = cur_leaf;
+                }
+                if flags.is_path() && !found_path.inode.is_dir() {
+                    let resolved_leaf = (*open_parent_leaf)
+                        .or_else(|| crate::traits::PinnedLeafName::from_path(name));
+                    if let (Some(pdir), Some(leaf)) = (open_parent_dir.as_ref(), resolved_leaf) {
+                        *open_entry_track = Some(crate::devpts::register_mount_leaf_tracker(
+                            pdir.fs_id(),
+                            pdir.ino(),
+                            found_path.inode.ino(),
+                            Some(leaf),
+                        )?);
+                    }
+                }
+                *authorized_stat_summary =
+                    Some((found_stat.dev, found_stat.ino, found_stat.mode_raw()));
+                Ok((found_path, false, None, guard))
+            }
+            _ => Err(FsError::Again),
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn open_slow_post_create_revalidate(
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        need_open_parent: bool,
+        context: &OperationContext,
+        resolved: &ResolvedPath,
+        authorize: &mut dyn FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
+        open_parent_dir: &mut Option<Arc<dyn Inode>>,
+        open_parent_leaf: &mut Option<crate::traits::PinnedLeafName>,
+        open_entry_track: &mut Option<crate::devpts::ExternalPtmxLeafTrack>,
+        authorized_stat_summary: &mut Option<(u64, u64, u32)>,
+    ) -> Result<Option<crate::path::MountWriterGuard>, FsError> {
+        resolved.mount.clear_expire_mark();
+        let stat = resolved.inode.stat()?;
+        if flags.is_directory() && !stat.mode.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        // #464 vfs-core-12: the parent authorized creation. The new mode
+        // governs subsequent opens, even when it is 0000. Only a freshly
+        // created regular file qualifies, never an O_CREAT lookup hit.
+        if !stat.mode.is_file() {
+            return Err(FsError::Io);
+        }
+        // Run the open hook unlocked and revalidate its target before use.
+        authorize(context, resolved, &stat)?;
+        let mut locks = path::ViewLock::new_releasable(table);
+        context.revalidate()?;
+        let base = match base_handle {
+            Some(h) => Some(h.resolved_path(locks.view())?),
+            None => None,
+        };
+        let (current_res, _, cur_parent, cur_leaf) = path::resolve_at_tracked_with_parent_locks(
+            context,
+            &mut locks,
+            base.as_ref(),
+            name,
+            resolve,
+            final_link,
+            false,
+            need_open_parent,
+        )?;
+        let current = current_res.found()?;
+        if !current.same(resolved) {
+            return Err(FsError::Again);
+        }
+        if let Some(p) = cur_parent {
+            *open_parent_dir = Some(p.inode);
+        }
+        if cur_leaf.is_some() {
+            *open_parent_leaf = cur_leaf;
+        }
+        let blocking = current.mount.fs.is_userspace_blocking();
+        let (cur_stat, guard) = locks.with_released_if(blocking, || {
+            Self::check_open_path(flags, context, &current, true)
+        })?;
+        if cur_stat.mode_raw() != stat.mode.to_raw() {
+            return Err(FsError::Again);
+        }
+        if flags.is_path() && !current.inode.is_dir() {
+            let resolved_leaf =
+                (*open_parent_leaf).or_else(|| crate::traits::PinnedLeafName::from_path(name));
+            if let (Some(pdir), Some(leaf)) = (open_parent_dir.as_ref(), resolved_leaf) {
+                let track = crate::devpts::register_mount_leaf_tracker(
+                    pdir.fs_id(),
+                    pdir.ino(),
+                    current.inode.ino(),
+                    Some(leaf),
+                )?;
+                if blocking {
+                    match crate::devpts::verify_tracked_ptmx_leaf(
+                        &track,
+                        &mut locks,
+                        true,
+                        &current.mount.fs,
+                        pdir,
+                        &current.inode,
+                    ) {
+                        Ok(()) => {}
+                        Err(FsError::NoSuchDevice) => return Err(FsError::Again),
+                        Err(err) => return Err(err),
+                    }
+                }
+                *open_entry_track = Some(track);
+            }
+        }
+        *authorized_stat_summary = Some((stat.dev, stat.ino, stat.mode.to_raw()));
+        Ok(guard)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn open_at_slow_path(
+        &self,
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        mode: u16,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        need_open_parent: bool,
+        mut prepared: PreparedFileHandle,
+        context: OperationContext,
+        authorize_is_noop: bool,
+        authorize: &mut dyn FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
+    ) -> Result<(FileDescriptor, Option<OpenStatSummary>), FsError> {
+        const MAX_CREATE_RACE_RETRIES: usize = 4;
+        let mut reserved_extra = false;
+        let mut create_race_retries = 0usize;
+        let mut open_parent_dir: Option<Arc<dyn Inode>> = None;
+        let mut open_parent_leaf: Option<crate::traits::PinnedLeafName> = None;
+        let mut open_entry_track: Option<crate::devpts::ExternalPtmxLeafTrack>;
+        let mut landlock_allow_truncate = false;
+        let mut authorized_stat_summary: Option<OpenStatSummary>;
+
+        let (resolved, created, created_parent_info, mut writer_guard) = loop {
+            open_entry_track = None;
+            let (plan, static_no_symlink, seq_before, pass1_structural_seq, pass1_touched_blocking) =
+                Self::open_slow_pass1(
+                    table,
+                    base_handle,
+                    name,
+                    flags,
+                    resolve,
+                    final_link,
+                    need_open_parent,
+                    &context,
+                    &mut open_parent_dir,
+                    &mut open_parent_leaf,
+                    &mut landlock_allow_truncate,
+                )?;
+            let (authorized_mode, pass1_stat_summary) =
+                Self::open_slow_authorize_pass1(&plan, flags, mode, &context, authorize)?;
+            authorized_stat_summary = pass1_stat_summary;
+            // Pre-allocate `SharedFileExtra` before either `O_CREAT` branch creates
+            // the directory entry, so `try_with_parent_dir` cannot fail with `NoMem`
+            // after externally visible inode creation (which would turn a retried
+            // `O_CREAT | O_EXCL` into `EEXIST`).
+            if !reserved_extra && matches!(&plan, Resolution::Missing { .. }) {
+                prepared.try_reserve_extra_in_place()?;
+                reserved_extra = true;
+            }
+            match plan {
+                Resolution::Found(expected) => {
+                    let (resolved, guard) = Self::open_slow_revalidate_existing(
+                        table,
+                        base_handle,
+                        name,
+                        flags,
+                        resolve,
+                        final_link,
+                        need_open_parent,
+                        &context,
+                        &expected,
+                        static_no_symlink,
+                        seq_before,
+                        authorized_mode,
+                        &mut open_parent_dir,
+                        &mut open_parent_leaf,
+                        &mut open_entry_track,
+                        &mut landlock_allow_truncate,
+                        &mut authorized_stat_summary,
+                    )?;
+                    break (resolved, false, None, guard);
+                }
+                Resolution::Missing {
+                    parent: expected,
+                    name: expected_name,
+                } if expected.mount.fs.is_userspace_blocking() => {
+                    match self.open_slow_create_userspace_blocking(
+                        table,
+                        base_handle,
+                        name,
+                        flags,
+                        mode,
+                        resolve,
+                        final_link,
+                        &context,
+                        &expected,
+                        &expected_name,
+                        create_race_retries < MAX_CREATE_RACE_RETRIES,
+                        &mut open_parent_dir,
+                        &mut landlock_allow_truncate,
+                    )? {
+                        Some(resolved) => {
+                            // `IN_CREATE` was already emitted inside `commit_unlocked_plan`
+                            // while holding `create_entry_guard`; pass `None` here so
+                            // post-open notification emits only `IN_OPEN`.
+                            break (resolved, true, None, None);
+                        }
+                        None => {
+                            create_race_retries += 1;
+                            continue;
+                        }
+                    }
+                }
+                Resolution::Missing {
+                    parent: expected,
+                    name: expected_name,
+                } => {
+                    break Self::open_slow_create_targeted(
+                        table,
+                        base_handle,
+                        name,
+                        flags,
+                        mode,
+                        resolve,
+                        final_link,
+                        need_open_parent,
+                        &context,
+                        authorize_is_noop,
+                        expected,
+                        expected_name,
+                        pass1_touched_blocking,
+                        pass1_structural_seq,
+                        &mut open_parent_dir,
+                        &mut open_parent_leaf,
+                        &mut open_entry_track,
+                        &mut landlock_allow_truncate,
+                        &mut authorized_stat_summary,
+                    )?;
+                }
+            }
+        };
+
+        if created {
+            writer_guard = Self::open_slow_post_create_revalidate(
+                table,
+                base_handle,
+                name,
+                flags,
+                resolve,
+                final_link,
+                need_open_parent,
+                &context,
+                &resolved,
+                authorize,
+                &mut open_parent_dir,
+                &mut open_parent_leaf,
+                &mut open_entry_track,
+                &mut authorized_stat_summary,
+            )?;
+        }
+
+        self.finish_open_resolved(
+            table,
+            base_handle,
+            name,
+            flags,
+            resolve,
+            final_link,
+            prepared,
+            context,
+            resolved,
+            created,
+            created_parent_info,
+            writer_guard,
+            open_parent_dir,
+            open_parent_leaf.as_ref(),
+            open_entry_track,
+            landlock_allow_truncate,
+            authorized_stat_summary,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_open_resolved(
+        &self,
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        mut prepared: PreparedFileHandle,
+        context: OperationContext,
+        resolved: ResolvedPath,
+        created: bool,
+        created_parent_info: Option<(u64, String)>,
+        writer_guard: Option<crate::path::MountWriterGuard>,
+        open_parent_dir: Option<Arc<dyn Inode>>,
+        open_parent_leaf: Option<&crate::traits::PinnedLeafName>,
+        open_entry_track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+        landlock_allow_truncate: bool,
+        authorized_stat_summary: Option<OpenStatSummary>,
+    ) -> Result<(FileDescriptor, Option<OpenStatSummary>), FsError> {
+        Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
+        let notify_info = if kernel_core::fs_notify::has_active_watches()
+            && (created_parent_info.is_some() || !flags.is_path())
+        {
             Some((
                 resolved.inode.fs_id(),
                 resolved.mount.id,
@@ -18174,16 +18427,22 @@ impl Vfs {
         } else {
             None
         };
-        Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
-        let open_leaf = open_parent_dir.as_ref().and_then(|_| {
-            open_parent_leaf.or_else(|| crate::traits::PinnedLeafName::from_path(name))
-        });
-        let prepared = prepared
-            .with_writer_guard(writer_guard)
-            .with_landlock_allow_truncate(landlock_allow_truncate)
-            .try_with_parent_dir(open_parent_dir)?
-            .try_with_parent_leaf(open_leaf)?
-            .try_with_entry_track(open_entry_track)?;
+        let has_parent_dir = open_parent_dir.is_some();
+        let derived_leaf = if has_parent_dir && open_parent_leaf.is_none() {
+            crate::traits::PinnedLeafName::from_path(name)
+        } else {
+            None
+        };
+        let open_leaf = if has_parent_dir {
+            open_parent_leaf.or(derived_leaf.as_ref())
+        } else {
+            None
+        };
+        prepared.set_writer_guard(writer_guard);
+        prepared.set_landlock_allow_truncate(landlock_allow_truncate);
+        prepared.try_set_parent_dir(open_parent_dir)?;
+        prepared.try_set_parent_leaf(open_leaf)?;
+        prepared.try_set_entry_track(open_entry_track)?;
         // The new file started empty. Do not recheck its mode in finish_open
         // or truncate data written since creation. Policy saw the original flags.
         let flags = if created {
@@ -18201,9 +18460,9 @@ impl Vfs {
                     .inode
                     .as_any()
                     .is::<crate::devfs::DevFdEntryInode>());
-        let prepared = if !flags.is_path() && Self::needs_sibling_devpts_binding(&resolved) {
+        if !flags.is_path() && Self::needs_sibling_devpts_binding(&resolved) {
             let binding = self.resolve_sibling_devpts_for_ptmx(
-                &table,
+                table,
                 &context,
                 base_handle,
                 name,
@@ -18211,15 +18470,13 @@ impl Vfs {
                 final_link,
                 &resolved,
             );
-            prepared.with_devpts_binding(binding)
-        } else {
-            prepared
-        };
+            prepared.set_devpts_binding(binding);
+        }
         let fd = if need_open_context {
-            let prepared = prepared.try_bind_path(&resolved, context)?;
+            prepared.try_bind_path_in_place(&resolved, context)?;
             resolved.inode.open(flags, prepared)?
         } else {
-            let prepared = prepared.bind_mount_only_owned(resolved.mount);
+            prepared.bind_mount_only_owned_in_place(resolved.mount);
             resolved.inode.open(flags, prepared)?
         };
         if let Some((fs_id, mount_id, ino, is_dir, obj)) = notify_info {

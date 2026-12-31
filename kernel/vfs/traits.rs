@@ -2772,51 +2772,88 @@ impl PreparedFileHandle {
     /// Pre-allocate the cold `SharedFileExtra` storage before an open mutates
     /// externally visible filesystem or device state (such as `O_CREAT` inode
     /// creation, PTY slave open, FIFO open, or FUSE daemon open).
-    pub(crate) fn try_reserve_extra(mut self) -> Result<Self, FsError> {
+    pub(crate) fn try_reserve_extra_in_place(&mut self) -> Result<(), FsError> {
         let _ = self.ensure_extra()?;
+        Ok(())
+    }
+
+    pub(crate) fn try_reserve_extra(mut self) -> Result<Self, FsError> {
+        self.try_reserve_extra_in_place()?;
         Ok(self)
     }
 
-    pub(crate) fn with_landlock_allow_truncate(mut self, allow: bool) -> Self {
+    pub(crate) fn set_landlock_allow_truncate(&mut self, allow: bool) {
         self.landlock_allow_truncate = allow;
+    }
+
+    pub(crate) fn with_landlock_allow_truncate(mut self, allow: bool) -> Self {
+        self.set_landlock_allow_truncate(allow);
         self
+    }
+
+    pub(crate) fn try_set_parent_dir(
+        &mut self,
+        parent_dir: Option<Arc<dyn Inode>>,
+    ) -> Result<(), FsError> {
+        if let Some(dir) = parent_dir {
+            self.ensure_extra()?.parent_dir = Some(dir);
+        }
+        Ok(())
     }
 
     pub(crate) fn try_with_parent_dir(
         mut self,
         parent_dir: Option<Arc<dyn Inode>>,
     ) -> Result<Self, FsError> {
-        if let Some(dir) = parent_dir {
-            self.ensure_extra()?.parent_dir = Some(dir);
-        }
+        self.try_set_parent_dir(parent_dir)?;
         Ok(self)
+    }
+
+    pub(crate) fn try_set_parent_leaf(
+        &mut self,
+        leaf: Option<&PinnedLeafName>,
+    ) -> Result<(), FsError> {
+        if let Some(&leaf) = leaf {
+            self.ensure_extra()?.parent_leaf = Some(leaf);
+        }
+        Ok(())
     }
 
     pub(crate) fn try_with_parent_leaf(
         mut self,
         leaf: Option<PinnedLeafName>,
     ) -> Result<Self, FsError> {
-        if let Some(leaf) = leaf {
-            self.ensure_extra()?.parent_leaf = Some(leaf);
-        }
+        self.try_set_parent_leaf(leaf.as_ref())?;
         Ok(self)
+    }
+
+    pub(crate) fn try_set_entry_track(
+        &mut self,
+        track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+    ) -> Result<(), FsError> {
+        if let Some(track) = track {
+            self.ensure_extra()?.entry_track = Some(track);
+        }
+        Ok(())
     }
 
     pub(crate) fn try_with_entry_track(
         mut self,
         track: Option<crate::devpts::ExternalPtmxLeafTrack>,
     ) -> Result<Self, FsError> {
-        if let Some(track) = track {
-            self.ensure_extra()?.entry_track = Some(track);
-        }
+        self.try_set_entry_track(track)?;
         Ok(self)
+    }
+
+    pub(crate) fn set_writer_guard(&mut self, writer_guard: Option<crate::path::MountWriterGuard>) {
+        self.writer_guard = writer_guard;
     }
 
     pub(crate) fn with_writer_guard(
         mut self,
         writer_guard: Option<crate::path::MountWriterGuard>,
     ) -> Self {
-        self.writer_guard = writer_guard;
+        self.set_writer_guard(writer_guard);
         self
     }
 
@@ -2828,8 +2865,12 @@ impl PreparedFileHandle {
         self
     }
 
-    pub(crate) fn with_devpts_binding(mut self, binding: DevPtsOpenBinding) -> Self {
+    pub(crate) fn set_devpts_binding(&mut self, binding: DevPtsOpenBinding) {
         self.devpts_binding = binding;
+    }
+
+    pub(crate) fn with_devpts_binding(mut self, binding: DevPtsOpenBinding) -> Self {
+        self.set_devpts_binding(binding);
         self
     }
 
@@ -2849,14 +2890,23 @@ impl PreparedFileHandle {
         self
     }
 
+    pub(crate) fn try_bind_path_in_place(
+        &mut self,
+        path: &crate::path::ResolvedPath,
+        context: crate::context::OperationContext,
+    ) -> Result<(), FsError> {
+        let boxed = alloc::boxed::Box::try_new(context).map_err(|_| FsError::NoMem)?;
+        *self.ensure_extra()?.pending_context.get_mut() = Some(boxed);
+        self.owner = Some(FileLifetime::Mount(path.mount.clone()));
+        Ok(())
+    }
+
     pub(crate) fn try_bind_path(
         mut self,
         path: &crate::path::ResolvedPath,
         context: crate::context::OperationContext,
     ) -> Result<Self, FsError> {
-        let boxed = alloc::boxed::Box::try_new(context).map_err(|_| FsError::NoMem)?;
-        *self.ensure_extra()?.pending_context.get_mut() = Some(boxed);
-        self.owner = Some(FileLifetime::Mount(path.mount.clone()));
+        self.try_bind_path_in_place(path, context)?;
         Ok(self)
     }
 
@@ -2879,11 +2929,15 @@ impl PreparedFileHandle {
         self
     }
 
-    pub(crate) fn bind_mount_only_owned(mut self, mount: Arc<crate::path::Mount>) -> Self {
+    pub(crate) fn bind_mount_only_owned_in_place(&mut self, mount: Arc<crate::path::Mount>) {
         self.owner = Some(FileLifetime::Mount(mount));
         if let Some(extra) = self.extra.as_mut() {
             *extra.as_mut().pending_context.get_mut() = None;
         }
+    }
+
+    pub(crate) fn bind_mount_only_owned(mut self, mount: Arc<crate::path::Mount>) -> Self {
+        self.bind_mount_only_owned_in_place(mount);
         self
     }
 
