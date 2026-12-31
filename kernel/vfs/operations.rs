@@ -32614,7 +32614,15 @@ impl Vfs {
         new_name: &str,
         old_name: &str,
     ) -> Result<(ResolvedPath, ResolvedPath, bool), FsError> {
-        if !context.has_root_cap(kernel_core::process::CAP_SYS_ADMIN) {
+        let caller_owns_mount_ns = context
+            .user_namespace()
+            .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
+        let may_pivot = context.has_root_cap(kernel_core::process::CAP_SYS_ADMIN)
+            || (!context.user_namespace().is_root()
+                && !context.is_root_mount_ns()
+                && caller_owns_mount_ns
+                && context.has_cap(kernel_core::process::CAP_SYS_ADMIN));
+        if !may_pivot {
             return Err(FsError::NotPermitted);
         }
         let root = locks.view().root_path()?;
@@ -32655,6 +32663,7 @@ impl Vfs {
             || !view.mounts.contains_key(&new_root.mount.id)
             || new_root.inode.ino() != new_root.mount.root_inode().ino()
             || new_root.mount.parent.is_none()
+            || new_root.mount.is_locked()
             || put_old.mount.id != new_root.mount.id
             || !beneath
         {

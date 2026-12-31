@@ -3350,6 +3350,7 @@ fn fork_prepare_child_state(
     let mut child_credentials = child_credentials;
     if clone_config.new_user_ns.is_some() {
         child_credentials.inherit_dac_ids(&parent.user_ns);
+        child_credentials.grant_new_user_ns_caps();
     }
     child.install_credentials_for_fork(child_credentials);
     // Re-check `CLONE_NEWUSER` chroot restriction under `parent` lock BEFORE

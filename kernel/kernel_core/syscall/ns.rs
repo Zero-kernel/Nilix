@@ -33,6 +33,34 @@ pub(super) fn caller_has_root_ns_admin() -> bool {
     creds.has_cap(crate::process::CAP_SYS_ADMIN)
 }
 
+/// Returns `true` when the calling process holds effective POSIX
+/// `CAP_SYS_ADMIN` in its *current* user namespace, or capability-table
+/// `CapRights::ADMIN` in the initial (root) user namespace.
+///
+/// Matches Linux `ns_capable(current_user_ns(), CAP_SYS_ADMIN)` used by
+/// `create_new_namespaces()` for `unshare(2)` / `clone(2)` / `clone3(2)` (#468).
+pub(super) fn caller_has_current_ns_admin() -> bool {
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+    let (creds_arc, has_root_cap_admin) = {
+        let proc = proc_arc.lock();
+        (
+            proc.shared_credentials(),
+            proc.user_ns.is_root() && proc.has_cap_rights(cap::CapRights::ADMIN),
+        )
+    };
+    if has_root_cap_admin {
+        return true;
+    }
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    creds.has_cap(crate::process::CAP_SYS_ADMIN)
+}
+
 /// Check if `target` is a strict descendant of `ancestor` in the user namespace tree.
 fn user_ns_is_strict_descendant(
     ancestor: &Arc<crate::user_namespace::UserNamespace>,
@@ -158,8 +186,8 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         | CLONE_NEWCGROUP
         | crate::CLONE_NEWTIME;
     let creating_user_ns = flags & CLONE_NEWUSER != 0;
-    if (flags & privileged_ns_mask) != 0 && !creating_user_ns && !caller_has_root_ns_admin() {
-        kprintln!("[sys_unshare] permission denied: requires CAP_SYS_ADMIN or host root");
+    if (flags & privileged_ns_mask) != 0 && !creating_user_ns && !caller_has_current_ns_admin() {
+        kprintln!("[sys_unshare] permission denied: requires CAP_SYS_ADMIN in current userns");
         return Err(SyscallError::EPERM);
     }
 
@@ -1420,13 +1448,43 @@ fn copy_optional_user_cstr<'a>(
     Err(SyscallError::ENAMETOOLONG)
 }
 
-/// Check whether the current task holds mount/umount admin authority in the
-/// initial user namespace: object capability `CapRights::ADMIN` or effective
-/// Linux `CAP_SYS_ADMIN` in the initial user namespace. Uses
-/// `begin_authorization()` outside the PCB lock so concurrent sibling
-/// credential updates that preserve `CAP_SYS_ADMIN` cannot cause spurious `EPERM`.
+/// Check whether the current task holds mount/umount admin authority over its
+/// current mount namespace:
+/// - object capability `CapRights::ADMIN` in the initial (root) user namespace, or
+/// - effective POSIX `CAP_SYS_ADMIN` in a user namespace that is the same as or
+///   an ancestor of `proc.mount_ns.owner_user_ns()` (Linux `may_mount()`:
+///   `ns_capable(current->nsproxy->mnt_ns->user_ns, CAP_SYS_ADMIN)`, #468).
+///
+/// VFS (`operations.rs`) enforces all non-root user-namespace mount restrictions
+/// (`FS_USERNS_MOUNT` whitelist, forced `MS_NODEV`, locked mount flags, and
+/// non-root mount namespace ownership).
 fn current_has_mount_admin() -> bool {
-    caller_has_root_ns_admin()
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+    let (creds_arc, has_root_cap_admin, owns_mount_ns) = {
+        let proc = proc_arc.lock();
+        let owns_mount_ns = proc
+            .user_ns
+            .is_same_or_ancestor_of(proc.mount_ns.owner_user_ns());
+        (
+            proc.shared_credentials(),
+            proc.user_ns.is_root() && proc.has_cap_rights(cap::CapRights::ADMIN),
+            owns_mount_ns,
+        )
+    };
+    if has_root_cap_admin {
+        return true;
+    }
+    if !owns_mount_ns {
+        return false;
+    }
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    creds.has_cap(crate::process::CAP_SYS_ADMIN)
 }
 
 fn current_has_root_ns_obj_cap_admin() -> bool {
@@ -1559,7 +1617,7 @@ fn validate_unshare_user_cred_inheritance_locked(
         return Err(SyscallError::EAGAIN);
     }
     source
-        .try_inherit_dac_ids(current_user_ns, expected_generation)
+        .try_enter_new_user_ns(current_user_ns, expected_generation)
         .ok_or(SyscallError::EAGAIN)?;
     Ok(())
 }
@@ -1840,5 +1898,157 @@ mod unshare_nproc_rollback_tests {
             assert_eq!(sys_unshare(CLONE_NEWUSER), Ok(0));
             assert!(!caller.lock().user_ns.is_root());
         }
+    }
+
+    /// Regression test for #468 (Item 3): an unprivileged task entering a new
+    /// user namespace via `unshare(CLONE_NEWUSER)` receives full capabilities
+    /// scoped to that namespace, can create child namespaces (`CLONE_NEWUTS`,
+    /// `CLONE_NEWIPC`, `CLONE_NEWPID`, `CLONE_NEWNET`, `CLONE_NEWCGROUP`,
+    /// `CLONE_NEWTIME`), is still denied mount admin over the inherited root
+    /// mount namespace, and gains mount admin once it owns a child mount
+    /// namespace.
+    #[test]
+    fn unpriv_userns_grants_ns_caps_enables_unshare_and_scopes_mount_admin() {
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        const UNPRIV_UID: u32 = 468_100;
+        let caller = crate::process::Process::try_new_pcb(
+            9981,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("userns-468", ""),
+            120,
+        )
+        .expect("caller pcb");
+        let r_live = crate::process::NprocReservation::try_acquire_standalone(
+            crate::process::NprocIdentity::new(Arc::clone(&root_ns), UNPRIV_UID),
+            10,
+            false,
+        )
+        .expect("live nproc");
+
+        let (caller_pid, caller_creds) = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).expect("reserve pid 0 slot");
+            }
+            let c_pid = table.len();
+            table
+                .try_push(Some(Arc::clone(&caller)))
+                .expect("push caller");
+            let creds_arc = {
+                let mut p = caller.lock();
+                p.pid = c_pid;
+                p.tgid = c_pid;
+                let disarmed = r_live.attach_to_pcb_locked(&mut p, 0);
+                drop(disarmed);
+                p.commit_pending_nproc_locked();
+                p.shared_credentials()
+            };
+            (c_pid, creds_arc)
+        };
+        caller_creds
+            .mutate(|c| {
+                c.uid = UNPRIV_UID;
+                c.euid = UNPRIV_UID;
+                c.suid = UNPRIV_UID;
+                c.fsuid = UNPRIV_UID;
+                c.gid = UNPRIV_UID;
+                c.egid = UNPRIV_UID;
+                c.sgid = UNPRIV_UID;
+                c.fsgid = UNPRIV_UID;
+                c.cap_effective = 0;
+                c.cap_permitted = 0;
+                c.cap_inheritable = 0;
+                c.cap_ambient = 0;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("drop caller caps");
+
+        struct Cleanup {
+            caller_pid: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(None);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.caller_pid) {
+                    *slot = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup { caller_pid };
+        crate::process::set_current_pid(Some(caller_pid));
+
+        // 1. Before CLONE_NEWUSER: unprivileged task has no admin in root ns.
+        assert!(!caller_has_root_ns_admin());
+        assert!(!caller_has_current_ns_admin());
+        assert!(!current_has_mount_admin());
+        assert_eq!(sys_unshare(CLONE_NEWUTS), Err(SyscallError::EPERM));
+
+        // 2. Enter a new user namespace: grants full namespace-scoped caps,
+        //    never root-namespace admin, and never mount admin over root mnt_ns.
+        assert_eq!(sys_unshare(CLONE_NEWUSER), Ok(0));
+        assert!(!caller_has_root_ns_admin());
+        assert!(caller_has_current_ns_admin());
+        assert!(
+            !current_has_mount_admin(),
+            "must remain denied on inherited root mount namespace"
+        );
+        {
+            let auth = caller_creds.begin_authorization();
+            let c = auth.read();
+            assert_eq!(c.cap_effective, crate::process::CAP_VALID_MASK);
+            assert_eq!(c.cap_permitted, crate::process::CAP_VALID_MASK);
+            assert_eq!(c.cap_bounding, crate::process::CAP_VALID_MASK);
+            assert_eq!(c.cap_inheritable, 0);
+            assert_eq!(c.cap_ambient, 0);
+        }
+
+        // 3. Subsequent namespace creation inside the child userns succeeds.
+        assert_eq!(
+            sys_unshare(
+                CLONE_NEWUTS
+                    | CLONE_NEWIPC
+                    | CLONE_NEWPID
+                    | CLONE_NEWNET
+                    | CLONE_NEWCGROUP
+                    | crate::CLONE_NEWTIME
+            ),
+            Ok(0)
+        );
+
+        // 4. Once owning a child mount namespace created under this userns,
+        //    mount/umount admin is granted (Linux may_mount()); entering a
+        //    nested userns over that parent-owned mount namespace revokes it.
+        let child_user_ns = caller.lock().user_ns.clone();
+        let child_mnt_ns =
+            crate::mount_namespace::MountNamespace::new_child_with_owner_and_creator(
+                caller.lock().mount_ns.clone(),
+                Arc::clone(&child_user_ns),
+                UNPRIV_UID,
+            )
+            .expect("child mount ns");
+        {
+            let mut p = caller.lock();
+            p.mount_ns = Arc::clone(&child_mnt_ns);
+            p.mount_ns_for_children = Arc::clone(&child_mnt_ns);
+        }
+        assert!(
+            current_has_mount_admin(),
+            "CAP_SYS_ADMIN in mount_ns owner userns must grant mount admin"
+        );
+
+        // Dropping CAP_SYS_ADMIN revokes both namespace creation and mount admin.
+        caller_creds
+            .mutate(|c| {
+                c.cap_effective &= !(1u64 << crate::process::CAP_SYS_ADMIN);
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("drop CAP_SYS_ADMIN");
+        assert!(!caller_has_current_ns_admin());
+        assert!(!current_has_mount_admin());
+        assert_eq!(sys_unshare(CLONE_NEWUTS), Err(SyscallError::EPERM));
     }
 }

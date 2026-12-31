@@ -1208,9 +1208,10 @@ fn sys_clone_with_extra(
     // by deferring the check — the new user namespace grants CAP_SYS_ADMIN within it.
     let creating_user_ns = flags & CLONE_NEWUSER != 0;
 
-    // CLONE_NEWPID requires root-namespace CAP_SYS_ADMIN or host root.
-    if flags & CLONE_NEWPID != 0 && !creating_user_ns && !ns::caller_has_root_ns_admin() {
-        kprintln!("[sys_clone] CLONE_NEWPID denied: requires CAP_SYS_ADMIN or root");
+    // CLONE_NEWPID requires CAP_SYS_ADMIN in the caller's current user namespace
+    // (Linux `create_new_namespaces`: `ns_capable(user_ns, CAP_SYS_ADMIN)`).
+    if flags & CLONE_NEWPID != 0 && !creating_user_ns && !ns::caller_has_current_ns_admin() {
+        kprintln!("[sys_clone] CLONE_NEWPID denied: requires CAP_SYS_ADMIN in current userns");
         return Err(SyscallError::EPERM);
     }
 
@@ -1220,9 +1221,9 @@ fn sys_clone_with_extra(
         return Err(SyscallError::EINVAL);
     }
 
-    // Security: CLONE_NEWNS requires root-namespace CAP_SYS_ADMIN or host root
-    if flags & CLONE_NEWNS != 0 && !creating_user_ns && !ns::caller_has_root_ns_admin() {
-        kprintln!("[sys_clone] CLONE_NEWNS denied: requires CAP_SYS_ADMIN or root");
+    // Security: CLONE_NEWNS requires CAP_SYS_ADMIN in the caller's current user namespace
+    if flags & CLONE_NEWNS != 0 && !creating_user_ns && !ns::caller_has_current_ns_admin() {
+        kprintln!("[sys_clone] CLONE_NEWNS denied: requires CAP_SYS_ADMIN in current userns");
         return Err(SyscallError::EPERM);
     }
 
@@ -1232,9 +1233,9 @@ fn sys_clone_with_extra(
         return Err(SyscallError::EINVAL);
     }
 
-    // Security: CLONE_NEWIPC requires root-namespace CAP_SYS_ADMIN or host root
-    if flags & CLONE_NEWIPC != 0 && !creating_user_ns && !ns::caller_has_root_ns_admin() {
-        kprintln!("[sys_clone] CLONE_NEWIPC denied: requires CAP_SYS_ADMIN or root");
+    // Security: CLONE_NEWIPC requires CAP_SYS_ADMIN in the caller's current user namespace
+    if flags & CLONE_NEWIPC != 0 && !creating_user_ns && !ns::caller_has_current_ns_admin() {
+        kprintln!("[sys_clone] CLONE_NEWIPC denied: requires CAP_SYS_ADMIN in current userns");
         return Err(SyscallError::EPERM);
     }
 
@@ -1244,9 +1245,9 @@ fn sys_clone_with_extra(
         return Err(SyscallError::EINVAL);
     }
 
-    // Security: CLONE_NEWNET requires root-namespace CAP_SYS_ADMIN or host root
-    if flags & CLONE_NEWNET != 0 && !creating_user_ns && !ns::caller_has_root_ns_admin() {
-        kprintln!("[sys_clone] CLONE_NEWNET denied: requires CAP_NET_ADMIN or root");
+    // Security: CLONE_NEWNET requires CAP_SYS_ADMIN in the caller's current user namespace
+    if flags & CLONE_NEWNET != 0 && !creating_user_ns && !ns::caller_has_current_ns_admin() {
+        kprintln!("[sys_clone] CLONE_NEWNET denied: requires CAP_SYS_ADMIN in current userns");
         return Err(SyscallError::EPERM);
     }
 
@@ -1262,13 +1263,13 @@ fn sys_clone_with_extra(
         return Err(SyscallError::EINVAL);
     }
 
-    // Security: CLONE_NEWUTS and CLONE_NEWCGROUP require root-namespace CAP_SYS_ADMIN or host root
+    // Security: CLONE_NEWUTS and CLONE_NEWCGROUP require CAP_SYS_ADMIN in current userns
     if (flags & (CLONE_NEWUTS | CLONE_NEWCGROUP)) != 0
         && !creating_user_ns
-        && !ns::caller_has_root_ns_admin()
+        && !ns::caller_has_current_ns_admin()
     {
         kprintln!(
-            "[sys_clone] CLONE_NEWUTS/CLONE_NEWCGROUP denied: requires CAP_SYS_ADMIN or root"
+            "[sys_clone] CLONE_NEWUTS/CLONE_NEWCGROUP denied: requires CAP_SYS_ADMIN in current userns"
         );
         return Err(SyscallError::EPERM);
     }
@@ -2659,6 +2660,7 @@ fn sys_clone_with_extra(
                 .map_err(|_| SyscallError::ENOMEM)?;
             if new_user_ns.is_some() {
                 credentials.inherit_dac_ids(&parent_user_ns);
+                credentials.grant_new_user_ns_caps();
             }
             drop(parent_creds);
             (
