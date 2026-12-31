@@ -17726,7 +17726,7 @@ pub(crate) fn boot_cr3_phys() -> u64 {
     BOOT_CR3_PHYS.load(Ordering::Acquire)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host_harness"))]
 pub(crate) fn swap_boot_cr3_for_test(phys: u64) -> u64 {
     BOOT_CR3_PHYS.swap(phys, Ordering::AcqRel)
 }

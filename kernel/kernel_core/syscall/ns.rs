@@ -1798,25 +1798,27 @@ mod unshare_nproc_rollback_tests {
             })
             .expect("set caller credentials");
 
+        let saved_pid = crate::process::current_pid();
         struct Cleanup {
             caller_pid: usize,
+            caller: crate::process::ProcessArc,
             bystander_pid: usize,
+            bystander: crate::process::ProcessArc,
+            saved_pid: Option<crate::process::ProcessId>,
         }
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                crate::process::set_current_pid(None);
-                let mut table = crate::process::PROCESS_TABLE.lock();
-                if let Some(slot) = table.get_mut(self.caller_pid) {
-                    *slot = None;
-                }
-                if let Some(slot) = table.get_mut(self.bystander_pid) {
-                    *slot = None;
-                }
+                crate::process::set_current_pid(self.saved_pid);
+                crate::process::remove_process_for_test(self.caller_pid, &self.caller);
+                crate::process::remove_process_for_test(self.bystander_pid, &self.bystander);
             }
         }
         let _cleanup = Cleanup {
             caller_pid,
+            caller: Arc::clone(&caller),
             bystander_pid,
+            bystander: Arc::clone(&bystander),
+            saved_pid,
         };
         crate::process::set_current_pid(Some(caller_pid));
 
@@ -1940,25 +1942,27 @@ mod unshare_nproc_rollback_tests {
             })
             .expect("grant root creds to setns caller");
 
+        let saved_pid = crate::process::current_pid();
         struct Cleanup {
             caller_pid: usize,
+            caller: crate::process::ProcessArc,
             bystander_pid: usize,
+            bystander: crate::process::ProcessArc,
+            saved_pid: Option<crate::process::ProcessId>,
         }
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                crate::process::set_current_pid(None);
-                let mut table = crate::process::PROCESS_TABLE.lock();
-                if let Some(slot) = table.get_mut(self.caller_pid) {
-                    *slot = None;
-                }
-                if let Some(slot) = table.get_mut(self.bystander_pid) {
-                    *slot = None;
-                }
+                crate::process::set_current_pid(self.saved_pid);
+                crate::process::remove_process_for_test(self.caller_pid, &self.caller);
+                crate::process::remove_process_for_test(self.bystander_pid, &self.bystander);
             }
         }
         let _cleanup = Cleanup {
             caller_pid,
+            caller: Arc::clone(&caller),
             bystander_pid,
+            bystander: Arc::clone(&bystander),
+            saved_pid,
         };
         crate::process::set_current_pid(Some(caller_pid));
 

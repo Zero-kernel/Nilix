@@ -3693,20 +3693,29 @@ mod exec_exe_path_tests {
         );
         drop(raw_guard);
 
-        // 3. Uncommitted ExecSpaceGuard::drop clears exec_loading_space and exec_pending_bytes.
-        {
+        // 3. Uncommitted ExecSpaceGuard::drop clears exec_loading_space and exec_pending_bytes
+        //    and uncharges the staged cgroup memory charge.
+        let cg_id = {
             let p = proc.lock();
             p.set_exec_loading_space(0x2000_0000);
             p.mm.lock().exec_pending_bytes = 8192;
-        }
+            p.cgroup_id
+        };
         assert_eq!(proc.lock().exec_loading_space(), 0x2000_0000);
+        cgroup::try_charge_memory(cg_id, 8192).expect("stage exec cgroup charge");
         {
-            let _rollback = ExecSpaceGuard::new(Arc::clone(&proc), 0, 0, 0, true);
+            let mut rollback = ExecSpaceGuard::new(Arc::clone(&proc), 0, 0, 0, true);
+            rollback.set_cgroup_charge(cg_id, 8192);
         }
         assert_eq!(
             proc.lock().exec_loading_space(),
             0,
             "uncommitted ExecSpaceGuard::drop must clear exec_loading_space"
+        );
+        assert_eq!(
+            proc.lock().mm.lock().exec_pending_bytes,
+            0,
+            "uncommitted ExecSpaceGuard::drop must clear exec_pending_bytes"
         );
 
         // 4. Committed ExecSpaceGuard::drop leaves exec_loading_space untouched.

@@ -406,7 +406,7 @@ impl UserfaultfdState {
         !self.inner.lock().queue.is_empty()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host_harness"))]
     pub(crate) fn push_test_event_and_notify(&self, page_va: usize) {
         {
             let mut inner = self.inner.lock();

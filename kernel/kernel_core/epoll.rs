@@ -5925,10 +5925,21 @@ mod tests {
         assert!(!crate::process::wait_should_abort(pid));
 
         // 2. Overflow memo insertion OOM with `report_oom == true` returns ENOMEM.
+        struct CloseEpollGuard(alloc::vec::Vec<u64>);
+        impl Drop for CloseEpollGuard {
+            fn drop(&mut self) {
+                for id in self.0.drain(..) {
+                    close_epoll_instance(id);
+                }
+            }
+        }
+        let mut epoll_cleanup = CloseEpollGuard(alloc::vec::Vec::new());
         let root = create_epoll_instance().expect("root epoll");
+        epoll_cleanup.0.push(root.id);
         let mut children = alloc::vec::Vec::new();
         for i in 0..10usize {
             let child = create_epoll_instance().expect("child epoll");
+            epoll_cleanup.0.push(child.id);
             epoll_ctl_add(
                 &root,
                 (100 + i) as i32,
@@ -5941,6 +5952,18 @@ mod tests {
             .expect("add child epoll");
             children.push(child);
         }
+
+        // Pre-populate all 8 inline memo slots with empty children BEFORE
+        // exhausting `owner` so the 9th child bypasses `items.try_reserve_exact`
+        // (empty watch set) and fails strictly inside `self.overflow.try_insert`.
+        let mut oom_scan = EpollProbeScan::new(Some(pid));
+        for child in &children[..8] {
+            assert_eq!(oom_scan.poll(child), Ok(false));
+        }
+        assert!(
+            oom_scan.inline.iter().all(Option::is_some),
+            "all 8 inline memo slots must be populated before overflow OOM probe"
+        );
 
         let owner = HeapOwner::try_new_for_uid(59_497).expect("private owner");
         set_current_owner(Some(Arc::clone(&owner)));
@@ -5965,19 +5988,19 @@ mod tests {
             "BlockingIo owner budget must be exhausted"
         );
 
-        let mut oom_scan = EpollProbeScan::new(Some(pid));
         assert_eq!(
-            oom_scan.poll(&root),
+            oom_scan.poll(&children[8]),
             Err(SyscallError::ENOMEM),
             "spilling past 8 inline memo slots under BlockingIo OOM must report ENOMEM"
+        );
+        assert!(
+            oom_scan.overflow.is_empty(),
+            "failed overflow memo insert must leave overflow map empty"
         );
 
         drop(ballast);
         drop(_owner_guard);
-        close_epoll_instance(root.id);
-        for child in children {
-            close_epoll_instance(child.id);
-        }
+        drop(epoll_cleanup);
     }
 }
 

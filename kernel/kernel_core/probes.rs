@@ -5888,39 +5888,79 @@ mod tests {
             .iter()
             .position(|s| s.id.load(Ordering::Acquire) == id_a)
             .expect("locate slot A");
+
+        struct DrainGuard {
+            slot_a_idx: usize,
+            pinned: bool,
+            remover: Option<std::thread::JoinHandle<Result<(), KprobeError>>>,
+            id_a: u32,
+            id_b: Option<u32>,
+        }
+        impl Drop for DrainGuard {
+            fn drop(&mut self) {
+                if self.pinned {
+                    KPROBE_SLOTS[self.slot_a_idx]
+                        .in_flight
+                        .fetch_sub(1, Ordering::AcqRel);
+                    self.pinned = false;
+                }
+                if let Some(handle) = self.remover.take() {
+                    let _ = handle.join();
+                } else {
+                    let _ = remove_int3_kprobe(self.id_a);
+                }
+                if let Some(id_b) = self.id_b.take() {
+                    let _ = remove_int3_kprobe(id_b);
+                }
+            }
+        }
+        let mut drain_guard = DrainGuard {
+            slot_a_idx,
+            pinned: false,
+            remover: None,
+            id_a,
+            id_b: Some(id_b),
+        };
+
         // Pin slot A in active-handler drain so `disarm_kprobe_slot` stays in
         // its drain loop until we release `in_flight`.
         KPROBE_SLOTS[slot_a_idx]
             .in_flight
             // lint-fetch-add: allow (test-only active handler pin)
             .fetch_add(1, Ordering::AcqRel);
+        drain_guard.pinned = true;
 
-        let remover = std::thread::spawn(move || remove_int3_kprobe(id_a));
+        drain_guard.remover = Some(std::thread::spawn(move || remove_int3_kprobe(id_a)));
 
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut saw_disarming = false;
-        for _ in 0..1_000_000 {
+        let mut spins = 0u32;
+        while std::time::Instant::now() < deadline {
             if KPROBE_SLOTS[slot_a_idx].state.load(Ordering::Acquire) == SLOT_DISARMING {
                 saw_disarming = true;
                 break;
             }
-            std::thread::yield_now();
+            spins = spins.saturating_add(1);
+            if spins < 1024 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
         }
-        if !saw_disarming {
-            KPROBE_SLOTS[slot_a_idx]
-                .in_flight
-                .fetch_sub(1, Ordering::AcqRel);
-            let _ = remover.join();
-            let _ = remove_int3_kprobe(id_b);
-            panic!("slot A did not enter SLOT_DISARMING while in_flight > 0");
-        }
+        assert!(
+            saw_disarming,
+            "slot A did not enter SLOT_DISARMING while in_flight > 0"
+        );
 
         // `disarm_kprobe_slot` transitions the slot to `SLOT_DISARMING` and then
         // drops `KPROBE_ADMIN_LOCK` before entering the `in_flight` drain loop.
         // Wait until `KPROBE_ADMIN_LOCK` becomes acquirable while `in_flight == 1`;
         // if the lock were held across the drain loop, `try_lock()` would stay
         // contended forever.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut saw_unlocked_while_draining = false;
-        for _ in 0..1_000_000 {
+        let mut spins = 0u32;
+        while std::time::Instant::now() < deadline {
             if let Some(admin_guard) = KPROBE_ADMIN_LOCK.try_lock() {
                 if KPROBE_SLOTS[slot_a_idx].state.load(Ordering::Acquire) == SLOT_DISARMING {
                     saw_unlocked_while_draining = true;
@@ -5928,21 +5968,23 @@ mod tests {
                     break;
                 }
             }
-            std::thread::yield_now();
+            spins = spins.saturating_add(1);
+            if spins < 1024 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
         }
-        if !saw_unlocked_while_draining {
-            KPROBE_SLOTS[slot_a_idx]
-                .in_flight
-                .fetch_sub(1, Ordering::AcqRel);
-            let _ = remover.join();
-            let _ = remove_int3_kprobe(id_b);
-            panic!("KPROBE_ADMIN_LOCK was not released before draining active kprobe handlers");
-        }
+        assert!(
+            saw_unlocked_while_draining,
+            "KPROBE_ADMIN_LOCK was not released before draining active kprobe handlers"
+        );
         assert_eq!(
             remove_int3_kprobe(id_b),
             Ok(()),
             "concurrent kprobe removal must succeed while sibling slot drains"
         );
+        drain_guard.id_b = None;
         assert_eq!(
             KPROBE_SLOTS[slot_a_idx].state.load(Ordering::Acquire),
             SLOT_DISARMING,
@@ -5952,7 +5994,13 @@ mod tests {
         KPROBE_SLOTS[slot_a_idx]
             .in_flight
             .fetch_sub(1, Ordering::AcqRel);
-        let res = remover.join().expect("join slot A remover");
+        drain_guard.pinned = false;
+        let res = drain_guard
+            .remover
+            .take()
+            .unwrap()
+            .join()
+            .expect("join slot A remover");
         assert_eq!(res, Ok(()));
         assert_eq!(
             KPROBE_SLOTS[slot_a_idx].state.load(Ordering::Acquire),

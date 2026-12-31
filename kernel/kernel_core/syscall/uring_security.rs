@@ -63952,6 +63952,7 @@ mod uring_wave4_tests {
     /// `init_bpf_ringbuf_mmap_backing()` must return `max_prot == PROT_READ | PROT_WRITE`
     /// for the consumer page `(0, 4096)` and `max_prot == PROT_READ` for producer+data
     /// `(1, 4096 + N)` / `(1, 4096 + 2*N)` and combined `(0, 8192 + N)` / `(0, 8192 + 2*N)`.
+    #[cfg(feature = "host_harness")]
     #[test]
     fn bpf_ringbuf_mmap_backing_returns_expected_max_prot_for_all_valid_layouts() {
         mm::publish_heap_budgets();
@@ -64074,7 +64075,7 @@ mod uring_wave4_tests {
     ///   non-zero `config2` (raw kernel address) fails closed with `EINVAL`.
     /// - `BPF_PROG_TEST_RUN` with `repeat > 1` completes normally without a
     ///   signal and aborts with `EINTR` when `SIGKILL` is pending.
-    #[cfg(feature = "host_harness")]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
     #[test]
     fn bpf_prog_test_run_aborts_on_sigkill_and_perf_kprobe_rejects_raw_address() {
         let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
@@ -64266,7 +64267,7 @@ mod uring_wave4_tests {
                 _force_nonblock: bool,
                 consume: &mut dyn FnMut(&[u8]) -> Result<usize, SyscallError>,
             ) -> Result<usize, SyscallError> {
-                let mut data = self.pipe.buf.lock();
+                let data = self.pipe.buf.lock();
                 if data.is_empty() {
                     return Err(SyscallError::EAGAIN);
                 }
@@ -64389,9 +64390,17 @@ mod uring_wave4_tests {
             proc: crate::process::ProcessArc,
             saved_pid: Option<crate::process::ProcessId>,
             fan_id: u64,
+            ring_id: u64,
         }
         impl Drop for Cleanup {
             fn drop(&mut self) {
+                let _ = IO_URING_RINGS.lock().remove(&self.ring_id);
+                {
+                    let mut subs = IO_URING_POLL_SUBS.lock();
+                    subs.remove(&crate::wait_key::WaitKey::Pipe(99_504_001));
+                    subs.remove(&crate::wait_key::WaitKey::Fanotify(self.fan_id));
+                    subs.remove(&crate::wait_key::WaitKey::Userfaultfd(99_504_002));
+                }
                 crate::process::set_current_pid(self.saved_pid);
                 crate::fs_notify::close_fanotify(self.fan_id);
                 crate::process::remove_process_for_test(self.pid, &self.proc);
@@ -64402,6 +64411,7 @@ mod uring_wave4_tests {
             proc: Arc::clone(&proc),
             saved_pid,
             fan_id,
+            ring_id: 99_504,
         };
         crate::process::set_current_pid(Some(pid));
 

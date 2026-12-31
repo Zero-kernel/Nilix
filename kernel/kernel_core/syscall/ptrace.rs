@@ -1196,12 +1196,6 @@ fn shared_cache_write_state(mm: &crate::process::MmState, va: usize) -> SharedCa
     }
 }
 
-/// Write an 8-byte word into a stopped tracee's address space, breaking both
-/// writable and read-only private CoW frames when needed, honoring concurrent
-/// `fork_in_progress` reservations, charging newly allocated page tables to the
-/// tracee's cgroup, resolving nonresident `MAP_SHARED | MAP_ANONYMOUS` backing
-/// pages, and refusing writes into shared read-only mappings.
-///
 /// Returns `true` when `page_base` / `frame` belongs to an internal or
 /// read-only shared kernel mapping (`[vvar, vdso]`, `EXEC_STUB_VA`, or
 /// `memfd_secret`) that ptrace / `process_vm_writev` must never overwrite.
@@ -1218,7 +1212,11 @@ fn is_protected_remote_write_page(
         || mm.is_secret_page(page_base)
 }
 
-/// Write a single 8-byte word into a stopped tracee's address space.
+/// Write an 8-byte word into a stopped tracee's address space, breaking both
+/// writable and read-only private CoW frames when needed, honoring concurrent
+/// `fork_in_progress` reservations, charging newly allocated page tables to the
+/// tracee's cgroup, resolving nonresident `MAP_SHARED | MAP_ANONYMOUS` backing
+/// pages, and refusing writes into shared read-only mappings.
 ///
 /// Safety: every replaced old frame keeps its `PAGE_REF_COUNT` reference alive
 /// until AFTER the cross-CPU TLB shootdown completes on EVERY exit path

@@ -21259,7 +21259,7 @@ mod elf_bss_memory_tests {
         mm::PAGE_CACHE.clear_dirty(&pages[1]);
         assert!(!pages[0].is_dirty() && !pages[1].is_dirty());
         let mut bitmap = [0u64; 8];
-        bitmap[0] = (1u64 << 0) | (1u64 << 3);
+        bitmap[0] = 1u64 | (1u64 << 3);
         rw_sfp.mark_dirty_from_bitmap(vma_base, 0, vma_base, &bitmap);
         assert!(pages[0].is_dirty(), "bitmap bit 0 must mark page 0 dirty");
         assert!(
@@ -21386,6 +21386,21 @@ mod elf_bss_memory_tests {
             Err(SyscallError::ENOMEM),
             "sys_mremap MREMAP_FIXED grow past RLIMIT_AS must return ENOMEM"
         );
+        // MREMAP_DONTUNMAP retains old_len (1 MiB) + adds 1 MiB -> 4 MiB (fits) vs
+        // lowering RLIMIT_AS to 3 MiB + 4 KiB -> 4 MiB > limit -> ENOMEM.
+        pcb.lock().rlimits[crate::process::RLIMIT_AS].rlim_cur = 3 * 1024 * 1024 + 4096;
+        assert_eq!(
+            sys_mremap(
+                0x1000_0000,
+                1024 * 1024,
+                1024 * 1024,
+                MREMAP_MAYMOVE | MREMAP_DONTUNMAP,
+                0,
+            ),
+            Err(SyscallError::ENOMEM),
+            "sys_mremap MREMAP_DONTUNMAP exceeding RLIMIT_AS must return ENOMEM"
+        );
+        pcb.lock().rlimits[crate::process::RLIMIT_AS].rlim_cur = 4 * 1024 * 1024;
 
         // 3. `sys_shmat` rejects attaching a 2 MiB SHM segment when total_as_bytes + 2 MiB > 4 MiB.
         let (caller_euid, caller_egid) = {

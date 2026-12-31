@@ -2557,6 +2557,13 @@ mod select_fdset_tests {
         pcb.lock()
             .pending_kill
             .store(true, core::sync::atomic::Ordering::Release);
+        // 64-entry negative control: a single chunk completes without hitting
+        // the inter-chunk cancellation point.
+        assert_eq!(
+            poll_snapshot_kinds_with_proc(pid, Some(&pcb), &mut entries[..64]),
+            Ok(()),
+            "64-entry poll snapshot must complete within one chunk before checking signal"
+        );
         assert_eq!(
             poll_snapshot_kinds_with_proc(pid, Some(&pcb), &mut entries),
             Err(SyscallError::EINTR),
