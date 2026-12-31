@@ -52,10 +52,10 @@ pub mod tlb_shootdown;
 
 pub use admitted::{
     AdmittedAllocError, AdmittedArcAllocator, AdmittedDeque, AdmittedMap, AdmittedMapBuildError,
-    AdmittedSet, AdmittedString, AdmittedVec, AdmittedVecIntoIter, PreparedAdmittedDequeCapacity,
-    PreparedAdmittedMapCapacity, PreparedAdmittedSetCapacity, PreparedAdmittedVecCapacity,
-    RetiredAdmittedDequeCapacity, RetiredAdmittedMapCapacity, RetiredAdmittedSetCapacity,
-    RetiredAdmittedVecCapacity,
+    AdmittedSet, AdmittedString, AdmittedVec, AdmittedVecIntoIter, Aligned64Cells,
+    PreparedAdmittedDequeCapacity, PreparedAdmittedMapCapacity, PreparedAdmittedSetCapacity,
+    PreparedAdmittedVecCapacity, RetiredAdmittedDequeCapacity, RetiredAdmittedMapCapacity,
+    RetiredAdmittedSetCapacity, RetiredAdmittedVecCapacity,
 };
 pub use buddy_allocator::{
     alloc_2m_huge_frame_as_order0, compute_low_watermark_pages, compute_min_watermark_pages,
