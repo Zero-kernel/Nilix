@@ -481,9 +481,9 @@ where
 {
     let key = WaitKey::NetlinkSocket(sock.id);
     loop {
-        match sock.recv_with_commit(peek, |msg, grp| on_msg(msg, grp)) {
-            Ok(val) => return Ok(val),
-            Err(SyscallError::EAGAIN) if sock.peek_message_len().is_none() => {
+        match sock.try_recv_with_commit(peek, |msg, grp| on_msg(msg, grp)) {
+            Ok(Some(val)) => return Ok(val),
+            Ok(None) => {
                 if dontwait {
                     return Err(SyscallError::EAGAIN);
                 }
@@ -563,14 +563,16 @@ pub(super) fn sys_netlink_recvfrom(
     })
 }
 
-/// `sendmsg(fd, msg, flags)` on `AF_NETLINK`.
-pub(super) fn sys_netlink_sendmsg(
+/// `sendmsg(fd, msg, flags)` on `AF_NETLINK` using an already-resolved socket
+/// snapshot (`#449` kc-socket-syscalls-15: zero extra `Process` locks).
+pub(super) fn sys_netlink_sendmsg_resolved(
     cap_id: cap::CapId,
-    netlink_id: u64,
+    entry: &cap::CapEntry,
+    sock: &Arc<NetlinkSocketState>,
+    task_ctx: &lsm::ProcessCtx,
     msg: *const MsgHdr,
     flags: u32,
 ) -> SyscallResult {
-    let (entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
     if !entry.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
@@ -598,9 +600,8 @@ pub(super) fn sys_netlink_sendmsg(
     if total_len > MAX_NETLINK_REQ_BYTES {
         return Err(SyscallError::EMSGSIZE);
     }
-    let task_ctx = current_lsm_process_ctx()?;
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_send(&task_ctx, &lsm_ctx, total_len).map_err(lsm_error_to_syscall)?;
+    lsm::hook_net_send(task_ctx, &lsm_ctx, total_len).map_err(lsm_error_to_syscall)?;
 
     let mut kbuf = AdmittedVec::<u8>::try_zeroed(HeapClass::SocketPayload, total_len)
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -618,22 +619,24 @@ pub(super) fn sys_netlink_sendmsg(
     }
 
     let caller_pid = caller_ns_tgid();
-    let caps = NetlinkCallerCaps::from_current_process_for_socket(&sock);
-    netlink::handle_netlink_send_with_caps(&sock, kbuf.as_slice(), caller_pid, caps)
+    let caps = NetlinkCallerCaps::from_current_process_for_socket(sock);
+    netlink::handle_netlink_send_with_caps(sock, kbuf.as_slice(), caller_pid, caps)
 }
 
-/// `recvmsg(fd, msg, flags)` on `AF_NETLINK`.
+/// `recvmsg(fd, msg, flags)` on `AF_NETLINK` using an already-resolved socket
+/// snapshot (`#449` kc-socket-syscalls-15: zero extra `Process` locks).
 ///
 /// Transactional via `recv_with_commit`: any `EFAULT`/`EINVAL` restores the
-/// message to the front of `rx_queue` with zero message loss.
-pub(super) fn sys_netlink_recvmsg(
+/// message to the front of `rx_queue` with zero message loss and wakes readers.
+pub(super) fn sys_netlink_recvmsg_resolved(
     cap_id: cap::CapId,
-    netlink_id: u64,
+    entry: &cap::CapEntry,
+    sock: &Arc<NetlinkSocketState>,
     nonblock: bool,
+    task_ctx: &lsm::ProcessCtx,
     msg: *mut MsgHdr,
     flags: u32,
 ) -> SyscallResult {
-    let (entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
     if !entry.rights.allows(cap::CapRights::READ) {
         return Err(SyscallError::EACCES);
     }
@@ -649,18 +652,21 @@ pub(super) fn sys_netlink_recvmsg(
     if total_cap > MAX_RW_SIZE {
         return Err(SyscallError::EINVAL);
     }
-    let task_ctx = current_lsm_process_ctx()?;
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_recv(&task_ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
+    lsm::hook_net_recv(task_ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
 
     let peek = (flags & NL_MSG_PEEK) != 0;
     let trunc_ret = (flags & NL_MSG_TRUNC) != 0;
     let dontwait = nonblock || (flags & NL_MSG_DONTWAIT) != 0;
-    let caller_user_ns = current_pid()
-        .and_then(get_process)
-        .map(|p| Arc::clone(&p.lock().user_ns));
+    let caller_user_ns = if sock.passcred() {
+        current_pid()
+            .and_then(get_process)
+            .map(|p| Arc::clone(&p.lock().user_ns))
+    } else {
+        None
+    };
 
-    netlink_recv_with_commit_blocking(&sock, peek, dontwait, |data, src_groups| {
+    netlink_recv_with_commit_blocking(sock, peek, dontwait, |data, src_groups| {
         let full_len = data.len();
         let mut copied = 0usize;
         for iov in iov_array.iter() {

@@ -2593,7 +2593,7 @@ pub(super) fn resolve_vsock_from_locked_proc(
     resolve_vsock_from_locked_proc_with_fallback(proc, vf, None)
 }
 
-fn resolve_vsock_from_locked_proc_with_fallback(
+pub(super) fn resolve_vsock_from_locked_proc_with_fallback(
     proc: &crate::process::Process,
     vf: &VsockSocketFile,
     fallback_cap: Option<&cap::CapEntry>,

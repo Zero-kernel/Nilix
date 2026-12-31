@@ -1392,6 +1392,7 @@ pub(super) fn sys_unix_sendto_resolved(
     lsm::hook_net_send(&proc_ctx, &lsm_ctx, len).map_err(lsm_error_to_syscall)?;
 
     let timeout = resolve_unix_timeout(&sock, nonblock, flags, true);
+    let send_deadline = unix_socket::UnixWaitDeadline::from_timeout_ns(timeout);
 
     // Fast zero-alloc, zero-intermediate-copy path for plain `SOCK_STREAM` sends
     // (no explicit target): copies directly from user memory into the peer's
@@ -1439,6 +1440,7 @@ pub(super) fn sys_unix_sendto_resolved(
     }
 
     // Single-allocation path for DGRAM/SEQPACKET and fallback stream sends.
+    let fallback_timeout = send_deadline.remaining_timeout_ns()?;
     let data = if len > 0 {
         validate_user_ptr(buf, len)?;
         // pre-admit exact payload storage BEFORE allocating.
@@ -1456,7 +1458,7 @@ pub(super) fn sys_unix_sendto_resolved(
         data,
         AdmittedVec::new(HeapClass::SocketPayload),
         cred,
-        timeout,
+        fallback_timeout,
     );
     if matches!(res, Err(SyscallError::EPIPE)) {
         maybe_deliver_sigpipe(flags);
@@ -1464,30 +1466,26 @@ pub(super) fn sys_unix_sendto_resolved(
     res
 }
 
-pub(super) fn sys_unix_sendmsg(
+/// `sendmsg` on an already-resolved `AF_UNIX` socket (`#449` kc-socket-syscalls-15:
+/// zero extra `Process` locks unless `msg_controllen != 0`).
+///
+/// Returns `(bytes_sent, has_remaining)` so `sendmmsg(2)` can stop the batch
+/// after a partial `SOCK_STREAM` write instead of reordering subsequent messages
+/// ahead of unsent bytes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sys_unix_sendmsg_resolved(
     cap_id: cap::CapId,
-    unix_id: u64,
+    entry: &cap::CapEntry,
+    sock: &Arc<UnixSocketState>,
     nonblock: bool,
-    msg: *const MsgHdr,
-    flags: u32,
-) -> SyscallResult {
-    sys_unix_sendmsg_ex(cap_id, unix_id, nonblock, msg, flags).map(|(sent, _)| sent)
-}
-
-/// Like [`sys_unix_sendmsg`], returning `(bytes_sent, has_remaining)` so
-/// `sendmmsg(2)` can stop the batch after a partial `SOCK_STREAM` write instead
-/// of reordering subsequent messages ahead of unsent bytes.
-pub(super) fn sys_unix_sendmsg_ex(
-    cap_id: cap::CapId,
-    unix_id: u64,
-    nonblock: bool,
+    proc_ctx: &lsm::ProcessCtx,
+    default_cred: UnixPeerCred,
     msg: *const MsgHdr,
     flags: u32,
 ) -> Result<(usize, bool), SyscallError> {
     if (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL)) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
     if !entry.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
@@ -1524,19 +1522,12 @@ pub(super) fn sys_unix_sendmsg_ex(
         .map_err(|_| SyscallError::ENOMEM)?;
     drop(staging);
 
-    let proc_ctx = if !lsm::is_permissive_noop() || hdr.msg_controllen != 0 {
-        Some(lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?)
-    } else {
-        None
-    };
-    if let Some(ref pctx) = proc_ctx {
-        if !lsm::is_permissive_noop() {
-            let mut lsm_ctx = sock.lsm_ctx(Some(cap_id));
-            if let Some(ref t) = explicit_target {
-                lsm_ctx.remote = t.bound_addr().lsm_hash();
-            }
-            lsm::hook_net_send(pctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+    if !lsm::is_permissive_noop() {
+        let mut lsm_ctx = sock.lsm_ctx(Some(cap_id));
+        if let Some(ref t) = explicit_target {
+            lsm_ctx.remote = t.bound_addr().lsm_hash();
         }
+        lsm::hook_net_send(proc_ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
     }
 
     let (rights, explicit_cred) = if hdr.msg_controllen != 0 {
@@ -1544,7 +1535,7 @@ pub(super) fn sys_unix_sendmsg_ex(
         let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
         parse_sendmsg_control(
             &process,
-            proc_ctx.as_ref().ok_or(SyscallError::ESRCH)?,
+            proc_ctx,
             hdr.msg_control as *const u8,
             hdr.msg_controllen,
         )?
@@ -1552,12 +1543,9 @@ pub(super) fn sys_unix_sendmsg_ex(
         (AdmittedVec::new(HeapClass::SocketPayload), None)
     };
 
-    let cred = match explicit_cred {
-        Some(c) => c,
-        None => current_host_peer_cred()?,
-    };
-    let timeout = resolve_unix_timeout(&sock, nonblock, flags, true);
-    let res = unix_socket::send_unix_message(&sock, explicit_target, data, rights, cred, timeout);
+    let cred = explicit_cred.unwrap_or(default_cred);
+    let timeout = resolve_unix_timeout(sock, nonblock, flags, true);
+    let res = unix_socket::send_unix_message(sock, explicit_target, data, rights, cred, timeout);
     if matches!(res, Err(SyscallError::EPIPE)) {
         maybe_deliver_sigpipe(flags);
     }
@@ -1625,6 +1613,7 @@ pub(super) fn sys_unix_recvfrom_resolved(
     let is_peek = (flags & MSG_PEEK) != 0;
     let is_trunc = (flags & MSG_TRUNC) != 0;
     let timeout = resolve_unix_timeout(&sock, nonblock, flags, false);
+    let recv_deadline = unix_socket::UnixWaitDeadline::from_timeout_ns(timeout);
 
     // Fast zero-alloc, zero-intermediate-copy path for plain `SOCK_STREAM`
     // receives (no MSG_PEEK, no MSG_TRUNC, no src_addr).
@@ -1650,7 +1639,8 @@ pub(super) fn sys_unix_recvfrom_resolved(
         }
     }
 
-    let staged = unix_socket::begin_unix_recv(&sock, len, is_peek, timeout)?;
+    let fallback_timeout = recv_deadline.remaining_timeout_ns()?;
+    let staged = unix_socket::begin_unix_recv(&sock, len, is_peek, fallback_timeout)?;
 
     let copy_res: Result<usize, SyscallError> = (|| {
         if !src_addr.is_null() && !staged.chunk().eof {
@@ -2352,11 +2342,16 @@ pub(super) fn sys_recvmmsg_unix_fast_on_cpu(
     Some(Ok(datagrams))
 }
 
-/// Shared vectored receive core for `sys_readv` and `sys_recvmsg` on `AF_UNIX`.
-pub(super) fn recv_unix_into_iovecs(
+/// Shared vectored receive core for `sys_readv`, `sys_recvmsg`, and `sys_recvmmsg`
+/// on an already-resolved `AF_UNIX` socket (`#449` kc-socket-syscalls-15: zero extra
+/// `Process` locks unless `SCM_RIGHTS` FDs are actually delivered).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recv_unix_into_iovecs_resolved(
     cap_id: cap::CapId,
-    unix_id: u64,
+    entry: &cap::CapEntry,
+    sock: &Arc<UnixSocketState>,
     nonblock: bool,
+    proc_ctx: &lsm::ProcessCtx,
     iovs: &[Iovec],
     total_cap: usize,
     flags: u32,
@@ -2367,7 +2362,6 @@ pub(super) fn recv_unix_into_iovecs(
     if (flags & !(MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_CMSG_CLOEXEC)) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
     if !entry.rights.allows(cap::CapRights::READ) {
         return Err(SyscallError::EACCES);
     }
@@ -2378,30 +2372,14 @@ pub(super) fn recv_unix_into_iovecs(
         validate_iovecs_writable(iovs, total_cap)?;
     }
 
-    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_recv(&proc_ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
+    lsm::hook_net_recv(proc_ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
 
     let is_peek = (flags & MSG_PEEK) != 0;
     let is_trunc = (flags & MSG_TRUNC) != 0;
     let cmsg_cloexec = (flags & MSG_CMSG_CLOEXEC) != 0;
-    let timeout = resolve_unix_timeout(&sock, nonblock, flags, false);
-    let mut staged = unix_socket::begin_unix_recv(&sock, total_cap, is_peek, timeout)?;
-
-    let pid = match current_pid() {
-        Some(p) => p,
-        None => {
-            unix_socket::rollback_unix_recv(&sock, staged);
-            return Err(SyscallError::ESRCH);
-        }
-    };
-    let process = match get_process(pid) {
-        Some(p) => p,
-        None => {
-            unix_socket::rollback_unix_recv(&sock, staged);
-            return Err(SyscallError::ESRCH);
-        }
-    };
+    let timeout = resolve_unix_timeout(sock, nonblock, flags, false);
+    let mut staged = unix_socket::begin_unix_recv(sock, total_cap, is_peek, timeout)?;
 
     // Determine ancillary cmsg layout (optional SCM_CREDENTIALS followed by
     // SCM_RIGHTS) and MSG_CTRUNC status.
@@ -2442,9 +2420,28 @@ pub(super) fn recv_unix_into_iovecs(
         0
     };
 
-    // Preflight FD + capability reservations BEFORE any usercopy or commit so
-    // EMFILE / ENOMEM / EACCES / EFAULT leaves the message & rights intact in rx_queue!
-    let cap_authority = { process.lock().capability_table_authority() };
+    // Preflight FD + capability reservations ONLY when `SCM_RIGHTS` FDs are
+    // actually delivered so plain AF_UNIX `recvmsg`/`recvmmsg` never re-locks `Process`.
+    let cap_authority = if deliver_count > 0 {
+        let pid = match current_pid() {
+            Some(p) => p,
+            None => {
+                unix_socket::rollback_unix_recv(sock, staged);
+                return Err(SyscallError::ESRCH);
+            }
+        };
+        let process = match get_process(pid) {
+            Some(p) => p,
+            None => {
+                unix_socket::rollback_unix_recv(sock, staged);
+                return Err(SyscallError::ESRCH);
+            }
+        };
+        let authority = { process.lock().capability_table_authority() };
+        Some((process, authority))
+    } else {
+        None
+    };
     let mut fd_reservations = AdmittedVec::<FdPublicationReservation>::new(HeapClass::BlockingIo);
     let mut cap_reservations =
         AdmittedVec::<Option<AuthorizedCapReservation<'_>>>::new(HeapClass::BlockingIo);
@@ -2455,7 +2452,7 @@ pub(super) fn recv_unix_into_iovecs(
             verify_user_memory(ctrl_ptr as *const u8, out_controllen, true)?;
         }
 
-        if deliver_count > 0 {
+        if let Some((ref process, ref cap_authority)) = cap_authority {
             fd_reservations
                 .try_reserve_exact(deliver_count)
                 .map_err(|_| SyscallError::ENOMEM)?;
@@ -2483,7 +2480,7 @@ pub(super) fn recv_unix_into_iovecs(
                     let proc = process.lock();
                     Some(prepare_cap_allocation_authorized(
                         &proc,
-                        &cap_authority,
+                        cap_authority,
                         auth,
                     )?)
                 } else {
@@ -2610,11 +2607,11 @@ pub(super) fn recv_unix_into_iovecs(
 
     match preflight_res {
         Ok(copied) => {
-            unix_socket::commit_unix_recv(&sock, staged);
+            unix_socket::commit_unix_recv(sock, staged);
             Ok(copied)
         }
         Err(e) => {
-            unix_socket::rollback_unix_recv(&sock, staged);
+            unix_socket::rollback_unix_recv(sock, staged);
             Err(e)
         }
     }
