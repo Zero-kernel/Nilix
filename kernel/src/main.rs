@@ -261,7 +261,7 @@ unsafe fn serial_write_str(s: &str) {
 }
 
 /// Parsed Linux-style boot command line options (`selftest=1`, `selftest_disk=vda`, `init=<path>`,
-/// `init_arg=<arg>`, `root=<dev>`).
+/// `init_arg=<arg>`, `root=<dev>`, `debug_shell=1`).
 struct BootCmdlineOptions {
     selftest: bool,
     // A disposable whole device selected separately from runtime selftests.
@@ -271,6 +271,9 @@ struct BootCmdlineOptions {
     root_dev: Option<alloc::string::String>,
     /// Enable full-syscall auditing (`SyscallAuditMode::All`) via `audit=all` / `audit_all=1`.
     audit_all: bool,
+    /// Explicit boot-cmdline override for the Ring-0 serial debug shell
+    /// (`debug_shell=0|1`, `ring0_shell=0|1`, `nodebug_shell`, `noring0_shell`).
+    debug_shell: Option<bool>,
 }
 
 fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOptions {
@@ -281,6 +284,7 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
         init_args: alloc::vec::Vec::new(),
         root_dev: None,
         audit_all: false,
+        debug_shell: None,
     };
     let Some(info) = boot_info else {
         return opts;
@@ -327,6 +331,8 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
             }
         } else if tok.eq_ignore_ascii_case("audit=all") || tok.eq_ignore_ascii_case("audit_all=1") {
             opts.audit_all = true;
+        } else if let Some(val) = boot_program::parse_debug_shell_cmdline_token(tok) {
+            opts.debug_shell = Some(val);
         }
     }
     opts
@@ -841,7 +847,18 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 } else {
                     klog!(Warn, "        ! CSPRNG not ready");
                 }
-                let stack_canary_from_csprng = initialize_stack_canary();
+                // Compute the CSPRNG canary in a helper that returns BEFORE
+                // `__stack_chk_guard` is overwritten (so its own stack-protector
+                // epilogue checks against the unchanged bootstrap guard), then
+                // publish the new guard directly from `kernel_main -> !` (which
+                // never returns, before SMP APs or interrupts start).
+                let (stack_canary_value, stack_canary_from_csprng) = compute_stack_canary();
+                unsafe {
+                    core::ptr::write_volatile(
+                        core::ptr::addr_of_mut!(__stack_chk_guard),
+                        stack_canary_value,
+                    );
+                }
                 if report.kptr_guard_active {
                     klog!(Info, "        - kptr guard: active");
                 }
@@ -2396,7 +2413,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         );
     }
 
-    use boot_program::BootProgram;
+    use boot_program::{init_failure_action, BootProgram, InitFailureAction};
+    let explicit_init_configured = boot_opts.init_path.is_some();
     let program = BootProgram::select(
         boot_opts.init_path.as_deref(),
         initramfs_loaded,
@@ -2415,10 +2433,22 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             let process = usermode_test::prepare_usermode_from_vfs(path, &args);
             if process.is_some() {
                 kernel_core::process::set_ring3_init_active(true);
-            } else if !debug_enabled {
-                // Preserve Secure log redaction. Do not print paths or arguments.
-                klog_force!("[POLICY] Secure profile: cannot load init, halting");
-                panic!("Secure init load failed");
+            } else {
+                match init_failure_action(debug_enabled, explicit_init_configured) {
+                    InitFailureAction::PanicRedacted => {
+                        // Preserve Secure log redaction. Do not print paths or arguments.
+                        klog_force!("[POLICY] Secure profile: cannot load init, halting");
+                        panic!("Secure init load failed");
+                    }
+                    InitFailureAction::PanicVerbose => {
+                        klog_force!(
+                            "[BOOT] Configured init={} could not be loaded; refusing Ring-0 shell fallback",
+                            path
+                        );
+                        panic!("Configured init load failed");
+                    }
+                    InitFailureAction::Continue => {}
+                }
             }
             process
         }
@@ -2427,15 +2457,24 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             klog_force!("[POLICY] Secure profile: no init configured or found, staying idle");
             None
         }
-        Err(error) => {
-            if !debug_enabled {
+        Err(error) => match init_failure_action(debug_enabled, explicit_init_configured) {
+            InitFailureAction::PanicRedacted => {
                 // Preserve Secure log redaction. Do not print paths or error details.
                 klog_force!("[POLICY] Secure profile: init discovery failed, halting");
                 panic!("Secure init discovery failed");
             }
-            klog!(Error, "      ! Ring 3 init discovery failed: {:?}", error);
-            None
-        }
+            InitFailureAction::PanicVerbose => {
+                klog_force!(
+                    "[BOOT] Configured init discovery failed ({:?}); refusing Ring-0 shell fallback",
+                    error
+                );
+                panic!("Configured init discovery failed");
+            }
+            InitFailureAction::Continue => {
+                klog!(Error, "      ! Ring 3 init discovery failed: {:?}", error);
+                None
+            }
+        },
     };
     if pending_usermode_process.is_some() {
         klog_always!("      ✓ Ring 3 user process prepared successfully");
@@ -2550,6 +2589,22 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         }
     }
 
+    let debug_shell_opt_in = boot_program::resolve_debug_shell_opt_in(
+        boot_opts.debug_shell,
+        cfg!(feature = "debug_shell"),
+    );
+    // Publish Ring-0 debug shell console ownership BEFORE scheduling any
+    // Ring-3 process so an AP running an embedded Ring-3 program cannot
+    // race `console_input_allowed()` before BSP enters `shell::init_and_run`.
+    kernel_core::process::set_ring0_debug_shell_active(
+        boot_program::should_start_ring0_debug_shell(
+            debug_enabled,
+            debug_shell_opt_in,
+            cfg!(feature = "busybox_gate"),
+            kernel_core::process::ring3_init_active(),
+        ),
+    );
+
     if let Some(process) = pending_usermode_process {
         let pid = process.lock().pid;
         #[cfg(feature = "syscall_test")]
@@ -2650,10 +2705,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     klog_always!("All runtime tests complete. Entering console/idle policy...");
     klog_always!();
 
-    // Transfer control to the shell (never returns unless exited explicitly)
-    // Note: The shell will run concurrently with any Ring 3 processes
-    // The scheduler will time-slice between them
-    shell::init_and_run();
+    // Transfer control to the console/idle policy (Ring-0 shell requires
+    // explicit opt-in via `debug_shell=1` / `ring0_shell=1` or `--features debug_shell`,
+    // and cmdline `=0`/`off`/`no*` overrides the compile-time feature).
+    shell::init_and_run(debug_shell_opt_in);
 }
 
 #[cfg(not(test))]
@@ -2827,11 +2882,14 @@ fn panic(info: &PanicInfo) -> ! {
 #[used]
 pub static mut __stack_chk_guard: u64 = 0x595e_9fbd_94fd_a766;
 
-/// Seed the compiler canary once the security RNG is ready.  Volatile access
-/// keeps the symbol ABI-compatible with GCC/LLVM stack-protector loads while
-/// preventing the initialization from being optimized away. Returns `true` iff
-/// the canary was seeded directly from the CSPRNG.
-fn initialize_stack_canary() -> bool {
+/// Compute the CSPRNG-seeded stack canary without mutating `__stack_chk_guard`.
+///
+/// Must NEVER write `__stack_chk_guard` inside this function: under
+/// `-Z stack-protector=strong`, `compute_stack_canary()` itself has a stack
+/// byte array and verifies its epilogue canary against `__stack_chk_guard` on
+/// return. `kernel_main() -> !` writes the returned value inline once this returns.
+#[inline(never)]
+fn compute_stack_canary() -> (u64, bool) {
     let mut bytes = [0u8; core::mem::size_of::<u64>()];
     let from_csprng = security::fill_random(&mut bytes).is_ok();
     let value = if from_csprng {
@@ -2839,12 +2897,9 @@ fn initialize_stack_canary() -> bool {
     } else {
         // Balanced/performance profiles may continue after a degraded RNG;
         // still avoid a boot-wide constant by mixing monotonic early entropy.
-        kernel_core::time::get_ticks() ^ (initialize_stack_canary as *const () as usize as u64)
+        kernel_core::time::get_ticks() ^ (compute_stack_canary as *const () as usize as u64)
     } | 1;
-    unsafe {
-        core::ptr::write_volatile(core::ptr::addr_of_mut!(__stack_chk_guard), value);
-    }
-    from_csprng
+    (value, from_csprng)
 }
 
 /// Called by compiler-inserted stack canary checks when corruption is detected.
