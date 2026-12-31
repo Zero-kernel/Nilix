@@ -923,6 +923,15 @@ impl<K: Ord, V> AdmittedMap<K, V> {
         self.map.retain(keep);
     }
 
+    #[inline]
+    pub(crate) fn retain_range<R, F>(&mut self, range: R, keep: F) -> usize
+    where
+        R: RangeBounds<K>,
+        F: FnMut(&K, &V) -> bool,
+    {
+        self.map.retain_range(range, keep)
+    }
+
     /// Prepare/install backing for `additional` allocation-free publications.
     pub(crate) fn ensure_capacity_for(
         &mut self,
