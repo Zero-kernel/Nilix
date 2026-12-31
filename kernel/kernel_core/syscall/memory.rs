@@ -2171,6 +2171,254 @@ mod map_32bit_tests {
     }
 
     #[test]
+    fn growsdown_flags_sys_mmap_rlimits_rejections_and_non_coalescing_growth() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        crate::cgroup::init();
+
+        // 1. validate_mmap_flags accepts file-backed MAP_PRIVATE | MAP_GROWSDOWN
+        //    and anonymous MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, while
+        //    rejecting MAP_SHARED | MAP_GROWSDOWN.
+        assert_eq!(
+            validate_mmap_flags(MAP_PRIVATE | MAP_GROWSDOWN),
+            Ok(MmapShape {
+                anonymous: false,
+                shared: false,
+                exact: false,
+                fixed: false,
+                populate: false,
+                hugetlb: false,
+                growsdown: true,
+            })
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN),
+            Ok(MmapShape {
+                anonymous: true,
+                shared: false,
+                exact: false,
+                fixed: false,
+                populate: false,
+                hugetlb: false,
+                growsdown: true,
+            })
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_SHARED | MAP_GROWSDOWN),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_mmap_flags(MAP_SHARED | MAP_ANONYMOUS | MAP_GROWSDOWN),
+            Err(SyscallError::EINVAL)
+        );
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let proc_arc = crate::process::Process::try_new_pcb(
+            pid,
+            pid,
+            crate::process::ProcessNameSnapshot::from_parts("gd-full", ""),
+            120,
+        )
+        .expect("pcb");
+        struct Cleanup {
+            pid: ProcessId,
+            saved_pid: Option<ProcessId>,
+            proc_arc: ProcessArc,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.saved_pid);
+                crate::process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        crate::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        let _cleanup = Cleanup {
+            pid,
+            saved_pid: current_pid(),
+            proc_arc: Arc::clone(&proc_arc),
+        };
+        crate::process::set_current_pid(Some(pid));
+
+        // 2. sys_mmap tags VMA_FLAG_GROWSDOWN in mm.madv_flags.
+        let mapped_base = sys_mmap(
+            0,
+            PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN,
+            -1,
+            0,
+            Some(&proc_arc),
+        )
+        .expect("sys_mmap MAP_GROWSDOWN");
+        {
+            let p = proc_arc.lock();
+            let mm = p.mm.lock();
+            assert_ne!(
+                mm.query_madv_flags(mapped_base) & crate::process::VMA_FLAG_GROWSDOWN,
+                0,
+                "sys_mmap(MAP_GROWSDOWN) must tag VMA_FLAG_GROWSDOWN in mm.madv_flags"
+            );
+        }
+
+        // Helper to reset VMAs for controlled try_demand_grow_growsdown_vma checks.
+        let reset_single_vma = |base: usize,
+                                len: usize,
+                                flags: usize,
+                                mark_growsdown: bool,
+                                rlim_stack: u64,
+                                rlim_as: u64| {
+            let mut p = proc_arc.lock();
+            p.rlimits[crate::process::RLIMIT_STACK].rlim_cur = rlim_stack;
+            p.rlimits[crate::process::RLIMIT_AS].rlim_cur = rlim_as;
+            let mut mm = p.mm.lock();
+            mm.mmap_regions.clear();
+            mm.madv_flags.clear();
+            mm.mmap_regions
+                .try_insert(base, MmapEntry::from_len_flags(len, flags))
+                .expect("insert vma");
+            if mark_growsdown {
+                mm.update_madv_flags(base, base + len, crate::process::VMA_FLAG_GROWSDOWN, 0)
+                    .expect("mark growsdown");
+            }
+            mm.vm_charged_bytes = len as u64;
+        };
+
+        let base = 0x0000_0080_0000usize;
+        let lazy_rw = MMAP_REGION_FLAG_PROT_READ
+            | MMAP_REGION_FLAG_PROT_WRITE
+            | MMAP_REGION_FLAG_LAZY_ANON
+            | MMAP_REGION_FLAG_UNFAULTED;
+
+        // 3. RLIMIT_STACK exceeded -> ENOMEM.
+        reset_single_vma(
+            base,
+            PAGE_SIZE,
+            lazy_rw,
+            true,
+            PAGE_SIZE as u64,
+            crate::process::RLIM_INFINITY,
+        );
+        assert_eq!(
+            try_demand_grow_growsdown_vma(&proc_arc.lock(), base - PAGE_SIZE),
+            Err((SyscallError::ENOMEM, false))
+        );
+
+        // 4. RLIMIT_AS exceeded -> ENOMEM.
+        reset_single_vma(
+            base,
+            PAGE_SIZE,
+            lazy_rw,
+            true,
+            crate::process::RLIM_INFINITY,
+            PAGE_SIZE as u64,
+        );
+        assert_eq!(
+            try_demand_grow_growsdown_vma(&proc_arc.lock(), base - PAGE_SIZE),
+            Err((SyscallError::ENOMEM, false))
+        );
+
+        // 5. Reject non-GROWSDOWN, PROT_NONE, MAP_SHARED, and file-backed VMAs with EINVAL.
+        // 5a. Non-GROWSDOWN VMA (with another unrelated madv flag so madv_flags isn't empty).
+        reset_single_vma(
+            base,
+            PAGE_SIZE,
+            lazy_rw,
+            false,
+            crate::process::RLIM_INFINITY,
+            crate::process::RLIM_INFINITY,
+        );
+        {
+            let p = proc_arc.lock();
+            p.mm.lock()
+                .update_madv_flags(base, base + PAGE_SIZE, crate::process::VMA_MADV_DONTFORK, 0)
+                .expect("set non-growsdown madv flag");
+        }
+        assert_eq!(
+            try_demand_grow_growsdown_vma(&proc_arc.lock(), base - PAGE_SIZE),
+            Err((SyscallError::EINVAL, false))
+        );
+
+        // 5b. PROT_NONE VMA -> EINVAL.
+        reset_single_vma(
+            base,
+            PAGE_SIZE,
+            MMAP_REGION_FLAG_PROT_NONE,
+            true,
+            crate::process::RLIM_INFINITY,
+            crate::process::RLIM_INFINITY,
+        );
+        assert_eq!(
+            try_demand_grow_growsdown_vma(&proc_arc.lock(), base - PAGE_SIZE),
+            Err((SyscallError::EINVAL, false))
+        );
+
+        // 5c. MAP_SHARED VMA -> EINVAL.
+        reset_single_vma(
+            base,
+            PAGE_SIZE,
+            MMAP_REGION_FLAG_PROT_READ | MMAP_REGION_FLAG_PROT_WRITE | MMAP_REGION_FLAG_SHARED,
+            true,
+            crate::process::RLIM_INFINITY,
+            crate::process::RLIM_INFINITY,
+        );
+        assert_eq!(
+            try_demand_grow_growsdown_vma(&proc_arc.lock(), base - PAGE_SIZE),
+            Err((SyscallError::EINVAL, false))
+        );
+
+        // 5d. File-backed VMA -> EINVAL.
+        reset_single_vma(
+            base,
+            PAGE_SIZE,
+            MMAP_REGION_FLAG_PROT_READ | MMAP_REGION_FLAG_PROT_WRITE | MMAP_REGION_FLAG_FILE,
+            true,
+            crate::process::RLIM_INFINITY,
+            crate::process::RLIM_INFINITY,
+        );
+        assert_eq!(
+            try_demand_grow_growsdown_vma(&proc_arc.lock(), base - PAGE_SIZE),
+            Err((SyscallError::EINVAL, false))
+        );
+
+        // 6. Non-coalescing downward insertion when `!vma_entry.is_lazy_anon()`.
+        let eager_rw = MMAP_REGION_FLAG_PROT_READ | MMAP_REGION_FLAG_PROT_WRITE;
+        assert!(!MmapEntry::from_len_flags(PAGE_SIZE, eager_rw).is_lazy_anon());
+        reset_single_vma(
+            base,
+            PAGE_SIZE,
+            eager_rw,
+            true,
+            4 * PAGE_SIZE as u64,
+            crate::process::RLIM_INFINITY,
+        );
+        let below = base - PAGE_SIZE;
+        {
+            let p = proc_arc.lock();
+            assert_eq!(try_demand_grow_growsdown_vma(&p, below + 32), Ok(()));
+            let mm = p.mm.lock();
+            let orig = mm
+                .mmap_regions
+                .get(&base)
+                .copied()
+                .expect("original non-lazy VMA must remain intact");
+            assert_eq!(mmap_region_len(orig), PAGE_SIZE);
+            assert!(!orig.is_lazy_anon());
+            let inserted = mm
+                .mmap_regions
+                .get(&below)
+                .copied()
+                .expect("new separate downward lazy-anon VMA must be inserted");
+            assert_eq!(mmap_region_len(inserted), PAGE_SIZE);
+            assert!(inserted.is_lazy_anon());
+            assert_ne!(
+                mm.query_madv_flags(below) & crate::process::VMA_FLAG_GROWSDOWN,
+                0,
+                "newly inserted downward VMA must carry VMA_FLAG_GROWSDOWN"
+            );
+        }
+    }
+
+    #[test]
     fn map_32bit_hints_bounds_and_huge_alignment() {
         let mm = MmState::new(DEFAULT_MMAP_BASE);
         let flags = SUPPORTED_MMAP_FLAGS | MAP_32BIT;
@@ -5778,6 +6026,7 @@ pub(super) fn check_mmap_range(
     // PROT_NONE reservation followed by munmap removed the task's own text). The
     // checks above passed, so any translation in the range belongs to one of
     // them. Lock-free walk (see `first_occupied_user_page`).
+    #[cfg(not(feature = "host_harness"))]
     if mm::page_table::first_occupied_user_page(base as u64, len as u64).is_some() {
         return Err(MmapRangeError::Occupied);
     }

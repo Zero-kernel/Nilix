@@ -9642,6 +9642,77 @@ fn is_fast_setsockopt_option(level: i32, optname: i32) -> bool {
     )
 }
 
+/// Dispatch fast-path integer `setsockopt` options shared with hosted unit tests.
+#[inline]
+fn dispatch_fast_inet_setsockopt_i32(
+    socket: &net::SocketState,
+    level: i32,
+    optname: i32,
+    read_i32_opt: impl FnOnce() -> Result<i32, SyscallError>,
+) -> Option<SyscallResult> {
+    match (level, optname) {
+        (SOL_SOCKET, SO_BUSY_POLL) => Some(read_i32_opt().and_then(|val| {
+            if val < 0 {
+                Err(SyscallError::EINVAL)
+            } else {
+                socket.set_busy_poll(val as u32);
+                Ok(0)
+            }
+        })),
+        _ => None,
+    }
+}
+
+/// Dispatch capability-gated and validated standard integer `setsockopt` options
+/// on the slow path (`SO_PRIORITY`, `SO_MARK`, `SO_BUSY_POLL`, `IP_TRANSPARENT`).
+#[inline]
+fn dispatch_slow_inet_setsockopt_validated_i32(
+    socket: &net::SocketState,
+    level: i32,
+    optname: i32,
+    read_i32_opt: impl FnOnce() -> Result<i32, SyscallError>,
+) -> Option<SyscallResult> {
+    match (level, optname) {
+        (SOL_SOCKET, SO_PRIORITY) => Some((|| {
+            let val = read_i32_opt()?;
+            if !(0..=6).contains(&val) && !crate::net_namespace::current_has_net_admin() {
+                return Err(SyscallError::EPERM);
+            }
+            socket.set_priority(val);
+            Ok(0)
+        })()),
+        (SOL_SOCKET, SO_MARK) => Some((|| {
+            let val = read_i32_opt()?;
+            if !crate::net_namespace::current_has_net_admin()
+                && !crate::net_namespace::current_has_net_raw()
+            {
+                return Err(SyscallError::EPERM);
+            }
+            socket.set_mark(val as u32);
+            Ok(0)
+        })()),
+        (SOL_SOCKET, SO_BUSY_POLL) => Some((|| {
+            let val = read_i32_opt()?;
+            if val < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_busy_poll(val as u32);
+            Ok(0)
+        })()),
+        (IPPROTO_IP, IP_TRANSPARENT) => Some((|| {
+            let val = read_i32_opt()?;
+            if !crate::net_namespace::current_has_net_admin()
+                && !crate::net_namespace::current_has_net_raw()
+            {
+                return Err(SyscallError::EPERM);
+            }
+            socket.set_ip_transparent(val != 0);
+            Ok(0)
+        })()),
+        _ => None,
+    }
+}
+
 /// Fast Tier-1 `setsockopt(2)` for Inet sockets (`SOL_SOCKET` / `IPPROTO_TCP`
 /// common options) when LSM is in permissive no-op mode. Resolves the `SocketFile`
 /// and validates its capability in a single `with_files_and_cap_ptrs_locked` pass,
@@ -9768,14 +9839,10 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
             0
         }),
         (SOL_SOCKET, SO_SNDLOWAT) => reject_sndlowat_option(optlen, read_i32_opt),
-        (SOL_SOCKET, SO_BUSY_POLL) => read_i32_opt().and_then(|val| {
-            if val < 0 {
-                Err(SyscallError::EINVAL)
-            } else {
-                socket.set_busy_poll(val as u32);
-                Ok(0)
-            }
-        }),
+        (SOL_SOCKET, SO_BUSY_POLL) => {
+            dispatch_fast_inet_setsockopt_i32(&socket, level, optname, read_i32_opt)
+                .unwrap_or(Err(SyscallError::ENOPROTOOPT))
+        }
         (SOL_SOCKET, SO_LINGER) => set_linger_option(socket.linger(), optlen, |bytes| {
             crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, bytes, optval)
                 .map_err(|_| SyscallError::EFAULT)
@@ -10035,12 +10102,8 @@ pub(super) fn sys_setsockopt(
             Ok(0)
         }
         (SOL_SOCKET, SO_PRIORITY) => {
-            let val = read_i32_opt()?;
-            if !(0..=6).contains(&val) && !crate::net_namespace::current_has_net_admin() {
-                return Err(SyscallError::EPERM);
-            }
-            socket.set_priority(val);
-            Ok(0)
+            dispatch_slow_inet_setsockopt_validated_i32(&socket, level, optname, read_i32_opt)
+                .unwrap_or(Err(SyscallError::ENOPROTOOPT))
         }
         (SOL_SOCKET, SO_REUSEADDR) => {
             let val = read_i32_opt()?;
@@ -10059,22 +10122,12 @@ pub(super) fn sys_setsockopt(
         }
         (SOL_SOCKET, SO_SNDLOWAT) => reject_sndlowat_option(optlen, read_i32_opt),
         (SOL_SOCKET, SO_MARK) => {
-            let val = read_i32_opt()?;
-            if !crate::net_namespace::current_has_net_admin()
-                && !crate::net_namespace::current_has_net_raw()
-            {
-                return Err(SyscallError::EPERM);
-            }
-            socket.set_mark(val as u32);
-            Ok(0)
+            dispatch_slow_inet_setsockopt_validated_i32(&socket, level, optname, read_i32_opt)
+                .unwrap_or(Err(SyscallError::ENOPROTOOPT))
         }
         (SOL_SOCKET, SO_BUSY_POLL) => {
-            let val = read_i32_opt()?;
-            if val < 0 {
-                return Err(SyscallError::EINVAL);
-            }
-            socket.set_busy_poll(val as u32);
-            Ok(0)
+            dispatch_slow_inet_setsockopt_validated_i32(&socket, level, optname, read_i32_opt)
+                .unwrap_or(Err(SyscallError::ENOPROTOOPT))
         }
         (SOL_SOCKET, SO_LINGER) => set_linger_option(socket.linger(), optlen, |bytes| {
             copy_from_user(bytes, optval)
@@ -10394,14 +10447,8 @@ pub(super) fn sys_setsockopt(
             Ok(0)
         }
         (IPPROTO_IP, IP_TRANSPARENT) => {
-            let val = read_i32_opt()?;
-            if !crate::net_namespace::current_has_net_admin()
-                && !crate::net_namespace::current_has_net_raw()
-            {
-                return Err(SyscallError::EPERM);
-            }
-            socket.set_ip_transparent(val != 0);
-            Ok(0)
+            dispatch_slow_inet_setsockopt_validated_i32(&socket, level, optname, read_i32_opt)
+                .unwrap_or(Err(SyscallError::ENOPROTOOPT))
         }
         (IPPROTO_IP, IP_MULTICAST_IF) => {
             let ns_id = socket.net_ns_id.0;
@@ -14391,5 +14438,191 @@ mod tests {
             .expect("fast ok");
             assert_eq!(fast_out.get(), expected);
         }
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn issue_471_setsockopt_capability_and_busy_poll_validation() {
+        use crate::process::{self, Process, ProcessNameSnapshot};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        let [pid] = process::reserve_test_pids::<1>();
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            0,
+            ProcessNameSnapshot::from_parts("sockopt-caps", ""),
+            120,
+        )
+        .expect("test process");
+        struct Cleanup {
+            pid: ProcessId,
+            saved_pid: Option<ProcessId>,
+            proc_arc: ProcessArc,
+            sock_id: Option<u64>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                process::set_current_pid(self.saved_pid);
+                if let Some(id) = self.sock_id.take() {
+                    net::socket_table().close(id);
+                }
+                process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        let mut cleanup = Cleanup {
+            pid,
+            saved_pid: current_pid(),
+            proc_arc: Arc::clone(&proc_arc),
+            sock_id: None,
+        };
+        process::set_current_pid(Some(pid));
+
+        let ctx = lsm::ProcessCtx::new(pid, pid, 1000, 1000, 1000, 1000);
+        let sock = net::socket_table()
+            .create_tcp_socket_in_domain(
+                net::SocketDomain::Inet4,
+                net::SocketLabel {
+                    creator: ctx,
+                    secmark: 0,
+                },
+                cap::NamespaceId(0),
+            )
+            .expect("tcp socket");
+        cleanup.sock_id = Some(sock.id);
+
+        let set_caps = |eff: u64| {
+            proc_arc
+                .lock()
+                .shared_credentials()
+                .hosted_mutate_credentials(|c| {
+                    c.uid = 1000;
+                    c.euid = 1000;
+                    c.suid = 1000;
+                    c.fsuid = 1000;
+                    c.gid = 1000;
+                    c.egid = 1000;
+                    c.sgid = 1000;
+                    c.fsgid = 1000;
+                    c.cap_effective = eff;
+                    c.cap_permitted = eff;
+                });
+        };
+
+        // Privileged options MUST bypass the fast setsockopt table; SO_BUSY_POLL is on fast path.
+        assert!(!is_fast_setsockopt_option(SOL_SOCKET, SO_PRIORITY));
+        assert!(!is_fast_setsockopt_option(SOL_SOCKET, SO_MARK));
+        assert!(!is_fast_setsockopt_option(IPPROTO_IP, IP_TRANSPARENT));
+        assert!(is_fast_setsockopt_option(SOL_SOCKET, SO_BUSY_POLL));
+
+        // 1. Unprivileged caller (no CAP_NET_ADMIN / CAP_NET_RAW):
+        set_caps(0);
+        assert!(!crate::net_namespace::current_has_net_admin());
+        assert!(!crate::net_namespace::current_has_net_raw());
+
+        // SO_PRIORITY: 6 ok; 7 and -1 fail EPERM.
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_PRIORITY, || Ok(6)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.priority(), 6);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_PRIORITY, || Ok(7)),
+            Some(Err(SyscallError::EPERM))
+        );
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_PRIORITY, || Ok(-1)),
+            Some(Err(SyscallError::EPERM))
+        );
+        assert_eq!(sock.priority(), 6);
+
+        // SO_MARK & IP_TRANSPARENT fail EPERM unprivileged.
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_MARK, || Ok(0x55)),
+            Some(Err(SyscallError::EPERM))
+        );
+        assert_eq!(sock.mark(), 0);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, IPPROTO_IP, IP_TRANSPARENT, || {
+                Ok(1)
+            }),
+            Some(Err(SyscallError::EPERM))
+        );
+        assert!(!sock.ip_transparent());
+
+        // 2. CAP_NET_ADMIN permits SO_PRIORITY=7, SO_MARK, and IP_TRANSPARENT.
+        set_caps(1u64 << process::CAP_NET_ADMIN);
+        assert!(crate::net_namespace::current_has_net_admin());
+        assert!(!crate::net_namespace::current_has_net_raw());
+
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_PRIORITY, || Ok(7)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.priority(), 7);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_MARK, || Ok(0x1111)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.mark(), 0x1111);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, IPPROTO_IP, IP_TRANSPARENT, || {
+                Ok(1)
+            }),
+            Some(Ok(0))
+        );
+        assert!(sock.ip_transparent());
+
+        // 3. CAP_NET_RAW alone permits SO_MARK and IP_TRANSPARENT, but NOT SO_PRIORITY=7.
+        set_caps(1u64 << process::CAP_NET_RAW);
+        assert!(!crate::net_namespace::current_has_net_admin());
+        assert!(crate::net_namespace::current_has_net_raw());
+
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_PRIORITY, || Ok(7)),
+            Some(Err(SyscallError::EPERM))
+        );
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_MARK, || Ok(0x2222)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.mark(), 0x2222);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, IPPROTO_IP, IP_TRANSPARENT, || {
+                Ok(0)
+            }),
+            Some(Ok(0))
+        );
+        assert!(!sock.ip_transparent());
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, IPPROTO_IP, IP_TRANSPARENT, || {
+                Ok(1)
+            }),
+            Some(Ok(0))
+        );
+        assert!(sock.ip_transparent());
+
+        // 4. SO_BUSY_POLL: -1 fails EINVAL on BOTH slow and fast paths; >= 0 succeeds on both.
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_BUSY_POLL, || Ok(-1)),
+            Some(Err(SyscallError::EINVAL))
+        );
+        assert_eq!(
+            dispatch_fast_inet_setsockopt_i32(&sock, SOL_SOCKET, SO_BUSY_POLL, || Ok(-1)),
+            Some(Err(SyscallError::EINVAL))
+        );
+        assert_eq!(sock.busy_poll(), 0);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_BUSY_POLL, || Ok(25)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.busy_poll(), 25);
+        assert_eq!(
+            dispatch_fast_inet_setsockopt_i32(&sock, SOL_SOCKET, SO_BUSY_POLL, || Ok(75)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.busy_poll(), 75);
     }
 }
