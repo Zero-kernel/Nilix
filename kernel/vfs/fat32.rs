@@ -5656,12 +5656,13 @@ impl Fat32Inode {
         let mut removed_meta: Option<Fat32InodeMeta> = None;
         if let Some(fs) = self.fs.upgrade() {
             let mut st = fs.state.lock();
-            // Only remove if the cache still points to a dead Weak (i.e. not replaced).
+            // Only remove if the cache still points to a dead Weak (i.e. not
+            // already taken over by synchronous unlink/rename retirement or
+            // replaced by a newer inode).
             let dead = st
                 .inodes
                 .get(&self.ino)
-                .map(|w| w.strong_count() == 0)
-                .unwrap_or(true);
+                .is_some_and(|w| w.strong_count() == 0);
             if dead {
                 let is_unlinked = st.metas.get(&self.ino).is_some_and(|m| m.unlinked);
                 if is_unlinked {
@@ -5717,8 +5718,7 @@ impl Fat32Inode {
                 if st
                     .inodes
                     .get(&self.ino)
-                    .map(|w| w.strong_count() == 0)
-                    .unwrap_or(true)
+                    .is_some_and(|w| w.strong_count() == 0)
                 {
                     st.inodes.remove(&self.ino);
                     retired_meta = st.metas.remove(&self.ino);
