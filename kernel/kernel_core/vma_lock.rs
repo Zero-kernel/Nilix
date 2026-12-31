@@ -1449,4 +1449,31 @@ mod tests {
         );
         assert!(vma_lock_stats().vma_lock_success > 0);
     }
+
+    #[test]
+    fn audit_447_mm_lock_try_dec_mm_users_if_gt_1_no_underflow_at_zero_or_one() {
+        let mm = MmLock::new(MmState::new(0x1000_0000));
+        assert_eq!(mm.mm_users(), 1);
+        assert!(
+            !mm.try_dec_mm_users_if_gt_1(),
+            "mm_users == 1 must return false and stay 1"
+        );
+        assert_eq!(mm.mm_users(), 1);
+
+        assert_eq!(mm.dec_mm_users(), 0);
+        assert_eq!(mm.mm_users(), 0);
+        assert!(
+            !mm.try_dec_mm_users_if_gt_1(),
+            "mm_users == 0 must return false without underflow panic"
+        );
+        assert_eq!(mm.mm_users(), 0);
+
+        // Raising mm_users to 2 allows one decrement back to 1, then stops at 1.
+        assert_eq!(mm.inc_mm_users(), 1);
+        assert_eq!(mm.inc_mm_users(), 2);
+        assert!(mm.try_dec_mm_users_if_gt_1());
+        assert_eq!(mm.mm_users(), 1);
+        assert!(!mm.try_dec_mm_users_if_gt_1());
+        assert_eq!(mm.mm_users(), 1);
+    }
 }

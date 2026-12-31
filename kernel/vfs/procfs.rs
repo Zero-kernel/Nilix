@@ -17740,4 +17740,67 @@ mod thread_listing_tests {
         process::set_current_pid(prev_pid);
         process::remove_process_for_test(pid, &proc_arc);
     }
+
+    #[test]
+    fn audit_447_procfs_setgroups_rejects_deny_after_gid_map_written() {
+        let _guard = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let proc_fs = ProcFs::try_new().expect("ProcFs::try_new");
+        let root = proc_fs.root_inode();
+        let pid = 962usize;
+        let root_user_ns = user_namespace::root_user_namespace();
+        let child_ns =
+            user_namespace::UserNamespace::new_child(root_user_ns.clone()).expect("child userns");
+        child_ns
+            .set_gid_map_from_parent(
+                alloc::vec![user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("write child gid_map");
+
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            kernel_core::process::ProcessNameSnapshot::from_parts("p8-postgid", ""),
+            10,
+        )
+        .expect("PCB");
+        {
+            let mut p = proc_arc.lock();
+            p.user_ns = child_ns.clone();
+            p.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.cap_effective = u64::MAX;
+                c.cap_permitted = u64::MAX;
+            });
+        }
+        process::insert_process_for_test(pid, proc_arc.clone());
+        let prev_pid = process::current_pid();
+        process::set_current_pid(Some(pid));
+
+        let pid_dir = proc_fs
+            .lookup(&root, &alloc::format!("{pid}"))
+            .expect("lookup /proc/<pid>");
+        let setgroups = proc_fs.lookup(&pid_dir, "setgroups").expect("setgroups");
+        assert_eq!(read_all(&setgroups), "allow\n");
+        assert_eq!(
+            setgroups.write_at(0, b"deny\n"),
+            Err(FsError::PermDenied),
+            "writing 'deny' to /proc/<pid>/setgroups after gid_map is set must return EPERM"
+        );
+        assert_eq!(read_all(&setgroups), "allow\n");
+        assert!(!child_ns.is_setgroups_denied());
+
+        process::set_current_pid(prev_pid);
+        process::remove_process_for_test(pid, &proc_arc);
+    }
 }

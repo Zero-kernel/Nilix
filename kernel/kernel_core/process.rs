@@ -10468,6 +10468,8 @@ static TEST_GROUP_MEMBER_VISITS: AtomicUsize = AtomicUsize::new(0);
 static TEST_PGRP_LEADER_VISITS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_LIVE_SIBLING_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_REPARENT_AFTER_BURST_HOOK: Mutex<Option<fn(usize)>> = Mutex::new(None);
 
 /// Visit thread-group leaders registered in process group `pgid` in `table`
 /// in O(|pgrp|) time without holding `PGRP_INDEX` across any PCB lock.
@@ -40517,6 +40519,11 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
         if woke_adopter {
             let _ = crate::signal::kernel_kick_published();
         }
+
+        #[cfg(test)]
+        if let Some(hook) = *TEST_REPARENT_AFTER_BURST_HOOK.lock() {
+            hook(cursor);
+        }
     }
 
     if !orphans.is_empty() {
@@ -50757,6 +50764,504 @@ mod cap_clone_reconcile_tests {
         }
         remove_process_for_test(sibling_pid, &sibling);
         remove_process_for_test(dying_pid, &dying);
+    }
+
+    #[test]
+    fn audit_447_process_table_snapshot_over_64_live_entries_completes_without_livelock() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Reserve 72 distinct PID slots (> 64) using one shared PCB Arc so we stay
+        // comfortably inside the 512 KiB CoreProcess budget while creating >64 live
+        // entries in `PROCESS_TABLE`.
+        const COUNT: usize = 72;
+        let pids = reserve_test_pids::<COUNT>();
+        let shared_pcb = Process::try_new_pcb(
+            pids[0],
+            1,
+            ProcessNameSnapshot::from_parts("kc-snap72", ""),
+            10,
+        )
+        .expect("shared snapshot PCB");
+
+        struct Cleanup {
+            pids: [ProcessId; COUNT],
+            pcb: ProcessArc,
+            live_delta: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if self.live_delta > 0 {
+                    let delta = self.live_delta;
+                    let _ =
+                        LIVE_PROCESS_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            Some(n.saturating_add(delta))
+                        });
+                }
+                for &pid in &self.pids {
+                    remove_process_for_test(pid, &self.pcb);
+                }
+            }
+        }
+        for &pid in &pids {
+            insert_process_for_test(pid, Arc::clone(&shared_pcb));
+        }
+        let mut cleanup = Cleanup {
+            pids,
+            pcb: shared_pcb,
+            live_delta: 0,
+        };
+
+        // Force the initial capacity estimate to 64 (`LIVE_PROCESS_COUNT == 48` ->
+        // `initial_est == 64 < 72`) so `process_table_snapshot()` MUST execute its
+        // growth retry loop where the old `try_reserve_exact(extra)` livelocked.
+        let lowered = LIVE_PROCESS_COUNT
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.min(48)))
+            .unwrap_or(0);
+        cleanup.live_delta = lowered.saturating_sub(48);
+
+        let snap = process_table_snapshot().expect("snapshot with >64 live entries must succeed");
+        assert!(snap.len() >= COUNT);
+        for &pid in &pids {
+            assert!(
+                snap.contains(&pid),
+                "snapshot missing live PID {} after capacity growth retry",
+                pid
+            );
+        }
+
+        // Restore `LIVE_PROCESS_COUNT` delta and verify the fast path also returns all PIDs.
+        let delta = core::mem::take(&mut cleanup.live_delta);
+        if delta > 0 {
+            let _ = LIVE_PROCESS_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_add(delta))
+            });
+        }
+        let snap2 = process_table_snapshot().expect("snapshot fast path");
+        for &pid in &pids {
+            assert!(snap2.contains(&pid));
+        }
+    }
+
+    #[test]
+    fn audit_447_reparent_rejects_reused_sibling_pid_with_unrelated_thread_group() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // (1) Direct `try_commit_reaper` check: an unrelated live process occupying
+        //     a reused sibling PID slot MUST be rejected when `expected_group` is set.
+        {
+            let [dying_pid, reused_pid, real_sib_pid, child_pid] = reserve_test_pids::<4>();
+            let dying = Process::try_new_pcb(
+                dying_pid,
+                1,
+                ProcessNameSnapshot::from_parts("repar-dying", ""),
+                10,
+            )
+            .expect("dying");
+            let impostor = Process::try_new_pcb(
+                reused_pid,
+                1,
+                ProcessNameSnapshot::from_parts("repar-imp", ""),
+                10,
+            )
+            .expect("impostor");
+            let real_sib = Process::try_new_pcb(
+                real_sib_pid,
+                0,
+                ProcessNameSnapshot::from_parts("repar-sib", ""),
+                10,
+            )
+            .expect("real_sib");
+            let child = Process::try_new_pcb(
+                child_pid,
+                dying_pid,
+                ProcessNameSnapshot::from_parts("repar-child", ""),
+                10,
+            )
+            .expect("child");
+
+            let dying_group = Arc::clone(&dying.lock().thread_group);
+            {
+                let mut s = real_sib.lock();
+                s.tgid = dying_pid;
+                s.is_thread = true;
+                s.thread_group = Arc::clone(&dying_group);
+            }
+            assert!(!Arc::ptr_eq(&impostor.lock().thread_group, &dying_group));
+
+            insert_process_for_test(dying_pid, Arc::clone(&dying));
+            insert_process_for_test(reused_pid, Arc::clone(&impostor));
+            insert_process_for_test(real_sib_pid, Arc::clone(&real_sib));
+            insert_process_for_test(child_pid, Arc::clone(&child));
+
+            {
+                let table = PROCESS_TABLE.lock();
+                let mut adopted_sigchld = None;
+                assert!(
+                    try_commit_reaper(
+                        &table,
+                        &child,
+                        child_pid,
+                        reused_pid,
+                        Some(&dying_group),
+                        false,
+                        &mut adopted_sigchld,
+                    )
+                    .is_none(),
+                    "try_commit_reaper must reject a live process with an unrelated ThreadGroup"
+                );
+                assert!(impostor.lock().children.is_empty());
+                assert_eq!(child.lock().ppid, dying_pid);
+
+                assert!(
+                    try_commit_reaper(
+                        &table,
+                        &child,
+                        child_pid,
+                        real_sib_pid,
+                        Some(&dying_group),
+                        false,
+                        &mut adopted_sigchld,
+                    )
+                    .is_some(),
+                    "try_commit_reaper must accept a live sibling sharing dying_group"
+                );
+            }
+            assert_eq!(child.lock().ppid, real_sib_pid);
+            assert!(real_sib.lock().children.contains(&child_pid));
+
+            remove_process_for_test(child_pid, &child);
+            remove_process_for_test(real_sib_pid, &real_sib);
+            remove_process_for_test(reused_pid, &impostor);
+            remove_process_for_test(dying_pid, &dying);
+        }
+
+        // (2) End-to-end `reparent_orphans` across two bursts (18 orphans > MAX_REAPER_BATCH=16):
+        //     between burst 1 and burst 2, the cached sibling exits and its PID is
+        //     reused by an unrelated live process. Burst 2 MUST reject the impostor
+        //     and re-resolve to the remaining real sibling of `dying_group`.
+        const ORPHAN_COUNT: usize = 18;
+        let all_pids = reserve_test_pids::<21>();
+        let dying_pid = all_pids[0];
+        let sib1_pid = all_pids[1];
+        let sib2_pid = all_pids[2];
+        let orphan_pids = &all_pids[3..];
+
+        let dying = Process::try_new_pcb(
+            dying_pid,
+            1,
+            ProcessNameSnapshot::from_parts("repar2-dying", ""),
+            10,
+        )
+        .expect("dying2");
+        let sib1 = Process::try_new_pcb(
+            sib1_pid,
+            0,
+            ProcessNameSnapshot::from_parts("repar2-sib1", ""),
+            10,
+        )
+        .expect("sib1");
+        let sib2 = Process::try_new_pcb(
+            sib2_pid,
+            0,
+            ProcessNameSnapshot::from_parts("repar2-sib2", ""),
+            10,
+        )
+        .expect("sib2");
+        let impostor = Process::try_new_pcb(
+            sib1_pid,
+            1,
+            ProcessNameSnapshot::from_parts("repar2-imp", ""),
+            10,
+        )
+        .expect("impostor2");
+
+        let dying_group = Arc::clone(&dying.lock().thread_group);
+        for sib in [&sib1, &sib2] {
+            let mut s = sib.lock();
+            s.tgid = dying_pid;
+            s.is_thread = true;
+            s.thread_group = Arc::clone(&dying_group);
+        }
+        insert_process_for_test(dying_pid, Arc::clone(&dying));
+        insert_process_for_test(sib1_pid, Arc::clone(&sib1));
+        insert_process_for_test(sib2_pid, Arc::clone(&sib2));
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            // Add sib2 first, then sib1 so sib1 is at the head of TG_MEMBER_INDEX
+            // and is cached first by burst 1.
+            dying_group.join_member_locked(sib2_pid);
+            dying_group.join_member_locked(sib1_pid);
+        }
+        dying.lock().state = ProcessState::Zombie;
+        let _ = dying_group.leave_live();
+
+        let mut orphan_arcs = alloc::vec::Vec::new();
+        orphan_arcs
+            .try_reserve_exact(ORPHAN_COUNT)
+            .expect("reserve orphan arcs");
+        for &opid in orphan_pids {
+            let o = Process::try_new_pcb(
+                opid,
+                dying_pid,
+                ProcessNameSnapshot::from_parts("repar2-orph", ""),
+                10,
+            )
+            .expect("orphan2");
+            insert_process_for_test(opid, Arc::clone(&o));
+            orphan_arcs.push(o);
+        }
+
+        struct BurstSwapState {
+            sib1_pid: ProcessId,
+            sib1: ProcessArc,
+            impostor: ProcessArc,
+            dying_group: Arc<ThreadGroup>,
+            swapped: bool,
+        }
+        static BURST_SWAP: Mutex<Option<BurstSwapState>> = Mutex::new(None);
+        fn swap_cached_sibling_after_burst1(cursor: usize) {
+            let mut guard = BURST_SWAP.lock();
+            if let Some(st) = guard.as_mut() {
+                if !st.swapped && cursor > 0 {
+                    st.swapped = true;
+                    {
+                        let mut tbl = PROCESS_TABLE.lock();
+                        st.dying_group.leave_member_locked(st.sib1_pid);
+                        tbl[st.sib1_pid] = Some(Arc::clone(&st.impostor));
+                    }
+                    // Ensure `sib1` itself is no longer considered live either.
+                    st.sib1.lock().state = ProcessState::Zombie;
+                }
+            }
+        }
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                *TEST_REPARENT_AFTER_BURST_HOOK.lock() = None;
+                *BURST_SWAP.lock() = None;
+            }
+        }
+        *BURST_SWAP.lock() = Some(BurstSwapState {
+            sib1_pid,
+            sib1: Arc::clone(&sib1),
+            impostor: Arc::clone(&impostor),
+            dying_group: Arc::clone(&dying_group),
+            swapped: false,
+        });
+        *TEST_REPARENT_AFTER_BURST_HOOK.lock() = Some(swap_cached_sibling_after_burst1);
+        let _hook_guard = HookGuard;
+
+        reparent_orphans(orphan_pids, dying_pid, &dying_group);
+        drop(_hook_guard);
+
+        assert!(
+            impostor.lock().children.is_empty(),
+            "reparent_orphans must NEVER adopt orphans onto an unrelated process reusing a sibling PID"
+        );
+        assert_eq!(sib1.lock().children.len(), 16);
+        assert_eq!(sib2.lock().children.len(), ORPHAN_COUNT - 16);
+        for (idx, o) in orphan_arcs.iter().enumerate() {
+            let expected_ppid = if idx < 16 { sib1_pid } else { sib2_pid };
+            assert_eq!(o.lock().ppid, expected_ppid);
+        }
+
+        for (&opid, o) in orphan_pids.iter().zip(orphan_arcs.iter()) {
+            remove_process_for_test(opid, o);
+        }
+        remove_process_for_test(sib1_pid, &impostor);
+        remove_process_for_test(sib2_pid, &sib2);
+        remove_process_for_test(dying_pid, &dying);
+    }
+
+    #[test]
+    fn audit_447_tg_member_index_mark_incomplete_fallback_and_unlinked_cursor_resume() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // (1) Unit invariants on an isolated boxed `TgMemberIndex`.
+        {
+            let mut idx = alloc::boxed::Box::new(TgMemberIndex::new());
+            let slot_a: u16 = 3;
+            let slot_b: u16 = 4;
+            for pid in [10usize, 20, 30, 40] {
+                idx.add(slot_a, pid);
+            }
+            // Head-inserted order is 40 -> 30 -> 20 -> 10.
+            assert_eq!(idx.validate_cursor(slot_a, Some(30)), Some(30));
+            assert_eq!(idx.validate_cursor(slot_b, Some(30)), None);
+
+            let mut buf = [0usize; 32];
+            let (n, next, fb) = idx.copy_chunk(slot_a, 4, Some(30), &mut buf);
+            assert!(!fb);
+            assert_eq!(next, None);
+            assert_eq!(&buf[..n], &[30, 20, 10]);
+
+            // Unlinking the cursor PID invalidates it and forces fallback if passed directly.
+            idx.remove(slot_a, 30);
+            assert_eq!(idx.validate_cursor(slot_a, Some(30)), None);
+            let (n_unlinked, _, fb_unlinked) = idx.copy_chunk(slot_a, 3, Some(30), &mut buf);
+            assert!(fb_unlinked);
+            assert_eq!(n_unlinked, 0);
+
+            // Re-linking PID 20 into `slot_b` detaches it from `slot_a` and updates cursor validity.
+            idx.add(slot_b, 20);
+            assert_eq!(idx.validate_cursor(slot_a, Some(20)), None);
+            assert_eq!(idx.validate_cursor(slot_b, Some(20)), Some(20));
+
+            // `mark_incomplete` forces `copy_chunk` into table-scan fallback.
+            idx.mark_incomplete(slot_a);
+            let (n_inc, _, fb_inc) = idx.copy_chunk(slot_a, 2, None, &mut buf);
+            assert!(fb_inc);
+            assert_eq!(n_inc, 0);
+        }
+
+        // (2) End-to-end `ThreadGroup::for_each_member_in_table_from` with concurrent
+        //     cursor unlinking and `mark_incomplete` fallback on `PROCESS_TABLE`.
+        let [m0_pid, m1_pid, m2_pid, m3_pid, other_pid] = reserve_test_pids::<5>();
+        let m0 = Process::try_new_pcb(m0_pid, 1, ProcessNameSnapshot::from_parts("tg-m0", ""), 10)
+            .expect("m0");
+        let m1 = Process::try_new_pcb(m1_pid, 0, ProcessNameSnapshot::from_parts("tg-m1", ""), 10)
+            .expect("m1");
+        let m2 = Process::try_new_pcb(m2_pid, 0, ProcessNameSnapshot::from_parts("tg-m2", ""), 10)
+            .expect("m2");
+        let m3 = Process::try_new_pcb(m3_pid, 0, ProcessNameSnapshot::from_parts("tg-m3", ""), 10)
+            .expect("m3");
+        let other = Process::try_new_pcb(
+            other_pid,
+            1,
+            ProcessNameSnapshot::from_parts("tg-other", ""),
+            10,
+        )
+        .expect("other");
+
+        let group = Arc::clone(&m0.lock().thread_group);
+        for m in [&m1, &m2, &m3] {
+            let mut p = m.lock();
+            p.tgid = m0_pid;
+            p.is_thread = true;
+            p.thread_group = Arc::clone(&group);
+        }
+        insert_process_for_test(m0_pid, Arc::clone(&m0));
+        insert_process_for_test(m1_pid, Arc::clone(&m1));
+        insert_process_for_test(m2_pid, Arc::clone(&m2));
+        insert_process_for_test(m3_pid, Arc::clone(&m3));
+        insert_process_for_test(other_pid, Arc::clone(&other));
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            group.join_member_locked(m1_pid);
+            group.join_member_locked(m2_pid);
+            group.join_member_locked(m3_pid);
+        }
+
+        // Capture the first member and `next_hint` cursor.
+        let mut first_seen = None;
+        let mut resume_cursor = None;
+        {
+            let table = PROCESS_TABLE.read();
+            group.for_each_member_in_table_from(&table, None, |pid, _, has_more, next_hint| {
+                first_seen = Some(pid);
+                assert!(has_more);
+                resume_cursor = next_hint;
+                false
+            });
+        }
+        let first_pid = first_seen.expect("visited first member");
+        let cursor_pid = resume_cursor.expect("non-empty next_hint cursor");
+        assert_ne!(cursor_pid as usize, first_pid);
+
+        // (a) Valid cursor resumes in O(1) without repeating `first_pid`.
+        let mut resumed = alloc::vec::Vec::new();
+        {
+            let table = PROCESS_TABLE.read();
+            group.for_each_member_in_table_from(&table, Some(cursor_pid), |pid, _, _, _| {
+                resumed.push(pid);
+                true
+            });
+        }
+        assert_eq!(resumed.len(), 3);
+        assert_eq!(resumed[0], cursor_pid as usize);
+        assert!(!resumed.contains(&first_pid));
+        assert!(!resumed.contains(&other_pid));
+
+        // (b) Concurrently unlink the cursor PID before resuming: `validate_cursor`
+        //     returns `None`, so traversal cleanly restarts from head and visits all
+        //     3 remaining live members (never panicking or skipping).
+        let cursor_arc = match cursor_pid as usize {
+            p if p == m0_pid => Arc::clone(&m0),
+            p if p == m1_pid => Arc::clone(&m1),
+            p if p == m2_pid => Arc::clone(&m2),
+            p if p == m3_pid => Arc::clone(&m3),
+            p => panic!("unexpected cursor pid {p}"),
+        };
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            let remaining = group.leave_member_locked(cursor_pid as usize);
+            assert_eq!(remaining, 3);
+        }
+        remove_process_for_test(cursor_pid as usize, &cursor_arc);
+
+        let mut after_unlink = alloc::vec::Vec::new();
+        {
+            let table = PROCESS_TABLE.read();
+            group.for_each_member_in_table_from(&table, Some(cursor_pid), |pid, _, _, _| {
+                after_unlink.push(pid);
+                true
+            });
+        }
+        assert_eq!(after_unlink.len(), 3);
+        assert!(!after_unlink.contains(&(cursor_pid as usize)));
+        assert!(!after_unlink.contains(&other_pid));
+        for expected in [m0_pid, m1_pid, m2_pid, m3_pid]
+            .into_iter()
+            .filter(|&p| p != cursor_pid as usize)
+        {
+            assert!(
+                after_unlink.contains(&expected),
+                "missing live member {} after unlinked cursor restart",
+                expected
+            );
+        }
+
+        // (c) Marking the slot incomplete falls back to scanning `PROCESS_TABLE`
+        //     (visiting `other_pid` with `next_hint == None`) while still delivering
+        //     every live member of `group` when filtered by `ThreadGroup` identity.
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.mark_incomplete(group.job.0));
+        let mut fallback_visited_other = false;
+        let mut fallback_group_members = alloc::vec::Vec::new();
+        {
+            let table = PROCESS_TABLE.read();
+            group.for_each_member_in_table_from(&table, None, |pid, arc, _, next_hint| {
+                assert_eq!(
+                    next_hint, None,
+                    "fallback table scan must pass next_hint=None"
+                );
+                if pid == other_pid {
+                    fallback_visited_other = true;
+                }
+                if Arc::ptr_eq(&arc.lock().thread_group, &group) {
+                    fallback_group_members.push(pid);
+                }
+                true
+            });
+        }
+        assert!(
+            fallback_visited_other,
+            "mark_incomplete must fall back to scanning PROCESS_TABLE"
+        );
+        assert_eq!(fallback_group_members.len(), 3);
+        for expected in [m0_pid, m1_pid, m2_pid, m3_pid]
+            .into_iter()
+            .filter(|&p| p != cursor_pid as usize)
+        {
+            assert!(fallback_group_members.contains(&expected));
+        }
+
+        remove_process_for_test(other_pid, &other);
+        for (pid, arc) in [(m0_pid, &m0), (m1_pid, &m1), (m2_pid, &m2), (m3_pid, &m3)] {
+            remove_process_for_test(pid, arc);
+        }
     }
 }
 
