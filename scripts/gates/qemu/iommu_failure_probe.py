@@ -45,11 +45,13 @@ def evidence_passes(content, stderr, status, case):
         f"KSA-001-INIT PASS case={case} published=0 snapshot=0 dma_rejected=1 attach_rejected=1 sticky=1 retained=1",
     ]
     observed = [line for line in content.splitlines() if "KSA-001-" in line]
+    policy_line = f"PCI-DMA-POLICY PASS case={case} early=denied failure=denied"
+    policy_ok = policy_line in content.splitlines()
     constructor_error = case != "constructor" or re.search(
         r"^\[IOMMU\]   Failed to initialize unit at 0x[0-9a-f]+: RegisterMappingFailed$",
         content, re.MULTILINE,
     )
-    return bool(status == 33 and observed == expected and constructor_error
+    return bool(status == 33 and observed == expected and policy_ok and constructor_error
                 and not SERIAL_FATAL.search(content) and not SERIAL_FATAL.search(stderr))
 
 

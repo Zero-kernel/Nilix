@@ -10087,10 +10087,7 @@ pub(super) fn sys_setsockopt(
                 return Err(SyscallError::EPERM);
             }
             if optlen == 0 {
-                socket
-                    .set_bind_device(0, b"")
-                    .map_err(|_| SyscallError::ENOPROTOOPT)?;
-                return Ok(0);
+                return apply_so_bindtodevice_bytes(&socket, b"");
             }
             if optval.is_null() {
                 return Err(SyscallError::EFAULT);
@@ -10099,24 +10096,7 @@ pub(super) fn sys_setsockopt(
             validate_user_ptr(optval, copy_len)?;
             let mut raw = [0u8; 16];
             copy_from_user(&mut raw[..copy_len], optval)?;
-            let nul_pos = raw[..copy_len]
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(copy_len);
-            if nul_pos == 0 {
-                socket
-                    .set_bind_device(0, b"")
-                    .map_err(|_| SyscallError::ENOPROTOOPT)?;
-                return Ok(0);
-            }
-            let name = core::str::from_utf8(&raw[..nul_pos]).map_err(|_| SyscallError::ENODEV)?;
-            let ifindex = resolve_ifname_in_ns(socket.net_ns_id.0, name)?;
-            // Do not acknowledge an interface restriction until the data
-            // paths enforce it. Preserve name lookup and capability errors.
-            socket
-                .set_bind_device(ifindex, &raw[..nul_pos])
-                .map_err(|_| SyscallError::ENOPROTOOPT)?;
-            Ok(0)
+            apply_so_bindtodevice_bytes(&socket, &raw[..copy_len])
         }
         (IPPROTO_TCP, TCP_NODELAY) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
@@ -12223,6 +12203,33 @@ fn resolve_ifname_in_ns(ns_id: u64, name: &str) -> Result<u32, SyscallError> {
     Err(SyscallError::ENODEV)
 }
 
+/// Apply decoded `SO_BINDTODEVICE` option bytes (`#529`): empty or NUL-leading
+/// clears cleanly, unknown names fail with `ENODEV`, and valid interface names
+/// fail closed with `ENOPROTOOPT` until data paths enforce device binding.
+fn apply_so_bindtodevice_bytes(
+    socket: &net::SocketState,
+    opt_bytes: &[u8],
+) -> Result<usize, SyscallError> {
+    let nul_pos = opt_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(opt_bytes.len());
+    if nul_pos == 0 {
+        socket
+            .set_bind_device(0, b"")
+            .map_err(|_| SyscallError::ENOPROTOOPT)?;
+        return Ok(0);
+    }
+    let name = core::str::from_utf8(&opt_bytes[..nul_pos]).map_err(|_| SyscallError::ENODEV)?;
+    let ifindex = resolve_ifname_in_ns(socket.net_ns_id.0, name)?;
+    // Do not acknowledge an interface restriction until the data
+    // paths enforce it. Preserve name lookup and capability errors.
+    socket
+        .set_bind_device(ifindex, &opt_bytes[..nul_pos])
+        .map_err(|_| SyscallError::ENOPROTOOPT)?;
+    Ok(0)
+}
+
 /// Resolve an interface index inside `ns_id` to its primary IPv4 address (or
 /// `0.0.0.0` if up/existing without an assigned IPv4 address). Returns `ENODEV`
 /// if `ifindex` does not exist in `ns_id`.
@@ -12766,6 +12773,100 @@ mod tests {
             let duplicate = proc.lock().remove_fd(alias);
             drop(duplicate);
         }
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn so_bindtodevice_syscall_preserves_eperm_enodev_clear_and_rejects_with_enoprotoopt() {
+        use crate::process::{self, Process, ProcessNameSnapshot};
+        use SyscallError::{EFAULT, ENODEV, ENOPROTOOPT, EPERM};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let [pid] = process::reserve_test_pids();
+        let name = ProcessNameSnapshot::from_parts("so-binddev", "");
+        let proc = Process::try_new_pcb(pid, 0, name, 120).expect("test process");
+        struct RestorePid(ProcessId, Option<ProcessId>, ProcessArc);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                process::remove_process_for_test(self.0, &self.2);
+            }
+        }
+        process::insert_process_for_test(pid, proc.clone());
+        let _restore = RestorePid(pid, current_pid(), proc.clone());
+        process::set_current_pid(Some(pid));
+
+        let fd = sys_socket(AF_INET as i32, net::SocketType::SOCK_DGRAM as i32, 0).unwrap() as i32;
+        let socket = match resolve_socket_meta_fd(fd, Some(&proc), false).unwrap() {
+            ResolvedSocketMeta::Inet { socket, .. } => socket,
+            _ => unreachable!(),
+        };
+
+        // 1. Unprivileged process without CAP_NET_RAW fails with EPERM before optval inspection.
+        proc.lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| {
+                c.euid = 1000;
+                c.uid = 1000;
+                c.cap_effective = 0;
+                c.cap_permitted = 0;
+            });
+        assert_eq!(
+            sys_setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                core::ptr::null(),
+                0,
+                Some(&proc)
+            ),
+            Err(EPERM)
+        );
+
+        // 2. Grant CAP_NET_RAW: optlen == 0 succeeds, NULL with optlen > 0 -> EFAULT.
+        proc.lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| {
+                c.cap_effective = 1u64 << process::CAP_NET_RAW;
+                c.cap_permitted = c.cap_effective;
+            });
+        assert_eq!(
+            sys_setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                core::ptr::null(),
+                0,
+                Some(&proc)
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            sys_setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                core::ptr::null(),
+                4,
+                Some(&proc)
+            ),
+            Err(EFAULT)
+        );
+
+        // 3. Decoded option bytes: leading NUL clears cleanly, unknown device -> ENODEV,
+        //    existing "lo" -> fail-closed ENOPROTOOPT while keeping getsockopt len 0.
+        assert_eq!(apply_so_bindtodevice_bytes(&socket, b"\0"), Ok(0));
+        assert_eq!(
+            apply_so_bindtodevice_bytes(&socket, b"no_such_dev0\0"),
+            Err(ENODEV)
+        );
+        assert_eq!(
+            apply_so_bindtodevice_bytes(&socket, b"lo\0"),
+            Err(ENOPROTOOPT)
+        );
+        assert_eq!(socket.bind_ifindex(), 0);
+        assert_eq!(socket.bind_device(), ([0u8; 16], 0));
     }
 
     #[test]

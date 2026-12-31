@@ -21,6 +21,7 @@ KSA-001-MMIO-PROBES PASS allocation_boundaries=4 retained_capacity=1 invalid_own
 KSA-001-REGISTER-OWNER PASS prefix_removed=1 foreign_suffix_preserved=1 slots_restored=1 scratch_reclaimed=1
 KSA-001-INIT BEGIN case=constructor
 [IOMMU]   Failed to initialize unit at 0xfed90000: RegisterMappingFailed
+PCI-DMA-POLICY PASS case=constructor early=denied failure=denied
 KSA-001-INIT PASS case=constructor published=0 snapshot=0 dma_rejected=1 attach_rejected=1 sticky=1 retained=1
 """
 
@@ -45,6 +46,7 @@ class EvidenceTests(unittest.TestCase):
         for text in (SERIAL + "KSA-001-INIT BEGIN case=constructor\n",
                      SERIAL.replace("snapshot=0 ", ""),
                      SERIAL.replace("KSA-001-REGISTER-OWNER PASS", "owner"),
+                     SERIAL.replace("PCI-DMA-POLICY PASS case=constructor early=denied failure=denied\n", ""),
                      SERIAL.replace("case=constructor", "case=ir")):
             self.assertFalse(evidence_passes(text, "", 33, "constructor"))
 

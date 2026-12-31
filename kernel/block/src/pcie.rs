@@ -1095,6 +1095,24 @@ pub fn enable_device_msi(
     Err(PcieError::NoMsiCapability)
 }
 
+/// Compute and validate the MMIO window for a separate MSI-X BAR table (`#538`).
+fn msix_separate_bar_window(
+    bar: PciBarInfo,
+    table_offset: u64,
+    table_bytes: usize,
+) -> Option<mm::memory::DeviceMmioWindow> {
+    let table_len = table_bytes as u64;
+    let map_limit = table_len.checked_add(0x1FFF).map(|v| v & !0xFFFu64)?;
+    mm::memory::checked_device_mmio_window(
+        bar.phys_base,
+        bar.size,
+        table_offset,
+        table_len,
+        table_len,
+        map_limit,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn configure_msix(
     bdf: PciBdf,
@@ -1138,21 +1156,10 @@ fn configure_msix(
         };
         (None, virt)
     } else if let Some(pre) = preprobed_msix_bar.filter(|p| p.bir == bir) {
-        let table_len = table_bytes as u64;
-        let Some(map_limit) = table_len.checked_add(0x1FFF).map(|v| v & !0xFFFu64) else {
-            return Err(ir_handle);
-        };
         // Validate the separate MSI-X BAR against alignment, BAR bounds,
         // architectural physical width, and usable-RAM disjointness before
         // mapping or writing table entries.
-        let Some(window) = mm::memory::checked_device_mmio_window(
-            pre.bar.phys_base,
-            pre.bar.size,
-            table_offset,
-            table_len,
-            table_len,
-            map_limit,
-        ) else {
+        let Some(window) = msix_separate_bar_window(pre.bar, table_offset, table_bytes) else {
             return Err(ir_handle);
         };
         let Ok(mapping) = crate::map_single_mmio_window(window.page.as_u64(), window.map_len)
@@ -1420,5 +1427,43 @@ mod tests {
             Some((0xFEE0_3000, 0, 0x47))
         );
         assert_eq!(encode_direct_msi_message(256, 0x40), None);
+    }
+
+    #[test]
+    fn msix_separate_bar_window_validates_bounds_overflow_and_ram_disjointness() {
+        mm::memory::with_usable_ram_spans_for_test(&[(0x0010_0000, 0x8000_0000)], || {
+            let mmio_bar = PciBarInfo {
+                phys_base: 0xFE00_0000,
+                size: 0x4000,
+                is_64bit: true,
+            };
+            // Valid 256-byte MSI-X table inside separate MMIO BAR.
+            let win = msix_separate_bar_window(mmio_bar, 0x2000, 16 * 16)
+                .expect("valid separate MSI-X BAR window");
+            assert_eq!(win.page.as_u64(), 0xFE00_2000);
+            assert_eq!(win.in_page, 0);
+            assert_eq!(win.map_len, 4096);
+
+            // Table extending past BAR size must be rejected.
+            assert!(msix_separate_bar_window(mmio_bar, 0x3F80, 256).is_none());
+            // Sub-page BAR window too small for table must be rejected.
+            let tiny_bar = PciBarInfo {
+                phys_base: 0xFE00_0000,
+                size: 128,
+                is_64bit: false,
+            };
+            assert!(msix_separate_bar_window(tiny_bar, 0, 256).is_none());
+            // Overflowing table_bytes must be rejected.
+            assert!(msix_separate_bar_window(mmio_bar, 0, usize::MAX).is_none());
+            // Zero-sized table must be rejected.
+            assert!(msix_separate_bar_window(mmio_bar, 0, 0).is_none());
+            // BAR overlapping usable RAM must be rejected fail-closed.
+            let ram_bar = PciBarInfo {
+                phys_base: 0x1000_0000,
+                size: 0x4000,
+                is_64bit: true,
+            };
+            assert!(msix_separate_bar_window(ram_bar, 0, 256).is_none());
+        });
     }
 }
