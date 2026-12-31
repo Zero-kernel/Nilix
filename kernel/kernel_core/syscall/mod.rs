@@ -7841,6 +7841,26 @@ fn finish_syscall(
     } else {
         None
     };
+    if dispatched && crate::process::active_ptrace_count() > 0 {
+        // Backfill `ptrace_orig_rax` if a tracer attached via `PTRACE_SEIZE`
+        // after syscall entry so `PTRACE_INTERRUPT` can transparently restart
+        // an in-progress interruptible syscall (#469).
+        if let Some(ref arc) = entry_proc {
+            let mut proc = arc.lock();
+            if proc.tracer_pid.is_some() && !proc.ptrace_syscall_orig_valid {
+                proc.ptrace_orig_rax = syscall_num;
+                proc.ptrace_syscall_orig_valid = true;
+            }
+        } else if let Some(pid) = current_pid() {
+            if let Some(arc) = get_process(pid) {
+                let mut proc = arc.lock();
+                if proc.tracer_pid.is_some() && !proc.ptrace_syscall_orig_valid {
+                    proc.ptrace_orig_rax = syscall_num;
+                    proc.ptrace_syscall_orig_valid = true;
+                }
+            }
+        }
+    }
     finish_syscall_tail(
         result,
         voluntary_yield,
