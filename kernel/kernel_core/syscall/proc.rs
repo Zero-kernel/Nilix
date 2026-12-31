@@ -4448,6 +4448,28 @@ pub(super) fn prepare_child_wait_checked(
     children: &[ProcessId],
     namespace: &crate::pid_namespace::PidNamespaceArc,
     expected_child_events: Option<u64>,
+    lookup: impl FnMut(ProcessId) -> Option<crate::process::ProcessArc>,
+) -> Result<bool, SyscallError> {
+    prepare_child_wait_checked_inner(
+        parent,
+        pid,
+        target,
+        children,
+        namespace,
+        expected_child_events,
+        true,
+        lookup,
+    )
+}
+
+fn prepare_child_wait_checked_inner(
+    parent: &crate::process::ProcessArc,
+    pid: ProcessId,
+    target: WaitTarget,
+    children: &[ProcessId],
+    namespace: &crate::pid_namespace::PidNamespaceArc,
+    expected_child_events: Option<u64>,
+    allow_nonfatal_signal_eintr: bool,
     mut lookup: impl FnMut(ProcessId) -> Option<crate::process::ProcessArc>,
 ) -> Result<bool, SyscallError> {
     let parent_gen = if crate::process::active_ptrace_count() > 0 {
@@ -4492,7 +4514,13 @@ pub(super) fn prepare_child_wait_checked(
     if crate::signal::should_abort_pending_block(&proc) {
         proc.enter_ready_at(crate::get_ticks());
         proc.waiting_child = None;
-        return Err(SyscallError::EINTR);
+        if allow_nonfatal_signal_eintr || crate::process::wait_abort_locked(&proc) {
+            return Err(SyscallError::EINTR);
+        }
+        // WNOHANG must never fail with EINTR for a non-fatal pending signal or
+        // ptrace stop, nor enter Blocked while one is pending; return Ok(false)
+        // so the scan still runs and any in-flight zombie settles via yield.
+        return Ok(false);
     }
     // If an already-reapable zombie was adopted (or a child exited) after
     // `children` was snapshotted, decline to publish Blocked on the stale
@@ -5057,6 +5085,338 @@ mod selective_wait_tests {
         assert!(proc.wake_for_child_exit(200, 1));
         assert_eq!(proc.waiting_child, None);
     }
+
+    #[test]
+    fn wnohang_single_thread_settles_inflight_exiting_zombie_and_ignores_nonfatal_signals() {
+        let _serial = GROUP_FIXTURE_SERIAL.lock();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let base = {
+            let table = crate::process::PROCESS_TABLE.lock();
+            (2048..4096)
+                .step_by(2)
+                .find(|base| {
+                    (*base..*base + 2).all(|pid| table.get(pid).is_none_or(Option::is_none))
+                })
+                .expect("unused single-thread WNOHANG fixture slots")
+        };
+        let parent_pid = base;
+        let child_pid = base + 1;
+
+        let root_ns = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
+        let parent = Process::try_new_pcb(
+            parent_pid,
+            0,
+            ProcessNameSnapshot::from_parts("wnohang-parent", ""),
+            120,
+        )
+        .unwrap();
+        let child = Process::try_new_pcb(
+            child_pid,
+            parent_pid,
+            ProcessNameSnapshot::from_parts("wnohang-child", ""),
+            120,
+        )
+        .unwrap();
+        {
+            let mut p = parent.lock();
+            p.pid_ns_chain.try_reserve(1).unwrap();
+            p.pid_ns_chain
+                .push_reserved(PidNamespaceMembership {
+                    ns: root_ns.clone(),
+                    pid: parent_pid,
+                })
+                .unwrap();
+            p.children.try_reserve_exact(1).unwrap();
+            p.children.push_reserved(child_pid).unwrap();
+        }
+        {
+            let mut c = child.lock();
+            c.pid_ns_chain.try_reserve(1).unwrap();
+            c.pid_ns_chain
+                .push_reserved(PidNamespaceMembership {
+                    ns: root_ns,
+                    pid: child_pid,
+                })
+                .unwrap();
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            if table.len() < base + 2 {
+                let missing = base + 2 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < base + 2 {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            table[parent_pid] = Some(parent.clone());
+            table[child_pid] = Some(child.clone());
+        }
+
+        struct CleanupGuard {
+            prev_pid: Option<ProcessId>,
+            parent_pid: ProcessId,
+            child_pid: ProcessId,
+            parent: ProcessArc,
+            child: ProcessArc,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev_pid);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if table[self.parent_pid]
+                    .as_ref()
+                    .is_some_and(|e| Arc::ptr_eq(e, &self.parent))
+                {
+                    table[self.parent_pid] = None;
+                }
+                if table[self.child_pid]
+                    .as_ref()
+                    .is_some_and(|e| Arc::ptr_eq(e, &self.child))
+                {
+                    table[self.child_pid] = None;
+                }
+            }
+        }
+        let prev_pid = crate::process::current_pid();
+        crate::process::set_current_pid(Some(parent_pid));
+        let _cleanup = CleanupGuard {
+            prev_pid,
+            parent_pid,
+            child_pid,
+            parent: parent.clone(),
+            child: child.clone(),
+        };
+
+        // Case 1 (exact GNU `timeout` SIGCHLD + waitpid(WNOHANG) race):
+        // Child completed `terminate_process()` (`teardown_done=true`, `live()=0`)
+        // but is still switching off CPU (`on_cpu=true`). WNOHANG must settle the
+        // microsecond switch-out handoff and report the child instead of returning 0.
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Zombie;
+            c.exit_code = Some(0);
+            c.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+            c.on_cpu.store(true, core::sync::atomic::Ordering::Release);
+            assert!(c.thread_group.leave_live());
+        }
+        std::thread::scope(|threads| {
+            let parent_ref = &parent;
+            let child_ref = &child;
+            let finisher = threads.spawn(move || {
+                let deadline = Instant::now() + HANDOFF_TIMEOUT;
+                while {
+                    let p = parent_ref.lock();
+                    !(p.state == ProcessState::Blocked && p.waiting_child == Some(child_pid))
+                } {
+                    assert!(
+                        Instant::now() < deadline,
+                        "WNOHANG must wait for in-flight on_cpu zombie instead of returning 0"
+                    );
+                    std::thread::yield_now();
+                }
+                // Mirror `finish_pending_prev()` -> `wake_reaper_after_switch()`.
+                {
+                    let c = child_ref.lock();
+                    c.switch_reap_pending
+                        .store(true, core::sync::atomic::Ordering::Release);
+                    c.on_cpu.store(false, core::sync::atomic::Ordering::Release);
+                }
+                let mut p = parent_ref.lock();
+                let c = child_ref.lock();
+                c.switch_reap_pending
+                    .store(false, core::sync::atomic::Ordering::Release);
+                assert!(p.wake_for_child_exit(child_pid, 1));
+            });
+            let outcome = wait_reap_core_with_parent(
+                WaitTarget::Pid(child_pid),
+                true,
+                true,
+                |_| Ok(()),
+                Some(parent.clone()),
+            )
+            .expect("WNOHANG must not fail")
+            .expect("WNOHANG must report exited child once on_cpu clears");
+            finisher.join().unwrap();
+            assert_eq!(outcome.global_pid, child_pid);
+            assert_eq!(outcome.event, WaitEventKind::Exited(0));
+            assert_eq!(parent.lock().state, ProcessState::Ready);
+            assert_eq!(parent.lock().waiting_child, None);
+        });
+
+        // Case 2: `switch_reap_pending=true` with an unmasked non-fatal signal
+        // (`SIGUSR1` handler) pending on parent. WNOHANG must neither fail with
+        // `EINTR` nor return `Ok(None)`.
+        {
+            let mut p = parent.lock();
+            let idx = (crate::signal::Signal::SIGUSR1.as_u8() - 1) as usize;
+            p.sigactions.lock()[idx].handler = 0x40_1000;
+            p.pending_signals.set(crate::signal::Signal::SIGUSR1);
+            p.bump_task_slow_event_seq();
+            assert!(crate::signal::has_deliverable_signal_locked(&p));
+        }
+        child
+            .lock()
+            .switch_reap_pending
+            .store(true, core::sync::atomic::Ordering::Release);
+        std::thread::scope(|threads| {
+            let child_ref = &child;
+            let finisher = threads.spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                child_ref
+                    .lock()
+                    .switch_reap_pending
+                    .store(false, core::sync::atomic::Ordering::Release);
+            });
+            let outcome = wait_reap_core_with_parent(
+                WaitTarget::Any,
+                true,
+                true,
+                |_| Ok(()),
+                Some(parent.clone()),
+            )
+            .expect("WNOHANG must not return EINTR for non-fatal pending signal")
+            .expect("WNOHANG must settle switch_reap_pending and report child");
+            finisher.join().unwrap();
+            assert_eq!(outcome.global_pid, child_pid);
+            assert_eq!(outcome.event, WaitEventKind::Exited(0));
+        });
+        {
+            let mut p = parent.lock();
+            p.pending_signals.clear(crate::signal::Signal::SIGUSR1);
+            p.bump_task_slow_event_seq();
+        }
+
+        // Case 3 (exact `poll(pidfd)` + `waitid(P_PIDFD, ..., WNOHANG)` race):
+        // `live() == 0` already published, `teardown_done` still false while
+        // `terminate_process()` finishes.
+        {
+            let c = child.lock();
+            c.teardown_done
+                .store(false, core::sync::atomic::Ordering::Release);
+            c.on_cpu.store(true, core::sync::atomic::Ordering::Release);
+        }
+        std::thread::scope(|threads| {
+            let parent_ref = &parent;
+            let child_ref = &child;
+            let finisher = threads.spawn(move || {
+                let deadline = Instant::now() + HANDOFF_TIMEOUT;
+                while parent_ref.lock().state != ProcessState::Blocked {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                {
+                    let c = child_ref.lock();
+                    c.teardown_done
+                        .store(true, core::sync::atomic::Ordering::Release);
+                    c.on_cpu.store(false, core::sync::atomic::Ordering::Release);
+                }
+                assert!(parent_ref.lock().wake_for_child_exit(child_pid, 2));
+            });
+            let outcome = wait_reap_core_with_parent(
+                WaitTarget::Pid(child_pid),
+                true,
+                true,
+                |_| Ok(()),
+                Some(parent.clone()),
+            )
+            .expect("WNOHANG must settle teardown_done when live()==0")
+            .expect("WNOHANG must report exited child");
+            finisher.join().unwrap();
+            assert_eq!(outcome.global_pid, child_pid);
+        });
+
+        // Case 4: Reserved for a non-child tracer (`ptrace_exit_pending_reap=true`)
+        // or a Zombie leader whose sibling thread is still alive
+        // (`members()==2, live()==1`) must return `Ok(None)` immediately under
+        // WNOHANG without blocking.
+        {
+            let mut c = child.lock();
+            c.ptrace_exit_pending_reap = true;
+            assert!(!is_exiting_zombie_in_flight(&c, child_pid));
+        }
+        assert!(wait_reap_core_with_parent(
+            WaitTarget::Pid(child_pid),
+            true,
+            true,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+        {
+            let mut c = child.lock();
+            c.ptrace_exit_pending_reap = false;
+            c.thread_group.join_locked();
+            assert_eq!(c.thread_group.members(), 2);
+            assert_eq!(c.thread_group.live(), 1);
+            assert!(!is_exiting_zombie_in_flight(&c, child_pid));
+        }
+        assert!(wait_reap_core_with_parent(
+            WaitTarget::Pid(child_pid),
+            true,
+            true,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn wnohang_group_wait_settles_inflight_exiting_zombie_and_returns_none_for_live_sibling() {
+        let fx = GroupFixture::new();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        {
+            let mut t = fx.target.lock();
+            t.state = ProcessState::Zombie;
+            t.exit_code = Some(22);
+            t.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+            t.on_cpu.store(true, core::sync::atomic::Ordering::Release);
+            t.switch_reap_pending
+                .store(true, core::sync::atomic::Ordering::Release);
+            assert!(t.thread_group.leave_live());
+        }
+        std::thread::scope(|threads| {
+            let target_ref = &fx.target;
+            let finisher = threads.spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                let t = target_ref.lock();
+                t.on_cpu.store(false, core::sync::atomic::Ordering::Release);
+                t.switch_reap_pending
+                    .store(false, core::sync::atomic::Ordering::Release);
+            });
+            let res = wait_reap_group(
+                WaitTarget::Pid(4),
+                true,
+                true,
+                |_| Ok(()),
+                fx.base + 1,
+                &fx.caller,
+                &fx.group,
+            );
+            finisher.join().unwrap();
+            fx.assert_target(res);
+        });
+
+        // With a live sibling thread still running in the target's group,
+        // multi-threaded WNOHANG must return `Ok(None)` immediately.
+        fx.target.lock().thread_group.join_locked();
+        assert!(wait_reap_group(
+            WaitTarget::Pid(4),
+            true,
+            true,
+            |_| Ok(()),
+            fx.base + 1,
+            &fx.caller,
+            &fx.group,
+        )
+        .unwrap()
+        .is_none());
+    }
 }
 
 /// Shared blocking reap loop behind `wait4(2)` and `waitid(2)`.
@@ -5137,6 +5497,32 @@ fn has_matching_ptrace_exit_report(
     })
 }
 
+/// Returns `true` when a matched Zombie group leader has no live threads left
+/// in its thread group (`live() == 0`, or sole remaining member with
+/// `teardown_done == true`) and is only waiting on bounded in-kernel exit
+/// teardown, dead non-leader autoreap, or `finish_pending_prev()` switch-out
+/// (`!on_cpu && !switch_reap_pending`) before becoming reapable.
+///
+/// Mirrors Linux `wait_task_zombie()` (`smp_cond_load_acquire(&p->on_cpu, !VAL)`):
+/// once `SIGCHLD` or `pidfd` `POLLIN` can be observed for an exiting child,
+/// `wait4`/`waitid(..., WNOHANG)` must settle this microsecond switch-out window
+/// and reap the child rather than returning `0` and stranding callers like GNU
+/// `timeout` (`waitpid(WNOHANG)` + `sigsuspend`). A Zombie leader whose sibling
+/// threads are still alive (`live() > 0 && members() > 1`) returns `false` so
+/// `WNOHANG` never blocks on running user-space threads.
+#[inline]
+fn is_exiting_zombie_in_flight(child: &crate::process::Process, child_pid: ProcessId) -> bool {
+    child.state == ProcessState::Zombie
+        && child.tgid == child_pid
+        && !child.autoreap
+        && !child.ptrace_exit_pending_reap
+        && (child.thread_group.live() == 0
+            || (child
+                .teardown_done
+                .load(core::sync::atomic::Ordering::Acquire)
+                && child.thread_group.members() == 1))
+}
+
 pub(super) fn wait_reap_core_opts<W>(
     target: WaitTarget,
     opts: WaitOptions,
@@ -5169,7 +5555,9 @@ where
         let proc = parent.lock();
         if proc.thread_group.members() > 1 && !opts.no_thread {
             FastWaitCheck::MultiThread(Arc::clone(&proc.thread_group))
-        } else if crate::signal::should_abort_pending_block(&proc) {
+        } else if (!nohang && crate::signal::should_abort_pending_block(&proc))
+            || (nohang && crate::process::wait_abort_locked(&proc))
+        {
             FastWaitCheck::AbortEintr
         } else if opts.exited {
             if let WaitTarget::Pid(want) = target {
@@ -5292,7 +5680,7 @@ where
         // sub-slice 1b: same EINTR cleanup for a deliverable handler signal — restore
         // Ready AND clear the waiting_child marker (the load-bearing cleanup; dropping it
         // strands a confused parent). SEPARATE from the kill gate (kill-first).
-        if crate::process::active_ptrace_count() > 0 {
+        if !nohang && crate::process::active_ptrace_count() > 0 {
             let needs_ptrace_in_wait = {
                 let proc = parent.lock();
                 proc.tracer_pid.is_some()
@@ -5314,7 +5702,7 @@ where
                 }
             }
         }
-        if crate::signal::has_deliverable_signal(pid) {
+        if !nohang && crate::signal::has_deliverable_signal(pid) {
             let mut proc = parent.lock();
             proc.enter_ready_at(crate::get_ticks());
             proc.waiting_child = None;
@@ -5689,18 +6077,21 @@ where
             child_list
         };
 
-        let prepared = match prepare_child_wait_checked(
+        let prepared = match prepare_child_wait_checked_inner(
             &parent,
             pid,
             target,
             child_list.as_slice(),
             &parent_namespace,
             Some(events_before_snapshot),
+            !nohang,
             get_process,
         ) {
             Ok(v) => v,
             Err(SyscallError::EINTR)
-                if crate::process::active_ptrace_count() > 0 && !wait_should_abort(pid) =>
+                if !nohang
+                    && crate::process::active_ptrace_count() > 0
+                    && !wait_should_abort(pid) =>
             {
                 match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
                     super::ptrace::WaitPtraceAction::ContinueWait => continue,
@@ -5721,6 +6112,11 @@ where
         // A selected zombie whose teardown/switch-out is still in flight: the
         // wake was genuine, only early (wake_reaper_after_switch follows).
         let mut selected_zombie_pending = false;
+        // Subset of `selected_zombie_pending` strictly bounded to an exiting
+        // thread group (`live() == 0` / sole torn-down member) or transient
+        // non-child ptrace exit handoff, which `WNOHANG` must settle rather
+        // than returning `0` after `SIGCHLD` / `pidfd` `POLLIN`.
+        let mut nohang_zombie_in_flight = false;
         // `(child_pid, event, view_pid, is_ptrace_only, child_gen, uid)` —
         // `is_ptrace_only` is true for ptrace stops AND non-child ptrace exit reports (never reap).
         let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
@@ -5846,6 +6242,9 @@ where
                         && !child.ptrace_exit_pending_reap
                     {
                         selected_zombie_pending = true;
+                        if is_exiting_zombie_in_flight(&child, *child_pid) {
+                            nohang_zombie_in_flight = true;
+                        }
                     }
                     // Always report ptrace stops to the tracer even without WUNTRACED.
                     if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
@@ -6139,10 +6538,14 @@ where
             return Err(SyscallError::ECHILD);
         }
 
-        // WNOHANG — nothing reapable right now, so
-        // undo the published Blocked state and report "nothing yet" instead of
-        // blocking. wait4 maps this to 0; waitid to a zeroed siginfo.
-        if nohang {
+        // WNOHANG — nothing reapable right now, so undo the published Blocked
+        // state and report "nothing yet" instead of blocking, EXCEPT when a
+        // matched exiting zombie is still finishing its bounded in-kernel
+        // teardown / switch-out (`!on_cpu && !switch_reap_pending`). Returning
+        // 0 after `SIGCHLD` or `pidfd` `POLLIN` was already delivered violates
+        // POSIX and strands `waitpid(..., WNOHANG)` + `sigsuspend` loops such
+        // as GNU `timeout`.
+        if nohang && !nohang_zombie_in_flight {
             let mut proc = parent.lock();
             proc.enter_ready_at(crate::get_ticks());
             proc.waiting_child = None;
@@ -6151,7 +6554,12 @@ where
 
         if !prepared {
             // A child may have been adopted between identity resolution and
-            // this scan. Resolve it again before sleeping; no broad filter.
+            // this scan, or `WNOHANG` stayed Ready because a non-fatal signal
+            // is pending while settling an in-flight exiting zombie.
+            if nohang && nohang_zombie_in_flight {
+                crate::force_reschedule();
+                core::hint::spin_loop();
+            }
             continue;
         }
         // A real resume with no reportable target is an over-wake. Preserve
@@ -6171,6 +6579,8 @@ where
             // run here; halt until an interrupt instead of polling. A child's
             // exit after the snapshot moves it or kicks this CPU.
             crate::wait_kick::halt_blocked_wait(snapshot);
+            #[cfg(not(target_os = "none"))]
+            core::hint::spin_loop();
             if crate::process::blocked_wait_work_pending()
                 || (cpu_local::deferred_work_bits_raw()
                     & (crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES
@@ -6278,7 +6688,7 @@ where
         if wait_should_abort(pid) {
             return Err(SyscallError::EINTR);
         }
-        if crate::process::active_ptrace_count() > 0 {
+        if !nohang && crate::process::active_ptrace_count() > 0 {
             match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
                 super::ptrace::WaitPtraceAction::None => {}
                 super::ptrace::WaitPtraceAction::ContinueWait => continue,
@@ -6287,7 +6697,7 @@ where
                 }
             }
         }
-        if crate::signal::has_deliverable_signal(pid) {
+        if !nohang && crate::signal::has_deliverable_signal(pid) {
             return Err(SyscallError::EINTR);
         }
         // After the signal checks, so the scan reports a child this pass ends.
@@ -6303,6 +6713,9 @@ where
         let mut grew = false;
         // A candidate that becomes reapable without a report: poll for it.
         let mut transient = false;
+        // Unclaimed in-flight exiting zombie (or non-child ptrace exit handoff)
+        // that `WNOHANG` must settle rather than returning `0`.
+        let mut nohang_zombie_in_flight = false;
         // (child, event, view pid, ptrace_owner, child_gen, cached_uid)
         let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
         let mut claimed_job_seq: Option<u64> = None;
@@ -6452,6 +6865,7 @@ where
                     let reportable = child.tgid == child_pid
                         && child.thread_group.members() == 1
                         && !child.ptrace_exit_pending_reap;
+                    let in_flight = is_exiting_zombie_in_flight(&child, child_pid);
                     let reapable = reportable
                         && child
                             .teardown_done
@@ -6461,7 +6875,8 @@ where
                             .switch_reap_pending
                             .load(core::sync::atomic::Ordering::Acquire);
                     if !reapable {
-                        transient |= reportable;
+                        transient |= reportable || in_flight;
+                        nohang_zombie_in_flight |= in_flight;
                         if child.thread_group.live() == 0 {
                             continue;
                         }
@@ -6787,10 +7202,10 @@ where
         if !selected_exists {
             return Err(SyscallError::ECHILD);
         }
-        if nohang {
+        if nohang && !nohang_zombie_in_flight {
             return Ok(None);
         }
-        if transient {
+        if transient || nohang_zombie_in_flight {
             yield_and_halt();
             continue;
         }
