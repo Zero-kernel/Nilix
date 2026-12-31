@@ -3920,7 +3920,7 @@ fn fork_prepare_child_state(
                         non_lazy_growsdown = non_lazy_growsdown.saturating_add(1);
                     }
                     growsdown_extra_pt = growsdown_extra_pt.saturating_add(
-                        crate::syscall::memory::growsdown_extra_pt_slots(
+                        crate::syscall::growsdown_extra_pt_slots(
                             base,
                             entry.len(),
                             rlim_stack,

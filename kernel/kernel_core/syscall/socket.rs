@@ -14485,7 +14485,7 @@ mod tests {
             .send_to_udp_with_bind_ip(
                 &udp_sock.0,
                 &ctx,
-                cap::CapId::from_raw(1),
+                cap::CapId::from_parts(1, 0),
                 net::Ipv4Addr::LOCALHOST,
                 net::Ipv4Addr::LOCALHOST,
                 net::Ipv4Addr::LOCALHOST,
@@ -14499,7 +14499,7 @@ mod tests {
             .send_to_udp_with_bind_ip(
                 &udp_sock.0,
                 &ctx,
-                cap::CapId::from_raw(1),
+                cap::CapId::from_parts(1, 0),
                 net::Ipv4Addr::LOCALHOST,
                 net::Ipv4Addr::LOCALHOST,
                 net::Ipv4Addr::LOCALHOST,

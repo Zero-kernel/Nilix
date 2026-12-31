@@ -6204,7 +6204,12 @@ impl MmState {
         // restore it without allocating if insertion fails.
         let mut final_start = new_start;
         let mut orig_pred: Option<(usize, usize, u8, bool)> = None;
-        if let Some((&ps, &(pe, pm))) = self.madv_flags.range(..new_start).next_back() {
+        let pred = self
+            .madv_flags
+            .range(..new_start)
+            .next_back()
+            .map(|(&ps, &(pe, pm))| (ps, pe, pm));
+        if let Some((ps, pe, pm)) = pred {
             if pe > new_start {
                 let _ = self.madv_flags.remove_retaining_capacity(&ps);
                 if pm == inherited {
