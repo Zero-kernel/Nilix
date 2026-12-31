@@ -4227,6 +4227,27 @@ fn vsock_recv_inner_with_commit(
     initial_attempt: Option<(u64, u64)>,
     commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
 ) -> Result<usize, SyscallError> {
+    vsock_recv_inner_with_partial_commit(
+        endpoint,
+        max_len,
+        nonblock,
+        peek,
+        initial_attempt,
+        &mut |chunk| {
+            commit(chunk)?;
+            Ok(chunk.len())
+        },
+    )
+}
+
+fn vsock_recv_inner_with_partial_commit(
+    endpoint: &Arc<VsockEndpoint>,
+    max_len: usize,
+    nonblock: bool,
+    peek: bool,
+    initial_attempt: Option<(u64, u64)>,
+    commit: &mut dyn FnMut(&[u8]) -> Result<usize, SyscallError>,
+) -> Result<usize, SyscallError> {
     if max_len == 0 {
         return Ok(0);
     }
@@ -4342,10 +4363,11 @@ fn vsock_recv_inner_with_commit(
                 continue;
             }
             // Transactional copyout: if usercopy faults (`EFAULT`), bytes stay intact
-            // in `rx_queue` and no credit update is emitted.
-            commit(&buf[..n])?;
-            if peek {
-                return Ok(n);
+            // in `rx_queue` and no credit update is emitted. Partial consumption
+            // advances `rx_queue` by the exact accepted byte count only.
+            let accepted = commit(&buf[..n])?.min(n);
+            if peek || accepted == 0 {
+                return Ok(accepted);
             }
             let credit_info = {
                 let mut st = endpoint.state.lock();
@@ -4355,13 +4377,13 @@ fn vsock_recv_inner_with_commit(
                     // The connection was replaced after we copied these bytes;
                     // return the bytes read from the prior connection without
                     // consuming from the replacement stream.
-                    return Ok(n);
+                    return Ok(accepted);
                 }
                 let (consumed, rx_empty, credit_hdr, conn_tuple) = {
                     let Some(conn) = st.conn.as_mut() else {
-                        return Ok(n);
+                        return Ok(accepted);
                     };
-                    let consumed = conn.consume_rx(n);
+                    let consumed = conn.consume_rx(accepted);
                     let rx_empty = conn.rx_available() == 0;
                     let credit_hdr = VirtioVsockHdr {
                         src_cid: conn.local_cid,
@@ -4437,10 +4459,10 @@ fn vsock_recv_inner_with_commit(
                     peer.notify_waiters();
                 }
             }
-            // Return the exact byte count already copied to userspace (`n`),
-            // even if a concurrent `shutdown(SHUT_RD)` cleared `rx_queue`
-            // between `commit` and `consume_rx`.
-            return Ok(n);
+            // Return the exact byte count accepted by `commit`, even if a
+            // concurrent `shutdown(SHUT_RD)` cleared `rx_queue` between
+            // `commit` and `consume_rx`.
+            return Ok(accepted);
         }
         // Drop `recv_guard` BEFORE sleeping so other readers/pollers never contend
         // on `recv_in_flight` while this reader blocks waiting for incoming data.
@@ -4587,6 +4609,21 @@ pub(super) fn sys_vsock_recv_with_commit<F>(
 where
     F: FnMut(&[u8]) -> Result<(), SyscallError>,
 {
+    sys_vsock_recv_with_partial_commit(resolved, max_len, flags, &mut |chunk| {
+        commit(chunk)?;
+        Ok(chunk.len())
+    })
+}
+
+pub(super) fn sys_vsock_recv_with_partial_commit<F>(
+    resolved: &ResolvedVsockFd,
+    max_len: usize,
+    flags: u32,
+    commit: &mut F,
+) -> SyscallResult
+where
+    F: FnMut(&[u8]) -> Result<usize, SyscallError>,
+{
     if (flags & !(VSOCK_MSG_PEEK | VSOCK_MSG_DONTWAIT)) != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -4605,13 +4642,13 @@ where
                 return Err(SyscallError::ENOTCONN);
             }
         }
-        commit(&[])?;
+        let _ = commit(&[])?;
         return Ok(0);
     }
     let clamped = max_len.min(64 * 1024);
     let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
     let peek = (flags & VSOCK_MSG_PEEK) != 0;
-    vsock_recv_inner_with_commit(
+    vsock_recv_inner_with_partial_commit(
         &resolved.endpoint,
         clamped,
         eff_nonblock,

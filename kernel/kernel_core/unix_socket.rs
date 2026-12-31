@@ -2939,6 +2939,24 @@ pub fn send_unix_message(
     sender_cred: UnixPeerCred,
     timeout_ns: Option<u64>,
 ) -> Result<usize, SyscallError> {
+    send_unix_message_with_deadline(
+        sender,
+        explicit_target,
+        data,
+        rights,
+        sender_cred,
+        UnixWaitDeadline::from_timeout_ns(timeout_ns),
+    )
+}
+
+pub fn send_unix_message_with_deadline(
+    sender: &Arc<UnixSocketState>,
+    explicit_target: Option<Arc<UnixSocketState>>,
+    data: AdmittedVec<u8>,
+    rights: AdmittedVec<InFlightFd>,
+    sender_cred: UnixPeerCred,
+    deadline: UnixWaitDeadline,
+) -> Result<usize, SyscallError> {
     if data.len() > UNIX_MAX_MSG_BYTES {
         return Err(SyscallError::EMSGSIZE);
     }
@@ -3009,7 +3027,6 @@ pub fn send_unix_message(
         return Ok(original_payload_len);
     }
 
-    let deadline = UnixWaitDeadline::from_timeout_ns(timeout_ns);
     let mut pending_msg = Some(UnixMessage {
         data,
         offset: 0,
@@ -3193,9 +3210,7 @@ pub fn send_unix_message(
                 return Ok(sent_len);
             }
             TryPushOutcome::RingBusy => {
-                if deadline.is_timed_out() {
-                    return Err(SyscallError::EAGAIN);
-                }
+                let _ = deadline.remaining_ns()?;
                 if let Some(pid) = crate::process::current_pid() {
                     if crate::syscall::should_interrupt_blocking_wait(pid) {
                         return Err(SyscallError::EINTR);
@@ -4557,6 +4572,20 @@ pub fn begin_unix_recv(
     is_peek: bool,
     timeout_ns: Option<u64>,
 ) -> Result<StagedUnixRecv, SyscallError> {
+    begin_unix_recv_with_deadline(
+        sock,
+        max_len,
+        is_peek,
+        UnixWaitDeadline::from_timeout_ns(timeout_ns),
+    )
+}
+
+pub fn begin_unix_recv_with_deadline(
+    sock: &Arc<UnixSocketState>,
+    max_len: usize,
+    is_peek: bool,
+    deadline: UnixWaitDeadline,
+) -> Result<StagedUnixRecv, SyscallError> {
     // RAII guard releases `rx_in_progress` if we exit early with an error
     // and wakes any other reader waiting on `rx_wait`.
     struct RxProgressGuard<'a> {
@@ -4590,7 +4619,6 @@ pub fn begin_unix_recv(
             self.0.dec_waiters();
         }
     }
-    let deadline = UnixWaitDeadline::from_timeout_ns(timeout_ns);
     let mut progress_guard = RxProgressGuard { sock, armed: false };
 
     let acquire_rx_progress = |pg: &mut RxProgressGuard<'_>| -> Result<(), SyscallError> {
@@ -4638,9 +4666,7 @@ pub fn begin_unix_recv(
                 return Ok(staged);
             }
             UnixRecvStep::RingBusy => {
-                if deadline.is_timed_out() {
-                    return Err(SyscallError::EAGAIN);
-                }
+                let _ = deadline.remaining_ns()?;
                 if let Some(pid) = crate::process::current_pid() {
                     if crate::syscall::should_interrupt_blocking_wait(pid) {
                         return Err(SyscallError::EINTR);

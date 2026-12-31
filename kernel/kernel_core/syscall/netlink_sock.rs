@@ -658,13 +658,7 @@ pub(super) fn sys_netlink_recvmsg_resolved(
     let peek = (flags & NL_MSG_PEEK) != 0;
     let trunc_ret = (flags & NL_MSG_TRUNC) != 0;
     let dontwait = nonblock || (flags & NL_MSG_DONTWAIT) != 0;
-    let caller_user_ns = if sock.passcred() {
-        current_pid()
-            .and_then(get_process)
-            .map(|p| Arc::clone(&p.lock().user_ns))
-    } else {
-        None
-    };
+    let mut caller_user_ns: Option<Arc<crate::user_namespace::UserNamespace>> = None;
 
     netlink_recv_with_commit_blocking(sock, peek, dontwait, |data, src_groups| {
         let full_len = data.len();
@@ -717,6 +711,14 @@ pub(super) fn sys_netlink_recvmsg_resolved(
             if hdr.msg_controllen >= CMSG_LEN_UCRED {
                 if hdr.msg_control.is_null() {
                     return Err(SyscallError::EFAULT);
+                }
+                // Populate lazily so zero extra `Process` locks occur when
+                // `SO_PASSCRED` is off AND concurrent enabling while blocked
+                // cannot fabricate overflow credentials `(65534, 65534)`.
+                if caller_user_ns.is_none() {
+                    caller_user_ns = current_pid()
+                        .and_then(get_process)
+                        .map(|p| Arc::clone(&p.lock().user_ns));
                 }
                 let (ns_uid, ns_gid) = match caller_user_ns.as_ref() {
                     Some(uns) => (

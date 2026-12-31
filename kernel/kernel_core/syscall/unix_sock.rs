@@ -1440,7 +1440,9 @@ pub(super) fn sys_unix_sendto_resolved(
     }
 
     // Single-allocation path for DGRAM/SEQPACKET and fallback stream sends.
-    let fallback_timeout = send_deadline.remaining_timeout_ns()?;
+    // Forward `send_deadline` directly so payload alloc/copy time is charged
+    // against the original absolute deadline and an already-expired deadline
+    // still executes one non-blocking readiness check before returning EAGAIN.
     let data = if len > 0 {
         validate_user_ptr(buf, len)?;
         // pre-admit exact payload storage BEFORE allocating.
@@ -1452,13 +1454,13 @@ pub(super) fn sys_unix_sendto_resolved(
         AdmittedVec::new(HeapClass::SocketPayload)
     };
 
-    let res = unix_socket::send_unix_message(
+    let res = unix_socket::send_unix_message_with_deadline(
         &sock,
         explicit_target,
         data,
         AdmittedVec::new(HeapClass::SocketPayload),
         cred,
-        fallback_timeout,
+        send_deadline,
     );
     if matches!(res, Err(SyscallError::EPIPE)) {
         maybe_deliver_sigpipe(flags);
@@ -1639,8 +1641,7 @@ pub(super) fn sys_unix_recvfrom_resolved(
         }
     }
 
-    let fallback_timeout = recv_deadline.remaining_timeout_ns()?;
-    let staged = unix_socket::begin_unix_recv(&sock, len, is_peek, fallback_timeout)?;
+    let staged = unix_socket::begin_unix_recv_with_deadline(&sock, len, is_peek, recv_deadline)?;
 
     let copy_res: Result<usize, SyscallError> = (|| {
         if !src_addr.is_null() && !staged.chunk().eof {

@@ -593,7 +593,6 @@ impl SocketWaiterShard {
 #[repr(align(64))]
 pub(super) struct SocketWaiterShardCell {
     pub(super) lock: spin::Mutex<SocketWaiterShard>,
-    pub(super) timed_count: core::sync::atomic::AtomicUsize,
     pub(super) min_deadline_tick: core::sync::atomic::AtomicU64,
     pub(super) min_deadline_mono: core::sync::atomic::AtomicU64,
 }
@@ -602,7 +601,6 @@ impl SocketWaiterShardCell {
     const fn new() -> Self {
         Self {
             lock: spin::Mutex::new(SocketWaiterShard::new()),
-            timed_count: core::sync::atomic::AtomicUsize::new(0),
             min_deadline_tick: core::sync::atomic::AtomicU64::new(0),
             min_deadline_mono: core::sync::atomic::AtomicU64::new(0),
         }
@@ -613,8 +611,6 @@ impl SocketWaiterShardCell {
     /// `self.lock`.
     #[inline]
     fn sync_hints(&self, shard: &SocketWaiterShard, shard_idx: usize) {
-        self.timed_count
-            .store(shard.timed_count, core::sync::atomic::Ordering::Release);
         self.min_deadline_tick.store(
             shard.min_deadline_tick,
             core::sync::atomic::Ordering::Release,
@@ -1030,6 +1026,12 @@ impl KernelSocketWaitHooks {
                             proc.active_socket_wait_gen
                                 .store(0, core::sync::atomic::Ordering::Release);
                         }
+                        drop(proc);
+                        // Unconditionally clear our `(queue_addr, pid, my_gen)` waiter
+                        // slot: untimed slots are not reaped by `check_socket_timeouts`,
+                        // and either a consumed process signal or a contended
+                        // `try_wake_*` can wake `proc.state` while leaving the slot live.
+                        let _ = remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
                         WaitStep::Break
                     } else {
                         WaitStep::Continue
@@ -1643,6 +1645,7 @@ fn sleep_current_bounded_step(
     }
     impl BoundedSleepGuard {
         fn arm(&self, wake_tick: u64) {
+            let now = crate::get_ticks();
             let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
                 let proc = proc_arc.lock();
                 match self.mode {
@@ -1650,18 +1653,17 @@ fn sleep_current_bounded_step(
                     SocketWaitMode::Killable => proc.set_sleep_killable(true),
                     SocketWaitMode::Interruptible => {}
                 }
-                proc.sleep_until_tick
-                    .store(wake_tick, core::sync::atomic::Ordering::Release);
+                proc.set_sleep_until_tick_locked(wake_tick, now);
             });
             crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), wake_tick);
         }
 
         fn disarm(&self) {
             let is_current = current_pid() == Some(self.pid);
+            let now = crate::get_ticks();
             let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
                 let mut proc = proc_arc.lock();
-                proc.sleep_until_tick
-                    .store(0, core::sync::atomic::Ordering::Release);
+                proc.clear_sleep_deadlines_locked(now);
                 if self.mode != SocketWaitMode::Interruptible {
                     proc.clear_sleep_mode();
                 }
@@ -1696,10 +1698,14 @@ fn sleep_current_bounded_step(
             e
         }
         None => {
+            // Snapshot `wake_epoch()` strictly BEFORE `try_consume_wakeup()` so
+            // a wakeup arriving across `try_consume_wakeup()` cannot be missed
+            // and strand an untimed waiter forever.
+            let ep = queue.wake_epoch();
             if queue.try_consume_wakeup() {
                 return net::WaitOutcome::Woken;
             }
-            queue.wake_epoch()
+            ep
         }
     };
     let is_expired = |now_ticks: u64| -> bool {
@@ -1757,6 +1763,9 @@ fn sleep_current_bounded_step(
             return net::WaitOutcome::Closed;
         }
         if queue.wake_epoch() != fallback_epoch {
+            if expected_epoch.is_none() {
+                let _ = queue.try_consume_wakeup();
+            }
             drop(guard);
             return net::WaitOutcome::Woken;
         }
@@ -1804,6 +1813,9 @@ fn sleep_current_bounded_step(
                 return net::WaitOutcome::Closed;
             }
             if queue.wake_epoch() != fallback_epoch {
+                if expected_epoch.is_none() {
+                    let _ = queue.try_consume_wakeup();
+                }
                 drop(guard);
                 return net::WaitOutcome::Woken;
             }
@@ -1837,6 +1849,9 @@ fn sleep_current_bounded_step(
                 return net::WaitOutcome::Closed;
             }
             if queue.wake_epoch() != fallback_epoch {
+                if expected_epoch.is_none() {
+                    let _ = queue.try_consume_wakeup();
+                }
                 drop(guard);
                 return net::WaitOutcome::Woken;
             }
@@ -12457,18 +12472,17 @@ impl ResolvedSocketFd {
                         }
                     }
                 }
-                let fallback_timeout = send_deadline.remaining_timeout_ns()?;
                 let mut admitted =
                     mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, data.len())
                         .map_err(|_| SyscallError::ENOMEM)?;
                 admitted.as_mut_slice().copy_from_slice(data);
-                let res = crate::unix_socket::send_unix_message(
+                let res = crate::unix_socket::send_unix_message_with_deadline(
                     sock,
                     None,
                     admitted,
                     mm::AdmittedVec::new(mm::HeapClass::SocketPayload),
                     *cred,
-                    fallback_timeout,
+                    send_deadline,
                 );
                 if matches!(res, Err(SyscallError::EPIPE)) {
                     if let Some(pid) = current_pid() {
@@ -12672,19 +12686,14 @@ impl ResolvedSocketFd {
                     return Err(SyscallError::EACCES);
                 }
                 let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
-                super::vsock_sock::sys_vsock_recv_with_commit(
+                super::vsock_sock::sys_vsock_recv_with_partial_commit(
                     vsock,
                     buf.len(),
                     flags,
                     &mut |chunk: &[u8]| {
                         let n = chunk.len().min(buf.len());
                         buf[..n].copy_from_slice(&chunk[..n]);
-                        let consumed = on_data(&buf[..n])?;
-                        if consumed == n {
-                            Ok(())
-                        } else {
-                            Err(SyscallError::EAGAIN)
-                        }
+                        on_data(&buf[..n])
                     },
                 )
             }
