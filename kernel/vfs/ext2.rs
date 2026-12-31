@@ -25005,31 +25005,40 @@ impl Ext2Inode {
                             &fs, &raw_guard, block_idx, quota, scratch,
                         ) {
                             Ok(reservation) => Some(reservation),
-                            Err(FsError::NoSpace) => {
+                            Err(FsError::NoSpace) if block_idx >= EXT2_NDIR_BLOCKS as u32 => {
                                 // Conservative per-page buffered indirect
                                 // reservations can hit per-UID or global mapping
                                 // caps while shared indirect blocks are still
-                                // unallocated. Flush dirty pages so conservative
-                                // reservations collapse to exact on-disk usage
-                                // before reporting ENOSPC.
+                                // unallocated. Flush dirty pages ONLY when
+                                // indirect mapping reservations exist so
+                                // conservative charges collapse to exact on-disk
+                                // usage without needlessly flushing direct pages
+                                // on genuine free-block exhaustion.
                                 let has_local_mapping_dirty =
                                     self.dirty.read().pages.iter().any(|p| {
                                         p.reservation.as_ref().is_some_and(|r| r.mapping_blocks > 0)
                                     });
-                                drop(dirty_charge);
-                                drop(frame);
-                                drop(raw_guard);
-                                if !has_local_mapping_dirty
-                                    && written == 0
-                                    && fs.reserved_mapping_bytes.load(Ordering::Acquire) > 0
-                                {
+                                let global_mapping_reserved =
+                                    fs.reserved_mapping_bytes.load(Ordering::Acquire) > 0;
+                                if has_local_mapping_dirty {
+                                    drop(dirty_charge);
+                                    drop(frame);
+                                    drop(raw_guard);
+                                    break 'buffered BufferedLoopOutcome::Done(finish(scratch_opt));
+                                }
+                                if written == 0 && global_mapping_reserved {
+                                    drop(dirty_charge);
+                                    drop(frame);
+                                    drop(raw_guard);
                                     if self.dirty.read().is_empty() {
                                         fs.unregister_dirty_inode(self.cache_id);
                                     }
                                     drop(inode_guard);
                                     break 'buffered BufferedLoopOutcome::WritebackAndRetry;
                                 }
-                                break 'buffered BufferedLoopOutcome::Done(finish(scratch_opt));
+                                break 'buffered BufferedLoopOutcome::Done(rollback_page(
+                                    FsError::NoSpace,
+                                ));
                             }
                             Err(error) => {
                                 break 'buffered BufferedLoopOutcome::Done(rollback_page(error));
