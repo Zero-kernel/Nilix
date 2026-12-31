@@ -5892,9 +5892,9 @@ mod tests {
         struct DrainGuard {
             slot_a_idx: usize,
             pinned: bool,
-            remover: Option<std::thread::JoinHandle<Result<(), KprobeError>>>,
-            id_a: u32,
-            id_b: Option<u32>,
+            remover: Option<std::thread::JoinHandle<Result<(), SyscallError>>>,
+            id_a: Option<u64>,
+            id_b: Option<u64>,
         }
         impl Drop for DrainGuard {
             fn drop(&mut self) {
@@ -5904,10 +5904,15 @@ mod tests {
                         .fetch_sub(1, Ordering::AcqRel);
                     self.pinned = false;
                 }
-                if let Some(handle) = self.remover.take() {
-                    let _ = handle.join();
+                let removed_a = if let Some(handle) = self.remover.take() {
+                    matches!(handle.join(), Ok(Ok(())))
                 } else {
-                    let _ = remove_int3_kprobe(self.id_a);
+                    false
+                };
+                if !removed_a {
+                    if let Some(id_a) = self.id_a.take() {
+                        let _ = remove_int3_kprobe(id_a);
+                    }
                 }
                 if let Some(id_b) = self.id_b.take() {
                     let _ = remove_int3_kprobe(id_b);
@@ -5918,7 +5923,7 @@ mod tests {
             slot_a_idx,
             pinned: false,
             remover: None,
-            id_a,
+            id_a: Some(id_a),
             id_b: Some(id_b),
         };
 
@@ -6001,6 +6006,9 @@ mod tests {
             .unwrap()
             .join()
             .expect("join slot A remover");
+        if res.is_ok() {
+            drain_guard.id_a = None;
+        }
         assert_eq!(res, Ok(()));
         assert_eq!(
             KPROBE_SLOTS[slot_a_idx].state.load(Ordering::Acquire),

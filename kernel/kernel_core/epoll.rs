@@ -5958,7 +5958,7 @@ mod tests {
         // (empty watch set) and fails strictly inside `self.overflow.try_insert`.
         let mut oom_scan = EpollProbeScan::new(Some(pid));
         for child in &children[..8] {
-            assert_eq!(oom_scan.poll(child), Ok(false));
+            assert!(!oom_scan.poll(child).expect("inline memo populate").readable);
         }
         assert!(
             oom_scan.inline.iter().all(Option::is_some),

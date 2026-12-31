@@ -3702,7 +3702,7 @@ mod exec_exe_path_tests {
             p.cgroup_id
         };
         assert_eq!(proc.lock().exec_loading_space(), 0x2000_0000);
-        cgroup::try_charge_memory(cg_id, 8192).expect("stage exec cgroup charge");
+        crate::cgroup::try_charge_memory(cg_id, 8192).expect("stage exec cgroup charge");
         {
             let mut rollback = ExecSpaceGuard::new(Arc::clone(&proc), 0, 0, 0, true);
             rollback.set_cgroup_charge(cg_id, 8192);
