@@ -265,12 +265,12 @@ impl NetBufBacking {
 /// before re-entering the pool so stale bytes can never leak across tenants.
 const TX_DMA_POOL_CAP: usize = 64;
 
-struct TxDmaPool {
-    slots: [Option<DmaBuffer>; TX_DMA_POOL_CAP],
+struct TxDmaPool<T = DmaBuffer> {
+    slots: [Option<T>; TX_DMA_POOL_CAP],
     len: usize,
 }
 
-impl TxDmaPool {
+impl<T> TxDmaPool<T> {
     const fn new() -> Self {
         Self {
             slots: [const { None }; TX_DMA_POOL_CAP],
@@ -278,7 +278,7 @@ impl TxDmaPool {
         }
     }
 
-    fn pop(&mut self) -> Option<DmaBuffer> {
+    fn pop(&mut self) -> Option<T> {
         if self.len == 0 {
             return None;
         }
@@ -286,17 +286,33 @@ impl TxDmaPool {
         self.slots[self.len].take()
     }
 
-    fn push(&mut self, dma: DmaBuffer) -> Result<(), DmaBuffer> {
-        if self.len >= TX_DMA_POOL_CAP || dma.size() < DMA_PAGE_SIZE {
-            return Err(dma);
+    fn push_with_size(&mut self, item: T, size: usize) -> Result<(), T> {
+        if self.len >= TX_DMA_POOL_CAP || size < DMA_PAGE_SIZE {
+            return Err(item);
         }
-        self.slots[self.len] = Some(dma);
+        self.slots[self.len] = Some(item);
         self.len += 1;
         Ok(())
     }
 }
 
+impl TxDmaPool<DmaBuffer> {
+    fn push(&mut self, dma: DmaBuffer) -> Result<(), DmaBuffer> {
+        let size = dma.size();
+        self.push_with_size(dma, size)
+    }
+}
+
 static TX_DMA_POOL: Mutex<TxDmaPool> = Mutex::new(TxDmaPool::new());
+
+#[cfg(test)]
+type HostTxPage = (alloc::boxed::Box<[u8; DMA_PAGE_SIZE]>, u64);
+
+#[cfg(test)]
+static HOST_TX_DMA_POOL: Mutex<TxDmaPool<HostTxPage>> = Mutex::new(TxDmaPool::new());
+
+#[cfg(test)]
+static HOST_TX_DMA_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Obtain a 4 KiB DMA page for off-box transmit, reusing a recycled page from
 /// `TX_DMA_POOL` when available (`net-tcp-stack-11`).
@@ -359,24 +375,43 @@ impl Drop for NetBuf {
             .saturating_add(self.data_len)
             .min(self.total_len);
         if end > self.data_offset {
-            if let NetBufBacking::Dma(ref mut dma) = self.dma {
-                // SAFETY: `NetBuf` exclusively owns `dma` on drop (NIC TX
-                // completion has finished before dropping the buffer), and
-                // `end <= self.total_len <= dma.size()`.
-                let slice = unsafe { &mut dma.as_mut_slice()[self.data_offset..end] };
-                slice.fill(0);
+            match self.dma {
+                NetBufBacking::Dma(ref mut dma) => {
+                    // SAFETY: `NetBuf` exclusively owns `dma` on drop (NIC TX
+                    // completion has finished before dropping the buffer), and
+                    // `end <= self.total_len <= dma.size()`.
+                    let slice = unsafe { &mut dma.as_mut_slice()[self.data_offset..end] };
+                    slice.fill(0);
+                }
+                #[cfg(test)]
+                NetBufBacking::Host { ref mut page, .. } => {
+                    page[self.data_offset..end].fill(0);
+                }
+                NetBufBacking::Released => {}
             }
         }
         let backing = core::mem::replace(&mut self.dma, NetBufBacking::Released);
-        if let NetBufBacking::Dma(dma) = backing {
-            if let Some(mut pool) = TX_DMA_POOL.try_lock() {
-                if let Err(unpooled) = pool.push(dma) {
-                    drop(pool);
-                    drop(unpooled);
+        match backing {
+            NetBufBacking::Dma(dma) => {
+                if let Some(mut pool) = TX_DMA_POOL.try_lock() {
+                    if let Err(unpooled) = pool.push(dma) {
+                        drop(pool);
+                        drop(unpooled);
+                    }
+                } else {
+                    drop(dma);
                 }
-            } else {
-                drop(dma);
             }
+            #[cfg(test)]
+            NetBufBacking::Host { page, fake_phys } => {
+                if let Some(mut pool) = HOST_TX_DMA_POOL.try_lock() {
+                    if let Err(unpooled) = pool.push_with_size((page, fake_phys), DMA_PAGE_SIZE) {
+                        drop(pool);
+                        drop(unpooled);
+                    }
+                }
+            }
+            NetBufBacking::Released => {}
         }
     }
 }
@@ -1164,5 +1199,152 @@ mod tests {
         assert_eq!(tok.socket_id, 42);
         assert_eq!(tok.notify_id, 7);
         assert!(tok.copied);
+    }
+
+    #[test]
+    fn audit_459_tx_dma_pool_push_pop_cap_and_netbuf_drop_scrub() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicUsize;
+
+        let _serial = HOST_TX_DMA_POOL_TEST_LOCK.lock();
+        struct DrainHostPool;
+        impl Drop for DrainHostPool {
+            fn drop(&mut self) {
+                let mut pool = HOST_TX_DMA_POOL.lock();
+                while pool.pop().is_some() {}
+            }
+        }
+        {
+            let mut pool = HOST_TX_DMA_POOL.lock();
+            while pool.pop().is_some() {}
+        }
+        let _drain = DrainHostPool;
+
+        // 1) Direct TxDmaPool push/pop, undersized rejection, and cap-64 overflow drop.
+        struct TrackedPage {
+            id: usize,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for TrackedPage {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut pool: TxDmaPool<TrackedPage> = TxDmaPool::new();
+        assert!(pool.pop().is_none());
+
+        // Undersized page (< DMA_PAGE_SIZE) is rejected and dropped by caller.
+        let small = TrackedPage {
+            id: 999,
+            drops: Arc::clone(&drops),
+        };
+        let err_small = pool
+            .push_with_size(small, DMA_PAGE_SIZE - 1)
+            .err()
+            .expect("undersized page must be rejected");
+        assert_eq!(err_small.id, 999);
+        drop(err_small);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert_eq!(pool.len, 0);
+
+        // Fill pool to exact cap (64).
+        for id in 0..TX_DMA_POOL_CAP {
+            let page = TrackedPage {
+                id,
+                drops: Arc::clone(&drops),
+            };
+            assert!(pool.push_with_size(page, DMA_PAGE_SIZE).is_ok());
+        }
+        assert_eq!(pool.len, TX_DMA_POOL_CAP);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+
+        // 65th push overflows and returns Err(item), which drops cleanly.
+        let overflow = TrackedPage {
+            id: TX_DMA_POOL_CAP,
+            drops: Arc::clone(&drops),
+        };
+        let returned = pool
+            .push_with_size(overflow, DMA_PAGE_SIZE)
+            .err()
+            .expect("65th push must overflow cap 64");
+        assert_eq!(returned.id, TX_DMA_POOL_CAP);
+        drop(returned);
+        assert_eq!(drops.load(Ordering::Acquire), 2);
+        assert_eq!(pool.len, TX_DMA_POOL_CAP);
+
+        // LIFO pop drains all 64 slots back to empty.
+        for expected_id in (0..TX_DMA_POOL_CAP).rev() {
+            let popped = pool.pop().expect("pooled slot");
+            assert_eq!(popped.id, expected_id);
+        }
+        assert!(pool.pop().is_none());
+        assert_eq!(pool.len, 0);
+        assert_eq!(drops.load(Ordering::Acquire), 2 + TX_DMA_POOL_CAP);
+
+        // 2) NetBuf::drop scrubs written payload bytes before recycling to pool,
+        //    leaves non-pooled NetBufs unrecycled, and caps recycling at 64.
+        let mut non_pooled = NetBuf::new_host_for_test(0x4590_0000);
+        non_pooled.push_tail(32).unwrap().fill(0xEE);
+        drop(non_pooled);
+        assert_eq!(HOST_TX_DMA_POOL.lock().len, 0);
+
+        let mut pooled = NetBuf::new_host_for_test(0x4590_1000);
+        pooled.recycle_to_tx_pool = true;
+        if let NetBufBacking::Host { ref mut page, .. } = pooled.dma {
+            page.fill(0xA5);
+        }
+        let written_offset = pooled.data_offset;
+        let written = pooled.push_tail(128).expect("push 128 bytes");
+        written.fill(0x5A);
+        drop(pooled);
+
+        let (recycled_page, recycled_phys) = HOST_TX_DMA_POOL
+            .lock()
+            .pop()
+            .expect("pooled NetBuf must recycle page to pool on drop");
+        assert_eq!(recycled_phys, 0x4590_1000);
+        assert!(
+            recycled_page[written_offset..written_offset + 128]
+                .iter()
+                .all(|&b| b == 0),
+            "NetBuf::drop must zero-scrub written region before recycling"
+        );
+        assert!(
+            recycled_page[..written_offset].iter().all(|&b| b == 0xA5),
+            "headroom before data_offset must remain untouched"
+        );
+        assert!(
+            recycled_page[written_offset + 128..]
+                .iter()
+                .all(|&b| b == 0xA5),
+            "tailroom after written region must remain untouched"
+        );
+        drop(recycled_page);
+
+        // Dropping 65 pooled NetBufs caps the pool at 64 and drops the overflow page.
+        for i in 0..(TX_DMA_POOL_CAP + 1) {
+            let mut b = NetBuf::new_host_for_test(0x4591_0000 + (i as u64) * 4096);
+            b.recycle_to_tx_pool = true;
+            b.push_tail(64).unwrap().fill(0x77);
+            drop(b);
+        }
+        {
+            let mut host_pool = HOST_TX_DMA_POOL.lock();
+            assert_eq!(host_pool.len, TX_DMA_POOL_CAP);
+            let mut count = 0usize;
+            while let Some((page, phys)) = host_pool.pop() {
+                assert!(
+                    phys < 0x4591_0000 + (TX_DMA_POOL_CAP as u64) * 4096,
+                    "65th buffer must have been dropped on overflow, not retained"
+                );
+                assert!(page[DEFAULT_HEADROOM..DEFAULT_HEADROOM + 64]
+                    .iter()
+                    .all(|&b| b == 0));
+                count += 1;
+            }
+            assert_eq!(count, TX_DMA_POOL_CAP);
+        }
     }
 }

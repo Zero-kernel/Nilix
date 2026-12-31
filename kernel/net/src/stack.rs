@@ -21623,6 +21623,9 @@ mod tests {
     /// resolver can find an "eth0" on the host. The full sink path is
     /// host-infeasible (`alloc_dma_buffer` fails before any driver is reached),
     /// so driver-reach is proven by the `net_ns_tx_isolation` boot test instead.
+    static MOCK_ETH_TX_CHECKSUM: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
     struct MockEthDevice;
 
     impl crate::NetDevice for MockEthDevice {
@@ -21636,7 +21639,10 @@ mod tests {
             Err(crate::NetError::NotSupported)
         }
         fn capabilities(&self) -> crate::DeviceCaps {
-            crate::DeviceCaps::default()
+            crate::DeviceCaps {
+                tx_checksum: MOCK_ETH_TX_CHECKSUM.load(Ordering::Acquire),
+                ..crate::DeviceCaps::default()
+            }
         }
         fn link_status(&self) -> crate::LinkStatus {
             crate::LinkStatus::UP_UNKNOWN
@@ -23911,6 +23917,7 @@ mod tests {
     #[test]
     fn veth_bridge_tuntap_and_packet_sock_enforce_per_ns_quotas() {
         let _root_cfg_serial = GLOBAL_ROOT_NET_CONFIG_TEST_LOCK.lock();
+        let _tap_serial = crate::packet_sock::PACKET_SOCK_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = 91_885u64;
         // Packet sockets per-ns cap (MAX_PACKET_SOCKETS_PER_NS = 16).
@@ -25131,6 +25138,7 @@ mod tests {
     fn net_tcp_stack11_backpressure_wakes_vlan_tap_ipv6_depth_and_batch_owner_gen() {
         let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
         let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _tap_serial = crate::packet_sock::PACKET_SOCK_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // 1. C-M2: AF_PACKET VLAN-over-TAP full queue must propagate TxError::QueueFull
@@ -25758,5 +25766,309 @@ mod tests {
         assert_eq!(sw_offload, crate::TxOffload::None);
         let (_, sw_csums_fallback) = crate::tcp::snapshot_tcp_tx_telemetry_for_test();
         assert_eq!(sw_csums_fallback, 1);
+    }
+
+    /// Regression test for #459 (`net-tcp-stack-11`):
+    /// (a) `can_defer_tcp_tx_checksum_v4()` returns `false` on loopback, active
+    ///     NAT/forwarding, and `packet_sock::has_active_taps()`, while returning
+    ///     `true` for an off-box destination on a `tx_checksum`-capable NIC;
+    /// (b) `materialize_deferred_tcp_v4_segment()` produces a valid RFC 793 TCP
+    ///     checksum;
+    /// (c) `transmit_eth0_with_offload_on_accept` finalizes a deferred TCP
+    ///     checksum before calling `tap_packet_frame` when
+    ///     `packet_sock::has_active_taps()` is true.
+    #[test]
+    fn audit_459_net_tcp_stack_11_defer_guard_materialize_and_tap_csum() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _conntrack_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _root_cfg_serial = GLOBAL_ROOT_NET_CONFIG_TEST_LOCK.lock();
+        let _tap_serial = crate::packet_sock::PACKET_SOCK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let _ = crate::register_device(MockEthDevice);
+        let orig_cfg = {
+            let cfg = net_state().config.lock();
+            NetConfigSnapshot {
+                our_ip: cfg.our_ip,
+                our_mac: cfg.our_mac,
+                gateway_ip: cfg.gateway_ip,
+                gateway_mac: cfg.gateway_mac,
+                subnet_prefix_len: cfg.subnet_prefix_len,
+            }
+        };
+        let orig_fwd = crate::nat::is_ip_forward_enabled(0);
+        struct RestoreGuard {
+            orig_cfg: NetConfigSnapshot,
+            orig_fwd: bool,
+        }
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                MOCK_ETH_TX_CHECKSUM.store(false, Ordering::Release);
+                let _ = crate::nat::set_ip_forward(0, self.orig_fwd);
+                crate::nat::nat_flush_ns(0);
+                let mut cfg = net_state().config.lock();
+                cfg.our_ip = self.orig_cfg.our_ip;
+                cfg.our_mac = self.orig_cfg.our_mac;
+                cfg.gateway_ip = self.orig_cfg.gateway_ip;
+                cfg.gateway_mac = self.orig_cfg.gateway_mac;
+                cfg.subnet_prefix_len = self.orig_cfg.subnet_prefix_len;
+            }
+        }
+        let _restore = RestoreGuard { orig_cfg, orig_fwd };
+
+        {
+            let mut cfg = net_state().config.lock();
+            cfg.our_ip = Ipv4Addr([10, 0, 2, 15]);
+            cfg.our_mac = EthAddr([0x02, 0xd1, 0x15, 0x00, 0x00, 0x01]);
+            cfg.gateway_ip = Ipv4Addr([10, 0, 2, 2]);
+            cfg.subnet_prefix_len = 24;
+        }
+        let _ = crate::nat::set_ip_forward(0, false);
+        crate::nat::nat_flush_ns(0);
+        MOCK_ETH_TX_CHECKSUM.store(true, Ordering::Release);
+
+        let src_ip = Ipv4Addr([10, 0, 2, 15]);
+        let offbox_dst = Ipv4Addr([198, 51, 100, 42]);
+
+        // (a) Baseline off-box destination with tx_checksum NIC, no NAT/forward, no taps -> true.
+        assert!(!crate::packet_sock::has_active_taps());
+        assert!(!crate::nat::has_nat_or_forward(0));
+        assert!(
+            can_defer_tcp_tx_checksum_v4(0, offbox_dst),
+            "off-box TX on tx_checksum-capable eth0 must allow checksum deferral"
+        );
+
+        // Loopback destination must NOT defer checksum.
+        assert!(
+            !can_defer_tcp_tx_checksum_v4(0, Ipv4Addr([127, 0, 0, 1])),
+            "loopback destination must disable deferred TCP checksum"
+        );
+
+        // Active IP forwarding / NAT must NOT defer checksum.
+        crate::nat::set_ip_forward(0, true).expect("enable ip_forward");
+        assert!(crate::nat::has_nat_or_forward(0));
+        assert!(
+            !can_defer_tcp_tx_checksum_v4(0, offbox_dst),
+            "active ip_forward/NAT must disable deferred TCP checksum"
+        );
+        crate::nat::set_ip_forward(0, false).expect("disable ip_forward");
+        assert!(can_defer_tcp_tx_checksum_v4(0, offbox_dst));
+
+        // Active AF_PACKET tap (`has_active_taps()`) must NOT defer checksum.
+        let guard_tap = crate::packet_sock::create_packet_socket(
+            0,
+            crate::packet_sock::PacketSockKind::PacketRaw,
+            crate::packet_sock::ETH_P_ALL,
+        )
+        .expect("create root tap");
+        assert!(crate::packet_sock::has_active_taps());
+        assert!(
+            !can_defer_tcp_tx_checksum_v4(0, offbox_dst),
+            "active AF_PACKET tap must disable deferred TCP checksum"
+        );
+        crate::packet_sock::close_packet_socket(guard_tap);
+        assert!(!crate::packet_sock::has_active_taps());
+        assert!(can_defer_tcp_tx_checksum_v4(0, offbox_dst));
+
+        // (b) `materialize_deferred_tcp_v4_segment()` produces a valid RFC 793 TCP checksum.
+        let payload = b"audit-459 deferred TCP checksum materialization";
+        let deferred_seg = crate::tcp::try_build_tcp_segment_admitted_csum(
+            src_ip,
+            offbox_dst,
+            51_234,
+            443,
+            10_000,
+            20_000,
+            TCP_FLAG_ACK | crate::tcp::TCP_FLAG_PSH,
+            32_768,
+            payload,
+            false,
+        )
+        .expect("build deferred tcp segment");
+        assert!(deferred_seg.tcp_csum_deferred());
+        assert_eq!(&deferred_seg[16..18], &[0, 0]);
+        assert!(!crate::tcp::verify_tcp_checksum(
+            src_ip,
+            offbox_dst,
+            deferred_seg.as_slice()
+        ));
+
+        let materialized =
+            materialize_deferred_tcp_v4_segment(src_ip, offbox_dst, deferred_seg.as_slice())
+                .expect("materialize deferred tcp segment");
+        assert_eq!(materialized.len(), deferred_seg.len());
+        assert_ne!(&materialized[16..18], &[0, 0]);
+        assert!(
+            crate::tcp::verify_tcp_checksum(src_ip, offbox_dst, materialized.as_slice()),
+            "materialized TCP segment must carry a valid RFC 793 checksum"
+        );
+        assert_eq!(
+            materialize_deferred_tcp_v4_segment(src_ip, offbox_dst, &[0u8; 8]),
+            Err(TxError::InvalidBuffer)
+        );
+
+        // (c) `transmit_eth0_with_offload_on_accept` finalizes a deferred TCP checksum
+        //     BEFORE calling `tap_packet_frame` when `has_active_taps()` is true.
+        struct CaptureTxDevice {
+            captured_offload: alloc::sync::Arc<spin::Mutex<Option<crate::TxOffload>>>,
+        }
+        impl crate::NetDevice for CaptureTxDevice {
+            fn name(&self) -> &str {
+                "eth_cap_459"
+            }
+            fn mac_address(&self) -> crate::MacAddress {
+                [0x02, 0xd1, 0x15, 0x00, 0x00, 0x01]
+            }
+            fn set_mac_address(&mut self, _mac: crate::MacAddress) -> Result<(), crate::NetError> {
+                Err(crate::NetError::NotSupported)
+            }
+            fn capabilities(&self) -> crate::DeviceCaps {
+                crate::DeviceCaps {
+                    tx_checksum: true,
+                    ..crate::DeviceCaps::default()
+                }
+            }
+            fn link_status(&self) -> crate::LinkStatus {
+                crate::LinkStatus::UP_UNKNOWN
+            }
+            fn operating_mode(&self) -> crate::OperatingMode {
+                crate::OperatingMode::Polling
+            }
+            fn set_operating_mode(
+                &mut self,
+                _mode: crate::OperatingMode,
+            ) -> Result<(), crate::NetError> {
+                Ok(())
+            }
+            fn enable_interrupts(&mut self) -> Result<(), crate::NetError> {
+                Ok(())
+            }
+            fn disable_interrupts(&mut self) -> Result<(), crate::NetError> {
+                Ok(())
+            }
+            fn transmit(&mut self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
+                *self.captured_offload.lock() = Some(buf.tx_offload());
+                Ok(())
+            }
+            fn reclaim_tx(&mut self) -> usize {
+                0
+            }
+            fn tx_queue_space(&self) -> usize {
+                64
+            }
+            fn receive(&mut self) -> Result<Option<NetBuf>, crate::RxError> {
+                Ok(None)
+            }
+            fn replenish_rx(&mut self, _pool: &crate::BufPool, _count: usize) -> usize {
+                0
+            }
+            fn rx_owned_rx_buffers(&self) -> usize {
+                0
+            }
+            fn supports_rx_replenishment(&self) -> bool {
+                false
+            }
+            fn poll(&mut self) -> bool {
+                false
+            }
+            fn handle_interrupt(&mut self) {}
+        }
+
+        const TAP_NS: u64 = 0x4590_0010;
+        let tap_sock = crate::packet_sock::create_packet_socket(
+            TAP_NS,
+            crate::packet_sock::PacketSockKind::PacketRaw,
+            crate::packet_sock::ETH_P_ALL,
+        )
+        .expect("create AF_PACKET tap socket");
+        struct CloseTap(u64);
+        impl Drop for CloseTap {
+            fn drop(&mut self) {
+                crate::packet_sock::close_packet_socket(self.0);
+            }
+        }
+        let _close_tap = CloseTap(tap_sock);
+        assert!(crate::packet_sock::has_active_taps());
+
+        let captured_offload = alloc::sync::Arc::new(spin::Mutex::new(None));
+        let dev_handle: crate::NetDeviceHandle =
+            alloc::sync::Arc::new(spin::Mutex::new(alloc::boxed::Box::new(CaptureTxDevice {
+                captured_offload: alloc::sync::Arc::clone(&captured_offload),
+            })));
+        const MOCK_DEV_IDX: u32 = (crate::MAX_NET_DEVICES - 1) as u32;
+        let (dev_owner_ns, dev_owner_gen) =
+            crate::socket::netns_device_ownership(MOCK_DEV_IDX).unwrap_or((0, 1));
+        let tx_dev = tx_auth::AuthorizedTxDevice::from_handle_for_test(
+            dev_handle,
+            MOCK_DEV_IDX,
+            dev_owner_ns,
+            dev_owner_gen,
+        );
+
+        let ip_hdr = build_ipv4_header_with_tos(
+            src_ip,
+            offbox_dst,
+            Ipv4Proto::Tcp,
+            deferred_seg.len() as u16,
+            64,
+            0,
+        );
+        let frame_len = ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + deferred_seg.len();
+        let mut tx_buf = NetBuf::new_host_for_test(0x4592_0000);
+        let dst_slice = tx_buf.push_tail(frame_len).expect("push tx frame");
+        assemble_eth_ipv4_frame_into(
+            dst_slice,
+            EthAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]),
+            EthAddr([0x02, 0xd1, 0x15, 0x00, 0x00, 0x01]),
+            &ip_hdr,
+            &[deferred_seg.as_slice()],
+        )
+        .expect("assemble deferred frame");
+        assert_eq!(
+            &tx_buf.data()[ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + 16
+                ..ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + 18],
+            &[0, 0],
+            "pre-TX TCP checksum must start deferred (zero)"
+        );
+
+        let mut accepted = false;
+        transmit_eth0_with_offload_on_accept(
+            &tx_dev,
+            TAP_NS,
+            tx_buf,
+            Ipv4Proto::Tcp,
+            None,
+            true,
+            &mut || {
+                accepted = true;
+            },
+        )
+        .expect("transmit with active tap and deferred checksum");
+        assert!(accepted);
+        assert_eq!(
+            *captured_offload.lock(),
+            Some(crate::TxOffload::Csum {
+                csum_start: (ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN) as u16,
+                csum_offset: 16,
+            })
+        );
+
+        let mut tapped = [0u8; 256];
+        let (n, orig_len, meta) =
+            crate::packet_sock::recv_packet_socket(tap_sock, &mut tapped, false)
+                .expect("tap socket must receive outgoing frame");
+        assert_eq!(n, frame_len);
+        assert_eq!(orig_len, frame_len);
+        assert_eq!(meta.ifindex, crate::route::IFINDEX_ETH0);
+        let tapped_tcp = &tapped[ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN..n];
+        assert_ne!(
+            &tapped_tcp[16..18],
+            &[0, 0],
+            "tapped frame must have finalized non-zero TCP checksum"
+        );
+        assert!(
+            crate::tcp::verify_tcp_checksum(src_ip, offbox_dst, tapped_tcp),
+            "transmit_eth0_with_offload_on_accept must finalize deferred TCP checksum before tap_packet_frame"
+        );
     }
 }
