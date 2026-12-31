@@ -18096,4 +18096,163 @@ mod thread_listing_tests {
         let mut table = PROCESS_TABLE.lock();
         table[pid] = None;
     }
+
+    #[test]
+    fn test_proc_smaps_stack_dontdump_and_trailing_brk_heap() {
+        let _guard = TEST_LOCK.lock();
+        use process::{ProcessNameSnapshot, ProcessState};
+
+        let pid = 485usize;
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            ProcessNameSnapshot::from_parts("smaps_stk_heap", ""),
+            120,
+        )
+        .expect("smaps_stk_heap pcb");
+
+        let stack_lo = 0x7fff_fff0_0000usize;
+        let stack_hi = 0x7fff_ffff_0000usize;
+        {
+            let mut p = proc_arc.lock();
+            p.state = ProcessState::Ready;
+            let mut mm = p.mm.lock();
+            mm.brk_start = 0x0060_0000;
+            mm.brk = 0x0060_2000;
+            mm.mmap_regions.try_reserve(1).expect("reserve low vma");
+            // Only a VMA strictly below `heap_lo` (NO VMA above `heap_lo`) so
+            // `[heap]` exercises trailing emission after all mmap_regions.
+            mm.mmap_regions
+                .try_insert(
+                    0x0040_0000,
+                    kernel_core::syscall::MmapEntry::from_raw(0x1000),
+                )
+                .expect("insert low vma");
+            mm.stack_floor_committed = stack_lo;
+            mm.stack_top = stack_hi;
+            mm.update_madv_flags(stack_lo, stack_hi, kernel_core::VMA_MADV_DONTDUMP, 0)
+                .expect("set stack MADV_DONTDUMP");
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= pid {
+                let missing = pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[pid] = Some(proc_arc.clone());
+        }
+
+        let prev_pid = process::current_pid();
+        process::set_current_pid(Some(pid));
+
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let pid_str = alloc::format!("{}", pid);
+        let pid_dir = fs.lookup(&root, &pid_str).expect("lookup /proc/<pid>");
+
+        let read_all = |inode: &Arc<dyn Inode>| -> String {
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            let mut out = alloc::vec::Vec::new();
+            let mut chunk = [0u8; 64];
+            let mut off = 0u64;
+            loop {
+                let n = inode.read_at(off, &mut chunk).expect("read");
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+                off += n as u64;
+            }
+            String::from(core::str::from_utf8(&out).expect("utf8"))
+        };
+        let read_streamed = |inode: &Arc<dyn Inode>| -> String {
+            let fd = inode
+                .clone()
+                .open(
+                    OpenFlags(OpenFlags::O_RDONLY),
+                    PreparedFileHandle::try_new()
+                        .expect("prepare")
+                        .bind_filesystem(fs.clone()),
+                )
+                .expect("open proc file");
+            let fh = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .expect("file handle");
+            read_all(&fh.inode)
+        };
+
+        let heap_line = "0000000000600000-0000000000602000 rw-p 00000000 00:00 0    [heap]\n";
+        let maps_inode = fs.lookup(&pid_dir, "maps").expect("lookup maps");
+        let smaps_inode = fs.lookup(&pid_dir, "smaps").expect("lookup smaps");
+
+        // 1) Low VMA only (no VMA above `heap_lo`): trailing [heap] emitted in
+        //    both snapshot & streamed maps/smaps, and [stack] reports `" dd"`.
+        let maps_snap = read_all(&maps_inode);
+        let maps_stream = read_streamed(&maps_inode);
+        assert_eq!(maps_stream, maps_snap);
+        let low_pos = maps_snap
+            .find("0000000000400000-0000000000401000")
+            .expect("low vma present");
+        let heap_pos = maps_snap.find(heap_line).expect("trailing [heap] in maps");
+        let stack_pos = maps_snap.find("[stack]").expect("[stack] in maps");
+        assert!(
+            low_pos < heap_pos && heap_pos < stack_pos,
+            "trailing [heap] must appear after low VMA and before [stack]:\n{}",
+            maps_snap
+        );
+
+        let smaps_snap = read_all(&smaps_inode);
+        let smaps_stream = read_streamed(&smaps_inode);
+        assert_eq!(smaps_stream, smaps_snap);
+        for (label, text) in [("snapshot", &smaps_snap), ("streamed", &smaps_stream)] {
+            let h_pos = text.find(heap_line).expect("trailing [heap] in smaps");
+            let s_pos = text.find("[stack]").expect("[stack] in smaps");
+            assert!(
+                h_pos < s_pos,
+                "{} smaps must emit trailing [heap] before [stack]:\n{}",
+                label,
+                text
+            );
+            let stack_block = &text[s_pos..];
+            let vmflags_line = stack_block
+                .lines()
+                .find(|line| line.starts_with("VmFlags:"))
+                .expect("stack VmFlags line");
+            assert!(
+                vmflags_line.contains(" dd"),
+                "{} smaps [stack] must report MADV_DONTDUMP flag: {}",
+                label,
+                vmflags_line
+            );
+        }
+
+        // 2) Zero VMAs at all: trailing [heap] must still be emitted in both maps and smaps.
+        {
+            let p = proc_arc.lock();
+            p.mm.lock().mmap_regions.clear();
+        }
+        let zero_vma_maps = read_all(&maps_inode);
+        assert_eq!(read_streamed(&maps_inode), zero_vma_maps);
+        assert!(
+            zero_vma_maps.contains(heap_line) && zero_vma_maps.contains("[stack]"),
+            "zero-VMA PCB must emit trailing [heap] and [stack] in maps:\n{}",
+            zero_vma_maps
+        );
+        let zero_vma_smaps = read_all(&smaps_inode);
+        assert_eq!(read_streamed(&smaps_inode), zero_vma_smaps);
+        assert!(
+            zero_vma_smaps.contains(heap_line) && zero_vma_smaps.contains("[stack]"),
+            "zero-VMA PCB must emit trailing [heap] and [stack] in smaps:\n{}",
+            zero_vma_smaps
+        );
+
+        process::set_current_pid(prev_pid);
+        let mut table = PROCESS_TABLE.lock();
+        table[pid] = None;
+    }
 }

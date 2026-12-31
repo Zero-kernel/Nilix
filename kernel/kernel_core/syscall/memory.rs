@@ -10418,95 +10418,111 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 }
                 break (mm_guard, live_mdwe_flags);
             };
-            let _ = &mm_guard;
-            let mdwe_refuse_exec_gain = (live_mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
-            const MPROTECT_CHUNK_BYTES: usize = 512 * 0x1000;
-            let mut res: Result<(), SyscallError> = Ok(());
-            for chunk_off in (0..len_aligned).step_by(MPROTECT_CHUNK_BYTES) {
-                let chunk_end = (chunk_off + MPROTECT_CHUNK_BYTES).min(len_aligned);
-                let chunk_res: Result<(), SyscallError> = unsafe {
-                    with_current_manager(VirtAddr::new(0), |manager| {
-                        for offset in (chunk_off..chunk_end).step_by(0x1000) {
-                            let vaddr = VirtAddr::new((addr + offset) as u64);
-                            let page = Page::containing_address(vaddr);
-                            let mut prev_flags: Option<PageTableFlags> = None;
-                            let mut mdwe_denied = false;
-                            match manager.update_user_page_flags_no_flush(page, |current_flags| {
-                                if mdwe_refuse_exec_gain
-                                    && (prot & PROT_EXEC) != 0
-                                    && current_flags.contains(PageTableFlags::NO_EXECUTE)
-                                {
-                                    mdwe_denied = true;
-                                    return None;
-                                }
-                                let reconciled =
-                                    reconcile_cow_mprotect_flags(current_flags, elf_flags);
-                                if reconciled == current_flags {
-                                    return None;
-                                }
-                                prev_flags = Some(current_flags);
-                                Some(reconciled)
-                            }) {
-                                Ok(_) if mdwe_denied => {
-                                    return Err(SyscallError::EACCES);
-                                }
-                                Ok(_) => {
-                                    if let Some(cf) = prev_flags {
-                                        previous_pte_flags.push((page, cf));
+            #[cfg(feature = "host_harness")]
+            {
+                let _ = (&elf_flags, &previous_pte_flags, live_mdwe_flags);
+                drop(mm_guard);
+                return Ok(0);
+            }
+            #[cfg(not(feature = "host_harness"))]
+            {
+                let _ = &mm_guard;
+                let mdwe_refuse_exec_gain = (live_mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
+                const MPROTECT_CHUNK_BYTES: usize = 512 * 0x1000;
+                let mut res: Result<(), SyscallError> = Ok(());
+                for chunk_off in (0..len_aligned).step_by(MPROTECT_CHUNK_BYTES) {
+                    let chunk_end = (chunk_off + MPROTECT_CHUNK_BYTES).min(len_aligned);
+                    let chunk_res: Result<(), SyscallError> = unsafe {
+                        with_current_manager(VirtAddr::new(0), |manager| {
+                            for offset in (chunk_off..chunk_end).step_by(0x1000) {
+                                let vaddr = VirtAddr::new((addr + offset) as u64);
+                                let page = Page::containing_address(vaddr);
+                                let mut prev_flags: Option<PageTableFlags> = None;
+                                let mut mdwe_denied = false;
+                                match manager.update_user_page_flags_no_flush(
+                                    page,
+                                    |current_flags| {
+                                        if mdwe_refuse_exec_gain
+                                            && (prot & PROT_EXEC) != 0
+                                            && current_flags.contains(PageTableFlags::NO_EXECUTE)
+                                        {
+                                            mdwe_denied = true;
+                                            return None;
+                                        }
+                                        let reconciled =
+                                            reconcile_cow_mprotect_flags(current_flags, elf_flags);
+                                        if reconciled == current_flags {
+                                            return None;
+                                        }
+                                        prev_flags = Some(current_flags);
+                                        Some(reconciled)
+                                    },
+                                ) {
+                                    Ok(_) if mdwe_denied => {
+                                        return Err(SyscallError::EACCES);
+                                    }
+                                    Ok(_) => {
+                                        if let Some(cf) = prev_flags {
+                                            previous_pte_flags.push((page, cf));
+                                        }
+                                    }
+                                    Err(mm::page_table::UpdateFlagsError::PageNotMapped) => {
+                                        return Err(SyscallError::ENOMEM);
+                                    }
+                                    Err(_) => {
+                                        return Err(SyscallError::EFAULT);
                                     }
                                 }
-                                Err(mm::page_table::UpdateFlagsError::PageNotMapped) => {
-                                    return Err(SyscallError::ENOMEM);
-                                }
-                                Err(_) => {
-                                    return Err(SyscallError::EFAULT);
-                                }
                             }
-                        }
-                        Ok(())
-                    })
-                };
-                if let Err(err) = chunk_res {
-                    res = Err(err);
-                    break;
-                }
-            }
-            if res.is_err() && !previous_pte_flags.is_empty() {
-                let mut idx = previous_pte_flags.len();
-                while idx > 0 {
-                    let start = idx.saturating_sub(512);
-                    unsafe {
-                        with_current_manager(VirtAddr::new(0), |manager| {
-                            for &(rb_page, rb_flags) in previous_pte_flags[start..idx].iter().rev()
-                            {
-                                // Reconcile against live PTE flags so a concurrent CLONE_VM
-                                // CoW fault between chunks (which replaced a tracked CoW frame
-                                // with an untracked private frame) never gets stale COW bits
-                                // stamped back onto it.
-                                let mut desired_arch =
-                                    rb_flags & !(cow_flag() | cow_readonly_flag());
-                                if rb_flags.contains(cow_flag()) {
-                                    desired_arch.insert(PageTableFlags::WRITABLE);
-                                }
-                                let _ = manager.update_user_page_flags_no_flush(
-                                    rb_page,
-                                    |live_flags| {
-                                        Some(reconcile_cow_mprotect_flags(live_flags, desired_arch))
-                                    },
-                                );
-                            }
-                        });
+                            Ok(())
+                        })
+                    };
+                    if let Err(err) = chunk_res {
+                        res = Err(err);
+                        break;
                     }
-                    idx = start;
                 }
-            }
-            drop(mm_guard);
-            if let Err(err) = res {
+                if res.is_err() && !previous_pte_flags.is_empty() {
+                    let mut idx = previous_pte_flags.len();
+                    while idx > 0 {
+                        let start = idx.saturating_sub(512);
+                        unsafe {
+                            with_current_manager(VirtAddr::new(0), |manager| {
+                                for &(rb_page, rb_flags) in
+                                    previous_pte_flags[start..idx].iter().rev()
+                                {
+                                    // Reconcile against live PTE flags so a concurrent CLONE_VM
+                                    // CoW fault between chunks (which replaced a tracked CoW frame
+                                    // with an untracked private frame) never gets stale COW bits
+                                    // stamped back onto it.
+                                    let mut desired_arch =
+                                        rb_flags & !(cow_flag() | cow_readonly_flag());
+                                    if rb_flags.contains(cow_flag()) {
+                                        desired_arch.insert(PageTableFlags::WRITABLE);
+                                    }
+                                    let _ = manager.update_user_page_flags_no_flush(
+                                        rb_page,
+                                        |live_flags| {
+                                            Some(reconcile_cow_mprotect_flags(
+                                                live_flags,
+                                                desired_arch,
+                                            ))
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                        idx = start;
+                    }
+                }
+                drop(mm_guard);
+                if let Err(err) = res {
+                    mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+                    return Err(err);
+                }
                 mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
-                return Err(err);
+                return Ok(0);
             }
-            mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
-            return Ok(0);
         }
         let classification_capacity = overlapping_region_count
             .checked_add(2)
@@ -18541,6 +18557,138 @@ fn madvise_and_mprotect_support_committed_brk_and_stack_while_guarding_reserved_
         ),
         Err(SyscallError::ENOMEM)
     );
+
+    let mm = mm_arc.lock();
+    assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+#[test]
+fn mprotect_supports_committed_brk_heap_and_stack_with_guards() {
+    use crate::process::{
+        current_pid, force_init_current_pid, reserve_test_pids, set_current_pid, Process,
+        ProcessNameSnapshot, PROCESS_TABLE,
+    };
+
+    struct CurrentPidFixture {
+        pid: usize,
+        saved_pid: Option<usize>,
+    }
+    impl Drop for CurrentPidFixture {
+        fn drop(&mut self) {
+            set_current_pid(self.saved_pid);
+            let removed = {
+                let mut table = PROCESS_TABLE.lock();
+                if self.pid < table.len() {
+                    table[self.pid].take()
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        }
+    }
+
+    let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    force_init_current_pid();
+    lsm::register_context_provider(
+        crate::lsm_get_pid,
+        crate::lsm_get_credentials,
+        crate::lsm_get_ticks,
+    );
+    lsm::register_tgid_provider(crate::lsm_get_tgid);
+    lsm::register_subject_provider(crate::lsm_get_subject);
+
+    let [pid] = reserve_test_pids::<1>();
+    let process = Process::try_new_pcb(
+        pid,
+        1,
+        ProcessNameSnapshot::from_parts("mprot_brk_stk", ""),
+        10,
+    )
+    .expect("mprotect brk/stack pcb");
+    let mm_arc = Arc::clone(&process.lock().mm);
+
+    let usable_hi = crate::elf_loader::USER_STACK_TOP as usize;
+    let brk_base = 0x0060_0000usize;
+    let stack_floor = usable_hi - 4 * PAGE_SIZE;
+    {
+        let mut mm = mm_arc.lock();
+        mm.brk_start = brk_base;
+        mm.brk = brk_base + 3 * PAGE_SIZE;
+        mm.stack_floor_committed = stack_floor;
+        mm.stack_top = usable_hi;
+    }
+
+    let _fixture = CurrentPidFixture {
+        pid,
+        saved_pid: current_pid(),
+    };
+    {
+        let mut table = PROCESS_TABLE.lock();
+        let prev = table[pid].replace(Arc::clone(&process));
+        drop(table);
+        drop(prev);
+    }
+    set_current_pid(Some(pid));
+
+    // 1) Committed brk heap and committed [stack] accept PROT_READ and PROT_READ|PROT_WRITE
+    //    (both single-page and multi-page ranges).
+    assert_eq!(sys_mprotect(brk_base, PAGE_SIZE, PROT_READ), Ok(0));
+    assert_eq!(
+        sys_mprotect(brk_base, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE),
+        Ok(0)
+    );
+    assert_eq!(sys_mprotect(stack_floor, PAGE_SIZE, PROT_READ), Ok(0));
+    assert_eq!(
+        sys_mprotect(stack_floor, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE),
+        Ok(0)
+    );
+
+    // 2) Committed [stack] stays strictly non-executable (EPERM).
+    assert_eq!(
+        sys_mprotect(stack_floor, PAGE_SIZE, PROT_READ | PROT_EXEC),
+        Err(SyscallError::EPERM)
+    );
+
+    // 3) PROT_NONE on committed brk/[stack] and uncommitted ranges return ENOMEM.
+    assert_eq!(
+        sys_mprotect(brk_base, PAGE_SIZE, PROT_NONE),
+        Err(SyscallError::ENOMEM)
+    );
+    assert_eq!(
+        sys_mprotect(stack_floor, PAGE_SIZE, PROT_NONE),
+        Err(SyscallError::ENOMEM)
+    );
+    assert_eq!(
+        sys_mprotect(stack_floor - PAGE_SIZE, PAGE_SIZE, PROT_READ | PROT_WRITE),
+        Err(SyscallError::ENOMEM)
+    );
+    assert_eq!(
+        sys_mprotect(brk_base + 3 * PAGE_SIZE, PAGE_SIZE, PROT_READ | PROT_WRITE),
+        Err(SyscallError::ENOMEM)
+    );
+
+    // 4) In-flight brk / stack-grow reservations return EAGAIN for the matching region.
+    {
+        mm_arc.lock().brk_in_progress = true;
+        assert_eq!(
+            sys_mprotect(brk_base, PAGE_SIZE, PROT_READ),
+            Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(sys_mprotect(stack_floor, PAGE_SIZE, PROT_READ), Ok(0));
+        mm_arc.lock().brk_in_progress = false;
+    }
+    {
+        mm_arc.lock().stack_grow_in_progress = true;
+        assert_eq!(
+            sys_mprotect(stack_floor, PAGE_SIZE, PROT_READ),
+            Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(sys_mprotect(brk_base, PAGE_SIZE, PROT_READ), Ok(0));
+        mm_arc.lock().stack_grow_in_progress = false;
+    }
 
     let mm = mm_arc.lock();
     assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
