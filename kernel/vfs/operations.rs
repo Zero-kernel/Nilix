@@ -6933,10 +6933,46 @@ impl Vfs {
         }
         matches!(
             fstype,
-            Some(
-                "tmpfs" | "ramfs" | "proc" | "sysfs" | "devpts" | "mqueue" | "cgroup2" | "overlay"
-            )
+            Some("tmpfs" | "ramfs" | "proc" | "sysfs" | "devpts" | "mqueue" | "overlay")
         )
+    }
+
+    /// Linux `mnt_already_visible` (`fs/namespace.c`): verify that an
+    /// unprivileged user namespace already has a root-mounted, unmasked
+    /// instance of `fs_name` (`"proc"` or `"sysfs"`) with no `MNT_LOCKED`
+    /// child mounts hiding any subpath, and return its restrictive mount flags
+    /// (`MS_RDONLY | MS_NOSUID | MS_NOEXEC | MS_NODEV`) to inherit.
+    fn fs_fully_visible_in_ns(
+        &self,
+        context: &OperationContext,
+        fs_name: &str,
+    ) -> Result<u64, SyscallError> {
+        const MS_RDONLY: u64 = 1;
+        const MS_NOSUID: u64 = 2;
+        const MS_NODEV: u64 = 4;
+        const MS_NOEXEC: u64 = 8;
+        const RESTRICTIVE_MASK: u64 = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC;
+
+        let table = self
+            .ensure_namespace_table(context.mount_namespace())
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let view = table.read_view();
+        for m in view.mounts.values() {
+            if m.fs.fs_type() != fs_name {
+                continue;
+            }
+            if m.root_inode().ino() != m.fs.root_inode().ino() {
+                continue;
+            }
+            let has_locked_child = view
+                .mounts
+                .values()
+                .any(|c| c.parent_id == m.id && c.is_locked());
+            if !has_locked_child {
+                return Ok(m.flags() & RESTRICTIVE_MASK);
+            }
+        }
+        Err(SyscallError::EPERM)
     }
 
     /// Exhaustive hardlink-identity predicate shared by mount and unmount
@@ -10906,6 +10942,15 @@ impl Vfs {
                 let mount_net_ns = context
                     .with_process(|process| Arc::clone(&process.lock().net_ns))
                     .unwrap_or_else(kernel_core::net_namespace::current_or_root_net_ns);
+                if !context.user_namespace().is_root() {
+                    if !context
+                        .user_namespace()
+                        .is_same_or_ancestor_of(mount_net_ns.owner_user_ns())
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
+                    mount_flags |= self.fs_fully_visible_in_ns(&context, "sysfs")?;
+                }
                 crate::sysfs::SysFs::try_new_for_net_ns(mount_net_ns)
                     .map_err(crate::manager::fs_error_to_syscall)?
             }
@@ -10948,6 +10993,15 @@ impl Vfs {
                             })
                     })
                     .unwrap_or_else(|| Arc::clone(&kernel_core::ROOT_PID_NAMESPACE));
+                if !context.user_namespace().is_root() {
+                    if !context
+                        .user_namespace()
+                        .is_same_or_ancestor_of(mount_pid_ns.owner_user_ns())
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
+                    mount_flags |= self.fs_fully_visible_in_ns(&context, "proc")?;
+                }
                 crate::procfs::ProcFs::try_new_for_pid_ns(mount_pid_ns)
                     .map_err(crate::manager::fs_error_to_syscall)?
             }
@@ -12506,6 +12560,59 @@ impl Vfs {
                 detached_plan_idx
                     .try_reserve(plan_len)
                     .map_err(|_| SyscallError::ENOMEM)?;
+                // Close `MS_BIND | MS_REC + open(dirfd) + umount2(MNT_DETACH)`
+                // `MNT_LOCKED` child-mount bypass: when a non-root userns
+                // detaches an unlocked mount whose subtree contains `MNT_LOCKED`
+                // descendants, reject with `EBUSY` before mutating any mount
+                // table if any ancestor of a locked child has external live
+                // references (open dirfd/cwd/root) that could otherwise read
+                // through the uncovered mount point.
+                if !is_root_userns_priv && detach_plan.as_slice().iter().any(|e| e.is_locked) {
+                    let mut has_locked_sub: mm::AdmittedVec<bool> =
+                        mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                    has_locked_sub
+                        .try_reserve(plan_len)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    for e in detach_plan.as_slice() {
+                        has_locked_sub
+                            .push_reserved(e.is_locked)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                    for &u in topo_order.as_slice() {
+                        if has_locked_sub.as_slice()[u] {
+                            if let Some(p_idx) = parent_plan_idx.as_slice()[u] {
+                                has_locked_sub.as_mut_slice()[p_idx] = true;
+                            }
+                        }
+                    }
+                    let mut check_idx = 0usize;
+                    while check_idx < commit_order.len() {
+                        let cur_ns_id =
+                            detach_plan.as_slice()[commit_order.as_slice()[check_idx]].ns_id;
+                        let dtbl = &detach_plan.as_slice()[commit_order.as_slice()[check_idx]].table;
+                        let run_start = check_idx;
+                        while check_idx < commit_order.len()
+                            && detach_plan.as_slice()[commit_order.as_slice()[check_idx]].ns_id
+                                == cur_ns_id
+                        {
+                            check_idx += 1;
+                        }
+                        let vview = dtbl.read_view();
+                        for &orig_idx in &commit_order.as_slice()[run_start..check_idx] {
+                            if !has_locked_sub.as_slice()[orig_idx] {
+                                continue;
+                            }
+                            let mid = detach_plan.as_slice()[orig_idx].mount_id;
+                            if let Some(m) = vview.mounts.get(&mid) {
+                                let expected = expected_refs.as_slice()[orig_idx]
+                                    + usize::from(Arc::ptr_eq(&target.mount, m));
+                                if Arc::strong_count(m) > expected {
+                                    return Err(SyscallError::EBUSY);
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut splice_idx = 0usize;
                 let mut ord_idx = 0usize;
                 while ord_idx < commit_order.len() {
@@ -32664,6 +32771,13 @@ impl Vfs {
             || new_root.inode.ino() != new_root.mount.root_inode().ino()
             || new_root.mount.parent.is_none()
             || new_root.mount.is_locked()
+            || root.mount.propagation() == crate::path::MOUNT_PROP_SHARED
+            || new_root.mount.propagation() == crate::path::MOUNT_PROP_SHARED
+            || new_root
+                .mount
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.propagation() == crate::path::MOUNT_PROP_SHARED)
             || put_old.mount.id != new_root.mount.id
             || !beneath
         {
@@ -32823,6 +32937,14 @@ impl Vfs {
                     || !view.mounts.contains_key(&cn.mount.id)
                     || cn.inode.ino() != cn.mount.root_inode().ino()
                     || cn.mount.parent.is_none()
+                    || cn.mount.is_locked()
+                    || root.mount.propagation() == crate::path::MOUNT_PROP_SHARED
+                    || cn.mount.propagation() == crate::path::MOUNT_PROP_SHARED
+                    || cn
+                        .mount
+                        .parent
+                        .as_ref()
+                        .is_some_and(|p| p.propagation() == crate::path::MOUNT_PROP_SHARED)
                     || co.mount.id != cn.mount.id
                 {
                     return Err(FsError::Invalid);
@@ -69372,6 +69494,96 @@ mod tests {
             unlocked_fs_id,
             "owned_mnt_ns root must point to the pivoted unlocked filesystem"
         );
+    }
+
+    #[test]
+    fn unpriv_userns_clone_locks_only_children_downgrades_shared_and_blocks_cgroup2() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        assert!(!Vfs::mount_allowed_in_unpriv_userns(Some("cgroup2"), 0));
+        assert!(Vfs::mount_allowed_in_unpriv_userns(Some("tmpfs"), 0));
+        assert!(Vfs::mount_allowed_in_unpriv_userns(Some("proc"), 0));
+        assert!(Vfs::mount_allowed_in_unpriv_userns(Some("sysfs"), 0));
+
+        vfs.create_trusted("/u_child", FileMode::directory(0o755))
+            .expect("mkdir /u_child");
+        vfs.mount_syscall_with_context(
+            Some("ramfs"),
+            "/u_child",
+            Some("ramfs"),
+            0,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount /u_child");
+        // Mark the child mount SHARED with a non-zero peer group so we verify
+        // cross-userns `CL_SLAVE` downgrade (`SHARED -> SLAVE`).
+        vfs.mount_syscall_with_context(
+            None,
+            "/u_child",
+            None,
+            1 << 20, // MS_SHARED
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("make /u_child shared");
+
+        let ns = Arc::clone(&*ROOT_MNT_NAMESPACE);
+        let orig_table = vfs
+            .ensure_namespace_table(&ns)
+            .expect("ensure root ns table");
+        let child_rp = vfs
+            .lookup_using(
+                "/u_child",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /u_child");
+        let child_mid = child_rp.mount.id;
+        let orig_pg = child_rp.mount.peer_group();
+        assert_eq!(child_rp.mount.propagation(), path::MOUNT_PROP_SHARED);
+        assert_ne!(orig_pg, 0);
+        drop(child_rp);
+
+        let retirement = vfs.retirement().expect("retirement");
+        let cloned_table = path::NamespaceMountTable::try_new_with_lock(
+            99468,
+            Some(&orig_table),
+            true,
+            &retirement,
+        )
+        .expect("clone namespace table across userns");
+        {
+            let cloned_view = cloned_table.view.read();
+            let cloned_root_id = cloned_view.root.expect("cloned root id");
+            let cloned_root = cloned_view
+                .mounts
+                .get(&cloned_root_id)
+                .expect("cloned root mount present");
+            assert!(
+                !cloned_root.is_locked(),
+                "inherited namespace root must remain unlocked so pivot_root + umount2(old_root) works"
+            );
+            let cloned_child = cloned_view
+                .mounts
+                .get(&child_mid)
+                .expect("cloned child mount present");
+            assert!(
+                cloned_child.is_locked(),
+                "inherited non-root child mount must carry MNT_LOCKED"
+            );
+            assert_eq!(
+                cloned_child.propagation(),
+                path::MOUNT_PROP_SLAVE,
+                "SHARED mount cloned across userns must downgrade to SLAVE"
+            );
+            assert_eq!(cloned_child.peer_group(), 0);
+            assert_eq!(cloned_child.master_group(), orig_pg);
+        }
+        vfs.drain_pending_fs_shutdowns();
     }
 }
 

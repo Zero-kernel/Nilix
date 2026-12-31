@@ -24681,7 +24681,7 @@ pub fn syscall_entry_prepare(
                     c.cap_permitted,
                     c.cap_inheritable,
                     c.supplementary_groups.is_empty(),
-                    !c.setgroups_denied && !proc.user_ns.is_setgroups_denied(),
+                    !c.setgroups_denied && proc.user_ns.may_setgroups(),
                     fsuid == euid && c.dac_origins.uid().fs_matches_effective(),
                     fsgid == egid && c.dac_origins.gid().fs_matches_effective(),
                 )),
@@ -31500,7 +31500,7 @@ pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), Credential
         (Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns))
     };
     let old = credentials.mutate(|creds| {
-        if creds.setgroups_denied || user_ns.is_setgroups_denied() || !creds.has_cap(CAP_SETGID) {
+        if creds.setgroups_denied || !user_ns.may_setgroups() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
 
@@ -31545,7 +31545,7 @@ pub fn add_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
         (Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns))
     };
     credentials.mutate(|creds| {
-        if creds.setgroups_denied || user_ns.is_setgroups_denied() || !creds.has_cap(CAP_SETGID) {
+        if creds.setgroups_denied || !user_ns.may_setgroups() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
 
@@ -31590,7 +31590,7 @@ pub fn remove_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
         (proc.shared_credentials(), Arc::clone(&proc.user_ns))
     };
     credentials.mutate(|creds| {
-        if creds.setgroups_denied || user_ns.is_setgroups_denied() || !creds.has_cap(CAP_SETGID) {
+        if creds.setgroups_denied || !user_ns.may_setgroups() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
         let gid = creds.group_for_edit(&user_ns, gid)?;

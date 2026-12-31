@@ -3004,28 +3004,49 @@ impl NamespaceMountTable {
                     (Some(_), None) => return Err(FsError::Invalid),
                 };
                 let owner = src_mount.lifecycle().try_acquire_owner()?;
+                let src_prop = src_mount.propagation();
+                let src_pg = src_mount.peer_group();
+                let src_mg = src_mount.master_group();
+                // Linux `copy_mnt_ns` (`CL_SLAVE`): mounts cloned across a user
+                // namespace boundary cannot propagate events back to the
+                // more-privileged parent peer group; downgrade SHARED -> SLAVE.
+                let downgrade_to_slave = lock_inherited && src_prop == MOUNT_PROP_SHARED;
+                let effective_prop = if downgrade_to_slave {
+                    MOUNT_PROP_SLAVE
+                } else {
+                    src_prop
+                };
                 let cloned = Mount::try_represent_with_root_fs_state_idmap_and_owner(
                     cur_id,
                     src_mount.fs.clone(),
                     src_mount.root.clone(),
                     attachment.as_ref(),
                     src_mount.flags(),
-                    src_mount.propagation(),
+                    effective_prop,
                     Arc::clone(&src_mount.state.fs_state),
                     src_mount.state.source.clone(),
                     src_mount.state.idmap.clone(),
                     owner,
                     retirement,
                 )?;
-                let src_pg = src_mount.peer_group();
-                if src_pg != 0 {
-                    cloned.state.peer_group.store(src_pg, Ordering::Release);
+                if downgrade_to_slave {
+                    cloned.state.peer_group.store(0, Ordering::Release);
+                    let master = if src_pg != 0 { src_pg } else { src_mg };
+                    if master != 0 {
+                        cloned.state.master_group.store(master, Ordering::Release);
+                    }
+                } else {
+                    if src_pg != 0 {
+                        cloned.state.peer_group.store(src_pg, Ordering::Release);
+                    }
+                    if src_mg != 0 {
+                        cloned.state.master_group.store(src_mg, Ordering::Release);
+                    }
                 }
-                let src_mg = src_mount.master_group();
-                if src_mg != 0 {
-                    cloned.state.master_group.store(src_mg, Ordering::Release);
-                }
-                if lock_inherited || src_mount.is_locked() {
+                // Linux `copy_mnt_ns`: only non-root child mounts inherit
+                // `MNT_LOCKED` so `pivot_root` + `umount2(old_root, MNT_DETACH)`
+                // can still detach the inherited namespace root once unlocked.
+                if (lock_inherited && src_mount.parent.is_some()) || src_mount.is_locked() {
                     cloned.mark_locked();
                 }
                 if let Some(track) = src_mount.covered_leaf_track() {

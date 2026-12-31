@@ -1988,13 +1988,22 @@ mod unshare_nproc_rollback_tests {
         assert_eq!(sys_unshare(CLONE_NEWUTS), Err(SyscallError::EPERM));
 
         // 2. Enter a new user namespace: grants full namespace-scoped caps,
-        //    never root-namespace admin, and never mount admin over root mnt_ns.
+        //    never root-namespace admin, never mount admin over root mnt_ns,
+        //    and blocks `setgroups(2)` before `gid_map` is set (CVE-2014-8989).
         assert_eq!(sys_unshare(CLONE_NEWUSER), Ok(0));
         assert!(!caller_has_root_ns_admin());
         assert!(caller_has_current_ns_admin());
         assert!(
             !current_has_mount_admin(),
             "must remain denied on inherited root mount namespace"
+        );
+        assert!(
+            !caller.lock().user_ns.may_setgroups(),
+            "CVE-2014-8989: setgroups must remain denied before gid_map is written"
+        );
+        assert_eq!(
+            crate::process::set_current_supplementary_groups(&[]),
+            Err(crate::process::CredentialsError::PermissionDenied)
         );
         {
             let auth = caller_creds.begin_authorization();

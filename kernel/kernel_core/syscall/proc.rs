@@ -1377,9 +1377,10 @@ fn sys_clone_with_extra(
         return Err(SyscallError::EPERM);
     }
 
-    // CLONE_NEWUSER cannot be combined with CLONE_THREAD
-    if flags & CLONE_NEWUSER != 0 && flags & CLONE_THREAD != 0 {
-        kprintln!("[sys_clone] CLONE_NEWUSER cannot be combined with CLONE_THREAD");
+    // CLONE_NEWUSER cannot be combined with CLONE_THREAD or CLONE_FS
+    // (Linux `copy_process`: prevents sharing root/cwd with an unprivileged child userns).
+    if flags & CLONE_NEWUSER != 0 && (flags & CLONE_THREAD != 0 || flags & CLONE_FS != 0) {
+        kprintln!("[sys_clone] CLONE_NEWUSER cannot be combined with CLONE_THREAD or CLONE_FS");
         return Err(SyscallError::EINVAL);
     }
 
@@ -8730,7 +8731,7 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
                 if let Some(c) = proc.try_credentials_read() {
                     let has_cap_setgid = (c.cap_effective & (1u64 << 6)) != 0;
                     if !c.setgroups_denied
-                        && !proc.user_ns.is_setgroups_denied()
+                        && proc.user_ns.may_setgroups()
                         && has_cap_setgid
                         && c.supplementary_groups.is_empty()
                     {

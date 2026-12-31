@@ -871,6 +871,14 @@ impl UserNamespace {
         false
     }
 
+    /// Linux `userns_may_setgroups`: a non-root user namespace may only alter
+    /// supplementary groups after `gid_map` has been established and while
+    /// `setgroups` has not been denied (CVE-2014-8989).
+    #[inline]
+    pub fn may_setgroups(&self) -> bool {
+        self.is_root() || (!self.is_setgroups_denied() && self.gid_map_is_set())
+    }
+
     /// Translate a host UID into this namespace's UID.
     ///
     /// # Arguments
