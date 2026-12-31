@@ -18149,6 +18149,12 @@ pub fn last_allocated_global_pid() -> ProcessId {
     }
 }
 
+/// Test-only helper to set `NEXT_PID_HINT` and return the previous value.
+#[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
+pub fn set_next_pid_hint_for_test(hint: ProcessId) -> ProcessId {
+    core::mem::replace(&mut *NEXT_PID_HINT.lock(), hint)
+}
+
 /// 下一个可用的进程 generation（单调递增，永不复用）。
 ///
 /// 每个新进程实例（包括 PID 复用场景）获得唯一的 generation 值，

@@ -18596,6 +18596,7 @@ mod thread_listing_tests {
         {
             use kernel_core::pid_namespace::{assign_pid_chain, detach_pid_chain};
             use kernel_core::{PidNamespace, ROOT_PID_NAMESPACE};
+            let prev_hint = process::set_next_pid_hint_for_test(pid + 1);
             let root_pinned_fs =
                 ProcFs::try_new_for_pid_ns(ROOT_PID_NAMESPACE.clone()).expect("root procfs");
             let root_sys = root_pinned_fs
@@ -18609,10 +18610,6 @@ mod thread_listing_tests {
                     .lookup(&root_kernel, "ns_last_pid")
                     .expect("root ns_last_pid"),
             );
-            let expected_global = process::last_allocated_global_pid();
-            assert!(expected_global > 0);
-            assert_eq!(root_last_pid, alloc::format!("{expected_global}\n"));
-
             let child_ns = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).expect("child ns");
             let chain = assign_pid_chain(child_ns.clone(), pid).expect("child pid chain");
             let child_fs = ProcFs::try_new_for_pid_ns(child_ns).expect("child procfs");
@@ -18625,8 +18622,10 @@ mod thread_listing_tests {
                     .lookup(&child_kernel, "ns_last_pid")
                     .expect("child ns_last_pid"),
             );
-            assert_eq!(child_last_pid, "1\n");
             detach_pid_chain(&chain, pid);
+            process::set_next_pid_hint_for_test(prev_hint);
+            assert_eq!(root_last_pid, alloc::format!("{pid}\n"));
+            assert_eq!(child_last_pid, "1\n");
         }
 
         process::set_current_pid(prev_pid);
