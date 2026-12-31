@@ -3014,9 +3014,28 @@ impl PageTableManager {
     /// MUST issue a cross-CPU TLB shootdown before decrementing refcounts or
     /// freeing any returned frame. Skips any supervisor-owned or huge-page
     /// subtree.
+    /// Unmap all user leaf entries in `[start, start + len)` without flushing TLB,
+    /// invoking `on_frame(page, frame)` for each removed physical frame.
     pub fn unmap_user_range_no_flush<F>(&mut self, start: VirtAddr, len: usize, mut on_frame: F)
     where
         F: FnMut(Page<Size4KiB>, PhysFrame<Size4KiB>),
+    {
+        self.unmap_user_range_with_flags_no_flush(start, len, |page, frame, _flags| {
+            on_frame(page, frame);
+        });
+    }
+
+    /// Unmap all user leaf entries in `[start, start + len)` without flushing TLB,
+    /// atomically clearing each present user leaf via `AtomicU64::swap(0, AcqRel)`
+    /// and passing the cleared entry's final [`PageTableFlags`] (including any
+    /// hardware `DIRTY` bit set before clear) to `on_frame`.
+    pub fn unmap_user_range_with_flags_no_flush<F>(
+        &mut self,
+        start: VirtAddr,
+        len: usize,
+        mut on_frame: F,
+    ) where
+        F: FnMut(Page<Size4KiB>, PhysFrame<Size4KiB>, PageTableFlags),
     {
         if len == 0 || (start.as_u64() & 0xfff) != 0 || (len & 0xfff) != 0 {
             return;
@@ -3075,7 +3094,11 @@ impl PageTableManager {
                         && page_table_frame_address_valid(pde.addr().as_u64())
                     {
                         let base_phys = pde.addr().as_u64() & !0x1f_ffff;
-                        pde.set_unused();
+                        let old_raw = unsafe {
+                            &*(pde as *mut PageTableEntry as *const core::sync::atomic::AtomicU64)
+                        }
+                        .swap(0, core::sync::atomic::Ordering::AcqRel);
+                        let cleared_flags = PageTableFlags::from_bits_truncate(old_raw);
                         let _ = crate::rmap::rmap_remove_pte_huge_2m(
                             base_phys,
                             self.root_phys,
@@ -3088,7 +3111,7 @@ impl PageTableManager {
                             let page = Page::containing_address(VirtAddr::new(
                                 cur_v + (offset as u64) * 4096,
                             ));
-                            on_frame(page, frame);
+                            on_frame(page, frame, cleared_flags);
                         }
                     } else if user_parent(f2)
                         && !f2.contains(PageTableFlags::HUGE_PAGE)
@@ -3105,7 +3128,15 @@ impl PageTableManager {
                                     continue;
                                 }
                                 let frame = PhysFrame::containing_address(pte.addr());
-                                pte.set_unused();
+                                // Atomically clear the leaf PTE so any hardware DIRTY bit set
+                                // by a concurrent sibling thread up to the moment of unmap is
+                                // captured without a harvest-before-clear race window.
+                                let old_raw = unsafe {
+                                    &*(pte as *mut PageTableEntry
+                                        as *const core::sync::atomic::AtomicU64)
+                                }
+                                .swap(0, core::sync::atomic::Ordering::AcqRel);
+                                let cleared_flags = PageTableFlags::from_bits_truncate(old_raw);
                                 let va = cur_v + (offset as u64) * 4096;
                                 let _ = crate::rmap::rmap_remove_pte(
                                     frame.start_address().as_u64(),
@@ -3113,7 +3144,7 @@ impl PageTableManager {
                                     va as usize,
                                 );
                                 let page = Page::containing_address(VirtAddr::new(va));
-                                on_frame(page, frame);
+                                on_frame(page, frame, cleared_flags);
                             } else {
                                 let raw_pte =
                                     unsafe { *(pte as *const PageTableEntry as *const u64) };
@@ -3132,7 +3163,7 @@ impl PageTableManager {
                                             va as usize,
                                         );
                                         let page = Page::containing_address(VirtAddr::new(va));
-                                        on_frame(page, frame);
+                                        on_frame(page, frame, PageTableFlags::empty());
                                     }
                                 }
                             }
@@ -4911,6 +4942,26 @@ impl PageTableManager {
         [Option<PhysFrame<Size4KiB>>; 2],
         usize,
     ) {
+        let (leaf, pruned, pruned_len) =
+            self.unmap_single_user_page_with_flags_and_prune_no_flush(start);
+        (leaf.map(|(f, _)| f), pruned, pruned_len)
+    }
+
+    /// Single-page leaf unmap + empty PT/PD pruning without TLB flush, atomically
+    /// clearing a present user PTE via `AtomicU64::swap(0, AcqRel)` and returning
+    /// its final [`PageTableFlags`] alongside the removed frame.
+    ///
+    /// # Safety
+    ///
+    /// Same caller contract as [`Self::unmap_single_user_page_and_prune_no_flush`].
+    pub unsafe fn unmap_single_user_page_with_flags_and_prune_no_flush(
+        &mut self,
+        start: VirtAddr,
+    ) -> (
+        Option<(PhysFrame<Size4KiB>, PageTableFlags)>,
+        [Option<PhysFrame<Size4KiB>>; 2],
+        usize,
+    ) {
         let start_u = start.as_u64();
         if (start_u & 0xfff) != 0
             || start_u
@@ -4985,8 +5036,11 @@ impl PageTableManager {
                 None
             } else {
                 let frame = PhysFrame::containing_address(pte.addr());
-                pte.set_unused();
-                Some(frame)
+                let old_raw = (&*(pte as *mut PageTableEntry
+                    as *const core::sync::atomic::AtomicU64))
+                    .swap(0, core::sync::atomic::Ordering::AcqRel);
+                let cleared_flags = PageTableFlags::from_bits_truncate(old_raw);
+                Some((frame, cleared_flags))
             }
         } else {
             let raw_pte = *(pte as *const PageTableEntry as *const u64);
@@ -4999,14 +5053,14 @@ impl PageTableManager {
                 if phys.as_u64() != 0 {
                     let frame = PhysFrame::containing_address(phys);
                     pte.set_unused();
-                    Some(frame)
+                    Some((frame, PageTableFlags::empty()))
                 } else {
                     None
                 }
             }
         };
 
-        if let Some(frame) = removed_leaf {
+        if let Some((frame, _)) = removed_leaf {
             let _ = crate::rmap::rmap_remove_pte(
                 frame.start_address().as_u64(),
                 self.root_phys,
@@ -10285,6 +10339,72 @@ mod tests {
             mgr.update_user_page_flags_no_flush(page, |f| Some(f)),
             Err(UpdateFlagsError::PageNotMapped)
         ));
+    }
+
+    /// Regression test for #446 (`kc-memory-syscalls-8`): atomic leaf clear
+    /// in both range and single-page unmap helpers must return the cleared
+    /// PTE's `DIRTY` bit so writable `MAP_SHARED` file writes cannot be lost
+    /// between a prior harvest and leaf teardown.
+    #[test]
+    fn unmap_with_flags_atomically_captures_dirty_bit_on_clear() {
+        let mut arena = HostedPtArena::new();
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 10,
+        };
+        let va0 = VirtAddr::new(0x0080_0000);
+        let va1 = VirtAddr::new(0x0080_1000);
+        let va2 = VirtAddr::new(0x0080_2000);
+        let clean_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        let f0 = PhysFrame::containing_address(PhysAddr::new(0x2100_0000));
+        let f1 = PhysFrame::containing_address(PhysAddr::new(0x2100_1000));
+        let f2 = PhysFrame::containing_address(PhysAddr::new(0x2100_2000));
+        mgr.map_user_pages_no_flush(
+            Page::containing_address(va0),
+            &[f0, f1, f2],
+            clean_flags,
+            3,
+            &mut alloc,
+        )
+        .expect("map va0..va2");
+        // Simulate hardware setting DIRTY on va0 and va2 (leaving va1 clean).
+        mgr.update_user_page_flags_no_flush(Page::containing_address(va0), |f| {
+            Some(f | PageTableFlags::DIRTY)
+        })
+        .expect("mark va0 dirty");
+        mgr.update_user_page_flags_no_flush(Page::containing_address(va2), |f| {
+            Some(f | PageTableFlags::DIRTY)
+        })
+        .expect("mark va2 dirty");
+
+        // Range unmap captures DIRTY on va0 and clean on va1.
+        let mut observed = alloc::vec::Vec::new();
+        mgr.unmap_user_range_with_flags_no_flush(va0, 0x2000, |page, frame, flags| {
+            observed.push((
+                page.start_address().as_u64(),
+                frame.start_address().as_u64(),
+                flags.contains(PageTableFlags::DIRTY),
+            ));
+        });
+        assert_eq!(
+            observed,
+            alloc::vec![
+                (0x0080_0000, 0x2100_0000, true),
+                (0x0080_1000, 0x2100_1000, false)
+            ]
+        );
+        assert!(mgr.translate_with_flags(va0).is_none());
+        assert!(mgr.translate_with_flags(va1).is_none());
+
+        // Single-page unmap+prune captures DIRTY on va2 and clears the leaf.
+        let (removed, _pruned, _pruned_len) =
+            unsafe { mgr.unmap_single_user_page_with_flags_and_prune_no_flush(va2) };
+        let (rf, rflags) = removed.expect("va2 removed");
+        assert_eq!(rf.start_address().as_u64(), 0x2100_2000);
+        assert!(rflags.contains(PageTableFlags::DIRTY));
+        assert!(mgr.translate_with_flags(va2).is_none());
     }
 }
 
