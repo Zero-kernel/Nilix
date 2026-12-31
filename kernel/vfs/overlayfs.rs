@@ -10067,4 +10067,516 @@ mod tests {
             "upper file must remain intact when lower existence check returns Io"
         );
     }
+
+    #[test]
+    fn overlay_unpriv_userns_creds_dac_groups_and_metacopy_promotion() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let lower_fs = RamFs::try_new().expect("lower ramfs");
+        let upper_fs = RamFs::try_new().expect("upper ramfs");
+        let lower_root = lower_fs.root_inode();
+        let cfg = OverlayConfig {
+            metacopy: true,
+            redirect_dir: RedirectDirMode::On,
+            ..OverlayConfig::default()
+        };
+
+        let (upper_dir, work_dir) = {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            let upper_dir = upper_fs
+                .create(
+                    &upper_fs.root_inode(),
+                    "upper",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .expect("upper dir");
+            let work_dir = upper_fs
+                .create(
+                    &upper_fs.root_inode(),
+                    "work",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .expect("work dir");
+
+            let make_owned = |name: &str, mode: u16, uid: u32, gid: u32, data: &[u8]| {
+                let f = lower_fs
+                    .create(&lower_root, name, FileMode::regular(mode), &ctx)
+                    .expect("create lower file");
+                f.write_at(0, data).expect("write lower file");
+                f.setattr(
+                    &SetAttr {
+                        mode: Some(mode),
+                        uid: Some(uid),
+                        gid: Some(gid),
+                        atime: None,
+                        mtime: None,
+                        clear_setid: false,
+                    },
+                    &ctx,
+                )
+                .expect("chown lower file");
+            };
+
+            // Unmapped host-uid-0 0o600 file: unreadable even with DAC caps.
+            make_owned("root_secret.txt", 0o600, 0, 0, b"root-secret");
+            // Mapped host-uid-1001 0o600 files: readable with cap_dac_read_search, denied without caps.
+            make_owned("mapped_peer.txt", 0o600, 1001, 1001, b"peer-secret");
+            make_owned("mapped_peer_nocaps.txt", 0o600, 1001, 1001, b"peer-nocaps");
+            // Mapped uid-1001 gid-2000 0o040 files: readable via supplementary group 2000 when caps are false.
+            make_owned("group_file.txt", 0o040, 1001, 2000, b"group-readable");
+            make_owned("group_file_denied.txt", 0o040, 1001, 2000, b"group-denied");
+            // Unmapped host-uid-0 0o600 lower backing a pre-existing metacopy upper.
+            make_owned("meta_secret.txt", 0o600, 0, 0, b"metacopy-secret");
+
+            let meta_upper = upper_fs
+                .create(
+                    &upper_dir,
+                    "meta_secret.txt",
+                    FileMode::regular(0o644),
+                    &ctx,
+                )
+                .expect("create upper metacopy");
+            meta_upper
+                .setattr(
+                    &SetAttr {
+                        mode: Some(0o644),
+                        uid: Some(1000),
+                        gid: Some(1000),
+                        atime: None,
+                        mtime: None,
+                        clear_setid: false,
+                    },
+                    &ctx,
+                )
+                .expect("chown upper metacopy");
+            mark_file_metacopy_cfg(
+                &cfg,
+                &(Arc::clone(&upper_fs) as Arc<dyn FileSystem>),
+                &meta_upper,
+            )
+            .expect("mark metacopy xattr");
+
+            (upper_dir, work_dir)
+        };
+
+        let root_user_ns = kernel_core::user_namespace::root_user_namespace();
+        let child_user_ns =
+            kernel_core::user_namespace::UserNamespace::new_child(root_user_ns.clone())
+                .expect("child user_ns");
+        // Map host uid/gid 1000..1002 and 2000 into child_user_ns (leaving host 0 unmapped).
+        let mappings = || {
+            // lint-fallible: BOUNDED(test-only fixture)
+            alloc::vec![
+                kernel_core::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 2,
+                },
+                kernel_core::user_namespace::UidGidMapping {
+                    ns_id: 1000,
+                    host_id: 2000,
+                    count: 1,
+                },
+            ]
+        };
+        child_user_ns
+            .set_uid_map_from_parent(mappings(), &root_user_ns, 0, true, true)
+            .expect("uid_map");
+        child_user_ns
+            .set_gid_map_from_parent(mappings(), &root_user_ns, 0, true, true)
+            .expect("gid_map");
+
+        let ovl = OverlayFs::try_new_with_config(
+            layers(&[OverlayLayer::standalone(
+                Arc::clone(&lower_fs) as Arc<dyn FileSystem>,
+                Arc::clone(&lower_root),
+            )]),
+            Some(OverlayLayer::standalone(
+                Arc::clone(&upper_fs) as Arc<dyn FileSystem>,
+                Arc::clone(&upper_dir),
+            )),
+            Some(OverlayLayer::standalone(
+                Arc::clone(&upper_fs) as Arc<dyn FileSystem>,
+                Arc::clone(&work_dir),
+            )),
+            cfg,
+        )
+        .expect("overlay");
+
+        // 1. Both cap_dac_override and cap_dac_read_search enabled: unmapped uid-0
+        //    0o600 lower file MUST still fail PermDenied on both full copy-up and
+        //    metacopy data promotion (`copy_up_data_with_context` & `has_metacopy_upper`).
+        ovl.set_unpriv_userns_creds(1000, 1000, &[2000], Arc::clone(&child_user_ns), true, true)
+            .expect("set_unpriv_userns_creds with caps");
+
+        let ovl_root = ovl.root_inode();
+        let root_secret = ovl
+            .lookup(&ovl_root, "root_secret.txt")
+            .expect("lookup root_secret");
+        let root_secret_node = root_secret
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("OverlayInode");
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(1000, 1000);
+            assert_eq!(
+                ovl.copy_up_full_with_context(root_secret_node, &ctx).err(),
+                Some(FsError::PermDenied),
+                "unmapped host-uid-0 0o600 lower file must fail PermDenied despite DAC caps"
+            );
+        }
+        assert_eq!(
+            ovl.copy_up_data_standalone(root_secret_node, false).err(),
+            Some(FsError::PermDenied),
+            "standalone copy-up of unmapped host-uid-0 0o600 lower file must fail PermDenied"
+        );
+
+        let meta_secret = ovl
+            .lookup(&ovl_root, "meta_secret.txt")
+            .expect("lookup meta_secret");
+        let meta_secret_node = meta_secret
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("OverlayInode");
+        {
+            let inner = meta_secret_node.inner.read();
+            assert!(
+                inner.upper.is_some() && inner.metacopy,
+                "meta_secret.txt must have has_metacopy_upper == true"
+            );
+        }
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(1000, 1000);
+            assert_eq!(
+                ovl.copy_up_data_with_context(meta_secret_node, false, &ctx)
+                    .err(),
+                Some(FsError::PermDenied),
+                "copy_up_data_with_context must enforce ensure_mounter_can_read_lower on lower_data_stat"
+            );
+        }
+        assert_eq!(
+            ovl.copy_up_data_standalone(meta_secret_node, false).err(),
+            Some(FsError::PermDenied),
+            "unlocked has_metacopy_upper promotion must enforce ensure_mounter_can_read_lower"
+        );
+        assert!(
+            meta_secret_node.inner.read().metacopy,
+            "failed metacopy promotion must keep metacopy flag intact"
+        );
+
+        // 2. Mapped host-uid-1001 0o600 file succeeds via cap_dac_read_search alone.
+        ovl.set_unpriv_userns_creds(1000, 1000, &[2000], Arc::clone(&child_user_ns), false, true)
+            .expect("set_unpriv_userns_creds read_search only");
+        let mapped_peer = ovl
+            .lookup(&ovl_root, "mapped_peer.txt")
+            .expect("lookup mapped_peer");
+        let mapped_peer_node = mapped_peer
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("OverlayInode");
+        let promoted_peer = ovl
+            .copy_up_data_standalone(mapped_peer_node, false)
+            .expect("mapped host-uid-1001 0o600 copy-up must succeed via cap_dac_read_search");
+        assert_eq!(read_all(&promoted_peer), b"peer-secret");
+        let peer_st = promoted_peer.stat().expect("peer stat");
+        assert_eq!(peer_st.uid, 1001);
+        assert_eq!(peer_st.gid, 1001);
+
+        // 3. With both DAC caps false: 0o600 peer file fails, while 0o040 gid-2000
+        //    file succeeds via supplementary group 2000.
+        ovl.set_unpriv_userns_creds(
+            1000,
+            1000,
+            &[2000],
+            Arc::clone(&child_user_ns),
+            false,
+            false,
+        )
+        .expect("set_unpriv_userns_creds no caps");
+        let peer_nocaps = ovl
+            .lookup(&ovl_root, "mapped_peer_nocaps.txt")
+            .expect("lookup peer_nocaps");
+        let peer_nocaps_node = peer_nocaps
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("OverlayInode");
+        assert_eq!(
+            ovl.copy_up_data_standalone(peer_nocaps_node, false).err(),
+            Some(FsError::PermDenied),
+            "0o600 peer file must fail PermDenied when DAC caps are false"
+        );
+
+        let group_file = ovl
+            .lookup(&ovl_root, "group_file.txt")
+            .expect("lookup group_file");
+        let group_file_node = group_file
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("OverlayInode");
+        let promoted_group = ovl.copy_up_data_standalone(group_file_node, false).expect(
+            "0o040 gid-2000 file must succeed via supplementary groups when caps are false",
+        );
+        assert_eq!(read_all(&promoted_group), b"group-readable");
+        let grp_st = promoted_group.stat().expect("group stat");
+        assert_eq!(grp_st.uid, 1001);
+        assert_eq!(grp_st.gid, 2000);
+
+        // Dropping supplementary group 2000 denies the same 0o040 gid-2000 file.
+        ovl.set_unpriv_userns_creds(1000, 1000, &[], child_user_ns, false, false)
+            .expect("set_unpriv_userns_creds no groups");
+        let group_denied = ovl
+            .lookup(&ovl_root, "group_file_denied.txt")
+            .expect("lookup group_file_denied");
+        let group_denied_node = group_denied
+            .as_any()
+            .downcast_ref::<OverlayInode>()
+            .expect("OverlayInode");
+        assert_eq!(
+            ovl.copy_up_data_standalone(group_denied_node, false).err(),
+            Some(FsError::PermDenied),
+            "0o040 gid-2000 file must fail PermDenied without supplementary group 2000"
+        );
+    }
+
+    #[test]
+    fn overlay_xino_high_ino_fallback_and_opaque_root_backing_keys() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const HIGH_INO: u64 = (1u64 << 56) + 7;
+
+        struct HighInoInode {
+            inner: Arc<dyn Inode>,
+            fs_id: u64,
+            override_ino: Option<u64>,
+            target_child_name: &'static str,
+        }
+
+        impl Inode for HighInoInode {
+            fn ino(&self) -> u64 {
+                self.override_ino.unwrap_or_else(|| self.inner.ino())
+            }
+            fn fs_id(&self) -> u64 {
+                self.fs_id
+            }
+            fn is_file(&self) -> bool {
+                self.inner.is_file()
+            }
+            fn is_dir(&self) -> bool {
+                self.inner.is_dir()
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                let mut st = self.inner.stat()?;
+                st.dev = self.fs_id;
+                if let Some(ino) = self.override_ino {
+                    st.ino = ino;
+                }
+                Ok(st)
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                let inode: Arc<dyn Inode> = self;
+                Ok(prepared.finalize(inode, flags, true))
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+                self.inner.write_at(offset, data)
+            }
+            fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+                let Some((next, mut ent)) = self.inner.readdir(offset)? else {
+                    return Ok(None);
+                };
+                if ent.name == self.target_child_name {
+                    ent.ino = HIGH_INO;
+                }
+                Ok(Some((next, ent)))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        struct HighInoFs {
+            inner: Arc<RamFs>,
+            fs_id: u64,
+            target_child_name: &'static str,
+        }
+
+        impl FileSystem for HighInoFs {
+            fn fs_id(&self) -> u64 {
+                self.fs_id
+            }
+            fn fs_type(&self) -> &'static str {
+                "high_ino_ramfs"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                Arc::try_new(HighInoInode {
+                    inner: self.inner.root_inode(),
+                    fs_id: self.fs_id,
+                    override_ino: None,
+                    target_child_name: self.target_child_name,
+                })
+                .expect("high ino root")
+            }
+            fn lookup(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                let inner_parent = parent
+                    .as_any()
+                    .downcast_ref::<HighInoInode>()
+                    .map(|p| Arc::clone(&p.inner))
+                    .ok_or(FsError::Invalid)?;
+                let child = self.inner.lookup(&inner_parent, name)?;
+                let override_ino = (name == self.target_child_name).then_some(HIGH_INO);
+                Ok(Arc::try_new(HighInoInode {
+                    inner: child,
+                    fs_id: self.fs_id,
+                    override_ino,
+                    target_child_name: self.target_child_name,
+                })
+                .map_err(|_| FsError::NoMem)?)
+            }
+        }
+
+        // Part 1: backing ino = (1 << 56) + 7 overflows 56-bit XINO encoding and
+        // must fall back deterministically into `ino_map` without `XINO_FLAG`.
+        let raw_lower = RamFs::try_new().expect("raw lower");
+        make_ramfs_file(&raw_lower, &raw_lower.root_inode(), "big.txt", b"high-ino");
+        let lower_fs_id = raw_lower.fs_id();
+        let high_lower: Arc<dyn FileSystem> = Arc::try_new(HighInoFs {
+            inner: Arc::clone(&raw_lower),
+            fs_id: lower_fs_id,
+            target_child_name: "big.txt",
+        })
+        .expect("high lower fs");
+
+        let upper_fs = RamFs::try_new().expect("upper ramfs");
+        let upper_dir = make_ramfs_dir(&upper_fs, &upper_fs.root_inode(), "upper");
+        let work_dir = make_ramfs_dir(&upper_fs, &upper_fs.root_inode(), "work");
+
+        let ovl = OverlayFs::try_new(
+            layers(&[OverlayLayer::standalone(
+                Arc::clone(&high_lower),
+                high_lower.root_inode(),
+            )]),
+            Some(OverlayLayer::standalone(
+                Arc::clone(&upper_fs) as Arc<dyn FileSystem>,
+                upper_dir,
+            )),
+            Some(OverlayLayer::standalone(
+                Arc::clone(&upper_fs) as Arc<dyn FileSystem>,
+                work_dir,
+            )),
+        )
+        .expect("overlay high ino");
+
+        assert_eq!(
+            ovl.derive_xino(lower_fs_id, HIGH_INO),
+            None,
+            "backing ino >= 2^56 must not produce a XINO encoding"
+        );
+
+        let ovl_root = ovl.root_inode();
+        let looked = ovl.lookup(&ovl_root, "big.txt").expect("lookup big.txt");
+        let fallback_ino = looked.ino();
+        assert_eq!(
+            fallback_ino & XINO_FLAG,
+            0,
+            "fallback ino must not set XINO_FLAG"
+        );
+        assert_eq!(
+            ovl.ino_map.read().get(&(lower_fs_id, HIGH_INO)).copied(),
+            Some(fallback_ino),
+            "fallback ino must be persisted in ino_map"
+        );
+        assert_eq!(ovl.ino_map.read().len(), 1);
+
+        // Readdir and repeat lookup must deterministically observe the exact same fallback ino.
+        let mut off = 0usize;
+        let mut found_readdir_ino = None;
+        while let Some((next, ent)) = ovl_root.readdir(off).expect("readdir") {
+            off = next;
+            if ent.name == "big.txt" {
+                found_readdir_ino = Some(ent.ino);
+            }
+        }
+        assert_eq!(found_readdir_ino, Some(fallback_ino));
+        let looked_again = ovl.lookup(&ovl_root, "big.txt").expect("re-lookup big.txt");
+        assert_eq!(looked_again.ino(), fallback_ino);
+        assert_eq!(ovl.ino_map.read().len(), 1);
+
+        // Part 2: opaque upper root shadows the lower root, so the lower root's
+        // `(fs_id, ino)` MUST be absent from `root_backing_keys`.
+        let lower2 = RamFs::try_new().expect("lower2");
+        make_ramfs_file(&lower2, &lower2.root_inode(), "shadowed.txt", b"hidden");
+        let upper2 = RamFs::try_new().expect("upper2");
+        let opaque_upper_dir = make_ramfs_dir(&upper2, &upper2.root_inode(), "upper");
+        let work2_dir = make_ramfs_dir(&upper2, &upper2.root_inode(), "work");
+        mark_dir_opaque_cfg(
+            &OverlayConfig::default(),
+            &(Arc::clone(&upper2) as Arc<dyn FileSystem>),
+            &opaque_upper_dir,
+        )
+        .expect("mark upper root opaque");
+
+        let ovl_opaque = OverlayFs::try_new(
+            layers(&[OverlayLayer::standalone(
+                Arc::clone(&lower2) as Arc<dyn FileSystem>,
+                lower2.root_inode(),
+            )]),
+            Some(OverlayLayer::standalone(
+                Arc::clone(&upper2) as Arc<dyn FileSystem>,
+                Arc::clone(&opaque_upper_dir),
+            )),
+            Some(OverlayLayer::standalone(
+                Arc::clone(&upper2) as Arc<dyn FileSystem>,
+                work2_dir,
+            )),
+        )
+        .expect("opaque root overlay");
+
+        let upper_root_key = (upper2.fs_id(), opaque_upper_dir.ino());
+        let shadowed_lower_root_key = (lower2.fs_id(), lower2.root_inode().ino());
+        assert!(
+            ovl_opaque
+                .root_backing_keys
+                .as_slice()
+                .contains(&upper_root_key),
+            "opaque upper root key must be present in root_backing_keys"
+        );
+        assert!(
+            !ovl_opaque
+                .root_backing_keys
+                .as_slice()
+                .contains(&shadowed_lower_root_key),
+            "shadowed lower root key must be absent from root_backing_keys when upper root is opaque"
+        );
+        assert!(
+            !ovl_opaque.is_root_backing(shadowed_lower_root_key.0, shadowed_lower_root_key.1),
+            "is_root_backing must return false for shadowed lower root"
+        );
+        assert_eq!(
+            ovl_opaque
+                .lookup(&ovl_opaque.root_inode(), "shadowed.txt")
+                .err(),
+            Some(FsError::NotFound),
+            "opaque upper root must hide lower root entries"
+        );
+    }
 }

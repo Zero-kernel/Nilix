@@ -69169,6 +69169,193 @@ mod tests {
         )
         .expect("unpriv userns overlay mount over clean lowerdir must succeed");
     }
+
+    #[test]
+    fn test_overlay_unpriv_userns_rejects_locked_child_mount_upper_work_and_root() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = crate::manager::Vfs::new();
+        let root_ramfs = crate::RamFs::try_new().expect("ramfs");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", root_ramfs)
+            .expect("mount /");
+
+        for dir in [
+            "/ovl_clean_lower",
+            "/ovl_clean_upper",
+            "/ovl_clean_work",
+            "/ovl_locked_upper",
+            "/ovl_locked_upper/hidden",
+            "/ovl_locked_work",
+            "/ovl_locked_work/hidden",
+            "/ovl_lower_mnt",
+            "/ovl_target",
+        ] {
+            let _ = vfs
+                .create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir");
+        }
+
+        let ctx_in =
+            |ns: &Arc<MountNamespace>,
+             user_ns: Option<Arc<kernel_core::user_namespace::UserNamespace>>| {
+                let mut ctx = vfs.trusted_context(ns).expect("trusted ctx");
+                ctx.set_user_namespace(user_ns);
+                ctx.has_cap_sys_admin = true;
+                ctx.cap_effective = kernel_core::process::CAP_VALID_MASK;
+                ctx.uid = Some(0);
+                ctx.gid = Some(0);
+                ctx.fsuid = Some(0);
+                ctx.fsgid = Some(0);
+                ctx.real_uid = Some(0);
+                ctx.real_gid = Some(0);
+                ctx
+            };
+
+        // Create child mounts in ROOT_MNT_NAMESPACE that become MNT_LOCKED when
+        // cloned into the child user namespace's mount namespace.
+        for mountpoint in ["/ovl_locked_upper/hidden", "/ovl_locked_work/hidden"] {
+            vfs.mount_syscall_with_context(
+                Some("tmpfs"),
+                mountpoint,
+                Some("tmpfs"),
+                0,
+                Some("size=4m"),
+                true,
+                Some(ctx_in(&ROOT_MNT_NAMESPACE, None)),
+            )
+            .expect("mount locked child tmpfs");
+        }
+
+        // Mount a tmpfs at `/ovl_lower_mnt` and a child tmpfs beneath its root
+        // so `/ovl_lower_mnt` itself is a mountpoint root (`layer_is_mount_root == true`)
+        // with a locked child mount.
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/ovl_lower_mnt",
+            Some("tmpfs"),
+            0,
+            Some("size=4m"),
+            true,
+            Some(ctx_in(&ROOT_MNT_NAMESPACE, None)),
+        )
+        .expect("mount /ovl_lower_mnt");
+        let _ = vfs
+            .create_trusted("/ovl_lower_mnt/hidden", FileMode::directory(0o755))
+            .expect("mkdir /ovl_lower_mnt/hidden");
+        vfs.mount_syscall_with_context(
+            Some("tmpfs"),
+            "/ovl_lower_mnt/hidden",
+            Some("tmpfs"),
+            0,
+            Some("size=4m"),
+            true,
+            Some(ctx_in(&ROOT_MNT_NAMESPACE, None)),
+        )
+        .expect("mount /ovl_lower_mnt/hidden");
+
+        let root_user_ns = kernel_core::user_namespace::root_user_namespace();
+        let child_user_ns =
+            kernel_core::user_namespace::UserNamespace::new_child(root_user_ns.clone())
+                .expect("child user_ns");
+        child_user_ns
+            .set_uid_map_from_parent(
+                // lint-fallible: BOUNDED(test-only fixture)
+                alloc::vec![kernel_core::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 0,
+                    count: 1,
+                }],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("uid_map");
+        child_user_ns
+            .set_gid_map_from_parent(
+                // lint-fallible: BOUNDED(test-only fixture)
+                alloc::vec![kernel_core::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 0,
+                    count: 1,
+                }],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("gid_map");
+
+        let userns_mnt_ns = kernel_core::clone_mount_namespace_with_owner(
+            ROOT_MNT_NAMESPACE.clone(),
+            child_user_ns.clone(),
+        )
+        .expect("clone userns mnt ns");
+        vfs.materialize_namespace(&userns_mnt_ns)
+            .expect("materialize userns_mnt_ns");
+
+        // (a) upperdir encloses a locked child mount -> EINVAL.
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("overlay"),
+                "/ovl_target",
+                Some("overlay"),
+                0,
+                Some(
+                    "lowerdir=/ovl_clean_lower,upperdir=/ovl_locked_upper,workdir=/ovl_clean_work"
+                ),
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()))),
+            ),
+            Err(SyscallError::EINVAL),
+            "unpriv userns overlay mount must reject upperdir hiding a locked child mount"
+        );
+
+        // (b) workdir encloses a locked child mount -> EINVAL.
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("overlay"),
+                "/ovl_target",
+                Some("overlay"),
+                0,
+                Some(
+                    "lowerdir=/ovl_clean_lower,upperdir=/ovl_clean_upper,workdir=/ovl_locked_work"
+                ),
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()))),
+            ),
+            Err(SyscallError::EINVAL),
+            "unpriv userns overlay mount must reject workdir hiding a locked child mount"
+        );
+
+        // (c) lowerdir itself is a mountpoint root (`layer_is_mount_root == true`)
+        //     with a locked child mount -> EINVAL.
+        assert_eq!(
+            vfs.mount_syscall_with_context(
+                Some("overlay"),
+                "/ovl_target",
+                Some("overlay"),
+                0,
+                Some("lowerdir=/ovl_lower_mnt"),
+                true,
+                Some(ctx_in(&userns_mnt_ns, Some(child_user_ns.clone()))),
+            ),
+            Err(SyscallError::EINVAL),
+            "unpriv userns overlay mount must reject mountpoint-root lowerdir with locked child mount"
+        );
+
+        // Clean lowerdir + upperdir + workdir succeeds.
+        vfs.mount_syscall_with_context(
+            Some("overlay"),
+            "/ovl_target",
+            Some("overlay"),
+            0,
+            Some("lowerdir=/ovl_clean_lower,upperdir=/ovl_clean_upper,workdir=/ovl_clean_work"),
+            true,
+            Some(ctx_in(&userns_mnt_ns, Some(child_user_ns))),
+        )
+        .expect("unpriv userns overlay mount over clean layers must succeed");
+    }
 }
 
 #[cfg(test)]
