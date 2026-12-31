@@ -6166,7 +6166,7 @@ static TCP_DEAD_WEAK_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// so `Option<(TcpLocalPortKey, NonZeroU32)>` packs into 16 bytes (50% less
 /// heap than `Option<((NamespaceId, u16), u32)>`, fitting 4096 active TCP
 /// connections comfortably within the 256 KiB `SocketObject` budget).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TcpLocalPortKey([u8; 10]);
 
 impl TcpLocalPortKey {
