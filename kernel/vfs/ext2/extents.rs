@@ -653,6 +653,7 @@ impl Ext2Inode {
         end: u64,
         keep_size: bool,
     ) -> Result<(), FsError> {
+        let quota = Ext2AllocationQuota::capture_for(fs);
         let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
         let _writer = self.write_lock.lock();
         self.flush_dirty_holding_write_lock_with_scratch(fs, &mut scratch, None, None)?;
@@ -673,9 +674,12 @@ impl Ext2Inode {
             let blocks = limit - logical;
             let leaves = preallocation_leaves(blocks, fs.block_size as usize)?;
             let _meta = fs.meta_lock.lock();
-            fs.check_mapping_budget(leaves)?;
-            fs.check_allocation_budget(
+            let creator_os = fs.superblock.read().creator_os;
+            let inode_uid = raw.owner_ids(creator_os).0;
+            fs.check_mapping_budget_for(leaves, quota, inode_uid)?;
+            fs.check_allocation_budget_with_reserve(
                 u32::try_from(blocks + leaves as u64).map_err(|_| FsError::NoSpace)?,
+                quota.may_use_reserve,
             )?;
         }
         let ts = ext2_now_timestamp();
@@ -705,6 +709,7 @@ impl Ext2Inode {
                 u32::try_from(logical).map_err(|_| FsError::Invalid)?,
                 ts,
                 None,
+                quota,
             )?;
             if let Some(error) = outcome.post_commit_err {
                 return Err(error);
@@ -1182,6 +1187,7 @@ struct ExtentTxBuilder {
     alloc_or_free_phys: u32,
     free_count: u32,
     mapping_delta: i8,
+    quota: Ext2AllocationQuota,
     sb_free_blocks: Option<u32>,
     gd_update: Option<(usize, Ext2GroupDesc)>,
 }
@@ -1202,6 +1208,7 @@ impl ExtentTxBuilder {
             alloc_or_free_phys: 0,
             free_count: 0,
             mapping_delta: 0,
+            quota: Ext2AllocationQuota::from_reservation(),
             sb_free_blocks: None,
             gd_update: None,
         })
@@ -1233,9 +1240,11 @@ impl ExtentTxBuilder {
         fs: &Ext2Fs,
         journal: &Ext2Journal,
         candidate: u32,
+        quota: Ext2AllocationQuota,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), FsError> {
-        fs.check_allocation_budget(1)?;
+        fs.check_allocation_budget_with_reserve(1, quota.may_use_reserve)?;
+        self.quota = quota;
         let sb = *fs.superblock.read();
         if sb.free_blocks_count == 0
             || candidate < sb.first_data_block
@@ -1627,10 +1636,11 @@ impl ExtentTxBuilder {
             free_count: self.free_count,
             mapping_delta: self.mapping_delta,
         };
-        match fs.commit_metadata_transaction_with_data(
+        match fs.commit_metadata_transaction_with_data_quota(
             journal,
             JournalMetadataPlan::Extent(&plan),
             ordered_data,
+            self.quota,
             scratch,
         ) {
             Ok(()) => {
@@ -1789,9 +1799,10 @@ impl Ext2Fs {
         &self,
         journal: &Ext2Journal,
         hint_phys: Option<u32>,
+        quota: Ext2AllocationQuota,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<u32, FsError> {
-        self.check_allocation_budget(1)?;
+        self.check_allocation_budget_with_reserve(1, quota.may_use_reserve)?;
         let sb = *self.superblock.read();
         if sb.free_blocks_count == 0 {
             return Err(FsError::NoSpace);
@@ -1863,10 +1874,15 @@ impl Ext2Fs {
         raw: &mut Ext2InodeRaw,
         journal: &mut Ext2Journal,
         inode_target: InodeWriteTarget,
+        quota: Ext2AllocationQuota,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), FsError> {
         let block_size = self.block_size as usize;
-        let first_data = self.superblock.read().first_data_block;
+        let (first_data, creator_os) = {
+            let sb = self.superblock.read();
+            (sb.first_data_block, sb.creator_os)
+        };
+        let inode_uid = raw.owner_ids(creator_os).0;
         let root = root_bytes(raw);
         let root_hdr = validate_node(&root, None, self.blocks_count, first_data)?;
         // Cap writable tree growth at depth 0 -> 1 (up to 4 * 340 = 1,360 extents
@@ -1877,12 +1893,13 @@ impl Ext2Fs {
             return Err(FsError::NotSupported);
         }
 
-        let new_block = self.extent_find_free_block_candidate(journal, None, scratch)?;
+        self.check_mapping_budget_for(1, quota, inode_uid)?;
+        let new_block = self.extent_find_free_block_candidate(journal, None, quota, scratch)?;
         let ext_max = max_entries_for_len(block_size);
 
         let mut tx = ExtentTxBuilder::try_new(block_size)?;
         tx.mapping_delta = 1;
-        tx.stage_block_alloc(self, journal, new_block, scratch)?;
+        tx.stage_block_alloc(self, journal, new_block, quota, scratch)?;
 
         // Read current disk contents of `new_block` for authentic pre-image hash,
         // then build the new child extent block carrying all prior root entries.
@@ -1963,10 +1980,18 @@ impl Ext2Fs {
         inode_target: InodeWriteTarget,
         path: &[ExtentPathLevel],
         level_idx: usize,
+        quota: Ext2AllocationQuota,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), FsError> {
         if level_idx == 0 {
-            return self.extent_grow_root_depth(inode_no, raw, journal, inode_target, scratch);
+            return self.extent_grow_root_depth(
+                inode_no,
+                raw,
+                journal,
+                inode_target,
+                quota,
+                scratch,
+            );
         }
 
         let parent_level = path[level_idx - 1];
@@ -1987,6 +2012,7 @@ impl Ext2Fs {
                 inode_target,
                 path,
                 level_idx - 1,
+                quota,
                 scratch,
             );
         }
@@ -2010,11 +2036,14 @@ impl Ext2Fs {
             return Err(FsError::Invalid);
         }
 
+        let creator_os = self.superblock.read().creator_os;
+        let inode_uid = raw.owner_ids(creator_os).0;
+        self.check_mapping_budget_for(1, quota, inode_uid)?;
         let right_block =
-            self.extent_find_free_block_candidate(journal, Some(node_block + 1), scratch)?;
+            self.extent_find_free_block_candidate(journal, Some(node_block + 1), quota, scratch)?;
         let mut tx = ExtentTxBuilder::try_new(block_size)?;
         tx.mapping_delta = 1;
-        tx.stage_block_alloc(self, journal, right_block, scratch)?;
+        tx.stage_block_alloc(self, journal, right_block, quota, scratch)?;
 
         let split_at = total / 2;
         let right_count = total - split_at;
@@ -2204,6 +2233,7 @@ impl Ext2Fs {
         file_block: u32,
         ts: u32,
         write: Option<ExtentWrite<'_>>,
+        quota: Ext2AllocationQuota,
     ) -> Result<ExtentMutateOutcome, FsError> {
         let next_block = u64::from(file_block) + 1;
         let block_size = self.block_size as usize;
@@ -2386,6 +2416,7 @@ impl Ext2Fs {
                         inode_target,
                         &path[..path_len],
                         path_len - 1,
+                        quota,
                         scratch,
                     )?;
                     continue;
@@ -2432,7 +2463,8 @@ impl Ext2Fs {
                 // Hole: find a free physical block candidate read-only, probe in-memory
                 // whether it fits/coalesces in the leaf; if full, split/grow atomically
                 // BEFORE allocating the data block.
-                let phys = self.extent_find_free_block_candidate(journal, hint_phys, scratch)?;
+                let phys =
+                    self.extent_find_free_block_candidate(journal, hint_phys, quota, scratch)?;
 
                 let mut leaf_pre_opt: Option<(u32, Ext2BlockBuf, Ext2BlockBuf)> = None;
                 let mut next_raw = *raw_guard;
@@ -2479,13 +2511,14 @@ impl Ext2Fs {
                         inode_target,
                         &path[..path_len],
                         path_len - 1,
+                        quota,
                         scratch,
                     )?;
                     continue;
                 }
 
                 let mut tx = ExtentTxBuilder::try_new(block_size)?;
-                tx.stage_block_alloc(self, journal, phys, scratch)?;
+                tx.stage_block_alloc(self, journal, phys, quota, scratch)?;
                 if let Some((lb, leaf_pre, leaf_post)) = leaf_pre_opt {
                     tx.stage_home(lb, &leaf_pre, &leaf_post)?;
                     self.stage_fixup_min_logical(
@@ -3000,6 +3033,7 @@ impl Ext2Fs {
         offset: u64,
         punch_end: u64,
         ts: u32,
+        quota: Ext2AllocationQuota,
         slice: &mut ReclaimSlice,
     ) -> Result<(), FsError> {
         let block_size = u64::from(self.block_size);
@@ -3168,6 +3202,7 @@ impl Ext2Fs {
                     inode_target,
                     &path[..path_len],
                     path_len - 1,
+                    quota,
                     scratch,
                 )?;
                 continue;
@@ -4558,6 +4593,9 @@ mod tests {
                 idx_pos: 0,
             },
         ];
+        // This white-box test mutates `dev.data` directly behind `Ext2Fs`, so
+        // disable the post-mount metadata read cache for raw disk injection.
+        fs.meta_cache_enabled.store(false, Ordering::Release);
         let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size).unwrap();
         let journal = fs.journal.lock();
         let journal = journal.as_ref().unwrap();
