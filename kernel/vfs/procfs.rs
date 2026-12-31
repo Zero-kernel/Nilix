@@ -4893,7 +4893,9 @@ impl Inode for ProcPidExtraInode {
         if flags.is_writable() {
             return Err(FsError::PermDenied);
         }
-        if validate_proc_identity(&self.identity).is_none() {
+        if matches!(self.kind, ProcPidExtraKind::SmapsRollup) {
+            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        } else if validate_proc_identity(&self.identity).is_none() {
             return Err(FsError::PermDenied);
         }
         let inode: Arc<dyn Inode> = self;
@@ -6893,7 +6895,11 @@ impl Inode for ProcSysrqTriggerInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        if flags.is_readable() || !kernel_core::process::current_has_root_cap_or_admin(21) {
+        if flags.is_readable()
+            || !kernel_core::process::current_has_root_cap_or_admin(
+                kernel_core::process::CAP_SYS_ADMIN,
+            )
+        {
             return Err(FsError::PermDenied);
         }
         let inode: Arc<dyn Inode> = self;
@@ -6905,7 +6911,8 @@ impl Inode for ProcSysrqTriggerInode {
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
-        if !kernel_core::process::current_has_root_cap_or_admin(21) {
+        if !kernel_core::process::current_has_root_cap_or_admin(kernel_core::process::CAP_SYS_ADMIN)
+        {
             return Err(FsError::PermDenied);
         }
         Ok(buf.len())
@@ -12737,7 +12744,7 @@ fn task_memory(task: &process::Process) -> Option<TaskMemory> {
     let mut rss_shmem_kb = 0u64;
     let mut vm_data_bytes = mm.brk.saturating_sub(mm.brk_start) as u64;
     let mut vm_lib_bytes = 0u64;
-    for (&_base, &entry) in mm.mmap_regions.iter() {
+    for &entry in mm.mmap_regions.values() {
         if entry.has_transient() || entry.is_prot_none() {
             continue;
         }
@@ -12768,9 +12775,11 @@ fn task_memory(task: &process::Process) -> Option<TaskMemory> {
         .and_then(|(s, e)| {
             let s = s as u64;
             let e = e as u64;
-            (e > s).then_some((s, e, e - s))
+            (e > s).then(|| (s, e, e - s))
         })
         .unwrap_or((0, 0, 0));
+    // Prefer the exec-recorded initial user RSP (`user_stack`, matching Linux
+    // `mm->start_stack`), falling back to `mm.stack_top` for synthetic tasks.
     let startstack = task
         .user_stack
         .map(|s| s.as_u64())
@@ -13157,9 +13166,13 @@ fn generate_stat(
     const MS_PER_USER_TICK: u64 = 10;
     // Linux `do_task_stat`: only expose ASLR/stack addresses (fields 26-28:
     // `startcode`, `endcode`, `startstack`) when `ptrace_may_access(READ_FSCREDS)`
-    // succeeds; otherwise zero them out. Evaluate before locking `bound` to avoid
-    // nesting two PCB locks.
-    let can_read_addrs = authorize_proc_ptrace_read(identity, |_| ()).is_ok();
+    // succeeds; otherwise zero them out. Capture the addresses atomically under
+    // the same target PCB lock inside `authorize_proc_ptrace_read` (before
+    // locking `bound`) to close any setuid-`execve` TOCTOU without nesting locks.
+    let (startcode, endcode, startstack) = authorize_proc_ptrace_read(identity, |target| {
+        task_memory(target).map_or((0, 0, 0), |m| (m.startcode, m.endcode, m.startstack))
+    })
+    .unwrap_or((0, 0, 0));
     // Snapshot the exact bound process object.
     let snapshot = {
         let process = bound.lock();
@@ -13200,21 +13213,9 @@ fn generate_stat(
             mem.as_ref().map_or(0, |m| m.vsize_bytes),
             mem.as_ref().map_or(0, |m| m.vm_rss_kb / 4),
             process.rlimits[RLIMIT_RSS].rlim_cur,
-            if can_read_addrs {
-                mem.as_ref().map_or(0, |m| m.startcode)
-            } else {
-                0
-            },
-            if can_read_addrs {
-                mem.as_ref().map_or(0, |m| m.endcode)
-            } else {
-                0
-            },
-            if can_read_addrs {
-                mem.as_ref().map_or(0, |m| m.startstack)
-            } else {
-                0
-            },
+            startcode,
+            endcode,
+            startstack,
             u32::from(process.last_cpu),
         )
     };
@@ -18587,6 +18588,45 @@ mod thread_listing_tests {
             p.mm.lock().stack_floor_committed = 0;
             let mem = task_memory(&p).expect("task_memory");
             assert_eq!(mem.vm_stk_kb, 0);
+        }
+
+        // Verify `/proc/sys/kernel/ns_last_pid` returns the global allocator cursor
+        // for `ROOT_PID_NAMESPACE`-pinned mounts (never `0`) and isolates child
+        // PID namespaces without leaking global PIDs.
+        {
+            use kernel_core::pid_namespace::{assign_pid_chain, detach_pid_chain};
+            use kernel_core::{PidNamespace, ROOT_PID_NAMESPACE};
+            let root_pinned_fs =
+                ProcFs::try_new_for_pid_ns(ROOT_PID_NAMESPACE.clone()).expect("root procfs");
+            let root_sys = root_pinned_fs
+                .lookup(&root_pinned_fs.root_inode(), "sys")
+                .expect("root sys");
+            let root_kernel = root_pinned_fs
+                .lookup(&root_sys, "kernel")
+                .expect("root kernel");
+            let root_last_pid = read_all(
+                &root_pinned_fs
+                    .lookup(&root_kernel, "ns_last_pid")
+                    .expect("root ns_last_pid"),
+            );
+            let expected_global = process::last_allocated_global_pid();
+            assert!(expected_global > 0);
+            assert_eq!(root_last_pid, alloc::format!("{expected_global}\n"));
+
+            let child_ns = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).expect("child ns");
+            let chain = assign_pid_chain(child_ns.clone(), pid).expect("child pid chain");
+            let child_fs = ProcFs::try_new_for_pid_ns(child_ns).expect("child procfs");
+            let child_sys = child_fs
+                .lookup(&child_fs.root_inode(), "sys")
+                .expect("child sys");
+            let child_kernel = child_fs.lookup(&child_sys, "kernel").expect("child kernel");
+            let child_last_pid = read_all(
+                &child_fs
+                    .lookup(&child_kernel, "ns_last_pid")
+                    .expect("child ns_last_pid"),
+            );
+            assert_eq!(child_last_pid, "1\n");
+            detach_pid_chain(&chain, pid);
         }
 
         process::set_current_pid(prev_pid);

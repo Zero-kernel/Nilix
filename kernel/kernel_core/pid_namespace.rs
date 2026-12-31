@@ -1290,8 +1290,13 @@ impl PidNamespace {
     }
 
     /// Return the most recently allocated namespace-local PID (`next_pid - 1`),
-    /// or `0` if no PID has been allocated in this namespace yet.
+    /// delegating the root PID namespace to the global PID allocator cursor
+    /// (since root PIDs attach via `attach_root_pid_reserved` without advancing
+    /// `ROOT_PID_NAMESPACE.next_pid`), or `0` if no PID has been allocated yet.
     pub fn last_allocated_pid(&self) -> ProcessId {
+        if self.is_root() {
+            return crate::process::last_allocated_global_pid();
+        }
         let next = *self.next_pid.lock();
         if next <= 1 {
             0
