@@ -63959,4 +63959,82 @@ mod uring_wave4_tests {
             Err(SyscallError::EPERM)
         );
     }
+
+    #[test]
+    fn audit_444_secretmem_ftruncate_enforces_rlimit_fsize() {
+        use crate::process::{Process, ProcessNameSnapshot, RLIMIT_FSIZE, RLIM_INFINITY};
+        use crate::signal::Signal;
+
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let proc_arc =
+            Process::try_new_pcb(pid, 0, ProcessNameSnapshot::from_parts("sm-fsize", ""), 120)
+                .expect("proc_arc");
+        crate::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        struct RemoveProc {
+            pid: crate::process::ProcessId,
+            proc_arc: crate::process::ProcessArc,
+        }
+        impl Drop for RemoveProc {
+            fn drop(&mut self) {
+                crate::process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        let _remove = RemoveProc {
+            pid,
+            proc_arc: Arc::clone(&proc_arc),
+        };
+
+        let sm_state = SecretMemState::try_new().expect("secretmem state");
+        let sm_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+            .expect("prepare sm fd")
+            .finalize(SecretMemFile {
+                state: Arc::clone(&sm_state),
+            });
+        let fd = proc_arc.lock().allocate_fd(sm_desc).expect("alloc sm fd");
+
+        {
+            let mut proc = proc_arc.lock();
+            proc.rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+            proc.blocked |= Signal::SIGXFSZ.bit();
+            proc.pending_signals.clear(Signal::SIGXFSZ);
+        }
+
+        // Growing past RLIMIT_FSIZE (8192 > 4096) fails with EFBIG and delivers SIGXFSZ.
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 8192),
+            Some(Err(SyscallError::EFBIG))
+        );
+        assert!(proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 0);
+
+        // Truncating up to RLIMIT_FSIZE (4096) succeeds without SIGXFSZ.
+        proc_arc.lock().pending_signals.clear(Signal::SIGXFSZ);
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 4096),
+            Some(Ok(()))
+        );
+        assert!(!proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 4096);
+
+        // Shrinking succeeds without SIGXFSZ; growing past limit again fails with EFBIG + SIGXFSZ.
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 2048),
+            Some(Ok(()))
+        );
+        assert!(!proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 2048);
+
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 4097),
+            Some(Err(SyscallError::EFBIG))
+        );
+        assert!(proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 2048);
+
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = RLIM_INFINITY;
+        let _ = proc_arc.lock().remove_fd(fd);
+    }
 }

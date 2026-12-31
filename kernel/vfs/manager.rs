@@ -4617,4 +4617,163 @@ mod manager_tests {
         proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = RLIM_INFINITY;
         let _ = proc_arc.lock().remove_fd(fd);
     }
+
+    #[test]
+    fn audit_444_vfs_rlimit_fsize_rwf_append_and_noappend() {
+        use crate::traits::PreparedFileHandle;
+        use kernel_core::process::{Process, ProcessNameSnapshot, RLIMIT_FSIZE, RLIM_INFINITY};
+        use kernel_core::signal::Signal;
+
+        const RWF_APPEND: u32 = 0x0000_0010;
+        const RWF_NOAPPEND: u32 = 0x0000_0020;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = kernel_core::process::reserve_test_pids::<1>();
+        let proc_arc =
+            Process::try_new_pcb(pid, 0, ProcessNameSnapshot::from_parts("vfs-rwf", ""), 120)
+                .unwrap();
+        let prev_pid = kernel_core::process::current_pid();
+        kernel_core::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        struct Restore {
+            prev: Option<kernel_core::process::ProcessId>,
+            pid: kernel_core::process::ProcessId,
+            proc_arc: kernel_core::process::ProcessArc,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(self.prev);
+                kernel_core::process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        kernel_core::process::set_current_pid(Some(pid));
+        let _restore = Restore {
+            prev: prev_pid,
+            pid,
+            proc_arc: Arc::clone(&proc_arc),
+        };
+
+        let ramfs = crate::ramfs::RamFs::try_new().unwrap();
+        let root = ramfs.root_inode();
+        let inode: Arc<dyn crate::traits::Inode> = ramfs
+            .create(
+                &root,
+                "rwf",
+                FileMode::regular(0o644),
+                &crate::topology::write().setup(65534, 65534),
+            )
+            .unwrap();
+        let fs_arc: Arc<dyn crate::traits::FileSystem> = ramfs;
+
+        let normal_fd_obj = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(Arc::clone(&fs_arc))
+            .finalize(Arc::clone(&inode), OpenFlags::new(OpenFlags::O_RDWR), true);
+        let normal_handle = normal_fd_obj
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .unwrap();
+        let normal_direct = normal_fd_obj.direct_rw_arm().unwrap();
+
+        let append_fd_obj = PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(fs_arc)
+            .finalize(
+                Arc::clone(&inode),
+                OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_APPEND),
+                true,
+            );
+        let append_handle = append_fd_obj
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .unwrap();
+        let append_direct = append_fd_obj.direct_rw_arm().unwrap();
+
+        proc_arc.lock().blocked |= Signal::SIGXFSZ.bit();
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+        let clear_sig = || {
+            proc_arc.lock().pending_signals.clear(Signal::SIGXFSZ);
+        };
+        let has_sig = || proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ);
+
+        // Seed file to 4080 bytes of 0x11 via normal handle, then seek back to 0.
+        let seed = [0x11u8; 4080];
+        assert_eq!(normal_direct.write_flags(&seed, 0), Ok(4080));
+        assert_eq!(normal_handle.seek(0, crate::types::SeekWhence::Set), Ok(0));
+        assert_eq!(inode.stat().unwrap().size, 4080);
+
+        // 1) FileDirectRw::write_flags(&buf, RWF_APPEND) on a non-O_APPEND fd at f_pos == 0
+        //    appends at EOF (4080) and clamps to RLIMIT_FSIZE (4096), leaving offset 0 intact.
+        clear_sig();
+        assert_eq!(normal_direct.write_flags(&[0xAAu8; 32], RWF_APPEND), Ok(16));
+        assert!(!has_sig());
+        assert_eq!(inode.stat().unwrap().size, 4096);
+        assert_eq!(
+            normal_handle.seek(0, crate::types::SeekWhence::Cur),
+            Ok(4096)
+        );
+
+        let mut check_head = [0u8; 16];
+        assert_eq!(inode.read_at(0, &mut check_head), Ok(16));
+        assert_eq!(check_head, [0x11u8; 16]);
+        let mut check_tail = [0u8; 16];
+        assert_eq!(inode.read_at(4080, &mut check_tail), Ok(16));
+        assert_eq!(check_tail, [0xAAu8; 16]);
+
+        // Reset f_pos to 0; write_flags(..., RWF_APPEND) at EOF == 4096 still hits EFBIG + SIGXFSZ.
+        assert_eq!(normal_handle.seek(0, crate::types::SeekWhence::Set), Ok(0));
+        clear_sig();
+        assert_eq!(
+            normal_direct.write_flags(&[0xCCu8; 16], RWF_APPEND),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(has_sig());
+
+        // 2) O_APPEND fd at f_pos == 0: plain write_flags hits EOF == 4096 -> EFBIG + SIGXFSZ,
+        //    while RWF_NOAPPEND overrides O_APPEND (and RWF_APPEND) to write at f_pos == 0.
+        clear_sig();
+        assert_eq!(
+            append_direct.write_flags(&[0xBBu8; 16], 0),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(has_sig());
+
+        clear_sig();
+        assert_eq!(
+            append_direct.write_flags(&[0xBBu8; 16], RWF_NOAPPEND),
+            Ok(16)
+        );
+        assert!(!has_sig());
+        assert_eq!(inode.stat().unwrap().size, 4096);
+        assert_eq!(append_handle.seek(0, crate::types::SeekWhence::Cur), Ok(16));
+        assert_eq!(inode.read_at(0, &mut check_head), Ok(16));
+        assert_eq!(check_head, [0xBBu8; 16]);
+
+        // RWF_NOAPPEND also overrides RWF_APPEND on an O_APPEND fd, writing at f_pos == 16.
+        clear_sig();
+        assert_eq!(
+            append_direct.write_flags(&[0xDDu8; 16], RWF_APPEND | RWF_NOAPPEND),
+            Ok(16)
+        );
+        assert!(!has_sig());
+        assert_eq!(append_handle.seek(0, crate::types::SeekWhence::Cur), Ok(32));
+        let mut check_next = [0u8; 16];
+        assert_eq!(inode.read_at(16, &mut check_next), Ok(16));
+        assert_eq!(check_next, [0xDDu8; 16]);
+
+        // With f_pos at RLIMIT_FSIZE (4096), RWF_NOAPPEND enforces RLIMIT_FSIZE at write_pos.
+        assert_eq!(
+            append_handle.seek(4096, crate::types::SeekWhence::Set),
+            Ok(4096)
+        );
+        clear_sig();
+        assert_eq!(
+            append_direct.write_flags(&[0xEEu8; 16], RWF_NOAPPEND),
+            Err(SyscallError::EFBIG)
+        );
+        assert!(has_sig());
+
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = RLIM_INFINITY;
+    }
 }

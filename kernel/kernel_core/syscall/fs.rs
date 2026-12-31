@@ -15119,6 +15119,205 @@ mod vfs_abi_tests {
     }
 
     #[test]
+    fn audit_444_large_read_signal_partial_and_error_semantics() {
+        use crate::process::{Process, ProcessNameSnapshot};
+        use crate::signal::Signal;
+
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct MockReadState {
+            data: Vec<u8>,
+            pos: usize,
+            read_calls: usize,
+            max_per_call: Option<usize>,
+            second_call_max: Option<usize>,
+            fail_on_call: Option<usize>,
+        }
+        struct MockReadDirect(Arc<spin::Mutex<MockReadState>>);
+        impl crate::poll::DirectRwInline for MockReadDirect {
+            fn is_regular_file(&self) -> bool {
+                true
+            }
+            fn read_with_commit(
+                &self,
+                out: &mut [u8],
+                commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+            ) -> SyscallResult {
+                let mut st = self.0.lock();
+                st.read_calls += 1;
+                let call = st.read_calls;
+                if st.fail_on_call == Some(call) {
+                    return Err(SyscallError::EIO);
+                }
+                let cap = if call == 2 {
+                    st.second_call_max.or(st.max_per_call).unwrap_or(out.len())
+                } else {
+                    st.max_per_call.unwrap_or(out.len())
+                };
+                let avail = st.data.len().saturating_sub(st.pos).min(out.len()).min(cap);
+                out[..avail].copy_from_slice(&st.data[st.pos..st.pos + avail]);
+                commit(&out[..avail])?;
+                st.pos += avail;
+                Ok(avail)
+            }
+            fn write(&self, _buf: &[u8]) -> SyscallResult {
+                Err(SyscallError::EBADF)
+            }
+        }
+
+        struct HostSliceSink<'a>(core::cell::RefCell<&'a mut [u8]>);
+        impl DirectReadSink for HostSliceSink<'_> {
+            fn copy_chunk(&self, offset: usize, bytes: &[u8]) -> Result<(), SyscallError> {
+                let mut buf = self.0.borrow_mut();
+                buf[offset..offset + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            }
+            fn advance(&mut self, _n: usize) {}
+        }
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            ProcessNameSnapshot::from_parts("read-edge", ""),
+            120,
+        )
+        .unwrap();
+        let prev_pid = crate::process::current_pid();
+        crate::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        struct Restore {
+            prev: Option<ProcessId>,
+            pid: ProcessId,
+            proc_arc: ProcessArc,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev);
+                crate::process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        crate::process::set_current_pid(Some(pid));
+        let _restore = Restore {
+            prev: prev_pid,
+            pid,
+            proc_arc: Arc::clone(&proc_arc),
+        };
+
+        let payload: Vec<u8> = (0..(128 * 1024))
+            .map(|i| ((i * 29 + 13) & 0xff) as u8)
+            .collect();
+        let mut out = alloc::vec![0u8; 128 * 1024];
+
+        // 1) Pending SIGKILL breaks after chunk 1 returning partial Ok(32 KiB) with read_calls == 1.
+        proc_arc.lock().pending_signals.set(Signal::SIGKILL);
+        let sig_st = Arc::new(spin::Mutex::new(MockReadState {
+            data: payload.clone(),
+            pos: 0,
+            read_calls: 0,
+            max_per_call: None,
+            second_call_max: None,
+            fail_on_call: None,
+        }));
+        let sig_direct =
+            crate::poll::OwnedDirectRw::from_inline_ops(MockReadDirect(Arc::clone(&sig_st)));
+        {
+            let mut sink = HostSliceSink(core::cell::RefCell::new(out.as_mut_slice()));
+            assert_eq!(
+                read_direct_dispatch_with_sink(&sig_direct, 128 * 1024, &mut sink),
+                Ok(32 * 1024)
+            );
+        }
+        assert_eq!(sig_st.lock().read_calls, 1);
+        assert_eq!(&out[..32 * 1024], &payload[..32 * 1024]);
+        proc_arc.lock().pending_signals.clear(Signal::SIGKILL);
+
+        // 2) Partial chunk (n < chunk) stops early without issuing extra reads.
+        out.fill(0);
+        let partial_st = Arc::new(spin::Mutex::new(MockReadState {
+            data: payload.clone(),
+            pos: 0,
+            read_calls: 0,
+            max_per_call: Some(16 * 1024),
+            second_call_max: None,
+            fail_on_call: None,
+        }));
+        let partial_direct =
+            crate::poll::OwnedDirectRw::from_inline_ops(MockReadDirect(Arc::clone(&partial_st)));
+        {
+            let mut sink = HostSliceSink(core::cell::RefCell::new(out.as_mut_slice()));
+            assert_eq!(
+                read_direct_dispatch_with_sink(&partial_direct, 128 * 1024, &mut sink),
+                Ok(16 * 1024)
+            );
+        }
+        assert_eq!(partial_st.lock().read_calls, 1);
+        assert_eq!(&out[..16 * 1024], &payload[..16 * 1024]);
+
+        out.fill(0);
+        let partial2_st = Arc::new(spin::Mutex::new(MockReadState {
+            data: payload.clone(),
+            pos: 0,
+            read_calls: 0,
+            max_per_call: None,
+            second_call_max: Some(12 * 1024),
+            fail_on_call: None,
+        }));
+        let partial2_direct =
+            crate::poll::OwnedDirectRw::from_inline_ops(MockReadDirect(Arc::clone(&partial2_st)));
+        {
+            let mut sink = HostSliceSink(core::cell::RefCell::new(out.as_mut_slice()));
+            assert_eq!(
+                read_direct_dispatch_with_sink(&partial2_direct, 128 * 1024, &mut sink),
+                Ok(44 * 1024)
+            );
+        }
+        assert_eq!(partial2_st.lock().read_calls, 2);
+        assert_eq!(&out[..44 * 1024], &payload[..44 * 1024]);
+
+        // 3) Err(EIO) on chunk 2 returns partial progress Ok(32 KiB); Err(EIO) on chunk 1 returns Err(EIO).
+        out.fill(0);
+        let err2_st = Arc::new(spin::Mutex::new(MockReadState {
+            data: payload.clone(),
+            pos: 0,
+            read_calls: 0,
+            max_per_call: None,
+            second_call_max: None,
+            fail_on_call: Some(2),
+        }));
+        let err2_direct =
+            crate::poll::OwnedDirectRw::from_inline_ops(MockReadDirect(Arc::clone(&err2_st)));
+        {
+            let mut sink = HostSliceSink(core::cell::RefCell::new(out.as_mut_slice()));
+            assert_eq!(
+                read_direct_dispatch_with_sink(&err2_direct, 128 * 1024, &mut sink),
+                Ok(32 * 1024)
+            );
+        }
+        assert_eq!(err2_st.lock().read_calls, 2);
+        assert_eq!(&out[..32 * 1024], &payload[..32 * 1024]);
+
+        let err1_st = Arc::new(spin::Mutex::new(MockReadState {
+            data: payload,
+            pos: 0,
+            read_calls: 0,
+            max_per_call: None,
+            second_call_max: None,
+            fail_on_call: Some(1),
+        }));
+        let err1_direct =
+            crate::poll::OwnedDirectRw::from_inline_ops(MockReadDirect(Arc::clone(&err1_st)));
+        {
+            let mut sink = HostSliceSink(core::cell::RefCell::new(out.as_mut_slice()));
+            assert_eq!(
+                read_direct_dispatch_with_sink(&err1_direct, 128 * 1024, &mut sink),
+                Err(SyscallError::EIO)
+            );
+        }
+        assert_eq!(err1_st.lock().read_calls, 1);
+    }
+
+    #[test]
     fn audit_444_copy_loops_dirty_throttle_and_rlimit_fsize_enforcement() {
         use crate::process::{FileDescriptor, FileOps, Process, ProcessNameSnapshot, RLIMIT_FSIZE};
 
