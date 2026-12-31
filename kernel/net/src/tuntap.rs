@@ -174,10 +174,10 @@ struct TunTapDevice {
     /// awaiting userspace copy-out commit (protects rollback capacity & bounds).
     in_flight_reads: usize,
     in_flight_bytes: usize,
-    tx_packets: u64,
-    tx_bytes: u64,
-    rx_packets: u64,
-    rx_bytes: u64,
+    tx_packets: AtomicU64,
+    tx_bytes: AtomicU64,
+    rx_packets: AtomicU64,
+    rx_bytes: AtomicU64,
 }
 
 struct TunTapRegistry {
@@ -270,10 +270,10 @@ impl TunTapRegistry {
             mtu: dev.mtu,
             persistent: dev.persistent,
             attached: dev.attached,
-            tx_packets: dev.tx_packets,
-            tx_bytes: dev.tx_bytes,
-            rx_packets: dev.rx_packets,
-            rx_bytes: dev.rx_bytes,
+            tx_packets: dev.tx_packets.load(Ordering::Relaxed),
+            tx_bytes: dev.tx_bytes.load(Ordering::Relaxed),
+            rx_packets: dev.rx_packets.load(Ordering::Relaxed),
+            rx_bytes: dev.rx_bytes.load(Ordering::Relaxed),
             addrs,
         })
     }
@@ -539,10 +539,10 @@ pub fn attach_or_create_tuntap(
         rx_queued_bytes: 0,
         in_flight_reads: 0,
         in_flight_bytes: 0,
-        tx_packets: 0,
-        tx_bytes: 0,
-        rx_packets: 0,
-        rx_bytes: 0,
+        tx_packets: AtomicU64::new(0),
+        tx_bytes: AtomicU64::new(0),
+        rx_packets: AtomicU64::new(0),
+        rx_bytes: AtomicU64::new(0),
     };
     reg.devices
         .try_insert(ifindex, dev)
@@ -673,11 +673,14 @@ pub fn enqueue_kernel_to_tuntap_gen(
         return Err(TunTapError::InvalidPacket);
     }
 
-    let wake_dev_id = {
-        let mut reg = TUNTAP_REGISTRY.write();
+    // Preflight device state, MTU, PI framing, and queue capacity under a shared
+    // read lock so packet buffer allocation and payload copy happen strictly
+    // outside `TUNTAP_REGISTRY.write()` (#457 `net-filter-l2l3-13`).
+    let (need_pi, total_len) = {
+        let reg = TUNTAP_REGISTRY.read();
         let dev = reg
             .devices
-            .get_mut(&ifindex)
+            .get(&ifindex)
             .filter(|d| d.net_ns_id == ns_id && expected_gen.map_or(true, |g| d.link_gen == g))
             .ok_or(TunTapError::NotFound)?;
         if (dev.admin_flags & IFF_UP) == 0 || !dev.attached {
@@ -714,24 +717,64 @@ pub fn enqueue_kernel_to_tuntap_gen(
         {
             return Err(TunTapError::WouldBlock);
         }
+        (need_pi, total_len)
+    };
 
-        let mut buf = AdmittedVec::new(HeapClass::SocketPayload);
-        buf.try_reserve_exact(total_len)
+    let mut buf = AdmittedVec::new(HeapClass::SocketPayload);
+    buf.try_reserve_exact(total_len)
+        .map_err(|_| TunTapError::NoMemory)?;
+    if need_pi {
+        let pi_proto = ethertype.to_be_bytes();
+        buf.try_extend_from_slice(&[0u8, 0u8, pi_proto[0], pi_proto[1]])
             .map_err(|_| TunTapError::NoMemory)?;
-        if need_pi {
-            let pi_proto = ethertype.to_be_bytes();
-            buf.try_extend_from_slice(&[0u8, 0u8, pi_proto[0], pi_proto[1]])
-                .map_err(|_| TunTapError::NoMemory)?;
+    }
+    buf.try_extend_from_slice(payload)
+        .map_err(|_| TunTapError::NoMemory)?;
+
+    let wake_dev_id = {
+        let mut reg = TUNTAP_REGISTRY.write();
+        let dev = reg
+            .devices
+            .get_mut(&ifindex)
+            .filter(|d| d.net_ns_id == ns_id && expected_gen.map_or(true, |g| d.link_gen == g))
+            .ok_or(TunTapError::NotFound)?;
+        if (dev.admin_flags & IFF_UP) == 0 || !dev.attached {
+            return Err(TunTapError::LinkDown);
         }
-        buf.try_extend_from_slice(payload)
-            .map_err(|_| TunTapError::NoMemory)?;
+        let vlan_overhead = if dev.mode == TunTapMode::Tap
+            && (ethertype == crate::ethernet::ETHERTYPE_VLAN
+                || (payload.len() >= crate::ethernet::ETH_HEADER_LEN
+                    && u16::from_be_bytes([payload[12], payload[13]])
+                        == crate::ethernet::ETHERTYPE_VLAN))
+        {
+            crate::ethernet::ETH_VLAN_TAG_LEN
+        } else {
+            0
+        };
+        let max_payload = match dev.mode {
+            TunTapMode::Tun => dev.mtu as usize,
+            TunTapMode::Tap => crate::ethernet::ETH_HEADER_LEN + vlan_overhead + dev.mtu as usize,
+        };
+        if payload.len() > max_payload || (!dev.no_pi != need_pi) {
+            return Err(TunTapError::InvalidPacket);
+        }
+        if dev.rx_queue.len().saturating_add(dev.in_flight_reads) >= MAX_TUNTAP_RX_PACKETS
+            || dev
+                .rx_queued_bytes
+                .saturating_add(dev.in_flight_bytes)
+                .saturating_add(total_len)
+                > MAX_TUNTAP_RX_BYTES
+        {
+            return Err(TunTapError::WouldBlock);
+        }
 
         dev.rx_queue
             .try_push_back(buf)
             .map_err(|_| TunTapError::NoMemory)?;
         dev.rx_queued_bytes = dev.rx_queued_bytes.saturating_add(total_len);
-        dev.tx_packets = dev.tx_packets.saturating_add(1);
-        dev.tx_bytes = dev.tx_bytes.saturating_add(payload.len() as u64);
+        dev.tx_packets.fetch_add(1, Ordering::Relaxed);
+        dev.tx_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
         dev.dev_id
     };
 
@@ -874,15 +917,14 @@ pub fn prepare_tuntap_user_write(
 }
 
 /// Commit RX packet/byte counters on a TUN/TAP device after userspace frame injection succeeds.
+///
+/// Uses `TUNTAP_REGISTRY.read()` with atomic counters (#457 `net-filter-l2l3-13`).
 pub fn record_tuntap_rx_accepted(ns_id: u64, ifindex: u32, payload_len: usize) {
-    let mut reg = TUNTAP_REGISTRY.write();
-    if let Some(dev) = reg
-        .devices
-        .get_mut(&ifindex)
-        .filter(|d| d.net_ns_id == ns_id)
-    {
-        dev.rx_packets = dev.rx_packets.saturating_add(1);
-        dev.rx_bytes = dev.rx_bytes.saturating_add(payload_len as u64);
+    let reg = TUNTAP_REGISTRY.read();
+    if let Some(dev) = reg.devices.get(&ifindex).filter(|d| d.net_ns_id == ns_id) {
+        dev.rx_packets.fetch_add(1, Ordering::Relaxed);
+        dev.rx_bytes
+            .fetch_add(payload_len as u64, Ordering::Relaxed);
     }
 }
 
@@ -1220,10 +1262,10 @@ mod tests {
             rx_queued_bytes: 0,
             in_flight_reads: 0,
             in_flight_bytes: 0,
-            tx_packets: 0,
-            tx_bytes: 0,
-            rx_packets: 0,
-            rx_bytes: 0,
+            tx_packets: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            rx_packets: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
         };
         reg.devices.try_insert(occupied, dev).unwrap();
         assert_eq!(
@@ -1275,5 +1317,28 @@ mod tests {
         let _ = crate::bridge::delete_bridge(ns_a, br_a);
         let _ = crate::bridge::delete_bridge(ns_b, br_b);
         let _ = crate::veth::delete_veth_link(ns_b, v_other);
+    }
+
+    #[test]
+    fn tuntap_record_rx_accepted_uses_read_lock_and_updates_atomic_counters() {
+        mm::publish_heap_budgets();
+        let ns = 908_458;
+        let info = attach_or_create_tuntap(ns, "tunrl0", IFF_TUN).expect("create tunrl0");
+
+        {
+            let _read_guard = TUNTAP_REGISTRY.read();
+            record_tuntap_rx_accepted(ns, info.ifindex, 128);
+            record_tuntap_rx_accepted(ns, info.ifindex, 256);
+            // Mismatched namespace must not affect counters.
+            record_tuntap_rx_accepted(ns + 1, info.ifindex, 999);
+
+            let snap = lookup_tuntap_by_index(ns, info.ifindex).expect("snapshot under read lock");
+            assert_eq!(snap.rx_packets, 2);
+            assert_eq!(snap.rx_bytes, 384);
+            assert_eq!(snap.tx_packets, 0);
+            assert_eq!(snap.tx_bytes, 0);
+        }
+
+        tuntap_drain_ns(ns);
     }
 }

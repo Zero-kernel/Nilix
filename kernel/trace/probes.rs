@@ -96,6 +96,7 @@ pub const MAX_KERNEL_SYMBOLS: usize = 64;
 struct KernelSymbolEntry {
     name: &'static str,
     addr: u64,
+    size: Option<u64>,
 }
 
 static KERNEL_SYMBOLS: Mutex<Vec<KernelSymbolEntry>> = Mutex::new(Vec::new());
@@ -145,16 +146,23 @@ pub fn set_uprobe_patch_hooks(install: UprobeInstallHook, remove: UprobeRemoveHo
 
 /// Register a kernel `.text` symbol for symbolic kprobe resolution.
 pub fn register_kernel_symbol(name: &'static str, addr: u64) {
-    if name.is_empty() || addr == 0 {
+    register_kernel_symbol_with_size(name, addr, None);
+}
+
+/// Register a kernel `.text` symbol with an optional known byte size upper
+/// bound so kprobe instruction-boundary walks never cross into adjacent code.
+pub fn register_kernel_symbol_with_size(name: &'static str, addr: u64, size: Option<u64>) {
+    if name.is_empty() || addr == 0 || matches!(size, Some(0)) {
         return;
     }
     let mut syms = KERNEL_SYMBOLS.lock();
     if let Some(existing) = syms.iter_mut().find(|s| s.name == name) {
         existing.addr = addr;
+        existing.size = size;
         return;
     }
     if syms.len() < MAX_KERNEL_SYMBOLS {
-        syms.push(KernelSymbolEntry { name, addr });
+        syms.push(KernelSymbolEntry { name, addr, size });
     }
 }
 
@@ -162,6 +170,26 @@ pub fn register_kernel_symbol(name: &'static str, addr: u64) {
 pub fn resolve_kernel_symbol(name: &str) -> Option<u64> {
     let syms = KERNEL_SYMBOLS.lock();
     syms.iter().find(|s| s.name == name).map(|s| s.addr)
+}
+
+/// Resolve `(base_addr, max_exclusive_offset)` for a registered kernel symbol,
+/// tightening the walk limit by both any explicit registered `size` and the
+/// distance to the next higher registered symbol address.
+pub fn resolve_kernel_symbol_bounds(name: &str) -> Option<(u64, Option<u64>)> {
+    let syms = KERNEL_SYMBOLS.lock();
+    let entry = syms.iter().find(|s| s.name == name)?;
+    let base = entry.addr;
+    let mut bound = entry.size;
+    for other in syms.iter() {
+        if other.addr > base {
+            let gap = other.addr - base;
+            bound = Some(match bound {
+                Some(cur) => cur.min(gap),
+                None => gap,
+            });
+        }
+    }
+    Some((base, bound))
 }
 
 /// Resolve a kprobe `(symbol, offset)` pair into a runtime virtual address.

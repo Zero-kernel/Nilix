@@ -7477,6 +7477,8 @@ mod tests {
     #[test]
     fn fq_purged_inflight_debt_drop_edge_cases_and_o1_conn_purge() {
         let _guard = GLOBAL_FQ_TEST_LOCK.lock();
+        #[cfg(feature = "conntrack")]
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // 1. A-B1 & A-m2: Purging a connection with an in-flight token prevents

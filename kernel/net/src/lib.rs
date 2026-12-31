@@ -629,10 +629,11 @@ pub use ethernet::{
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_VLAN, ETH_VLAN_TAG_LEN, VLAN_ID_MAX, VLAN_ID_MIN,
 };
 pub use firewall::{
-    firewall_default_rules, firewall_remove_ns, firewall_table, firewall_table_for_ns, log_match,
-    try_firewall_table_for_ns, CtStateMask, FirewallAction, FirewallControlError, FirewallError,
-    FirewallPacket, FirewallRule, FirewallRuleBuilder, FirewallStats, FirewallStatsSnapshot,
-    FirewallTable, FirewallVerdict, IpCidrMatch, PortRange, MAX_FIREWALL_RULES,
+    firewall_create_ns, firewall_default_rules, firewall_remove_ns, firewall_table,
+    firewall_table_for_ns, log_match, try_firewall_table_for_ns, CtStateMask, FirewallAction,
+    FirewallControlError, FirewallError, FirewallPacket, FirewallRule, FirewallRuleBuilder,
+    FirewallStats, FirewallStatsSnapshot, FirewallTable, FirewallVerdict, IpCidrMatch, PortRange,
+    MAX_FIREWALL_RULES,
 };
 pub use fragment::{
     cleanup_expired_fragments, fragment_cache, process_fragment, FragmentCache, FragmentDropReason,

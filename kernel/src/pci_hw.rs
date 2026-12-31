@@ -42,7 +42,11 @@ const _: () = assert!(XHCI_MMIO_VIRT_BASE + XHCI_MMIO_VIRT_SIZE as u64 <= 0xFFFF
 /// the absence of translation hooks. A failed probe never grants raw DMA.
 #[inline]
 pub(super) fn raw_pci_dma_permitted(iommu_required: bool) -> bool {
-    !iommu_required && iommu::init_done() && mm::dma::is_iommu_legacy()
+    iommu::raw_pci_dma_policy(
+        iommu_required,
+        iommu::init_done(),
+        mm::dma::is_iommu_legacy(),
+    )
 }
 
 /// Allocate one zeroed 4 KiB DMA-accessible physical frame and return `(phys, virt)`.
@@ -75,48 +79,15 @@ fn alloc_zeroed_dma_page_below_4g() -> Option<(u32, *mut u8)> {
     Some((phys32, virt))
 }
 
-/// Stack-backed RAII rollback guard that frees recorded single-page DMA
-/// allocations on drop unless [`disarm`](Self::disarm) is called after
-/// initialization succeeds.
-struct DmaPageRollbackGuard<F: FnMut(u64), const N: usize> {
-    pages: [u64; N],
-    len: usize,
-    armed: bool,
-    free_fn: F,
-}
+#[path = "ac97_dma_ring.rs"]
+mod ac97_dma_ring;
+use ac97_dma_ring::{
+    allocate_ac97_dma_ring, Ac97BdlEntry, AC97_BDL_ENTRIES, AC97_MAX_IN_FLIGHT, AC97_SLOT_BYTES,
+};
 
-impl<F: FnMut(u64), const N: usize> DmaPageRollbackGuard<F, N> {
-    fn new(free_fn: F) -> Self {
-        Self {
-            pages: [0u64; N],
-            len: 0,
-            armed: true,
-            free_fn,
-        }
-    }
-
-    fn record(&mut self, phys: u64) {
-        debug_assert!(self.len < N);
-        if self.len < N {
-            self.pages[self.len] = phys;
-            self.len += 1;
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl<F: FnMut(u64), const N: usize> Drop for DmaPageRollbackGuard<F, N> {
-    fn drop(&mut self) {
-        if self.armed {
-            for i in (0..self.len).rev() {
-                (self.free_fn)(self.pages[i]);
-            }
-        }
-    }
-}
+#[path = "pci_caps.rs"]
+mod pci_caps;
+use pci_caps::{scan_virtio_pci_caps_with, virtio_cap_offset_aligned, VirtioCapLoc, VirtioPciCaps};
 
 /// Reclaim a single 4 KiB physical DMA frame once the hardware has stopped accessing it.
 fn free_dma_page(phys: u64) {
@@ -214,7 +185,7 @@ impl VirtioBarProbe {
         required: u64,
         alignment: u32,
     ) -> Option<mm::memory::DeviceMmioWindow> {
-        if cap.offset % alignment != 0 {
+        if !virtio_cap_offset_aligned(cap.offset, alignment) {
             return None;
         }
         let entry = self.bars.get_mut(usize::from(cap.bar))?;
@@ -240,11 +211,6 @@ impl VirtioBarProbe {
 // ============================================================================
 // 1. VirtIO-GPU 2D `controlq` Hardware DMA Transport
 // ============================================================================
-
-const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
-const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
-const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
-const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 
 const VGPU_QUEUE_SIZE: u16 = 16;
 
@@ -298,88 +264,8 @@ unsafe impl Send for VirtioGpuHw {}
 static VIRTIO_GPU_HW: Mutex<Option<VirtioGpuHw>> = Mutex::new(None);
 static GPU_PENDING: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Copy, Default)]
-struct VirtioCapLoc {
-    bar: u8,
-    offset: u32,
-    length: u32,
-    extra: u32,
-}
-
-struct VirtioPciCaps {
-    common: VirtioCapLoc,
-    notify: VirtioCapLoc,
-    _isr: Option<VirtioCapLoc>,
-    device: Option<VirtioCapLoc>,
-}
-
 fn scan_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciCaps> {
-    let status = (drivers::bus::pci_config_read32(bus, dev, func, 0x04) >> 16) as u16;
-    if (status & 0x0010) == 0 {
-        return None;
-    }
-    let mut cap_ptr = (drivers::bus::pci_config_read32(bus, dev, func, 0x34) & 0xFC) as u8;
-    let mut common = None;
-    let mut notify = None;
-    let mut isr = None;
-    let mut device = None;
-    let mut guard = 0usize;
-    while cap_ptr != 0 && guard < 48 {
-        guard += 1;
-        let dw0 = drivers::bus::pci_config_read32(bus, dev, func, cap_ptr);
-        let cap_id = (dw0 & 0xFF) as u8;
-        let next = ((dw0 >> 8) & 0xFC) as u8;
-        let cfg_type = ((dw0 >> 24) & 0xFF) as u8;
-        if cap_id == 0x09
-            && matches!(
-                cfg_type,
-                VIRTIO_PCI_CAP_COMMON_CFG
-                    | VIRTIO_PCI_CAP_NOTIFY_CFG
-                    | VIRTIO_PCI_CAP_ISR_CFG
-                    | VIRTIO_PCI_CAP_DEVICE_CFG
-            )
-        {
-            // Check the conventional config-space extent before using u8 offsets.
-            let cap_len = ((dw0 >> 16) & 0xff) as u16;
-            let required = if cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG {
-                20
-            } else {
-                16
-            };
-            if cap_ptr < 0x40 || cap_len < required || u16::from(cap_ptr) + cap_len > 256 {
-                return None;
-            }
-            let dw1 = drivers::bus::pci_config_read32(bus, dev, func, cap_ptr + 4);
-            let bar = (dw1 & 0xFF) as u8;
-            let offset = drivers::bus::pci_config_read32(bus, dev, func, cap_ptr + 8);
-            let length = drivers::bus::pci_config_read32(bus, dev, func, cap_ptr + 12);
-            let extra = if cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG {
-                drivers::bus::pci_config_read32(bus, dev, func, cap_ptr + 16)
-            } else {
-                0
-            };
-            let loc = VirtioCapLoc {
-                bar,
-                offset,
-                length,
-                extra,
-            };
-            match cfg_type {
-                VIRTIO_PCI_CAP_COMMON_CFG => common = Some(loc),
-                VIRTIO_PCI_CAP_NOTIFY_CFG => notify = Some(loc),
-                VIRTIO_PCI_CAP_ISR_CFG => isr = Some(loc),
-                VIRTIO_PCI_CAP_DEVICE_CFG => device = Some(loc),
-                _ => {}
-            }
-        }
-        cap_ptr = next;
-    }
-    Some(VirtioPciCaps {
-        common: common?,
-        notify: notify?,
-        _isr: isr,
-        device,
-    })
+    scan_virtio_pci_caps_with(|off| drivers::bus::pci_config_read32(bus, dev, func, off))
 }
 
 /// VirtIO PCI 1.1 §4.1.4.3.1: write status = 0 and poll until the device reads
@@ -922,18 +808,6 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
 // 2. Intel AC97 Bus Master BDL DMA Playback Engine
 // ============================================================================
 
-const AC97_BDL_ENTRIES: usize = 32;
-const AC97_MAX_IN_FLIGHT: usize = AC97_BDL_ENTRIES - 1;
-const AC97_SLOT_BYTES: usize = 4096; // 2048 16-bit samples = 1024 stereo frames (~21.3 ms @ 48 kHz)
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Ac97BdlEntry {
-    phys_addr: u32,
-    samples: u16,
-    flags: u16,
-}
-
 struct Ac97DmaEngine {
     nam_iobase: u16,
     nabm_iobase: u16,
@@ -1341,50 +1215,6 @@ fn ac97_reset_callback() -> bool {
     } else {
         true
     }
-}
-
-/// Allocate and populate the AC97 32-entry BDL page and 32 PCM slot pages
-/// strictly below 4 GiB, rolling back all allocated frames on any failure.
-fn allocate_ac97_dma_ring<A, F>(
-    mut alloc_below_4g: A,
-    free_page: F,
-) -> Option<(
-    u32,
-    *mut Ac97BdlEntry,
-    [*mut u8; AC97_BDL_ENTRIES],
-    [u32; AC97_BDL_ENTRIES],
-)>
-where
-    A: FnMut() -> Option<(u32, *mut u8)>,
-    F: FnMut(u64),
-{
-    let mut rollback = DmaPageRollbackGuard::<F, { AC97_BDL_ENTRIES + 1 }>::new(free_page);
-
-    let (bdl_phys, bdl_va_u8) = alloc_below_4g()?;
-    rollback.record(bdl_phys as u64);
-    let bdl_va = bdl_va_u8 as *mut Ac97BdlEntry;
-
-    let mut slot_va = [ptr::null_mut::<u8>(); AC97_BDL_ENTRIES];
-    let mut slot_phys = [0u32; AC97_BDL_ENTRIES];
-    for i in 0..AC97_BDL_ENTRIES {
-        let (p32, va) = alloc_below_4g()?;
-        rollback.record(p32 as u64);
-        slot_va[i] = va;
-        slot_phys[i] = p32;
-        unsafe {
-            ptr::write_volatile(
-                bdl_va.add(i),
-                Ac97BdlEntry {
-                    phys_addr: p32,
-                    samples: (AC97_SLOT_BYTES / 2) as u16,
-                    flags: 0,
-                },
-            );
-        }
-    }
-
-    rollback.disarm();
-    Some((bdl_phys, bdl_va, slot_va, slot_phys))
 }
 
 /// Initialize the Intel AC97 Bus Master BDL DMA playback engine if AC97 was discovered

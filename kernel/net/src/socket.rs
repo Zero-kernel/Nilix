@@ -35006,6 +35006,7 @@ mod tests {
         // 3. Direct IPv4 loopback fast delivery (`tcp_send_loopback_fast`) must reset
         // keepalive probe state on both endpoints so an active connection is not closed.
         let ns_lo = NamespaceId(7493);
+        let _ = crate::firewall::firewall_table_for_ns(ns_lo.0);
         let s1 = table
             .create_tcp_socket(test_label(), ns_lo)
             .expect("create lo s1");
@@ -35085,6 +35086,7 @@ mod tests {
 
         table.close(s1.id);
         table.close(s2.id);
+        crate::firewall::firewall_remove_ns(ns_lo.0);
     }
 
     #[test]
@@ -41511,6 +41513,8 @@ mod tests {
     #[test]
     fn net_socket_8_sharded_conns_no_full_scan_on_connect_or_syn() {
         let _heavy_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        #[cfg(feature = "conntrack")]
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         mm::publish_heap_budgets();
@@ -41586,6 +41590,12 @@ mod tests {
             0,
             "normal connect() hot path must never perform full-table dead-Weak scans"
         );
+        // Close active-connect sockets before creating the listener + passive SYN
+        // children so peak hosted `SocketObject` usage stays bounded while all
+        // 512 unrelated `ns_a1`/`ns_a2` connections remain live across the shards.
+        for s in connect_socks {
+            table.close(s.id);
+        }
 
         let listener = table
             .create_tcp_socket(test_label(), ns_b)
@@ -41627,9 +41637,6 @@ mod tests {
 
         // Clean up phase-1 connections before testing the per-namespace cap-hit
         // lazy prune in isolation (keeps total SocketObject usage bounded).
-        for s in connect_socks {
-            table.close(s.id);
-        }
         table.close(listener.id);
         for (k, anchor) in keys_a {
             assert!(table.remove_tcp_conn_exact_owner(k, anchor));
@@ -41694,6 +41701,8 @@ mod tests {
     #[test]
     fn net_socket_8_ephemeral_port_o1_index_and_ns_scoped_dead_binding_reap() {
         let _heavy_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        #[cfg(feature = "conntrack")]
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         mm::publish_heap_budgets();
@@ -41841,6 +41850,8 @@ mod tests {
     #[test]
     fn net_socket_8_tcp_timer_sweep_skips_udp_nonblocking_and_time_ordered_syn_expiry() {
         let _heavy_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        #[cfg(feature = "conntrack")]
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         mm::publish_heap_budgets();
@@ -42036,6 +42047,8 @@ mod tests {
     #[test]
     fn net_socket_8_dead_weak_overwrite_o1_and_v6_sharded_lazy_prune() {
         let _heavy_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        #[cfg(feature = "conntrack")]
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         mm::publish_heap_budgets();
@@ -42240,6 +42253,8 @@ mod tests {
     #[test]
     fn net_socket_8_admitted_hashmap_shrinks_and_epoch_gates_live_saturation() {
         let _heavy_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        #[cfg(feature = "conntrack")]
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let _counter_guard = lock_test_tcp_counters();
         test_reset_counters();
         mm::publish_heap_budgets();

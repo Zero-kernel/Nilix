@@ -803,6 +803,10 @@ pub struct UnixSocketState {
     accept_wait: net::WaitQueue,
     has_bpf_filter: AtomicBool,
     bpf_filter: Mutex<Option<Arc<dyn net::SocketBpfFilter>>>,
+    /// Monotonic DFS walk generation stamped exclusively under
+    /// `SCM_RIGHTS_GRAPH_LOCK` for O(1) visited checks in `check_rights_acyclic`
+    /// (`#449` kc-socket-syscalls-13).
+    rights_dfs_gen: AtomicU64,
     inner: Mutex<UnixInner>,
     /// Heap charge covering this `Arc<UnixSocketState>` allocation.
     _arc_charge: HeapCharge,
@@ -864,6 +868,7 @@ impl UnixSocketState {
             accept_wait: net::WaitQueue::new(HeapClass::SocketObject),
             has_bpf_filter: AtomicBool::new(false),
             bpf_filter: Mutex::new(None),
+            rights_dfs_gen: AtomicU64::new(0),
             inner: Mutex::new(UnixInner::new()),
             _arc_charge: charge,
         })
@@ -1713,19 +1718,44 @@ impl UnixSocketTable {
 }
 
 struct RightsGraphScratch {
+    walk_gen: u64,
     seeds: [u64; SCM_MAX_FD],
     stack: [u64; UNIX_MAX_SOCKETS],
-    visited: [u64; UNIX_MAX_SOCKETS],
-    children: [u64; UNIX_MAX_SOCKETS],
+    #[cfg(test)]
+    last_dfs_pops: usize,
+    #[cfg(test)]
+    fast_skip_count: usize,
 }
 
 impl RightsGraphScratch {
     const fn new() -> Self {
         Self {
+            walk_gen: 0,
             seeds: [0u64; SCM_MAX_FD],
             stack: [0u64; UNIX_MAX_SOCKETS],
-            visited: [0u64; UNIX_MAX_SOCKETS],
-            children: [0u64; UNIX_MAX_SOCKETS],
+            #[cfg(test)]
+            last_dfs_pops: 0,
+            #[cfg(test)]
+            fast_skip_count: 0,
+        }
+    }
+
+    #[inline]
+    fn next_walk_gen(&mut self, table: &UnixSocketTable) -> u64 {
+        match self.walk_gen.checked_add(1) {
+            Some(next) => {
+                self.walk_gen = next;
+                next
+            }
+            None => {
+                // Wraparound guard (2^64 walks): clear live stamps under
+                // `SCM_RIGHTS_GRAPH_LOCK` + `UNIX_TABLE.read()` and restart at 1.
+                for entry in table.sockets.values() {
+                    entry.sock.rights_dfs_gen.store(0, Ordering::Relaxed);
+                }
+                self.walk_gen = 1;
+                1
+            }
         }
     }
 }
@@ -2572,6 +2602,68 @@ fn finish_unix_close(sock: Arc<UnixSocketState>, pending: &mut Option<Arc<UnixSo
 /// Callers MUST hold `SCM_RIGHTS_GRAPH_LOCK` across this check and the
 /// subsequent `target.rx_queue` enqueue so concurrent sends cannot race into a
 /// mutual cycle.
+#[inline]
+fn has_outgoing_rights_edges_locked(inner: &UnixInner) -> bool {
+    if !inner.accept_queue.is_empty() || !inner.staged_unix_ids.is_empty() {
+        return true;
+    }
+    for msg in inner.rx_queue.iter() {
+        for r in msg.rights.iter() {
+            if r.unix_id.is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Inspect all outgoing `AF_UNIX` ownership edges of one locked socket under an
+/// already-held `UNIX_TABLE.read()` guard, rejecting `target_unix_id` and
+/// stamping unseen live children with `walk_gen` in O(1) per edge.
+#[inline]
+fn visit_outgoing_edges_locked(
+    table: &UnixSocketTable,
+    inner: &UnixInner,
+    target_unix_id: u64,
+    walk_gen: u64,
+    stack: &mut [u64; UNIX_MAX_SOCKETS],
+    sp: &mut usize,
+) -> Result<(), SyscallError> {
+    const GRAPH_CAP: usize = UNIX_MAX_SOCKETS;
+    let mut visit_edge = |child_uid: u64| -> Result<(), SyscallError> {
+        if child_uid == target_unix_id {
+            return Err(SyscallError::ELOOP);
+        }
+        if let Some(entry) = table.sockets.get(&child_uid) {
+            if entry.sock.rights_dfs_gen.load(Ordering::Relaxed) != walk_gen {
+                entry.sock.rights_dfs_gen.store(walk_gen, Ordering::Relaxed);
+                if *sp >= GRAPH_CAP {
+                    return Err(SyscallError::ELOOP);
+                }
+                stack[*sp] = child_uid;
+                *sp += 1;
+            }
+        }
+        Ok(())
+    };
+    if !inner.rx_queue.is_empty() {
+        for msg in inner.rx_queue.iter() {
+            for r in msg.rights.iter() {
+                if let Some(child_uid) = r.unix_id {
+                    visit_edge(child_uid)?;
+                }
+            }
+        }
+    }
+    for &child_uid in inner.accept_queue.iter() {
+        visit_edge(child_uid)?;
+    }
+    for &child_uid in inner.staged_unix_ids.as_slice() {
+        visit_edge(child_uid)?;
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn check_rights_acyclic(
     scratch: &mut RightsGraphScratch,
@@ -2598,26 +2690,94 @@ fn check_rights_acyclic_from_scratch_seeds(
     target_unix_id: u64,
     slen: usize,
 ) -> Result<(), SyscallError> {
-    const GRAPH_CAP: usize = UNIX_MAX_SOCKETS;
-    let mut sp = 0usize;
-    let mut vlen = 0usize;
-
+    if slen == 0 {
+        #[cfg(test)]
+        {
+            scratch.last_dfs_pops = 0;
+            scratch.fast_skip_count = scratch.fast_skip_count.saturating_add(1);
+        }
+        return Ok(());
+    }
     for i in 0..slen {
-        let uid = scratch.seeds[i];
-        if uid == target_unix_id {
+        if scratch.seeds[i] == target_unix_id {
             return Err(SyscallError::ELOOP);
         }
-        if !scratch.visited[..vlen].contains(&uid) {
-            if vlen >= GRAPH_CAP || sp >= GRAPH_CAP {
-                return Err(SyscallError::ELOOP);
+    }
+
+    // Lock order: `SCM_RIGHTS_GRAPH_LOCK` (held) -> `UNIX_TABLE.read()` -> single `sock.inner`.
+    let table = UNIX_TABLE.read();
+
+    // Fast-skip common single-FD case (covers all `connect()` and single-FD `SCM_RIGHTS`)
+    // without incrementing `walk_gen` or dirtying `rights_dfs_gen` when the passed
+    // socket has no queued rights, no staged IDs, and an empty accept queue.
+    if slen == 1 {
+        let seed_uid = scratch.seeds[0];
+        let Some(entry) = table.sockets.get(&seed_uid) else {
+            #[cfg(test)]
+            {
+                scratch.last_dfs_pops = 0;
+                scratch.fast_skip_count = scratch.fast_skip_count.saturating_add(1);
             }
-            scratch.visited[vlen] = uid;
-            vlen += 1;
-            scratch.stack[sp] = uid;
-            sp += 1;
+            return Ok(());
+        };
+        let mut sp = 0usize;
+        let walk_gen = {
+            let inner = entry.sock.inner.lock();
+            if !has_outgoing_rights_edges_locked(&inner) {
+                #[cfg(test)]
+                {
+                    scratch.last_dfs_pops = 0;
+                    scratch.fast_skip_count = scratch.fast_skip_count.saturating_add(1);
+                }
+                return Ok(());
+            }
+            let wg = scratch.next_walk_gen(&table);
+            entry.sock.rights_dfs_gen.store(wg, Ordering::Relaxed);
+            visit_outgoing_edges_locked(
+                &table,
+                &inner,
+                target_unix_id,
+                wg,
+                &mut scratch.stack,
+                &mut sp,
+            )?;
+            wg
+        };
+        return check_rights_acyclic_dfs(&table, scratch, target_unix_id, walk_gen, sp);
+    }
+
+    let walk_gen = scratch.next_walk_gen(&table);
+    let mut sp = 0usize;
+    for i in 0..slen {
+        let seed_uid = scratch.seeds[i];
+        let Some(entry) = table.sockets.get(&seed_uid) else {
+            continue;
+        };
+        if entry.sock.rights_dfs_gen.load(Ordering::Relaxed) == walk_gen {
+            continue;
+        }
+        entry.sock.rights_dfs_gen.store(walk_gen, Ordering::Relaxed);
+        let inner = entry.sock.inner.lock();
+        if has_outgoing_rights_edges_locked(&inner) {
+            visit_outgoing_edges_locked(
+                &table,
+                &inner,
+                target_unix_id,
+                walk_gen,
+                &mut scratch.stack,
+                &mut sp,
+            )?;
         }
     }
-    check_rights_acyclic_dfs(scratch, target_unix_id, sp, vlen)
+    if sp == 0 {
+        #[cfg(test)]
+        {
+            scratch.last_dfs_pops = 0;
+            scratch.fast_skip_count = scratch.fast_skip_count.saturating_add(1);
+        }
+        return Ok(());
+    }
+    check_rights_acyclic_dfs(&table, scratch, target_unix_id, walk_gen, sp)
 }
 
 #[inline(never)]
@@ -2626,89 +2786,123 @@ fn check_rights_acyclic_seeds(
     target_unix_id: u64,
     seeds: &[u64],
 ) -> Result<(), SyscallError> {
-    const GRAPH_CAP: usize = UNIX_MAX_SOCKETS;
-    let mut sp = 0usize;
-    let mut vlen = 0usize;
-
-    for &uid in seeds {
-        if uid == target_unix_id {
-            return Err(SyscallError::ELOOP);
-        }
-        if !scratch.visited[..vlen].contains(&uid) {
-            if vlen >= GRAPH_CAP || sp >= GRAPH_CAP {
-                return Err(SyscallError::ELOOP);
-            }
-            scratch.visited[vlen] = uid;
-            vlen += 1;
-            scratch.stack[sp] = uid;
-            sp += 1;
-        }
+    if seeds.len() > scratch.seeds.len() {
+        return Err(SyscallError::ELOOP);
     }
-    check_rights_acyclic_dfs(scratch, target_unix_id, sp, vlen)
+    scratch.seeds[..seeds.len()].copy_from_slice(seeds);
+    check_rights_acyclic_from_scratch_seeds(scratch, target_unix_id, seeds.len())
 }
 
 #[inline(never)]
 fn check_rights_acyclic_dfs(
+    table: &UnixSocketTable,
     scratch: &mut RightsGraphScratch,
     target_unix_id: u64,
+    walk_gen: u64,
     mut sp: usize,
-    mut vlen: usize,
 ) -> Result<(), SyscallError> {
-    const GRAPH_CAP: usize = UNIX_MAX_SOCKETS;
+    #[cfg(test)]
+    let mut pops = 0usize;
 
     while sp > 0 {
         sp -= 1;
+        #[cfg(test)]
+        {
+            pops += 1;
+        }
         let cur_id = scratch.stack[sp];
-        let Some(cur_sock) = get_unix_socket(cur_id) else {
+        let Some(entry) = table.sockets.get(&cur_id) else {
             continue;
         };
-        // Snapshot all owned outgoing unix_ids under ONE lock, then unlock
-        // before descending into children.
-        let mut clen = 0usize;
-        {
-            let inner = cur_sock.inner.lock();
-            let mut push_edge = |child_uid: u64| -> Result<(), SyscallError> {
-                if child_uid == target_unix_id {
-                    return Err(SyscallError::ELOOP);
-                }
-                if !scratch.children[..clen].contains(&child_uid) {
-                    if clen >= GRAPH_CAP {
-                        return Err(SyscallError::ELOOP);
-                    }
-                    scratch.children[clen] = child_uid;
-                    clen += 1;
-                }
-                Ok(())
-            };
-            for msg in inner.rx_queue.iter() {
-                for r in msg.rights.iter() {
-                    if let Some(child_uid) = r.unix_id {
-                        push_edge(child_uid)?;
-                    }
-                }
-            }
-            for &child_uid in inner.accept_queue.iter() {
-                push_edge(child_uid)?;
-            }
-            for &child_uid in inner.staged_unix_ids.as_slice() {
-                push_edge(child_uid)?;
-            }
+        let inner = entry.sock.inner.lock();
+        visit_outgoing_edges_locked(
+            table,
+            &inner,
+            target_unix_id,
+            walk_gen,
+            &mut scratch.stack,
+            &mut sp,
+        )?;
+    }
+
+    #[cfg(test)]
+    {
+        scratch.last_dfs_pops = pops;
+    }
+    Ok(())
+}
+
+/// Single absolute monotonic deadline computed once before an `AF_UNIX` wait
+/// loop so spurious wakeups, contention retries, or full-table fallback sleeps
+/// never restart `SO_RCVTIMEO` / `SO_SNDTIMEO` (`#449` kc-socket-syscalls-6).
+#[derive(Clone, Copy, Debug)]
+pub struct UnixWaitDeadline {
+    nonblock: bool,
+    deadline_ns: Option<u64>,
+}
+
+impl UnixWaitDeadline {
+    #[inline]
+    pub fn from_timeout_ns(timeout_ns: Option<u64>) -> Self {
+        match timeout_ns {
+            Some(0) => Self {
+                nonblock: true,
+                deadline_ns: None,
+            },
+            Some(ns) => Self {
+                nonblock: false,
+                deadline_ns: Some(crate::time::monotonic_ns().saturating_add(ns)),
+            },
+            None => Self {
+                nonblock: false,
+                deadline_ns: None,
+            },
         }
-        for i in 0..clen {
-            let child_uid = scratch.children[i];
-            if !scratch.visited[..vlen].contains(&child_uid) {
-                if vlen >= GRAPH_CAP || sp >= GRAPH_CAP {
-                    return Err(SyscallError::ELOOP);
+    }
+
+    #[inline]
+    pub fn is_nonblock(&self) -> bool {
+        self.nonblock
+    }
+
+    /// True if a finite blocking timeout has already expired.
+    #[inline]
+    pub fn is_timed_out(&self) -> bool {
+        self.deadline_ns
+            .is_some_and(|dl| crate::time::monotonic_ns() >= dl)
+    }
+
+    /// Remaining wait budget for `WaitQueue::wait_since`: returns `Err(EAGAIN)`
+    /// immediately for non-blocking sockets or once the absolute deadline passes.
+    #[inline]
+    pub fn remaining_ns(&self) -> Result<Option<u64>, SyscallError> {
+        if self.nonblock {
+            return Err(SyscallError::EAGAIN);
+        }
+        match self.deadline_ns {
+            None => Ok(None),
+            Some(dl) => {
+                let now = crate::time::monotonic_ns();
+                if now >= dl {
+                    Err(SyscallError::EAGAIN)
+                } else {
+                    Ok(Some(dl - now))
                 }
-                scratch.visited[vlen] = child_uid;
-                vlen += 1;
-                scratch.stack[sp] = child_uid;
-                sp += 1;
             }
         }
     }
 
-    Ok(())
+    /// Remaining relative timeout to pass into a fallback helper (preserves
+    /// `Ok(Some(0))` for non-blocking sockets so the fallback attempts one
+    /// non-blocking step, while immediately returning `Err(EAGAIN)` once a
+    /// finite deadline has expired).
+    #[inline]
+    pub fn remaining_timeout_ns(&self) -> Result<Option<u64>, SyscallError> {
+        if self.nonblock {
+            return Ok(Some(0));
+        }
+        self.remaining_ns()
+    }
 }
 
 // ============================================================================
@@ -2744,6 +2938,24 @@ pub fn send_unix_message(
     rights: AdmittedVec<InFlightFd>,
     sender_cred: UnixPeerCred,
     timeout_ns: Option<u64>,
+) -> Result<usize, SyscallError> {
+    send_unix_message_with_deadline(
+        sender,
+        explicit_target,
+        data,
+        rights,
+        sender_cred,
+        UnixWaitDeadline::from_timeout_ns(timeout_ns),
+    )
+}
+
+pub fn send_unix_message_with_deadline(
+    sender: &Arc<UnixSocketState>,
+    explicit_target: Option<Arc<UnixSocketState>>,
+    data: AdmittedVec<u8>,
+    rights: AdmittedVec<InFlightFd>,
+    sender_cred: UnixPeerCred,
+    deadline: UnixWaitDeadline,
 ) -> Result<usize, SyscallError> {
     if data.len() > UNIX_MAX_MSG_BYTES {
         return Err(SyscallError::EMSGSIZE);
@@ -2998,6 +3210,7 @@ pub fn send_unix_message(
                 return Ok(sent_len);
             }
             TryPushOutcome::RingBusy => {
+                let _ = deadline.remaining_ns()?;
                 if let Some(pid) = crate::process::current_pid() {
                     if crate::syscall::should_interrupt_blocking_wait(pid) {
                         return Err(SyscallError::EINTR);
@@ -3007,10 +3220,8 @@ pub fn send_unix_message(
                 continue;
             }
             TryPushOutcome::Err(SyscallError::EAGAIN) => {
-                // Non-blocking or timed-out send returns EAGAIN immediately.
-                if timeout_ns == Some(0) {
-                    return Err(SyscallError::EAGAIN);
-                }
+                // Non-blocking or expired send returns EAGAIN immediately.
+                let rem_ns = deadline.remaining_ns()?;
                 // Wait on `target.tx_wait` using the same Dekker waiter-count +
                 // wake-epoch protocol as `send_unix_stream_direct_inner`. Every
                 // drain/shutdown/close path on either endpoint (including
@@ -3057,7 +3268,7 @@ pub fn send_unix_message(
                 if should_retry {
                     continue;
                 }
-                match target.tx_wait.wait_since(tx_epoch, timeout_ns) {
+                match target.tx_wait.wait_since(tx_epoch, rem_ns) {
                     net::WaitOutcome::Woken => continue,
                     net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
                     net::WaitOutcome::Closed => return Err(SyscallError::EPIPE),
@@ -3195,6 +3406,8 @@ where
         }
     };
 
+    let deadline = UnixWaitDeadline::from_timeout_ns(timeout_ns);
+
     loop {
         let tflags = target.fast_flags.load(Ordering::Acquire);
         if (tflags & (FAST_CLOSED | FAST_SHUT_RD)) != 0 {
@@ -3217,6 +3430,9 @@ where
             // prefixes rather than failing via `send_unix_message`.
             if !allow_yield {
                 return Ok(None);
+            }
+            if deadline.is_timed_out() {
+                return Err(SyscallError::EAGAIN);
             }
             if let Some(pid) = crate::process::current_pid() {
                 if crate::syscall::should_interrupt_blocking_wait(pid) {
@@ -3299,9 +3515,7 @@ where
         if used < rcvbuf {
             return Ok(None);
         }
-        if timeout_ns == Some(0) {
-            return Err(SyscallError::EAGAIN);
-        }
+        let rem_ns = deadline.remaining_ns()?;
         // Bounded pre-park adaptive poll on SMP: when the peer reader is
         // actively draining on another vCPU (~3 us per 4 KiB read), polling
         // `ring.rx.head` for up to ~20k TSC cycles avoids a full
@@ -3368,7 +3582,7 @@ where
         {
             continue;
         }
-        match target.tx_wait.wait_since(tx_epoch, timeout_ns) {
+        match target.tx_wait.wait_since(tx_epoch, rem_ns) {
             net::WaitOutcome::Woken => continue,
             net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
             net::WaitOutcome::Closed => return Err(SyscallError::EPIPE),
@@ -3419,6 +3633,8 @@ where
         }
     }
 
+    let deadline = UnixWaitDeadline::from_timeout_ns(timeout_ns);
+
     loop {
         let flags = sock.fast_flags.load(Ordering::Acquire);
         if (flags & FAST_CLOSED) != 0 {
@@ -3436,9 +3652,7 @@ where
             if (flags & (FAST_SHUT_RD | FAST_PEER_EOF)) != 0 {
                 return Ok(Some(0));
             }
-            if timeout_ns == Some(0) {
-                return Err(SyscallError::EAGAIN);
-            }
+            let rem_ns = deadline.remaining_ns()?;
             let rx_epoch = sock.rx_wait.wake_epoch();
             sock.rx_wait.inc_waiters();
             let _wdec = WaiterDec(&sock.rx_wait);
@@ -3448,7 +3662,7 @@ where
             {
                 continue;
             }
-            match sock.rx_wait.wait_since(rx_epoch, timeout_ns) {
+            match sock.rx_wait.wait_since(rx_epoch, rem_ns) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
                 net::WaitOutcome::Closed => return Ok(Some(0)),
@@ -3463,7 +3677,7 @@ where
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
         {
-            if timeout_ns == Some(0) {
+            if deadline.is_nonblock() || deadline.is_timed_out() {
                 return Err(SyscallError::EAGAIN);
             }
             if let Some(pid) = crate::process::current_pid() {
@@ -3547,9 +3761,7 @@ where
             }
             return Ok(Some(0));
         }
-        if timeout_ns == Some(0) {
-            return Err(SyscallError::EAGAIN);
-        }
+        let rem_ns = deadline.remaining_ns()?;
         // Bounded pre-park adaptive poll on SMP: avoid SOCKET_WAITERS +
         // enter_blocked + halt/IPI overhead when the peer writer is actively
         // producing on another vCPU, while yielding immediately on `need_resched`.
@@ -3609,7 +3821,7 @@ where
         {
             continue;
         }
-        match sock.rx_wait.wait_since(rx_epoch, timeout_ns) {
+        match sock.rx_wait.wait_since(rx_epoch, rem_ns) {
             net::WaitOutcome::Woken => continue,
             net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
             net::WaitOutcome::Closed => return Ok(Some(0)),
@@ -4360,6 +4572,20 @@ pub fn begin_unix_recv(
     is_peek: bool,
     timeout_ns: Option<u64>,
 ) -> Result<StagedUnixRecv, SyscallError> {
+    begin_unix_recv_with_deadline(
+        sock,
+        max_len,
+        is_peek,
+        UnixWaitDeadline::from_timeout_ns(timeout_ns),
+    )
+}
+
+pub fn begin_unix_recv_with_deadline(
+    sock: &Arc<UnixSocketState>,
+    max_len: usize,
+    is_peek: bool,
+    deadline: UnixWaitDeadline,
+) -> Result<StagedUnixRecv, SyscallError> {
     // RAII guard releases `rx_in_progress` if we exit early with an error
     // and wakes any other reader waiting on `rx_wait`.
     struct RxProgressGuard<'a> {
@@ -4418,10 +4644,8 @@ pub fn begin_unix_recv(
                 pg.armed = true;
                 return Ok(());
             }
-            if timeout_ns == Some(0) {
-                return Err(SyscallError::EAGAIN);
-            }
-            match pg.sock.rx_wait.wait_since(wait_epoch, timeout_ns) {
+            let rem_ns = deadline.remaining_ns()?;
+            match pg.sock.rx_wait.wait_since(wait_epoch, rem_ns) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
                 net::WaitOutcome::Closed => continue,
@@ -4442,6 +4666,7 @@ pub fn begin_unix_recv(
                 return Ok(staged);
             }
             UnixRecvStep::RingBusy => {
+                let _ = deadline.remaining_ns()?;
                 if let Some(pid) = crate::process::current_pid() {
                     if crate::syscall::should_interrupt_blocking_wait(pid) {
                         return Err(SyscallError::EINTR);
@@ -4450,9 +4675,7 @@ pub fn begin_unix_recv(
                 crate::cond_resched();
             }
             UnixRecvStep::Wait => {
-                if timeout_ns == Some(0) {
-                    return Err(SyscallError::EAGAIN);
-                }
+                let rem_ns = deadline.remaining_ns()?;
                 // Dekker-ordered wait on `sock.rx_wait`:
                 // Publish `waiters >= 1` (`SeqCst`) BEFORE clearing
                 // `rx_in_progress` and `FAST_SLOW_PATH`, then re-check the
@@ -4485,7 +4708,7 @@ pub fn begin_unix_recv(
                     continue;
                 }
                 progress_guard.armed = false;
-                let wait_outcome = sock.rx_wait.wait_since(wait_epoch, timeout_ns);
+                let wait_outcome = sock.rx_wait.wait_since(wait_epoch, rem_ns);
                 drop(wdec);
                 match wait_outcome {
                     net::WaitOutcome::Woken | net::WaitOutcome::Closed => {
@@ -5704,5 +5927,375 @@ mod tests {
             UNIX_INFLIGHT_FD_LEDGER.owner_used(OwnerKey::EffectiveHostUid(0)),
             0
         );
+    }
+
+    #[test]
+    fn audit_449_scm_rights_cycle_check_o_v_plus_e_fast_skip_and_wrap() {
+        let _serial = RIGHTS_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before_inflight = global_inflight_fd_count();
+        let ns = cap::NamespaceId::new(44_913);
+        let cred = test_cred(449, 0, 0);
+
+        // 1. Fast-skip: single socket with empty rx_queue/accept_queue/staged_unix_ids
+        //    must skip the DFS completely (0 pops, walk_gen untouched), while still
+        //    catching a direct self-cycle (`seed == target`).
+        let s_empty =
+            create_unix_socket(UnixSockType::Dgram, ns, test_ctx(449), cred).expect("s_empty");
+        let s_target =
+            create_unix_socket(UnixSockType::Dgram, ns, test_ctx(449), cred).expect("s_target");
+        {
+            let mut scratch = SCM_RIGHTS_GRAPH_LOCK.lock();
+            let gen_before = scratch.walk_gen;
+            let skips_before = scratch.fast_skip_count;
+            assert_eq!(
+                check_rights_acyclic_seeds(&mut scratch, s_target.id, &[s_empty.id]),
+                Ok(())
+            );
+            assert_eq!(scratch.last_dfs_pops, 0);
+            assert_eq!(scratch.fast_skip_count, skips_before + 1);
+            assert_eq!(
+                scratch.walk_gen, gen_before,
+                "single-seed empty socket fast-skip must not advance walk_gen"
+            );
+
+            // Direct self-cycle must STILL be rejected even with empty queues.
+            assert_eq!(
+                check_rights_acyclic_seeds(&mut scratch, s_empty.id, &[s_empty.id]),
+                Err(SyscallError::ELOOP)
+            );
+
+            // Multi-seed duplicates of empty sockets also fast-skip the DFS loop.
+            let skips_before2 = scratch.fast_skip_count;
+            assert_eq!(
+                check_rights_acyclic_seeds(
+                    &mut scratch,
+                    s_target.id,
+                    &[s_empty.id, s_empty.id, s_empty.id]
+                ),
+                Ok(())
+            );
+            assert_eq!(scratch.last_dfs_pops, 0);
+            assert_eq!(scratch.fast_skip_count, skips_before2 + 1);
+        }
+        close_unix_socket(s_empty.id);
+        close_unix_socket(s_target.id);
+
+        // 2. O(V+E) diamond DAG traversal: every node in a multi-path diamond
+        //    chain is visited at most once via `rights_dfs_gen`, and a cycle to
+        //    `target` at the tail is rejected with ELOOP.
+        const LAYERS: usize = 32;
+        let mut nodes: alloc::vec::Vec<Arc<UnixSocketState>> =
+            alloc::vec::Vec::with_capacity(LAYERS * 2);
+        for _ in 0..(LAYERS * 2) {
+            nodes.push(
+                create_unix_socket(UnixSockType::Dgram, ns, test_ctx(449), cred).expect("dag node"),
+            );
+        }
+        let make_inflight = |uid: u64| {
+            let desc =
+                FileDescriptor::try_new(ConsoleFile { readable: false }, HeapClass::SocketObject)
+                    .expect("desc");
+            InFlightFd::try_new(desc, None, Some(uid)).expect("inflight")
+        };
+        // Connect each layer i -> layer i+1 as a complete 2x2 bipartite diamond
+        // (exponential paths = 2^31, but only 64 vertices!).
+        for l in 0..(LAYERS - 1) {
+            let a = &nodes[l * 2];
+            let b = &nodes[l * 2 + 1];
+            let c_id = nodes[(l + 1) * 2].id;
+            let d_id = nodes[(l + 1) * 2 + 1].id;
+            for src in [a, b] {
+                let mut rights = AdmittedVec::new(HeapClass::SocketPayload);
+                assert!(rights.try_push(make_inflight(c_id)).is_ok());
+                assert!(rights.try_push(make_inflight(d_id)).is_ok());
+                let msg = UnixMessage {
+                    data: payload(b"e"),
+                    offset: 0,
+                    sender_addr: UnixBoundAddr::Unbound,
+                    sender_cred: cred,
+                    rights,
+                };
+                assert!(src.inner.lock().rx_queue.try_push_back(msg).is_ok());
+            }
+        }
+        let head_id = nodes[0].id;
+        let tail_id = nodes[LAYERS * 2 - 1].id;
+        let unrelated =
+            create_unix_socket(UnixSockType::Dgram, ns, test_ctx(449), cred).expect("unrelated");
+        {
+            let mut scratch = SCM_RIGHTS_GRAPH_LOCK.lock();
+            // Acyclic walk across 2^31 diamond paths visits each reachable node
+            // at most once (< 2*LAYERS pops, O(V+E))!
+            assert_eq!(
+                check_rights_acyclic_seeds(&mut scratch, unrelated.id, &[head_id]),
+                Ok(())
+            );
+            assert!(
+                scratch.last_dfs_pops <= LAYERS * 2,
+                "diamond DAG must visit each vertex at most once, got {} pops",
+                scratch.last_dfs_pops
+            );
+            // Sending `head` into `tail` closes a cycle and must fail with ELOOP.
+            assert_eq!(
+                check_rights_acyclic_seeds(&mut scratch, tail_id, &[head_id]),
+                Err(SyscallError::ELOOP)
+            );
+
+            // 3. `walk_gen == u64::MAX` wraparound cleanly resets live stamps and
+            //    still detects the cycle.
+            let saved_gen = scratch.walk_gen;
+            scratch.walk_gen = u64::MAX;
+            nodes[0].rights_dfs_gen.store(u64::MAX, Ordering::Relaxed);
+            assert_eq!(
+                check_rights_acyclic_seeds(&mut scratch, tail_id, &[head_id]),
+                Err(SyscallError::ELOOP)
+            );
+            assert_eq!(scratch.walk_gen, 1);
+            assert_eq!(
+                check_rights_acyclic_seeds(&mut scratch, unrelated.id, &[head_id]),
+                Ok(())
+            );
+            scratch.walk_gen = saved_gen.max(2);
+        }
+
+        close_unix_socket(unrelated.id);
+        for n in nodes {
+            close_unix_socket(n.id);
+        }
+        assert_eq!(global_inflight_fd_count(), before_inflight);
+    }
+
+    #[test]
+    fn audit_449_unix_wait_deadline_does_not_restart_on_spurious_wakes() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _serial = RIGHTS_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1. Unit contract of `UnixWaitDeadline`:
+        let nb = UnixWaitDeadline::from_timeout_ns(Some(0));
+        assert!(nb.is_nonblock());
+        assert!(!nb.is_timed_out());
+        assert_eq!(nb.remaining_ns(), Err(SyscallError::EAGAIN));
+        assert_eq!(nb.remaining_timeout_ns(), Ok(Some(0)));
+
+        let inf = UnixWaitDeadline::from_timeout_ns(None);
+        assert!(!inf.is_nonblock());
+        assert!(!inf.is_timed_out());
+        assert_eq!(inf.remaining_ns(), Ok(None));
+
+        // 2. End-to-end test across `begin_unix_recv`, `recv_unix_stream_fast`,
+        //    `send_unix_message`, and `send_unix_stream_direct`: install a test
+        //    `SocketWaitHooks` that returns spurious `WaitOutcome::Woken` while
+        //    advancing simulated kernel time by 2 ms per call and recording every
+        //    `timeout_ns` argument. With a 10 ms timeout, each loop MUST pass
+        //    strictly decreasing `remaining_ns` and exit with `EAGAIN` in 5 calls
+        //    instead of restarting the relative timeout!
+        struct SpuriousWakeHooks {
+            calls: core::sync::atomic::AtomicUsize,
+            last_timeout_ns: AtomicU64,
+            saw_strict_decrease: AtomicBool,
+        }
+        impl net::SocketWaitHooks for SpuriousWakeHooks {
+            fn wait(&self, _queue: &net::WaitQueue, _timeout_ns: Option<u64>) -> net::WaitOutcome {
+                net::WaitOutcome::Woken
+            }
+            fn wait_since(
+                &self,
+                _queue: &net::WaitQueue,
+                _expected_epoch: u64,
+                timeout_ns: Option<u64>,
+            ) -> net::WaitOutcome {
+                let prev = self
+                    .last_timeout_ns
+                    .swap(timeout_ns.unwrap_or(u64::MAX), Ordering::SeqCst);
+                let cur = timeout_ns.unwrap_or(u64::MAX);
+                if prev != 0 && cur < prev {
+                    self.saw_strict_decrease.store(true, Ordering::SeqCst);
+                }
+                // lint-fetch-add: allow (hosted test invocation counter)
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n > 50 {
+                    // Safety valve in case regression ever broke deadline expiry.
+                    return net::WaitOutcome::TimedOut;
+                }
+                crate::time::on_timer_tick_delta(2);
+                net::WaitOutcome::Woken
+            }
+            fn wake_one(&self, _queue: &net::WaitQueue) {}
+            fn wake_all(&self, _queue: &net::WaitQueue) {}
+            fn get_ticks(&self) -> u64 {
+                crate::get_ticks()
+            }
+            fn monotonic_ns(&self) -> u64 {
+                crate::time::monotonic_ns()
+            }
+            fn realtime_ns(&self) -> u64 {
+                crate::time::realtime_ns()
+            }
+        }
+
+        static HOOKS: SpuriousWakeHooks = SpuriousWakeHooks {
+            calls: core::sync::atomic::AtomicUsize::new(0),
+            last_timeout_ns: AtomicU64::new(0),
+            saw_strict_decrease: AtomicBool::new(false),
+        };
+
+        let _hooks_guard = net::install_socket_wait_hooks_for_test(&HOOKS);
+        let ns = cap::NamespaceId::new(44_906);
+        let cred = test_cred(449, 0, 0);
+        let (a, b) =
+            create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(449), cred).expect("pair");
+        let timeout_10ms = Some(10_000_000u64);
+
+        // (a) `begin_unix_recv` on empty socket with repeated spurious Woken.
+        HOOKS.calls.store(0, Ordering::SeqCst);
+        HOOKS.last_timeout_ns.store(0, Ordering::SeqCst);
+        HOOKS.saw_strict_decrease.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            begin_unix_recv(&b, 64, false, timeout_10ms),
+            Err(SyscallError::EAGAIN)
+        ));
+        assert!(
+            HOOKS.calls.load(Ordering::SeqCst) >= 2 && HOOKS.calls.load(Ordering::SeqCst) < 50,
+            "begin_unix_recv must expire on single absolute deadline, calls={}",
+            HOOKS.calls.load(Ordering::SeqCst)
+        );
+        assert!(
+            HOOKS.saw_strict_decrease.load(Ordering::SeqCst),
+            "begin_unix_recv must pass strictly decreasing remaining_ns"
+        );
+
+        // (b) `recv_unix_stream_fast` on empty socket with repeated spurious Woken.
+        HOOKS.calls.store(0, Ordering::SeqCst);
+        HOOKS.last_timeout_ns.store(0, Ordering::SeqCst);
+        HOOKS.saw_strict_decrease.store(false, Ordering::SeqCst);
+        let fast_res = recv_unix_stream_fast(&b, 64, timeout_10ms, |_, _| Ok(()));
+        assert_eq!(fast_res, Err(SyscallError::EAGAIN));
+        assert!(HOOKS.calls.load(Ordering::SeqCst) >= 2 && HOOKS.calls.load(Ordering::SeqCst) < 50);
+        assert!(HOOKS.saw_strict_decrease.load(Ordering::SeqCst));
+
+        // (c) `send_unix_stream_direct` and `send_unix_message` on a full peer buffer.
+        b.set_rcvbuf(UNIX_MIN_BUF_BYTES as u32);
+        let fill = alloc::vec![0xABu8; UNIX_MIN_BUF_BYTES];
+        assert_eq!(
+            send_unix_stream_direct(&a, fill.len(), cred, Some(0), |off, dst| {
+                dst.copy_from_slice(&fill[off..off + dst.len()]);
+                Ok(())
+            }),
+            Ok(Some(fill.len()))
+        );
+
+        HOOKS.calls.store(0, Ordering::SeqCst);
+        HOOKS.last_timeout_ns.store(0, Ordering::SeqCst);
+        HOOKS.saw_strict_decrease.store(false, Ordering::SeqCst);
+        assert_eq!(
+            send_unix_stream_direct(&a, 16, cred, timeout_10ms, |_, dst| {
+                dst.fill(1);
+                Ok(())
+            }),
+            Err(SyscallError::EAGAIN)
+        );
+        assert!(HOOKS.calls.load(Ordering::SeqCst) >= 2 && HOOKS.calls.load(Ordering::SeqCst) < 50);
+        assert!(HOOKS.saw_strict_decrease.load(Ordering::SeqCst));
+
+        HOOKS.calls.store(0, Ordering::SeqCst);
+        HOOKS.last_timeout_ns.store(0, Ordering::SeqCst);
+        HOOKS.saw_strict_decrease.store(false, Ordering::SeqCst);
+        assert_eq!(
+            send_unix_message(
+                &a,
+                None,
+                payload(b"blocked-send"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                timeout_10ms,
+            ),
+            Err(SyscallError::EAGAIN)
+        );
+        assert!(HOOKS.calls.load(Ordering::SeqCst) >= 2 && HOOKS.calls.load(Ordering::SeqCst) < 50);
+        assert!(HOOKS.saw_strict_decrease.load(Ordering::SeqCst));
+
+        close_unix_socket(a.id);
+        close_unix_socket(b.id);
+    }
+
+    #[test]
+    fn audit_449_unix_expired_deadline_still_attempts_one_nonblocking_step() {
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId::new(44_907);
+        let cred = test_cred(449, 1000, 1000);
+
+        // Already-expired finite deadline (`nonblock == false`, `now >= deadline_ns`).
+        let expired = UnixWaitDeadline {
+            nonblock: false,
+            deadline_ns: Some(crate::time::monotonic_ns()),
+        };
+        assert!(!expired.is_nonblock());
+        assert!(expired.is_timed_out());
+        assert_eq!(expired.remaining_ns(), Err(SyscallError::EAGAIN));
+
+        for sock_type in [UnixSockType::Stream, UnixSockType::Dgram] {
+            let (a, b) = create_unix_socketpair(sock_type, ns, test_ctx(449), cred)
+                .expect("unix socketpair");
+
+            // 1. Ready send buffer with an already-expired deadline must perform
+            //    one non-blocking attempt and succeed instead of returning EAGAIN.
+            assert_eq!(
+                send_unix_message_with_deadline(
+                    &a,
+                    None,
+                    payload(b"ready-data"),
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                    cred,
+                    expired,
+                ),
+                Ok(10)
+            );
+
+            // 2. Ready receive queue with an already-expired deadline must perform
+            //    one non-blocking attempt and deliver the queued bytes.
+            let staged = begin_unix_recv_with_deadline(&b, 64, false, expired)
+                .expect("expired deadline must still read queued data");
+            assert_eq!(staged.chunk().data.as_slice(), b"ready-data");
+            commit_unix_recv(&b, staged);
+
+            // 3. Empty receive queue with an already-expired deadline must return
+            //    EAGAIN without blocking.
+            assert!(matches!(
+                begin_unix_recv_with_deadline(&b, 64, false, expired),
+                Err(SyscallError::EAGAIN)
+            ));
+
+            // 4. Full receive buffer with an already-expired deadline must return
+            //    EAGAIN without blocking.
+            b.set_rcvbuf(UNIX_MIN_BUF_BYTES as u32);
+            let fill = alloc::vec![0x55u8; UNIX_MIN_BUF_BYTES];
+            assert_eq!(
+                send_unix_message_with_deadline(
+                    &a,
+                    None,
+                    payload(&fill),
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                    cred,
+                    expired,
+                ),
+                Ok(fill.len())
+            );
+            assert_eq!(
+                send_unix_message_with_deadline(
+                    &a,
+                    None,
+                    payload(b"overflow"),
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                    cred,
+                    expired,
+                ),
+                Err(SyscallError::EAGAIN)
+            );
+
+            close_unix_socket(a.id);
+            close_unix_socket(b.id);
+        }
     }
 }

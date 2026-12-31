@@ -663,7 +663,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
 /// interrupt (the `nanosleep` pattern).
 pub(super) fn yield_and_halt() {
     yield_with_deferred_work();
-    if x86_64::instructions::interrupts::are_enabled() {
+    if cfg!(target_os = "none") && x86_64::instructions::interrupts::are_enabled() {
         crate::process::halt_in_place_parked_process_ctx(|| {
             x86_64::instructions::hlt();
         });

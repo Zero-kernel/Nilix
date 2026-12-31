@@ -2922,6 +2922,35 @@ fn decode_hex_key_32(hex: &str) -> Result<ZeroizingDmBuf<32>, SyscallError> {
     Ok(key)
 }
 
+fn decode_dm_crypt_key(
+    cipher: block::dm::DmCryptCipher,
+    hex: &str,
+) -> Result<(ZeroizingDmBuf<64>, u8), SyscallError> {
+    let bytes = hex.as_bytes();
+    if (bytes.len() & 1) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let key_bytes = bytes.len() / 2;
+    if !cipher.accepts_key_len(key_bytes) || key_bytes > 64 {
+        return Err(SyscallError::EINVAL);
+    }
+    let hex_nibble = |b: u8| -> Result<u8, SyscallError> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(SyscallError::EINVAL),
+        }
+    };
+    let mut key = ZeroizingDmBuf::<64>::zeroed();
+    for (i, slot) in key.0[..key_bytes].iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok((key, key_bytes as u8))
+}
+
 fn resolve_dm_backing_device(
     dev_tok: &str,
 ) -> Result<alloc::sync::Arc<dyn block::BlockDevice>, SyscallError> {
@@ -2942,6 +2971,76 @@ fn resolve_dm_backing_device(
     }
     let dev_short = dev_tok.strip_prefix("/dev/").unwrap_or(dev_tok);
     block::get_device(dev_short).ok_or(SyscallError::ENOENT)
+}
+
+fn encode_dm_table_status_record(
+    sp: &block::dm::DmTargetSpecInfo,
+    next_off: u32,
+    rec: &mut [u8; 384],
+) -> Option<usize> {
+    let param_bytes = sp.params.as_bytes();
+    let rec_len = (40 + param_bytes.len() + 1 + 7) & !7;
+    if rec_len > rec.len() {
+        return None;
+    }
+    rec[..rec_len].fill(0);
+    put_u64(rec, 0, sp.sector_start_512);
+    put_u64(rec, 8, sp.length_512);
+    put_u32(rec, 16, 0);
+    put_u32(rec, 20, next_off);
+    let tt = sp.target_type.as_bytes();
+    let tlen = tt.len().min(15);
+    rec[24..24 + tlen].copy_from_slice(&tt[..tlen]);
+    rec[40..40 + param_bytes.len()].copy_from_slice(param_bytes);
+    Some(rec_len)
+}
+
+struct ParsedDmCryptParams {
+    cipher: block::dm::DmCryptCipher,
+    key: ZeroizingDmBuf<64>,
+    key_len: u8,
+    iv_offset: u64,
+    target: alloc::sync::Arc<dyn block::BlockDevice>,
+    loop_gen: Option<u64>,
+    backing_start_512: u64,
+}
+
+fn parse_dm_crypt_params(params: &str) -> Result<ParsedDmCryptParams, SyscallError> {
+    // params: "<cipher> <64-or-128-hex-key> <iv_offset> <dev> <start_sector>"
+    let mut parts = params.split_whitespace();
+    let cipher_str = parts.next().ok_or(SyscallError::EINVAL)?;
+    let cipher = block::dm::DmCryptCipher::parse(cipher_str).ok_or(SyscallError::EOPNOTSUPP)?;
+    let key_str = parts.next().ok_or(SyscallError::EINVAL)?;
+    let (key, key_len) = decode_dm_crypt_key(cipher, key_str)?;
+    let iv_offset: u64 = parts
+        .next()
+        .ok_or(SyscallError::EINVAL)?
+        .parse()
+        .map_err(|_| SyscallError::EINVAL)?;
+    let dev_tok = parts.next().ok_or(SyscallError::EINVAL)?;
+    let backing_start_512: u64 = parts
+        .next()
+        .ok_or(SyscallError::EINVAL)?
+        .parse()
+        .map_err(|_| SyscallError::EINVAL)?;
+    if parts.next().is_some() {
+        return Err(SyscallError::EINVAL);
+    }
+    let target = resolve_dm_backing_device(dev_tok)?;
+    let loop_gen = crate::loopdev::loop_binding_generation(&target);
+    let tssz = target.sector_size();
+    if tssz < block::DEFAULT_SECTOR_SIZE || !tssz.is_power_of_two() {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(ParsedDmCryptParams {
+        cipher,
+        key,
+        key_len,
+        iv_offset,
+        target,
+        loop_gen,
+        backing_start_512,
+    })
 }
 
 fn fill_dm_hdr_status(
@@ -3180,14 +3279,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         buffer_full = true;
                         break;
                     }
-                    let mut rec = [0u8; 320];
-                    if rec_len > rec.len() {
-                        buffer_full = true;
-                        break;
-                    }
-                    put_u64(&mut rec, 0, sp.sector_start_512);
-                    put_u64(&mut rec, 8, sp.length_512);
-                    put_u32(&mut rec, 16, 0);
+                    let mut rec = [0u8; 384];
                     // Linux dm_target_spec.next is the cumulative offset from `data_start`
                     // (the start of the first record) to the next record, or 0 for the final record.
                     let next_off = if i + 1 < specs.len() {
@@ -3195,17 +3287,17 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     } else {
                         0
                     };
-                    put_u32(&mut rec, 20, next_off);
-                    let tt = sp.target_type.as_bytes();
-                    let tlen = tt.len().min(15);
-                    rec[24..24 + tlen].copy_from_slice(&tt[..tlen]);
-                    rec[40..40 + param_bytes.len()].copy_from_slice(param_bytes);
+                    let Some(encoded_len) = encode_dm_table_status_record(sp, next_off, &mut rec)
+                    else {
+                        buffer_full = true;
+                        break;
+                    };
                     let dst_addr = (arg as usize)
                         .checked_add(cursor)
                         .ok_or(SyscallError::EFAULT)?;
-                    copy_to_user_safe(dst_addr as *mut u8, &rec[..rec_len])
+                    copy_to_user_safe(dst_addr as *mut u8, &rec[..encoded_len])
                         .map_err(|_| SyscallError::EFAULT)?;
-                    cursor += rec_len;
+                    cursor += encoded_len;
                 }
             }
             if buffer_full {
@@ -3294,7 +3386,9 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 kind_tag: u8,
                 target: Option<alloc::sync::Arc<dyn block::BlockDevice>>,
                 loop_gen: Option<u64>,
-                key: ZeroizingDmBuf<32>,
+                cipher: block::dm::DmCryptCipher,
+                key: ZeroizingDmBuf<64>,
+                key_len: u8,
                 iv_offset: u64,
             }
             let mut parsed = alloc::vec::Vec::new();
@@ -3336,8 +3430,8 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     abs
                 };
                 let params_avail = next_abs - spec_end;
-                let copy_len = params_avail.min(256);
-                let mut params_buf = ZeroizingDmBuf::<256>::zeroed();
+                let copy_len = params_avail.min(384);
+                let mut params_buf = ZeroizingDmBuf::<384>::zeroed();
                 if copy_len > 0 {
                     let params_addr = (arg as usize)
                         .checked_add(spec_end)
@@ -3346,8 +3440,8 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         .map_err(|_| SyscallError::EFAULT)?;
                 }
                 // Allow trailing unused buffer space/padding as long as the parameter
-                // string itself is NUL-terminated within the 256-byte limit.
-                if params_avail > 256 && !params_buf.0[..copy_len].contains(&0) {
+                // string itself is NUL-terminated within the 384-byte limit.
+                if params_avail > 384 && !params_buf.0[..copy_len].contains(&0) {
                     return Err(SyscallError::EINVAL);
                 }
                 let params = dm_cstr(&params_buf.0[..copy_len]);
@@ -3360,7 +3454,9 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         kind_tag: 0,
                         target: None,
                         loop_gen: None,
+                        cipher: block::dm::DmCryptCipher::AesXtsPlain64,
                         key: ZeroizingDmBuf::zeroed(),
+                        key_len: 0,
                         iv_offset: 0,
                     },
                     "error" => ParsedTarget {
@@ -3370,7 +3466,9 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         kind_tag: 1,
                         target: None,
                         loop_gen: None,
+                        cipher: block::dm::DmCryptCipher::AesXtsPlain64,
                         key: ZeroizingDmBuf::zeroed(),
+                        key_len: 0,
                         iv_offset: 0,
                     },
                     "linear" => {
@@ -3404,39 +3502,15 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                             kind_tag: 2,
                             target: Some(target),
                             loop_gen,
+                            cipher: block::dm::DmCryptCipher::AesXtsPlain64,
                             key: ZeroizingDmBuf::zeroed(),
+                            key_len: 0,
                             iv_offset: 0,
                         }
                     }
                     "crypt" => {
-                        // params: "<cipher> <64-hex-key> <iv_offset> <dev> <start_sector>"
-                        let mut parts = params.split_whitespace();
-                        let cipher = parts.next().ok_or(SyscallError::EINVAL)?;
-                        if cipher != "nilix-chacha20-plain" {
-                            return Err(SyscallError::EOPNOTSUPP);
-                        }
-                        let key_str = parts.next().ok_or(SyscallError::EINVAL)?;
-                        let key = decode_hex_key_32(key_str)?;
-                        let iv_offset: u64 = parts
-                            .next()
-                            .ok_or(SyscallError::EINVAL)?
-                            .parse()
-                            .map_err(|_| SyscallError::EINVAL)?;
-                        let dev_tok = parts.next().ok_or(SyscallError::EINVAL)?;
-                        let start_sec_512: u64 = parts
-                            .next()
-                            .ok_or(SyscallError::EINVAL)?
-                            .parse()
-                            .map_err(|_| SyscallError::EINVAL)?;
-                        if parts.next().is_some() {
-                            return Err(SyscallError::EINVAL);
-                        }
-                        let target = resolve_dm_backing_device(dev_tok)?;
-                        let loop_gen = crate::loopdev::loop_binding_generation(&target);
-                        let tssz = target.sector_size();
-                        if tssz < block::DEFAULT_SECTOR_SIZE || !tssz.is_power_of_two() {
-                            return Err(SyscallError::EINVAL);
-                        }
+                        let parsed_crypt = parse_dm_crypt_params(params)?;
+                        let tssz = parsed_crypt.target.sector_size();
                         if let Some(prev) = common_sector_size {
                             if prev != tssz {
                                 return Err(SyscallError::EINVAL);
@@ -3447,12 +3521,14 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         ParsedTarget {
                             logical_start_512,
                             sector_count_512,
-                            backing_start_512: start_sec_512,
+                            backing_start_512: parsed_crypt.backing_start_512,
                             kind_tag: 3,
-                            target: Some(target),
-                            loop_gen,
-                            key,
-                            iv_offset,
+                            target: Some(parsed_crypt.target),
+                            loop_gen: parsed_crypt.loop_gen,
+                            cipher: parsed_crypt.cipher,
+                            key: parsed_crypt.key,
+                            key_len: parsed_crypt.key_len,
+                            iv_offset: parsed_crypt.iv_offset,
                         }
                     }
                     _ => return Err(SyscallError::EINVAL),
@@ -3503,10 +3579,20 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                             // lint-fallible: PREALLOCATED(try_reserve_exact(parsed.len()) above)
                             loop_gens.push((ptr, gen));
                         }
+                        let crypt_key = match item.key_len {
+                            32 => {
+                                let mut raw = [0u8; 32];
+                                raw.copy_from_slice(&item.key.0[..32]);
+                                block::dm::DmCryptKey::Aes128Xts(raw)
+                            }
+                            64 => block::dm::DmCryptKey::Aes256Xts(item.key.0),
+                            _ => return Err(SyscallError::EINVAL),
+                        };
                         block::dm::DmTargetKind::Crypt {
                             target,
                             start_sector: item.backing_start_512 / factor,
-                            key: item.key.0,
+                            cipher: item.cipher,
+                            key: crypt_key,
                             iv_offset: item.iv_offset,
                         }
                     }
@@ -3993,7 +4079,7 @@ mod tests {
                 | DM_INACTIVE_PRESENT_FLAG
         );
 
-        // Strict 64-hex-char (32-byte) dm-crypt key decoding
+        // Strict 64-hex-char (32-byte) and 128-hex-char (64-byte) dm-crypt key decoding
         let valid_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         let decoded = decode_hex_key_32(valid_hex).expect("valid 64-hex key");
         assert_eq!(decoded[0], 0x00);
@@ -4004,5 +4090,176 @@ mod tests {
             decode_hex_key_32("zz0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
             Err(SyscallError::EINVAL)
         );
+
+        let valid_hex_64 = "27182818284590452353602874713526624977572470936999595749669676273141592653589793238462643383279502884197169399375105820974944592";
+        let (dec128, len128) =
+            decode_dm_crypt_key(block::dm::DmCryptCipher::AesXtsPlain64, valid_hex)
+                .expect("aes-xts-plain64 accepts 32-byte key");
+        assert_eq!(len128, 32);
+        assert_eq!(dec128[31], 0x1f);
+        let (dec256, len256) =
+            decode_dm_crypt_key(block::dm::DmCryptCipher::AesXtsPlain64, valid_hex_64)
+                .expect("aes-xts-plain64 accepts 64-byte key");
+        assert_eq!(len256, 64);
+        assert_eq!(dec256[0], 0x27);
+        assert_eq!(dec256[63], 0x92);
+        assert_eq!(
+            decode_dm_crypt_key(block::dm::DmCryptCipher::NilixAes128Xts, valid_hex_64),
+            Err(SyscallError::EINVAL)
+        );
+    }
+
+    struct DmCryptTestMemDisk {
+        name: &'static str,
+        data: spin::Mutex<alloc::vec::Vec<u8>>,
+    }
+
+    impl block::BlockDevice for DmCryptTestMemDisk {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn capacity_sectors(&self) -> u64 {
+            16
+        }
+        fn submit_bio(&self, bio: block::Bio) -> Result<(), block::BlockError> {
+            bio.complete(Err(block::BlockError::NotSupported));
+            Err(block::BlockError::NotSupported)
+        }
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, block::BlockError> {
+            let d = self.data.lock();
+            let off = (sector as usize) * 512;
+            buf.copy_from_slice(&d[off..off + buf.len()]);
+            Ok(buf.len())
+        }
+        fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, block::BlockError> {
+            let mut d = self.data.lock();
+            let off = (sector as usize) * 512;
+            d[off..off + buf.len()].copy_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&self) -> Result<(), block::BlockError> {
+            Ok(())
+        }
+    }
+
+    // lint-fallible-fn: INFALLIBLE-OK(host unit test)
+    #[test]
+    fn dm_crypt_ioctl_loads_aes_xts_plain64_and_legacy_alias_and_reports_real_status() {
+        use alloc::sync::Arc;
+        use alloc::vec;
+        let _guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let backing = Arc::new(DmCryptTestMemDisk {
+            name: "dm_b8_ioctl_disk",
+            data: spin::Mutex::new(vec![0u8; 16 * 512]),
+        });
+        let _ = block::unregister_device("dm_b8_ioctl_disk");
+        block::register_device(backing.clone()).expect("register backing disk");
+
+        let dm_name = "b8-ioctl-crypt";
+        let _ = block::dm::registry_remove(dm_name);
+        let (_, dm_dev) = block::dm::GLOBAL_DM_REGISTRY
+            .lock()
+            .create(dm_name)
+            .expect("create dm device");
+
+        let stage_crypt_params = |params_str: &str| -> Result<(), SyscallError> {
+            let parsed = parse_dm_crypt_params(params_str)?;
+            let crypt_key = match parsed.key_len {
+                32 => {
+                    let mut raw = [0u8; 32];
+                    raw.copy_from_slice(&parsed.key.0[..32]);
+                    block::dm::DmCryptKey::Aes128Xts(raw)
+                }
+                64 => block::dm::DmCryptKey::Aes256Xts(parsed.key.0),
+                _ => return Err(SyscallError::EINVAL),
+            };
+            let entry = block::dm::DmTableEntry {
+                logical_start: 0,
+                sector_count: 8,
+                kind: block::dm::DmTargetKind::Crypt {
+                    target: parsed.target,
+                    start_sector: parsed.backing_start_512,
+                    cipher: parsed.cipher,
+                    key: crypt_key,
+                    iv_offset: parsed.iv_offset,
+                },
+            };
+            let prepared = block::dm::DmPreparedTable::try_prepare(512, false, vec![entry])
+                .map_err(|_| SyscallError::EINVAL)?;
+            let (_, retired) =
+                block::dm::registry_commit_prepared_table(dm_name, &dm_dev, prepared)
+                    .map_err(|_| SyscallError::EINVAL)?;
+            drop(retired);
+            Ok(())
+        };
+
+        let query_encoded_status = |inactive: bool| -> alloc::string::String {
+            let (_info, specs) =
+                block::dm::registry_table_status(dm_name, inactive, true).expect("table status");
+            assert_eq!(specs.len(), 1);
+            let mut rec = [0u8; 384];
+            let rec_len = encode_dm_table_status_record(&specs[0], 0, &mut rec)
+                .expect("status record fits in 384B dm_target_spec buffer");
+            assert!(rec_len >= 48 && rec_len <= 384 && (rec_len & 7) == 0);
+            assert_eq!(dm_cstr(&rec[24..40]), "crypt");
+            alloc::string::String::from(dm_cstr(&rec[40..rec_len]))
+        };
+
+        // Unknown cipher is rejected with EOPNOTSUPP.
+        let key128 = "2718281828459045235360287471352631415926535897932384626433832795";
+        assert_eq!(
+            stage_crypt_params(&alloc::format!(
+                "chacha20-bogus {} 0 /dev/dm_b8_ioctl_disk 0",
+                key128
+            )),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+
+        // 1) Load standard `aes-xts-plain64` (AES-128-XTS), resume, and verify DM_TABLE_STATUS.
+        assert_eq!(
+            stage_crypt_params(&alloc::format!(
+                "aes-xts-plain64 {} 0 /dev/dm_b8_ioctl_disk 0",
+                key128
+            )),
+            Ok(())
+        );
+        let _ = block::dm::registry_set_suspended_with_retired(dm_name, false).expect("resume");
+        assert_eq!(
+            query_encoded_status(false),
+            "aes-xts-plain64 0000000000000000000000000000000000000000000000000000000000000000 0 /dev/dm_b8_ioctl_disk 0"
+        );
+
+        // 2) Load `aes-xts-plain64` with 64-byte (128-hex) AES-256-XTS key into inactive slot.
+        let key256 = "27182818284590452353602874713526624977572470936999595749669676273141592653589793238462643383279502884197169399375105820974944592";
+        assert_eq!(
+            stage_crypt_params(&alloc::format!(
+                "aes-xts-plain64 {} 7 /dev/dm_b8_ioctl_disk 0",
+                key256
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            query_encoded_status(true),
+            "aes-xts-plain64 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 7 /dev/dm_b8_ioctl_disk 0"
+        );
+
+        // 3) Deprecated `"nilix-chacha20-plain"` alias is still accepted on input,
+        //    and DM_TABLE_STATUS reports canonical `"nilix-aes128-xts"`.
+        assert_eq!(
+            stage_crypt_params(&alloc::format!(
+                "nilix-chacha20-plain {} 3 /dev/dm_b8_ioctl_disk 0",
+                key128
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            query_encoded_status(true),
+            "nilix-aes128-xts 0000000000000000000000000000000000000000000000000000000000000000 3 /dev/dm_b8_ioctl_disk 0"
+        );
+
+        let _ = block::dm::registry_remove(dm_name);
+        let _ = block::unregister_device("dm_b8_ioctl_disk");
     }
 }

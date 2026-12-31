@@ -1448,6 +1448,53 @@ pub fn copy_usable_ram_spans(out: &mut [(u64, u64)]) -> usize {
     n
 }
 
+/// Serializes hosted tests that mutate the global `USABLE_RAM_*` state so
+/// `record_usable_ram_ranges` tests and `with_usable_ram_spans_for_test`
+/// callers cannot race under parallel `cargo test` execution.
+#[cfg(any(test, feature = "host_harness"))]
+static USABLE_RAM_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Hosted test helper that temporarily installs usable-RAM spans for
+/// `checked_device_mmio_window` validation and restores the previous state on exit.
+#[cfg(feature = "host_harness")]
+pub fn with_usable_ram_spans_for_test<R>(spans: &[(u64, u64)], f: impl FnOnce() -> R) -> R {
+    let _serial = USABLE_RAM_TEST_LOCK.lock();
+    let (saved_spans, saved_count, saved_init, saved_complete) = {
+        let mut guard = USABLE_RAM_SPANS.lock();
+        let prev = *guard;
+        let prev_init = USABLE_RAM_INITIALIZED.load(Ordering::Acquire);
+        let prev_complete = USABLE_RAM_COMPLETE.load(Ordering::Acquire);
+        let mut next = [(0u64, 0u64); MAX_USABLE_RAM_SPANS];
+        let count = spans.len().min(MAX_USABLE_RAM_SPANS);
+        next[..count].copy_from_slice(&spans[..count]);
+        *guard = (next, count);
+        USABLE_RAM_INITIALIZED.store(true, Ordering::Release);
+        USABLE_RAM_COMPLETE.store(true, Ordering::Release);
+        (prev.0, prev.1, prev_init, prev_complete)
+    };
+    struct Restore {
+        spans: [(u64, u64); MAX_USABLE_RAM_SPANS],
+        count: usize,
+        init: bool,
+        complete: bool,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let mut guard = USABLE_RAM_SPANS.lock();
+            *guard = (self.spans, self.count);
+            USABLE_RAM_INITIALIZED.store(self.init, Ordering::Release);
+            USABLE_RAM_COMPLETE.store(self.complete, Ordering::Release);
+        }
+    }
+    let _restore = Restore {
+        spans: saved_spans,
+        count: saved_count,
+        init: saved_init,
+        complete: saved_complete,
+    };
+    f()
+}
+
 static BOOT_E820_MAP: spin::Mutex<([(u64, u64, u32); MAX_USABLE_RAM_SPANS], usize)> =
     spin::Mutex::new(([(0, 0, 0); MAX_USABLE_RAM_SPANS], 0));
 static BOOT_E820_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -3334,6 +3381,7 @@ mod tests {
 
     #[test]
     fn usable_ram_map_rejects_pci_mmio_hole_and_beyond_ram() {
+        let _serial = USABLE_RAM_TEST_LOCK.lock();
         let gib = 1024u64 * 1024 * 1024;
         let descriptors = [
             descriptor(1, 0x0010_0000, 0x0040_0000 / PAGE_SIZE), // EfiLoaderCode
