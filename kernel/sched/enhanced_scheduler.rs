@@ -13074,4 +13074,197 @@ mod exact_exec_integration_tests {
             );
         }
     }
+
+    /// Regression test for #460 (`sched-3`):
+    /// (a) a cgroup-throttled (`CpuQuotaEligibility::ThrottledUntil`) task is
+    ///     parked in `LANE_TIMED`, excluded from `nr_running`, and unparked
+    ///     back into `LANE_RUNNABLE` once its throttle expires and
+    ///     `mark_timed_reconcile_all()` + `sync_runnable_index_locked()` run;
+    /// (b) `request_process_exit_locked()` unparks both a `ptrace_stopped` task
+    ///     and a sleeping (`sleep_until_tick`) task back into `LANE_RUNNABLE`.
+    #[test]
+    fn audit_460_sched_3_cgroup_throttle_and_fatal_exit_unpark() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        mm::publish_heap_budgets();
+        let cpu = 0usize;
+        let q = Scheduler::ready_queue_for_cpu(cpu).expect("rq 0");
+        let base_runnable = q.lock().runnable_len();
+
+        let cg = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("sched3 throttle cg");
+        let _cg_guard = CgroupCleanupGuard(cg.id());
+        cg.set_limit(CgroupLimits {
+            cpu_max: Some((5_000, 100_000)),
+            ..Default::default()
+        })
+        .expect("set cgroup cpu quota");
+
+        let mut cleanup = MultiPidQueueCleanupGuard {
+            cpu,
+            entries: std::vec::Vec::with_capacity(3),
+        };
+
+        let now_tick = kernel_core::get_ticks();
+        let now_ns = now_tick.saturating_mul(TICK_NS);
+        let mono_ns = kernel_core::time::monotonic_ns();
+        let rt_ns = sched_policy::rt_clock_now_ns(mono_ns, now_ns);
+
+        // Exhaust the 5 ms quota at `now_ns` so the cgroup becomes throttled.
+        let _ = cgroup::charge_cpu_quota(cg.id(), 10_000_000, now_ns);
+        let throttle_until =
+            match cgroup::check_cpu_quota_eligibility_for_cpu(cg.id(), now_ns, None) {
+                cgroup::CpuQuotaEligibility::ThrottledUntil(until) => until,
+                other => panic!("expected ThrottledUntil after quota overrun, got {other:?}"),
+            };
+        assert!(throttle_until > now_ns);
+
+        // (a) Insert Ready task belonging to the throttled cgroup: must park in
+        //     `LANE_TIMED` and remain excluded from `nr_running`.
+        let throttled_pid = 17_001usize;
+        let throttled_pcb = Process::try_new_pcb(
+            throttled_pid,
+            1,
+            ProcessNameSnapshot::from_parts("sched3-thr", ""),
+            120,
+        )
+        .expect("sched3 throttled pcb");
+        let throttled_gen = {
+            let mut proc = throttled_pcb.lock();
+            proc.allowed_cpus = 1u64 << cpu;
+            proc.cgroup_id = cg.id();
+            proc.enter_ready_at(now_tick);
+            proc.generation
+        };
+        Scheduler::insert_ready_detached(q, cpu, 120, throttled_pid, Arc::clone(&throttled_pcb))
+            .expect("enqueue throttled task");
+        cleanup.entries.push((throttled_pid, throttled_gen));
+
+        {
+            let mut guard = q.lock();
+            assert_eq!(guard.timed_len(), 1);
+            assert!(guard
+                .bucket_in_lane(LANE_TIMED, 120)
+                .contains_key(&throttled_pid));
+            assert_eq!(guard.runnable_len(), base_runnable);
+            assert_eq!(Scheduler::published_queue_len(cpu), base_runnable);
+
+            // Reconciling before throttle expiry keeps the task parked in `LANE_TIMED`.
+            let _ = Scheduler::sync_runnable_index_locked(
+                &mut guard, cpu, now_tick, now_ns, mono_ns, rt_ns, false,
+            );
+            assert_eq!(guard.timed_len(), 1);
+            assert_eq!(guard.runnable_len(), base_runnable);
+            assert_eq!(Scheduler::published_queue_len(cpu), base_runnable);
+        }
+
+        // Once the throttle window expires, `mark_timed_reconcile_all()` +
+        // `sync_runnable_index_locked()` unparks it back into `LANE_RUNNABLE`.
+        let expired_ns = throttle_until;
+        let expired_tick = expired_ns.div_ceil(TICK_NS);
+        let expired_rt_ns = sched_policy::rt_clock_now_ns(mono_ns, expired_ns);
+        assert_eq!(
+            cgroup::check_cpu_quota_eligibility_for_cpu(cg.id(), expired_ns, None),
+            cgroup::CpuQuotaEligibility::Eligible
+        );
+        steal_hint::hint().mark_timed_reconcile_all();
+        {
+            let mut guard = q.lock();
+            let _ = Scheduler::sync_runnable_index_locked(
+                &mut guard,
+                cpu,
+                expired_tick,
+                expired_ns,
+                mono_ns,
+                expired_rt_ns,
+                false,
+            );
+            assert_eq!(guard.timed_len(), 0);
+            assert!(guard
+                .bucket_in_lane(LANE_RUNNABLE, 120)
+                .contains_key(&throttled_pid));
+            assert_eq!(guard.runnable_len(), base_runnable + 1);
+            assert_eq!(Scheduler::published_queue_len(cpu), base_runnable + 1);
+        }
+
+        // (b) `request_process_exit_locked()` (via `request_process_exit_arc`)
+        //     must unpark both a `ptrace_stopped` task (in `LANE_BLOCKED`) and
+        //     a sleeping (`sleep_until_tick`) task (in `LANE_TIMED`) back into
+        //     `LANE_RUNNABLE` even before the sleep deadline expires.
+        let ptrace_pid = 17_002usize;
+        let ptrace_pcb = Process::try_new_pcb(
+            ptrace_pid,
+            1,
+            ProcessNameSnapshot::from_parts("sched3-ptr", ""),
+            120,
+        )
+        .expect("sched3 ptrace pcb");
+        let ptrace_gen = {
+            let mut proc = ptrace_pcb.lock();
+            proc.allowed_cpus = 1u64 << cpu;
+            proc.enter_ready_at(now_tick);
+            proc.ptrace_stopped = true;
+            proc.generation
+        };
+        Scheduler::insert_ready_detached(q, cpu, 120, ptrace_pid, Arc::clone(&ptrace_pcb))
+            .expect("enqueue ptrace_stopped task");
+        cleanup.entries.push((ptrace_pid, ptrace_gen));
+
+        let sleep_pid = 17_003usize;
+        let sleep_pcb = Process::try_new_pcb(
+            sleep_pid,
+            1,
+            ProcessNameSnapshot::from_parts("sched3-slpk", ""),
+            120,
+        )
+        .expect("sched3 sleeping pcb");
+        let sleep_gen = {
+            let mut proc = sleep_pcb.lock();
+            proc.allowed_cpus = 1u64 << cpu;
+            proc.enter_ready_at(now_tick);
+            proc.set_sleep_until_tick_locked(now_tick.saturating_add(1_000), now_tick);
+            proc.generation
+        };
+        Scheduler::insert_ready_detached(q, cpu, 120, sleep_pid, Arc::clone(&sleep_pcb))
+            .expect("enqueue sleeping task");
+        cleanup.entries.push((sleep_pid, sleep_gen));
+
+        {
+            let guard = q.lock();
+            assert!(guard
+                .bucket_in_lane(LANE_BLOCKED, 120)
+                .contains_key(&ptrace_pid));
+            assert!(guard
+                .bucket_in_lane(LANE_TIMED, 120)
+                .contains_key(&sleep_pid));
+            assert_eq!(guard.runnable_len(), base_runnable + 1);
+            assert_eq!(Scheduler::published_queue_len(cpu), base_runnable + 1);
+        }
+
+        assert!(process::request_process_exit_arc(&ptrace_pcb, 128 + 9));
+        assert!(process::request_process_exit_arc(&sleep_pcb, 128 + 9));
+        assert!(!ptrace_pcb.lock().ptrace_stopped);
+        assert_eq!(sleep_pcb.lock().sleep_until_tick.load(Ordering::Acquire), 0);
+        assert!(steal_hint::hint().has_pending_unpark(cpu));
+
+        {
+            let mut guard = q.lock();
+            let _ = Scheduler::sync_runnable_index_locked(
+                &mut guard, cpu, now_tick, now_ns, mono_ns, rt_ns, false,
+            );
+            assert!(!guard
+                .bucket_in_lane(LANE_BLOCKED, 120)
+                .contains_key(&ptrace_pid));
+            assert!(!guard
+                .bucket_in_lane(LANE_TIMED, 120)
+                .contains_key(&sleep_pid));
+            assert!(guard
+                .bucket_in_lane(LANE_RUNNABLE, 120)
+                .contains_key(&ptrace_pid));
+            assert!(guard
+                .bucket_in_lane(LANE_RUNNABLE, 120)
+                .contains_key(&sleep_pid));
+            assert_eq!(guard.runnable_len(), base_runnable + 3);
+            assert_eq!(Scheduler::published_queue_len(cpu), base_runnable + 3);
+        }
+    }
 }
