@@ -411,7 +411,7 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
         FdKind::Stdin => {
             if !crate::process::console_input_allowed() {
                 POLLERR
-            } else if drivers::keyboard_available() > 0 {
+            } else if crate::tty::console_input_ready() {
                 POLLIN | POLLRDNORM
             } else {
                 0

@@ -221,6 +221,7 @@ pub enum ResourceClass {
     TimerFdInstance,
     SignalFdInstance,
     PidFdInstance,
+    PtyPair,
     InotifyInstance,
     InotifyWatch,
     FanotifyInstance,

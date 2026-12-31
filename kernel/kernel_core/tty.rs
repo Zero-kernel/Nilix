@@ -637,12 +637,13 @@ where
         };
     }
 
-    // Drain any newly arrived raw bytes into the canonical line buffer.
+    // Drain any newly arrived raw bytes into the canonical line buffer only
+    // when no complete line or pending EOF is already queued.
     let mut echo_buf = [0u8; 64];
     let mut echo_len = 0usize;
     let (ready_n, is_eof) = {
         let mut canon = CANON_STATE.lock();
-        while canon.ready_len < CANON_BUF_CAP && !canon.pending_eof {
+        while canon.ready_len == 0 && !canon.pending_eof {
             let Some(ch) = reader.read_char() else {
                 break;
             };
@@ -653,9 +654,6 @@ where
                 }
             }
             canon.feed_byte(ch, verase, vkill, veof);
-            if canon.ready_len > 0 || canon.pending_eof {
-                break;
-            }
         }
         let n = canon.peek_ready(scratch);
         if n > 0 {
@@ -689,19 +687,88 @@ where
     Ok(ConsoleReadOutcome::Ready(ready_n))
 }
 
-/// Check whether canonical/raw console input has readable data right now
-/// (used by `FIONREAD` and `poll(POLLIN)`).
-pub fn console_bytes_readable() -> usize {
-    let icanon = CONSOLE_TERMIOS.lock().c_lflag & ICANON != 0;
+/// Drain newly arrived raw keyboard bytes into `CANON_STATE` when in canonical
+/// mode without blocking if another reader currently owns the keyboard lease.
+fn pump_canonical_input_if_needed(echo: bool, verase: u8, vkill: u8, veof: u8) {
+    {
+        let canon = CANON_STATE.lock();
+        if canon.ready_len > 0 || canon.pending_eof {
+            return;
+        }
+    }
+
+    let Some(mut reader) =
+        drivers::keyboard::try_begin_read(Some(crate::syscall::wake_stdin_waiters))
+    else {
+        return;
+    };
+
+    let mut echo_buf = [0u8; 64];
+    let mut echo_len = 0usize;
+    {
+        let mut canon = CANON_STATE.lock();
+        while canon.ready_len == 0 && !canon.pending_eof {
+            let Some(ch) = reader.read_char() else {
+                break;
+            };
+            if echo && echo_len < echo_buf.len() {
+                if ch == b'\n' || (0x20..0x7f).contains(&ch) {
+                    echo_buf[echo_len] = ch;
+                    echo_len += 1;
+                }
+            }
+            canon.feed_byte(ch, verase, vkill, veof);
+        }
+    }
+    drop(reader);
+
+    if echo && echo_len > 0 {
+        if let Ok(text) = core::str::from_utf8(&echo_buf[..echo_len]) {
+            let mut session = drivers::vga_buffer::ConsoleWrite::begin_opt_nonblock(
+                crate::process::current_pid().unwrap_or(0),
+                true,
+            );
+            session.write_str(text);
+        }
+    }
+}
+
+/// Snapshot canonical/raw console input availability after pumping newly
+/// arrived raw keyboard bytes into `CANON_STATE` when `ICANON` is enabled.
+///
+/// Returns `(bytes_readable, ready_for_poll)` where `ready_for_poll` is also
+/// `true` on a pending zero-byte canonical `VEOF` (`^D`) so `poll`/`epoll`
+/// wake readers to observe EOF while `FIONREAD` reports `0` bytes.
+fn console_input_status() -> (usize, bool) {
+    let (icanon, echo, verase, vkill, veof) = {
+        let t = CONSOLE_TERMIOS.lock();
+        (
+            t.c_lflag & ICANON != 0,
+            t.c_lflag & ECHO != 0,
+            t.c_cc[VERASE],
+            t.c_cc[VKILL],
+            t.c_cc[VEOF],
+        )
+    };
     if !icanon {
-        return drivers::keyboard_available();
+        let avail = drivers::keyboard_available();
+        return (avail, avail > 0);
     }
+    pump_canonical_input_if_needed(echo, verase, vkill, veof);
     let canon = CANON_STATE.lock();
-    if canon.ready_len > 0 || canon.pending_eof {
-        canon.ready_len.max(1)
-    } else {
-        drivers::keyboard_available()
-    }
+    (canon.ready_len, canon.ready_len > 0 || canon.pending_eof)
+}
+
+/// Return whether console stdin is currently readable by `read(2)` (used by
+/// `poll(2)` and `epoll_wait(2)` for `POLLIN`/`EPOLLIN`).
+pub fn console_input_ready() -> bool {
+    console_input_status().1
+}
+
+/// Return the number of bytes immediately readable from console stdin (used by
+/// `ioctl(FIONREAD)`).
+pub fn console_bytes_readable() -> usize {
+    console_input_status().0
 }
 
 #[cfg(test)]
@@ -822,6 +889,154 @@ mod tests {
             }),
             Ok(ConsoleReadOutcome::Ready(2))
         );
+        set_termios_bytes(&saved, true);
+    }
+
+    #[test]
+    fn canonical_console_poll_epoll_and_fionread_match_line_buffer() {
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        if !compliance::is_policy_initialized() {
+            let _ = compliance::init_policy_surface(
+                compliance::HardeningProfile::Balanced,
+                compliance::ProfileSource::Default,
+            );
+        }
+        struct RestoreConsoleOwner {
+            prev_ring3: bool,
+            prev_pid: Option<crate::process::ProcessId>,
+            pid: crate::process::ProcessId,
+            job: crate::process::JobGroup,
+            pcb: crate::process::ProcessArc,
+        }
+        impl Drop for RestoreConsoleOwner {
+            fn drop(&mut self) {
+                let _ = crate::process::console_tty_release_session(self.job);
+                crate::process::set_current_pid(self.prev_pid);
+                crate::process::remove_process_for_test(self.pid, &self.pcb);
+                crate::process::set_ring3_init_active(self.prev_ring3);
+            }
+        }
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let pcb = crate::process::Process::try_new_pcb(
+            pid,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("tty-poll-test", ""),
+            1,
+        )
+        .expect("create tty test pcb");
+        let job = {
+            let p = pcb.lock();
+            p.thread_group.set_has_ctty(true);
+            p.thread_group.job()
+        };
+        let prev_ring3 = crate::process::ring3_init_active();
+        let prev_pid = crate::process::current_pid();
+        crate::process::insert_process_for_test(pid, alloc::sync::Arc::clone(&pcb));
+        crate::process::set_current_pid(Some(pid));
+        crate::process::set_ring3_init_active(true);
+        let _ = crate::process::console_tty_attach(job, true, true);
+        let _restore_console = RestoreConsoleOwner {
+            prev_ring3,
+            prev_pid,
+            pid,
+            job,
+            pcb,
+        };
+        let saved = get_termios_bytes();
+        let mut settings = ConsoleTermios::posix_default();
+        settings.c_lflag &= !ECHO;
+        set_termios_bytes(&settings.to_bytes(), true);
+        flush_console_input();
+
+        // Case 1 (#442 kc-events-tty-9): partial line without newline must NOT
+        // report readable in canonical mode.
+        for &b in b"abc" {
+            assert!(drivers::keyboard::push_char(b));
+        }
+        assert!(!console_input_ready());
+        assert_eq!(console_bytes_readable(), 0);
+        assert_eq!(
+            crate::epoll::probe_epoll_target(
+                &crate::epoll::EpollTarget::Console {
+                    readable: true,
+                    writable: false,
+                },
+                crate::epoll::EPOLL_MAX_DEPTH,
+            ) & crate::epoll::EPOLLIN,
+            0
+        );
+
+        // Completing the line with '\n' makes all 4 bytes immediately ready.
+        assert!(drivers::keyboard::push_char(b'\n'));
+        assert!(console_input_ready());
+        assert_eq!(console_bytes_readable(), 4);
+        assert_ne!(
+            crate::epoll::probe_epoll_target(
+                &crate::epoll::EpollTarget::Console {
+                    readable: true,
+                    writable: false,
+                },
+                crate::epoll::EPOLL_MAX_DEPTH,
+            ) & crate::epoll::EPOLLIN,
+            0
+        );
+
+        // Case 2 (#442 kc-events-tty-9): reading 1 byte leaves "bc\n" in
+        // CANON_STATE.ready while keyboard ring is empty; poll/epoll/FIONREAD
+        // must still report ready with 3 bytes remaining.
+        let mut one = [0u8; 1];
+        assert_eq!(
+            console_read_with_commit(&mut one, |bytes| {
+                assert_eq!(bytes, b"a");
+                Ok::<_, ()>(())
+            }),
+            Ok(ConsoleReadOutcome::Ready(1))
+        );
+        assert_eq!(drivers::keyboard_available(), 0);
+        assert!(console_input_ready());
+        assert_eq!(console_bytes_readable(), 3);
+        assert_ne!(
+            crate::epoll::probe_epoll_target(
+                &crate::epoll::EpollTarget::Console {
+                    readable: true,
+                    writable: false,
+                },
+                crate::epoll::EPOLL_MAX_DEPTH,
+            ) & crate::epoll::EPOLLIN,
+            0
+        );
+
+        // Drain the rest of the line -> no longer ready.
+        let mut rest = [0u8; 8];
+        assert_eq!(
+            console_read_with_commit(&mut rest, |bytes| {
+                assert_eq!(bytes, b"bc\n");
+                Ok::<_, ()>(())
+            }),
+            Ok(ConsoleReadOutcome::Ready(3))
+        );
+        assert!(!console_input_ready());
+        assert_eq!(console_bytes_readable(), 0);
+
+        // Pending VEOF on empty line: poll/epoll ready (to deliver 0-byte EOF),
+        // FIONREAD = 0 bytes.
+        assert!(drivers::keyboard::push_char(0x04));
+        assert!(console_input_ready());
+        assert_eq!(console_bytes_readable(), 0);
+        assert_eq!(
+            console_read_with_commit(&mut rest, |_| Ok::<_, ()>(())),
+            Ok(ConsoleReadOutcome::Ready(0))
+        );
+        assert!(!console_input_ready());
+
+        // Non-canonical mode reports raw bytes immediately.
+        settings.c_lflag &= !ICANON;
+        set_termios_bytes(&settings.to_bytes(), true);
+        assert!(drivers::keyboard::push_char(b'z'));
+        assert!(console_input_ready());
+        assert_eq!(console_bytes_readable(), 1);
+
+        flush_console_input();
         set_termios_bytes(&saved, true);
     }
 }

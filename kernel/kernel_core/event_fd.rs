@@ -2957,7 +2957,11 @@ fn create_pidfd_for_principal(
 
 pub fn close_pidfd(id: u64) {
     let removed = PIDFD_TABLE.write().unregister(id);
+    let target_tgid = removed.as_ref().map(|pfd| pfd.target_tgid);
     drop(removed);
+    if let Some(tgid) = target_tgid {
+        crate::epoll::detach_watches_for_pidfd(id, tgid);
+    }
 }
 
 // ============================================================================
