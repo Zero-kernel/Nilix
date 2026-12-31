@@ -39558,6 +39558,28 @@ mod tests {
             .create_trusted("/low_mnt/suid_bin", FileMode::regular(0o4777))
             .expect("create lower setuid file");
         let _ = lower_file.write_at(0, b"payload").expect("write lower");
+        let mapped_lower_file = vfs
+            .create_trusted("/low_mnt/mapped_suid_bin", FileMode::regular(0o4777))
+            .expect("create mapped lower setuid file");
+        let _ = mapped_lower_file
+            .write_at(0, b"payload")
+            .expect("write mapped lower");
+        let topo = crate::topology::write();
+        let setup_ctx = topo.setup(0, 0);
+        mapped_lower_file
+            .setattr(
+                &crate::types::SetAttr {
+                    mode: Some(0o4777),
+                    uid: Some(1000),
+                    gid: Some(1000),
+                    atime: None,
+                    mtime: None,
+                    clear_setid: false,
+                },
+                &setup_ctx,
+            )
+            .expect("chown mapped lower setuid file");
+        drop(topo);
 
         let root_user_ns = kernel_core::user_namespace::root_user_namespace();
         let child_user_ns =
@@ -39653,10 +39675,11 @@ mod tests {
             "unpriv overlay must force MS_NODEV"
         );
 
-        // Trigger copy-up on lower root-owned 0o4777 file via write-open:
-        // upper copy must have setid stripped and uid == 1000.
-        let (ovl_fd, _) = vfs
-            .open_at_authorized_with_stat(
+        // vfs-otherfs-1: Unprivileged userns copy-up on a lower file whose owner
+        // (uid 0) is unmapped in the mount's user namespace MUST fail with EOVERFLOW
+        // instead of reassigning ownership to the mounter.
+        assert_eq!(
+            vfs.open_at_authorized_with_stat(
                 None,
                 "/user_area/mnt/suid_bin",
                 OpenFlags::new(OpenFlags::O_RDWR),
@@ -39667,11 +39690,30 @@ mod tests {
                 true,
                 |_, _, _| Ok(()),
             )
-            .expect("open overlay suid_bin rw");
+            .map(|_| ()),
+            Err(FsError::Overflow),
+            "unpriv overlay copy-up of unmapped lower owner must fail with EOVERFLOW"
+        );
+
+        // Trigger copy-up on mapped lower uid=1000 0o4777 file via write-open:
+        // upper copy must have setid stripped and preserve mapped uid == 1000.
+        let (ovl_fd, _) = vfs
+            .open_at_authorized_with_stat(
+                None,
+                "/user_area/mnt/mapped_suid_bin",
+                OpenFlags::new(OpenFlags::O_RDWR),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                make_unpriv_ctx(),
+                true,
+                |_, _, _| Ok(()),
+            )
+            .expect("open overlay mapped_suid_bin rw");
         drop(ovl_fd);
         let upper_copy = vfs
             .lookup_using(
-                "/user_area/upper/suid_bin",
+                "/user_area/upper/mapped_suid_bin",
                 ResolveFlags::empty(),
                 FinalLink::Follow,
                 &make_unpriv_ctx(),
@@ -39685,7 +39727,7 @@ mod tests {
         );
         assert_eq!(
             up_stat.uid, 1000,
-            "unpriv overlay copy-up must use caller uid"
+            "unpriv overlay copy-up must preserve mapped uid"
         );
 
         // P2-12: OverlayFS unlink must purge XATTR_STORE entries for the unlinked inode.
