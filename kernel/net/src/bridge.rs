@@ -1881,4 +1881,156 @@ mod tests {
         let _ = bridge_drain_ns(ns);
         let _ = crate::veth::veth_drain_ns(ns);
     }
+
+    #[test]
+    fn bridge_steady_state_fast_paths_use_read_lock_and_refresh_fdb_at_interval() {
+        mm::publish_heap_budgets();
+        let ns = 82_457;
+        let br_idx = create_bridge(ns, "brrl0").expect("create brrl0");
+        let (v1, _p1) =
+            crate::veth::create_veth_pair(ns, "rlveth1", ns, "rlpeer1").expect("veth pair 1");
+        let (v2, _p2) =
+            crate::veth::create_veth_pair(ns, "rlveth2", ns, "rlpeer2").expect("veth pair 2");
+        add_bridge_port(ns, br_idx, v1).expect("enslave v1");
+        add_bridge_port(ns, br_idx, v2).expect("enslave v2");
+        set_bridge_flags(ns, br_idx, IFF_UP, IFF_UP).expect("brrl0 up");
+
+        let br_gen = bridge_link_gen_in_ns(ns, br_idx);
+        let (v1_gen, v2_gen) = {
+            let reg = BRIDGE_REGISTRY.read();
+            (
+                reg.port_master.get(&v1).map(|&(_, _, g)| g),
+                reg.port_master.get(&v2).map(|&(_, _, g)| g),
+            )
+        };
+        assert!(br_gen.is_some());
+        assert!(v1_gen.is_some());
+        assert!(v2_gen.is_some());
+
+        let mac_a = EthAddr([0x02, 0xaa, 0x45, 0x70, 0x00, 0x01]);
+        let mac_b = EthAddr([0x02, 0xbb, 0x45, 0x70, 0x00, 0x02]);
+        let ip_a = Ipv4Addr([172, 20, 45, 1]);
+        let ip_a_key = u32::from_be_bytes(ip_a.0);
+        let t0 = 1_000u64;
+
+        // Cold learning takes the write lock and populates FDB + IP-MAC tables.
+        let p_init_a = bridge_forward_decision(ns, br_idx, Some(v1), mac_a, mac_b, 64, t0).unwrap();
+        assert_eq!(p_init_a.egress_slice(), &[v2]);
+        let p_init_b = bridge_forward_decision(ns, br_idx, Some(v2), mac_b, mac_a, 64, t0).unwrap();
+        assert_eq!(p_init_b.egress_slice(), &[v1]);
+        assert!(bridge_learn_ipv4_mac_gen(
+            ns, br_idx, v1, v1_gen, ip_a, mac_a, t0
+        ));
+
+        // Hold a concurrent `BRIDGE_REGISTRY.read()` guard on the SAME thread:
+        // every steady-state fast path MUST complete via shared read lock and
+        // atomic counter updates without deadlocking on `.write()`.
+        {
+            let _read_guard = BRIDGE_REGISTRY.read();
+            let p1 = bridge_forward_decision(ns, br_idx, Some(v1), mac_a, mac_b, 128, t0 + 500)
+                .expect("steady forward decision under read lock");
+            assert!(!p1.deliver_local);
+            assert_eq!(p1.egress_slice(), &[v2]);
+
+            let p2 = bridge_forward_decision_gen(
+                ns,
+                br_idx,
+                br_gen,
+                Some(v2),
+                mac_b,
+                mac_a,
+                256,
+                t0 + FDB_REFRESH_INTERVAL_MS - 1,
+            )
+            .expect("steady forward_decision_gen under read lock");
+            assert!(!p2.deliver_local);
+            assert_eq!(p2.egress_slice(), &[v1]);
+
+            let p3 = bridge_forward_decision_with_gens(
+                ns,
+                br_idx,
+                br_gen,
+                Some((v1, v1_gen)),
+                mac_a,
+                mac_b,
+                64,
+                t0 + FDB_REFRESH_INTERVAL_MS - 1,
+            )
+            .expect("steady forward_decision_with_gens under read lock");
+            assert!(!p3.deliver_local);
+            assert_eq!(p3.egress_slice(), &[v2]);
+
+            assert!(bridge_learn_ipv4_mac_gen(
+                ns,
+                br_idx,
+                v1,
+                v1_gen,
+                ip_a,
+                mac_a,
+                t0 + FDB_REFRESH_INTERVAL_MS - 1,
+            ));
+            // Spoof rejection also stays on the read-lock fast path with atomic conflict count.
+            assert!(!bridge_learn_ipv4_mac_gen(
+                ns,
+                br_idx,
+                v2,
+                v2_gen,
+                ip_a,
+                mac_b,
+                t0 + FDB_REFRESH_INTERVAL_MS - 1,
+            ));
+
+            record_bridge_tx(ns, br_idx, 300);
+            record_bridge_tx(ns, br_idx, 400);
+
+            let snap = lookup_bridge_by_index(ns, br_idx).expect("snapshot under read lock");
+            assert_eq!(snap.rx_packets, 5);
+            assert_eq!(snap.rx_bytes, 64 + 64 + 128 + 256 + 64);
+            assert_eq!(snap.tx_packets, 2);
+            assert_eq!(snap.tx_bytes, 700);
+            assert_eq!(bridge_ip_mac_conflicts(ns, br_idx), 1);
+
+            let br = _read_guard.bridges.get(&br_idx).expect("bridge entry");
+            assert_eq!(br.fdb.get(&mac_a).unwrap().last_seen_ms, t0);
+            assert_eq!(br.ip_mac.get(&ip_a_key).unwrap().2, t0);
+        }
+
+        // At `t0 + FDB_REFRESH_INTERVAL_MS`, slow path refreshes FDB and IP-MAC timestamps.
+        let t_refresh = t0 + FDB_REFRESH_INTERVAL_MS;
+        let p_ref = bridge_forward_decision(ns, br_idx, Some(v1), mac_a, mac_b, 64, t_refresh)
+            .expect("refresh forward decision");
+        assert_eq!(p_ref.egress_slice(), &[v2]);
+        assert!(bridge_learn_ipv4_mac_gen(
+            ns, br_idx, v1, v1_gen, ip_a, mac_a, t_refresh
+        ));
+
+        {
+            let reg = BRIDGE_REGISTRY.read();
+            let br = reg.bridges.get(&br_idx).expect("bridge entry");
+            assert_eq!(br.fdb.get(&mac_a).unwrap().last_seen_ms, t_refresh);
+            assert_eq!(br.ip_mac.get(&ip_a_key).unwrap().2, t_refresh);
+        }
+        let snap_after = lookup_bridge_by_index(ns, br_idx).expect("snapshot after refresh");
+        assert_eq!(snap_after.rx_packets, 6);
+        assert_eq!(snap_after.rx_bytes, 64 + 64 + 128 + 256 + 64 + 64);
+        assert_eq!(snap_after.tx_packets, 2);
+        assert_eq!(snap_after.tx_bytes, 700);
+
+        // Refreshed timestamp keeps `mac_a` live past `t0 + DEFAULT_FDB_AGING_MS`.
+        let p_live = bridge_forward_decision(
+            ns,
+            br_idx,
+            Some(v2),
+            mac_b,
+            mac_a,
+            64,
+            t0 + DEFAULT_FDB_AGING_MS + 1,
+        )
+        .expect("refreshed FDB remains live");
+        assert!(!p_live.deliver_local);
+        assert_eq!(p_live.egress_slice(), &[v1]);
+
+        let _ = bridge_drain_ns(ns);
+        let _ = crate::veth::veth_drain_ns(ns);
+    }
 }

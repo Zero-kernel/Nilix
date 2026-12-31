@@ -3229,6 +3229,21 @@ mod tests {
     }
 
     #[test]
+    fn child_net_namespace_eagerly_creates_and_drops_firewall_table() {
+        let child = clone_net_namespace(ROOT_NET_NAMESPACE.clone()).expect("clone child netns");
+        let child_id = child.id().raw();
+        assert!(
+            net::try_firewall_table_for_ns(child_id).is_some(),
+            "child NetNamespace must eagerly publish its firewall table on construction"
+        );
+        drop(child);
+        assert!(
+            net::try_firewall_table_for_ns(child_id).is_none(),
+            "dropping child NetNamespace must remove its firewall table without lazy re-creation"
+        );
+    }
+
+    #[test]
     fn network_owner_share_is_fixed_until_drop() {
         let owner = crate::user_namespace::UserNamespace::new_child_with_owner(
             crate::user_namespace::root_user_namespace(),

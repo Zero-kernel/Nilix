@@ -1129,6 +1129,7 @@ mod tests {
 
     #[test]
     fn mld_query_rate_limiter_isolates_namespaces_and_preserves_root() {
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns_noisy = 88_457_101;
         let ns_victim = 88_457_102;
@@ -1162,5 +1163,111 @@ mod tests {
 
         cleanup_namespace_v6(ns_noisy);
         cleanup_namespace_v6(ns_victim);
+        MLD_MULTICAST_TABLE
+            .lock()
+            .query_rl
+            .remove(&(0, 1, mk_group(0x9002).to_u128()));
+    }
+
+    #[test]
+    fn mld_query_rl_expiry_recovery_non_root_cap_and_root_reserve_eviction() {
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        MLD_MULTICAST_TABLE.lock().query_rl.clear();
+
+        let mk_group = |idx: u16| {
+            let b = idx.to_be_bytes();
+            Ipv6Addr([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b[0], b[1]])
+        };
+
+        // 1. Per-namespace `retain_range` recovery after advancing `now_ms += 1000`.
+        let ns_recover = 88_457_201;
+        let t0 = 100_000u64;
+        for i in 1..=(MAX_MLD_QUERY_RL_PER_NS as u16) {
+            assert!(allow_mld_query_reply(ns_recover, 1, mk_group(i), t0));
+        }
+        assert!(
+            !allow_mld_query_reply(ns_recover, 1, mk_group(200), t0 + 999),
+            "buckets must remain capped before 1000ms window elapses"
+        );
+        let t1 = t0 + 1_000;
+        for i in 200..(200 + MAX_MLD_QUERY_RL_PER_NS as u16) {
+            assert!(
+                allow_mld_query_reply(ns_recover, 1, mk_group(i), t1),
+                "retain_range must recover all expired per-ns buckets at now_ms += 1000"
+            );
+        }
+        assert!(
+            !allow_mld_query_reply(ns_recover, 1, mk_group(400), t1),
+            "per-ns cap must re-engage after filling refreshed window"
+        );
+        cleanup_namespace_v6(ns_recover);
+
+        // 2. Saturate 15 non-root namespaces (15 * 64 = 960 = non_root_cap).
+        let base_ns = 88_457_300u64;
+        let t_base = 200_000u64;
+        let oldest_group = mk_group(1);
+        let oldest_key = (base_ns, 1u32, oldest_group.to_u128());
+        let mut admitted_non_root = 0usize;
+        for ns_idx in 0..15u64 {
+            let ns = base_ns + ns_idx;
+            for g in 1..=(MAX_MLD_QUERY_RL_PER_NS as u16) {
+                let ts = if ns_idx == 0 && g == 1 {
+                    t_base
+                } else {
+                    t_base + 100 + ns_idx
+                };
+                assert!(allow_mld_query_reply(ns, 1, mk_group(g), ts));
+                admitted_non_root += 1;
+            }
+        }
+        assert_eq!(
+            admitted_non_root,
+            MAX_MLD_QUERY_RL_ENTRIES - MLD_QUERY_RL_ROOT_RESERVE
+        );
+
+        // 16th non-root namespace is rejected while `non_root_cap` is full.
+        let t_now = t_base + 500;
+        assert!(
+            !allow_mld_query_reply(base_ns + 15, 1, mk_group(1), t_now),
+            "16th non-root namespace must be rejected once non_root_cap (960) is saturated"
+        );
+
+        // Root (`ns=0`) admits all `MLD_QUERY_RL_ROOT_RESERVE` (64) buckets without eviction.
+        for g in 1..=(MLD_QUERY_RL_ROOT_RESERVE as u16) {
+            assert!(
+                allow_mld_query_reply(0, 1, mk_group(g), t_now),
+                "root must be admitted into MLD_QUERY_RL_ROOT_RESERVE slot {g}"
+            );
+        }
+        {
+            let tbl = MLD_MULTICAST_TABLE.lock();
+            assert_eq!(tbl.query_rl.len(), MAX_MLD_QUERY_RL_ENTRIES);
+            assert!(tbl.query_rl.contains_key(&oldest_key));
+        }
+
+        // Admitting a 65th root bucket past 1024 evicts the oldest non-root bucket.
+        let root_extra = mk_group((MLD_QUERY_RL_ROOT_RESERVE as u16) + 1);
+        assert!(
+            allow_mld_query_reply(0, 1, root_extra, t_now),
+            "root must admit past 1024 by evicting the oldest non-root bucket"
+        );
+        {
+            let tbl = MLD_MULTICAST_TABLE.lock();
+            assert_eq!(tbl.query_rl.len(), MAX_MLD_QUERY_RL_ENTRIES);
+            assert!(
+                !tbl.query_rl.contains_key(&oldest_key),
+                "oldest non-root bucket must be evicted when root exceeds 1024"
+            );
+            assert!(tbl
+                .query_rl
+                .contains_key(&(base_ns + 1, 1, mk_group(1).to_u128())));
+            assert!(tbl.query_rl.contains_key(&(0, 1, root_extra.to_u128())));
+        }
+
+        for ns_idx in 0..16u64 {
+            cleanup_namespace_v6(base_ns + ns_idx);
+        }
+        MLD_MULTICAST_TABLE.lock().query_rl.retain(|k, _| k.0 != 0);
     }
 }

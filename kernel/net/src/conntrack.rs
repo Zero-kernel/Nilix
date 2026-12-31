@@ -9098,4 +9098,166 @@ mod tests {
         assert_eq!(table.drain_ns(ns_b), b_flows);
         assert_eq!(table.len(), 0);
     }
+
+    #[test]
+    fn conntrack_lru_demotion_across_namespaces_and_lazy_rekey_selection() {
+        let table = ConntrackTable::new();
+        let ns_a = 457_101u64;
+        let ns_b = 457_102u64;
+        let ns_c = 457_103u64;
+        let local = Ipv4Addr::new(10, 45, 8, 1);
+        let remote = Ipv4Addr::new(10, 45, 8, 2);
+        let syn = L4Meta::new(0x02, 0);
+        let udp = L4Meta::new(0, 16);
+        let share = ct_effective_max_entries_per_ns();
+        assert!(share >= 64);
+
+        let tcp_key = |ns, port| FlowKey::from_packet(ns, IPPROTO_TCP, local, remote, port, 443).0;
+        let establish_tcp = |ns: u64, port: u16, ts: u64| {
+            let res = table.update_on_packet(ns, IPPROTO_TCP, local, remote, port, 443, &syn, ts);
+            assert!(!res.resource_exhausted);
+            assert_eq!(res.decision, CtDecision::New);
+            let entries = table.entries.read();
+            entries
+                .get(&tcp_key(ns, port))
+                .expect("tcp flow")
+                .lock()
+                .state = CtProtoState::Tcp(TcpCtState::Established);
+        };
+
+        // 1. Fill both `ns_a` and `ns_b` to full per-namespace share with protected
+        //    established TCP flows.
+        for i in 0..share {
+            let port = 10_000u16.wrapping_add(i as u16);
+            establish_tcp(ns_a, port, 1_000 + i as u64);
+            establish_tcp(ns_b, port, 1_000 + i as u64);
+        }
+        assert_eq!(table.flow_count_for_test(ns_a), Some(share));
+        assert_eq!(table.flow_count_for_test(ns_b), Some(share));
+
+        // Attempt to admit one more flow in each namespace: both must hit
+        // `Admission::Full` (`resource_exhausted == true`), lazily promoting
+        // every established flow in `evict_index` to `EVICT_TIER_PROTECTED`.
+        let full_a =
+            table.update_on_packet(ns_a, IPPROTO_TCP, local, remote, 39_000, 443, &syn, 2_000);
+        assert!(full_a.resource_exhausted);
+        let full_b =
+            table.update_on_packet(ns_b, IPPROTO_TCP, local, remote, 39_000, 443, &syn, 2_000);
+        assert!(full_b.resource_exhausted);
+
+        let victim_port_a = 10_000u16 + 7;
+        let victim_port_b = 10_000u16 + 13;
+        let victim_key_a = tcp_key(ns_a, victim_port_a);
+        let victim_key_b = tcp_key(ns_b, victim_port_b);
+        {
+            let entries = table.entries.read();
+            assert_eq!(
+                entries
+                    .get(&victim_key_a)
+                    .unwrap()
+                    .lock()
+                    .indexed_evict
+                    .map(|k| k.tier),
+                Some(EVICT_TIER_PROTECTED)
+            );
+            assert_eq!(
+                entries
+                    .get(&victim_key_b)
+                    .unwrap()
+                    .lock()
+                    .indexed_evict
+                    .map(|k| k.tier),
+                Some(EVICT_TIER_PROTECTED)
+            );
+        }
+
+        // Demote one established flow in `ns_a` AND one in `ns_b` via validated
+        // ingress RST, triggering `note_possible_demotion`.
+        assert!(table.commit_tcp_ingress_reset(ns_a, remote, local, 443, victim_port_a));
+        assert!(table.commit_tcp_ingress_reset(ns_b, remote, local, 443, victim_port_b));
+        assert!(table.has_demoted_protected.load(Ordering::Acquire));
+
+        // Next admission in `ns_a` sweeps all protected demotions, clears the
+        // global flag, and evicts `victim_key_a`.
+        let admit_a =
+            table.update_on_packet(ns_a, IPPROTO_TCP, local, remote, 40_000, 443, &syn, 2_100);
+        assert!(!admit_a.resource_exhausted);
+        assert_eq!(admit_a.decision, CtDecision::New);
+        assert!(table.lookup(&victim_key_a).is_none());
+        assert!(table.lookup(&tcp_key(ns_a, 40_000)).is_some());
+        assert!(table.lookup(&tcp_key(ns_a, 10_000)).is_some());
+        assert!(!table.has_demoted_protected.load(Ordering::Acquire));
+
+        // Next admission in `ns_b` must ALSO succeed and evict `victim_key_b`
+        // even though `ns_a` already consumed `has_demoted_protected`.
+        let admit_b =
+            table.update_on_packet(ns_b, IPPROTO_TCP, local, remote, 40_001, 443, &syn, 2_101);
+        assert!(!admit_b.resource_exhausted);
+        assert_eq!(admit_b.decision, CtDecision::New);
+        assert!(table.lookup(&victim_key_b).is_none());
+        assert!(table.lookup(&tcp_key(ns_b, 40_001)).is_some());
+        assert!(table.lookup(&tcp_key(ns_b, 10_000)).is_some());
+
+        assert_eq!(table.drain_ns(ns_a), share);
+        assert_eq!(table.drain_ns(ns_b), share);
+        assert_eq!(table.len(), 0);
+
+        // 2. Lazy re-keying (`cur_key != ev_key`): fill `ns_c` with unassured
+        //    UDP flows ordered by timestamp, refresh flow #0's timestamp without
+        //    changing its tier, and assert flow #1 is evicted instead of stale-key #0.
+        let udp_key = |port| FlowKey::from_packet(ns_c, IPPROTO_UDP, local, remote, port, 53).0;
+        for i in 0..share {
+            let sport = 20_000u16.wrapping_add(i as u16);
+            let res = table.update_on_packet(
+                ns_c,
+                IPPROTO_UDP,
+                local,
+                remote,
+                sport,
+                53,
+                &udp,
+                1_000 + i as u64,
+            );
+            assert!(!res.resource_exhausted);
+            assert_eq!(res.decision, CtDecision::New);
+        }
+
+        // Refresh flow #0 within the unreplied UDP timeout (original direction
+        // keeps it unassured / replaceable) so its `last_seen_ms` moves to
+        // 5_000 while `indexed_evict` remains 1_000 (`cur_key != ev_key`).
+        let refresh =
+            table.update_on_packet(ns_c, IPPROTO_UDP, local, remote, 20_000, 53, &udp, 5_000);
+        assert!(!refresh.resource_exhausted);
+        {
+            let entries = table.entries.read();
+            let e0 = entries.get(&udp_key(20_000)).unwrap().lock();
+            assert_eq!(e0.last_seen_ms, 5_000);
+            assert_eq!(e0.indexed_evict.map(|k| k.last_seen_ms), Some(1_000));
+        }
+
+        // Admit a new UDP flow into `ns_c`: flow #0 must be lazily re-keyed to
+        // 5_000 and spared, while flow #1 (20_001, ts=1_001) is chosen as victim.
+        let admit_c =
+            table.update_on_packet(ns_c, IPPROTO_UDP, local, remote, 30_000, 53, &udp, 5_001);
+        assert!(!admit_c.resource_exhausted);
+        assert_eq!(admit_c.decision, CtDecision::New);
+        assert!(
+            table.lookup(&udp_key(20_000)).is_some(),
+            "refreshed flow #0 must be lazily re-keyed and spared from eviction"
+        );
+        assert!(
+            table.lookup(&udp_key(20_001)).is_none(),
+            "flow #1 must be selected as LRU victim ahead of refreshed flow #0"
+        );
+        assert!(table.lookup(&udp_key(20_002)).is_some());
+        assert!(table.lookup(&udp_key(30_000)).is_some());
+        {
+            let entries = table.entries.read();
+            let e0 = entries.get(&udp_key(20_000)).unwrap().lock();
+            assert_eq!(e0.indexed_evict.map(|k| k.last_seen_ms), Some(5_000));
+        }
+
+        assert_eq!(table.drain_ns(ns_c), share);
+        assert_eq!(table.len(), 0);
+    }
 }

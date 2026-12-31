@@ -1318,4 +1318,27 @@ mod tests {
         let _ = crate::bridge::delete_bridge(ns_b, br_b);
         let _ = crate::veth::delete_veth_link(ns_b, v_other);
     }
+
+    #[test]
+    fn tuntap_record_rx_accepted_uses_read_lock_and_updates_atomic_counters() {
+        mm::publish_heap_budgets();
+        let ns = 908_458;
+        let info = attach_or_create_tuntap(ns, "tunrl0", IFF_TUN).expect("create tunrl0");
+
+        {
+            let _read_guard = TUNTAP_REGISTRY.read();
+            record_tuntap_rx_accepted(ns, info.ifindex, 128);
+            record_tuntap_rx_accepted(ns, info.ifindex, 256);
+            // Mismatched namespace must not affect counters.
+            record_tuntap_rx_accepted(ns + 1, info.ifindex, 999);
+
+            let snap = lookup_tuntap_by_index(ns, info.ifindex).expect("snapshot under read lock");
+            assert_eq!(snap.rx_packets, 2);
+            assert_eq!(snap.rx_bytes, 384);
+            assert_eq!(snap.tx_packets, 0);
+            assert_eq!(snap.tx_bytes, 0);
+        }
+
+        tuntap_drain_ns(ns);
+    }
 }

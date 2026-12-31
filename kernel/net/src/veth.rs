@@ -1185,6 +1185,7 @@ mod tests {
 
     #[test]
     fn veth_delete_purges_socket_multicast_ipv6_refs_and_protects_recycled_link() {
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = 905_101;
         let (a_idx, b_idx) = create_veth_pair(ns, "vsck0", ns, "vsck1").expect("create veth pair");
@@ -1739,5 +1740,37 @@ mod tests {
 
         let _ = delete_veth_link(ns_a, a_idx);
         crate::igmp::cleanup_namespace(ns_a);
+    }
+
+    #[test]
+    fn veth_record_transfer_and_drop_use_read_lock_and_update_atomic_counters() {
+        mm::publish_heap_budgets();
+        let ns = 908_457;
+        let (a_idx, b_idx) = create_veth_pair(ns, "vrl0", ns, "vrl1").expect("create veth pair");
+
+        {
+            let _read_guard = VETH_REGISTRY.read();
+            record_veth_transfer(a_idx, b_idx, 120);
+            record_veth_transfer(a_idx, b_idx, 80);
+            record_veth_transfer(b_idx, a_idx, 64);
+            record_veth_tx_drop(a_idx);
+            record_veth_tx_drop(a_idx);
+
+            let a_snap = lookup_veth_by_index(ns, a_idx).expect("lookup a under read lock");
+            let b_snap = lookup_veth_by_index(ns, b_idx).expect("lookup b under read lock");
+            assert_eq!(a_snap.tx_packets, 2);
+            assert_eq!(a_snap.tx_bytes, 200);
+            assert_eq!(a_snap.tx_dropped, 2);
+            assert_eq!(a_snap.rx_packets, 1);
+            assert_eq!(a_snap.rx_bytes, 64);
+
+            assert_eq!(b_snap.tx_packets, 1);
+            assert_eq!(b_snap.tx_bytes, 64);
+            assert_eq!(b_snap.tx_dropped, 0);
+            assert_eq!(b_snap.rx_packets, 2);
+            assert_eq!(b_snap.rx_bytes, 200);
+        }
+
+        let _ = veth_drain_ns(ns);
     }
 }
