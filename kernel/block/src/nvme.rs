@@ -1246,12 +1246,9 @@ impl NvmeIoQueue {
             }
             reaped += 1;
 
-            if cqe.sq_head < inner.depth {
-                inner.sq_head = cqe.sq_head;
-            }
-
             let slot_idx = decode_cid_slot(cqe.cid);
-            if cqe.sq_id != inner.qid
+            if cqe.sq_head >= inner.depth
+                || cqe.sq_id != inner.qid
                 || slot_idx >= depth
                 || !inner.slots[slot_idx].in_use
                 || inner.slots[slot_idx].completed
@@ -1260,9 +1257,13 @@ impl NvmeIoQueue {
                 inner.fatal = true;
                 break;
             }
+            inner.sq_head = cqe.sq_head;
 
             inner.slots[slot_idx].cqe = cqe;
             inner.slots[slot_idx].completed = true;
+            // Command completed in hardware; decrement hardware-active count
+            // immediately so free slots are not starved behind parked sleepers.
+            inner.in_flight = inner.in_flight.saturating_sub(1);
             self.slot_states[slot_idx].store(NVME_SLOT_COMPLETED, Ordering::Release);
             completed_live += 1;
         }
@@ -1302,8 +1303,9 @@ impl NvmeIoQueue {
         slot_idx: usize,
         expected_cid: u16,
         submit_epoch: u64,
+        submit_gen: u64,
         online: &AtomicBool,
-    ) -> Option<Result<NvmeCompletionEntry, (BlockError, CommandFailure)>> {
+    ) -> Option<Result<NvmeCompletionEntry, (BlockError, CommandFailure, u64)>> {
         let mut inner = self.inner.lock();
         if self.queue_epoch.load(Ordering::Acquire) != submit_epoch {
             let err = if online.load(Ordering::Acquire) {
@@ -1311,7 +1313,7 @@ impl NvmeIoQueue {
             } else {
                 BlockError::Offline
             };
-            return Some(Err((err, CommandFailure::Completed)));
+            return Some(Err((err, CommandFailure::Completed, submit_gen)));
         }
         let slot = &mut inner.slots[slot_idx];
         if !slot.in_use || !slot.completed || slot.expected_cid != expected_cid {
@@ -1321,7 +1323,6 @@ impl NvmeIoQueue {
         slot.in_use = false;
         slot.completed = false;
         slot.expected_cid = 0;
-        inner.in_flight = inner.in_flight.saturating_sub(1);
         self.slot_states[slot_idx].store(NVME_SLOT_FREE, Ordering::Release);
         drop(inner);
         // Wake any submitter waiting for a queue slot to open.
@@ -1329,36 +1330,58 @@ impl NvmeIoQueue {
         if cqe.is_success() {
             Some(Ok(cqe))
         } else {
-            Some(Err((BlockError::Io, CommandFailure::Completed)))
+            Some(Err((BlockError::Io, CommandFailure::Completed, submit_gen)))
         }
     }
 
     /// Submit one NVMe I/O command and wait for its completion WITHOUT holding
     /// `self.inner` across the wait so up to `depth - 1` concurrent commands
     /// run in flight and complete out of order.
+    ///
+    /// Captures `recovery_gen` strictly inside `self.inner.lock()` after
+    /// verifying `!resetting` so any ambiguous failure reports the exact
+    /// controller generation in which the command was submitted (never a stale
+    /// pre-recovery generation that could skip quiescence and UAF live DMA).
     fn submit_and_wait(
         &self,
         online: &AtomicBool,
         resetting: &AtomicBool,
+        recovery_gen: &AtomicU64,
         wait_mode: IoWaitMode,
         make_cmd: impl FnOnce(u16) -> NvmeSubmissionEntry,
-    ) -> Result<NvmeCompletionEntry, (BlockError, CommandFailure)> {
-        let mut wait = RequestWait::with_deadline(REQUEST_WAIT_TIMEOUT_NS, NVME_CMD_POLL_LIMIT);
+    ) -> Result<NvmeCompletionEntry, (BlockError, CommandFailure, u64)> {
+        let mut submit_wait =
+            RequestWait::with_deadline(REQUEST_WAIT_TIMEOUT_NS, NVME_CMD_POLL_LIMIT);
         let mut make_cmd = Some(make_cmd);
 
         // Phase 1: Claim a free CID slot, write SQE, ring SQ doorbell, then RELEASE `inner`.
-        let (slot_idx, cid, submit_epoch) = loop {
+        let (slot_idx, cid, submit_epoch, submit_gen) = loop {
             if !online.load(Ordering::Acquire) {
-                return Err((BlockError::Offline, CommandFailure::Completed));
+                return Err((
+                    BlockError::Offline,
+                    CommandFailure::Completed,
+                    recovery_gen.load(Ordering::Acquire),
+                ));
             }
             if resetting.load(Ordering::Acquire) {
-                if !wait.spend() {
-                    return Err((BlockError::Io, CommandFailure::Completed));
+                if !submit_wait.spend() {
+                    return Err((
+                        BlockError::Io,
+                        CommandFailure::Completed,
+                        recovery_gen.load(Ordering::Acquire),
+                    ));
                 }
                 if wait_mode == IoWaitMode::SleepIfPreemptible && can_sleep_for_io() {
                     let epoch = io_wake_epoch(self.wait_channel);
                     if resetting.load(Ordering::Acquire) && online.load(Ordering::Acquire) {
                         let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                        if !submit_wait.check_clock_now() {
+                            return Err((
+                                BlockError::Io,
+                                CommandFailure::Completed,
+                                recovery_gen.load(Ordering::Acquire),
+                            ));
+                        }
                     }
                 } else {
                     core::hint::spin_loop();
@@ -1369,13 +1392,19 @@ impl NvmeIoQueue {
             let wake_after = {
                 let mut inner = self.inner.lock();
                 if !online.load(Ordering::Acquire) || inner.sq_base.is_null() {
-                    return Err((BlockError::Offline, CommandFailure::Completed));
+                    return Err((
+                        BlockError::Offline,
+                        CommandFailure::Completed,
+                        recovery_gen.load(Ordering::Acquire),
+                    ));
                 }
                 if resetting.load(Ordering::Acquire) {
                     false
                 } else if inner.fatal {
-                    return Err((BlockError::Io, CommandFailure::UnexpectedCompletion));
+                    let gen = recovery_gen.load(Ordering::Acquire);
+                    return Err((BlockError::Io, CommandFailure::UnexpectedCompletion, gen));
                 } else {
+                    let submit_gen = recovery_gen.load(Ordering::Acquire);
                     let depth = inner.depth as usize;
                     let max_inflight = depth.saturating_sub(1);
                     let mut reaped_any = false;
@@ -1386,7 +1415,11 @@ impl NvmeIoQueue {
                         if fatal {
                             drop(inner);
                             wake_io_waiters(self.wait_channel);
-                            return Err((BlockError::Io, CommandFailure::UnexpectedCompletion));
+                            return Err((
+                                BlockError::Io,
+                                CommandFailure::UnexpectedCompletion,
+                                submit_gen,
+                            ));
                         }
                     }
 
@@ -1425,7 +1458,7 @@ impl NvmeIoQueue {
                             if reaped_any {
                                 wake_io_waiters(self.wait_channel);
                             }
-                            break (idx, cid, epoch);
+                            break (idx, cid, epoch, submit_gen);
                         }
                     }
                     reaped_any
@@ -1434,18 +1467,47 @@ impl NvmeIoQueue {
             if wake_after {
                 wake_io_waiters(self.wait_channel);
             }
-            if !wait.spend() {
-                return Err((BlockError::Busy, CommandFailure::Completed));
+            if !submit_wait.spend() {
+                return Err((
+                    BlockError::Busy,
+                    CommandFailure::Completed,
+                    recovery_gen.load(Ordering::Acquire),
+                ));
             }
             if wait_mode == IoWaitMode::SleepIfPreemptible && can_sleep_for_io() {
                 let epoch = io_wake_epoch(self.wait_channel);
-                let _ = self.drain_cq(true, resetting);
-                let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                let (drained, fatal) = self.drain_cq(true, resetting);
+                let ready_or_stopping = drained > 0
+                    || fatal
+                    || !online.load(Ordering::Acquire)
+                    || resetting.load(Ordering::Acquire)
+                    || {
+                        let inner = self.inner.lock();
+                        inner.sq_base.is_null() || inner.depth == 0 || inner.fatal || {
+                            let depth = (inner.depth as usize).min(inner.slots.len());
+                            let max_inflight = depth.saturating_sub(1);
+                            let sq_next = (inner.sq_tail + 1) % inner.depth;
+                            inner.in_flight < max_inflight
+                                && sq_next != inner.sq_head
+                                && inner.slots[..depth].iter().any(|s| !s.in_use)
+                        }
+                    };
+                if !ready_or_stopping {
+                    let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                }
+                if !submit_wait.check_clock_now() {
+                    return Err((
+                        BlockError::Busy,
+                        CommandFailure::Completed,
+                        recovery_gen.load(Ordering::Acquire),
+                    ));
+                }
             } else {
                 core::hint::spin_loop();
             }
         };
-        // `self.inner` is RELEASED here! Wait concurrently for our CID slot.
+        // `self.inner` is RELEASED here! Wait concurrently for our CID slot with a fresh budget.
+        let mut wait = RequestWait::with_deadline(REQUEST_WAIT_TIMEOUT_NS, NVME_CMD_POLL_LIMIT);
 
         let mut observed_fatal = false;
         loop {
@@ -1455,10 +1517,11 @@ impl NvmeIoQueue {
                 } else {
                     BlockError::Offline
                 };
-                return Err((err, CommandFailure::Completed));
+                return Err((err, CommandFailure::Completed, submit_gen));
             }
             if self.slot_states[slot_idx].load(Ordering::Acquire) == NVME_SLOT_COMPLETED {
-                if let Some(res) = self.harvest_completed_slot(slot_idx, cid, submit_epoch, online)
+                if let Some(res) =
+                    self.harvest_completed_slot(slot_idx, cid, submit_epoch, submit_gen, online)
                 {
                     return res;
                 }
@@ -1475,10 +1538,11 @@ impl NvmeIoQueue {
                 } else {
                     BlockError::Offline
                 };
-                return Err((err, CommandFailure::Completed));
+                return Err((err, CommandFailure::Completed, submit_gen));
             }
             if self.slot_states[slot_idx].load(Ordering::Acquire) == NVME_SLOT_COMPLETED {
-                if let Some(res) = self.harvest_completed_slot(slot_idx, cid, submit_epoch, online)
+                if let Some(res) =
+                    self.harvest_completed_slot(slot_idx, cid, submit_epoch, submit_gen, online)
                 {
                     return res;
                 }
@@ -1502,11 +1566,11 @@ impl NvmeIoQueue {
                     } else {
                         BlockError::Offline
                     };
-                    return Err((err, CommandFailure::Completed));
+                    return Err((err, CommandFailure::Completed, submit_gen));
                 }
                 if self.slot_states[slot_idx].load(Ordering::Acquire) == NVME_SLOT_COMPLETED {
                     if let Some(res) =
-                        self.harvest_completed_slot(slot_idx, cid, submit_epoch, online)
+                        self.harvest_completed_slot(slot_idx, cid, submit_epoch, submit_gen, online)
                     {
                         return res;
                     }
@@ -1515,6 +1579,7 @@ impl NvmeIoQueue {
                     break;
                 }
                 let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                let _ = wait.check_clock_now();
             } else {
                 core::hint::spin_loop();
             }
@@ -1532,10 +1597,12 @@ impl NvmeIoQueue {
             } else {
                 BlockError::Offline
             };
-            return Err((err, CommandFailure::Completed));
+            return Err((err, CommandFailure::Completed, submit_gen));
         }
         if self.slot_states[slot_idx].load(Ordering::Acquire) == NVME_SLOT_COMPLETED {
-            if let Some(res) = self.harvest_completed_slot(slot_idx, cid, submit_epoch, online) {
+            if let Some(res) =
+                self.harvest_completed_slot(slot_idx, cid, submit_epoch, submit_gen, online)
+            {
                 return res;
             }
         }
@@ -1545,7 +1612,7 @@ impl NvmeIoQueue {
         } else {
             CommandFailure::Timeout
         };
-        Err((BlockError::Io, failure))
+        Err((BlockError::Io, failure, submit_gen))
     }
 }
 
@@ -1995,16 +2062,19 @@ impl NvmeNamespaceDevice {
                 build_prp_plan(bounce.iova(), chunk_bytes, prp_entries, p.iova())?
             };
 
-            let observed_gen = self.recovery_gen.load(Ordering::Acquire);
             let nsid = self.nsid;
-            let io_res = io_q.submit_and_wait(&self.online, &self.resetting, wait_mode, |cid| {
-                NvmeSubmissionEntry::rw(opcode, cid, nsid, cur_lba, chunk_blocks, prp1, prp2)
-            });
+            let io_res = io_q.submit_and_wait(
+                &self.online,
+                &self.resetting,
+                &self.recovery_gen,
+                wait_mode,
+                |cid| NvmeSubmissionEntry::rw(opcode, cid, nsid, cur_lba, chunk_blocks, prp1, prp2),
+            );
 
-            if let Err((err, failure)) = io_res {
+            if let Err((err, failure, submit_gen)) = io_res {
                 // Keep `bounce` and `prp_buf` alive across `handle_io_failure`
                 // so hardware DMA is either proven stopped or quarantined first.
-                self.handle_io_failure(failure, observed_gen);
+                self.handle_io_failure(failure, submit_gen);
                 self.dispose_dma_after_error(bounce, prp_buf);
                 return Err(err);
             }
@@ -2034,13 +2104,16 @@ impl NvmeNamespaceDevice {
             return Err(BlockError::Offline);
         }
         let io_q = self.select_io_queue().ok_or(BlockError::Offline)?;
-        let observed_gen = self.recovery_gen.load(Ordering::Acquire);
         let nsid = self.nsid;
-        let io_res = io_q.submit_and_wait(&self.online, &self.resetting, wait_mode, |cid| {
-            NvmeSubmissionEntry::flush(cid, nsid)
-        });
-        if let Err((err, failure)) = io_res {
-            self.handle_io_failure(failure, observed_gen);
+        let io_res = io_q.submit_and_wait(
+            &self.online,
+            &self.resetting,
+            &self.recovery_gen,
+            wait_mode,
+            |cid| NvmeSubmissionEntry::flush(cid, nsid),
+        );
+        if let Err((err, failure, submit_gen)) = io_res {
+            self.handle_io_failure(failure, submit_gen);
             return Err(err);
         }
         Ok(())
@@ -2577,7 +2650,10 @@ fn init_nvme_controller(
         guard.admin_scratch_dma.as_mut().unwrap(),
     )?;
 
-    let doorbell_max_queues = max_doorbell_io_queues(map_len, doorbell_stride).max(1);
+    let doorbell_max_queues = max_doorbell_io_queues(map_len, doorbell_stride);
+    if doorbell_max_queues == 0 {
+        return Err(BlockError::Invalid);
+    }
     let desired_io_queues = online_cpu_count()
         .clamp(1, NVME_MAX_IO_QUEUES)
         .min(doorbell_max_queues)
@@ -2598,8 +2674,16 @@ fn init_nvme_controller(
         let qid = (idx + 1) as u16;
         let wait_ch = NVME_WAIT_CHANNEL_BASE + idx as u64;
         let io_q = NvmeIoQueue::try_new(qid, qdepth as u16, bar0_virt, doorbell_stride, wait_ch)?;
-        admin.create_io_pair(bar0_virt, doorbell_stride, &io_q, guard.msi.is_some())?;
+        // Transfer queue ownership into `guard` BEFORE issuing CREATE_IO_CQ/SQ
+        // so any partial failure or ambiguous timeout disables/quarantines the
+        // controller before `io_q`'s ring DMA buffers can ever drop.
         guard.io_queues.push(io_q);
+        admin.create_io_pair(
+            bar0_virt,
+            doorbell_stride,
+            guard.io_queues.last().unwrap(),
+            guard.msi.is_some(),
+        )?;
     }
 
     // Pre-build empty placeholder queue slots for `NvmeNamespaceDevice` before
@@ -3093,15 +3177,17 @@ mod tests {
             }
         });
 
+        let recovery_gen = Arc::new(AtomicU64::new(7));
         for wave in 0..3u32 {
             let mut handles = Vec::new();
             for lane in 0..4u32 {
                 let q = Arc::clone(&io_q);
                 let on = Arc::clone(&online);
                 let rst = Arc::clone(&resetting);
+                let rg = Arc::clone(&recovery_gen);
                 let lba = (wave * 100 + lane + 1) as u64;
                 handles.push(thread::spawn(move || {
-                    let res = q.submit_and_wait(&on, &rst, IoWaitMode::PollOnly, |cid| {
+                    let res = q.submit_and_wait(&on, &rst, &rg, IoWaitMode::PollOnly, |cid| {
                         NvmeSubmissionEntry::rw(NVME_IO_READ, cid, 1, lba, 1, 0x4000, 0)
                     });
                     (lba, res)
@@ -3128,7 +3214,9 @@ mod tests {
         assert_eq!(unsafe { read_volatile(cq_db_ptr) }, 4);
         assert!(!io_q.inner.lock().cq_phase);
 
-        // Verify unexpected/fabricated CID marks the queue fatal and fails closed.
+        // Verify unexpected/fabricated CID marks the queue fatal and fails closed,
+        // reporting the exact in-lock `recovery_gen`.
+        recovery_gen.store(9, Ordering::Release);
         let bad_cqe = NvmeCompletionEntry {
             dw0: 0,
             dw1: 0,
@@ -3142,12 +3230,16 @@ mod tests {
         }
         let (_, fatal) = io_q.drain_cq(true, &resetting);
         assert!(fatal, "fabricated CID must quarantine queue as fatal");
-        let err = io_q.submit_and_wait(&online, &resetting, IoWaitMode::PollOnly, |cid| {
-            NvmeSubmissionEntry::flush(cid, 1)
-        });
+        let err = io_q.submit_and_wait(
+            &online,
+            &resetting,
+            &recovery_gen,
+            IoWaitMode::PollOnly,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        );
         assert_eq!(
             err,
-            Err((BlockError::Io, CommandFailure::UnexpectedCompletion))
+            Err((BlockError::Io, CommandFailure::UnexpectedCompletion, 9))
         );
     }
 
@@ -3227,6 +3319,7 @@ mod tests {
         });
         let online = Arc::new(AtomicBool::new(true));
         let resetting = Arc::new(AtomicBool::new(false));
+        let recovery_gen = AtomicU64::new(0);
 
         // 1) PollOnly never calls wait_since.
         let sq_addr = sq_ptr as usize;
@@ -3253,9 +3346,13 @@ mod tests {
                 write_volatile(cq_addr as *mut NvmeCompletionEntry, cqe);
             }
         });
-        io_q.submit_and_wait(&online, &resetting, IoWaitMode::PollOnly, |cid| {
-            NvmeSubmissionEntry::flush(cid, 1)
-        })
+        io_q.submit_and_wait(
+            &online,
+            &resetting,
+            &recovery_gen,
+            IoWaitMode::PollOnly,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        )
         .expect("PollOnly flush must succeed");
         dev1.join().unwrap();
         assert_eq!(NVME_MOCK_WAIT_CALLS.load(Ordering::SeqCst), 0);
@@ -3284,9 +3381,13 @@ mod tests {
             nvme_msi_irq_handler(0x40);
             drain_pending_irq_io_wakes();
         });
-        io_q.submit_and_wait(&online, &resetting, IoWaitMode::SleepIfPreemptible, |cid| {
-            NvmeSubmissionEntry::flush(cid, 1)
-        })
+        io_q.submit_and_wait(
+            &online,
+            &resetting,
+            &recovery_gen,
+            IoWaitMode::SleepIfPreemptible,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        )
         .expect("SleepIfPreemptible flush must wake on NVMe IRQ");
         dev2.join().unwrap();
         assert!(NVME_MOCK_WAIT_CALLS.load(Ordering::SeqCst) >= 1);

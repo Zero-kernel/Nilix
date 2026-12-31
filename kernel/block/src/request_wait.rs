@@ -352,6 +352,28 @@ impl RequestWait {
         }
     }
 
+    /// Sample the monotonic clock immediately after a sleep quantum so
+    /// sleepable wait loops enforce wall-clock deadlines without waiting for
+    /// `REQUEST_WAIT_CLOCK_CHECK_STRIDE` iterations.
+    #[inline]
+    pub(crate) fn check_clock_now(&mut self) -> bool {
+        if self.expired {
+            return false;
+        }
+        if let Some(clock) = self.clock {
+            let now = clock();
+            if now > self.last_ns {
+                self.progress_at = self.spins_spent;
+                self.last_ns = now;
+            }
+            if now.saturating_sub(self.start_ns) >= self.timeout_ns {
+                self.expired = true;
+                return false;
+            }
+        }
+        true
+    }
+
     #[inline]
     pub(crate) fn expired(&self) -> bool {
         self.expired

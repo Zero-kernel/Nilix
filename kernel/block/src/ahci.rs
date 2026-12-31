@@ -534,9 +534,6 @@ struct Slot0Error {
     task_file_error: bool,
 }
 
-/// Issue one synchronous ATA or ATAPI PACKET command on slot 0 of `port` and
-/// wait for completion.
-#[allow(clippy::too_many_arguments)]
 /// Poll interval (iterations) between periodic `PxIS` error checks while
 /// waiting for `PxCI` slot 0 to clear (must be a power of two). Polling only
 /// `PxCI` in the hot loop cuts MMIO reads / VM exits in half while still
@@ -572,6 +569,9 @@ fn poll_slot0_completion(
     Slot0PollOutcome::TimedOut
 }
 
+/// Issue one synchronous ATA or ATAPI PACKET command on slot 0 of `port` and
+/// wait for completion.
+#[allow(clippy::too_many_arguments)]
 fn execute_slot0_raw(
     abar_virt: u64,
     port: usize,
@@ -683,7 +683,7 @@ fn execute_slot0_raw(
     if is != 0 {
         reg_write32(abar_virt, is_off, is);
     }
-    if saw_tfes {
+    if saw_tfes || (is & PORT_IS_TFES) != 0 {
         return Err(Slot0Error {
             err: BlockError::Io,
             task_file_error: true,
@@ -693,7 +693,7 @@ fn execute_slot0_raw(
         return Err(fail(BlockError::Io));
     }
     let tfd = reg_read32(abar_virt, tfd_off);
-    if (is & PORT_IS_TFES) != 0 || (tfd & (PORT_TFD_ERR | PORT_TFD_DF)) != 0 {
+    if (tfd & (PORT_TFD_ERR | PORT_TFD_DF)) != 0 {
         return Err(Slot0Error {
             err: BlockError::Io,
             task_file_error: true,

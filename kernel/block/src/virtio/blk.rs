@@ -872,17 +872,25 @@ struct VirtioBlkCore<B: PoolDmaBuf> {
 
 /// RAII guard tracking a sleeping waiter and dynamically enabling virtqueue
 /// interrupts while at least one sleeper is parked.
+///
+/// Serializes `sleeping_waiters` transitions and `avail.flags` publication
+/// under `core.lock` so concurrent sleepers and `reset_device()` ring clearing
+/// can never race on `avail.flags` or strand `VRING_AVAIL_F_NO_INTERRUPT`.
 struct SleepWaiterGuard<'a, B: PoolDmaBuf> {
     core: &'a VirtioBlkCore<B>,
 }
 
 impl<'a, B: PoolDmaBuf> SleepWaiterGuard<'a, B> {
     fn enter(core: &'a VirtioBlkCore<B>) -> Self {
+        let _lock = core.lock.lock();
         let prev = core
             .sleeping_waiters
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
             .unwrap_or(0);
-        if prev == 0 && core.has_msix.load(Ordering::Acquire) {
+        if prev == 0
+            && core.has_msix.load(Ordering::Acquire)
+            && !core.device_failed.load(Ordering::Acquire)
+        {
             core.queue.set_interrupts_enabled(true);
         }
         Self { core }
@@ -891,12 +899,16 @@ impl<'a, B: PoolDmaBuf> SleepWaiterGuard<'a, B> {
 
 impl<B: PoolDmaBuf> Drop for SleepWaiterGuard<'_, B> {
     fn drop(&mut self) {
+        let _lock = self.core.lock.lock();
         let prev = self
             .core
             .sleeping_waiters
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .unwrap_or(1);
-        if prev == 1 && self.core.has_msix.load(Ordering::Acquire) {
+        if prev == 1
+            && self.core.has_msix.load(Ordering::Acquire)
+            && !self.core.device_failed.load(Ordering::Acquire)
+        {
             self.core.queue.set_interrupts_enabled(false);
         }
     }
@@ -1290,7 +1302,11 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
     ) -> Option<RequestCompletion<B>> {
         loop {
             if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
-                return self.harvest_completed_slot(buf_idx, req_gen);
+                let comp = self.harvest_completed_slot(buf_idx, req_gen);
+                if comp.is_some() {
+                    wake_io_waiters(self.wait_channel);
+                }
+                return comp;
             }
             if !wait_should_continue(
                 true,
@@ -1303,7 +1319,11 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
             let _ = self.drain_used(pool_mode, false);
 
             if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
-                return self.harvest_completed_slot(buf_idx, req_gen);
+                let comp = self.harvest_completed_slot(buf_idx, req_gen);
+                if comp.is_some() {
+                    wake_io_waiters(self.wait_channel);
+                }
+                return comp;
             }
             if self.queue.is_fatal() || self.device_failed.load(Ordering::Acquire) {
                 return None;
@@ -1318,12 +1338,17 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                 let epoch = io_wake_epoch(self.wait_channel);
                 let _ = self.drain_used(pool_mode, true);
                 if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
-                    return self.harvest_completed_slot(buf_idx, req_gen);
+                    let comp = self.harvest_completed_slot(buf_idx, req_gen);
+                    if comp.is_some() {
+                        wake_io_waiters(self.wait_channel);
+                    }
+                    return comp;
                 }
                 if self.queue.is_fatal() || self.device_failed.load(Ordering::Acquire) {
                     return None;
                 }
                 let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                let _ = wait.check_clock_now();
             } else {
                 core::hint::spin_loop();
             }
@@ -1463,6 +1488,9 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         if self.device_failed.load(Ordering::Acquire) {
             return Err(BlockError::Offline);
         }
+        if (self.queue.size as usize) < 3 {
+            return Err(BlockError::Busy);
+        }
         let is_write = data.is_write();
         let buf_len = data.len();
         let pool_mode = pool_mode_fn();
@@ -1530,185 +1558,317 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
             },
         };
 
-        // Short critical section: claim slot + descriptors, wire chain, push avail, ring doorbell.
-        let (buf_idx, req_gen, desc0) = {
-            let lock = self.lock.lock();
-            if self.device_failed.load(Ordering::Acquire) {
-                drop(lock);
-                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
-                return Err(BlockError::Offline);
-            }
-            if self.queue.is_fatal() {
-                if let Err(e) = reset_fn(&lock) {
-                    drop(lock);
-                    wake_io_waiters(self.wait_channel);
-                    self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
-                    return Err(e);
-                }
-                wake_io_waiters(self.wait_channel);
-            }
+        let mut submit_wait = RequestWait::start();
+        let mut header_status_dma = Some(header_status_dma);
+        let mut request_kind = Some(request_kind);
+        let mut notify_fn = Some(notify_fn);
 
-            // Reap any completed entries first if slots or descriptors are tight.
-            let mut buffers = self.req_buffers.lock();
-            let free_slot = buffers.iter().position(|b| !b.in_use);
-            let Some(slot_idx) = free_slot else {
-                drop(buffers);
-                drop(lock);
-                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
-                return Err(BlockError::Busy);
-            };
-            if self.queue.available_descs() < 3 {
-                drop(buffers);
-                drop(lock);
-                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
-                return Err(BlockError::Busy);
-            }
-            let Some(desc0) = self.queue.alloc_desc() else {
-                drop(buffers);
-                drop(lock);
-                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
-                return Err(BlockError::Busy);
-            };
-            let Some(desc1) = self.queue.alloc_desc() else {
-                self.queue.free_desc(desc0);
-                drop(buffers);
-                drop(lock);
-                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
-                return Err(BlockError::Busy);
-            };
-            let Some(desc2) = self.queue.alloc_desc() else {
-                self.queue.free_desc(desc0);
-                self.queue.free_desc(desc1);
-                drop(buffers);
-                drop(lock);
-                self.recycle_unsubmitted_io(pool_mode, header_status_dma, request_kind);
-                return Err(BlockError::Busy);
-            };
-
-            unsafe {
-                let d0 = self.queue.desc(desc0);
-                d0.addr = header_phys;
-                d0.len = header_size as u32;
-                d0.flags = VRING_DESC_F_NEXT;
-                d0.next = desc1;
-
-                let d1 = self.queue.desc(desc1);
-                d1.addr = data_phys;
-                d1.len = buf_len as u32;
-                d1.flags = VRING_DESC_F_NEXT | if is_write { 0 } else { VRING_DESC_F_WRITE };
-                d1.next = desc2;
-
-                let d2 = self.queue.desc(desc2);
-                d2.addr = status_phys;
-                d2.len = 1;
-                d2.flags = VRING_DESC_F_WRITE;
-                d2.next = 0;
+        // Phase 1: Bounded submission loop with used-ring reaping & backpressure.
+        // Never calls `wake_io_waiters()` while holding `self.lock`.
+        let (buf_idx, req_gen, desc0) = loop {
+            enum SubmitStep {
+                Submitted {
+                    slot_idx: usize,
+                    req_gen: u64,
+                    desc0: u16,
+                },
+                Retry {
+                    reaped: usize,
+                    fatal: bool,
+                },
+                Fail(BlockError),
             }
 
-            let req_gen = self.alloc_req_gen();
-            let slot = &mut buffers[slot_idx];
-            slot.in_use = true;
-            slot.header = header;
-            slot.status = 0xFF;
-            slot.generation = req_gen;
-            slot.completion = None;
-            slot.pending = Some(RequestMeta {
-                head: desc0,
-                desc_chain: [desc0, desc1, desc2],
-                desc_count: 3,
-                header_status_dma,
-                header_size,
-                kind: request_kind,
-                abandoned: false,
-            });
-            self.slot_states[slot_idx].store(SLOT_IN_FLIGHT, Ordering::Release);
-            drop(buffers);
-
-            unsafe {
-                self.queue.push_avail(desc0);
-            }
-            mb();
-            notify_fn();
-            (slot_idx, req_gen, desc0)
-        };
-        // `self.lock` is RELEASED here! Wait concurrently for our slot.
-
-        let mut wait = RequestWait::start();
-        let mut comp = self.wait_for_slot(buf_idx, req_gen, wait_mode, pool_mode_fn(), &mut wait);
-
-        if comp.is_none() {
-            // Reacquire `self.lock` for one final drain + timeout/reset check so
-            // a completion that raced with timeout or another thread's reset
-            // never triggers a redundant reset.
-            let (final_comp, reset_err, recycled) = {
+            let mut wake_needed = false;
+            let mut recycled: [Option<(B, bool)>; 8] = [const { None }; 8];
+            let step = {
                 let lock = self.lock.lock();
-                let (_, _, recycled) = self.drain_used_batch_locked(&lock);
-                if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
-                    (
-                        self.harvest_completed_slot(buf_idx, req_gen),
-                        None,
-                        recycled,
-                    )
+                if self.device_failed.load(Ordering::Acquire) {
+                    SubmitStep::Fail(BlockError::Offline)
                 } else {
-                    let mut should_reset = false;
-                    {
-                        let mut buffers = self.req_buffers.lock();
-                        if buffers[buf_idx].generation == req_gen {
-                            if let Some(meta) = buffers[buf_idx].pending.as_mut() {
-                                if !meta.abandoned {
-                                    meta.abandoned = true;
-                                    self.slot_states[buf_idx]
-                                        .store(SLOT_ABANDONED, Ordering::Release);
-                                    should_reset = true;
+                    let mut fatal_err: Option<BlockError> = None;
+                    if self.queue.is_fatal() {
+                        match reset_fn(&lock) {
+                            Ok(()) => {
+                                wake_needed = true;
+                            }
+                            Err(e) => {
+                                wake_needed = true;
+                                fatal_err = Some(e);
+                            }
+                        }
+                    }
+                    if let Some(err) = fatal_err {
+                        SubmitStep::Fail(err)
+                    } else {
+                        let mut reaped = 0usize;
+                        let has_free_slot = self.req_buffers.lock().iter().any(|b| !b.in_use);
+                        if !has_free_slot || self.queue.available_descs() < 3 {
+                            let (r, live, batch) = self.drain_used_batch_locked(&lock);
+                            reaped = r;
+                            recycled = batch;
+                            if live > 0 || self.queue.is_fatal() {
+                                wake_needed = true;
+                            }
+                        }
+
+                        if self.queue.is_fatal() {
+                            SubmitStep::Retry {
+                                reaped,
+                                fatal: true,
+                            }
+                        } else {
+                            let mut buffers = self.req_buffers.lock();
+                            let free_slot = buffers.iter().position(|b| !b.in_use);
+                            if let (Some(slot_idx), true) =
+                                (free_slot, self.queue.available_descs() >= 3)
+                            {
+                                if let Some(desc0) = self.queue.alloc_desc() {
+                                    if let Some(desc1) = self.queue.alloc_desc() {
+                                        if let Some(desc2) = self.queue.alloc_desc() {
+                                            unsafe {
+                                                let d0 = self.queue.desc(desc0);
+                                                d0.addr = header_phys;
+                                                d0.len = header_size as u32;
+                                                d0.flags = VRING_DESC_F_NEXT;
+                                                d0.next = desc1;
+
+                                                let d1 = self.queue.desc(desc1);
+                                                d1.addr = data_phys;
+                                                d1.len = buf_len as u32;
+                                                d1.flags = VRING_DESC_F_NEXT
+                                                    | if is_write { 0 } else { VRING_DESC_F_WRITE };
+                                                d1.next = desc2;
+
+                                                let d2 = self.queue.desc(desc2);
+                                                d2.addr = status_phys;
+                                                d2.len = 1;
+                                                d2.flags = VRING_DESC_F_WRITE;
+                                                d2.next = 0;
+                                            }
+
+                                            let req_gen = self.alloc_req_gen();
+                                            let slot = &mut buffers[slot_idx];
+                                            slot.in_use = true;
+                                            slot.header = header;
+                                            slot.status = 0xFF;
+                                            slot.generation = req_gen;
+                                            slot.completion = None;
+                                            slot.pending = Some(RequestMeta {
+                                                head: desc0,
+                                                desc_chain: [desc0, desc1, desc2],
+                                                desc_count: 3,
+                                                header_status_dma: header_status_dma
+                                                    .take()
+                                                    .unwrap(),
+                                                header_size,
+                                                kind: request_kind.take().unwrap(),
+                                                abandoned: false,
+                                            });
+                                            self.slot_states[slot_idx]
+                                                .store(SLOT_IN_FLIGHT, Ordering::Release);
+                                            drop(buffers);
+
+                                            unsafe {
+                                                self.queue.push_avail(desc0);
+                                            }
+                                            mb();
+                                            (notify_fn.take().unwrap())();
+                                            SubmitStep::Submitted {
+                                                slot_idx,
+                                                req_gen,
+                                                desc0,
+                                            }
+                                        } else {
+                                            self.queue.free_desc(desc0);
+                                            self.queue.free_desc(desc1);
+                                            SubmitStep::Retry {
+                                                reaped,
+                                                fatal: false,
+                                            }
+                                        }
+                                    } else {
+                                        self.queue.free_desc(desc0);
+                                        SubmitStep::Retry {
+                                            reaped,
+                                            fatal: false,
+                                        }
+                                    }
+                                } else {
+                                    SubmitStep::Retry {
+                                        reaped,
+                                        fatal: false,
+                                    }
+                                }
+                            } else {
+                                SubmitStep::Retry {
+                                    reaped,
+                                    fatal: false,
                                 }
                             }
                         }
                     }
-                    let err = if should_reset {
-                        let leaked = TIMEOUT_LEAKED_REQUESTS
-                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                                Some(v.saturating_add(1))
-                            })
-                            .unwrap_or(0)
-                            + 1;
-                        let spins_spent = wait.spins_spent();
-                        if self.queue.is_fatal() {
-                            klog!(
-                                Error,
-                                "[virtio-blk] request aborted by used-ring quarantine head={} sector={} bytes={} spins={}, \
-                                 buffers pinned (reset required, total leaked={})",
-                                desc0,
-                                sector,
-                                buf_len,
-                                spins_spent,
-                                leaked
-                            );
-                        } else {
-                            klog!(
-                                Error,
-                                "[virtio-blk] request wait budget expired head={} sector={} bytes={} spins={}, \
-                                 buffers pinned (reset required, total leaked={})",
-                                desc0,
-                                sector,
-                                buf_len,
-                                spins_spent,
-                                leaked
-                            );
+                }
+            };
+            // `self.lock` is RELEASED here!
+
+            self.finish_recycled_batch(pool_mode_fn(), recycled);
+            if wake_needed {
+                wake_io_waiters(self.wait_channel);
+            }
+
+            match step {
+                SubmitStep::Submitted {
+                    slot_idx,
+                    req_gen,
+                    desc0,
+                } => break (slot_idx, req_gen, desc0),
+                SubmitStep::Fail(err) => {
+                    if let (Some(h), Some(k)) = (header_status_dma.take(), request_kind.take()) {
+                        self.recycle_unsubmitted_io(pool_mode_fn(), h, k);
+                    }
+                    return Err(err);
+                }
+                SubmitStep::Retry { reaped, fatal } => {
+                    if !submit_wait.spend() {
+                        if let (Some(h), Some(k)) = (header_status_dma.take(), request_kind.take())
+                        {
+                            self.recycle_unsubmitted_io(pool_mode_fn(), h, k);
                         }
-                        if let Err(BlockError::Offline) = reset_fn(&lock) {
+                        return Err(BlockError::Busy);
+                    }
+                    if reaped > 0 || fatal {
+                        continue;
+                    }
+                    if wait_mode == IoWaitMode::SleepIfPreemptible && can_sleep_for_io() {
+                        let _sleep_guard = SleepWaiterGuard::enter(self);
+                        let epoch = io_wake_epoch(self.wait_channel);
+                        let _ = self.drain_used(pool_mode_fn(), true);
+                        let ready_or_failed = {
+                            let _lock = self.lock.lock();
+                            self.device_failed.load(Ordering::Acquire)
+                                || self.queue.is_fatal()
+                                || (self.queue.available_descs() >= 3
+                                    && self.req_buffers.lock().iter().any(|b| !b.in_use))
+                        };
+                        if !ready_or_failed {
+                            let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                        }
+                        if !submit_wait.check_clock_now() {
+                            if let (Some(h), Some(k)) =
+                                (header_status_dma.take(), request_kind.take())
+                            {
+                                self.recycle_unsubmitted_io(pool_mode_fn(), h, k);
+                            }
+                            return Err(BlockError::Busy);
+                        }
+                    } else {
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+        };
+        // `self.lock` is RELEASED here! Wait concurrently for our slot with a fresh budget.
+        let mut wait = RequestWait::start();
+
+        let mut comp = self.wait_for_slot(buf_idx, req_gen, wait_mode, pool_mode_fn(), &mut wait);
+
+        if comp.is_none() {
+            // Drain the full used ring outside `self.lock` before deciding to
+            // abandon/reset so >4 concurrent completions never cause a false reset.
+            let _ = self.drain_used(pool_mode_fn(), true);
+            if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
+                comp = self.harvest_completed_slot(buf_idx, req_gen);
+                if comp.is_some() {
+                    wake_io_waiters(self.wait_channel);
+                }
+            }
+        }
+
+        if comp.is_none() {
+            // Reacquire `self.lock` for final full-ring drain + timeout/reset check.
+            let mut final_comp = None;
+            let mut reset_err = None;
+            let max_drain_batches = (self.queue.size as usize).max(4) / 4 + 1;
+            for batch_iter in 0..max_drain_batches {
+                let (done, comp_out, err_out, recycled) = {
+                    let lock = self.lock.lock();
+                    let (reaped, _, recycled) = self.drain_used_batch_locked(&lock);
+                    if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
+                        (
+                            true,
+                            self.harvest_completed_slot(buf_idx, req_gen),
+                            None,
+                            recycled,
+                        )
+                    } else if reaped == 4 && batch_iter + 1 < max_drain_batches {
+                        (false, None, None, recycled)
+                    } else {
+                        let mut should_reset = false;
+                        {
+                            let mut buffers = self.req_buffers.lock();
+                            if buffers[buf_idx].generation == req_gen {
+                                if let Some(meta) = buffers[buf_idx].pending.as_mut() {
+                                    if !meta.abandoned {
+                                        meta.abandoned = true;
+                                        self.slot_states[buf_idx]
+                                            .store(SLOT_ABANDONED, Ordering::Release);
+                                        should_reset = true;
+                                    }
+                                }
+                            }
+                        }
+                        let err = if should_reset {
+                            let leaked = TIMEOUT_LEAKED_REQUESTS
+                                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                                    Some(v.saturating_add(1))
+                                })
+                                .unwrap_or(0)
+                                + 1;
+                            let spins_spent = wait.spins_spent();
+                            if self.queue.is_fatal() {
+                                klog!(
+                                    Error,
+                                    "[virtio-blk] request aborted by used-ring quarantine head={} sector={} bytes={} spins={}, \
+                                     buffers pinned (reset required, total leaked={})",
+                                    desc0,
+                                    sector,
+                                    buf_len,
+                                    spins_spent,
+                                    leaked
+                                );
+                            } else {
+                                klog!(
+                                    Error,
+                                    "[virtio-blk] request wait budget expired head={} sector={} bytes={} spins={}, \
+                                     buffers pinned (reset required, total leaked={})",
+                                    desc0,
+                                    sector,
+                                    buf_len,
+                                    spins_spent,
+                                    leaked
+                                );
+                            }
+                            if let Err(BlockError::Offline) = reset_fn(&lock) {
+                                BlockError::Offline
+                            } else {
+                                BlockError::Io
+                            }
+                        } else if self.device_failed.load(Ordering::Acquire) {
                             BlockError::Offline
                         } else {
                             BlockError::Io
-                        }
-                    } else if self.device_failed.load(Ordering::Acquire) {
-                        BlockError::Offline
-                    } else {
-                        BlockError::Io
-                    };
-                    (None, Some(err), recycled)
+                        };
+                        (true, None, Some(err), recycled)
+                    }
+                };
+                self.finish_recycled_batch(pool_mode_fn(), recycled);
+                if done {
+                    final_comp = comp_out;
+                    reset_err = err_out;
+                    break;
                 }
-            };
-            self.finish_recycled_batch(pool_mode_fn(), recycled);
+            }
             wake_io_waiters(self.wait_channel);
             if let Some(err) = reset_err {
                 return Err(err);
@@ -1799,6 +1959,9 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         if self.device_failed.load(Ordering::Acquire) {
             return Err(BlockError::Offline);
         }
+        if (self.queue.size as usize) < 6 {
+            return Err(BlockError::Busy);
+        }
         let pool_mode = pool_mode_fn();
         let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
         let header_status_dma_size = (header_size + 1).max(32);
@@ -1855,142 +2018,249 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         }
 
         // Short critical section: claim 2 slots + 6 descriptors, submit both chains, ring doorbell ONCE.
-        let (buf_indices, req_gens) = {
-            let lock = self.lock.lock();
-            if self.device_failed.load(Ordering::Acquire) {
-                drop(lock);
-                for h in hdr_dmas.into_iter().flatten() {
-                    self.recycle_dma_buffer(pool_mode, h, true);
-                }
-                for d in data_dmas.into_iter().flatten() {
-                    self.recycle_dma_buffer(pool_mode, d, false);
-                }
-                return Err(BlockError::Offline);
+        let mut submit_wait = RequestWait::start();
+        let mut notify_fn = Some(notify_fn);
+        let (buf_indices, req_gens) = loop {
+            enum PairStep {
+                Submitted {
+                    buf_indices: [usize; 2],
+                    req_gens: [u64; 2],
+                },
+                Retry {
+                    reaped: usize,
+                    fatal: bool,
+                },
+                Fail(BlockError),
             }
-            if self.queue.is_fatal() {
-                if let Err(e) = reset_fn(&lock) {
-                    drop(lock);
-                    wake_io_waiters(self.wait_channel);
-                    for h in hdr_dmas.into_iter().flatten() {
-                        self.recycle_dma_buffer(pool_mode, h, true);
+
+            let mut wake_needed = false;
+            let mut recycled: [Option<(B, bool)>; 8] = [const { None }; 8];
+            let step = {
+                let lock = self.lock.lock();
+                if self.device_failed.load(Ordering::Acquire) {
+                    PairStep::Fail(BlockError::Offline)
+                } else {
+                    let mut fatal_err: Option<BlockError> = None;
+                    if self.queue.is_fatal() {
+                        match reset_fn(&lock) {
+                            Ok(()) => wake_needed = true,
+                            Err(e) => {
+                                wake_needed = true;
+                                fatal_err = Some(e);
+                            }
+                        }
                     }
-                    for d in data_dmas.into_iter().flatten() {
-                        self.recycle_dma_buffer(pool_mode, d, false);
+                    if let Some(err) = fatal_err {
+                        PairStep::Fail(err)
+                    } else {
+                        let mut reaped = 0usize;
+                        let free_count = self
+                            .req_buffers
+                            .lock()
+                            .iter()
+                            .filter(|b| !b.in_use)
+                            .take(2)
+                            .count();
+                        if free_count < 2 || self.queue.available_descs() < 6 {
+                            let (r, live, batch) = self.drain_used_batch_locked(&lock);
+                            reaped = r;
+                            recycled = batch;
+                            if live > 0 || self.queue.is_fatal() {
+                                wake_needed = true;
+                            }
+                        }
+                        if self.queue.is_fatal() {
+                            PairStep::Retry {
+                                reaped,
+                                fatal: true,
+                            }
+                        } else {
+                            let mut buffers = self.req_buffers.lock();
+                            let mut buf_indices = [0usize; 2];
+                            let mut found = 0usize;
+                            for (idx, b) in buffers.iter().enumerate() {
+                                if !b.in_use {
+                                    buf_indices[found] = idx;
+                                    found += 1;
+                                    if found == 2 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if found < 2 || self.queue.available_descs() < 6 {
+                                PairStep::Retry {
+                                    reaped,
+                                    fatal: false,
+                                }
+                            } else {
+                                let mut descs = [[0u16; 3]; 2];
+                                let mut alloc_total = 0usize;
+                                let mut alloc_ok = true;
+                                for i in 0..2 {
+                                    for k in 0..3 {
+                                        if let Some(d) = self.queue.alloc_desc() {
+                                            descs[i][k] = d;
+                                            alloc_total += 1;
+                                        } else {
+                                            for idx in 0..alloc_total {
+                                                self.queue.free_desc(descs[idx / 3][idx % 3]);
+                                            }
+                                            alloc_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !alloc_ok {
+                                        break;
+                                    }
+                                }
+                                if !alloc_ok {
+                                    PairStep::Retry {
+                                        reaped,
+                                        fatal: false,
+                                    }
+                                } else {
+                                    let mut req_gens = [0u64; 2];
+                                    for i in 0..2 {
+                                        let hdr_dma = hdr_dmas[i].take().unwrap();
+                                        let data_dma = data_dmas[i].take().unwrap();
+                                        let buf_len = reqs[i].1.len();
+                                        unsafe {
+                                            let [desc0, desc1, desc2] = descs[i];
+                                            let d0 = self.queue.desc(desc0);
+                                            d0.addr = hdr_dma.iova();
+                                            d0.len = header_size as u32;
+                                            d0.flags = VRING_DESC_F_NEXT;
+                                            d0.next = desc1;
+
+                                            let d1 = self.queue.desc(desc1);
+                                            d1.addr = data_dma.iova();
+                                            d1.len = buf_len as u32;
+                                            d1.flags = VRING_DESC_F_NEXT;
+                                            d1.next = desc2;
+
+                                            let d2 = self.queue.desc(desc2);
+                                            d2.addr = hdr_dma.iova() + header_size as u64;
+                                            d2.len = 1;
+                                            d2.flags = VRING_DESC_F_WRITE;
+                                            d2.next = 0;
+                                        }
+                                        let gen = self.alloc_req_gen();
+                                        req_gens[i] = gen;
+                                        let slot_idx = buf_indices[i];
+                                        let slot = &mut buffers[slot_idx];
+                                        slot.in_use = true;
+                                        slot.header = headers[i];
+                                        slot.status = 0xFF;
+                                        slot.generation = gen;
+                                        slot.completion = None;
+                                        slot.pending = Some(RequestMeta {
+                                            head: descs[i][0],
+                                            desc_chain: descs[i],
+                                            desc_count: 3,
+                                            header_status_dma: hdr_dma,
+                                            header_size,
+                                            kind: RequestKind::Write {
+                                                data_dma,
+                                                data_len: buf_len,
+                                            },
+                                            abandoned: false,
+                                        });
+                                        self.slot_states[slot_idx]
+                                            .store(SLOT_IN_FLIGHT, Ordering::Release);
+                                    }
+                                    drop(buffers);
+
+                                    unsafe {
+                                        self.queue.push_avail(descs[0][0]);
+                                        self.queue.push_avail(descs[1][0]);
+                                    }
+                                    mb();
+                                    (notify_fn.take().unwrap())();
+                                    PairStep::Submitted {
+                                        buf_indices,
+                                        req_gens,
+                                    }
+                                }
+                            }
+                        }
                     }
-                    return Err(e);
                 }
+            };
+
+            self.finish_recycled_batch(pool_mode_fn(), recycled);
+            if wake_needed {
                 wake_io_waiters(self.wait_channel);
             }
 
-            let mut buffers = self.req_buffers.lock();
-            let mut buf_indices = [0usize; 2];
-            let mut found = 0usize;
-            for (idx, b) in buffers.iter().enumerate() {
-                if !b.in_use {
-                    buf_indices[found] = idx;
-                    found += 1;
-                    if found == 2 {
-                        break;
+            match step {
+                PairStep::Submitted {
+                    buf_indices,
+                    req_gens,
+                } => break (buf_indices, req_gens),
+                PairStep::Fail(err) => {
+                    let recycle_mode = pool_mode_fn();
+                    for h in hdr_dmas.into_iter().flatten() {
+                        self.recycle_dma_buffer(recycle_mode, h, true);
                     }
+                    for d in data_dmas.into_iter().flatten() {
+                        self.recycle_dma_buffer(recycle_mode, d, false);
+                    }
+                    return Err(err);
                 }
-            }
-            if found < 2 || self.queue.available_descs() < 6 {
-                drop(buffers);
-                drop(lock);
-                for h in hdr_dmas.into_iter().flatten() {
-                    self.recycle_dma_buffer(pool_mode, h, true);
-                }
-                for d in data_dmas.into_iter().flatten() {
-                    self.recycle_dma_buffer(pool_mode, d, false);
-                }
-                return Err(BlockError::Busy);
-            }
-
-            let mut descs = [[0u16; 3]; 2];
-            let mut alloc_total = 0usize;
-            for i in 0..2 {
-                for k in 0..3 {
-                    if let Some(d) = self.queue.alloc_desc() {
-                        descs[i][k] = d;
-                        alloc_total += 1;
-                    } else {
-                        for idx in 0..alloc_total {
-                            self.queue.free_desc(descs[idx / 3][idx % 3]);
-                        }
-                        drop(buffers);
-                        drop(lock);
+                PairStep::Retry { reaped, fatal } => {
+                    if !submit_wait.spend() {
+                        let recycle_mode = pool_mode_fn();
                         for h in hdr_dmas.into_iter().flatten() {
-                            self.recycle_dma_buffer(pool_mode, h, true);
+                            self.recycle_dma_buffer(recycle_mode, h, true);
                         }
                         for d in data_dmas.into_iter().flatten() {
-                            self.recycle_dma_buffer(pool_mode, d, false);
+                            self.recycle_dma_buffer(recycle_mode, d, false);
                         }
                         return Err(BlockError::Busy);
                     }
+                    if reaped > 0 || fatal {
+                        continue;
+                    }
+                    if wait_mode == IoWaitMode::SleepIfPreemptible && can_sleep_for_io() {
+                        let _sleep_guard = SleepWaiterGuard::enter(self);
+                        let epoch = io_wake_epoch(self.wait_channel);
+                        let _ = self.drain_used(pool_mode_fn(), true);
+                        let ready_or_failed = {
+                            let _lock = self.lock.lock();
+                            self.device_failed.load(Ordering::Acquire)
+                                || self.queue.is_fatal()
+                                || (self.queue.available_descs() >= 6
+                                    && self
+                                        .req_buffers
+                                        .lock()
+                                        .iter()
+                                        .filter(|b| !b.in_use)
+                                        .take(2)
+                                        .count()
+                                        >= 2)
+                        };
+                        if !ready_or_failed {
+                            let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                        }
+                        if !submit_wait.check_clock_now() {
+                            let recycle_mode = pool_mode_fn();
+                            for h in hdr_dmas.into_iter().flatten() {
+                                self.recycle_dma_buffer(recycle_mode, h, true);
+                            }
+                            for d in data_dmas.into_iter().flatten() {
+                                self.recycle_dma_buffer(recycle_mode, d, false);
+                            }
+                            return Err(BlockError::Busy);
+                        }
+                    } else {
+                        core::hint::spin_loop();
+                    }
                 }
             }
-
-            let mut req_gens = [0u64; 2];
-            for i in 0..2 {
-                let hdr_dma = hdr_dmas[i].take().unwrap();
-                let data_dma = data_dmas[i].take().unwrap();
-                let buf_len = reqs[i].1.len();
-                unsafe {
-                    let [desc0, desc1, desc2] = descs[i];
-                    let d0 = self.queue.desc(desc0);
-                    d0.addr = hdr_dma.iova();
-                    d0.len = header_size as u32;
-                    d0.flags = VRING_DESC_F_NEXT;
-                    d0.next = desc1;
-
-                    let d1 = self.queue.desc(desc1);
-                    d1.addr = data_dma.iova();
-                    d1.len = buf_len as u32;
-                    d1.flags = VRING_DESC_F_NEXT;
-                    d1.next = desc2;
-
-                    let d2 = self.queue.desc(desc2);
-                    d2.addr = hdr_dma.iova() + header_size as u64;
-                    d2.len = 1;
-                    d2.flags = VRING_DESC_F_WRITE;
-                    d2.next = 0;
-                }
-                let gen = self.alloc_req_gen();
-                req_gens[i] = gen;
-                let slot_idx = buf_indices[i];
-                let slot = &mut buffers[slot_idx];
-                slot.in_use = true;
-                slot.header = headers[i];
-                slot.status = 0xFF;
-                slot.generation = gen;
-                slot.completion = None;
-                slot.pending = Some(RequestMeta {
-                    head: descs[i][0],
-                    desc_chain: descs[i],
-                    desc_count: 3,
-                    header_status_dma: hdr_dma,
-                    header_size,
-                    kind: RequestKind::Write {
-                        data_dma,
-                        data_len: buf_len,
-                    },
-                    abandoned: false,
-                });
-                self.slot_states[slot_idx].store(SLOT_IN_FLIGHT, Ordering::Release);
-            }
-            drop(buffers);
-
-            unsafe {
-                self.queue.push_avail(descs[0][0]);
-                self.queue.push_avail(descs[1][0]);
-            }
-            mb();
-            notify_fn();
-            (buf_indices, req_gens)
         };
-        // `self.lock` is RELEASED here!
-
+        // `self.lock` is RELEASED here! Wait for both slots with a fresh execution budget.
         let mut wait = RequestWait::start();
+
         let mut results: [Option<RequestCompletion<B>>; 2] = [None, None];
         for i in 0..2 {
             results[i] = self.wait_for_slot(
@@ -2003,58 +2273,84 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         }
 
         if results[0].is_none() || results[1].is_none() {
-            let (reset_err, recycled) = {
-                let lock = self.lock.lock();
-                let (_, _, recycled) = self.drain_used_batch_locked(&lock);
-                for i in 0..2 {
-                    if results[i].is_none()
-                        && self.slot_states[buf_indices[i]].load(Ordering::Acquire)
-                            == SLOT_COMPLETED
-                    {
-                        results[i] = self.harvest_completed_slot(buf_indices[i], req_gens[i]);
-                    }
+            let _ = self.drain_used(pool_mode_fn(), true);
+            let mut harvested_any = false;
+            for i in 0..2 {
+                if results[i].is_none()
+                    && self.slot_states[buf_indices[i]].load(Ordering::Acquire) == SLOT_COMPLETED
+                {
+                    results[i] = self.harvest_completed_slot(buf_indices[i], req_gens[i]);
+                    harvested_any |= results[i].is_some();
                 }
-                if results[0].is_some() && results[1].is_some() {
-                    (None, recycled)
-                } else {
-                    let mut abandoned_now = 0usize;
-                    {
-                        let mut buffers = self.req_buffers.lock();
-                        for i in 0..2 {
-                            if results[i].is_none()
-                                && buffers[buf_indices[i]].generation == req_gens[i]
-                            {
-                                if let Some(meta) = buffers[buf_indices[i]].pending.as_mut() {
-                                    if !meta.abandoned {
-                                        meta.abandoned = true;
-                                        self.slot_states[buf_indices[i]]
-                                            .store(SLOT_ABANDONED, Ordering::Release);
-                                        abandoned_now += 1;
+            }
+            if harvested_any {
+                wake_io_waiters(self.wait_channel);
+            }
+        }
+
+        if results[0].is_none() || results[1].is_none() {
+            let mut reset_err = None;
+            let max_drain_batches = (self.queue.size as usize).max(4) / 4 + 1;
+            for batch_iter in 0..max_drain_batches {
+                let (done, err_out, recycled) = {
+                    let lock = self.lock.lock();
+                    let (reaped, _, recycled) = self.drain_used_batch_locked(&lock);
+                    for i in 0..2 {
+                        if results[i].is_none()
+                            && self.slot_states[buf_indices[i]].load(Ordering::Acquire)
+                                == SLOT_COMPLETED
+                        {
+                            results[i] = self.harvest_completed_slot(buf_indices[i], req_gens[i]);
+                        }
+                    }
+                    if results[0].is_some() && results[1].is_some() {
+                        (true, None, recycled)
+                    } else if reaped == 4 && batch_iter + 1 < max_drain_batches {
+                        (false, None, recycled)
+                    } else {
+                        let mut abandoned_now = 0usize;
+                        {
+                            let mut buffers = self.req_buffers.lock();
+                            for i in 0..2 {
+                                if results[i].is_none()
+                                    && buffers[buf_indices[i]].generation == req_gens[i]
+                                {
+                                    if let Some(meta) = buffers[buf_indices[i]].pending.as_mut() {
+                                        if !meta.abandoned {
+                                            meta.abandoned = true;
+                                            self.slot_states[buf_indices[i]]
+                                                .store(SLOT_ABANDONED, Ordering::Release);
+                                            abandoned_now += 1;
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    let err = if abandoned_now > 0 {
-                        let _ = TIMEOUT_LEAKED_REQUESTS.fetch_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |v| v.checked_add(abandoned_now),
-                        );
-                        if let Err(BlockError::Offline) = reset_fn(&lock) {
+                        let err = if abandoned_now > 0 {
+                            let _ = TIMEOUT_LEAKED_REQUESTS.fetch_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |v| v.checked_add(abandoned_now),
+                            );
+                            if let Err(BlockError::Offline) = reset_fn(&lock) {
+                                BlockError::Offline
+                            } else {
+                                BlockError::Io
+                            }
+                        } else if self.device_failed.load(Ordering::Acquire) {
                             BlockError::Offline
                         } else {
                             BlockError::Io
-                        }
-                    } else if self.device_failed.load(Ordering::Acquire) {
-                        BlockError::Offline
-                    } else {
-                        BlockError::Io
-                    };
-                    (Some(err), recycled)
+                        };
+                        (true, Some(err), recycled)
+                    }
+                };
+                self.finish_recycled_batch(pool_mode_fn(), recycled);
+                if done {
+                    reset_err = err_out;
+                    break;
                 }
-            };
-            self.finish_recycled_batch(pool_mode_fn(), recycled);
+            }
             wake_io_waiters(self.wait_channel);
             if let Some(err) = reset_err {
                 return Err(err);
@@ -2091,6 +2387,9 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         if self.device_failed.load(Ordering::Acquire) {
             return Err(BlockError::Offline);
         }
+        if (self.queue.size as usize) < 2 {
+            return Err(BlockError::Busy);
+        }
         let pool_mode = pool_mode_fn();
         let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
         let header_status_dma_size = (header_size + 1).max(32);
@@ -2113,159 +2412,280 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         let header_phys = header_status_dma.iova();
         let status_phys = header_status_dma.iova() + header_size as u64;
 
-        let (buf_idx, req_gen, desc0) = {
-            let lock = self.lock.lock();
-            if self.device_failed.load(Ordering::Acquire) {
-                drop(lock);
-                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
-                return Err(BlockError::Offline);
-            }
-            if self.queue.is_fatal() {
-                if let Err(e) = reset_fn(&lock) {
-                    drop(lock);
-                    wake_io_waiters(self.wait_channel);
-                    self.recycle_dma_buffer(pool_mode, header_status_dma, true);
-                    return Err(e);
-                }
-                wake_io_waiters(self.wait_channel);
-            }
+        let mut submit_wait = RequestWait::start();
+        let mut header_status_dma = Some(header_status_dma);
+        let mut notify_fn = Some(notify_fn);
 
-            let mut buffers = self.req_buffers.lock();
-            let Some(slot_idx) = buffers.iter().position(|b| !b.in_use) else {
-                drop(buffers);
-                drop(lock);
-                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
-                return Err(BlockError::Busy);
-            };
-            if self.queue.available_descs() < 2 {
-                drop(buffers);
-                drop(lock);
-                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
-                return Err(BlockError::Busy);
-            }
-            let Some(desc0) = self.queue.alloc_desc() else {
-                drop(buffers);
-                drop(lock);
-                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
-                return Err(BlockError::Busy);
-            };
-            let Some(desc1) = self.queue.alloc_desc() else {
-                self.queue.free_desc(desc0);
-                drop(buffers);
-                drop(lock);
-                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
-                return Err(BlockError::Busy);
-            };
-
-            unsafe {
-                let d0 = self.queue.desc(desc0);
-                d0.addr = header_phys;
-                d0.len = header_size as u32;
-                d0.flags = VRING_DESC_F_NEXT;
-                d0.next = desc1;
-
-                let d1 = self.queue.desc(desc1);
-                d1.addr = status_phys;
-                d1.len = 1;
-                d1.flags = VRING_DESC_F_WRITE;
-                d1.next = 0;
+        let (buf_idx, req_gen, desc0) = loop {
+            enum FlushStep {
+                Submitted {
+                    slot_idx: usize,
+                    req_gen: u64,
+                    desc0: u16,
+                },
+                Retry {
+                    reaped: usize,
+                    fatal: bool,
+                },
+                Fail(BlockError),
             }
 
-            let req_gen = self.alloc_req_gen();
-            let slot = &mut buffers[slot_idx];
-            slot.in_use = true;
-            slot.header = header;
-            slot.status = 0xFF;
-            slot.generation = req_gen;
-            slot.completion = None;
-            slot.pending = Some(RequestMeta {
-                head: desc0,
-                desc_chain: [desc0, desc1, 0],
-                desc_count: 2,
-                header_status_dma,
-                header_size,
-                kind: RequestKind::Flush,
-                abandoned: false,
-            });
-            self.slot_states[slot_idx].store(SLOT_IN_FLIGHT, Ordering::Release);
-            drop(buffers);
-
-            unsafe {
-                self.queue.push_avail(desc0);
-            }
-            mb();
-            notify_fn();
-            (slot_idx, req_gen, desc0)
-        };
-        // `self.lock` is RELEASED here!
-
-        let mut wait = RequestWait::start();
-        let mut comp = self.wait_for_slot(buf_idx, req_gen, wait_mode, pool_mode_fn(), &mut wait);
-
-        if comp.is_none() {
-            let (final_comp, reset_err, recycled) = {
+            let mut wake_needed = false;
+            let mut recycled: [Option<(B, bool)>; 8] = [const { None }; 8];
+            let step = {
                 let lock = self.lock.lock();
-                let (_, _, recycled) = self.drain_used_batch_locked(&lock);
-                if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
-                    (
-                        self.harvest_completed_slot(buf_idx, req_gen),
-                        None,
-                        recycled,
-                    )
+                if self.device_failed.load(Ordering::Acquire) {
+                    FlushStep::Fail(BlockError::Offline)
                 } else {
-                    let mut should_reset = false;
-                    {
-                        let mut buffers = self.req_buffers.lock();
-                        if buffers[buf_idx].generation == req_gen {
-                            if let Some(meta) = buffers[buf_idx].pending.as_mut() {
-                                if !meta.abandoned {
-                                    meta.abandoned = true;
-                                    self.slot_states[buf_idx]
-                                        .store(SLOT_ABANDONED, Ordering::Release);
-                                    should_reset = true;
+                    let mut fatal_err: Option<BlockError> = None;
+                    if self.queue.is_fatal() {
+                        match reset_fn(&lock) {
+                            Ok(()) => wake_needed = true,
+                            Err(e) => {
+                                wake_needed = true;
+                                fatal_err = Some(e);
+                            }
+                        }
+                    }
+                    if let Some(err) = fatal_err {
+                        FlushStep::Fail(err)
+                    } else {
+                        let mut reaped = 0usize;
+                        let has_free_slot = self.req_buffers.lock().iter().any(|b| !b.in_use);
+                        if !has_free_slot || self.queue.available_descs() < 2 {
+                            let (r, live, batch) = self.drain_used_batch_locked(&lock);
+                            reaped = r;
+                            recycled = batch;
+                            if live > 0 || self.queue.is_fatal() {
+                                wake_needed = true;
+                            }
+                        }
+                        if self.queue.is_fatal() {
+                            FlushStep::Retry {
+                                reaped,
+                                fatal: true,
+                            }
+                        } else {
+                            let mut buffers = self.req_buffers.lock();
+                            let free_slot = buffers.iter().position(|b| !b.in_use);
+                            if let (Some(slot_idx), true) =
+                                (free_slot, self.queue.available_descs() >= 2)
+                            {
+                                if let Some(desc0) = self.queue.alloc_desc() {
+                                    if let Some(desc1) = self.queue.alloc_desc() {
+                                        unsafe {
+                                            let d0 = self.queue.desc(desc0);
+                                            d0.addr = header_phys;
+                                            d0.len = header_size as u32;
+                                            d0.flags = VRING_DESC_F_NEXT;
+                                            d0.next = desc1;
+
+                                            let d1 = self.queue.desc(desc1);
+                                            d1.addr = status_phys;
+                                            d1.len = 1;
+                                            d1.flags = VRING_DESC_F_WRITE;
+                                            d1.next = 0;
+                                        }
+
+                                        let req_gen = self.alloc_req_gen();
+                                        let slot = &mut buffers[slot_idx];
+                                        slot.in_use = true;
+                                        slot.header = header;
+                                        slot.status = 0xFF;
+                                        slot.generation = req_gen;
+                                        slot.completion = None;
+                                        slot.pending = Some(RequestMeta {
+                                            head: desc0,
+                                            desc_chain: [desc0, desc1, 0],
+                                            desc_count: 2,
+                                            header_status_dma: header_status_dma.take().unwrap(),
+                                            header_size,
+                                            kind: RequestKind::Flush,
+                                            abandoned: false,
+                                        });
+                                        self.slot_states[slot_idx]
+                                            .store(SLOT_IN_FLIGHT, Ordering::Release);
+                                        drop(buffers);
+
+                                        unsafe {
+                                            self.queue.push_avail(desc0);
+                                        }
+                                        mb();
+                                        (notify_fn.take().unwrap())();
+                                        FlushStep::Submitted {
+                                            slot_idx,
+                                            req_gen,
+                                            desc0,
+                                        }
+                                    } else {
+                                        self.queue.free_desc(desc0);
+                                        FlushStep::Retry {
+                                            reaped,
+                                            fatal: false,
+                                        }
+                                    }
+                                } else {
+                                    FlushStep::Retry {
+                                        reaped,
+                                        fatal: false,
+                                    }
+                                }
+                            } else {
+                                FlushStep::Retry {
+                                    reaped,
+                                    fatal: false,
                                 }
                             }
                         }
                     }
-                    let err = if should_reset {
-                        let leaked = TIMEOUT_LEAKED_REQUESTS
-                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                                Some(v.saturating_add(1))
-                            })
-                            .unwrap_or(0)
-                            + 1;
-                        let spins_spent = wait.spins_spent();
-                        if self.queue.is_fatal() {
-                            klog!(
-                                Error,
-                                "[virtio-blk] flush aborted by used-ring quarantine head={} spins={}, buffers pinned (reset required, total leaked={})",
-                                desc0,
-                                spins_spent,
-                                leaked
-                            );
-                        } else {
-                            klog!(
-                                Error,
-                                "[virtio-blk] flush wait budget expired head={} spins={}, buffers pinned (reset required, total leaked={})",
-                                desc0,
-                                spins_spent,
-                                leaked
-                            );
+                }
+            };
+
+            self.finish_recycled_batch(pool_mode_fn(), recycled);
+            if wake_needed {
+                wake_io_waiters(self.wait_channel);
+            }
+
+            match step {
+                FlushStep::Submitted {
+                    slot_idx,
+                    req_gen,
+                    desc0,
+                } => break (slot_idx, req_gen, desc0),
+                FlushStep::Fail(err) => {
+                    if let Some(h) = header_status_dma.take() {
+                        self.recycle_dma_buffer(pool_mode_fn(), h, true);
+                    }
+                    return Err(err);
+                }
+                FlushStep::Retry { reaped, fatal } => {
+                    if !submit_wait.spend() {
+                        if let Some(h) = header_status_dma.take() {
+                            self.recycle_dma_buffer(pool_mode_fn(), h, true);
                         }
-                        if let Err(BlockError::Offline) = reset_fn(&lock) {
+                        return Err(BlockError::Busy);
+                    }
+                    if reaped > 0 || fatal {
+                        continue;
+                    }
+                    if wait_mode == IoWaitMode::SleepIfPreemptible && can_sleep_for_io() {
+                        let _sleep_guard = SleepWaiterGuard::enter(self);
+                        let epoch = io_wake_epoch(self.wait_channel);
+                        let _ = self.drain_used(pool_mode_fn(), true);
+                        let ready_or_failed = {
+                            let _lock = self.lock.lock();
+                            self.device_failed.load(Ordering::Acquire)
+                                || self.queue.is_fatal()
+                                || (self.queue.available_descs() >= 2
+                                    && self.req_buffers.lock().iter().any(|b| !b.in_use))
+                        };
+                        if !ready_or_failed {
+                            let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                        }
+                        if !submit_wait.check_clock_now() {
+                            if let Some(h) = header_status_dma.take() {
+                                self.recycle_dma_buffer(pool_mode_fn(), h, true);
+                            }
+                            return Err(BlockError::Busy);
+                        }
+                    } else {
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+        };
+        // `self.lock` is RELEASED here! Wait for flush completion with a fresh budget.
+        let mut wait = RequestWait::start();
+
+        let mut comp = self.wait_for_slot(buf_idx, req_gen, wait_mode, pool_mode_fn(), &mut wait);
+
+        if comp.is_none() {
+            let _ = self.drain_used(pool_mode_fn(), true);
+            if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
+                comp = self.harvest_completed_slot(buf_idx, req_gen);
+                if comp.is_some() {
+                    wake_io_waiters(self.wait_channel);
+                }
+            }
+        }
+
+        if comp.is_none() {
+            let mut final_comp = None;
+            let mut reset_err = None;
+            let max_drain_batches = (self.queue.size as usize).max(4) / 4 + 1;
+            for batch_iter in 0..max_drain_batches {
+                let (done, comp_out, err_out, recycled) = {
+                    let lock = self.lock.lock();
+                    let (reaped, _, recycled) = self.drain_used_batch_locked(&lock);
+                    if self.slot_states[buf_idx].load(Ordering::Acquire) == SLOT_COMPLETED {
+                        (
+                            true,
+                            self.harvest_completed_slot(buf_idx, req_gen),
+                            None,
+                            recycled,
+                        )
+                    } else if reaped == 4 && batch_iter + 1 < max_drain_batches {
+                        (false, None, None, recycled)
+                    } else {
+                        let mut should_reset = false;
+                        {
+                            let mut buffers = self.req_buffers.lock();
+                            if buffers[buf_idx].generation == req_gen {
+                                if let Some(meta) = buffers[buf_idx].pending.as_mut() {
+                                    if !meta.abandoned {
+                                        meta.abandoned = true;
+                                        self.slot_states[buf_idx]
+                                            .store(SLOT_ABANDONED, Ordering::Release);
+                                        should_reset = true;
+                                    }
+                                }
+                            }
+                        }
+                        let err = if should_reset {
+                            let leaked = TIMEOUT_LEAKED_REQUESTS
+                                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                                    Some(v.saturating_add(1))
+                                })
+                                .unwrap_or(0)
+                                + 1;
+                            let spins_spent = wait.spins_spent();
+                            if self.queue.is_fatal() {
+                                klog!(
+                                    Error,
+                                    "[virtio-blk] flush aborted by used-ring quarantine head={} spins={}, buffers pinned (reset required, total leaked={})",
+                                    desc0,
+                                    spins_spent,
+                                    leaked
+                                );
+                            } else {
+                                klog!(
+                                    Error,
+                                    "[virtio-blk] flush wait budget expired head={} spins={}, buffers pinned (reset required, total leaked={})",
+                                    desc0,
+                                    spins_spent,
+                                    leaked
+                                );
+                            }
+                            if let Err(BlockError::Offline) = reset_fn(&lock) {
+                                BlockError::Offline
+                            } else {
+                                BlockError::Io
+                            }
+                        } else if self.device_failed.load(Ordering::Acquire) {
                             BlockError::Offline
                         } else {
                             BlockError::Io
-                        }
-                    } else if self.device_failed.load(Ordering::Acquire) {
-                        BlockError::Offline
-                    } else {
-                        BlockError::Io
-                    };
-                    (None, Some(err), recycled)
+                        };
+                        (true, None, Some(err), recycled)
+                    }
+                };
+                self.finish_recycled_batch(pool_mode_fn(), recycled);
+                if done {
+                    final_comp = comp_out;
+                    reset_err = err_out;
+                    break;
                 }
-            };
-            self.finish_recycled_batch(pool_mode_fn(), recycled);
+            }
             wake_io_waiters(self.wait_channel);
             if let Some(err) = reset_err {
                 return Err(err);
