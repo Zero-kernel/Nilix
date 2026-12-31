@@ -3611,11 +3611,6 @@ fn send_signal_inner_with_arc(
             Disposition::Default(_)
                 if proc.tracer_pid.is_some()
                     && signal != Signal::SIGKILL
-                    && !(signal.is_continue()
-                        && proc.ptrace_seized
-                        && (proc.stopped
-                            || proc.ptrace_in_group_stop
-                            || proc.ptrace_listening))
                     && (proc.blocked & signal.bit() == 0
                         || uncatchable_mask() & signal.bit() != 0) =>
             {
@@ -3689,6 +3684,7 @@ fn send_signal_inner_with_arc(
                     // A lock-serialized fatal publication wins over
                     // a later stop and cannot be stranded again.
                     if process::try_mark_job_control_stopped_locked(&mut proc) {
+                        proc.ptrace_group_stop_sig = signal.as_u8();
                         let seq = proc.thread_group.record_stop_event(signal.as_u8());
                         if proc.thread_group.members() > 1 {
                             group_job_control =

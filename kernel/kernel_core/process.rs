@@ -25425,7 +25425,7 @@ fn ptrace_barrier_state(proc: &Process, pid: ProcessId, generation: u64) -> Stop
     ));
     if proc.pending_kill.load(Ordering::Acquire) {
         StopBarrierState::Fatal(proc.pending_exit_code.load(Ordering::Acquire))
-    } else if proc.ptrace_stopped || proc.ptrace_listening {
+    } else if proc.ptrace_stopped || proc.ptrace_listening || proc.stopped {
         StopBarrierState::Wait
     } else {
         StopBarrierState::Resumed
@@ -25587,7 +25587,7 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                             }
                         }
                     }
-                    if (proc.ptrace_stopped || proc.ptrace_listening)
+                    if (proc.ptrace_stopped || proc.ptrace_listening || proc.stopped)
                         && !proc.pending_kill.load(Ordering::Acquire)
                         && proc.state != ProcessState::Stopped
                     {
@@ -25934,7 +25934,7 @@ pub fn resume_job_control_locked(
         proc.ptrace_group_stop_sig = 0;
         return false;
     }
-    if !proc.stopped && proc.state != ProcessState::Stopped {
+    if !proc.stopped && !proc.ptrace_listening && proc.state != ProcessState::Stopped {
         return false;
     }
     proc.ptrace_group_stop_sig = 0;
@@ -38840,6 +38840,9 @@ pub(crate) fn propagate_pinned_job_control(
                 } else {
                     // A posted fatal exit wins over the stop (RF178-35 precedence).
                     if try_mark_job_control_stopped_locked(&mut proc) {
+                        if let Some(stop_sig) = group.peek_stop_event() {
+                            proc.ptrace_group_stop_sig = stop_sig;
+                        }
                         stopped_siblings[stopped_count] = member;
                         stopped_count += 1;
                         if stopped_count == stopped_siblings.len() {
