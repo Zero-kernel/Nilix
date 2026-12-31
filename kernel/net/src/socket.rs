@@ -2373,6 +2373,19 @@ impl<K: Eq + core::hash::Hash + Copy, V> TimeOrderedSynQueue<K, V> {
         now_ms.saturating_sub(self.slot_sent_at(head_idx)) >= timeout_ms
     }
 
+    /// O(1) peek at the oldest entry if it has expired at `now_ms`.
+    #[inline]
+    fn peek_expired(&self, now_ms: u64, timeout_ms: u64) -> Option<(&K, &V)> {
+        let head_idx = self.head?;
+        if now_ms.saturating_sub(self.slot_sent_at(head_idx)) < timeout_ms {
+            return None;
+        }
+        match &self.slots[head_idx] {
+            SynSlot::Occupied { key, value, .. } => Some((key, value)),
+            SynSlot::Free { .. } => None,
+        }
+    }
+
     /// O(1) front-pop of the oldest entry if it has expired at `now_ms`.
     fn pop_expired(&mut self, now_ms: u64, timeout_ms: u64) -> Option<(K, V)> {
         let head_idx = self.head?;
@@ -2661,6 +2674,12 @@ impl TcpListenState {
     #[inline]
     fn has_expired_syn_v4(&self, now_ms: u64) -> bool {
         self.syn_queue.has_expired(now_ms, TCP_SYN_TIMEOUT_MS)
+    }
+
+    /// O(1) peek at the oldest expired IPv4 SYN entry without popping it.
+    #[inline]
+    fn peek_expired_syn_v4(&self, now_ms: u64) -> Option<(&TcpLookupKey, &PendingSyn)> {
+        self.syn_queue.peek_expired(now_ms, TCP_SYN_TIMEOUT_MS)
     }
 
     /// O(1) pop and uncharge the oldest expired IPv4 SYN entry.
@@ -6137,10 +6156,46 @@ impl SocketState {
     }
 }
 
+/// Monotonic epoch incremented whenever a TCP (`SocketType::Stream`)
+/// `SocketState` is dropped. Gates cross-shard `prune_dead_tcp_conns_*` so
+/// saturated tenants cannot trigger repeated 128-shard scans when zero TCP
+/// sockets have died since the last prune (#458).
+static TCP_DEAD_WEAK_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Compact 10-byte `(NamespaceId, local_port)` key for `tcp_local_port_counts`
+/// so `Option<(TcpLocalPortKey, NonZeroU32)>` packs into 16 bytes (50% less
+/// heap than `Option<((NamespaceId, u16), u32)>`, fitting 4096 active TCP
+/// connections comfortably within the 256 KiB `SocketObject` budget).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TcpLocalPortKey([u8; 10]);
+
+impl TcpLocalPortKey {
+    #[inline]
+    fn new(ns_id: NamespaceId, port: u16) -> Self {
+        let mut bytes = [0u8; 10];
+        bytes[..8].copy_from_slice(&ns_id.0.to_ne_bytes());
+        bytes[8..10].copy_from_slice(&port.to_ne_bytes());
+        Self(bytes)
+    }
+
+    #[inline]
+    fn ns_id(self) -> NamespaceId {
+        NamespaceId(u64::from_ne_bytes([
+            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
+        ]))
+    }
+}
+
+const _: () =
+    assert!(core::mem::size_of::<Option<(TcpLocalPortKey, core::num::NonZeroU32)>>() == 16);
+
 /// Release global UDP queued byte accounting when a socket is
 /// dropped with unread datagrams still in its rx_queue.
 impl Drop for SocketState {
     fn drop(&mut self) {
+        if self.ty == SocketType::Stream {
+            TCP_DEAD_WEAK_EPOCH.fetch_add(1, Ordering::Release);
+        }
         if self.counted_in_active.swap(false, Ordering::AcqRel) {
             dec_active_conn();
         }
@@ -7699,7 +7754,11 @@ pub struct SocketTable {
     /// Lock order: `tcp_bindings` > `tcp_local_port_counts` and
     /// `tcp_conns_shard` > `per_ns_conn_counts` > `tcp_local_port_counts` (pure leaf).
     // lint-quota-maps: allow (per-namespace local-port use index for O(1) ephemeral selection)
-    tcp_local_port_counts: Mutex<AdmittedHashMap<(NamespaceId, u16), u32>>,
+    tcp_local_port_counts: Mutex<AdmittedHashMap<TcpLocalPortKey, core::num::NonZeroU32>>,
+    /// Highest `TCP_DEAD_WEAK_EPOCH` already swept by `prune_dead_tcp_conns_v4`.
+    tcp_v4_pruned_epoch: AtomicU64,
+    /// Highest `TCP_DEAD_WEAK_EPOCH` already swept by `prune_dead_tcp_conns_v6`.
+    tcp_v6_pruned_epoch: AtomicU64,
     /// IPv6 UDP port bindings partitioned by network namespace (cgroup-charged via `PortBinding`).
     v6_udp_bindings: Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>,
     /// IPv6 TCP local port bindings partitioned by network namespace (cgroup-charged via `PortBinding`).
@@ -8181,6 +8240,8 @@ impl SocketTable {
             tcp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             tcp_conns: ShardedConnMap::new_socket_object(),
             tcp_local_port_counts: Mutex::new(AdmittedHashMap::new(HeapClass::SocketObject)),
+            tcp_v4_pruned_epoch: AtomicU64::new(0),
+            tcp_v6_pruned_epoch: AtomicU64::new(0),
             v6_udp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             v6_tcp_bindings: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             v6_tcp_conns: ShardedConnMap::new_socket_object(),
@@ -8470,16 +8531,17 @@ impl SocketTable {
         local_port: u16,
     ) -> Result<(), SocketError> {
         let mut ports = self.tcp_local_port_counts.lock();
-        let key = (ns_id, local_port);
+        let key = TcpLocalPortKey::new(ns_id, local_port);
         if let Some(count) = ports.get_mut(&key) {
-            *count = count.saturating_add(1);
+            *count = core::num::NonZeroU32::new(count.get().saturating_add(1))
+                .unwrap_or(core::num::NonZeroU32::MAX);
             return Ok(());
         }
         ports
             .ensure_capacity_for(1)
             .map_err(|_| SocketError::NoMemory)?;
         ports
-            .insert_unique_reserved(key, 1)
+            .insert_unique_reserved(key, core::num::NonZeroU32::MIN)
             .map_err(|_| SocketError::NoMemory)?;
         Ok(())
     }
@@ -8488,12 +8550,15 @@ impl SocketTable {
     /// entry at zero to keep the index strictly bounded. Pure leaf lock.
     fn dec_tcp_local_port(&self, ns_id: NamespaceId, local_port: u16) {
         let mut ports = self.tcp_local_port_counts.lock();
-        let key = (ns_id, local_port);
+        let key = TcpLocalPortKey::new(ns_id, local_port);
         let now_zero = match ports.get_mut(&key) {
-            Some(c) => {
-                *c = c.saturating_sub(1);
-                *c == 0
-            }
+            Some(c) => match core::num::NonZeroU32::new(c.get() - 1) {
+                Some(next) => {
+                    *c = next;
+                    false
+                }
+                None => true,
+            },
             None => false,
         };
         if now_zero {
@@ -8525,23 +8590,39 @@ impl SocketTable {
                         *c = c.saturating_sub(1);
                     }
                 }
-                let pk = (key.0, key.2);
-                if let Some(p) = ports.get_mut(&pk) {
-                    *p = p.saturating_sub(1);
+                let pk = TcpLocalPortKey::new(key.0, key.2);
+                let remove_port = match ports.get_mut(&pk) {
+                    Some(p) => match core::num::NonZeroU32::new(p.get() - 1) {
+                        Some(next) => {
+                            *p = next;
+                            false
+                        }
+                        None => true,
+                    },
+                    None => false,
+                };
+                if remove_port {
+                    ports.remove(&pk);
                 }
             }
             keep
         });
-        // Drop any namespace / port entries that reached zero (keep maps bounded).
+        // Drop any namespace entries that reached zero (keep maps bounded).
         counts.retain(|_, v| *v != 0);
-        ports.retain(|_, v| *v != 0);
         pruned
     }
 
     /// Lazily prune dead-Weak IPv4 entries across all 64 shards (locking one
     /// shard at a time). Invoked ONLY when a global/per-ns cap or port-exhaustion
     /// slow path is reached — never on the normal `connect()` or inbound SYN hot path.
+    ///
+    /// Gated by `TCP_DEAD_WEAK_EPOCH` so saturated tenants cannot trigger repeated
+    /// cross-shard scans when zero TCP sockets have been dropped since the last sweep.
     fn prune_dead_tcp_conns_v4(&self) -> usize {
+        let cur_epoch = TCP_DEAD_WEAK_EPOCH.load(Ordering::Acquire);
+        if self.tcp_v4_pruned_epoch.load(Ordering::Acquire) >= cur_epoch {
+            return 0;
+        }
         #[cfg(test)]
         self.tcp_conn_full_prunes.fetch_add(1, Ordering::Relaxed);
         let mut total_pruned = 0usize;
@@ -8555,6 +8636,7 @@ impl SocketTable {
                 total_pruned += pruned;
             }
         }
+        let _ = self.tcp_v4_pruned_epoch.fetch_max(cur_epoch, Ordering::AcqRel);
         total_pruned
     }
 
@@ -8591,8 +8673,8 @@ impl SocketTable {
     ) -> Result<(), SocketError> {
         // Reserve global slot atomically first; lazily prune ONLY if global cap is hit.
         if !self.tcp_conns.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
-            let pruned = self.prune_dead_tcp_conns_v4();
-            if pruned == 0 || !self.tcp_conns.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
+            let _ = self.prune_dead_tcp_conns_v4();
+            if !self.tcp_conns.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
                 return Err(SocketError::NoPorts);
             }
         }
@@ -8614,13 +8696,8 @@ impl SocketTable {
                         Err(SocketError::QuotaExceeded) if !retried_ns_quota => {
                             drop(shard);
                             retried_ns_quota = true;
-                            let pruned =
-                                self.prune_dead_tcp_conns_v4() + self.prune_dead_tcp_conns_v6();
-                            if pruned > 0 {
-                                continue;
-                            }
-                            self.tcp_conns.dec_total_by(1);
-                            return Err(SocketError::QuotaExceeded);
+                            let _ = self.prune_dead_tcp_conns_v4() + self.prune_dead_tcp_conns_v6();
+                            continue;
                         }
                         Err(err) => {
                             drop(shard);
@@ -8716,8 +8793,13 @@ impl SocketTable {
         pruned
     }
 
-    /// Lazily prune dead-Weak IPv6 entries across all 64 shards (one shard at a time).
+    /// Lazily prune dead-Weak IPv6 entries across all 64 shards (one shard at a time),
+    /// gated by `TCP_DEAD_WEAK_EPOCH`.
     fn prune_dead_tcp_conns_v6(&self) -> usize {
+        let cur_epoch = TCP_DEAD_WEAK_EPOCH.load(Ordering::Acquire);
+        if self.tcp_v6_pruned_epoch.load(Ordering::Acquire) >= cur_epoch {
+            return 0;
+        }
         #[cfg(test)]
         self.tcp_conn_full_prunes.fetch_add(1, Ordering::Relaxed);
         let mut total_pruned = 0usize;
@@ -8731,6 +8813,7 @@ impl SocketTable {
                 total_pruned += pruned;
             }
         }
+        let _ = self.tcp_v6_pruned_epoch.fetch_max(cur_epoch, Ordering::AcqRel);
         total_pruned
     }
 
@@ -8783,11 +8866,10 @@ impl SocketTable {
             .v6_tcp_conns
             .try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS)
         {
-            let pruned = self.prune_dead_tcp_conns_v6();
-            if pruned == 0
-                || !self
-                    .v6_tcp_conns
-                    .try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS)
+            let _ = self.prune_dead_tcp_conns_v6();
+            if !self
+                .v6_tcp_conns
+                .try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS)
             {
                 return Err(SocketError::NoPorts);
             }
@@ -8818,13 +8900,9 @@ impl SocketTable {
                             }
                             drop(shard);
                             retried_ns_quota = true;
-                            let pruned =
+                            let _ =
                                 self.prune_dead_tcp_conns_v6() + self.prune_dead_tcp_conns_v4();
-                            if pruned > 0 {
-                                continue;
-                            }
-                            self.v6_tcp_conns.dec_total_by(1);
-                            return Err(SocketError::QuotaExceeded);
+                            continue;
                         }
                         Err(err) => {
                             if count_active {
@@ -9415,7 +9493,9 @@ impl SocketTable {
             self.per_ns_conn_counts.lock().remove(&ns);
         }
         {
-            self.tcp_local_port_counts.lock().retain(|k, _| k.0 != ns);
+            self.tcp_local_port_counts
+                .lock()
+                .retain(|k, _| k.ns_id() != ns);
         }
         {
             self.per_ns_syn_counts.lock().remove(&ns);
@@ -11372,57 +11452,67 @@ impl SocketTable {
             return None;
         }
 
-        let mut sockets = self.sockets.write();
-        if sockets.ensure_capacity_for(1).is_err() {
-            return None;
-        }
-        let mut tcp_sockets = self.tcp_sockets.write();
-        if tcp_sockets.ensure_capacity_for(1).is_err() {
-            return None;
-        }
-
         if !self.tcp_conns.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
-            let pruned = self.prune_dead_tcp_conns_v4();
-            if pruned == 0 || !self.tcp_conns.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
+            let _ = self.prune_dead_tcp_conns_v4();
+            if !self.tcp_conns.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
                 return None;
             }
         }
 
         let mut retried_ns_quota = false;
-        let mut shard = loop {
+        let (mut sockets, mut tcp_sockets, mut shard) = loop {
+            let mut sockets = self.sockets.write();
+            if sockets.ensure_capacity_for(1).is_err() {
+                drop(sockets);
+                self.tcp_conns.dec_total_by(1);
+                return None;
+            }
+            let mut tcp_sockets = self.tcp_sockets.write();
+            if tcp_sockets.ensure_capacity_for(1).is_err() {
+                drop(tcp_sockets);
+                drop(sockets);
+                self.tcp_conns.dec_total_by(1);
+                return None;
+            }
             let mut s = self.tcp_conns.lock_shard(&key);
             if let Some(live) = self.check_or_prune_single_v4_locked(&mut s, &key) {
                 drop(s);
+                drop(tcp_sockets);
+                drop(sockets);
                 drop(live);
                 self.tcp_conns.dec_total_by(1);
                 return None;
             }
             if s.ensure_capacity_for(1).is_err() {
                 drop(s);
+                drop(tcp_sockets);
+                drop(sockets);
                 self.tcp_conns.dec_total_by(1);
                 return None;
             }
             if self.try_inc_ns_count(key.0).is_err() {
                 drop(s);
+                drop(tcp_sockets);
+                drop(sockets);
                 self.tcp_conns.dec_total_by(1);
                 return None;
             }
             match self.try_inc_ns_conn(key.0) {
-                Ok(()) => break s,
+                Ok(()) => break (sockets, tcp_sockets, s),
                 Err(SocketError::QuotaExceeded) if !retried_ns_quota => {
                     self.dec_ns_count(key.0);
                     drop(s);
+                    drop(tcp_sockets);
+                    drop(sockets);
                     retried_ns_quota = true;
-                    let pruned = self.prune_dead_tcp_conns_v4() + self.prune_dead_tcp_conns_v6();
-                    if pruned > 0 {
-                        continue;
-                    }
-                    self.tcp_conns.dec_total_by(1);
-                    return None;
+                    let _ = self.prune_dead_tcp_conns_v4() + self.prune_dead_tcp_conns_v6();
+                    continue;
                 }
                 Err(_) => {
                     self.dec_ns_count(key.0);
                     drop(s);
+                    drop(tcp_sockets);
+                    drop(sockets);
                     self.tcp_conns.dec_total_by(1);
                     return None;
                 }
@@ -11582,46 +11672,13 @@ impl SocketTable {
     ) -> PublishCookieOutcome {
         #[cfg(not(feature = "conntrack"))]
         let _ = (&mut ct_pin, &mut *ct_committed);
-        let mut listen_guard = listener.listen.lock();
-        let listener_active = listen_guard
-            .as_ref()
-            .is_some_and(|ls| !listener.is_closed() && ls.listener_id == listener.id);
-        if !listener_active {
-            drop(listen_guard);
-            return if registry.contains_live(&key) {
-                PublishCookieOutcome::Duplicate
-            } else {
-                PublishCookieOutcome::Rejected
-            };
-        }
-        let listen_state = listen_guard.as_mut().unwrap();
-
-        let mut sockets = self.sockets.write();
-        let mut tcp_sockets = self.tcp_sockets.write();
-        if !listen_state.prepare_accept_slot()
-            || sockets.ensure_capacity_for(1).is_err()
-            || tcp_sockets.ensure_capacity_for(1).is_err()
-        {
-            drop(tcp_sockets);
-            drop(sockets);
-            drop(listen_guard);
-            return if registry.contains_live(&key) {
-                PublishCookieOutcome::Duplicate
-            } else {
-                PublishCookieOutcome::Rejected
-            };
-        }
-
         if !registry.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
-            let pruned = if key.v4_local_port().is_some() {
+            let _ = if key.v4_local_port().is_some() {
                 self.prune_dead_tcp_conns_v4()
             } else {
                 self.prune_dead_tcp_conns_v6()
             };
-            if pruned == 0 || !registry.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
-                drop(tcp_sockets);
-                drop(sockets);
-                drop(listen_guard);
+            if !registry.try_reserve_slot(TCP_MAX_ACTIVE_CONNECTIONS) {
                 return if registry.contains_live(&key) {
                     PublishCookieOutcome::Duplicate
                 } else {
@@ -11631,11 +11688,46 @@ impl SocketTable {
         }
 
         let mut retried_ns_quota = false;
-        let mut shard = loop {
+        let (mut listen_guard, mut sockets, mut tcp_sockets, mut shard) = loop {
+            let mut listen_guard = listener.listen.lock();
+            let listener_active = listen_guard
+                .as_ref()
+                .is_some_and(|ls| !listener.is_closed() && ls.listener_id == listener.id);
+            if !listener_active {
+                drop(listen_guard);
+                registry.dec_total_by(1);
+                return if registry.contains_live(&key) {
+                    PublishCookieOutcome::Duplicate
+                } else {
+                    PublishCookieOutcome::Rejected
+                };
+            }
+            let listen_state = listen_guard.as_mut().unwrap();
+
+            let mut sockets = self.sockets.write();
+            let mut tcp_sockets = self.tcp_sockets.write();
+            if !listen_state.prepare_accept_slot()
+                || sockets.ensure_capacity_for(1).is_err()
+                || tcp_sockets.ensure_capacity_for(1).is_err()
+            {
+                drop(tcp_sockets);
+                drop(sockets);
+                drop(listen_guard);
+                registry.dec_total_by(1);
+                return if registry.contains_live(&key) {
+                    PublishCookieOutcome::Duplicate
+                } else {
+                    PublishCookieOutcome::Rejected
+                };
+            }
+
             let mut s = registry.lock_shard(&key);
             if let Some(weak) = s.get(&key) {
                 if let Some(live) = weak.upgrade() {
                     drop(s);
+                    drop(tcp_sockets);
+                    drop(sockets);
+                    drop(listen_guard);
                     drop(live);
                     registry.dec_total_by(1);
                     return PublishCookieOutcome::Duplicate;
@@ -11650,35 +11742,44 @@ impl SocketTable {
             }
             if s.ensure_capacity_for(1).is_err() {
                 drop(s);
+                drop(tcp_sockets);
+                drop(sockets);
+                drop(listen_guard);
                 registry.dec_total_by(1);
                 return PublishCookieOutcome::Rejected;
             }
             if self.try_inc_ns_count(listener.net_ns_id).is_err() {
                 drop(s);
+                drop(tcp_sockets);
+                drop(sockets);
+                drop(listen_guard);
                 registry.dec_total_by(1);
                 return PublishCookieOutcome::Rejected;
             }
             match self.try_inc_ns_conn(listener.net_ns_id) {
-                Ok(()) => break s,
+                Ok(()) => break (listen_guard, sockets, tcp_sockets, s),
                 Err(SocketError::QuotaExceeded) if !retried_ns_quota => {
                     self.dec_ns_count(listener.net_ns_id);
                     drop(s);
+                    drop(tcp_sockets);
+                    drop(sockets);
+                    drop(listen_guard);
                     retried_ns_quota = true;
-                    let pruned = self.prune_dead_tcp_conns_v4() + self.prune_dead_tcp_conns_v6();
-                    if pruned > 0 {
-                        continue;
-                    }
-                    registry.dec_total_by(1);
-                    return PublishCookieOutcome::Rejected;
+                    let _ = self.prune_dead_tcp_conns_v4() + self.prune_dead_tcp_conns_v6();
+                    continue;
                 }
                 Err(_) => {
                     self.dec_ns_count(listener.net_ns_id);
                     drop(s);
+                    drop(tcp_sockets);
+                    drop(sockets);
+                    drop(listen_guard);
                     registry.dec_total_by(1);
                     return PublishCookieOutcome::Rejected;
                 }
             }
         };
+        let listen_state = listen_guard.as_mut().unwrap();
 
         if let Some(lp) = key.v4_local_port() {
             if self.try_inc_tcp_local_port(key.ns_id(), lp).is_err() {
@@ -16794,7 +16895,8 @@ impl SocketTable {
                 };
                 let candidate = EPHEMERAL_PORT_START + (seed % range);
                 let key = (net_ns_id, candidate);
-                if !tcp_bindings.contains_key(&key) && !port_counts.contains_key(&key) {
+                let port_key = TcpLocalPortKey::new(net_ns_id, candidate);
+                if !tcp_bindings.contains_key(&key) && !port_counts.contains_key(&port_key) {
                     return Ok(candidate);
                 }
             }
@@ -16803,7 +16905,8 @@ impl SocketTable {
             for offset in 0..range {
                 let candidate = EPHEMERAL_PORT_START + offset;
                 let key = (net_ns_id, candidate);
-                if !tcp_bindings.contains_key(&key) && !port_counts.contains_key(&key) {
+                let port_key = TcpLocalPortKey::new(net_ns_id, candidate);
+                if !tcp_bindings.contains_key(&key) && !port_counts.contains_key(&port_key) {
                     return Ok(candidate);
                 }
             }
@@ -16818,7 +16921,8 @@ impl SocketTable {
             for offset in 0..range {
                 let candidate = EPHEMERAL_PORT_START + offset;
                 let key = (net_ns_id, candidate);
-                if !tcp_bindings.contains_key(&key) && !port_counts.contains_key(&key) {
+                let port_key = TcpLocalPortKey::new(net_ns_id, candidate);
+                if !tcp_bindings.contains_key(&key) && !port_counts.contains_key(&port_key) {
                     return Ok(candidate);
                 }
             }
@@ -17459,51 +17563,64 @@ impl SocketTable {
     fn try_evict_time_wait_for_cookie(&self, now_ms: u64) -> bool {
         // Scan shards one at a time with try-lock-only TCB probes, pruning any
         // dead Weak entries along the way and keeping only the single oldest
-        // closed TIME_WAIT victim (dropping any replaced Arc outside shard locks).
+        // closed TIME_WAIT victim. Every upgraded `SocketArc` is parked in
+        // `deferred_drops` and released strictly outside the shard lock so
+        // `SocketState::drop` can never execute under `shard_lock`.
         let mut oldest_start = u64::MAX;
         let mut victim: Option<SocketArc> = None;
+        let mut deferred_drops: AdmittedVec<SocketArc> = AdmittedVec::new(HeapClass::SocketObject);
+        let _ = deferred_drops.ensure_capacity_for(64);
         for shard_lock in &self.tcp_conns.shards {
-            let mut replaced_victim: Option<SocketArc> = None;
-            let pruned = {
+            let mut overflow_drop: Option<SocketArc> = None;
+            let freed_capacity = {
                 let mut shard = shard_lock.lock();
                 let pruned = self.conns_retain_accounted(&mut shard);
                 if pruned > 0 {
                     self.tcp_conns.dec_total_by(pruned);
                 }
                 if self.tcp_conns.len() < TCP_MAX_ACTIVE_CONNECTIONS {
-                    return true; // stale-Weak pruning alone freed capacity
-                }
-                for weak in shard.values() {
-                    let Some(sock) = weak.upgrade() else { continue };
-                    if !sock.is_closed() {
-                        continue;
-                    }
-                    let Some(guard) = sock.tcp.try_lock() else {
-                        continue;
-                    };
-                    let Some(tcp_state) = guard.as_ref() else {
-                        continue;
-                    };
-                    if tcp_state.control.state != TcpState::TimeWait {
-                        continue;
-                    }
-                    let start = if tcp_state.control.time_wait_start == 0 {
-                        now_ms
-                    } else {
-                        tcp_state.control.time_wait_start
-                    };
-                    if start < oldest_start {
-                        oldest_start = start;
-                        drop(guard);
-                        if let Some(prev) = victim.replace(sock) {
-                            replaced_victim = Some(prev);
+                    true
+                } else {
+                    for weak in shard.values() {
+                        let Some(sock) = weak.upgrade() else { continue };
+                        let mut chosen = false;
+                        if sock.is_closed() {
+                            if let Some(guard) = sock.tcp.try_lock() {
+                                if let Some(tcp_state) = guard.as_ref() {
+                                    if tcp_state.control.state == TcpState::TimeWait {
+                                        let start = if tcp_state.control.time_wait_start == 0 {
+                                            now_ms
+                                        } else {
+                                            tcp_state.control.time_wait_start
+                                        };
+                                        if start < oldest_start {
+                                            oldest_start = start;
+                                            chosen = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if chosen {
+                            if let Some(prev) = victim.replace(sock) {
+                                if let Err(prev) = deferred_drops.push_reserved(prev) {
+                                    overflow_drop = Some(prev);
+                                    break;
+                                }
+                            }
+                        } else if let Err(sock) = deferred_drops.push_reserved(sock) {
+                            overflow_drop = Some(sock);
+                            break;
                         }
                     }
+                    false
                 }
-                pruned
             };
-            let _ = pruned;
-            drop(replaced_victim);
+            drop(overflow_drop);
+            deferred_drops.clear();
+            if freed_capacity {
+                return true; // stale-Weak pruning alone freed capacity
+            }
         }
 
         let victim = match victim {
@@ -24439,35 +24556,30 @@ impl SocketTable {
         }
 
         // Sweep expired SYN queue entries in O(expired) time by popping from
-        // the front of each listener's time-ordered intrusive SYN list.
+        // the front of each listener's time-ordered intrusive SYN list using
+        // strictly non-blocking `try_lock` probes so timer sweeps preserve
+        // bounded lock latency.
         if sweep_time_wait {
             for listener in &listeners_to_sweep {
-                let mut listen_guard = listener.listen.lock();
+                let Some(mut listen_guard) = listener.listen.try_lock() else {
+                    collection_complete = false;
+                    continue;
+                };
                 if let Some(listen_state) = listen_guard.as_mut() {
-                    while listen_state.has_expired_syn_v4(current_time_ms) {
+                    while let Some((&key, head)) = listen_state.peek_expired_syn_v4(current_time_ms)
+                    {
                         // Reserve the irreversible cleanup handoff before removing
                         // the SYN entry/counters. On OOM leave it queued for retry.
                         if syn_timeouts.ensure_capacity_for(1).is_err() {
                             collection_complete = false;
                             break;
                         }
-                        let Some((key, pending)) =
-                            listen_state.pop_expired_syn_v4(current_time_ms, self)
-                        else {
-                            break;
-                        };
-                        // Remove any early-published TFO child from `accept_queue` so
-                        // `accept()` never dequeues an expired/retired socket ID.
-                        if let Some(pos) = listen_state
-                            .accept_queue
-                            .iter()
-                            .position(|c| c.id == pending.sock.id)
-                        {
-                            let _ = listen_state.accept_queue.remove_retaining_capacity(pos);
-                        }
                         let rst_seg = {
-                            let mut tcb_guard = pending.sock.tcp.lock();
-                            if let Some(tcb) = tcb_guard.as_mut() {
+                            let Some(tcb_guard) = head.sock.tcp.try_lock() else {
+                                collection_complete = false;
+                                break;
+                            };
+                            if let Some(tcb) = tcb_guard.as_ref() {
                                 let local_ip = Ipv4Addr(key.1.to_be_bytes());
                                 let remote_ip = Ipv4Addr(key.3.to_be_bytes());
                                 let seq = tcb.control.snd_nxt;
@@ -24489,6 +24601,22 @@ impl SocketTable {
                                 None
                             }
                         };
+                        let Some((key, pending)) =
+                            listen_state.pop_expired_syn_v4(current_time_ms, self)
+                        else {
+                            break;
+                        };
+                        // Remove any early-published TFO child from `accept_queue` so
+                        // `accept()` never dequeues an expired/retired socket ID.
+                        if pending.tfo_pending {
+                            if let Some(pos) = listen_state
+                                .accept_queue
+                                .iter()
+                                .position(|c| c.id == pending.sock.id)
+                            {
+                                let _ = listen_state.accept_queue.remove_retaining_capacity(pos);
+                            }
+                        }
 
                         Self::publish_timer_work(
                             &mut syn_timeouts,
@@ -41535,9 +41663,19 @@ mod tests {
         // Verify the O(1) local-port index tracks every occupied port accurately.
         {
             let counts = table.tcp_local_port_counts.lock();
-            assert_eq!(counts.get(&(ns_a, shared_port)).copied(), Some(2));
+            assert_eq!(
+                counts
+                    .get(&TcpLocalPortKey::new(ns_a, shared_port))
+                    .map(|c| c.get()),
+                Some(2)
+            );
             for &(_, port) in &inserted_keys[1..] {
-                assert_eq!(counts.get(&(ns_a, port)).copied(), Some(1));
+                assert_eq!(
+                    counts
+                        .get(&TcpLocalPortKey::new(ns_a, port))
+                        .map(|c| c.get()),
+                    Some(1)
+                );
             }
         }
 
@@ -41566,8 +41704,8 @@ mod tests {
             table
                 .tcp_local_port_counts
                 .lock()
-                .get(&(ns_a, shared_port))
-                .copied(),
+                .get(&TcpLocalPortKey::new(ns_a, shared_port))
+                .map(|c| c.get()),
             Some(1)
         );
         for (k, port) in inserted_keys {
@@ -41576,7 +41714,7 @@ mod tests {
                 !table
                     .tcp_local_port_counts
                     .lock()
-                    .contains_key(&(ns_a, port)),
+                    .contains_key(&TcpLocalPortKey::new(ns_a, port)),
                 "removed connection must delete zero count entry for port {port}"
             );
         }
@@ -41868,8 +42006,8 @@ mod tests {
             table
                 .tcp_local_port_counts
                 .lock()
-                .get(&(ns_a, k_v4.2))
-                .copied(),
+                .get(&TcpLocalPortKey::new(ns_a, k_v4.2))
+                .map(|c| c.get()),
             Some(1)
         );
         let upgraded_v4 = table
@@ -42024,5 +42162,90 @@ mod tests {
         assert_eq!(table.v6_tcp_conns.len(), 0);
         assert!(!table.per_ns_conn_counts.lock().contains_key(&ns_v6));
         table.close(survivor.id);
+    }
+
+    #[test]
+    fn net_socket_8_admitted_hashmap_shrinks_and_epoch_gates_live_saturation() {
+        let _heavy_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+
+        // 1. AdmittedHashMap shrinks with hysteresis and releases backing when empty.
+        let mut map: AdmittedHashMap<TcpLocalPortKey, core::num::NonZeroU32> =
+            AdmittedHashMap::new(HeapClass::SocketObject);
+        let ns = NamespaceId(45_850);
+        for port in 1_000u16..1_100 {
+            let k = TcpLocalPortKey::new(ns, port);
+            map.try_insert(k, core::num::NonZeroU32::MIN)
+                .expect("insert port");
+        }
+        let peak_cap = map.capacity();
+        assert!(peak_cap >= 128);
+        assert!(map.charged_bytes_for_test() > 0);
+        // Remove down to 4 entries (<= cap/8): must shrink below peak_cap.
+        for port in 1_004u16..1_100 {
+            assert!(map.remove(&TcpLocalPortKey::new(ns, port)).is_some());
+        }
+        assert!(
+            map.capacity() < peak_cap,
+            "AdmittedHashMap must shrink below peak_cap={peak_cap} (got {})",
+            map.capacity()
+        );
+        for port in 1_000u16..1_004 {
+            assert!(map.remove(&TcpLocalPortKey::new(ns, port)).is_some());
+        }
+        assert_eq!(map.capacity(), 0);
+        assert_eq!(map.charged_bytes_for_test(), 0);
+
+        // 2. Saturated tenant with live sockets does NOT trigger repeated full prunes.
+        let table = SocketTable::new();
+        let ns_live = NamespaceId(45_851);
+        let live_sock =
+            test_socket_in_ns(0x458_b01, SocketType::Stream, SocketProtocol::Tcp, ns_live);
+        let mut live_keys = alloc::vec::Vec::new();
+        for i in 0..SocketTable::MAX_CONNS_PER_NS {
+            let k = tcp_map_key_from_parts(
+                ns_live,
+                Ipv4Addr([10, 88, (i >> 8) as u8, (i & 0xff) as u8]),
+                30_000 + (i % 64) as u16,
+                Ipv4Addr([10, 88, 250, 1]),
+                80 + (i / 64) as u16,
+            );
+            table
+                .try_insert_tcp_conn_v4(k, &live_sock)
+                .expect("fill live ns quota");
+            live_keys.push(k);
+        }
+        // First cap-hit prune syncs pruned_epoch; subsequent retries with zero
+        // socket drops must trigger ZERO additional cross-shard sweeps.
+        let extra = tcp_map_key_from_parts(
+            ns_live,
+            Ipv4Addr([10, 88, 254, 1]),
+            55_000,
+            Ipv4Addr([10, 88, 250, 1]),
+            443,
+        );
+        assert_eq!(
+            table.try_insert_tcp_conn_v4(extra, &live_sock),
+            Err(SocketError::QuotaExceeded)
+        );
+        table.tcp_conn_full_prunes.store(0, Ordering::SeqCst);
+        for _ in 0..16 {
+            assert_eq!(
+                table.try_insert_tcp_conn_v4(extra, &live_sock),
+                Err(SocketError::QuotaExceeded)
+            );
+        }
+        assert_eq!(
+            table.tcp_conn_full_prunes.load(Ordering::SeqCst),
+            0,
+            "TCP_DEAD_WEAK_EPOCH gate must stop repeated 128-shard scans when no TCP sockets died"
+        );
+        for k in live_keys {
+            assert!(table.remove_tcp_conn_exact_owner(k, &live_sock));
+        }
+        assert_eq!(table.tcp_conns.len(), 0);
+        assert_eq!(table.tcp_local_port_counts.lock().capacity(), 0);
     }
 }

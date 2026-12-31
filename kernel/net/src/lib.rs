@@ -1668,6 +1668,7 @@ pub fn register_pci_msi_hooks(hooks: NetPciMsiHooks) {
 ///
 /// Returns the number of devices successfully initialized.
 pub fn init(iommu_required: bool) -> usize {
+    let _ = admitted::init_admitted_hash_seed();
     klog_always!("  Network subsystem initialized");
     klog_always!("      Probing for network devices...");
 

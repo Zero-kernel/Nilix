@@ -1012,8 +1012,10 @@ impl<K: Ord + core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Admitt
 /// floods into a single shard or probe chain.
 static ADMITTED_HASH_SEED: AtomicU64 = AtomicU64::new(0);
 
-#[inline]
-fn admitted_hash_seed() -> u64 {
+/// Initialize the per-boot hash seed outside any leaf spinlock (e.g. during
+/// network subsystem init or socket creation) so hot-path table lookups never
+/// invoke the CSPRNG under a shard or counter lock.
+pub(crate) fn init_admitted_hash_seed() -> u64 {
     let seed = ADMITTED_HASH_SEED.load(Ordering::Relaxed);
     if seed != 0 {
         return seed;
@@ -1022,12 +1024,25 @@ fn admitted_hash_seed() -> u64 {
     let fresh = if security::fill_random(&mut buf).is_ok() {
         u64::from_ne_bytes(buf)
     } else {
-        0x517c_c1b7_2722_0a95
+        // Mix stack/code address entropy when CSPRNG is not yet seeded so we
+        // never permanently latch a fixed public constant under KASLR.
+        let addr_entropy = (&ADMITTED_HASH_SEED as *const AtomicU64 as usize as u64)
+            ^ (buf.as_ptr() as usize as u64).rotate_left(17);
+        KeyedMixHasher::mix(0x517c_c1b7_2722_0a95 ^ addr_entropy)
     } | 1;
     match ADMITTED_HASH_SEED.compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed) {
         Ok(_) => fresh,
         Err(existing) => existing,
     }
+}
+
+#[inline]
+fn admitted_hash_seed() -> u64 {
+    let seed = ADMITTED_HASH_SEED.load(Ordering::Relaxed);
+    if seed != 0 {
+        return seed;
+    }
+    init_admitted_hash_seed()
 }
 
 struct KeyedMixHasher {
@@ -1182,10 +1197,22 @@ impl<K, V> AdmittedHashMap<K, V> {
 
     #[inline]
     pub(crate) fn clear(&mut self) {
-        for slot in &mut self.slots {
-            *slot = None;
-        }
         self.len = 0;
+        self.release_empty_backing();
+    }
+
+    /// Release retained backing storage and its `HeapClass` charge when the map
+    /// is empty (allocation-free), ensuring burst traffic cannot permanently
+    /// pin heap budget after connections drain.
+    #[inline]
+    fn release_empty_backing(&mut self) {
+        if self.len != 0 || self.slots.is_empty() {
+            return;
+        }
+        let old_slots = core::mem::take(&mut self.slots);
+        let old_charge = self.charge.take();
+        drop(old_slots);
+        drop(old_charge);
     }
 
     #[cfg(test)]
@@ -1335,6 +1362,60 @@ impl<K: Eq + Hash, V> AdmittedHashMap<K, V> {
         }
     }
 
+    /// Fallibly shrink backing storage with hysteresis when load drops to
+    /// `<= 12.5%` (cap >= 32), releasing empty tables immediately. On OOM or
+    /// admission failure, silently retains the existing backing so removal /
+    /// retention paths remain infallible.
+    fn maybe_shrink(&mut self) {
+        if self.len == 0 {
+            self.release_empty_backing();
+            return;
+        }
+        let cur_cap = self.slots.len();
+        if cur_cap < 32 || self.len > cur_cap / 8 {
+            return;
+        }
+        // Target ~25-35% post-shrink load so subsequent growth has >2x
+        // hysteresis before hitting the 70% grow threshold.
+        let Ok(target_cap) = Self::required_table_cap(self.len.saturating_mul(2)) else {
+            return;
+        };
+        if target_cap >= cur_cap {
+            return;
+        }
+        let Ok(mut reservation) = reserve_vec::<Option<(K, V)>>(self.class, target_cap) else {
+            return;
+        };
+        let mut new_slots: Vec<Option<(K, V)>> = Vec::new();
+        if new_slots.try_reserve_exact(target_cap).is_err() {
+            return;
+        }
+        let Ok(actual_bytes) = vec_charge_bytes::<Option<(K, V)>>(new_slots.capacity()) else {
+            return;
+        };
+        if reservation.resize(actual_bytes).is_err() {
+            return;
+        }
+        let Ok(replacement_charge) = reservation.commit() else {
+            return;
+        };
+        for _ in 0..target_cap {
+            new_slots.push(None);
+        }
+        let mask = target_cap - 1;
+        let mut old_slots = core::mem::replace(&mut self.slots, new_slots);
+        for entry in old_slots.drain(..).flatten() {
+            let mut idx = (admitted_hash_u64(&entry.0) as usize) & mask;
+            while self.slots[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            self.slots[idx] = Some(entry);
+        }
+        let old_charge = self.charge.replace(replacement_charge);
+        drop(old_slots);
+        drop(old_charge);
+    }
+
     /// Remove and return the value for `key` in O(1) average time using
     /// backward-shift deletion (no tombstones).
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
@@ -1345,6 +1426,11 @@ impl<K: Eq + Hash, V> AdmittedHashMap<K, V> {
         let mut hole = self.find_slot(key)?;
         let (_, removed) = self.slots[hole].take()?;
         self.len -= 1;
+
+        if self.len == 0 {
+            self.release_empty_backing();
+            return Some(removed);
+        }
 
         let mask = self.slots.len() - 1;
         let mut probe = (hole + 1) & mask;
@@ -1358,6 +1444,7 @@ impl<K: Eq + Hash, V> AdmittedHashMap<K, V> {
             }
             probe = (probe + 1) & mask;
         }
+        self.maybe_shrink();
         Some(removed)
     }
 
@@ -1368,6 +1455,7 @@ impl<K: Eq + Hash, V> AdmittedHashMap<K, V> {
         F: FnMut(&K, &V) -> bool,
     {
         if self.len == 0 || self.slots.is_empty() {
+            self.release_empty_backing();
             return;
         }
         let cap = self.slots.len();
@@ -1390,7 +1478,11 @@ impl<K: Eq + Hash, V> AdmittedHashMap<K, V> {
                 removed_any = true;
             }
         }
-        if !removed_any || self.len == 0 {
+        if !removed_any {
+            return;
+        }
+        if self.len == 0 {
+            self.release_empty_backing();
             return;
         }
         // Re-seat surviving entries in clockwise order from `start`. Since
@@ -1408,6 +1500,7 @@ impl<K: Eq + Hash, V> AdmittedHashMap<K, V> {
             }
             self.slots[probe] = Some(entry);
         }
+        self.maybe_shrink();
     }
 }
 

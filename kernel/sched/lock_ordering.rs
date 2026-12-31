@@ -154,8 +154,10 @@
 //! port_uncharge_pending row was previously missing from this ledger):
 //!
 //! ```text
-//! sockets (SocketTable)           > tcp_sockets           (TCP-only timer index; never reversed)
+//! sockets (SocketTable)           > tcp_sockets           > tcp_conns_shard[i]
+//! sockets (SocketTable)           > tcp_sockets           > v6_tcp_conns_shard[i]
 //! tcp_conns_shard[i] (64 shards)  > per_ns_conn_counts    > tcp_local_port_counts (J2-1 / ephemeral port index)
+//! v6_tcp_conns_shard[i] (64)      > per_ns_conn_counts    (J2-1 IPv6 connection budget)
 //! tcp_bindings (SocketTable)      > tcp_local_port_counts (O(1) ephemeral port selection leaf)
 //! listen.lock (TcpListenState)    > per_ns_syn_counts      (J2-2 SYN-backlog budget)
 //! sock.tcp (SocketState)          > per_ns_send_bytes      (J2-6 TX-memory budget)
