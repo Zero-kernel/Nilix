@@ -41816,4 +41816,213 @@ mod tests {
         assert_eq!(test_get_half_open_count(), 0);
         assert!(!table.per_ns_syn_counts.lock().contains_key(&ns));
     }
+
+    /// Regression test for audit finding `net-socket-8` (#458):
+    /// (a) inserting into a shard with a colliding dead `Weak` entry overwrites
+    ///     it in O(1) without triggering a full-table prune (`tcp_conn_full_prunes == 0`);
+    /// (b) IPv6 `v6_tcp_conns` distributes connections across multiple shards
+    ///     and lazily prunes dead `Weak` entries when `MAX_CONNS_PER_NS` is hit.
+    #[test]
+    fn net_socket_8_dead_weak_overwrite_o1_and_v6_sharded_lazy_prune() {
+        let _heavy_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+
+        let table = SocketTable::new();
+        let ns_a = NamespaceId(45_841);
+
+        // (a.1) IPv4 colliding dead Weak entry is overwritten in O(1) with 0 full prunes.
+        let k_v4 = tcp_map_key_from_parts(
+            ns_a,
+            Ipv4Addr([10, 77, 0, 1]),
+            44_001,
+            Ipv4Addr([10, 77, 0, 2]),
+            443,
+        );
+        {
+            let doomed_v4 =
+                test_socket_in_ns(0x458_a01, SocketType::Stream, SocketProtocol::Tcp, ns_a);
+            table
+                .try_insert_tcp_conn_v4(k_v4, &doomed_v4)
+                .expect("insert doomed v4");
+            // Drop sole strong reference so `k_v4` remains as a dead Weak in its shard.
+        }
+        assert_eq!(table.tcp_conns.len(), 1);
+        table.tcp_conn_full_prunes.store(0, Ordering::SeqCst);
+
+        let live_v4 = table
+            .create_tcp_socket(test_label(), ns_a)
+            .expect("live_v4");
+        table
+            .try_insert_tcp_conn_v4(k_v4, &live_v4)
+            .expect("colliding dead Weak must be overwritten in O(1)");
+        assert_eq!(
+            table.tcp_conn_full_prunes.load(Ordering::SeqCst),
+            0,
+            "O(1) single-key dead-Weak replacement must not increment tcp_conn_full_prunes"
+        );
+        assert_eq!(table.tcp_conns.len(), 1);
+        assert_eq!(table.per_ns_conn_counts.lock().get(&ns_a).copied(), Some(1));
+        assert_eq!(
+            table
+                .tcp_local_port_counts
+                .lock()
+                .get(&(ns_a, k_v4.2))
+                .copied(),
+            Some(1)
+        );
+        let upgraded_v4 = table
+            .tcp_conns
+            .get_upgraded(&k_v4)
+            .expect("live_v4 registered");
+        assert!(Arc::ptr_eq(&upgraded_v4, &live_v4));
+        drop(upgraded_v4);
+
+        let dup_v4 = table.create_tcp_socket(test_label(), ns_a).expect("dup_v4");
+        assert_eq!(
+            table.try_insert_tcp_conn_v4(k_v4, &dup_v4),
+            Err(SocketError::PortInUse)
+        );
+        assert_eq!(table.tcp_conn_full_prunes.load(Ordering::SeqCst), 0);
+        table.close(dup_v4.id);
+        assert!(table.remove_tcp_conn_exact_owner(k_v4, &live_v4));
+        table.close(live_v4.id);
+        assert_eq!(table.tcp_conns.len(), 0);
+
+        // (a.2) IPv6 colliding dead Weak entry is overwritten in O(1) with 0 full prunes.
+        let k_v6: TcpV6ConnKey = (
+            ns_a,
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            44_002,
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            443,
+        );
+        {
+            let doomed_v6 =
+                test_socket_in_ns(0x458_a02, SocketType::Stream, SocketProtocol::Tcp, ns_a);
+            table
+                .try_insert_v6_tcp_conn_accounted(k_v6, &doomed_v6, false)
+                .expect("insert doomed v6");
+        }
+        assert_eq!(table.v6_tcp_conns.len(), 1);
+        table.tcp_conn_full_prunes.store(0, Ordering::SeqCst);
+
+        let live_v6 = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_a)
+            .expect("live_v6");
+        table
+            .try_insert_v6_tcp_conn_accounted(k_v6, &live_v6, false)
+            .expect("colliding dead IPv6 Weak must be overwritten in O(1)");
+        assert_eq!(
+            table.tcp_conn_full_prunes.load(Ordering::SeqCst),
+            0,
+            "O(1) single-key IPv6 dead-Weak replacement must not increment tcp_conn_full_prunes"
+        );
+        assert_eq!(table.v6_tcp_conns.len(), 1);
+        assert_eq!(table.per_ns_conn_counts.lock().get(&ns_a).copied(), Some(1));
+        let upgraded_v6 = table
+            .v6_tcp_conns
+            .get_upgraded(&k_v6)
+            .expect("live_v6 registered");
+        assert!(Arc::ptr_eq(&upgraded_v6, &live_v6));
+        drop(upgraded_v6);
+        assert!(table.remove_v6_tcp_conn_exact_owner(k_v6, &live_v6));
+        table.close(live_v6.id);
+        assert_eq!(table.v6_tcp_conns.len(), 0);
+        assert!(!table.per_ns_conn_counts.lock().contains_key(&ns_a));
+
+        // (b) IPv6 `v6_tcp_conns` distributes connections across multiple shards
+        //     and lazily prunes dead entries once `MAX_CONNS_PER_NS` is reached.
+        let ns_v6 = NamespaceId(45_842);
+        table.tcp_conn_full_prunes.store(0, Ordering::SeqCst);
+        {
+            let doomed =
+                test_socket_in_ns(0x458_a03, SocketType::Stream, SocketProtocol::Tcp, ns_v6);
+            for i in 0..SocketTable::MAX_CONNS_PER_NS {
+                let k: TcpV6ConnKey = (
+                    ns_v6,
+                    [
+                        0xfd,
+                        0x00,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        1,
+                        (i >> 8) as u8,
+                        (i & 0xff) as u8,
+                    ],
+                    20_000 + (i % 32) as u16,
+                    [0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1],
+                    80 + (i / 32) as u16,
+                );
+                table
+                    .try_insert_v6_tcp_conn_accounted(k, &doomed, false)
+                    .expect("fill v6 ns to MAX_CONNS_PER_NS");
+            }
+            assert_eq!(
+                table.v6_tcp_conns.len(),
+                SocketTable::MAX_CONNS_PER_NS as usize
+            );
+            assert!(
+                table.v6_tcp_conns.populated_shard_count() >= 48,
+                "1024 IPv6 connections must spread across most of the 64 shards (populated={})",
+                table.v6_tcp_conns.populated_shard_count()
+            );
+            assert_eq!(
+                table.tcp_conn_full_prunes.load(Ordering::SeqCst),
+                0,
+                "filling v6_tcp_conns below cap must not trigger full-table prunes"
+            );
+            assert_eq!(
+                table.per_ns_conn_counts.lock().get(&ns_v6).copied(),
+                Some(SocketTable::MAX_CONNS_PER_NS)
+            );
+            // Drop sole strong reference so all 1024 IPv6 entries become dead Weaks.
+        }
+
+        table.tcp_conn_full_prunes.store(0, Ordering::SeqCst);
+        let survivor = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_v6)
+            .expect("survivor v6");
+        let survivor_key: TcpV6ConnKey = (
+            ns_v6,
+            [0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 1],
+            55_556,
+            [0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2],
+            443,
+        );
+        table
+            .try_insert_v6_tcp_conn_accounted(survivor_key, &survivor, true)
+            .expect("v6 cap hit must lazily prune dead Weaks and admit survivor");
+        assert!(
+            table.tcp_conn_full_prunes.load(Ordering::SeqCst) >= 1,
+            "lazy cross-shard prune must fire when dead IPv6 Weaks trigger MAX_CONNS_PER_NS"
+        );
+        assert_eq!(table.v6_tcp_conns.len(), 1);
+        assert_eq!(
+            table.per_ns_conn_counts.lock().get(&ns_v6).copied(),
+            Some(1)
+        );
+        assert!(table.has_tcp_v6_conn(
+            ns_v6,
+            crate::ipv6::Ipv6Addr(survivor_key.1),
+            survivor_key.2,
+            crate::ipv6::Ipv6Addr(survivor_key.3),
+            survivor_key.4,
+        ));
+
+        assert!(table.remove_v6_tcp_conn_exact_owner(survivor_key, &survivor));
+        assert_eq!(table.v6_tcp_conns.len(), 0);
+        assert!(!table.per_ns_conn_counts.lock().contains_key(&ns_v6));
+        table.close(survivor.id);
+    }
 }
