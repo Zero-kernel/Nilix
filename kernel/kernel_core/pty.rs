@@ -29,7 +29,13 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass};
+use mm::{
+    arc_charge_bytes,
+    resource_ledger::{
+        LedgerError, LedgerGuard, QuotaPolicy, ResourceClass, ResourceLedger, ResourcePrincipal,
+    },
+    try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass,
+};
 use spin::Mutex;
 
 // ============================================================================
@@ -38,6 +44,11 @@ use spin::Mutex;
 
 /// Maximum number of simultaneously active PTY pairs (Linux 7.x `dev.pty.max`-aligned).
 pub const MAX_PTYS: usize = 1024;
+/// Global slots reserved exclusively for initial-`user_ns` host root so
+/// colluding unprivileged UIDs cannot starve root logins (#442 `kc-events-tty-5`).
+pub const PTY_ROOT_RESERVE: usize = 64;
+/// Per-unprivileged-host-UID PTY share (1/4 of global slots, matching eventfd/epoll).
+pub const PTY_MAX_PER_UID: usize = MAX_PTYS / 4;
 
 /// Capacity (bytes) of each PTY queue (slave input, canonical edit, master input).
 pub const PTY_QUEUE_CAP: usize = 4096;
@@ -861,6 +872,9 @@ struct PtyState {
     owner_gid: u32,
     mode: u16,
     discipline: NttyDiscipline,
+    /// S7 per-UID + root-reserve PTY quota guard; taken on final close and
+    /// dropped strictly outside `PtyPair::inner` and `PTY_REGISTRY` locks.
+    quota: Option<LedgerGuard<'static>>,
 }
 
 /// Shared state for a single pseudo-terminal pair.
@@ -1846,7 +1860,7 @@ impl PtyEndpoint {
 impl Drop for PtyEndpoint {
     fn drop(&mut self) {
         let gen = self.pair.generation;
-        let (reclaim_slot, detached_sid, hangup_job) = {
+        let (reclaim_slot, detached_sid, hangup_job, released_quota) = {
             let mut st = self.pair.inner.lock();
             let mut detached_sid: Option<ProcessId> = None;
             let mut hup_job = JobGroup::default();
@@ -1878,7 +1892,9 @@ impl Drop for PtyEndpoint {
             }
             let both_closed = st.master_open_count == 0 && st.slave_open_count == 0;
             // Defense-in-depth: never allow a reclaimed PTY to leave a session counter behind.
+            let mut released_quota = None;
             if both_closed {
+                released_quota = st.quota.take();
                 if let Some(sid) = st.session_sid.take() {
                     set_pty_session_attach_epoch(self.pair.slot, 0);
                     if detached_sid.is_none() {
@@ -1892,7 +1908,7 @@ impl Drop for PtyEndpoint {
                     );
                 }
             }
-            (both_closed, detached_sid, hup_job)
+            (both_closed, detached_sid, hup_job, released_quota)
         };
 
         // Wake peer readers/writers and poll/epoll waiters strictly outside locks.
@@ -1919,8 +1935,11 @@ impl Drop for PtyEndpoint {
                 }
             };
             drop(removed);
+            drop(released_quota);
             crate::epoll::detach_watches_for_wait_key(WaitKey::PtyMaster(gen));
             crate::epoll::detach_watches_for_wait_key(WaitKey::PtySlave(gen));
+        } else {
+            drop(released_quota);
         }
 
         if let Some(sid) = detached_sid {
@@ -1986,12 +2005,54 @@ fn pty_pair_heap_charge_bytes() -> Result<usize, SyscallError> {
         .ok_or(SyscallError::ENOMEM)
 }
 
+/// Shared S7 ledger for PTY pair quotas (effective host UID, 1/4 per-UID share,
+/// `PTY_ROOT_RESERVE` reserved exclusively for initial-`user_ns` host root;
+/// #442 `kc-events-tty-5`).
+static PTY_LEDGER: ResourceLedger = ResourceLedger::new(ResourceClass::PtyPair, HeapClass::Vfs);
+
+const PTY_QUOTA_POLICY: QuotaPolicy = QuotaPolicy::global_with_root_reserve(
+    MAX_PTYS as u64,
+    PTY_ROOT_RESERVE as u64,
+    PTY_MAX_PER_UID as u64,
+);
+
+#[inline]
+fn map_pty_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::ENOSPC,
+    }
+}
+
 /// Allocate a new PTY pair scoped to a specific `devpts` instance and options.
 pub fn allocate_pty_with_options(opts: PtyAllocOptions) -> Result<PtyEndpoint, SyscallError> {
+    allocate_pty_with_options_for_principal(
+        opts,
+        crate::resource_owner::current_effective_host_principal(),
+    )
+}
+
+fn allocate_pty_with_options_for_principal(
+    opts: PtyAllocOptions,
+    principal: ResourcePrincipal,
+) -> Result<PtyEndpoint, SyscallError> {
+    allocate_pty_with_options_and_policy(opts, principal, PTY_QUOTA_POLICY)
+}
+
+fn allocate_pty_with_options_and_policy(
+    opts: PtyAllocOptions,
+    principal: ResourcePrincipal,
+    policy: QuotaPolicy,
+) -> Result<PtyEndpoint, SyscallError> {
     let effective_max = opts.max_ptys.min(MAX_PTYS);
     if effective_max == 0 {
         return Err(SyscallError::ENOSPC);
     }
+
+    // Reserve S7 per-UID + root-reserve quota strictly outside `PTY_REGISTRY`.
+    let quota = PTY_LEDGER
+        .try_reserve(principal, 1, policy)
+        .map_err(map_pty_ledger_err)?;
 
     let generation = NEXT_PTY_GENERATION
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
@@ -2016,6 +2077,7 @@ pub fn allocate_pty_with_options(opts: PtyAllocOptions) -> Result<PtyEndpoint, S
         owner_gid: opts.owner_gid,
         mode: opts.mode & 0o7777,
         discipline,
+        quota: Some(quota),
     };
 
     // Reserve both a global registry slot and the lowest unused per-instance index.
@@ -3368,5 +3430,110 @@ mod tests {
         drop(pair_a0);
         drop(m_b0);
         drop(m_a0);
+    }
+
+    #[test]
+    fn pty_per_uid_quota_and_root_reserve_prevent_cross_user_starvation() {
+        mm::publish_heap_budgets();
+
+        // Policy-level verification of per-UID share and root reserve.
+        let uid_a = ResourcePrincipal::effective_host_uid(21_001, true);
+        let uid_b = ResourcePrincipal::effective_host_uid(21_002, true);
+        let init_root = ResourcePrincipal::effective_host_uid(0, true);
+        let unpriv_ceiling = (MAX_PTYS - PTY_ROOT_RESERVE) as u64;
+
+        assert_eq!(
+            ResourceLedger::check_policy_only(
+                0,
+                PTY_MAX_PER_UID as u64,
+                uid_a,
+                1,
+                PTY_QUOTA_POLICY,
+            )
+            .map_err(map_pty_ledger_err),
+            Err(SyscallError::ENOSPC)
+        );
+        assert_eq!(
+            ResourceLedger::check_policy_only(unpriv_ceiling, 0, uid_b, 1, PTY_QUOTA_POLICY,)
+                .map_err(map_pty_ledger_err),
+            Err(SyscallError::ENOSPC)
+        );
+        assert_eq!(
+            ResourceLedger::check_policy_only(unpriv_ceiling, 0, init_root, 1, PTY_QUOTA_POLICY,)
+                .map_err(map_pty_ledger_err),
+            Ok(())
+        );
+
+        // Live end-to-end test using a compact per-UID cap (per_uid=4) on the
+        // production `PTY_LEDGER` (with global=64 so concurrent PTY unit tests
+        // never interfere with global count) to verify real `PTY_LEDGER`
+        // reservations, per-UID isolation, and release-on-drop.
+        let test_policy = QuotaPolicy::global_with_root_reserve(64, 4, 4);
+        let make_opts = |uid: u32| PtyAllocOptions {
+            devpts_instance: DEFAULT_DEVPTS_INSTANCE,
+            owner_uid: uid,
+            owner_gid: uid,
+            mode: 0o600,
+            max_ptys: MAX_PTYS,
+            owner: None,
+        };
+
+        let mut uid_a_ptys = Vec::new();
+        for _ in 0..4 {
+            uid_a_ptys.push(
+                allocate_pty_with_options_and_policy(make_opts(21_001), uid_a, test_policy)
+                    .expect("uid_a within per-UID quota"),
+            );
+        }
+        assert_eq!(
+            allocate_pty_with_options_and_policy(make_opts(21_001), uid_a, test_policy).err(),
+            Some(SyscallError::ENOSPC)
+        );
+
+        // UID B and initial-user_ns root are unaffected by UID A hitting its cap.
+        let ep_b = allocate_pty_with_options_and_policy(make_opts(21_002), uid_b, test_policy)
+            .expect("uid_b unaffected by uid_a exhaustion");
+        let ep_root = allocate_pty_with_options_and_policy(make_opts(0), init_root, test_policy)
+            .expect("root unaffected by uid_a exhaustion");
+
+        drop(ep_root);
+        drop(ep_b);
+        drop(uid_a_ptys);
+
+        // Dedicated isolated ledger verifies exact root-reserve exhaustion under
+        // colluding unprivileged UIDs without interference from parallel tests.
+        let isolated = ResourceLedger::new(ResourceClass::PtyPair, HeapClass::Vfs);
+        let reserve_policy = QuotaPolicy::global_with_root_reserve(12, 4, 4);
+        let uid_c = ResourcePrincipal::effective_host_uid(21_003, true);
+        let mut guards = Vec::new();
+        for _ in 0..4 {
+            guards.push(
+                isolated
+                    .try_reserve(uid_a, 1, reserve_policy)
+                    .expect("uid_a slot"),
+            );
+            guards.push(
+                isolated
+                    .try_reserve(uid_b, 1, reserve_policy)
+                    .expect("uid_b slot"),
+            );
+        }
+        assert_eq!(
+            isolated
+                .try_reserve(uid_c, 1, reserve_policy)
+                .map_err(map_pty_ledger_err)
+                .err(),
+            Some(SyscallError::ENOSPC)
+        );
+        let root_guard = isolated
+            .try_reserve(init_root, 1, reserve_policy)
+            .expect("root allocates from root reserve");
+        drop(root_guard);
+        drop(guards);
+
+        // Re-allocation for UID A succeeds after release on the production ledger.
+        let ep_a_again = allocate_pty_with_options_for_principal(make_opts(21_001), uid_a)
+            .expect("uid_a quota released on close");
+        drop(ep_a_again);
     }
 }
