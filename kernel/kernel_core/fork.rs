@@ -3905,8 +3905,39 @@ fn fork_prepare_child_state(
             child_mm.clear_mbind_policies_range(df_start, df_end);
         }
         let child_vdso_va = parent_mm.vdso_va;
+        let mut growsdown_extra_pt = 0usize;
+        let mut non_lazy_growsdown = 0usize;
+        if child_mm.has_growsdown_regions() {
+            let rlim_stack = parent.rlimits[crate::process::RLIMIT_STACK].rlim_cur;
+            for (&base, &entry) in child_mm.mmap_regions.iter() {
+                if !entry.is_shared()
+                    && !entry.is_file()
+                    && !entry.is_prot_none()
+                    && (child_mm.query_madv_flags(base) & crate::process::VMA_FLAG_GROWSDOWN) != 0
+                {
+                    let coalesces = entry.is_lazy_anon();
+                    if !coalesces {
+                        non_lazy_growsdown = non_lazy_growsdown.saturating_add(1);
+                    }
+                    growsdown_extra_pt = growsdown_extra_pt.saturating_add(
+                        crate::syscall::memory::growsdown_extra_pt_slots(
+                            base,
+                            entry.len(),
+                            rlim_stack,
+                            coalesces,
+                        ),
+                    );
+                }
+            }
+            if non_lazy_growsdown > 0 {
+                child_mm
+                    .mmap_regions
+                    .try_reserve(non_lazy_growsdown)
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            }
+        }
         child_mm
-            .reserve_shared_fault_pt(None)
+            .reserve_shared_fault_pt_extra(None, growsdown_extra_pt)
             .map_err(|_| ForkError::MemoryAllocationFailed)?;
         // `child` is unpublished and owns a freshly admitted, unshared
         // `Arc<OwnerCpuMutex<MmState>>` from `try_new_pcb`; populate it in place

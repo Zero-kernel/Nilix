@@ -14376,6 +14376,7 @@ mod tests {
 
     #[test]
     fn issue_471_standard_sockopts_roundtrip_and_clamping() {
+        mm::publish_heap_budgets();
         assert_eq!(SO_DONTROUTE, 5);
         assert_eq!(SO_NO_CHECK, 11);
         assert_eq!(SO_PRIORITY, 12);
@@ -14408,7 +14409,7 @@ mod tests {
 
         let get_i32 = |level: i32, opt: i32| -> i32 {
             let mut out = 0i32;
-            dispatch_inet_getsockopt(&sock, level, opt, 4, |data| {
+            dispatch_inet_getsockopt(sock, level, opt, 4, |data| {
                 out = i32::from_ne_bytes(data[..4].try_into().unwrap());
                 Ok(0)
             })
@@ -14510,6 +14511,14 @@ mod tests {
             )
             .expect("unchecked udp datagram");
         assert_eq!(&dgram_unchecked[6..8], &[0, 0]);
+        let (rx_hdr, rx_body) = net::udp::parse_udp_allow_zero_checksum(
+            &dgram_unchecked,
+            net::Ipv4Addr::LOCALHOST,
+            net::Ipv4Addr::LOCALHOST,
+        )
+        .expect("RFC 768 RX path must accept SO_NO_CHECK zero checksum");
+        assert_eq!(rx_hdr.checksum, 0);
+        assert_eq!(rx_body, b"hello");
     }
 
     #[test]

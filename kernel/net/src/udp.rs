@@ -241,6 +241,25 @@ pub fn parse_udp(
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
 ) -> Result<(UdpHeader, &[u8]), UdpError> {
+    parse_udp_inner(data, src_ip, dst_ip, false)
+}
+
+/// Parse and validate an IPv4 UDP datagram following RFC 768 optional-checksum
+/// rules (`checksum == 0` accepted for senders with `SO_NO_CHECK=1`).
+pub fn parse_udp_allow_zero_checksum(
+    data: &[u8],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+) -> Result<(UdpHeader, &[u8]), UdpError> {
+    parse_udp_inner(data, src_ip, dst_ip, true)
+}
+
+fn parse_udp_inner(
+    data: &[u8],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    allow_zero_checksum: bool,
+) -> Result<(UdpHeader, &[u8]), UdpError> {
     // Parse header
     let header = parse_udp_header(data)?;
 
@@ -253,16 +272,11 @@ pub fn parse_udp(
         return Err(UdpError::LengthMismatch);
     }
 
-    // Security: Reject zero checksums
-    // RFC 768 allows zero checksum to mean "not computed", but we enforce
-    // checksum verification for security (prevents trivial forgery)
-    // NOTE: This is stricter than RFC 768/1122 but improves security
     if header.checksum == 0 {
-        return Err(UdpError::ZeroChecksum);
-    }
-
-    // Verify checksum
-    if !verify_udp_checksum(src_ip, dst_ip, &data[..udp_len]) {
+        if !allow_zero_checksum {
+            return Err(UdpError::ZeroChecksum);
+        }
+    } else if !verify_udp_checksum(src_ip, dst_ip, &data[..udp_len]) {
         return Err(UdpError::ChecksumInvalid);
     }
 

@@ -1647,12 +1647,14 @@ fn admit_lazy_anon_overcommit_nonblocking(requested_pages: usize) -> Result<(), 
         return Ok(());
     }
     let policy = current_overcommit_policy();
-    if mm::buddy_allocator::has_at_least_free_pages(requested_pages) {
-        return Ok(());
-    }
+    // Strictly lock-free: never call `has_at_least_free_pages`, which falls
+    // back to the blocking buddy lock under `#PF` when free pages < req + 512.
     let Some((free_pages, total_pages)) = mm::buddy_allocator::free_and_total_pages_fast() else {
         return Ok(());
     };
+    if free_pages >= requested_pages {
+        return Ok(());
+    }
     let reclaimable = mm::PAGE_CACHE.reclaimable_pages_fast();
     if check_overcommit_admission(policy, requested_pages, free_pages, reclaimable, total_pages) {
         return Ok(());
@@ -1663,9 +1665,19 @@ fn admit_lazy_anon_overcommit_nonblocking(requested_pages: usize) -> Result<(), 
 }
 
 /// Extra `shared_fault_pt_frames` slots to pre-reserve during `sys_mmap(...,
-/// MAP_GROWSDOWN)` so subsequent downward `#PF` expansions up to `RLIMIT_STACK`
-/// (capped at 64 MiB) satisfy the allocation-free `#PF` contract.
-fn growsdown_extra_pt_slots(base: usize, length_aligned: usize, rlim_stack: u64) -> usize {
+/// MAP_GROWSDOWN)` and `fork()` so subsequent downward `#PF` expansions up to
+/// `RLIMIT_STACK` (capped at 64 MiB) satisfy the allocation-free `#PF` contract.
+///
+/// When `coalesces` is `false` (eager `MAP_POPULATE` / `MCL_FUTURE` or
+/// `MLOCKED` growsdown VMAs), downward growth creates a separate lazy VMA whose
+/// full `shared_pt_bound(floor, extra_grow)` is added on top of
+/// `lazy_pt_bound_slots` instead of replacing `base_bound`.
+pub(crate) fn growsdown_extra_pt_slots(
+    base: usize,
+    length_aligned: usize,
+    rlim_stack: u64,
+    coalesces: bool,
+) -> usize {
     const MAX_PRERESERVE_GROW_BYTES: usize = 64 * 1024 * 1024;
     let max_total = if rlim_stack == crate::process::RLIM_INFINITY {
         MAX_PRERESERVE_GROW_BYTES
@@ -1681,6 +1693,9 @@ fn growsdown_extra_pt_slots(base: usize, length_aligned: usize, rlim_stack: u64)
         return 0;
     }
     let floor = base - extra_grow;
+    if !coalesces {
+        return crate::process::MmState::shared_pt_bound(floor, extra_grow).unwrap_or(0);
+    }
     let full_len = length_aligned.saturating_add(extra_grow);
     let full_bound = crate::process::MmState::shared_pt_bound(floor, full_len).unwrap_or(0);
     let base_bound = crate::process::MmState::shared_pt_bound(base, length_aligned).unwrap_or(0);
@@ -2185,8 +2200,7 @@ mod map_32bit_tests {
                 PAGE_SIZE,
                 MMAP_REGION_FLAG_PROT_READ
                     | MMAP_REGION_FLAG_PROT_WRITE
-                    | MMAP_REGION_FLAG_LAZY_ANON
-                    | MMAP_REGION_FLAG_UNFAULTED,
+                    | MMAP_REGION_FLAG_LAZY_ANON,
             );
             mm.mmap_regions
                 .try_insert(vma_base, entry)
@@ -2214,6 +2228,7 @@ mod map_32bit_tests {
                 vma_base,
                 PAGE_SIZE,
                 p.rlimits[crate::process::RLIMIT_STACK].rlim_cur,
+                true,
             );
             mm.reserve_shared_fault_pt_extra(None, extra_pt)
                 .expect("pre-reserve shared fault pt for growsdown");
@@ -2242,7 +2257,12 @@ mod map_32bit_tests {
             );
             let vma_table = p.mm.vma_table().expect("vma_table published");
             assert!(
-                vma_table.try_lock_vma_read(one_below).is_some(),
+                matches!(
+                    vma_table.try_lock_vma_read(one_below),
+                    crate::vma_lock::VmaReadTry::Locked(g)
+                        if g.snapshot().base == one_below
+                            && g.snapshot().end == vma_base + PAGE_SIZE
+                ),
                 "VmaLockTable must be republished after growsdown mutation"
             );
         }
@@ -2270,7 +2290,7 @@ mod map_32bit_tests {
                     | MMAP_REGION_FLAG_UNFAULTED
                     | MMAP_REGION_FLAG_MLOCKED,
             );
-            mm.mmap_regions.try_reserve(2).expect("reserve mlocked");
+            mm.mmap_regions.try_reserve(3).expect("reserve mlocked");
             mm.mmap_regions
                 .try_insert(vma2_base, entry2)
                 .expect("insert mlocked growsdown");
@@ -2298,6 +2318,11 @@ mod map_32bit_tests {
                 vma2_base,
                 PAGE_SIZE,
                 p.rlimits[crate::process::RLIMIT_STACK].rlim_cur,
+                false,
+            );
+            assert!(
+                extra_pt >= 3,
+                "non-coalescing MLOCKED growsdown must reserve full PT bound"
             );
             mm.reserve_shared_fault_pt_extra(None, extra_pt)
                 .expect("reserve pt for vma2");
@@ -4516,7 +4541,7 @@ fn try_demand_grow_growsdown_vma(
         .try_lock_mut_for_fault()
         .ok_or_else(|| map_err(SyscallError::EAGAIN))?;
 
-    if mm.fork_in_progress || mm.stack_grow_in_progress {
+    if mm.fork_in_progress || mm.stack_grow_in_progress || mm.swap_out_in_progress {
         return Err(map_err(SyscallError::EAGAIN));
     }
     if mm.madv_flags.is_empty() {
@@ -7609,6 +7634,7 @@ pub(super) fn sys_mmap(
                     base,
                     length_aligned,
                     proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur,
+                    !lock_future,
                 )
             } else {
                 0
@@ -7785,6 +7811,7 @@ pub(super) fn sys_mmap(
                 base,
                 length_aligned,
                 proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur,
+                false,
             );
             mm.reserve_shared_fault_pt_extra(None, extra_pt)
                 .map_err(|_| SyscallError::ENOMEM)?;
@@ -7797,6 +7824,7 @@ pub(super) fn sys_mmap(
             if let Err(_charge_err) =
                 cgroup::try_charge_memory(proc.cgroup_id, length_aligned as u64)
             {
+                mm.reclaim_empty_shared_fault_pt_capacity();
                 #[cfg(debug_assertions)]
                 kprintln!(
                     "[ST-K3] mmap ENOMEM site=E2 stage=cgroup_charge cgroup={} len={} err={:?}",
@@ -13769,7 +13797,7 @@ fn sys_mremap_shared_file(
         mm.file_regions
             .try_reserve(1)
             .map_err(|_| SyscallError::ENOMEM)?;
-        mm.reserve_madv_flags_for_mremap(old_base, old_len)?;
+        mm.reserve_madv_flags_for_mremap(old_base, old_len, false)?;
         if mode == SharedFileMremapMode::Relocate {
             let _ = mm.prepare_relocate_mbind_policies(old_base, old_len, new_base, new_len)?;
         }
@@ -14400,7 +14428,7 @@ pub(super) fn sys_mremap(
                     cgroup::uncharge_memory(proc.cgroup_id, net_charge);
                 }
             }
-            mm.reserve_madv_flags_for_mremap(old_base, old_len)?;
+            mm.reserve_madv_flags_for_mremap(old_base, old_len, is_dontunmap)?;
             let _ = mm.prepare_relocate_mbind_policies(old_base, old_len, target_base, new_len)?;
         }
         // Prepare BOTH destination eviction AND source UFFD removal (when
@@ -14633,7 +14661,7 @@ pub(super) fn sys_mremap(
             // Compute the final end address BEFORE any mutation: a `?` after
             // the reservation/charge/claim below would strand all three.
             let new_end = new_base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
-            mm.reserve_madv_flags_for_mremap(old_base, old_len)?;
+            mm.reserve_madv_flags_for_mremap(old_base, old_len, is_dontunmap)?;
             if new_base != old_base {
                 let _ = mm.prepare_relocate_mbind_policies(old_base, old_len, new_base, new_len)?;
             }

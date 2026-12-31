@@ -6204,20 +6204,30 @@ impl MmState {
             let _ = self.madv_flags.remove_retaining_capacity(&k);
         }
         // Trim any predecessor overlapping `new_start`, or coalesce if adjacent
-        // with identical mask.
+        // with identical mask. Record original predecessor so rollback can
+        // restore it without allocating if insertion fails.
         let mut final_start = new_start;
+        let mut orig_pred: Option<(usize, usize, u8, bool)> = None;
         if let Some((&ps, &(pe, pm))) = self.madv_flags.range(..new_start).next_back() {
             if pe > new_start {
                 let _ = self.madv_flags.remove_retaining_capacity(&ps);
                 if pm == inherited {
                     final_start = ps;
-                } else if self.madv_flags.insert_unique_reserved(ps, (new_start, pm)).is_err() {
+                    orig_pred = Some((ps, pe, pm, false));
+                } else if self
+                    .madv_flags
+                    .insert_unique_reserved(ps, (new_start, pm))
+                    .is_err()
+                {
                     let _ = self.madv_flags.insert_unique_reserved(ps, (pe, pm));
                     return Err(());
+                } else {
+                    orig_pred = Some((ps, pe, pm, true));
                 }
             } else if pe == new_start && pm == inherited {
                 let _ = self.madv_flags.remove_retaining_capacity(&ps);
                 final_start = ps;
+                orig_pred = Some((ps, pe, pm, false));
             }
         }
         let _ = self.madv_flags.remove_retaining_capacity(&s);
@@ -6226,6 +6236,12 @@ impl MmState {
             .insert_unique_reserved(final_start, (e, inherited))
             .is_err()
         {
+            if let Some((ps, pe, pm, trimmed)) = orig_pred {
+                if trimmed {
+                    let _ = self.madv_flags.remove_retaining_capacity(&ps);
+                }
+                let _ = self.madv_flags.insert_unique_reserved(ps, (pe, pm));
+            }
             let _ = self.madv_flags.insert_unique_reserved(s, (e, mask));
             return Err(());
         }
@@ -6261,11 +6277,13 @@ impl MmState {
     }
 
     /// Pre-reserve `madv_flags` map capacity before `mremap` Phase-2 PT mutation so
-    /// Phase-3 flag relocation / tail growth cannot silently drop security-sensitive flags.
+    /// Phase-3 flag relocation / `MREMAP_DONTUNMAP` copy / tail growth cannot
+    /// silently drop security-sensitive flags.
     pub fn reserve_madv_flags_for_mremap(
         &mut self,
         old_base: usize,
         old_len: usize,
+        dontunmap: bool,
     ) -> Result<(), crate::syscall::SyscallError> {
         if self.madv_flags.is_empty() || old_len == 0 {
             return Ok(());
@@ -6282,8 +6300,15 @@ impl MmState {
             return Ok(());
         }
         // Relocation / growth adds at most 2 split boundaries + 1 tail interval.
+        // `MREMAP_DONTUNMAP` retains all `count` source intervals AND inserts
+        // up to `count` destination intervals plus split/tail intervals.
         let extra = 3usize;
-        if self.madv_flags.len().saturating_add(extra) > 1024 {
+        let max_net_added = if dontunmap {
+            count.saturating_add(extra)
+        } else {
+            extra
+        };
+        if self.madv_flags.len().saturating_add(max_net_added) > 1024 {
             return Err(crate::syscall::SyscallError::ENOMEM);
         }
         self.madv_flags
@@ -6371,32 +6396,60 @@ impl MmState {
         } else {
             0
         };
-        let mut copied: mm::AdmittedVec<(usize, usize, u8)> =
-            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        // Use a small inline stack buffer first so common Phase-3 commits
+        // (<= 16 intervals) perform zero heap allocations; fall back to
+        // `AdmittedVec` only when the source range spans > 16 distinct spans.
+        let mut stack_copied = [(0usize, 0usize, 0u8); 16];
+        let mut stack_len = 0usize;
+        let mut heap_copied: Option<mm::AdmittedVec<(usize, usize, u8)>> = None;
+        let mut push_span = |span: (usize, usize, u8)| -> Result<(), crate::syscall::SyscallError> {
+            if let Some(ref mut vec) = heap_copied {
+                return vec
+                    .try_push(span)
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM);
+            }
+            if stack_len < stack_copied.len() {
+                stack_copied[stack_len] = span;
+                stack_len += 1;
+                Ok(())
+            } else {
+                let mut vec = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+                vec.try_reserve(stack_len.saturating_add(4))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                for &item in &stack_copied[..stack_len] {
+                    vec.try_push(item)
+                        .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                }
+                vec.try_push(span)
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                heap_copied = Some(vec);
+                Ok(())
+            }
+        };
         let copy_len = old_len.min(new_len);
         let copy_end = old_base.saturating_add(copy_len);
         if let Some((&_s, &(pe, pm))) = self.madv_flags.range(..old_base).next_back() {
             if pe > old_base {
                 let seg_end = pe.min(copy_end);
-                copied
-                    .try_push((new_base, new_base + (seg_end - old_base), pm))
-                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                push_span((new_base, new_base + (seg_end - old_base), pm))?;
             }
         }
         for (&s, &(e, m)) in self.madv_flags.range(old_base..copy_end) {
             let seg_end = e.min(copy_end);
             if seg_end > s {
-                copied
-                    .try_push((
-                        new_base + (s - old_base),
-                        new_base + (seg_end - old_base),
-                        m,
-                    ))
-                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                push_span((
+                    new_base + (s - old_base),
+                    new_base + (seg_end - old_base),
+                    m,
+                ))?;
             }
         }
         self.clear_madv_flags_range(new_base, new_end);
-        for &(s, e, m) in copied.as_slice() {
+        let spans = match heap_copied.as_ref() {
+            Some(vec) => vec.as_slice(),
+            None => &stack_copied[..stack_len],
+        };
+        for &(s, e, m) in spans {
             self.update_madv_flags(s, e, m, 0)?;
         }
         if tail_mask != 0 && new_len > old_len {
@@ -7274,8 +7327,18 @@ impl MmState {
         bytes
     }
 
+    #[inline]
+    pub(crate) fn has_growsdown_regions(&self) -> bool {
+        self.madv_flags
+            .values()
+            .any(|&(_, mask)| (mask & VMA_FLAG_GROWSDOWN) != 0)
+    }
+
     pub(crate) fn reclaim_empty_shared_fault_pt_capacity(&mut self) {
-        if !self.shared_regions.is_empty() || self.has_demand_file_regions() {
+        if !self.shared_regions.is_empty()
+            || self.has_demand_file_regions()
+            || self.has_growsdown_regions()
+        {
             return;
         }
         let no_lazy_regions = if self.is_lazy_anon_cache_valid() {

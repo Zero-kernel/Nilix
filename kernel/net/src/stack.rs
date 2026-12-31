@@ -87,7 +87,8 @@ use crate::tcp::{
     TCP_FLAG_SYN, TCP_HEADER_MIN_LEN,
 };
 use crate::udp::{
-    parse_udp, parse_udp_header, verify_udp_checksum_v6, UdpError, UdpHeader, UdpStats,
+    parse_udp_allow_zero_checksum, parse_udp_header, verify_udp_checksum_v6, UdpError, UdpHeader,
+    UdpStats,
     UDP_HEADER_LEN,
 };
 use crate::WirePacket;
@@ -4132,8 +4133,9 @@ fn process_udp(
         return ProcessResult::Dropped(DropReason::UdpError(UdpError::BroadcastDest));
     }
 
-    // Parse and validate UDP datagram
-    let (header, data) = match parse_udp(payload, ip_hdr.src, ip_hdr.dst) {
+    // Parse and validate UDP datagram (RFC 768 permits checksum == 0 on IPv4
+    // when the sender enabled `SO_NO_CHECK`).
+    let (header, data) = match parse_udp_allow_zero_checksum(payload, ip_hdr.src, ip_hdr.dst) {
         Ok(result) => result,
         Err(e) => {
             match e {
@@ -10825,10 +10827,14 @@ where
                     && seg_frame.len()
                         >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN
                 {
+                    let ihl = usize::from(seg_frame[ETH_HEADER_SIZE] & 0x0f) * 4;
+                    let udp_off = ETH_HEADER_SIZE + ihl;
+                    let has_csum = ihl >= IPV4_HEADER_MIN_LEN
+                        && seg_frame.len() >= udp_off + crate::udp::UDP_HEADER_LEN
+                        && !(seg_frame[udp_off + 6] == 0 && seg_frame[udp_off + 7] == 0);
                     let mut patched = [0u8; DEFAULT_MTU + ETH_HEADER_SIZE + 64];
-                    if seg_frame.len() <= patched.len() {
+                    if has_csum && seg_frame.len() <= patched.len() {
                         patched[..seg_frame.len()].copy_from_slice(seg_frame);
-                        let udp_off = ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN;
                         let src_ip = Ipv4Addr([
                             patched[ETH_HEADER_SIZE + 12],
                             patched[ETH_HEADER_SIZE + 13],
@@ -11084,7 +11090,6 @@ fn apply_post_nat_tx_csum_offload(caps: crate::DeviceCaps, buf: &mut NetBuf, pro
     ]);
     let l4_len = (data.len() - l4_off) as u16;
     let partial = compute_ipv4_partial_pseudo_csum(src_ip, dst_ip, l4_proto, l4_len);
-    let csum_pos = l4_off + usize::from(csum_offset);
     data[csum_pos..csum_pos + 2].copy_from_slice(&partial.to_be_bytes());
     buf.set_tx_offload(crate::TxOffload::Csum {
         csum_start: l4_off as u16,
@@ -15084,9 +15089,11 @@ pub fn transmit_udp_multicast_tos_opts_if(
                 let verdict = fw_table.evaluate(&wire_fw_pkt);
                 crate::firewall::log_match(&verdict, &wire_fw_pkt, now_ms);
                 if matches!(verdict.action, FirewallAction::Accept) {
-                    // Recompute UDP checksum if wire_src differs from resolved_src.
+                    // Recompute UDP checksum if wire_src differs from resolved_src
+                    // (preserve zero checksum when SO_NO_CHECK omitted it).
                     let rebuilt_udp;
-                    let wire_dgram: &[u8] = if wire_src != resolved_src {
+                    let preserve_no_check = datagram.len() >= 8 && datagram[6] == 0 && datagram[7] == 0;
+                    let wire_dgram: &[u8] = if wire_src != resolved_src && !preserve_no_check {
                         match crate::udp::build_udp_datagram(
                             wire_src,
                             dst_ip,
