@@ -99,6 +99,18 @@ pub trait LsmPolicy: Send + Sync {
         true
     }
 
+    /// Whether this policy overrides `file_lookup` or inspects path-component
+    /// hashes (`FileCtx::path_hash` / `file_create` `name_hash`).
+    ///
+    /// Defaults to `false` (matching the default no-op implementations of
+    /// `file_lookup`, `file_open`, and `file_create`) so policies such as
+    /// `SecureBaselinePolicy` do not pay a SHA-256 per path component whose
+    /// result is discarded. Any policy that overrides `file_lookup` or reads
+    /// `FileCtx::path_hash` / `file_create` `name_hash` MUST return `true`.
+    fn has_path_hash_hooks(&self) -> bool {
+        false
+    }
+
     // ========================================================================
     // Syscall Hooks
     // ========================================================================
@@ -609,6 +621,10 @@ impl LsmPolicy for DenyAllPolicy {
 
     fn priority(&self) -> u32 {
         0 // Highest priority
+    }
+
+    fn has_path_hash_hooks(&self) -> bool {
+        true
     }
 
     // Syscall hooks

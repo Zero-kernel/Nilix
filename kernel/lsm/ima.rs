@@ -150,6 +150,17 @@ impl LsmPolicy for StackedLsmPolicy {
         false
     }
 
+    fn has_path_hash_hooks(&self) -> bool {
+        for i in 0..self.count {
+            if let Some(p) = self.policies[i] {
+                if p.has_path_hash_hooks() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn syscall_enter(&self, ctx: &SyscallCtx) -> LsmResult {
         self.eval_all(|p| p.syscall_enter(ctx))
     }

@@ -241,6 +241,67 @@ pub mod syscall_test {
             }
             assert_eq!(policy.priority(), PermissivePolicy.priority());
         }
+
+        #[test]
+        fn path_hash_hooks_flag_and_lazy_mediation_skip_hashing_for_baseline_policy() {
+            use crate::ima::StackedLsmPolicy;
+            use crate::policy::{DENY_ALL_POLICY, PERMISSIVE_POLICY, SECURE_BASELINE_POLICY};
+            use core::sync::atomic::{AtomicUsize, Ordering};
+
+            assert!(!PERMISSIVE_POLICY.has_path_hash_hooks());
+            assert!(!SECURE_BASELINE_POLICY.has_path_hash_hooks());
+            assert!(DENY_ALL_POLICY.has_path_hash_hooks());
+
+            let stacked_no_hash =
+                StackedLsmPolicy::new(&[&PERMISSIVE_POLICY, &SECURE_BASELINE_POLICY]);
+            assert!(!stacked_no_hash.has_path_hash_hooks());
+            let stacked_with_hash =
+                StackedLsmPolicy::new(&[&SECURE_BASELINE_POLICY, &DENY_ALL_POLICY]);
+            assert!(stacked_with_hash.has_path_hash_hooks());
+
+            struct RestorePermissive;
+            impl Drop for RestorePermissive {
+                fn drop(&mut self) {
+                    let _ = crate::set_policy(&PERMISSIVE_POLICY);
+                }
+            }
+            let _marks = MARKS.lock();
+            let _restore = RestorePermissive;
+
+            let _ = crate::set_policy(&SECURE_BASELINE_POLICY);
+            assert!(!crate::has_path_hash_hooks());
+            let subject = ProcessCtx::new(99, 99, 1000, 1000, 0, 0);
+            let hash_calls = AtomicUsize::new(0);
+            assert!(crate::mediate_file_open_lazy_hash(&subject, 42, 0, 0, || {
+                hash_calls.fetch_add(1, Ordering::Relaxed);
+                0xdead_beef
+            })
+            .is_ok());
+            assert!(
+                crate::mediate_file_create_lazy_hash(&subject, 42, 0o644, || {
+                    hash_calls.fetch_add(1, Ordering::Relaxed);
+                    0xdead_beef
+                })
+                .is_ok()
+            );
+            assert_eq!(
+                hash_calls.load(Ordering::Relaxed),
+                0,
+                "SecureBaselinePolicy must not eagerly invoke path hashing on allow"
+            );
+
+            let _ = crate::set_policy(&DENY_ALL_POLICY);
+            assert!(crate::has_path_hash_hooks());
+            assert!(crate::mediate_file_open_lazy_hash(&subject, 42, 0, 0, || {
+                hash_calls.fetch_add(1, Ordering::Relaxed);
+                0x1234_5678
+            })
+            .is_err());
+            assert!(
+                hash_calls.load(Ordering::Relaxed) >= 1,
+                "policy with has_path_hash_hooks() == true must compute path hash"
+            );
+        }
     }
 }
 
@@ -1100,6 +1161,16 @@ static ACTIVE_POLICY_SLOT: AtomicPtr<PolicySlot> = AtomicPtr::new(core::ptr::nul
 static ACTIVE_HAS_SYSCALL_HOOKS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
+/// Fast-path flag indicating whether the active policy overrides `file_lookup`
+/// or inspects path-component hashes (`FileCtx::path_hash` / `file_create`).
+///
+/// Transitions to `true` publish this flag *before* updating `ACTIVE_POLICY_SLOT`;
+/// transitions to `false` publish `ACTIVE_POLICY_SLOT` *before* clearing this
+/// flag (both `SeqCst`). Readers check with `Acquire`.
+#[cfg(feature = "lsm")]
+static ACTIVE_HAS_PATH_HASH_HOOKS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Fail-closed fast-path flag indicating whether the active policy is the
 /// built-in `PermissivePolicy` (where every hook is an unconditional `Ok(())`
 /// no-op). Transitions away from `PERMISSIVE` clear this flag BEFORE updating
@@ -1111,21 +1182,47 @@ static ACTIVE_IS_PERMISSIVE: core::sync::atomic::AtomicBool =
 
 #[cfg(feature = "lsm")]
 #[inline]
-fn publish_policy_slot(slot_ptr: *mut PolicySlot, has_syscall_hooks: bool, is_permissive: bool) {
+fn publish_policy_slot(
+    slot_ptr: *mut PolicySlot,
+    has_syscall_hooks: bool,
+    has_path_hash_hooks: bool,
+    is_permissive: bool,
+) {
     if !is_permissive {
         ACTIVE_IS_PERMISSIVE.store(false, Ordering::SeqCst);
         cpu_local::set_syscall_fast_blocker(cpu_local::SYSCALL_BLOCKER_LSM_NON_PERMISSIVE);
     }
     if has_syscall_hooks {
         ACTIVE_HAS_SYSCALL_HOOKS.store(true, Ordering::SeqCst);
-        ACTIVE_POLICY_SLOT.store(slot_ptr, Ordering::SeqCst);
-    } else {
-        ACTIVE_POLICY_SLOT.store(slot_ptr, Ordering::SeqCst);
+    }
+    if has_path_hash_hooks {
+        ACTIVE_HAS_PATH_HASH_HOOKS.store(true, Ordering::SeqCst);
+    }
+    ACTIVE_POLICY_SLOT.store(slot_ptr, Ordering::SeqCst);
+    if !has_syscall_hooks {
         ACTIVE_HAS_SYSCALL_HOOKS.store(false, Ordering::SeqCst);
+    }
+    if !has_path_hash_hooks {
+        ACTIVE_HAS_PATH_HASH_HOOKS.store(false, Ordering::SeqCst);
     }
     if is_permissive {
         ACTIVE_IS_PERMISSIVE.store(true, Ordering::SeqCst);
         cpu_local::clear_syscall_fast_blocker(cpu_local::SYSCALL_BLOCKER_LSM_NON_PERMISSIVE);
+    }
+}
+
+/// Returns `true` iff the active LSM policy overrides `file_lookup` or inspects
+/// `FileCtx::path_hash` / `file_create` `name_hash` (and the `lsm` feature is
+/// enabled). Returns `false` under `PermissivePolicy` and `SECURE_BASELINE`.
+#[inline]
+pub fn has_path_hash_hooks() -> bool {
+    #[cfg(feature = "lsm")]
+    {
+        ACTIVE_HAS_PATH_HASH_HOOKS.load(Ordering::Acquire)
+    }
+    #[cfg(not(feature = "lsm"))]
+    {
+        false
     }
 }
 
@@ -1242,6 +1339,7 @@ pub fn set_policy(policy: &'static dyn LsmPolicy) {
         alloc::boxed::Box::leak(alloc::boxed::Box::new(PolicySlot { policy }));
     let slot_ptr = slot as *const PolicySlot as *mut PolicySlot;
     let has_syscall_hooks = policy.has_syscall_hooks();
+    let has_path_hash_hooks = policy.has_path_hash_hooks();
 
     // Store reference for bookkeeping (previous slot is intentionally leaked)
     with_policy_irqs_disabled(|| {
@@ -1250,7 +1348,7 @@ pub fn set_policy(policy: &'static dyn LsmPolicy) {
             return;
         }
         *guard = Some(slot);
-        publish_policy_slot(slot_ptr, has_syscall_hooks, false);
+        publish_policy_slot(slot_ptr, has_syscall_hooks, has_path_hash_hooks, false);
     });
 }
 
@@ -1622,6 +1720,70 @@ pub fn hook_file_open(task: &ProcessCtx, inode: u64, flags: OpenFlags, ctx: &Fil
     #[cfg(not(feature = "lsm"))]
     {
         let _ = (task, inode, flags, ctx);
+        Ok(())
+    }
+}
+
+/// Mediates `file_open` for policies with `has_path_hash_hooks() == false`,
+/// computing the path hash lazily only if the policy actually denies the open
+/// and needs a denial audit record.
+#[inline]
+pub fn mediate_file_open_lazy_hash(
+    task: &ProcessCtx,
+    inode: u64,
+    flags: OpenFlags,
+    mode: u32,
+    compute_hash: impl FnOnce() -> u64,
+) -> LsmResult {
+    #[cfg(feature = "lsm")]
+    {
+        let ctx = FileCtx::new(inode, mode, 0);
+        let res = policy().file_open(task, inode, flags, &ctx);
+        if let Err(ref err) = res {
+            let subject = audit_subject_from_process_ctx(task);
+            let object = AuditObject::Path {
+                inode: ctx.inode,
+                mode: ctx.mode,
+                path_hash: compute_hash(),
+            };
+            emit_denial_audit(subject, object, "file_open", err);
+        }
+        res
+    }
+    #[cfg(not(feature = "lsm"))]
+    {
+        let _ = (task, inode, flags, mode, compute_hash);
+        Ok(())
+    }
+}
+
+/// Mediates `file_create` for policies with `has_path_hash_hooks() == false`,
+/// computing the name hash lazily only if the policy actually denies the
+/// creation and needs a denial audit record.
+#[inline]
+pub fn mediate_file_create_lazy_hash(
+    task: &ProcessCtx,
+    parent_inode: u64,
+    mode: u32,
+    compute_hash: impl FnOnce() -> u64,
+) -> LsmResult {
+    #[cfg(feature = "lsm")]
+    {
+        let res = policy().file_create(task, parent_inode, 0, mode);
+        if let Err(ref err) = res {
+            let subject = audit_subject_from_process_ctx(task);
+            let object = AuditObject::Path {
+                inode: parent_inode,
+                mode,
+                path_hash: compute_hash(),
+            };
+            emit_denial_audit(subject, object, "file_create", err);
+        }
+        res
+    }
+    #[cfg(not(feature = "lsm"))]
+    {
+        let _ = (task, parent_inode, mode, compute_hash);
         Ok(())
     }
 }
@@ -2681,7 +2843,12 @@ pub fn init() {
             if POLICY_SEALED.load(Ordering::Acquire) {
                 return;
             }
-            publish_policy_slot(slot_ptr, PERMISSIVE.has_syscall_hooks(), true);
+            publish_policy_slot(
+                slot_ptr,
+                PERMISSIVE.has_syscall_hooks(),
+                PERMISSIVE.has_path_hash_hooks(),
+                true,
+            );
         });
     }
     #[cfg(not(feature = "lsm"))]

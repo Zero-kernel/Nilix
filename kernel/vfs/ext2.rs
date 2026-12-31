@@ -19785,6 +19785,10 @@ impl Ext2Fs {
 }
 
 impl FileSystem for Ext2Fs {
+    fn is_disk_backed_fs(&self) -> bool {
+        true
+    }
+
     fn supports_idmap(&self) -> bool {
         true
     }

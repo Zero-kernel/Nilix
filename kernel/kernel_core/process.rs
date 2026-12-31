@@ -23948,6 +23948,30 @@ pub unsafe fn try_xattr_fd_target_from_files_ptr(
     })
 }
 
+/// Look up leaf-safe xattr target metadata AND clone the `FileDescriptor` pin
+/// from a cached `FilesTable` pointer so the target inode stays alive across
+/// subsequent xattr store operations (preventing concurrent unlink + last-drop
+/// purge races from leaking orphaned xattr entries).
+///
+/// # Safety
+/// `files_ptr` must be a valid pointer obtained from a seqlock-verified `FastLeafSlot`
+/// for the currently running task on this CPU.
+#[inline]
+#[allow(clippy::type_complexity)]
+pub unsafe fn try_xattr_fd_target_pinned_from_files_ptr(
+    files_ptr: usize,
+    fd: i32,
+) -> Option<Result<(FileDescriptor, (u64, u64, u32, u32, u32, bool, bool)), SyscallError>> {
+    with_files_ptr_locked(files_ptr, |files| {
+        let Some(desc) = files.get_fd_direct(fd) else {
+            return Some(Err(SyscallError::EBADF));
+        };
+        let meta = desc.try_xattr_target_fast()?;
+        let pinned = desc.try_clone().ok()?;
+        Some(Ok((pinned, meta)))
+    })
+}
+
 /// Look up leaf-safe `cachestat(2)` target metadata directly from a cached `FilesTable` pointer.
 ///
 /// # Safety

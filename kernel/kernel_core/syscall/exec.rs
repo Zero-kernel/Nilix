@@ -1453,6 +1453,8 @@ pub(super) fn exec_from_bytes(
             _ => SyscallError::ENOEXEC,
         }
     })?;
+    let exec_non_readable = elf_data.setid().non_readable
+        || interp_data.as_ref().is_some_and(|i| i.setid().non_readable);
     // load_elf has consumed every byte it needs. Release the image
     // allocations before building argv/envp/auxv staging so the admitted peak is
     // a conservative bound rather than an unnecessarily simultaneous footprint.
@@ -1654,14 +1656,16 @@ pub(super) fn exec_from_bytes(
 
     // N4: Pre-populate the detached private `MmState` before publishing it under
     // `PROCESS_TABLE.lock()` so the table-locked swap is allocation-free and leaf-pure.
-    // Apply BOTH `dumpable` (`!stack_creds.at_secure`) and `user_ns` here so a
-    // secure vfork exec gets its own nondumpable state while preserving the parent's.
+    // Apply BOTH `dumpable` (`!exec_nondumpable`) and `user_ns` here so a
+    // secure or unreadable (`0711`) exec gets its own nondumpable state while
+    // preserving a vfork parent's state.
+    let exec_nondumpable = stack_creds.at_secure || exec_non_readable;
     let detached_mm_to_publish = if let Some((new_mm, new_mm_res)) = prepared_detached_mm {
         let exec_user_ns = Arc::clone(&process.lock().user_ns);
         {
             let mut mm = new_mm.lock();
             mm.pt_ledger_authoritative = true;
-            mm.apply_exec_access(stack_creds.at_secure, &exec_user_ns);
+            mm.apply_exec_access(exec_nondumpable, &exec_user_ns);
             mm.elf_charged_bytes = load_result.charged_bytes;
             mm.elf_unfaulted_pages = new_elf_unfaulted_pages;
             let _ = mm.sample_hiwater_rss();
@@ -1715,7 +1719,7 @@ pub(super) fn exec_from_bytes(
         &process,
         new_memory_space,
         new_user_memory_space,
-        stack_creds.at_secure,
+        exec_nondumpable,
         detached_mm_to_publish,
     );
 
@@ -3063,7 +3067,8 @@ pub(super) fn sys_execveat(
         canonical_path: first_canonical,
         file_handle: first_file_handle,
     } = exec_read_file_at(dirfd, &orig_path, follow, empty_path)?;
-    let (elf_bytes, cur_argv, leaf_canonical_path, leaf_file_handle) = {
+    let first_non_readable = first_image.setid().non_readable;
+    let (mut elf_bytes, cur_argv, leaf_canonical_path, leaf_file_handle) = {
         let binfmt_path = if orig_path.is_empty() {
             first_canonical.as_deref().unwrap_or("")
         } else {
@@ -3209,6 +3214,11 @@ pub(super) fn sys_execveat(
             )?
         }
     };
+    if first_non_readable && !elf_bytes.setid().non_readable {
+        let mut s = elf_bytes.setid();
+        s.non_readable = true;
+        elf_bytes.set_setid(s);
+    }
 
     let total_after_shebang = check_combined_arg_env_budget(&cur_argv, &envp_vec)?;
     let post_shebang_peak =
@@ -3279,12 +3289,14 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
     let mut cur_path = orig_path;
     let mut cur_argv = orig_argv;
     let mut depth: usize = initial_depth;
-    let (elf_bytes, leaf_canonical_path, leaf_file_handle) = loop {
+    let mut any_non_readable = false;
+    let (mut elf_bytes, leaf_canonical_path, leaf_file_handle) = loop {
         let ExecReadResult {
             image: bytes,
             canonical_path,
             file_handle,
         } = read(&cur_path)?;
+        any_non_readable |= bytes.setid().non_readable;
         if crate::binfmt_misc::has_active_entries() {
             let match_path = canonical_path.as_deref().unwrap_or(cur_path.as_str());
             if let Some(matched) = crate::binfmt_misc::match_binary(
@@ -3371,6 +3383,11 @@ fn resolve_exec_chain_at_depth<F: FnMut(&str) -> Result<ExecReadResult, SyscallE
         cur_path = interp_path; // next hop reads the interpreter file
                                 // `bytes` drops here => at most one MAX_EXEC_IMAGE_SIZE buffer is live.
     };
+    if any_non_readable && !elf_bytes.setid().non_readable {
+        let mut s = elf_bytes.setid();
+        s.non_readable = true;
+        elf_bytes.set_setid(s);
+    }
     Ok((elf_bytes, cur_argv, leaf_canonical_path, leaf_file_handle))
 }
 

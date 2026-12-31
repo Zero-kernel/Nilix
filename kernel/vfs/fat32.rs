@@ -4521,6 +4521,10 @@ impl Fat32Fs {
 }
 
 impl FileSystem for Fat32Fs {
+    fn is_disk_backed_fs(&self) -> bool {
+        true
+    }
+
     fn fs_id(&self) -> u64 {
         self.fs_id
     }
