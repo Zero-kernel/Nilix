@@ -25503,13 +25503,54 @@ const fn stop_barrier_step(
 /// termination instead of halting directly so callers can unwind and release
 /// any transient `Arc<Process>` references before calling `terminate_self_and_halt`.
 pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<i32> {
-    use x86_64::instructions::interrupts;
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_are_enabled() -> bool {
+        x86_64::instructions::interrupts::are_enabled()
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    #[inline(always)]
+    fn irq_are_enabled() -> bool {
+        true
+    }
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_disable() {
+        x86_64::instructions::interrupts::disable();
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    #[inline(always)]
+    fn irq_disable() {}
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_enable() {
+        x86_64::instructions::interrupts::enable();
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    #[inline(always)]
+    fn irq_enable() {}
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_enable_and_hlt() {
+        x86_64::instructions::interrupts::enable_and_hlt();
+    }
+    #[cfg(test)]
+    #[inline(always)]
+    fn irq_enable_and_hlt() {
+        extern crate std;
+        std::thread::yield_now();
+    }
+    #[cfg(all(feature = "host_harness", not(test)))]
+    #[inline(always)]
+    fn irq_enable_and_hlt() {
+        core::hint::spin_loop();
+    }
 
     notify_job_stopped(pid);
-    let entered_with_interrupts = interrupts::are_enabled();
+    let entered_with_interrupts = irq_are_enabled();
     let mut attempted_schedule = false;
     loop {
-        interrupts::disable();
+        irq_disable();
         assert_eq!(current_pid(), Some(pid));
         let mut notify_tracer: Option<(ProcessId, u8, u8)> = None;
         let mut refresh_uid_creds: Option<Arc<SharedCredentials>> = None;
@@ -25593,7 +25634,7 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
             },
         };
         if let Some(creds_arc) = refresh_uid_creds {
-            interrupts::enable();
+            irq_enable();
             let ruid = creds_arc.begin_authorization().read().uid;
             if let Some(arc) = get_process(pid) {
                 let mut proc = arc.lock();
@@ -25605,27 +25646,27 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
             continue;
         }
         if let Some((tpid, stop_sig, stop_ev)) = notify_tracer {
-            interrupts::enable();
+            irq_enable();
             notify_tracer_of_ptrace_event(tpid, pid, stop_sig, stop_ev);
-            interrupts::disable();
+            irq_disable();
         }
         match stop_barrier_step(obs, attempted_schedule) {
             StopBarrierStep::ReturnResumed => {
                 if entered_with_interrupts {
-                    interrupts::enable();
+                    irq_enable();
                 }
                 return None;
             }
             StopBarrierStep::ReturnFatal(code) => {
                 if entered_with_interrupts {
-                    interrupts::enable();
+                    irq_enable();
                 }
                 return Some(code);
             }
             StopBarrierStep::HaltParked => {
                 let cpu_id = cpu_local::current_cpu_id();
                 trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
-                interrupts::enable_and_hlt();
+                irq_enable_and_hlt();
                 trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
                 // Immediately restore Active clock after physical wake so
                 // subsequent observation, tracer notify, or scheduling runs
@@ -25634,7 +25675,7 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                 attempted_schedule = false;
             }
             StopBarrierStep::ScheduleOrRetry => {
-                interrupts::enable();
+                irq_enable();
                 if crate::scheduler_hook::process_deferred_work_ready()
                     && !cpu_local::current_cpu().in_irq()
                 {

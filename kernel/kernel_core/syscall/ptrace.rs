@@ -8186,6 +8186,7 @@ pub fn proc_mem_write(
 #[cfg(test)]
 mod ptrace_tests {
     use super::*;
+    use crate::process::set_current_pid;
     use alloc::string::String;
 
     fn remote_vm_task(pid: ProcessId) -> ProcessArc {
@@ -9743,5 +9744,366 @@ mod ptrace_tests {
         let act = maybe_handle_ptrace_stop_in_wait(pid);
         assert!(matches!(act, WaitPtraceAction::AbortToSyscallExit));
         assert!(task.lock().ptrace_interrupt_restart);
+    }
+
+    #[test]
+    fn ptrace_get_syscall_info_syscall_dispatch_errors_and_signal_stop_none() {
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct Cleanup {
+            saved_pid: Option<ProcessId>,
+            pids: [(ProcessId, ProcessArc); 3],
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_current_pid(self.saved_pid);
+                for (pid, arc) in &self.pids {
+                    let chain = core::mem::replace(
+                        &mut arc.lock().pid_ns_chain,
+                        mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    );
+                    crate::pid_namespace::detach_pid_chain(chain.as_slice(), *pid);
+                    crate::process::remove_process_for_test(*pid, arc);
+                }
+            }
+        }
+
+        let [tracer_pid, other_tracer_pid, tracee_pid] = crate::process::reserve_test_pids::<3>();
+        let tracer = remote_vm_task(tracer_pid);
+        let other_tracer = remote_vm_task(other_tracer_pid);
+        let tracee = remote_vm_task(tracee_pid);
+        crate::process::insert_process_for_test(tracer_pid, Arc::clone(&tracer));
+        crate::process::insert_process_for_test(other_tracer_pid, Arc::clone(&other_tracer));
+        crate::process::insert_process_for_test(tracee_pid, Arc::clone(&tracee));
+        let _cleanup = Cleanup {
+            saved_pid: current_pid(),
+            pids: [
+                (tracer_pid, Arc::clone(&tracer)),
+                (other_tracer_pid, Arc::clone(&other_tracer)),
+                (tracee_pid, Arc::clone(&tracee)),
+            ],
+        };
+        tracee.lock().pid_ns_chain = crate::pid_namespace::assign_pid_chain(
+            crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+            tracee_pid,
+        )
+        .expect("assign tracee root pid chain");
+
+        let mut fake_stack = alloc::vec![0u8; 4096];
+        let stack_lo = fake_stack.as_mut_ptr() as usize;
+        let frame_ptr = (stack_lo + 1024) as *mut crate::SyscallFrame;
+        unsafe {
+            core::ptr::write(
+                frame_ptr,
+                crate::SyscallFrame {
+                    r15: 0,
+                    r14: 0,
+                    r13: 0,
+                    r12: 0,
+                    rbp: 0,
+                    rbx: 0,
+                    r11: 0x202,
+                    r10: 0x44,
+                    r9: 0x66,
+                    r8: 0x55,
+                    rax: (-38i64) as u64,
+                    rcx: 0x0000_0040_2000,
+                    rdx: 0x33,
+                    rsi: 0x22,
+                    rdi: 0x11,
+                    rsp: 0x0000_7fff_e000,
+                },
+            );
+        }
+
+        let tracer_gen = tracer.lock().generation;
+        {
+            let mut t = tracee.lock();
+            t.kernel_stack = x86_64::VirtAddr::new(stack_lo as u64);
+            t.kernel_stack_top = x86_64::VirtAddr::new((stack_lo + 4096) as u64);
+            t.saved_frame_ptr = frame_ptr as u64;
+            t.saved_frame_owner = t.pid as u64;
+            t.tracer_pid = Some(tracer_pid);
+            t.tracer_generation = tracer_gen;
+            t.ptrace_orig_rax = 39; // SYS_getpid
+            t.ptrace_stopped = true;
+            t.ptrace_in_signal_stop = false;
+            t.ptrace_stop_event_code = 0;
+            t.ptrace_stop_sig = Signal::SIGTRAP.as_u8() | 0x80;
+            t.ptrace_eventmsg = PTRACE_EVENTMSG_SYSCALL_ENTRY;
+        }
+
+        // 1. Stopped at syscall-entry with user_size=0 returns Ok(80).
+        set_current_pid(Some(tracer_pid));
+        assert_eq!(
+            sys_ptrace(PTRACE_GET_SYSCALL_INFO, tracee_pid as i32, 0, 0),
+            Ok(PTRACE_SYSCALL_INFO_ENTRY_BYTES)
+        );
+
+        // 2. Not ptrace_stopped -> ESRCH.
+        tracee.lock().ptrace_stopped = false;
+        assert_eq!(
+            sys_ptrace(PTRACE_GET_SYSCALL_INFO, tracee_pid as i32, 0, 0),
+            Err(SyscallError::ESRCH)
+        );
+        tracee.lock().ptrace_stopped = true;
+
+        // 3. Wrong tracer -> ESRCH.
+        set_current_pid(Some(other_tracer_pid));
+        assert_eq!(
+            sys_ptrace(PTRACE_GET_SYSCALL_INFO, tracee_pid as i32, 0, 0),
+            Err(SyscallError::ESRCH)
+        );
+
+        // 4. ptrace_in_signal_stop == true must return PTRACE_SYSCALL_INFO_NONE (24B)
+        //    even when stop_sig is SIGTRAP and eventmsg is PTRACE_EVENTMSG_SYSCALL_ENTRY.
+        set_current_pid(Some(tracer_pid));
+        {
+            let mut t = tracee.lock();
+            t.ptrace_in_signal_stop = true;
+            t.ptrace_stop_event_code = 0;
+            t.ptrace_stop_sig = Signal::SIGTRAP.as_u8();
+            t.ptrace_eventmsg = PTRACE_EVENTMSG_SYSCALL_ENTRY;
+            let (buf, sz) = build_ptrace_syscall_info(&t).expect("signal-stop info");
+            assert_eq!(sz, PTRACE_SYSCALL_INFO_NONE_BYTES);
+            assert_eq!(buf[0], PTRACE_SYSCALL_INFO_NONE);
+        }
+        assert_eq!(
+            sys_ptrace(PTRACE_GET_SYSCALL_INFO, tracee_pid as i32, 0, 0),
+            Ok(PTRACE_SYSCALL_INFO_NONE_BYTES)
+        );
+    }
+
+    #[test]
+    fn ptrace_seize_on_job_control_stopped_tracee_queues_event_stop() {
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        lsm::init();
+        lsm::register_context_provider(
+            crate::lsm_get_pid,
+            crate::lsm_get_credentials,
+            crate::lsm_get_ticks,
+        );
+        lsm::register_tgid_provider(crate::lsm_get_tgid);
+        lsm::register_subject_provider(crate::lsm_get_subject);
+
+        struct Cleanup {
+            saved_pid: Option<ProcessId>,
+            tracer: (ProcessId, ProcessArc),
+            tracee: (ProcessId, ProcessArc),
+            attached: bool,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_current_pid(self.saved_pid);
+                if self.attached {
+                    dec_active_ptrace_count();
+                }
+                for (pid, arc) in [&self.tracee, &self.tracer] {
+                    let chain = core::mem::replace(
+                        &mut arc.lock().pid_ns_chain,
+                        mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    );
+                    crate::pid_namespace::detach_pid_chain(chain.as_slice(), *pid);
+                }
+                crate::process::remove_process_for_test(self.tracee.0, &self.tracee.1);
+                crate::process::remove_process_for_test(self.tracer.0, &self.tracer.1);
+            }
+        }
+
+        let [tracer_pid, tracee_pid] = crate::process::reserve_test_pids::<2>();
+        let tracer = remote_vm_task(tracer_pid);
+        let tracee = remote_vm_task(tracee_pid);
+        crate::process::insert_process_for_test(tracer_pid, Arc::clone(&tracer));
+        crate::process::insert_process_for_test(tracee_pid, Arc::clone(&tracee));
+        let mut cleanup = Cleanup {
+            saved_pid: current_pid(),
+            tracer: (tracer_pid, Arc::clone(&tracer)),
+            tracee: (tracee_pid, Arc::clone(&tracee)),
+            attached: false,
+        };
+        tracee.lock().pid_ns_chain = crate::pid_namespace::assign_pid_chain(
+            crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+            tracee_pid,
+        )
+        .expect("assign tracee root pid chain");
+
+        {
+            let mut t = tracee.lock();
+            t.stopped = true;
+            t.state = ProcessState::Stopped;
+            t.ptrace_group_stop_sig = Signal::SIGSTOP.as_u8();
+        }
+
+        set_current_pid(Some(tracer_pid));
+        assert_eq!(sys_ptrace(PTRACE_SEIZE, tracee_pid as i32, 0, 0), Ok(0));
+        cleanup.attached = true;
+
+        let t = tracee.lock();
+        assert_eq!(t.tracer_pid, Some(tracer_pid));
+        assert!(t.ptrace_seized);
+        assert!(t.ptrace_in_group_stop);
+        assert_eq!(t.ptrace_stop_event_code, PTRACE_EVENT_STOP);
+        assert_eq!(t.ptrace_request_stop_sig, Signal::SIGSTOP.as_u8());
+        let expected_si_code = ((PTRACE_EVENT_STOP as i32) << 8) | (Signal::SIGSTOP.as_u8() as i32);
+        assert_eq!(
+            i32::from_le_bytes(t.ptrace_siginfo[8..12].try_into().unwrap()),
+            expected_si_code
+        );
+        assert!(t.ptrace_siginfo_valid);
+        assert!(t.ptrace_siginfo_uid_pending);
+        assert_eq!(t.state, ProcessState::Ready);
+    }
+
+    #[test]
+    fn maybe_ptrace_syscall_exit_stop_suppresses_spurious_exit_after_request_stop() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct Cleanup {
+            saved_pid: Option<ProcessId>,
+            prev_hook: usize,
+            tracer: (ProcessId, ProcessArc),
+            tracee: (ProcessId, ProcessArc),
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = crate::process::swap_job_stop_hook_for_test(self.prev_hook);
+                set_current_pid(self.saved_pid);
+                dec_active_ptrace_count();
+                crate::process::remove_process_for_test(self.tracee.0, &self.tracee.1);
+                crate::process::remove_process_for_test(self.tracer.0, &self.tracer.1);
+            }
+        }
+
+        let [tracer_pid, tracee_pid] = crate::process::reserve_test_pids::<2>();
+        let tracer = remote_vm_task(tracer_pid);
+        let tracee = remote_vm_task(tracee_pid);
+        crate::process::insert_process_for_test(tracer_pid, Arc::clone(&tracer));
+        crate::process::insert_process_for_test(tracee_pid, Arc::clone(&tracee));
+        inc_active_ptrace_count();
+
+        static HOOK_TARGET_PID: AtomicUsize = AtomicUsize::new(0);
+        static STOP_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static SECOND_STOP_EVENTMSG: AtomicUsize = AtomicUsize::new(0);
+
+        fn resume_with_ptrace_syscall(stopped_pid: ProcessId) {
+            if stopped_pid != HOOK_TARGET_PID.load(Ordering::Acquire) {
+                return;
+            }
+            let prev = STOP_COUNT.load(Ordering::Acquire);
+            STOP_COUNT.store(prev + 1, Ordering::Release);
+            if let Some(arc) = get_process(stopped_pid) {
+                let mut p = arc.lock();
+                if prev == 1 {
+                    SECOND_STOP_EVENTMSG.store(p.ptrace_eventmsg as usize, Ordering::Release);
+                }
+                // Simulate tracer resuming from stop via PTRACE_SYSCALL.
+                p.ptrace_syscall_stop = true;
+                p.ptrace_stopped = false;
+                p.ptrace_listening = false;
+                p.state = ProcessState::Running;
+            }
+        }
+
+        HOOK_TARGET_PID.store(tracee_pid, Ordering::Release);
+        STOP_COUNT.store(0, Ordering::Release);
+        SECOND_STOP_EVENTMSG.store(0, Ordering::Release);
+        let prev_hook = crate::process::swap_job_stop_hook_for_test(
+            resume_with_ptrace_syscall as *const () as usize,
+        );
+        let _cleanup = Cleanup {
+            saved_pid: current_pid(),
+            prev_hook,
+            tracer: (tracer_pid, Arc::clone(&tracer)),
+            tracee: (tracee_pid, Arc::clone(&tracee)),
+        };
+
+        let mut fake_stack = alloc::vec![0u8; 4096];
+        let stack_lo = fake_stack.as_mut_ptr() as usize;
+        let frame_ptr = (stack_lo + 1024) as *mut crate::SyscallFrame;
+        unsafe {
+            core::ptr::write(
+                frame_ptr,
+                crate::SyscallFrame {
+                    r15: 0,
+                    r14: 0,
+                    r13: 0,
+                    r12: 0,
+                    rbp: 0,
+                    rbx: 0,
+                    r11: 0x202,
+                    r10: 0,
+                    r9: 0,
+                    r8: 0,
+                    rax: 35, // SYS_nanosleep
+                    rcx: 0x0000_0040_3000,
+                    rdx: 0,
+                    rsi: 0,
+                    rdi: 0,
+                    rsp: 0x0000_7fff_d000,
+                },
+            );
+        }
+
+        let tracer_gen = tracer.lock().generation;
+        {
+            let mut t = tracee.lock();
+            t.kernel_stack = x86_64::VirtAddr::new(stack_lo as u64);
+            t.kernel_stack_top = x86_64::VirtAddr::new((stack_lo + 4096) as u64);
+            t.saved_frame_ptr = frame_ptr as u64;
+            t.saved_frame_owner = t.pid as u64;
+            t.tracer_pid = Some(tracer_pid);
+            t.tracer_generation = tracer_gen;
+            t.ptrace_seized = true;
+            t.ptrace_syscall_stop = false; // entered_with_syscall_stop == false
+            t.ptrace_interrupt_restart = true;
+            t.ptrace_request_stop_sig = Signal::SIGTRAP.as_u8();
+            t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
+        }
+        set_current_pid(Some(tracee_pid));
+
+        // 1. Entering exit without `ptrace_syscall_stop`: request stop runs and
+        //    resuming sets `ptrace_syscall_stop = true`, yet no spurious second
+        //    syscall-exit stop may occur for this syscall.
+        let mut ret_val = SyscallError::EINTR.as_i64();
+        let mut restart_nr = Some((35u64, false));
+        assert_eq!(
+            maybe_ptrace_syscall_exit_stop(tracee_pid, &mut ret_val, &mut restart_nr),
+            None
+        );
+        assert_eq!(
+            STOP_COUNT.load(Ordering::Acquire),
+            1,
+            "resuming request stop with PTRACE_SYSCALL must not trigger a spurious syscall-exit stop when entered_with_syscall_stop == false"
+        );
+        assert!(tracee.lock().ptrace_syscall_stop);
+
+        // 2. Positive control: when entered_with_syscall_stop == true (and not
+        //    interrupt_syscall_first), a request stop followed by PTRACE_SYSCALL
+        //    resume DOES still deliver the syscall-exit stop.
+        STOP_COUNT.store(0, Ordering::Release);
+        SECOND_STOP_EVENTMSG.store(0, Ordering::Release);
+        {
+            let mut t = tracee.lock();
+            t.ptrace_syscall_stop = true;
+            t.ptrace_interrupt_restart = false;
+            t.ptrace_request_stop_sig = Signal::SIGTRAP.as_u8();
+            t.ptrace_stop_event_code = PTRACE_EVENT_STOP;
+        }
+        let mut ret_val2 = 0i64;
+        let mut restart_nr2 = None;
+        assert_eq!(
+            maybe_ptrace_syscall_exit_stop(tracee_pid, &mut ret_val2, &mut restart_nr2),
+            None
+        );
+        assert_eq!(STOP_COUNT.load(Ordering::Acquire), 2);
+        assert_eq!(
+            SECOND_STOP_EVENTMSG.load(Ordering::Acquire),
+            PTRACE_EVENTMSG_SYSCALL_EXIT as usize
+        );
     }
 }
