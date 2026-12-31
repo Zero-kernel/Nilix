@@ -31,7 +31,7 @@ SECTIONS {
         *(.text .text.*)
         . = ALIGN(4096);  /* 页对齐 */
         PROVIDE(text_end = .);
-    }
+    } =0xCCCCCCCC
 
     /* Full KPTI entry-island code: syscall, IRETQ/user-entry, and IDT naked stubs.
      * Kept page-aligned and disjoint from `.text` so user PML4 maps ONLY these

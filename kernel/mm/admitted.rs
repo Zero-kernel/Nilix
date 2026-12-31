@@ -331,6 +331,14 @@ impl<T> AdmittedVec<T> {
         self.values.as_slice()
     }
 
+    /// Raw pointer to the backing buffer without materializing a `&[T]` slice
+    /// over the entire allocation (required for concurrent disjoint
+    /// `UnsafeCell` stripe borrows under Stacked Borrows).
+    #[inline]
+    pub fn as_ptr(&self) -> *const T {
+        self.values.as_ptr()
+    }
+
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         self.values.as_mut_slice()
@@ -634,6 +642,37 @@ impl AdmittedVec<u8> {
         let mut out = Self::new(class);
         out.try_reserve_exact_with_scope(len)?;
         out.values.resize(len, 0);
+        Ok(out)
+    }
+}
+
+/// 64-byte cache-line-aligned interior-mutable byte block for flat per-CPU
+/// storage buffers that require guaranteed hardware cache-line alignment and
+/// disjoint `UnsafeCell` stripe borrows without whole-buffer slice retags.
+#[repr(C, align(64))]
+pub struct Aligned64Cells(pub [core::cell::UnsafeCell<u8>; 64]);
+
+impl Aligned64Cells {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self([const { core::cell::UnsafeCell::new(0) }; 64])
+    }
+}
+
+impl AdmittedVec<Aligned64Cells> {
+    /// Allocate a 64-byte-aligned zero-initialized interior-mutable byte buffer
+    /// covering at least `byte_len` bytes whose whole-heap admission charge is
+    /// reserved BEFORE the allocator request.
+    pub fn try_zeroed_aligned64(
+        class: HeapClass,
+        byte_len: usize,
+    ) -> Result<Self, AdmittedAllocError> {
+        let blocks = byte_len.div_ceil(64);
+        let mut out = Self::new(class);
+        if let Some(prepared) = out.prepare_exact_capacity(blocks)? {
+            out.install_prepared(prepared)?;
+        }
+        out.values.resize_with(blocks, Aligned64Cells::zeroed);
         Ok(out)
     }
 }
