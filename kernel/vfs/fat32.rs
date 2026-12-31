@@ -5592,7 +5592,9 @@ impl Fat32Inode {
                             parent_cluster: meta.parent_cluster,
                             short_slot: meta.short_slot,
                         };
-                        if st.loc_to_ino.get(&loc).copied() == Some(self.ino) {
+                        if st.loc_to_ino.get(&loc).copied() == Some(self.ino)
+                            && self.ino == make_slot_ino(loc.parent_cluster, loc.short_slot)
+                        {
                             st.loc_to_ino.remove(&loc);
                         }
                         removed_meta = Some(meta);
@@ -8494,6 +8496,44 @@ pub(crate) mod tests {
                 assert_eq!(fs_e.shutdown_sync(), Err(FsError::Io));
             }
         }
+    }
+
+    #[test]
+    fn fat32_unlink_reused_slot_while_old_file_open() {
+        let img = format_fat32_buffer(2048, 2);
+        let dev = MemBlockDevice::test_new("fat32_reuse_slot", img);
+        let fs = Fat32Fs::mount(dev).expect("mount fat32");
+        let root = fs.root_inode();
+        let (guard, _) = test_mutation_ctx();
+        let ctx = guard.setup(0, 0);
+
+        // 1. Create and keep open `old.txt` (holds its slot-based `ino`).
+        let old_inode = fs
+            .create(&root, "old.txt", FileMode::regular(0o644), &ctx)
+            .expect("create old.txt");
+        let old_ino = old_inode.ino();
+        fs.unlink(&root, "old.txt", old_ino, Some(false), &ctx)
+            .expect("unlink old.txt while open");
+
+        // 2. Create `new.txt`, which reuses the freed directory slot of `old.txt`
+        //    and receives a dynamic `ino != old_ino` while `old_inode` stays live.
+        let new_inode = fs
+            .create(&root, "new.txt", FileMode::regular(0o644), &ctx)
+            .expect("create new.txt in reused slot");
+        let new_ino = new_inode.ino();
+        assert_ne!(
+            new_ino, old_ino,
+            "reused slot must get distinct dynamic ino"
+        );
+
+        // 3. Drop the last strong reference to `new_inode` (matching VFS unlink
+        //    behavior) while `old_inode` is still open, then unlink `new.txt`.
+        drop(new_inode);
+        fs.unlink(&root, "new.txt", new_ino, Some(false), &ctx)
+            .expect("unlink of reused-slot file must succeed while old file stays open");
+        assert_eq!(fs.lookup(&root, "new.txt").err(), Some(FsError::NotFound));
+
+        drop(old_inode);
     }
 }
 
