@@ -621,23 +621,84 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
 
         let mut segments = AdmittedVec::new(HeapClass::CoreProcess);
 
+        let push_excluding_dontdump = |segments: &mut AdmittedVec<CoreSegment>,
+                                       start: u64,
+                                       end: u64,
+                                       flags: u32,
+                                       is_unfaulted: bool|
+         -> bool {
+            let vma_start = start as usize;
+            let vma_end = end as usize;
+            if !mm.range_has_madv_flags(vma_start, vma_end, crate::process::VMA_MADV_DONTDUMP) {
+                return segments.len() < MAX_CORE_SEGMENTS
+                    && segments
+                        .try_push(CoreSegment {
+                            start,
+                            end,
+                            flags,
+                            is_unfaulted,
+                            file_offset: 0,
+                            filesz: 0,
+                        })
+                        .is_ok();
+            }
+            let mut cur = vma_start;
+            if let Some((&_ps, &(pe, pm))) = mm.madv_flags.range(..vma_start).next_back() {
+                if pe > vma_start && (pm & crate::process::VMA_MADV_DONTDUMP) != 0 {
+                    cur = pe.min(vma_end);
+                }
+            }
+            for (&ms, &(me, mmask)) in mm.madv_flags.range(vma_start..vma_end) {
+                if (mmask & crate::process::VMA_MADV_DONTDUMP) == 0 {
+                    continue;
+                }
+                if ms > cur {
+                    if segments.len() >= MAX_CORE_SEGMENTS
+                        || segments
+                            .try_push(CoreSegment {
+                                start: cur as u64,
+                                end: ms.min(vma_end) as u64,
+                                flags,
+                                is_unfaulted,
+                                file_offset: 0,
+                                filesz: 0,
+                            })
+                            .is_err()
+                    {
+                        return false;
+                    }
+                }
+                cur = cur.max(me.min(vma_end));
+                if cur >= vma_end {
+                    break;
+                }
+            }
+            if cur < vma_end {
+                if segments.len() >= MAX_CORE_SEGMENTS
+                    || segments
+                        .try_push(CoreSegment {
+                            start: cur as u64,
+                            end: vma_end as u64,
+                            flags,
+                            is_unfaulted,
+                            file_offset: 0,
+                            filesz: 0,
+                        })
+                        .is_err()
+                {
+                    return false;
+                }
+            }
+            true
+        };
+
         // Prioritize Stack, ELF, and Brk before mmap_regions so high-VA stack memory is
-        // never dropped when a process has > MAX_CORE_SEGMENTS VMAs.
+        // never dropped when a process has > MAX_CORE_SEGMENTS VMAs, while still
+        // honoring per-range `MADV_DONTDUMP` exclusions on `[stack]` and `[heap]`.
         let stk_s = align_down(mm.stack_floor_committed as u64, PAGE_SIZE);
         let stk_e = align_up(mm.stack_top as u64, PAGE_SIZE);
-        if stk_s > 0
-            && stk_s < stk_e
-            && stk_e <= USER_SPACE_TOP
-            && segments.len() < MAX_CORE_SEGMENTS
-        {
-            let _ = segments.try_push(CoreSegment {
-                start: stk_s,
-                end: stk_e,
-                flags: PF_R | PF_W,
-                is_unfaulted: false,
-                file_offset: 0,
-                filesz: 0,
-            });
+        if stk_s > 0 && stk_s < stk_e && stk_e <= USER_SPACE_TOP {
+            let _ = push_excluding_dontdump(&mut segments, stk_s, stk_e, PF_R | PF_W, false);
         }
 
         if let Some(ref elf_segs) = mm.elf_segments {
@@ -665,19 +726,8 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
 
         let brk_s = align_down(mm.brk_start as u64, PAGE_SIZE);
         let brk_e = align_up(mm.brk as u64, PAGE_SIZE);
-        if brk_s > 0
-            && brk_s < brk_e
-            && brk_e <= USER_SPACE_TOP
-            && segments.len() < MAX_CORE_SEGMENTS
-        {
-            let _ = segments.try_push(CoreSegment {
-                start: brk_s,
-                end: brk_e,
-                flags: PF_R | PF_W,
-                is_unfaulted: false,
-                file_offset: 0,
-                filesz: 0,
-            });
+        if brk_s > 0 && brk_s < brk_e && brk_e <= USER_SPACE_TOP {
+            let _ = push_excluding_dontdump(&mut segments, brk_s, brk_e, PF_R | PF_W, false);
         }
 
         for (&base, &entry) in mm.mmap_regions.iter() {
@@ -715,70 +765,8 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
                 continue;
             }
             // Exclude any sub-ranges marked `MADV_DONTDUMP` (`VMA_MADV_DONTDUMP`).
-            let vma_start = start as usize;
-            let vma_end = end as usize;
-            if !mm.range_has_madv_flags(vma_start, vma_end, crate::process::VMA_MADV_DONTDUMP) {
-                if segments
-                    .try_push(CoreSegment {
-                        start,
-                        end,
-                        flags,
-                        is_unfaulted: entry.is_unfaulted(),
-                        file_offset: 0,
-                        filesz: 0,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            } else {
-                let mut cur = vma_start;
-                if let Some((&_ps, &(pe, pm))) = mm.madv_flags.range(..vma_start).next_back() {
-                    if pe > vma_start && (pm & crate::process::VMA_MADV_DONTDUMP) != 0 {
-                        cur = pe.min(vma_end);
-                    }
-                }
-                for (&ms, &(me, mmask)) in mm.madv_flags.range(vma_start..vma_end) {
-                    if (mmask & crate::process::VMA_MADV_DONTDUMP) == 0 {
-                        continue;
-                    }
-                    if ms > cur {
-                        if segments.len() >= MAX_CORE_SEGMENTS
-                            || segments
-                                .try_push(CoreSegment {
-                                    start: cur as u64,
-                                    end: ms.min(vma_end) as u64,
-                                    flags,
-                                    is_unfaulted: entry.is_unfaulted(),
-                                    file_offset: 0,
-                                    filesz: 0,
-                                })
-                                .is_err()
-                        {
-                            cur = vma_end;
-                            break;
-                        }
-                    }
-                    cur = cur.max(me.min(vma_end));
-                    if cur >= vma_end {
-                        break;
-                    }
-                }
-                if cur < vma_end && segments.len() < MAX_CORE_SEGMENTS {
-                    if segments
-                        .try_push(CoreSegment {
-                            start: cur as u64,
-                            end: vma_end as u64,
-                            flags,
-                            is_unfaulted: entry.is_unfaulted(),
-                            file_offset: 0,
-                            filesz: 0,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+            if !push_excluding_dontdump(&mut segments, start, end, flags, entry.is_unfaulted()) {
+                break;
             }
         }
 

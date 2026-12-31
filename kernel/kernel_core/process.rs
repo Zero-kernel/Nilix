@@ -593,6 +593,10 @@ pub fn mutable_file_status_bits(flags: u32) -> Result<u32, SyscallError> {
 /// debug shell.
 static RING3_INIT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Set exclusively when the Ring-0 serial debug shell has been explicitly opted
+/// into and actually takes ownership of the physical BSP console.
+static RING0_DEBUG_SHELL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Record whether Ring-3 init owns the interactive console instead of the
 /// Ring-0 debug shell.
 pub fn set_ring3_init_active(active: bool) {
@@ -602,6 +606,17 @@ pub fn set_ring3_init_active(active: bool) {
 /// Returns `true` once the kernel has delegated the console to a Ring-3 init.
 pub fn ring3_init_active() -> bool {
     RING3_INIT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Record whether the opt-in Ring-0 debug shell owns the physical console.
+pub fn set_ring0_debug_shell_active(active: bool) {
+    RING0_DEBUG_SHELL_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Returns `true` iff the opt-in Ring-0 debug shell is actively running on the
+/// physical console.
+pub fn ring0_debug_shell_active() -> bool {
+    RING0_DEBUG_SHELL_ACTIVE.load(Ordering::Acquire)
 }
 
 /// The single physical input queue has one active owner:
@@ -630,10 +645,7 @@ fn console_owner_allows(
 
 /// Called outside PCB and keyboard locks by both standard-fd and VFS paths.
 pub fn console_input_allowed() -> bool {
-    let ring0_debug_shell_owns_console = !cfg!(feature = "busybox_gate")
-        && !ring3_init_active()
-        && compliance::policy().debug_interfaces_enabled;
-    if ring0_debug_shell_owns_console {
+    if ring0_debug_shell_active() {
         return false;
     }
     let fg = console_tty_owner();
@@ -657,10 +669,7 @@ pub fn console_input_allowed() -> bool {
 /// submitting task rather than the workqueue thread). Returns `false` if the
 /// task has exited or its PID has been recycled to a newer generation.
 pub fn console_input_allowed_for_pid_gen(pid: ProcessId, expected_gen: u64) -> bool {
-    let ring0_debug_shell_owns_console = !cfg!(feature = "busybox_gate")
-        && !ring3_init_active()
-        && compliance::policy().debug_interfaces_enabled;
-    if ring0_debug_shell_owns_console {
+    if ring0_debug_shell_active() {
         return false;
     }
     let fg = console_tty_owner();
@@ -714,6 +723,103 @@ fn console_has_exactly_one_input_owner() {
     // Unattached console falls back to global PID 1 only.
     assert!(console_owner_allows(false, fg_init, (None, 0)));
     assert!(!console_owner_allows(false, fg_shell, (None, 0)));
+
+    // Ring-0 debug shell state flag defaults to inactive (opt-in) and toggles cleanly.
+    // Serialize against other hosted tests that inspect `console_input_allowed*()`.
+    {
+        struct RestoreRing0Shell(bool);
+        impl Drop for RestoreRing0Shell {
+            fn drop(&mut self) {
+                set_ring0_debug_shell_active(self.0);
+            }
+        }
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _restore = RestoreRing0Shell(ring0_debug_shell_active());
+        set_ring0_debug_shell_active(false);
+        assert!(!ring0_debug_shell_active());
+        set_ring0_debug_shell_active(true);
+        assert!(ring0_debug_shell_active());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn console_input_allowed_respects_ring0_debug_shell_toggle_for_fg_pid1() {
+    struct RestoreConsoleFixture {
+        prev_shell: bool,
+        prev_tty: JobGroup,
+        prev_pid: Option<ProcessId>,
+        prev_slot_1: Option<ProcessArc>,
+    }
+    impl Drop for RestoreConsoleFixture {
+        fn drop(&mut self) {
+            set_ring0_debug_shell_active(self.prev_shell);
+            set_current_pid(self.prev_pid);
+            let _ = set_console_tty_owner_for_test(self.prev_tty);
+            let replaced = {
+                let mut table = PROCESS_TABLE.lock();
+                if table.len() > 1 {
+                    core::mem::replace(&mut table[1], self.prev_slot_1.take())
+                } else {
+                    None
+                }
+            };
+            drop(replaced);
+        }
+    }
+
+    let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    force_init_current_pid();
+
+    let init_pcb = Process::try_new_pcb(1, 0, ProcessNameSnapshot::from_parts("init", ""), 10)
+        .expect("allocate foreground PID 1 PCB");
+    let fg_job = JobGroup::new_session(1);
+    let init_gen = {
+        let mut p = init_pcb.lock();
+        p.state = ProcessState::Ready;
+        p.thread_group.set_job(fg_job);
+        let _ = p.thread_group.try_claim_ctty_console();
+        p.generation
+    };
+
+    let prev_slot_1 = {
+        let mut table = PROCESS_TABLE.lock();
+        if table.len() <= 1 {
+            let missing = 2 - table.len();
+            table
+                .try_reserve_exact(missing)
+                .expect("reserve pid 1 slot");
+            while table.len() <= 1 {
+                table.push_reserved(None).expect("push pid slot");
+            }
+        }
+        table[1].replace(Arc::clone(&init_pcb))
+    };
+    let prev_shell = ring0_debug_shell_active();
+    let prev_tty = set_console_tty_owner_for_test(fg_job);
+    let prev_pid = current_pid();
+    let _restore = RestoreConsoleFixture {
+        prev_shell,
+        prev_tty,
+        prev_pid,
+        prev_slot_1,
+    };
+    set_current_pid(Some(1));
+
+    // With Ring-0 debug shell inactive, foreground PID 1 is allowed on both APIs.
+    set_ring0_debug_shell_active(false);
+    assert!(console_input_allowed());
+    assert!(console_input_allowed_for_pid_gen(1, init_gen));
+    assert!(!console_input_allowed_for_pid_gen(
+        1,
+        init_gen.wrapping_add(1)
+    ));
+
+    // With Ring-0 debug shell active, both APIs reject foreground Ring-3 PID 1.
+    set_ring0_debug_shell_active(true);
+    assert!(!console_input_allowed());
+    assert!(!console_input_allowed_for_pid_gen(1, init_gen));
 }
 
 #[derive(Clone, Copy)]
@@ -3853,6 +3959,9 @@ fn kernel_stack_slot_at(
 /// # Returns
 ///
 /// 成功返回 (栈底, 栈顶)，失败返回错误
+#[cfg(test)]
+static TEST_KSTACK_ALLOC_OBSERVE_HOOK: Mutex<Option<fn(ProcessId) -> bool>> = Mutex::new(None);
+
 pub fn allocate_kernel_stack(
     pid: ProcessId,
 ) -> Result<
@@ -3864,6 +3973,12 @@ pub fn allocate_kernel_stack(
     ),
     KernelStackError,
 > {
+    #[cfg(test)]
+    if let Some(hook) = *TEST_KSTACK_ALLOC_OBSERVE_HOOK.lock() {
+        if !hook(pid) {
+            return Err(KernelStackError::AllocationFailed);
+        }
+    }
     let (stack_base, stack_top) = kernel_stack_slot(pid)?;
     // Reserve deferred-reclamation capacity before allocating frames
     // or publishing mappings. Pool exhaustion is ordinary creation backpressure.
@@ -9050,6 +9165,46 @@ impl FdState {
         }
     }
 
+    /// Reserve a lowest-free capability-free FD slot below `limit` BEFORE any
+    /// irreversible filesystem side effect (such as `O_CREAT` / `O_TRUNC` in
+    /// `sys_open_at_fast_on_cpu`). Distinguishes hard `EMFILE`/`ENOMEM` errors
+    /// (`Err(Some(err))`) from table-teardown fallback (`Err(None)`).
+    #[inline]
+    pub(crate) fn reserve_fd_no_cap_fast(
+        &mut self,
+        cloexec: bool,
+        limit: i32,
+    ) -> Result<i32, Option<SyscallError>> {
+        if self.owners == 0 {
+            return Err(None);
+        }
+        let upper = limit.min(MAX_FD);
+        let Some(fd) = self.next_available_fd_from(0, upper) else {
+            return Err(Some(SyscallError::EMFILE));
+        };
+        if self
+            .prepare_fd_reservation_storage_for(fd, cloexec)
+            .is_err()
+        {
+            return Err(Some(SyscallError::ENOMEM));
+        }
+        if crate::cgroup::try_charge_fds(self.charge_cgroup, 1).is_err() {
+            return Err(Some(SyscallError::EMFILE));
+        }
+        let Some(next_reserved_count) = self.fd_reservations_charged_count.checked_add(1) else {
+            crate::cgroup::uncharge_fds(self.charge_cgroup, 1);
+            return Err(Some(SyscallError::EMFILE));
+        };
+        if self.set_fd_reserved(fd, true) {
+            panic!("R180-23: free-FD scan selected an already reserved slot");
+        }
+        if cloexec && self.set_fd_cloexec_reserved(fd, true) {
+            panic!("R180-23: CLOEXEC reservation bit duplicated");
+        }
+        self.fd_reservations_charged_count = next_reserved_count;
+        Ok(fd)
+    }
+
     /// Single-lock fast FD allocation for capability-free descriptors (e.g.,
     /// RamFS regular files from `open`/`openat`/`openat2`) without taking `Process.lock()`.
     #[inline]
@@ -9402,112 +9557,19 @@ impl GroupRlimits {
 static RLIMIT_GROUP_SLOTS: [Mutex<GroupRlimits>; PROCESS_ARC_CHARGE_SLOTS] =
     [const { Mutex::new(GroupRlimits::EMPTY) }; PROCESS_ARC_CHARGE_SLOTS];
 
-/// Inline capacity of [`GroupMembers`] before spilling to an admitted heap vector.
-const GROUP_MEMBERS_INLINE_CAP: usize = 4;
-
-/// Per-thread-group member PID list stored out-of-line in `.bss` indexed by
-/// `JobSlot(u16)` (`kc-syscall-core-7`), avoiding global `PROCESS_TABLE.lock()`
-/// full scans in `getrusage`, `times`, `CLOCK_PROCESS_CPUTIME_ID`, and
-/// `wait4`/`waitid` (`refresh_live_group` / multi-threaded wait).
-///
-/// Kept sorted in ascending PID order so multi-threaded wait preserves slot
-/// order and binary-search lookup without sorting. Pure leaf spinlock: callers
-/// pre-reserve overflow capacity outside locks via `reserve_member_slot()` and
-/// drop displaced vectors outside locks.
-struct GroupMembers {
-    inline_pids: [u32; GROUP_MEMBERS_INLINE_CAP],
-    inline_len: u8,
-    incomplete: bool,
-    overflow: Option<AdmittedVec<u32>>,
-}
-
-impl GroupMembers {
-    /// All-zero representation (`overflow: None` uses `Vec`'s non-null niche)
-    /// ensures `.bss` placement (0 bytes in `.data`).
-    const EMPTY: Self = Self {
-        inline_pids: [0; GROUP_MEMBERS_INLINE_CAP],
-        inline_len: 0,
-        incomplete: false,
-        overflow: None,
-    };
-
-    #[inline]
-    fn as_slice(&self) -> &[u32] {
-        if let Some(ref v) = self.overflow {
-            v.as_slice()
-        } else {
-            &self.inline_pids[..self.inline_len as usize]
-        }
-    }
-
-    fn insert_sorted_noalloc(&mut self, pid: u32) -> bool {
-        if let Some(ref mut v) = self.overflow {
-            match v.as_slice().binary_search(&pid) {
-                Ok(_) => return true,
-                Err(pos) => {
-                    if v.len() >= v.capacity() {
-                        self.incomplete = true;
-                        return false;
-                    }
-                    if v.push_reserved(pid).is_err() {
-                        self.incomplete = true;
-                        return false;
-                    }
-                    v.as_mut_slice()[pos..].rotate_right(1);
-                    return true;
-                }
-            }
-        }
-        let len = self.inline_len as usize;
-        match self.inline_pids[..len].binary_search(&pid) {
-            Ok(_) => true,
-            Err(pos) => {
-                if len < GROUP_MEMBERS_INLINE_CAP {
-                    self.inline_pids[pos..=len].rotate_right(1);
-                    self.inline_pids[pos] = pid;
-                    self.inline_len = (len + 1) as u8;
-                    true
-                } else {
-                    self.incomplete = true;
-                    false
-                }
-            }
-        }
-    }
-
-    fn remove_sorted(&mut self, pid: u32) {
-        if let Some(ref mut v) = self.overflow {
-            if let Ok(pos) = v.as_slice().binary_search(&pid) {
-                let slice = v.as_mut_slice();
-                slice[pos..].rotate_left(1);
-                let _ = v.pop();
-            }
-            return;
-        }
-        let len = self.inline_len as usize;
-        if let Ok(pos) = self.inline_pids[..len].binary_search(&pid) {
-            self.inline_pids[pos..len].rotate_left(1);
-            self.inline_pids[len - 1] = 0;
-            self.inline_len = (len - 1) as u8;
-        }
-    }
-}
-
-/// Zero-allocation snapshot of a thread group's tracked member PIDs.
+/// Zero-allocation snapshot of a thread group's tracked member PIDs (backed by
+/// `TG_MEMBER_INDEX`).
 pub(crate) enum MemberPidSnapshot {
     /// Complete sorted list of up to 16 member PIDs (no heap allocation).
     Inline { pids: [ProcessId; 16], len: usize },
-    /// Complete sorted list exists but exceeds inline capacity; caller should
-    /// reserve a heap buffer of at least `usize` outside locks and call
+    /// Complete list exists but exceeds inline capacity; caller should reserve
+    /// a heap buffer of at least `usize` outside locks and call
     /// [`ThreadGroup::copy_member_pids_into`].
     NeedHeap(usize),
-    /// Tracked list is incomplete (legacy/test `join_locked()` or OOM); caller
-    /// should fall back to scanning `PROCESS_TABLE.read()`.
+    /// Tracked list is incomplete (legacy/test `join_locked()` or out-of-range
+    /// PID); caller should fall back to scanning `PROCESS_TABLE.read()`.
     Incomplete,
 }
-
-static TG_MEMBER_SLOTS: [Mutex<GroupMembers>; PROCESS_ARC_CHARGE_SLOTS] =
-    [const { Mutex::new(GroupMembers::EMPTY) }; PROCESS_ARC_CHARGE_SLOTS];
 
 /// Per-PCB extended exact-execution accounting state (`#460`) stored out-of-line
 /// in `.bss` indexed by each live PCB's uniquely owned `ExecAcctSlot(u16)` so
@@ -10269,6 +10331,432 @@ const _: () = assert!(core::mem::size_of::<JobNamespaceIds>() <= 32);
 static JOB_NS_GROUP_SLOTS: [Mutex<JobNamespaceIds>; PROCESS_ARC_CHARGE_SLOTS] =
     [const { Mutex::new(JobNamespaceIds::EMPTY) }; PROCESS_ARC_CHARGE_SLOTS];
 
+/// Allocation-free intrusive doubly-linked list of thread-group members in
+/// `.bss` (`kc-process-6`). Replaces heap-backed member vectors so joining,
+/// leaving, resetting, or dropping a `JobSlot` NEVER calls the global allocator
+/// under `PROCESS_TABLE` or any leaf spinlock (avoiding Level-5 -> Level-4 lock
+/// inversions and O(N^2) scans).
+///
+/// Uses `0` as the empty sentinel (valid PIDs are `>= 1`, and `slot_plus1`
+/// stores `slot + 1`) so every static element is all-zero and guaranteed to
+/// live in `.bss` rather than `.data`.
+const TG_MEMBER_NONE: u16 = 0;
+const TG_MEMBER_PID_SLOTS: usize = PID_MAX + 1;
+const _: () = assert!(TG_MEMBER_PID_SLOTS <= u16::MAX as usize);
+const _: () = assert!(PROCESS_ARC_CHARGE_SLOTS < u16::MAX as usize);
+
+#[derive(Clone, Copy)]
+struct TgSlotHead {
+    head: u16,
+    len: u16,
+    incomplete: bool,
+}
+
+impl TgSlotHead {
+    const EMPTY: Self = Self {
+        head: TG_MEMBER_NONE,
+        len: 0,
+        incomplete: false,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct TgMemberNode {
+    prev: u16,
+    next: u16,
+    /// `0` = unlinked; `slot + 1` = linked into `JobSlot(slot)`.
+    slot_plus1: u16,
+}
+
+impl TgMemberNode {
+    const EMPTY: Self = Self {
+        prev: TG_MEMBER_NONE,
+        next: TG_MEMBER_NONE,
+        slot_plus1: TG_MEMBER_NONE,
+    };
+}
+
+struct TgMemberIndex {
+    heads: [TgSlotHead; PROCESS_ARC_CHARGE_SLOTS],
+    nodes: [TgMemberNode; TG_MEMBER_PID_SLOTS],
+}
+
+impl TgMemberIndex {
+    const fn new() -> Self {
+        Self {
+            heads: [TgSlotHead::EMPTY; PROCESS_ARC_CHARGE_SLOTS],
+            nodes: [TgMemberNode::EMPTY; TG_MEMBER_PID_SLOTS],
+        }
+    }
+
+    #[inline]
+    const fn encode_slot(slot: u16) -> u16 {
+        slot + 1
+    }
+
+    fn unlink_pid(&mut self, pid: usize) {
+        if pid == 0 || pid >= TG_MEMBER_PID_SLOTS {
+            return;
+        }
+        let old_slot_plus1 = self.nodes[pid].slot_plus1;
+        if old_slot_plus1 == TG_MEMBER_NONE {
+            return;
+        }
+        let old_slot = (old_slot_plus1 - 1) as usize;
+        let prev = self.nodes[pid].prev;
+        let next = self.nodes[pid].next;
+        if prev != TG_MEMBER_NONE {
+            self.nodes[prev as usize].next = next;
+        } else if self.heads[old_slot].head == pid as u16 {
+            self.heads[old_slot].head = next;
+        }
+        if next != TG_MEMBER_NONE {
+            self.nodes[next as usize].prev = prev;
+        }
+        self.nodes[pid] = TgMemberNode::EMPTY;
+        self.heads[old_slot].len = self.heads[old_slot].len.saturating_sub(1);
+    }
+
+    fn reset_slot(&mut self, slot: u16) {
+        let mut cur = self.heads[slot as usize].head;
+        while cur != TG_MEMBER_NONE {
+            let next = self.nodes[cur as usize].next;
+            self.nodes[cur as usize] = TgMemberNode::EMPTY;
+            cur = next;
+        }
+        self.heads[slot as usize] = TgSlotHead::EMPTY;
+    }
+
+    fn set_initial(&mut self, slot: u16, pid: ProcessId) {
+        self.reset_slot(slot);
+        if pid != 0 {
+            self.add(slot, pid);
+        }
+    }
+
+    fn add(&mut self, slot: u16, pid: ProcessId) {
+        if pid == 0 {
+            return;
+        }
+        if pid >= TG_MEMBER_PID_SLOTS {
+            self.heads[slot as usize].incomplete = true;
+            return;
+        }
+        let encoded = Self::encode_slot(slot);
+        if self.nodes[pid].slot_plus1 == encoded {
+            return;
+        }
+        if self.nodes[pid].slot_plus1 != TG_MEMBER_NONE {
+            self.unlink_pid(pid);
+        }
+        let pid_u16 = pid as u16;
+        let old_head = self.heads[slot as usize].head;
+        self.nodes[pid] = TgMemberNode {
+            prev: TG_MEMBER_NONE,
+            next: old_head,
+            slot_plus1: encoded,
+        };
+        if old_head != TG_MEMBER_NONE {
+            self.nodes[old_head as usize].prev = pid_u16;
+        }
+        self.heads[slot as usize].head = pid_u16;
+        self.heads[slot as usize].len = self.heads[slot as usize].len.saturating_add(1);
+    }
+
+    fn remove(&mut self, slot: u16, pid: ProcessId) {
+        if pid == 0 || pid >= TG_MEMBER_PID_SLOTS {
+            return;
+        }
+        if self.nodes[pid].slot_plus1 != Self::encode_slot(slot) {
+            return;
+        }
+        self.unlink_pid(pid);
+    }
+
+    fn mark_incomplete(&mut self, slot: u16) {
+        self.heads[slot as usize].incomplete = true;
+    }
+
+    /// Snapshot up to 32 member PIDs starting from `cursor` (or the slot head
+    /// if `cursor` is `None`). Returns `(written, next_cursor, fallback)` where
+    /// `fallback == true` means callers must scan `PROCESS_TABLE`.
+    fn copy_chunk(
+        &self,
+        slot: u16,
+        expected: usize,
+        cursor: Option<u16>,
+        out: &mut [ProcessId; 32],
+    ) -> (usize, Option<u16>, bool) {
+        let head = self.heads[slot as usize];
+        if head.incomplete || head.len as usize != expected {
+            return (0, None, true);
+        }
+        let encoded = Self::encode_slot(slot);
+        let mut cur = match cursor {
+            Some(p) => {
+                if (p as usize) >= TG_MEMBER_PID_SLOTS
+                    || self.nodes[p as usize].slot_plus1 != encoded
+                {
+                    return (0, None, true);
+                }
+                p
+            }
+            None => head.head,
+        };
+        let mut written = 0usize;
+        while cur != TG_MEMBER_NONE && written < out.len() {
+            out[written] = cur as ProcessId;
+            written += 1;
+            cur = self.nodes[cur as usize].next;
+        }
+        let next = (cur != TG_MEMBER_NONE).then_some(cur);
+        (written, next, false)
+    }
+
+    /// Resolve a resumed cursor PID for `propagate_pinned_job_control`: returns
+    /// `Some(p)` if `p` is still linked into `slot`, else `None` (restart from
+    /// head while skipping already-stopped siblings).
+    fn validate_cursor(&self, slot: u16, cursor: Option<u16>) -> Option<u16> {
+        let encoded = Self::encode_slot(slot);
+        cursor.filter(|&p| {
+            (p as usize) < TG_MEMBER_PID_SLOTS && self.nodes[p as usize].slot_plus1 == encoded
+        })
+    }
+
+    /// Snapshot up to 16 member PIDs of `slot` without allocating. Callers sort
+    /// the returned inline slice outside the IRQ-safe leaf lock.
+    fn snapshot_inline(&self, slot: u16) -> MemberPidSnapshot {
+        let head = self.heads[slot as usize];
+        let len = head.len as usize;
+        if head.incomplete || len == 0 {
+            return MemberPidSnapshot::Incomplete;
+        }
+        if len > 16 {
+            return MemberPidSnapshot::NeedHeap(len);
+        }
+        let mut pids = [0usize; 16];
+        let mut written = 0usize;
+        let mut cur = head.head;
+        while cur != TG_MEMBER_NONE && written < len {
+            pids[written] = cur as ProcessId;
+            written += 1;
+            cur = self.nodes[cur as usize].next;
+        }
+        if cur != TG_MEMBER_NONE || written != len {
+            return MemberPidSnapshot::Incomplete;
+        }
+        MemberPidSnapshot::Inline { pids, len }
+    }
+
+    /// Copy all member PIDs of `slot` into a pre-reserved `out` buffer without
+    /// allocating under the leaf lock. Callers sort `out` outside the lock.
+    fn copy_all_into(&self, slot: u16, out: &mut Vec<ProcessId>) -> bool {
+        out.clear();
+        let head = self.heads[slot as usize];
+        let len = head.len as usize;
+        if head.incomplete || len == 0 || len > out.capacity() {
+            return false;
+        }
+        let mut cur = head.head;
+        while cur != TG_MEMBER_NONE && out.len() < len {
+            // lint-fallible: PREALLOCATED(checked len <= out.capacity() above)
+            out.push(cur as ProcessId);
+            cur = self.nodes[cur as usize].next;
+        }
+        cur == TG_MEMBER_NONE && out.len() == len
+    }
+}
+
+/// Independent leaf lock (never acquire `PROCESS_TABLE`, `Process`,
+/// `JOB_BANKS`, `PGRP_INDEX`, or heap allocator while held).
+static TG_MEMBER_INDEX: Mutex<TgMemberIndex> = Mutex::new(TgMemberIndex::new());
+
+/// Allocation-free intrusive hash index of active process groups (`pgid -> JobSlot`
+/// doubly-linked list) in `.bss` (`kc-process-6`). Enables O(|pgrp|) lookup in
+/// `job_in_session`, `is_orphaned_pgrp`, and `setpgid` without scanning
+/// `PROCESS_TABLE` or growing `ThreadGroup`.
+const PGRP_HASH_BUCKETS: usize = 4096;
+const PGRP_SLOT_NONE: u16 = u16::MAX;
+
+#[derive(Clone, Copy)]
+struct PgrpSlotLink {
+    pgid: u32,
+    leader_pid: u32,
+    prev: u16,
+    next: u16,
+}
+
+impl PgrpSlotLink {
+    const EMPTY: Self = Self {
+        pgid: 0,
+        leader_pid: 0,
+        prev: PGRP_SLOT_NONE,
+        next: PGRP_SLOT_NONE,
+    };
+}
+
+struct PgrpIndex {
+    buckets: [u16; PGRP_HASH_BUCKETS],
+    links: [PgrpSlotLink; PROCESS_ARC_CHARGE_SLOTS],
+}
+
+impl PgrpIndex {
+    const fn new() -> Self {
+        Self {
+            buckets: [PGRP_SLOT_NONE; PGRP_HASH_BUCKETS],
+            links: [PgrpSlotLink::EMPTY; PROCESS_ARC_CHARGE_SLOTS],
+        }
+    }
+
+    #[inline]
+    const fn bucket_of(pgid: u32) -> usize {
+        ((pgid as usize).wrapping_mul(0x9e37_79b9) >> 20) & (PGRP_HASH_BUCKETS - 1)
+    }
+
+    fn unlink(&mut self, slot: u16) {
+        let idx = slot as usize;
+        let old_pgid = self.links[idx].pgid;
+        if old_pgid == 0 {
+            return;
+        }
+        let prev = self.links[idx].prev;
+        let next = self.links[idx].next;
+        if prev != PGRP_SLOT_NONE {
+            self.links[prev as usize].next = next;
+        } else {
+            let bucket = Self::bucket_of(old_pgid);
+            if self.buckets[bucket] == slot {
+                self.buckets[bucket] = next;
+            }
+        }
+        if next != PGRP_SLOT_NONE {
+            self.links[next as usize].prev = prev;
+        }
+        self.links[idx].pgid = 0;
+        self.links[idx].prev = PGRP_SLOT_NONE;
+        self.links[idx].next = PGRP_SLOT_NONE;
+    }
+
+    fn update_pgid(&mut self, slot: u16, new_pgid: u32, leader_pid: Option<u32>) {
+        let idx = slot as usize;
+        if let Some(lp) = leader_pid {
+            self.links[idx].leader_pid = lp;
+        }
+        if self.links[idx].pgid == new_pgid {
+            return;
+        }
+        self.unlink(slot);
+        if new_pgid == 0 {
+            return;
+        }
+        let bucket = Self::bucket_of(new_pgid);
+        let head = self.buckets[bucket];
+        self.links[idx].pgid = new_pgid;
+        self.links[idx].prev = PGRP_SLOT_NONE;
+        self.links[idx].next = head;
+        if head != PGRP_SLOT_NONE {
+            self.links[head as usize].prev = slot;
+        }
+        self.buckets[bucket] = slot;
+    }
+
+    fn set_leader_pid(&mut self, slot: u16, leader_pid: u32) {
+        self.links[slot as usize].leader_pid = leader_pid;
+    }
+
+    fn clear_slot(&mut self, slot: u16) {
+        self.unlink(slot);
+        self.links[slot as usize].leader_pid = 0;
+    }
+
+    fn snapshot_pgid_chunk(
+        &self,
+        pgid: ProcessId,
+        cursor_slot: Option<u16>,
+        skip_fallback: usize,
+        out: &mut [ProcessId; 32],
+    ) -> (usize, Option<u16>, bool) {
+        if pgid == 0 || pgid > u32::MAX as usize {
+            return (0, None, false);
+        }
+        let pgid_u32 = pgid as u32;
+        let (mut cur, mut to_skip) = match cursor_slot {
+            Some(slot)
+                if (slot as usize) < self.links.len()
+                    && self.links[slot as usize].pgid == pgid_u32 =>
+            {
+                (slot, 0usize)
+            }
+            _ => (self.buckets[Self::bucket_of(pgid_u32)], skip_fallback),
+        };
+        let mut written = 0usize;
+        while cur != PGRP_SLOT_NONE {
+            let link = self.links[cur as usize];
+            if link.pgid == pgid_u32 && link.leader_pid != 0 {
+                if to_skip > 0 {
+                    to_skip -= 1;
+                } else if written < out.len() {
+                    out[written] = link.leader_pid as ProcessId;
+                    written += 1;
+                } else {
+                    return (written, Some(cur), true);
+                }
+            }
+            cur = link.next;
+        }
+        (written, None, false)
+    }
+}
+
+#[cfg(test)]
+static TEST_GROUP_MEMBER_VISITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_PGRP_LEADER_VISITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_LIVE_SIBLING_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_REPARENT_AFTER_BURST_HOOK: Mutex<Option<fn(usize)>> = Mutex::new(None);
+
+/// Visit thread-group leaders registered in process group `pgid` in `table`
+/// in O(|pgrp|) time without holding `PGRP_INDEX` across any PCB lock.
+/// Returning `false` from `visit` stops iteration early.
+fn for_each_pgrp_leader_in_table(
+    pgid: ProcessId,
+    table: &[Option<ProcessArc>],
+    mut visit: impl FnMut(ProcessId, &ProcessArc) -> bool,
+) {
+    let mut cursor_slot: Option<u16> = None;
+    let mut skip_fallback = 0usize;
+    let mut buf = [0usize; 32];
+    loop {
+        let (count, next_slot, more) = with_irq_safe_lock(&PGRP_INDEX, |pgrp| {
+            pgrp.snapshot_pgid_chunk(pgid, cursor_slot, skip_fallback, &mut buf)
+        });
+        for &leader_pid in &buf[..count] {
+            if let Some(Some(arc)) = table.get(leader_pid) {
+                #[cfg(test)]
+                let _ = TEST_PGRP_LEADER_VISITS.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |n| Some(n.saturating_add(1)),
+                );
+                if !visit(leader_pid, arc) {
+                    return;
+                }
+            }
+        }
+        skip_fallback = skip_fallback.saturating_add(count);
+        cursor_slot = next_slot;
+        if !more || count == 0 {
+            return;
+        }
+    }
+}
+
+/// Independent leaf lock (never acquire `PROCESS_TABLE`, `Process`,
+/// `JOB_BANKS`, or `TG_MEMBER_INDEX` while held).
+static PGRP_INDEX: Mutex<PgrpIndex> = Mutex::new(PgrpIndex::new());
+
 #[derive(Debug)]
 struct JobSlot(u16);
 
@@ -10291,7 +10779,8 @@ impl JobSlot {
                 slot.acct().reset(time::current_timestamp_ms());
                 slot.clear_namespace_ids();
                 slot.reset_rlimits_defaults();
-                slot.clear_members();
+                with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.reset_slot(slot.0));
+                with_irq_safe_lock(&PGRP_INDEX, |pgrp| pgrp.clear_slot(slot.0));
                 let fresh = GroupNprocState::default_new();
                 let old = with_nproc_irq_disabled(|| {
                     core::mem::replace(&mut *slot.nproc().lock(), fresh)
@@ -10324,16 +10813,6 @@ impl JobSlot {
     }
 
     #[inline]
-    fn members_slot(&self) -> &Mutex<GroupMembers> {
-        &TG_MEMBER_SLOTS[self.0 as usize]
-    }
-
-    fn clear_members(&self) {
-        let old = core::mem::replace(&mut *self.members_slot().lock(), GroupMembers::EMPTY);
-        drop(old);
-    }
-
-    #[inline]
     fn namespace_ids(&self) -> &Mutex<JobNamespaceIds> {
         &JOB_NS_GROUP_SLOTS[self.0 as usize]
     }
@@ -10358,7 +10837,8 @@ impl Drop for JobSlot {
         ACCT_GROUP_SLOTS[index].reset(0);
         self.clear_namespace_ids();
         *RLIMIT_GROUP_SLOTS[index].lock() = GroupRlimits::EMPTY;
-        self.clear_members();
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.reset_slot(self.0));
+        with_irq_safe_lock(&PGRP_INDEX, |pgrp| pgrp.clear_slot(self.0));
         let old = with_nproc_irq_disabled(|| {
             core::mem::replace(
                 &mut *NPROC_GROUP_SLOTS[index].lock(),
@@ -10731,6 +11211,8 @@ impl ThreadGroup {
         self.live.store(1, Ordering::Release);
         self.child_events.store(0, Ordering::Release);
         self.child_waiters.store(0, Ordering::Release);
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.reset_slot(self.job.0));
+        with_irq_safe_lock(&PGRP_INDEX, |pgrp| pgrp.clear_slot(self.job.0));
         self.replace_job(JobGroup::NONE, JobNamespaceIds::EMPTY);
         self.has_execed.store(false, Ordering::Release);
         self.reset_perf_exec_revocation();
@@ -10746,7 +11228,6 @@ impl ThreadGroup {
         self.exit_maxrss_kb.store(0, Ordering::Release);
         self.job.acct().reset(time::current_timestamp_ms());
         self.job.reset_rlimits_defaults();
-        self.job.clear_members();
         self.disarm_cpu_itimers();
         self.reset_nproc_for_recycle();
     }
@@ -11259,18 +11740,26 @@ impl ThreadGroup {
     /// Initialize default PGID/SID to `tgid` if not yet bound (boot/init/standalone PCB).
     #[inline]
     pub(crate) fn init_job_control(&self, tgid: ProcessId) {
-        let old = {
+        let (old, initialized) = {
             let mut ids = self.job.namespace_ids().lock();
             self.job.with_job(|job| {
                 if job.pgid == 0 {
                     *job = JobGroup::new_session(tgid);
-                    Some(core::mem::replace(&mut *ids, JobNamespaceIds::EMPTY))
+                    (
+                        Some(core::mem::replace(&mut *ids, JobNamespaceIds::EMPTY)),
+                        true,
+                    )
                 } else {
-                    None
+                    (None, false)
                 }
             })
         };
         drop(old);
+        if initialized {
+            with_irq_safe_lock(&PGRP_INDEX, |pgrp| {
+                pgrp.update_pgid(self.job.0, tgid as u32, Some(tgid as u32));
+            });
+        }
     }
 
     /// Snapshot the parent before locking the child, even on a shared TG.
@@ -11329,6 +11818,9 @@ impl ThreadGroup {
             core::mem::replace(&mut *ids, paths)
         };
         drop(old);
+        with_irq_safe_lock(&PGRP_INDEX, |pgrp| {
+            pgrp.update_pgid(self.job.0, next.pgid as u32, None);
+        });
     }
 
     pub(crate) fn set_job(&self, next: JobGroup) {
@@ -11353,6 +11845,9 @@ impl ThreadGroup {
             core::mem::replace(&mut *ids, JobNamespaceIds { pgid, sid })
         };
         drop(old);
+        with_irq_safe_lock(&PGRP_INDEX, |pgrp| {
+            pgrp.update_pgid(self.job.0, next.pgid as u32, None);
+        });
         self.bump_slow_event_seq();
     }
 
@@ -12105,200 +12600,177 @@ impl ThreadGroup {
         );
     }
 
-    /// Record the initial thread-group leader PID when binding a fresh or
-    /// recycled standalone `ThreadGroup`. No-op if the group already tracks
-    /// members (e.g. a shared `CLONE_THREAD` group) or `pid == 0`.
-    #[inline]
-    pub(crate) fn init_leader_member(&self, pid: ProcessId) {
-        if pid == 0 {
-            return;
-        }
-        let Ok(pid_u32) = u32::try_from(pid) else {
-            return;
-        };
-        let mut m = self.job.members_slot().lock();
-        if m.inline_len == 0 && m.overflow.is_none() && !m.incomplete {
-            m.inline_pids[0] = pid_u32;
-            m.inline_len = 1;
+    /// Seed this thread group's initial leader member PID and `PGRP_INDEX`
+    /// leader identity at PCB creation or recycle pop.
+    pub(crate) fn set_initial_member(&self, pid: ProcessId) {
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.set_initial(self.job.0, pid));
+        if pid != 0 {
+            with_irq_safe_lock(&PGRP_INDEX, |pgrp| {
+                pgrp.set_leader_pid(self.job.0, pid as u32);
+            });
         }
     }
 
-    /// Pre-reserve overflow capacity for additional member PIDs strictly
-    /// outside `PROCESS_TABLE` and member-slot spinlocks so `join_locked_pid`
-    /// never allocates under lock (maintaining spare headroom for concurrent
-    /// `CLONE_THREAD` calls racing into the same group).
-    pub(crate) fn reserve_member_slot(&self) {
-        self.reserve_member_slots(1);
+    /// Count a newly published member with its PID (`kc-process-6`).
+    /// Caller holds PROCESS_TABLE.
+    pub(crate) fn join_member_locked(&self, pid: ProcessId) {
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.add(self.job.0, pid));
+        let previous = self
+            .members
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .expect("GAP-5 G1: thread group member count overflow");
+        assert!(previous >= 1, "GAP-5 G1: thread joined an empty group");
+        self.live
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .expect("GAP-5 G8: live member count overflow");
+        self.bump_slow_event_seq();
     }
 
-    /// Pre-reserve capacity for at least `additional` upcoming member joins.
-    pub(crate) fn reserve_member_slots(&self, additional: usize) {
-        const CONCURRENT_HEADROOM: usize = 4;
-        let needed_cap = {
-            let m = self.job.members_slot().lock();
-            if m.incomplete {
-                return;
-            }
-            let min_free = additional.max(CONCURRENT_HEADROOM);
-            if let Some(ref v) = m.overflow {
-                if v.capacity().saturating_sub(v.len()) >= additional {
-                    return;
-                }
-                v.len().saturating_add(min_free).next_power_of_two().max(8)
-            } else {
-                let len = m.inline_len as usize;
-                if len.saturating_add(additional) <= GROUP_MEMBERS_INLINE_CAP {
-                    return;
-                }
-                len.saturating_add(min_free).next_power_of_two().max(8)
-            }
-        };
-        let mut grown = AdmittedVec::<u32>::new(HeapClass::CoreProcess);
-        if grown.try_reserve_exact(needed_cap).is_err() {
+    /// Count a newly published member without recording its PID (retained for
+    /// hosted test fixtures; marks member list incomplete so iteration falls
+    /// back safely to scanning `PROCESS_TABLE`). Caller holds PROCESS_TABLE.
+    pub(crate) fn join_locked(&self) {
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.mark_incomplete(self.job.0));
+        let previous = self
+            .members
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .expect("GAP-5 G1: thread group member count overflow");
+        assert!(previous >= 1, "GAP-5 G1: thread joined an empty group");
+        self.live
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .expect("GAP-5 G8: live member count overflow");
+        self.bump_slow_event_seq();
+    }
+
+    /// Drop a member with known `pid` removed from PROCESS_TABLE; returns the
+    /// remaining count. Caller holds PROCESS_TABLE.
+    fn leave_member_locked(&self, pid: ProcessId) -> usize {
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.remove(self.job.0, pid));
+        let previous = self.members.fetch_sub(1, Ordering::AcqRel);
+        assert!(
+            previous >= 1,
+            "GAP-5 G1: thread group member count underflow"
+        );
+        self.bump_slow_event_seq();
+        (previous - 1) as usize
+    }
+
+    /// Drop a member removed from PROCESS_TABLE; returns the remaining count.
+    /// Caller holds PROCESS_TABLE.
+    fn leave_locked(&self) -> usize {
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.mark_incomplete(self.job.0));
+        let previous = self.members.fetch_sub(1, Ordering::AcqRel);
+        assert!(
+            previous >= 1,
+            "GAP-5 G1: thread group member count underflow"
+        );
+        self.bump_slow_event_seq();
+        (previous - 1) as usize
+    }
+
+    /// Zero-allocation sorted snapshot of this thread group's tracked member
+    /// PIDs backed by `TG_MEMBER_INDEX` (`kc-syscall-core-7`). Safe to call
+    /// while holding `PROCESS_TABLE.read()`.
+    pub(crate) fn try_snapshot_member_pids_inline(&self) -> MemberPidSnapshot {
+        let mut snap = with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.snapshot_inline(self.job.0));
+        if let MemberPidSnapshot::Inline { ref mut pids, len } = snap {
+            pids[..len].sort_unstable();
+        }
+        snap
+    }
+
+    /// Copy all tracked member PIDs into a pre-reserved `out` buffer in
+    /// ascending PID order without allocating under `TG_MEMBER_INDEX`. Returns
+    /// `false` if the tracked list is incomplete or grew past `out.capacity()`.
+    pub(crate) fn copy_member_pids_into(&self, out: &mut Vec<ProcessId>) -> bool {
+        let ok = with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.copy_all_into(self.job.0, out));
+        if ok {
+            out.sort_unstable();
+        }
+        ok
+    }
+
+    /// Visit members of this thread group in `table` in O(|group|) time using
+    /// `TG_MEMBER_INDEX`, falling back to a full `table` scan if the list was
+    /// marked incomplete (out-of-range/PID-less call) or if the observed member
+    /// count/cursor no longer matches (`kc-process-6`).
+    ///
+    /// Never holds the `TG_MEMBER_INDEX` leaf lock while invoking `visit`.
+    /// Returning `false` from `visit` stops iteration early.
+    pub(crate) fn for_each_member_in_table(
+        &self,
+        table: &[Option<ProcessArc>],
+        mut visit: impl FnMut(ProcessId, &ProcessArc) -> bool,
+    ) {
+        self.for_each_member_in_table_from(table, None, |pid, arc, _, _| visit(pid, arc));
+    }
+
+    /// Cursor-resumable member traversal passing `(pid, arc, has_more, next_hint)`
+    /// so callers that release `PROCESS_TABLE` between batches can resume in
+    /// O(1) when `next_hint` is still linked and safely restart from head when
+    /// it was concurrently reaped.
+    fn for_each_member_in_table_from(
+        &self,
+        table: &[Option<ProcessArc>],
+        resume_cursor: Option<u16>,
+        mut visit: impl FnMut(ProcessId, &ProcessArc, bool, Option<u16>) -> bool,
+    ) {
+        let expected = self.members();
+        if expected == 0 {
             return;
         }
-        let displaced = {
-            let mut m = self.job.members_slot().lock();
-            if m.incomplete {
-                Some(grown)
-            } else if let Some(ref v) = m.overflow {
-                if v.capacity() >= needed_cap {
-                    Some(grown)
+        let mut cursor = resume_cursor.and_then(|p| {
+            with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| {
+                idx.validate_cursor(self.job.0, Some(p))
+            })
+        });
+        let mut buf = [0usize; 32];
+        loop {
+            let (count, next_cursor, fallback) = with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| {
+                idx.copy_chunk(self.job.0, expected, cursor, &mut buf)
+            });
+            if fallback {
+                break;
+            }
+            for i in 0..count {
+                let pid = buf[i];
+                let next_hint = if i + 1 < count {
+                    u16::try_from(buf[i + 1]).ok()
                 } else {
-                    for &p in v.as_slice() {
-                        if grown.push_reserved(p).is_err() {
-                            return;
-                        }
-                    }
-                    m.overflow.replace(grown)
-                }
-            } else {
-                for &p in &m.inline_pids[..m.inline_len as usize] {
-                    if grown.push_reserved(p).is_err() {
+                    next_cursor
+                };
+                let has_more = next_hint.is_some();
+                if let Some(Some(arc)) = table.get(pid) {
+                    #[cfg(test)]
+                    let _ = TEST_GROUP_MEMBER_VISITS.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |n| Some(n.saturating_add(1)),
+                    );
+                    if !visit(pid, arc, has_more, next_hint) {
                         return;
                     }
                 }
-                m.inline_pids = [0; GROUP_MEMBERS_INLINE_CAP];
-                m.inline_len = 0;
-                m.overflow = Some(grown);
-                None
             }
-        };
-        drop(displaced);
-    }
-
-    /// Count a newly published member and record its PID in the group's
-    /// tracked member list. Caller holds `PROCESS_TABLE` (and called
-    /// `reserve_member_slot` beforehand when `members >= 4`).
-    pub(crate) fn join_locked_pid(&self, pid: ProcessId) {
-        let previous = self
-            .members
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
-            .expect("GAP-5 G1: thread group member count overflow");
-        assert!(previous >= 1, "GAP-5 G1: thread joined an empty group");
-        self.live
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
-            .expect("GAP-5 G8: live member count overflow");
-        {
-            let mut m = self.job.members_slot().lock();
-            if let Ok(pid_u32) = u32::try_from(pid) {
-                let _ = m.insert_sorted_noalloc(pid_u32);
-            } else {
-                m.incomplete = true;
+            cursor = next_cursor;
+            if cursor.is_none() || count == 0 {
+                return;
             }
         }
-        self.bump_slow_event_seq();
-    }
-
-    /// Count a newly published member (legacy/test path without a PID; marks
-    /// the tracked member list incomplete so readers fall back cleanly to
-    /// `PROCESS_TABLE.read()`). Caller holds PROCESS_TABLE.
-    pub(crate) fn join_locked(&self) {
-        let previous = self
-            .members
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
-            .expect("GAP-5 G1: thread group member count overflow");
-        assert!(previous >= 1, "GAP-5 G1: thread joined an empty group");
-        self.live
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
-            .expect("GAP-5 G8: live member count overflow");
-        self.job.members_slot().lock().incomplete = true;
-        self.bump_slow_event_seq();
-    }
-
-    /// Drop a member removed from PROCESS_TABLE and remove its PID from the
-    /// tracked member list; returns the remaining count. Caller holds PROCESS_TABLE.
-    fn leave_locked_pid(&self, pid: ProcessId) -> usize {
-        let previous = self.members.fetch_sub(1, Ordering::AcqRel);
-        assert!(
-            previous >= 1,
-            "GAP-5 G1: thread group member count underflow"
-        );
-        if let Ok(pid_u32) = u32::try_from(pid) {
-            self.job.members_slot().lock().remove_sorted(pid_u32);
-        }
-        self.bump_slow_event_seq();
-        (previous - 1) as usize
-    }
-
-    /// Drop a member removed from PROCESS_TABLE (legacy/test path without PID).
-    /// Caller holds PROCESS_TABLE.
-    #[cfg(test)]
-    fn leave_locked(&self) -> usize {
-        let previous = self.members.fetch_sub(1, Ordering::AcqRel);
-        assert!(
-            previous >= 1,
-            "GAP-5 G1: thread group member count underflow"
-        );
-        self.job.members_slot().lock().incomplete = true;
-        self.bump_slow_event_seq();
-        (previous - 1) as usize
-    }
-
-    /// Zero-allocation snapshot of this thread group's tracked member PIDs.
-    /// Pure leaf lock; safe to call while holding `PROCESS_TABLE.read()`.
-    pub(crate) fn try_snapshot_member_pids_inline(&self) -> MemberPidSnapshot {
-        let m = self.job.members_slot().lock();
-        if m.incomplete {
-            return MemberPidSnapshot::Incomplete;
-        }
-        let slice = m.as_slice();
-        if slice.is_empty() {
-            return MemberPidSnapshot::Incomplete;
-        }
-        if slice.len() > 16 {
-            return MemberPidSnapshot::NeedHeap(slice.len());
-        }
-        let mut pids = [0usize; 16];
-        for (dst, &src) in pids.iter_mut().zip(slice.iter()) {
-            *dst = src as ProcessId;
-        }
-        MemberPidSnapshot::Inline {
-            pids,
-            len: slice.len(),
+        for (pid, slot) in table.iter().enumerate() {
+            if let Some(arc) = slot {
+                #[cfg(test)]
+                let _ = TEST_GROUP_MEMBER_VISITS.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |n| Some(n.saturating_add(1)),
+                );
+                if !visit(pid, arc, true, None) {
+                    return;
+                }
+            }
         }
     }
-
-    /// Copy all tracked member PIDs into a pre-reserved `out` buffer without
-    /// allocating under the leaf lock. Returns `false` if the tracked list is
-    /// incomplete or grew past `out.capacity()`.
-    pub(crate) fn copy_member_pids_into(&self, out: &mut Vec<ProcessId>) -> bool {
-        out.clear();
-        let m = self.job.members_slot().lock();
-        if m.incomplete {
-            return false;
-        }
-        let slice = m.as_slice();
-        if slice.is_empty() || slice.len() > out.capacity() {
-            return false;
-        }
-        for &src in slice {
-            // lint-fallible: PREALLOCATED(checked slice.len() <= out.capacity() above)
-            out.push(src as ProcessId);
-        }
-        true
-    }
-
     /// Claim the single report of this group's exit and bind it to `target_ppid`.
     /// Caller holds `PROCESS_TABLE`.
     fn claim_parent_notification(&self, target_ppid: ProcessId) -> bool {
@@ -12995,7 +13467,9 @@ pub struct Process {
     /// state (`#450`), split across two compact scalar fields so rustc packs
     /// `nproc_flags` into existing PCB padding and keeps `size_of::<Process>()`
     /// within the 3776-byte 1x boot CoreProcess budget:
-    /// - `nproc_flags` bits 0..2 = `TaskNprocChargeKind`, bit 2 = `exceeded`
+    /// - `nproc_flags` bits 0..2 = `TaskNprocChargeKind`, bit 2 = `exceeded`,
+    ///   bit 7 (`PROC_FLAG_MM_USER_COUNTED`) = this PCB holds one `mm_users`
+    ///   count on `self.mm` (`kc-process-4` / `kc-process-6`)
     /// - `nproc_data` = `observed_uid_epoch` while live, or `frozen_host_uid`
     ///   once frozen at committed exit (zombies never call `execve`/`setrlimit`).
     pub(crate) nproc_data: u32,
@@ -13894,6 +14368,7 @@ impl Process {
         // Guarantee the zombie fs-detachment sentinel is pre-allocated before
         // publishing any PCB so `terminate_process()` never allocates on exit.
         ensure_detached_zombie_fs().map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let shared_mm_attached = shared.is_some();
         let (mm, thread_group, cap_table, files, sigactions, fs) = match shared {
             Some(s) => (
                 s.mm,
@@ -13986,6 +14461,7 @@ impl Process {
                     owned_name,
                     priority,
                     mm,
+                    shared_mm_attached,
                     cap_table,
                     thread_group,
                     files,
@@ -14156,20 +14632,80 @@ impl Process {
         core::mem::replace(&mut self.exe_path, next)
     }
 
+    #[inline]
+    pub(crate) fn mm_user_counted(&self) -> bool {
+        (self.nproc_flags & PROC_FLAG_MM_USER_COUNTED) != 0
+    }
+
+    #[inline]
+    fn set_mm_user_counted(&mut self, counted: bool) {
+        if counted {
+            self.nproc_flags |= PROC_FLAG_MM_USER_COUNTED;
+        } else {
+            self.nproc_flags &= !PROC_FLAG_MM_USER_COUNTED;
+        }
+    }
+
     /// N4: Replace a shared `CLONE_VM` `MmState` with a newly admitted private
     /// `MmState` when a `CLONE_VFORK` child executes `execve`. Returns the
-    /// displaced shared `Arc` so the caller can drop it outside the PCB lock.
+    /// displaced shared `Arc` and its remaining `mm_users` count after this
+    /// task's detachment so the caller can decide ownership in O(1) and drop
+    /// `displaced` outside the PCB lock (`kc-process-4` / `kc-process-6`).
     pub fn commit_detached_mm(
         &mut self,
         new_mm: Arc<MmLock>,
         reservation: HeapReservation,
-    ) -> Arc<MmLock> {
+    ) -> (Arc<MmLock>, usize) {
         let new_charge = reservation.commit().expect("prepared detached mm charge");
         let displaced = core::mem::replace(&mut self.mm, new_mm);
+        let remaining_old_users = if self.mm_user_counted() {
+            displaced.dec_mm_users()
+        } else {
+            displaced.mm_users()
+        };
+        // `new_mm` was constructed via `MmLock::new` with `mm_users == 1`.
+        self.set_mm_user_counted(true);
         if let Some(old_charge) = self._vfork_mm_heap_charge.replace(new_charge) {
             drop(old_charge);
         }
-        displaced
+        (displaced, remaining_old_users)
+    }
+
+    /// Release this PCB's single `mm_users` count on `self.mm` at most once,
+    /// returning the remaining user count (`0` means this task was the sole
+    /// remaining address-space owner).
+    #[inline]
+    pub(crate) fn detach_mm_user_locked(&mut self) -> usize {
+        if self.mm_user_counted() {
+            self.set_mm_user_counted(false);
+            self.mm.dec_mm_users()
+        } else {
+            self.mm.mm_users()
+        }
+    }
+
+    /// Rearm `mm_users = 1` on a uniquely owned recycled PCB's `MmLock`.
+    #[inline]
+    fn rearm_mm_user_for_recycle(&mut self) {
+        self.mm.reset_mm_users_for_recycle();
+        self.set_mm_user_counted(true);
+    }
+
+    /// Hosted-test helper: attach `shared_mm` to this PCB while maintaining
+    /// exact `mm_users` accounting (mirroring production `share_parent_mm_locked`).
+    #[cfg(test)]
+    pub(crate) fn attach_shared_mm_for_test(&mut self, shared_mm: Arc<MmLock>) {
+        if Arc::ptr_eq(&self.mm, &shared_mm) {
+            if !self.mm_user_counted() {
+                self.mm.inc_mm_users();
+                self.set_mm_user_counted(true);
+            }
+            return;
+        }
+        let _ = self.detach_mm_user_locked();
+        shared_mm.inc_mm_users();
+        self.mm = shared_mm;
+        self.set_mm_user_counted(true);
     }
 
     /// Shared read-only view of this PCB's out-of-line exact-execution
@@ -14213,6 +14749,7 @@ impl Process {
                 name,
                 priority,
                 mm,
+                false,
                 cap_table,
                 thread_group,
                 files,
@@ -14239,6 +14776,7 @@ impl Process {
         name: String,
         priority: Priority,
         mm: Arc<MmLock>,
+        shared_mm_attached: bool,
         cap_table: Arc<CapTable>,
         thread_group: Arc<ThreadGroup>,
         files: Arc<FilesTable>,
@@ -14551,20 +15089,26 @@ impl Process {
         addr_of_mut!((*dst).user_stack).write(None);
         addr_of_mut!((*dst).memory_space).write(0);
         addr_of_mut!((*dst).user_memory_space).write(0);
+        if shared_mm_attached {
+            mm.inc_mm_users();
+        }
         addr_of_mut!((*dst).mm).write(mm);
         addr_of_mut!((*dst).files).write(files);
         addr_of_mut!((*dst).files_released).write(false);
         addr_of_mut!((*dst).nproc_data).write(0);
-        addr_of_mut!((*dst).nproc_flags).write(NPROC_KIND_UNCHARGED);
+        addr_of_mut!((*dst).nproc_flags).write(NPROC_KIND_UNCHARGED | PROC_FLAG_MM_USER_COUNTED);
 
         addr_of_mut!((*dst).cap_table).write(cap_table);
         addr_of_mut!((*dst).exit_code).write(None);
-        // bind default PGID/SID to `pid` (fork overwrites with parent's PGID/SID).
-        thread_group.init_job_control(pid);
-        thread_group.init_leader_member(pid);
-        if pid == 1 {
-            thread_group.set_has_ctty(true);
-            console_tty_init_root_session(thread_group.job());
+        // bind default PGID/SID and leader member to `pid` for fresh thread
+        // groups (fork overwrites PGID/SID; shared CLONE_THREAD keeps leader).
+        if !shared_mm_attached {
+            thread_group.set_initial_member(pid);
+            thread_group.init_job_control(pid);
+            if pid == 1 {
+                thread_group.set_has_ctty(true);
+                console_tty_init_root_session(thread_group.job());
+            }
         }
         addr_of_mut!((*dst).thread_group).write(thread_group);
         addr_of_mut!((*dst).group_fatal).write(false);
@@ -14909,6 +15453,12 @@ impl Process {
             self.apply_eevdf_weight_scale(100, 0);
         }
         self.bump_task_slow_event_seq();
+        if self.state == ProcessState::Ready
+            && !self.is_sched_stopped()
+            && !self.on_cpu.load(Ordering::Acquire)
+        {
+            note_publication(self.pid);
+        }
     }
 
     /// Advance this process's thread-group slow-event sequence without touching
@@ -15950,6 +16500,9 @@ impl Process {
                     self.cgroup_id,
                     Some(self.pid as u64),
                 );
+                if !self.on_cpu.load(Ordering::Acquire) {
+                    note_publication(self.pid);
+                }
             }
         }
     }
@@ -15974,6 +16527,9 @@ impl Process {
                     self.cgroup_id,
                     Some(self.pid as u64),
                 );
+                if !self.on_cpu.load(Ordering::Acquire) {
+                    note_publication(self.pid);
+                }
             }
         }
     }
@@ -16020,6 +16576,12 @@ impl Process {
             self.dl.needs_cbs_wakeup = true;
         }
         self.finish_runnable_transition_locked_at(was_runnable, was_psi_sleeping, now_tick, now_ns);
+        if had_sleep_deadline
+            && !self.on_cpu.load(Ordering::Acquire)
+            && self.is_effectively_runnable_at_ns(now_tick, now_ns)
+        {
+            note_publication(self.pid);
+        }
     }
 
     /// Clear both `sleep_until_tick` and `sleep_until_ns` under the PCB lock
@@ -16633,7 +17195,7 @@ impl Process {
             (
                 self.memory_space,
                 self.user_memory_space,
-                self.memory_space != 0 && Arc::strong_count(&self.mm) == 1,
+                self.memory_space != 0 && self.mm.mm_users() <= 1,
             )
         }
     }
@@ -18498,6 +19060,56 @@ pub fn force_init_current_pid() {}
 /// On each allocation, the scan starts from this hint and wraps around.
 static NEXT_PID_HINT: Mutex<ProcessId> = Mutex::new(1);
 
+/// Bitmap of global PIDs currently reserved by in-flight process creation
+/// (`kc-process-7`). Bits are set under `NEXT_PID_HINT` and cleared lock-free
+/// by [`PidReservationGuard`] after `PROCESS_TABLE` publication (or after
+/// failure rollback finishes freeing the kernel stack / namespace chain).
+static RESERVED_PID_BITS: [AtomicU64; REAPING_PID_WORDS] =
+    [const { AtomicU64::new(0) }; REAPING_PID_WORDS];
+
+#[inline]
+fn reserved_pid_is_set(pid: ProcessId) -> bool {
+    RESERVED_PID_BITS
+        .get(pid / 64)
+        .map(|word| (word.load(Ordering::Acquire) & (1u64 << (pid % 64))) != 0)
+        .unwrap_or(true)
+}
+
+#[inline]
+fn set_reserved_pid_bit(pid: ProcessId) {
+    if let Some(word) = RESERVED_PID_BITS.get(pid / 64) {
+        word.fetch_or(1u64 << (pid % 64), Ordering::AcqRel);
+    }
+}
+
+#[inline]
+fn clear_reserved_pid_bit(pid: ProcessId) {
+    if let Some(word) = RESERVED_PID_BITS.get(pid / 64) {
+        word.fetch_and(!(1u64 << (pid % 64)), Ordering::AcqRel);
+    }
+}
+
+/// RAII guard owning one bit in [`RESERVED_PID_BITS`] across kernel-stack
+/// allocation, PCB construction, namespace assignment, and publication.
+struct PidReservationGuard {
+    pid: ProcessId,
+}
+
+impl PidReservationGuard {
+    #[inline]
+    fn new(pid: ProcessId) -> Self {
+        set_reserved_pid_bit(pid);
+        Self { pid }
+    }
+}
+
+impl Drop for PidReservationGuard {
+    #[inline]
+    fn drop(&mut self) {
+        clear_reserved_pid_bit(self.pid);
+    }
+}
+
 /// 下一个可用的进程 generation（单调递增，永不复用）。
 ///
 /// 每个新进程实例（包括 PID 复用场景）获得唯一的 generation 值，
@@ -18795,6 +19407,7 @@ fn try_recycle_reaped_pcb(
                 }
                 *mm = fresh_mm;
             }
+            proc.rearm_mm_user_for_recycle();
             proc.sigactions.reset_for_recycle();
             proc.fs.clear_for_recycle();
             proc.credentials.reset_for_recycle();
@@ -19347,8 +19960,8 @@ fn try_pop_recycled_pcb_for_fork(
         proc.files_released = false;
         proc.reset_task_nproc_locked();
         proc.exit_code = None;
+        proc.thread_group.set_initial_member(pid);
         proc.thread_group.init_job_control(pid);
-        proc.thread_group.init_leader_member(pid);
         if pid == 1 {
             proc.thread_group.set_has_ctty(true);
             console_tty_init_root_session(proc.thread_group.job());
@@ -19533,6 +20146,7 @@ fn allocate_global_pid(
         !(reserve_pid1 && pid == 1)
             && table.get(pid).map(|slot| slot.is_none()).unwrap_or(true)
             && !reaping_pid_is_set(&reaping, pid)
+            && !reserved_pid_is_set(pid)
             && !crate::rcu::is_stack_callback_pending(pid)
     };
     let pid = pick_global_pid(effective_start, window, pid_max, extend, is_free)
@@ -19625,7 +20239,7 @@ fn publish_process_with_pid_sources(
     pid: ProcessId,
     ppid: ProcessId,
     slot_guard: &mut ChildSlotGuard,
-    shared_tg_for_join: Option<&ThreadGroup>,
+    shared_tg_for_join: Option<&Arc<ThreadGroup>>,
 ) -> Result<(), ProcessCreateError> {
     let target_capacity = pid.checked_add(1).ok_or(ProcessCreateError::PidExhausted)?;
     let mut prepared: Option<PreparedAdmittedVecCapacity<Option<ProcessArc>>> = None;
@@ -19663,7 +20277,7 @@ fn publish_process_with_pid_sources(
                 table[pid] = Some(process.clone());
                 note_process_table_insert_locked();
                 if let Some(tg) = shared_tg_for_join {
-                    tg.join_locked_pid(pid);
+                    tg.join_member_locked(pid);
                 }
                 if ppid > 0 {
                     if let Some(Some(parent_arc)) = table.get(ppid) {
@@ -19982,7 +20596,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
             crate::mount_namespace::ROOT_MNT_NAMESPACE.clone(),
         )
     } else {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         if let Some(Some(parent)) = table.get(ppid) {
             let p = parent.lock();
             (
@@ -20017,44 +20631,52 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     }
     let mut slot_guard = ChildSlotGuard::new(ppid);
 
-    // Allocate PID via recycling scan (or honor explicit `clone3(set_tid)` root PID).
-    // Lock ordering: NEXT_PID_HINT → PROCESS_TABLE (consistent with all paths).
-    let mut hint_guard = NEXT_PID_HINT.lock();
-
+    // Reserve a global PID via `RESERVED_PID_BITS` under a brief `NEXT_PID_HINT`
+    // hold, then drop `NEXT_PID_HINT` strictly BEFORE kernel-stack allocation,
+    // PCB allocation, namespace chain setup, and publication (`kc-process-7`).
     const MAX_STACK_RETRIES: usize = PID_MAX;
     let mut stack_retries = 0;
     let mut flushed_pending_stacks = false;
-    let (pid, stack_base, stack_top, stack_phys, stack_rcu) = loop {
-        let pid = if requested_root_pid != 0 {
-            let table = PROCESS_TABLE.read();
-            let reaping = REAPING_PID_STATE.lock();
-            let is_free = table
-                .get(requested_root_pid)
-                .map(|slot| slot.is_none())
-                .unwrap_or(true)
-                && !reaping_pid_is_set(&reaping, requested_root_pid)
-                && !crate::rcu::is_stack_callback_pending(requested_root_pid);
-            if !is_free {
-                return Err(ProcessCreateError::PidAlreadyExists);
+    let (pid, pid_reservation, stack_base, stack_top, stack_phys, stack_rcu) = loop {
+        let (pid, reservation) = {
+            let mut hint_guard = NEXT_PID_HINT.lock();
+            if requested_root_pid != 0 {
+                let table = PROCESS_TABLE.read();
+                let reaping = REAPING_PID_STATE.lock();
+                let is_free = table
+                    .get(requested_root_pid)
+                    .map(|slot| slot.is_none())
+                    .unwrap_or(true)
+                    && !reaping_pid_is_set(&reaping, requested_root_pid)
+                    && !reserved_pid_is_set(requested_root_pid)
+                    && !crate::rcu::is_stack_callback_pending(requested_root_pid);
+                if !is_free {
+                    return Err(ProcessCreateError::PidAlreadyExists);
+                }
+                (
+                    requested_root_pid,
+                    PidReservationGuard::new(requested_root_pid),
+                )
+            } else {
+                let table = PROCESS_TABLE.read();
+                // Leave the reuse window only after a window's worth of
+                // candidates were busy with deferred stack reclamation.
+                let extend = stack_retries >= PID_REUSE_WINDOW;
+                let chosen = allocate_global_pid(
+                    &mut hint_guard,
+                    &table,
+                    table.capacity(),
+                    extend,
+                    kthread_setup.is_some(),
+                )?;
+                (chosen, PidReservationGuard::new(chosen))
             }
-            requested_root_pid
-        } else {
-            let table = PROCESS_TABLE.read();
-            // Leave the reuse window only after a window's worth of
-            // candidates were busy with deferred stack reclamation.
-            let extend = stack_retries >= PID_REUSE_WINDOW;
-            allocate_global_pid(
-                &mut hint_guard,
-                &table,
-                table.capacity(),
-                extend,
-                kthread_setup.is_some(),
-            )?
         };
 
         match allocate_kernel_stack(pid) {
-            Ok((base, top, phys, permit)) => break (pid, base, top, phys, permit),
+            Ok((base, top, phys, permit)) => break (pid, reservation, base, top, phys, permit),
             Err(KernelStackError::AlreadyMapped | KernelStackError::ReclaimPending) => {
+                drop(reservation);
                 if requested_root_pid != 0 {
                     return Err(ProcessCreateError::PidAlreadyExists);
                 }
@@ -20069,7 +20691,6 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                         KernelStackError::AlreadyMapped,
                     ));
                 }
-                *hint_guard = if pid >= pid_max { 1 } else { pid + 1 };
                 continue;
             }
             Err(KernelStackError::AllocationFailed)
@@ -20078,13 +20699,13 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                         || crate::kstack_flush::cached_frame_count() > 0)
                     && x86_64::instructions::interrupts::are_enabled() =>
             {
+                drop(reservation);
                 flushed_pending_stacks = true;
-                drop(hint_guard);
                 crate::kstack_flush::complete_now();
-                hint_guard = NEXT_PID_HINT.lock();
                 continue;
             }
             Err(e) => {
+                drop(reservation);
                 kprintln!(
                     "Error: Failed to allocate kernel stack for PID {}: {:?}",
                     pid,
@@ -20267,26 +20888,25 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     if let Some(ref files) = shared_files_for_owner {
         files.lock().add_owner();
     }
-    if let Some(ref tg) = shared_tg_for_join {
-        tg.reserve_member_slot();
-    }
     if let Err(error) = publish_process_with_pid_sources(
         &pid_publication_sources,
         &process,
         pid,
         ppid,
         &mut slot_guard,
-        shared_tg_for_join.as_deref(),
+        shared_tg_for_join.as_ref(),
     ) {
         if let Some(ref files) = shared_files_for_owner {
             let _ = files.lock().release_owner();
         }
         cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
+        drop(pid_reservation);
         return Err(error);
     }
 
-    // Safe to release now — the PID slot is occupied in PROCESS_TABLE
-    drop(hint_guard);
+    // Safe to clear the PID reservation bit now — the PID slot is occupied in
+    // PROCESS_TABLE with Release semantics.
+    drop(pid_reservation);
 
     // Cpuset: count kernel-created tasks (ppid == 0) so root cpuset reflects live tasks.
     // Fork path handles task counting separately via fork.rs which also copies cpuset_id.
@@ -20361,25 +20981,27 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
     reserve_child_slot(ppid)?;
     let mut slot_guard = ChildSlotGuard::new(ppid);
 
-    // Allocate PID and kernel stack (same as create_process)
-    // Allocate PID via recycling scan with AlreadyMapped retry.
-    let mut hint_guard = NEXT_PID_HINT.lock();
-
+    // Reserve a global PID via `RESERVED_PID_BITS` under a brief `NEXT_PID_HINT`
+    // hold and drop `NEXT_PID_HINT` BEFORE kernel-stack and PCB allocation (`kc-process-7`).
     const MAX_STACK_RETRIES: usize = PID_MAX;
     let mut stack_retries = 0;
     let mut flushed_pending_stacks = false;
-    let (pid, stack_base, stack_top, stack_phys, stack_rcu) = loop {
-        let pid = {
+    let (pid, pid_reservation, stack_base, stack_top, stack_phys, stack_rcu) = loop {
+        let (pid, reservation) = {
+            let mut hint_guard = NEXT_PID_HINT.lock();
             let table = PROCESS_TABLE.read();
             // Leave the reuse window only after a window's worth of
             // candidates were busy with deferred stack reclamation.
             let extend = stack_retries >= PID_REUSE_WINDOW;
-            allocate_global_pid(&mut hint_guard, &table, table.capacity(), extend, false)?
+            let chosen =
+                allocate_global_pid(&mut hint_guard, &table, table.capacity(), extend, false)?;
+            (chosen, PidReservationGuard::new(chosen))
         };
 
         match allocate_kernel_stack(pid) {
-            Ok((base, top, phys, permit)) => break (pid, base, top, phys, permit),
+            Ok((base, top, phys, permit)) => break (pid, reservation, base, top, phys, permit),
             Err(KernelStackError::AlreadyMapped | KernelStackError::ReclaimPending) => {
+                drop(reservation);
                 stack_retries += 1;
                 if stack_retries >= MAX_STACK_RETRIES {
                     kprintln!(
@@ -20390,8 +21012,6 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
                         KernelStackError::AlreadyMapped,
                     ));
                 }
-                let pid_max = PID_MAX.min(MAX_PID);
-                *hint_guard = if pid >= pid_max { 1 } else { pid + 1 };
                 continue;
             }
             Err(KernelStackError::AllocationFailed)
@@ -20400,13 +21020,13 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
                         || crate::kstack_flush::cached_frame_count() > 0)
                     && x86_64::instructions::interrupts::are_enabled() =>
             {
+                drop(reservation);
                 flushed_pending_stacks = true;
-                drop(hint_guard);
                 crate::kstack_flush::complete_now();
-                hint_guard = NEXT_PID_HINT.lock();
                 continue;
             }
             Err(e) => {
+                drop(reservation);
                 kprintln!(
                     "Error: Failed to allocate kernel stack for PID {}: {:?}",
                     pid,
@@ -20505,7 +21125,7 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
         let target_mnt_ns = if ppid == 0 {
             crate::mount_namespace::ROOT_MNT_NAMESPACE.clone()
         } else {
-            let table = PROCESS_TABLE.lock();
+            let table = PROCESS_TABLE.read();
             if let Some(Some(parent)) = table.get(ppid) {
                 parent.lock().mount_ns_for_children.clone()
             } else {
@@ -20539,11 +21159,13 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
         None,
     ) {
         cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
+        drop(pid_reservation);
         return Err(error);
     }
 
-    // Safe to release now — the PID slot is occupied in PROCESS_TABLE
-    drop(hint_guard);
+    // Safe to clear the PID reservation bit now — the PID slot is occupied in
+    // PROCESS_TABLE with Release semantics.
+    drop(pid_reservation);
 
     if ppid == 0 {
         let cpuset_id = process.lock().cpuset_id;
@@ -22037,7 +22659,41 @@ pub fn non_thread_group_vm_share_count(memory_space: usize, caller_tgid: Process
     if memory_space == 0 {
         return 0;
     }
-    let table = PROCESS_TABLE.lock();
+    let table = PROCESS_TABLE.read();
+    // O(1) / O(|thread_group|) fast path using `MmLock::mm_users()` +
+    // `ThreadGroup` member list (`kc-process-6`): when every user of `mm`
+    // belongs to `caller_tgid`'s thread group (100% of ordinary and
+    // multithreaded processes), no non-thread-group sharer can exist.
+    if let Some(Some(leader_arc)) = table.get(caller_tgid) {
+        let (caller_mm, caller_group, caller_mm_users, same_ms) = {
+            let p = leader_arc.lock();
+            (
+                Arc::clone(&p.mm),
+                Arc::clone(&p.thread_group),
+                p.mm.mm_users(),
+                p.memory_space == memory_space,
+            )
+        };
+        if same_ms {
+            if caller_mm_users <= 1 {
+                return 0;
+            }
+            let mut group_mm_users = 0usize;
+            caller_group.for_each_member_in_table(&table, |_pid, arc| {
+                let p = arc.lock();
+                if Arc::ptr_eq(&p.thread_group, &caller_group)
+                    && p.mm_user_counted()
+                    && Arc::ptr_eq(&p.mm, &caller_mm)
+                {
+                    group_mm_users += 1;
+                }
+                true
+            });
+            if group_mm_users >= caller_mm_users {
+                return 0;
+            }
+        }
+    }
     table
         .iter()
         .filter(|slot| {
@@ -22275,16 +22931,36 @@ pub fn with_process_registry_txn<T>(
 /// gracefully rather than panic. The reservation is exact (sized to the live
 /// slot count) and bounded by the process table length (≤ PID_MAX + 1 slots).
 pub fn process_table_snapshot() -> Option<alloc::vec::Vec<ProcessId>> {
-    let table = PROCESS_TABLE.lock();
-    let live = table.iter().filter(|slot| slot.is_some()).count();
+    // Allocate strictly OUTSIDE `PROCESS_TABLE` and read under the shared
+    // reader lock (`kc-process-6`).
     let mut pids: alloc::vec::Vec<ProcessId> = alloc::vec::Vec::new();
-    pids.try_reserve_exact(live).ok()?;
-    for (i, slot) in table.iter().enumerate() {
-        if slot.is_some() {
-            pids.push(i);
+    let initial_est = LIVE_PROCESS_COUNT
+        .load(Ordering::Acquire)
+        .saturating_add(16);
+    if initial_est > 0 {
+        pids.try_reserve_exact(initial_est).ok()?;
+    }
+    loop {
+        let needed = {
+            let table = PROCESS_TABLE.read();
+            let live = table.iter().filter(|slot| slot.is_some()).count();
+            if live <= pids.capacity() {
+                pids.clear();
+                for (i, slot) in table.iter().enumerate() {
+                    if slot.is_some() {
+                        pids.push(i);
+                    }
+                }
+                return Some(pids);
+            }
+            live
+        };
+        let target = needed.saturating_add(16);
+        if target > pids.capacity() {
+            pids.clear();
+            pids.try_reserve_exact(target).ok()?;
         }
     }
-    Some(pids)
 }
 
 /// Atomically mark all threads in a thread group for exit.
@@ -22293,7 +22969,8 @@ pub fn process_table_snapshot() -> Option<alloc::vec::Vec<ProcessId>> {
 /// sys_clone(CLONE_THREAD) from creating a new thread that escapes the exit_group.
 /// Returns the number of siblings marked for exit.
 /// Group membership is authorized by the shared exit-token identity,
-/// not a reusable numeric TGID. The table lock still closes clone insertion.
+/// not a reusable numeric TGID. Uses the `ThreadGroup` member list so cost is
+/// O(|group|) instead of scanning all unrelated processes (`kc-process-6`).
 pub fn request_exit_group_atomic(
     caller_pid: ProcessId,
     group_exit_token: &Arc<ThreadGroup>,
@@ -22308,24 +22985,22 @@ pub fn request_exit_group_atomic(
     let mut marked = 0usize;
     let mut post = FatalExitPost::None;
     let now_tick = crate::get_ticks();
-    for (i, slot) in table.iter().enumerate() {
-        let pid = i;
+    group_exit_token.for_each_member_in_table(&table, |pid, proc_arc| {
         if pid == caller_pid {
-            continue; // Skip caller — it will self-terminate
+            return true; // Skip caller — it will self-terminate
         }
-        if let Some(proc_arc) = slot {
-            let mut proc = proc_arc.lock();
-            if Arc::ptr_eq(&proc.thread_group, group_exit_token)
-                && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-            {
-                let request = request_process_exit_locked(&mut proc, exit_code, now_tick);
-                if request != FatalExitPost::None {
-                    marked += 1;
-                    post = post.merge(request);
-                }
+        let mut proc = proc_arc.lock();
+        if Arc::ptr_eq(&proc.thread_group, group_exit_token)
+            && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
+            let request = request_process_exit_locked(&mut proc, exit_code, now_tick);
+            if request != FatalExitPost::None {
+                marked += 1;
+                post = post.merge(request);
             }
         }
-    }
+        true
+    });
     // Never send an IPI while PROCESS_TABLE or a sibling PCB is held.
     drop(table);
     let _ = finish_process_exit_request(post);
@@ -22681,6 +23356,12 @@ fn ready_for_exec_handoff_locked(proc: &mut Process, now_tick: u64) -> FatalExit
         proc.enter_ready_at(now_tick);
     }
     clear_stopped_locked(proc);
+    if !transitioned && !proc.on_cpu.load(Ordering::Acquire) && proc.state == ProcessState::Ready {
+        // Ensure a leader already in `ProcessState::Ready` but parked in
+        // `LANE_BLOCKED` / `LANE_TIMED` (e.g. frozen/throttled/ptrace-stopped)
+        // is unparked into `LANE_RUNNABLE` for exec handoff.
+        note_publication(proc.pid);
+    }
     if let Some(queue) = crate::steal_hint::hint().queue_cpu(proc.pid) {
         if !transitioned {
             crate::wait_kick::note_ready_on(queue);
@@ -22758,19 +23439,18 @@ pub fn publish_exec_handoff(
         EXEC_HANDOFFS_PENDING.fetch_add(1, Ordering::AcqRel);
         ready_for_exec_handoff_locked(&mut leader, now_tick)
     };
-    for (pid, slot) in table.iter().enumerate() {
+    group.for_each_member_in_table(&table, |pid, proc_arc| {
         if pid == caller_pid || pid == leader_pid {
-            continue;
+            return true;
         }
-        if let Some(proc_arc) = slot {
-            let mut proc = proc_arc.lock();
-            if Arc::ptr_eq(&proc.thread_group, group)
-                && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-            {
-                post = post.merge(request_process_exit_locked(&mut proc, exit_code, now_tick));
-            }
+        let mut proc = proc_arc.lock();
+        if Arc::ptr_eq(&proc.thread_group, group)
+            && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
+            post = post.merge(request_process_exit_locked(&mut proc, exit_code, now_tick));
         }
-    }
+        true
+    });
     // Never send an IPI while PROCESS_TABLE or a PCB is held.
     drop(table);
     let _ = finish_process_exit_request(post);
@@ -23321,7 +24001,7 @@ pub struct SyscallEntryFastCache {
     pub is_root_user_ns: bool,
     /// True iff `credentials.supplementary_groups.is_empty()`.
     pub groups_empty: bool,
-    /// True iff `!credentials.setgroups_denied`.
+    /// True iff `user_ns.is_setgroups_allowed()`.
     pub setgroups_allowed: bool,
     /// True iff `credentials.fsuid == credentials.euid`.
     pub fsuid_eq_euid: bool,
@@ -23354,6 +24034,7 @@ struct SyscallEntryLine2 {
     net_ns_id: u64,
     sigactions_non_dfl_mask: u64,
     personality: u64,
+    rlim_fsize_cur: u64,
 }
 
 /// 320-byte (5 cache lines, 64-byte aligned) per-CPU seqlock cache for clean
@@ -23412,10 +24093,11 @@ struct SyscallEntryCacheSlot {
     blocked_sig_seq: AtomicU64,
     sigactions_non_dfl_mask: AtomicU64,
     personality: AtomicU64,
-    // Cache line 4 (64 bytes, touched only for non-root user namespaces and switch-time generation checks)
+    // Cache line 4 (64 bytes, touched only for non-root user namespaces, RLIMIT_FSIZE, and switch-time generation checks)
     audit_host_euid_egid: AtomicU64,
     audit_user_ns_id: AtomicU64,
     generation: AtomicU64,
+    rlim_fsize_cur: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<SyscallEntryCacheSlot>() == 320);
@@ -23458,6 +24140,7 @@ impl SyscallEntryCacheSlot {
             audit_host_euid_egid: AtomicU64::new(0),
             audit_user_ns_id: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            rlim_fsize_cur: AtomicU64::new(RLIM_INFINITY),
         }
     }
 }
@@ -23864,6 +24547,8 @@ fn populate_syscall_entry_cache(
                 Ordering::Relaxed,
             );
             slot.audit_user_ns_id.store(audit_ids.2, Ordering::Relaxed);
+            slot.rlim_fsize_cur
+                .store(line2.rlim_fsize_cur, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     });
@@ -24254,6 +24939,18 @@ impl FastLeafSlot {
     }
 
     #[inline(always)]
+    pub fn rlim_fsize_cur(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.rlim_fsize_cur.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            RLIM_INFINITY
+        }
+    }
+
+    #[inline(always)]
     pub fn suid_sgid(&self) -> u64 {
         #[cfg(target_os = "none")]
         {
@@ -24313,6 +25010,30 @@ pub unsafe fn try_xattr_fd_target_from_files_ptr(
             return Some(Err(SyscallError::EBADF));
         };
         desc.try_xattr_target_fast().map(Ok)
+    })
+}
+
+/// Look up leaf-safe xattr target metadata AND clone the `FileDescriptor` pin
+/// from a cached `FilesTable` pointer so the target inode stays alive across
+/// subsequent xattr store operations (preventing concurrent unlink + last-drop
+/// purge races from leaking orphaned xattr entries).
+///
+/// # Safety
+/// `files_ptr` must be a valid pointer obtained from a seqlock-verified `FastLeafSlot`
+/// for the currently running task on this CPU.
+#[inline]
+#[allow(clippy::type_complexity)]
+pub unsafe fn try_xattr_fd_target_pinned_from_files_ptr(
+    files_ptr: usize,
+    fd: i32,
+) -> Option<Result<(FileDescriptor, (u64, u64, u32, u32, u32, bool, bool)), SyscallError>> {
+    with_files_ptr_locked(files_ptr, |files| {
+        let Some(desc) = files.get_fd_direct(fd) else {
+            return Some(Err(SyscallError::EBADF));
+        };
+        let meta = desc.try_xattr_target_fast()?;
+        let pinned = desc.try_clone().ok()?;
+        Some(Ok((pinned, meta)))
     })
 }
 
@@ -24652,6 +25373,174 @@ pub fn try_borrow_fast_leaf_slot_on_cpu(cpu: usize, pid: ProcessId) -> Option<Fa
 /// Lock order: `FilesTable` is strictly a leaf under `Process` (`PCB -> files`),
 /// so taking only `files` (and never taking `PCB` or `PROCESS_TABLE` inside `f`)
 /// preserves the canonical lock hierarchy.
+/// Lock-free read of the current task's cached soft `RLIMIT_FSIZE` from the
+/// per-CPU seqlock cache (bare-metal only; returns `None` on cache miss or
+/// hosted builds).
+#[inline]
+fn try_current_rlimit_fsize_fast() -> Option<u64> {
+    #[cfg(target_os = "none")]
+    {
+        let pid = current_pid()?;
+        let cpu = cpu_local::current_cpu_id();
+        let slot = SYSCALL_ENTRY_CACHE.get(cpu)?;
+        let current_event_seq = syscall_slow_event_seq();
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) == 0
+            && slot.event_seq.load(Ordering::Relaxed) == current_event_seq
+            && slot.pid.load(Ordering::Relaxed) == pid as u64
+        {
+            let val = slot.rlim_fsize_cur.load(Ordering::Relaxed);
+            core::sync::atomic::compiler_fence(Ordering::Acquire);
+            if slot.seq.load(Ordering::Relaxed) == s1 {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Return the calling task's current soft `RLIMIT_FSIZE` (`RLIM_INFINITY` when
+/// unlimited or when called outside process context).
+///
+/// Must NEVER be called while holding `FilesTable.lock()` or `Process.lock()`
+/// because a cache miss falls back to `PROCESS_TABLE.read() -> Process.lock()`.
+#[inline]
+pub fn current_rlimit_fsize() -> u64 {
+    if let Some(cached) = try_current_rlimit_fsize_fast() {
+        return cached;
+    }
+    let Some(pid) = current_pid() else {
+        return RLIM_INFINITY;
+    };
+    with_process_ref(pid, |p| p.lock().effective_rlimit(RLIMIT_FSIZE).rlim_cur)
+        .unwrap_or(RLIM_INFINITY)
+}
+
+/// Deliver synchronous thread-directed `SIGXFSZ` to `pid`.
+///
+/// Must be called strictly outside `Process.lock()` and `FilesTable.lock()`.
+#[inline]
+pub fn deliver_sigxfsz_to_pid(pid: ProcessId) {
+    let _ = crate::signal::send_signal_kernel_thread(pid, crate::signal::Signal::SIGXFSZ);
+}
+
+/// Deliver synchronous thread-directed `SIGXFSZ` to the calling task.
+///
+/// Must be called strictly outside `Process.lock()` and `FilesTable.lock()`.
+#[inline]
+pub fn deliver_sigxfsz_current() {
+    if let Some(pid) = current_pid() {
+        deliver_sigxfsz_to_pid(pid);
+    }
+}
+
+/// Enforce `RLIMIT_FSIZE` for a regular-file write of `len` bytes at `offset`
+/// against an explicit `limit` (matching Linux `generic_write_check_limits`):
+/// - `len == 0` or `limit == RLIM_INFINITY` -> `Ok(len)`.
+/// - `offset >= limit` -> sends `SIGXFSZ` to `pid_for_signal` (if `Some`) and
+///   returns `Err(SyscallError::EFBIG)`.
+/// - `offset < limit` -> returns `Ok(min(len, limit - offset))` without raising
+///   `SIGXFSZ` (a subsequent write starting at `limit` raises `SIGXFSZ` + `EFBIG`).
+#[inline]
+pub fn check_rlimit_fsize_write_aligned(
+    limit: u64,
+    offset: u64,
+    len: usize,
+    direct_align: Option<usize>,
+    pid_for_signal: Option<ProcessId>,
+) -> Result<usize, SyscallError> {
+    if len == 0 || limit == RLIM_INFINITY {
+        return Ok(len);
+    }
+    if offset >= limit {
+        if let Some(pid) = pid_for_signal {
+            deliver_sigxfsz_to_pid(pid);
+        }
+        return Err(SyscallError::EFBIG);
+    }
+    let avail = limit - offset;
+    if avail >= len as u64 {
+        // RLIMIT_FSIZE is non-binding for this write; preserve `len` untouched
+        // so misaligned O_DIRECT lengths still return EINVAL rather than EFBIG.
+        return Ok(len);
+    }
+    let mut allowed = avail as usize;
+    if let Some(align) = direct_align {
+        if align > 1 {
+            allowed -= allowed % align;
+            if allowed == 0 {
+                if let Some(pid) = pid_for_signal {
+                    deliver_sigxfsz_to_pid(pid);
+                }
+                return Err(SyscallError::EFBIG);
+            }
+        }
+    }
+    Ok(allowed)
+}
+
+#[inline]
+pub fn check_rlimit_fsize_write_for_limit(
+    limit: u64,
+    offset: u64,
+    len: usize,
+    pid_for_signal: Option<ProcessId>,
+) -> Result<usize, SyscallError> {
+    check_rlimit_fsize_write_aligned(limit, offset, len, None, pid_for_signal)
+}
+
+/// Enforce the calling task's soft `RLIMIT_FSIZE` for a regular-file write of
+/// `len` bytes at `offset`.
+///
+/// Must be called strictly outside `Process.lock()` and `FilesTable.lock()`.
+#[inline]
+pub fn check_rlimit_fsize_write(offset: u64, len: usize) -> Result<usize, SyscallError> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let limit = current_rlimit_fsize();
+    if limit == RLIM_INFINITY {
+        return Ok(len);
+    }
+    check_rlimit_fsize_write_for_limit(limit, offset, len, current_pid())
+}
+
+/// Enforce `RLIMIT_FSIZE` for a regular-file size change (`truncate`, `ftruncate`,
+/// size-extending `fallocate`), matching Linux `inode_newsize_ok`:
+/// - Shrinking or unchanged size (`new_size <= old_size`) is always allowed.
+/// - Growing past `limit` (`new_size > old_size && new_size > limit`) sends
+///   `SIGXFSZ` to `pid_for_signal` (if `Some`) and returns `Err(SyscallError::EFBIG)`.
+#[inline]
+pub fn check_rlimit_fsize_newsize_for_limit(
+    limit: u64,
+    old_size: u64,
+    new_size: u64,
+    pid_for_signal: Option<ProcessId>,
+) -> Result<(), SyscallError> {
+    if limit == RLIM_INFINITY || new_size <= old_size || new_size <= limit {
+        return Ok(());
+    }
+    if let Some(pid) = pid_for_signal {
+        deliver_sigxfsz_to_pid(pid);
+    }
+    Err(SyscallError::EFBIG)
+}
+
+/// Enforce the calling task's soft `RLIMIT_FSIZE` for a regular-file size change.
+///
+/// Must be called strictly outside `Process.lock()` and `FilesTable.lock()`.
+#[inline]
+pub fn check_rlimit_fsize_newsize(old_size: u64, new_size: u64) -> Result<(), SyscallError> {
+    if new_size <= old_size {
+        return Ok(());
+    }
+    let limit = current_rlimit_fsize();
+    if limit == RLIM_INFINITY {
+        return Ok(());
+    }
+    check_rlimit_fsize_newsize_for_limit(limit, old_size, new_size, current_pid())
+}
+
 #[inline]
 pub fn with_current_files_locked_on_cpu<R>(
     cpu: usize,
@@ -25049,7 +25938,7 @@ pub fn syscall_entry_prepare(
                     c.cap_permitted,
                     c.cap_inheritable,
                     c.supplementary_groups.is_empty(),
-                    !c.setgroups_denied && proc.user_ns.is_setgroups_allowed(),
+                    proc.user_ns.is_setgroups_allowed(),
                     fsuid == euid && c.dac_origins.uid().fs_matches_effective(),
                     fsgid == egid && c.dac_origins.gid().fs_matches_effective(),
                 )),
@@ -25173,6 +26062,7 @@ pub fn syscall_entry_prepare(
                             | (((proc.numa_mempolicy & 0xff) as u64) << 32)
                             | (encoded_ipc << 40)
                     },
+                    rlim_fsize_cur: proc.effective_rlimit(RLIMIT_FSIZE).rlim_cur,
                 };
                 let is_root_user_ns = proc.user_ns.is_root();
                 let has_chown = (cap_effective & (1u64 << CAP_CHOWN)) != 0;
@@ -25569,14 +26459,16 @@ pub(crate) fn request_process_exit_locked(
     // guard, so it cannot observe the post-publication normalization half-done.
     let was_runnable = proc.is_effectively_runnable_at(now_tick);
     proc.pending_exit_code.store(exit_code, Ordering::Relaxed);
-    let was_psi_sleeping = if !proc.is_sleep_uninterruptible() {
+    let cleared_sleep = if !proc.is_sleep_uninterruptible() {
         let prev_sleep = proc.take_psi_sleeping_bit();
-        proc.sleep_until_tick.store(0, Ordering::Release);
-        proc.sleep_until_ns.store(0, Ordering::Release);
-        prev_sleep
+        let had_tick = proc.sleep_until_tick.swap(0, Ordering::AcqRel) != 0;
+        let had_ns = proc.sleep_until_ns.swap(0, Ordering::AcqRel) != 0;
+        (prev_sleep, had_tick || had_ns)
     } else {
-        false
+        (false, false)
     };
+    let was_psi_sleeping = cleared_sleep.0;
+    let cleared_sleep_deadline = cleared_sleep.1;
     proc.pending_kill.store(true, Ordering::Release);
     register_emergency_alloc_pid(proc.pid);
     proc.bump_task_slow_event_seq();
@@ -25587,11 +26479,19 @@ pub(crate) fn request_process_exit_locked(
         // begins a fresh starvation-aging epoch.
         proc.enter_ready_inner_at(now_tick, false);
     }
-    if core::mem::replace(&mut proc.stopped, false) {
+    let cleared_stopped = core::mem::replace(&mut proc.stopped, false);
+    let _cleared_ptrace_stopped = core::mem::replace(&mut proc.ptrace_stopped, false);
+    proc.ptrace_stop_pending = false;
+    let _ = cleared_sleep_deadline;
+    if cleared_stopped
+        || (!proc.on_cpu.load(Ordering::Acquire) && proc.state == ProcessState::Ready)
+    {
+        // Always publish any off-CPU `Ready` fatal target (including frozen,
+        // cgroup-throttled, sleeping, or `PTRACE_O_EXITKILL` tasks whose
+        // `ptrace_stopped` was cleared immediately prior) so it is unparked
+        // from `LANE_BLOCKED` / `LANE_TIMED` into `LANE_RUNNABLE`.
         note_publication(proc.pid);
     }
-    proc.ptrace_stopped = false;
-    proc.ptrace_stop_pending = false;
     proc.finish_runnable_transition_locked(was_runnable, was_psi_sleeping, now_tick);
 
     if !was_pending || needs_ready || was_stopped {
@@ -25736,11 +26636,11 @@ enum StopBarrierState {
 }
 
 /// Return `mm.brk` for the per-CPU syscall entry cache iff `proc` is the sole
-/// owner of its `MmState` (`Arc::strong_count(&proc.mm) == 1`); otherwise return
-/// `0` so `brk(0)` falls back to the live `MmState`.
+/// address-space user of its `MmState` (`proc.mm.mm_users() <= 1`); otherwise
+/// return `0` so `brk(0)` falls back to the live `MmState`.
 #[inline]
 fn private_mm_brk_for_entry_cache(proc: &Process) -> u64 {
-    if Arc::strong_count(&proc.mm) == 1 {
+    if proc.mm.mm_users() <= 1 {
         proc.mm.try_lock().map(|m| m.brk as u64).unwrap_or(0)
     } else {
         0
@@ -25748,19 +26648,26 @@ fn private_mm_brk_for_entry_cache(proc: &Process) -> u64 {
 }
 
 /// Share `parent.mm` with `child` under the parent's `Process` lock (e.g.
-/// `CLONE_VM`), releasing any displaced child MM charge. When `child` lives in
-/// a separate thread group (`CLONE_VM` without `CLONE_THREAD`), transitioning
-/// `Arc::strong_count(&parent.mm)` past 1 must invalidate `parent`'s cached
-/// private-MM `brk(0)` immediately so future child `brk()` bumps to the child's
-/// thread-group bucket cannot leave `parent` returning a stale break.
+/// `CLONE_VM`), updating `MmLock::mm_users` and releasing any displaced child
+/// MM charge. When `child` lives in a separate thread group (`CLONE_VM` without
+/// `CLONE_THREAD`), transitioning `parent.mm.mm_users()` past 1 must invalidate
+/// `parent`'s cached private-MM `brk(0)` immediately so future child `brk()`
+/// bumps to the child's thread-group bucket cannot leave `parent` returning a
+/// stale break.
 pub(crate) fn share_parent_mm_locked(
     parent: &Process,
     child: &mut Process,
     separate_thread_group: bool,
 ) {
     if !Arc::ptr_eq(&child.mm, &parent.mm) {
+        parent.mm.inc_mm_users();
         let live_mm = Arc::clone(&parent.mm);
         let displaced_mm = core::mem::replace(&mut child.mm, live_mm);
+        if child.mm_user_counted() {
+            let _ = displaced_mm.dec_mm_users();
+        } else {
+            child.set_mm_user_counted(true);
+        }
         let freed = drop_displaced(displaced_mm);
         child.release_displaced_charge(freed);
         if separate_thread_group {
@@ -25828,7 +26735,7 @@ fn ptrace_barrier_state(proc: &Process, pid: ProcessId, generation: u64) -> Stop
     ));
     if proc.pending_kill.load(Ordering::Acquire) {
         StopBarrierState::Fatal(proc.pending_exit_code.load(Ordering::Acquire))
-    } else if proc.ptrace_stopped || proc.ptrace_listening {
+    } else if proc.ptrace_stopped || proc.ptrace_listening || proc.stopped {
         StopBarrierState::Wait
     } else {
         StopBarrierState::Resumed
@@ -25906,13 +26813,54 @@ const fn stop_barrier_step(
 /// termination instead of halting directly so callers can unwind and release
 /// any transient `Arc<Process>` references before calling `terminate_self_and_halt`.
 pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<i32> {
-    use x86_64::instructions::interrupts;
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_are_enabled() -> bool {
+        x86_64::instructions::interrupts::are_enabled()
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    #[inline(always)]
+    fn irq_are_enabled() -> bool {
+        true
+    }
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_disable() {
+        x86_64::instructions::interrupts::disable();
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    #[inline(always)]
+    fn irq_disable() {}
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_enable() {
+        x86_64::instructions::interrupts::enable();
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    #[inline(always)]
+    fn irq_enable() {}
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_enable_and_hlt() {
+        x86_64::instructions::interrupts::enable_and_hlt();
+    }
+    #[cfg(test)]
+    #[inline(always)]
+    fn irq_enable_and_hlt() {
+        extern crate std;
+        std::thread::yield_now();
+    }
+    #[cfg(all(feature = "host_harness", not(test)))]
+    #[inline(always)]
+    fn irq_enable_and_hlt() {
+        core::hint::spin_loop();
+    }
 
     notify_job_stopped(pid);
-    let entered_with_interrupts = interrupts::are_enabled();
+    let entered_with_interrupts = irq_are_enabled();
     let mut attempted_schedule = false;
     loop {
-        interrupts::disable();
+        irq_disable();
         assert_eq!(current_pid(), Some(pid));
         let mut notify_tracer: Option<(ProcessId, u8, u8)> = None;
         let mut refresh_uid_creds: Option<Arc<SharedCredentials>> = None;
@@ -25949,7 +26897,7 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                             }
                         }
                     }
-                    if (proc.ptrace_stopped || proc.ptrace_listening)
+                    if (proc.ptrace_stopped || proc.ptrace_listening || proc.stopped)
                         && !proc.pending_kill.load(Ordering::Acquire)
                         && proc.state != ProcessState::Stopped
                     {
@@ -25996,7 +26944,7 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
             },
         };
         if let Some(creds_arc) = refresh_uid_creds {
-            interrupts::enable();
+            irq_enable();
             let ruid = creds_arc.begin_authorization().read().uid;
             if let Some(arc) = get_process(pid) {
                 let mut proc = arc.lock();
@@ -26008,27 +26956,27 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
             continue;
         }
         if let Some((tpid, stop_sig, stop_ev)) = notify_tracer {
-            interrupts::enable();
+            irq_enable();
             notify_tracer_of_ptrace_event(tpid, pid, stop_sig, stop_ev);
-            interrupts::disable();
+            irq_disable();
         }
         match stop_barrier_step(obs, attempted_schedule) {
             StopBarrierStep::ReturnResumed => {
                 if entered_with_interrupts {
-                    interrupts::enable();
+                    irq_enable();
                 }
                 return None;
             }
             StopBarrierStep::ReturnFatal(code) => {
                 if entered_with_interrupts {
-                    interrupts::enable();
+                    irq_enable();
                 }
                 return Some(code);
             }
             StopBarrierStep::HaltParked => {
                 let cpu_id = cpu_local::current_cpu_id();
                 trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
-                interrupts::enable_and_hlt();
+                irq_enable_and_hlt();
                 trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
                 // Immediately restore Active clock after physical wake so
                 // subsequent observation, tracer notify, or scheduling runs
@@ -26037,7 +26985,7 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                 attempted_schedule = false;
             }
             StopBarrierStep::ScheduleOrRetry => {
-                interrupts::enable();
+                irq_enable();
                 if crate::scheduler_hook::process_deferred_work_ready()
                     && !cpu_local::current_cpu().in_irq()
                 {
@@ -26296,7 +27244,7 @@ pub fn resume_job_control_locked(
         proc.ptrace_group_stop_sig = 0;
         return false;
     }
-    if !proc.stopped && proc.state != ProcessState::Stopped {
+    if !proc.stopped && !proc.ptrace_listening && proc.state != ProcessState::Stopped {
         return false;
     }
     proc.ptrace_group_stop_sig = 0;
@@ -26401,6 +27349,11 @@ pub(crate) fn resume_ptrace_stop_locked(
     }
     if make_ready {
         proc.enter_ready_inner_at(now_tick, false);
+        if !proc.on_cpu.load(Ordering::Acquire) && proc.state == ProcessState::Ready {
+            // `enter_ready_inner_at` skips publication if `state` was already
+            // `Ready` while `ptrace_stopped` had parked the task off `LANE_RUNNABLE`.
+            note_publication(proc.pid);
+        }
     }
     proc.finish_runnable_transition_locked(was_runnable, was_psi_sleeping, now_tick);
     make_ready
@@ -27870,6 +28823,9 @@ const NPROC_KIND_LIVE_GROUP: u8 = 1;
 const NPROC_KIND_FROZEN: u8 = 2;
 const NPROC_KIND_PENDING_GROUP: u8 = 3;
 const NPROC_FLAG_EXCEEDED: u8 = 0b100;
+/// Bit 7 of `Process.nproc_flags`: set while this PCB owns one `mm_users`
+/// reference on `self.mm` (`kc-process-4` / `kc-process-6`).
+const PROC_FLAG_MM_USER_COUNTED: u8 = 1 << 7;
 
 impl Process {
     #[inline]
@@ -27913,13 +28869,14 @@ impl Process {
     #[inline]
     pub(crate) fn set_nproc_live_group(&mut self, observed_uid_epoch: u32) {
         self.nproc_data = observed_uid_epoch;
-        self.nproc_flags = NPROC_KIND_LIVE_GROUP;
+        self.nproc_flags = (self.nproc_flags & PROC_FLAG_MM_USER_COUNTED) | NPROC_KIND_LIVE_GROUP;
     }
 
     #[inline]
     pub(crate) fn set_nproc_pending_group(&mut self, admission_uid_epoch: u32) {
         self.nproc_data = admission_uid_epoch;
-        self.nproc_flags = NPROC_KIND_PENDING_GROUP;
+        self.nproc_flags =
+            (self.nproc_flags & PROC_FLAG_MM_USER_COUNTED) | NPROC_KIND_PENDING_GROUP;
     }
 
     #[inline]
@@ -27937,7 +28894,7 @@ impl Process {
     #[inline]
     pub(crate) fn reset_task_nproc_locked(&mut self) {
         self.nproc_data = 0;
-        self.nproc_flags = NPROC_KIND_UNCHARGED;
+        self.nproc_flags = (self.nproc_flags & PROC_FLAG_MM_USER_COUNTED) | NPROC_KIND_UNCHARGED;
     }
 
     /// Materialize any pending group real-UID transition into this task's
@@ -28898,7 +29855,8 @@ impl Process {
         match frozen_uid {
             Some(host_uid) => {
                 self.nproc_data = host_uid;
-                self.nproc_flags = NPROC_KIND_FROZEN;
+                self.nproc_flags =
+                    (self.nproc_flags & PROC_FLAG_MM_USER_COUNTED) | NPROC_KIND_FROZEN;
             }
             None => self.reset_task_nproc_locked(),
         }
@@ -29140,6 +30098,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        let _ = self.detach_mm_user_locked();
         if !self.nproc_is_uncharged() {
             let release = self.detach_nproc_for_release_locked();
             drop(release);
@@ -29527,8 +30486,6 @@ pub struct Credentials {
     pub cap_ambient: u64,
     /// Retain `cap_permitted` across root -> non-root UID transitions (`PR_SET_KEEPCAPS`).
     pub keepcaps: bool,
-    /// Sticky `/proc/<pid>/setgroups` = "deny" flag (required for unprivileged userns `gid_map`).
-    pub setgroups_denied: bool,
     pub supplementary_groups: AdmittedVec<u32>,
     pub(crate) dac_origins: DacOrigins,
 }
@@ -29553,7 +30510,6 @@ impl Credentials {
             cap_bounding: CAP_VALID_MASK,
             cap_ambient: 0,
             keepcaps: false,
-            setgroups_denied: false,
             supplementary_groups: AdmittedVec::new(HeapClass::CoreProcess),
             dac_origins: DacOrigins::default(),
         }
@@ -29579,7 +30535,6 @@ impl Credentials {
             cap_bounding: src.cap_bounding,
             cap_ambient: src.cap_ambient,
             keepcaps: src.keepcaps,
-            setgroups_denied: src.setgroups_denied,
             dac_origins: src.dac_origins,
             supplementary_groups,
         })
@@ -29771,7 +30726,6 @@ pub struct FullCredentialsSnapshot {
     pub cap_bounding: u64,
     pub cap_ambient: u64,
     pub keepcaps: bool,
-    pub setgroups_denied: bool,
 }
 
 impl FullCredentialsSnapshot {
@@ -29791,7 +30745,6 @@ impl FullCredentialsSnapshot {
             cap_bounding: c.cap_bounding,
             cap_ambient: c.cap_ambient,
             keepcaps: c.keepcaps,
-            setgroups_denied: c.setgroups_denied,
         }
     }
     pub fn from_creds_in_ns(c: &Credentials, ns: &crate::UserNamespace) -> Self {
@@ -29812,7 +30765,6 @@ impl FullCredentialsSnapshot {
             cap_bounding: c.cap_bounding,
             cap_ambient: c.cap_ambient,
             keepcaps: c.keepcaps,
-            setgroups_denied: c.setgroups_denied,
         }
     }
 }
@@ -31872,47 +32824,33 @@ fn normalize_groups(groups: &mut AdmittedVec<u32>) {
 /// Maximum number of supplementary groups per process (aligned with Linux `NGROUPS_MAX = 65536`).
 pub const NGROUPS_MAX: usize = 65_536;
 
-/// 设置当前进程的附属组列表
-///
-/// 会自动去重并排序，方便后续查找。
-/// 最多保留 NGROUPS_MAX 个组以防止资源耗尽。
-///
-/// # Security
-///
-/// 只有 root 进程 (euid == 0) 可以修改附属组列表。
-/// 非特权进程调用此函数将静默失败（返回 None）。
-///
-/// # Arguments
-/// * `groups` - 新的附属组列表
-///
-/// # Returns
-/// 成功返回 Some(())，没有当前进程或权限不足返回 None
-/// Mark `/proc/<pid>/setgroups` as `"deny"` (sticky, Linux user_namespaces(7)).
-pub fn set_process_setgroups_denied(pid: ProcessId) -> Result<(), CredentialsError> {
-    let process = get_process(pid).ok_or(CredentialsError::NoCurrentProcess)?;
-    let (credentials, user_ns) = {
-        let proc = process.lock();
-        (Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns))
-    };
-    let ns_changed = if !user_ns.is_root() {
-        user_ns.set_setgroups_denied()
-    } else {
-        false
-    };
-    let res = credentials.mutate(|creds| {
-        if creds.setgroups_denied {
-            Ok(CredentialMutation::Unchanged(()))
-        } else {
-            creds.setgroups_denied = true;
-            Ok(CredentialMutation::Changed(()))
-        }
-    });
-    if ns_changed {
+/// Atomically mark `user_ns` as `setgroups = "deny"` (sticky, Linux
+/// `user_namespaces(7)`), serialized against concurrent `gid_map` writes.
+pub fn set_user_ns_setgroups_denied(
+    user_ns: &Arc<crate::user_namespace::UserNamespace>,
+) -> Result<(), CredentialsError> {
+    let transitioned = user_ns
+        .try_set_setgroups_denied()
+        .map_err(|_| CredentialsError::PermissionDenied)?;
+    if transitioned {
         bump_syscall_slow_event_seq();
     }
-    res
+    Ok(())
 }
 
+/// Mark `/proc/<pid>/setgroups` as `"deny"` (sticky, Linux user_namespaces(7)).
+///
+/// `kc-process-8`: setgroups denial belongs exclusively to a non-root
+/// `UserNamespace` (never a sticky per-credential flag), and writing `"deny"`
+/// in the initial (root) user namespace or after `gid_map` is written returns
+/// `PermissionDenied` (`EPERM`).
+pub fn set_process_setgroups_denied(pid: ProcessId) -> Result<(), CredentialsError> {
+    let process = get_process(pid).ok_or(CredentialsError::NoCurrentProcess)?;
+    let user_ns = Arc::clone(&process.lock().user_ns);
+    set_user_ns_setgroups_denied(&user_ns)
+}
+
+/// Update the calling process's supplementary group list (`setgroups(2)`).
 pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), CredentialsError> {
     if groups.len() > NGROUPS_MAX {
         return Err(CredentialsError::TooManyGroups);
@@ -31924,7 +32862,7 @@ pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), Credential
         (Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns))
     };
     let old = credentials.mutate(|creds| {
-        if creds.setgroups_denied || !user_ns.is_setgroups_allowed() || !creds.has_cap(CAP_SETGID) {
+        if !user_ns.is_setgroups_allowed() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
 
@@ -31969,7 +32907,7 @@ pub fn add_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
         (Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns))
     };
     credentials.mutate(|creds| {
-        if creds.setgroups_denied || !user_ns.is_setgroups_allowed() || !creds.has_cap(CAP_SETGID) {
+        if !user_ns.is_setgroups_allowed() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
 
@@ -32014,7 +32952,7 @@ pub fn remove_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
         (proc.shared_credentials(), Arc::clone(&proc.user_ns))
     };
     credentials.mutate(|creds| {
-        if creds.setgroups_denied || !user_ns.is_setgroups_allowed() || !creds.has_cap(CAP_SETGID) {
+        if !user_ns.is_setgroups_allowed() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
         let gid = creds.group_for_edit(&user_ns, gid)?;
@@ -32031,10 +32969,7 @@ pub fn remove_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
 /// 获取当前进程的umask
 pub fn current_umask() -> Option<u16> {
     let pid = current_pid()?;
-    let table = PROCESS_TABLE.lock();
-    let slot = table.get(pid)?;
-    let proc = slot.as_ref()?.lock();
-    Some(proc.fs.umask())
+    with_process_ref(pid, |proc_arc| proc_arc.lock().fs.umask())
 }
 
 /// 设置当前进程的umask，返回旧的umask
@@ -32059,12 +32994,7 @@ pub fn current_has_cap_rights(rights: cap::CapRights) -> bool {
     let Some(pid) = current_pid() else {
         return false;
     };
-    let table = PROCESS_TABLE.read();
-    let Some(Some(process)) = table.get(pid) else {
-        return false;
-    };
-    let authorized = process.lock().has_cap_rights(rights);
-    authorized
+    with_process_ref(pid, |process| process.lock().has_cap_rights(rights)).unwrap_or(false)
 }
 
 // ========== Seccomp/Pledge 沙箱访问 ==========
@@ -32681,7 +33611,7 @@ pub fn leave_lazy_kernel_cr3(pid: ProcessId) {
         (
             proc.memory_space,
             proc.user_memory_space,
-            Arc::strong_count(&proc.mm) == 1,
+            proc.mm.mm_users() <= 1,
             proc.membarrier_global_registered_hint(),
         )
     };
@@ -36747,12 +37677,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // Probe and descriptor cleanup already completed while schedulable.
         crate::time::cleanup_thread_posix_timers(pid, generation);
         if last_live {
-            // Wake any poll/select/epoll waiters watching a pidfd for this thread group.
-            if crate::wait_key::has_active_waiters() {
-                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));
-            }
             // Reclaim all interval timers, POSIX timers, and POSIX MQ notifications
-            // owned by this process.
+            // owned by this process. (PidFd `POLLIN` readiness is notified once
+            // `teardown_done && members() == 1 && !ptrace_exit_pending_reap` in
+            // `notify_parent_of_group_exit` so `poll(pidfd)` + `waitid(P_PIDFD,
+            // WNOHANG)` never observes `POLLIN` mid-teardown.)
             own_group.disarm_cpu_itimers();
             crate::time::cleanup_all_timers_for_process(tgid);
             crate::ipc_sysv::cleanup_mq_notify_for_process(tgid, own_group.id());
@@ -36982,7 +37911,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         if can_detach_mm {
             let has_shared_mm = {
                 let proc = process.lock();
-                proc.memory_space != 0 && Arc::strong_count(&proc.mm) > 1
+                proc.memory_space != 0 && proc.mm.mm_users() > 1
             };
             if has_shared_mm {
                 if self_exit_mm {
@@ -37595,6 +38524,17 @@ fn notify_parent_of_group_exit(
     leader_group: &Arc<ThreadGroup>,
     self_exit_on_cpu: bool,
 ) {
+    // Wake any poll/select/epoll/io_uring waiters watching a pidfd for this
+    // thread group unconditionally at entry — strictly outside `PROCESS_TABLE`
+    // and BEFORE the cross-process adoption stand-down check below, so a
+    // concurrent `reparent_orphans` -> `transfer_notified_parent_locked` can
+    // never cause `WaitKey::PidFd` notification to be skipped. Every caller
+    // has already published `Zombie && teardown_done && members() == 1 &&
+    // !ptrace_exit_pending_reap` prior to claiming parent notification.
+    if crate::wait_key::has_active_waiters() {
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(leader_pid as u64));
+    }
+
     struct LiveLeaderHandle {
         leader_arc: ProcessArc,
         can_autoreap: bool,
@@ -37978,14 +38918,15 @@ pub(crate) fn commit_exec_memory_space_swap(
     crate::syscall::uring_security::ExecPerfDetach,
 ) {
     // Fast path for standalone execs: when we are NOT detaching from a shared
-    // vfork mm and `Arc::strong_count(&proc.mm) == 1` while holding `proc.lock()`,
-    // no other live task or zombie can reference `old_space`. Commit without
-    // touching `PROCESS_TABLE` or locking any other PCB.
+    // vfork mm and `proc.mm.mm_users() <= 1` while holding `proc.lock()`, no
+    // other task owns `old_space` (even if `khugepaged`/swap temporarily holds
+    // an `Arc<MmLock>` pin). Commit without touching `PROCESS_TABLE` or
+    // locking any other PCB (`kc-process-4` / `kc-process-6`).
     if detached_mm.is_none() {
         loop {
             let mut proc = process.lock();
             let old_space = proc.memory_space;
-            let sole_owner = old_space == 0 || Arc::strong_count(&proc.mm) == 1;
+            let sole_owner = old_space == 0 || proc.mm.mm_users() <= 1;
             if !sole_owner {
                 break;
             }
@@ -38026,35 +38967,79 @@ pub(crate) fn commit_exec_memory_space_swap(
                 perf_detach,
             );
         }
+    } else if let Some((new_mm, res)) = detached_mm {
+        // O(1) vfork-detach path (`kc-process-6`): `commit_detached_mm`
+        // atomically decrements `displaced.mm_users` under `process.lock()`,
+        // linearizing strictly against `cleanup_zombie()` and
+        // `detach_vfork_child_shared_vm()` without touching `PROCESS_TABLE`.
+        let (old_space, old_user_space, displaced, remaining_old_users, old_exec_gen, perf_detach) = {
+            let mut proc = process.lock();
+            let old_space = proc.memory_space;
+            let old_user_space = proc.user_memory_space;
+            let old_exec_gen = proc.mm.exec_gen();
+            let exec_proc_gen = proc.generation;
+            let exec_cpu_ns = proc.cpu_time.saturating_mul(1_000_000);
+            let new_revocation_gen = if at_secure {
+                proc.thread_group.record_perf_exec_revocation(exec_cpu_ns)
+            } else {
+                proc.thread_group.perf_exec_revocation_gen()
+            };
+            let perf_detach = crate::syscall::uring_security::ExecPerfDetach {
+                pid,
+                generation: exec_proc_gen,
+                old_exec_gen,
+                new_revocation_gen,
+                exec_cpu_ns,
+                revoked_unpriv: at_secure,
+            };
+            let (displaced, remaining_old_users) = proc.commit_detached_mm(new_mm, res);
+            proc.memory_space = new_memory_space;
+            proc.user_memory_space = new_user_memory_space;
+            proc.clear_exec_loading_space();
+            (
+                old_space,
+                old_user_space,
+                displaced,
+                remaining_old_users,
+                old_exec_gen,
+                perf_detach,
+            )
+        };
+        let owns_old_space = old_space != 0 && remaining_old_users == 0;
+        let returned_old_mm = if owns_old_space {
+            Some(displaced)
+        } else {
+            drop(displaced);
+            None
+        };
+        return (
+            old_space,
+            old_user_space,
+            owns_old_space,
+            returned_old_mm,
+            old_exec_gen,
+            perf_detach,
+        );
     }
 
-    // Shared-mm / vfork-detach slow path: serialize against sibling slow-path
-    // execs with `SHARED_AS_SWAP_LOCK` and against `cleanup_zombie()` /
-    // `detach_vfork_child_shared_vm()` via `PROCESS_TABLE.read()` (never the
-    // global `PROCESS_TABLE.lock()` write lock, so `get_process()` never stalls).
+    // Shared-mm in-place slow path (`detached_mm.is_none()` with `mm_users > 1`):
+    // serialize against sibling slow-path execs with `SHARED_AS_SWAP_LOCK` and
+    // against `cleanup_zombie()` via `PROCESS_TABLE.read()`.
     let _swap_guard = SHARED_AS_SWAP_LOCK.lock();
-    let (table, old_space, old_user_space, displaced_old_mm, old_exec_gen, perf_detach) = loop {
+    let (table, old_space, old_user_space, old_exec_gen, perf_detach) = loop {
         let table = PROCESS_TABLE.read();
         let mut proc = process.lock();
         let old_space = proc.memory_space;
         let old_user_space = proc.user_memory_space;
         let old_exec_gen = proc.mm.exec_gen();
-        if detached_mm.is_none() {
-            // Only non-indexed mm metadata changes here. Avoid allocating or
-            // republishing a VMA table under PROCESS_TABLE. A busy mm causes
-            // both outer guards to drop on retry, before any state changes.
-            let Some(mut mm) = proc.mm.try_lock_mut_for_fault() else {
-                drop(proc);
-                drop(table);
-                core::hint::spin_loop();
-                continue;
-            };
-            mm.apply_exec_access(at_secure, &proc.user_ns);
-        }
-        // Only mutate perf revocation generation AFTER the fallible MM lock
-        // retry above has succeeded (zero partial retries). Captures task
-        // generation, old exec_gen, revocation generation, and CPU-time cutoff
-        // for deferred ledger draining in `syscall/exec.rs` outside PCB locks.
+        let Some(mut mm) = proc.mm.try_lock_mut_for_fault() else {
+            drop(proc);
+            drop(table);
+            core::hint::spin_loop();
+            continue;
+        };
+        mm.apply_exec_access(at_secure, &proc.user_ns);
+        drop(mm);
         let exec_proc_gen = proc.generation;
         let exec_cpu_ns = proc.cpu_time.saturating_mul(1_000_000);
         let new_revocation_gen = if at_secure {
@@ -38070,19 +39055,10 @@ pub(crate) fn commit_exec_memory_space_swap(
             exec_cpu_ns,
             revoked_unpriv: at_secure,
         };
-        // The mm guard publishes the generation before either root is visible.
-        let displaced = detached_mm.map(|(new_mm, res)| proc.commit_detached_mm(new_mm, res));
         proc.memory_space = new_memory_space;
         proc.user_memory_space = new_user_memory_space;
         proc.clear_exec_loading_space();
-        break (
-            table,
-            old_space,
-            old_user_space,
-            displaced,
-            old_exec_gen,
-            perf_detach,
-        );
+        break (table, old_space, old_user_space, old_exec_gen, perf_detach);
     };
     let still_shared = old_space != 0
         && table.iter().enumerate().any(|(idx, slot)| {
@@ -38095,43 +39071,34 @@ pub(crate) fn commit_exec_memory_space_swap(
             })
         });
     let owns_old_space = old_space != 0 && !still_shared;
-    // When another non-Terminated task still references `old_space`, it also
-    // holds a live `Arc` to `displaced_old_mm`. Dropping our clone before
-    // releasing `PROCESS_TABLE` is a pure atomic decrement (never frees
-    // `MmState`) and guarantees a subsequent `cleanup_zombie` on that surviving
-    // owner observes `Arc::strong_count(&mm) == 1`.
-    let returned_old_mm = if owns_old_space {
-        displaced_old_mm
-    } else {
-        drop(displaced_old_mm);
-        None
-    };
     drop(table);
     drop(_swap_guard);
     (
         old_space,
         old_user_space,
         owns_old_space,
-        returned_old_mm,
+        None,
         old_exec_gen,
         perf_detach,
     )
 }
 
 /// N4: Detach an exiting `CLONE_VFORK | CLONE_VM` child from its shared address
-/// space and shared `MmState` under `PROCESS_TABLE.lock()` BEFORE waking the
-/// suspended vfork parent, while keeping the zombie waitable in `PROCESS_TABLE`.
+/// space and shared `MmState` BEFORE waking the suspended vfork parent, while
+/// keeping the zombie waitable in `PROCESS_TABLE`.
 ///
-/// Only detaches when at least one other non-Terminated task still references
-/// `memory_space`. If this child is the sole remaining owner (e.g. parent died
-/// and was reaped first), it retains `memory_space` and `mm` so `cleanup_zombie`
-/// performs the final cgroup uncharge and page-table release.
+/// Uses atomic `MmLock::try_dec_mm_users_if_gt_1()` under `process.lock()`
+/// only (O(1), zero `PROCESS_TABLE.lock()`, zero table scan — `kc-process-6`).
+/// Only detaches when at least one other task still owns `mm_users` on `mm`.
+/// If this child is the sole remaining owner (`mm_users <= 1`), it retains
+/// `memory_space` and `mm` so early exit teardown or `cleanup_zombie` performs
+/// the final cgroup uncharge and page-table release.
 pub(crate) fn detach_vfork_child_shared_vm(pid: ProcessId, process: &ProcessArc) -> bool {
     detach_vfork_child_shared_vm_with_replacement(pid, process, detached_zombie_mm())
 }
 
 fn detach_vfork_child_shared_vm_with_replacement(
-    pid: ProcessId,
+    _pid: ProcessId,
     process: &ProcessArc,
     replacement_mm: Option<Arc<MmLock>>,
 ) -> bool {
@@ -38142,40 +39109,22 @@ fn detach_vfork_child_shared_vm_with_replacement(
     let Some(replacement_mm) = replacement_mm else {
         return false;
     };
-    let table = PROCESS_TABLE.lock();
-    let ms = {
-        let proc = process.lock();
-        proc.memory_space
-    };
-    if ms == 0 {
-        return false;
-    }
-    let still_shared = table.iter().enumerate().any(|(idx, slot)| {
-        if idx == pid {
-            return false;
-        }
-        slot.as_ref().is_some_and(|other_arc| {
-            let other = other_arc.lock();
-            other.memory_space == ms && other.state != ProcessState::Terminated
-        })
-    });
-    if !still_shared {
-        return false;
-    }
     let displaced_mm = {
         let mut proc = process.lock();
-        if proc.memory_space != ms {
+        if proc.memory_space == 0 || !proc.mm_user_counted() {
             return false;
         }
+        if !proc.mm.try_dec_mm_users_if_gt_1() {
+            return false;
+        }
+        proc.set_mm_user_counted(false);
         proc.memory_space = 0;
         proc.user_memory_space = 0;
         core::mem::replace(&mut proc.mm, replacement_mm)
     };
-    // Safe under `PROCESS_TABLE.lock()`: `still_shared == true` proves another
-    // live/zombie task in `table` holds a strong reference to the shared `MmState`,
-    // so dropping `displaced_mm` only decrements the atomic refcount.
+    // Drop outside `process.lock()`: `try_dec_mm_users_if_gt_1()` succeeded, so
+    // another live/zombie task still holds a strong reference to `displaced_mm`.
     drop(displaced_mm);
-    drop(table);
     true
 }
 
@@ -38351,36 +39300,89 @@ pub(crate) fn console_tty_take_signals() -> (JobGroup, u64, u64) {
 
 /// TIOCSPGRP resolves to the existing job while the table is stable. A
 /// concurrent exit can make this snapshot empty, never retarget it.
+/// Uses `PGRP_INDEX` for O(|pgrp|) lookup (`kc-process-6`).
 pub(crate) fn job_in_session(pgid: ProcessId, caller: JobGroup) -> Option<JobGroup> {
     let table = PROCESS_TABLE.read();
-    for arc in table.iter().flatten() {
+    let mut found = None;
+    for_each_pgrp_leader_in_table(pgid, &table, |leader_pid, arc| {
         let proc = arc.lock();
-        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
-            continue;
+        let alive = match proc.state {
+            ProcessState::Terminated => false,
+            ProcessState::Zombie => proc.tgid == leader_pid && proc.thread_group.live() > 0,
+            _ => true,
+        };
+        if alive {
+            let job = proc.thread_group.job();
+            if job.pgid == pgid && job.same_session(caller) {
+                found = Some(job);
+                return false;
+            }
         }
-        let job = proc.thread_group.job();
-        if job.pgid == pgid && job.same_session(caller) {
-            return Some(job);
+        true
+    });
+    found
+}
+
+/// Lookup an existing live process group `new_pgid` in `caller_job`'s session
+/// under a caller-held `PROCESS_TABLE` guard in O(|pgrp|) time using
+/// `PGRP_INDEX` (`kc-process-6`), preserving `PgidNsIdentity` capture for
+/// `setpgid(2)`.
+pub(crate) fn find_job_in_session_locked(
+    table: &[Option<ProcessArc>],
+    new_pgid: ProcessId,
+    caller_job: JobGroup,
+) -> Result<Option<(JobGroup, PgidNsIdentity)>, crate::syscall::SyscallError> {
+    let mut result: Result<Option<(JobGroup, PgidNsIdentity)>, crate::syscall::SyscallError> =
+        Ok(None);
+    for_each_pgrp_leader_in_table(new_pgid, table, |leader_pid, arc| {
+        let p = arc.lock();
+        let alive = match p.state {
+            ProcessState::Terminated => false,
+            ProcessState::Zombie => p.tgid == leader_pid && p.thread_group.live() > 0,
+            _ => true,
+        };
+        if !alive {
+            return true;
         }
-    }
-    None
+        let (job, id) = p.thread_group.job_and_pgid_ns_identity();
+        if job.pgid == new_pgid && job.same_session(caller_job) {
+            if p.tgid == new_pgid && p.pid == p.tgid && id.is_empty() {
+                match p.try_capture_pid_ns_identity() {
+                    Ok(captured) => {
+                        result = Ok(Some((job, captured)));
+                        return false;
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        return false;
+                    }
+                }
+            } else {
+                result = Ok(Some((job, id)));
+                return false;
+            }
+        }
+        true
+    });
+    result
 }
 
 /// POSIX orphaned process group check: a process group `job` is orphaned iff
 /// NO live member of `job` (matching session and process-group generations)
 /// has a live parent in a DIFFERENT process group belonging to the SAME
-/// session.
+/// session. Uses `PGRP_INDEX` under `PROCESS_TABLE.read()` for O(|pgrp|) cost
+/// (`kc-process-6`).
 pub(crate) fn is_orphaned_pgrp(job: JobGroup) -> bool {
     if job.pgid == 0 || job.sid == 0 || job.generation() == 0 {
         return true;
     }
-    let table = PROCESS_TABLE.lock();
-    for (slot_pid, slot) in table.iter().enumerate() {
-        let Some(arc) = slot else { continue };
+    let table = PROCESS_TABLE.read();
+    let mut orphaned = true;
+    let check_member = |slot_pid: ProcessId, arc: &ProcessArc| -> bool {
         let (is_member, ppid) = {
             let proc = arc.lock();
             if proc.state == ProcessState::Terminated {
-                continue;
+                return true;
             }
             // A thread-group leader that called `SYS_exit` while worker threads
             // remain alive stays in `PROCESS_TABLE` as a `Zombie` holding the
@@ -38398,27 +39400,54 @@ pub(crate) fn is_orphaned_pgrp(job: JobGroup) -> bool {
             }
         };
         if !is_member || ppid == 0 {
-            continue;
+            return true;
         }
         let Some(parent_arc) = table.get(ppid).and_then(Option::as_ref) else {
-            continue;
+            return true;
         };
         if Arc::ptr_eq(arc, parent_arc) {
-            continue;
+            return true;
         }
         let parent = parent_arc.lock();
         if matches!(
             parent.state,
             ProcessState::Zombie | ProcessState::Terminated
         ) {
-            continue;
+            return true;
         }
         let parent_job = parent.thread_group.job();
         if parent_job.same_session(job) && parent_job != job {
+            return false; // Found non-orphaning parent -> NOT orphaned
+        }
+        true
+    };
+    for_each_pgrp_leader_in_table(job.pgid, &table, |leader_pid, leader_arc| {
+        if !check_member(leader_pid, leader_arc) {
+            orphaned = false;
             return false;
         }
-    }
-    true
+        let group = {
+            let p = leader_arc.lock();
+            (p.thread_group.members() > 1).then(|| Arc::clone(&p.thread_group))
+        };
+        if let Some(group) = group {
+            group.for_each_member_in_table(&table, |member_pid, member_arc| {
+                if member_pid == leader_pid {
+                    return true;
+                }
+                if !check_member(member_pid, member_arc) {
+                    orphaned = false;
+                    return false;
+                }
+                true
+            });
+            if !orphaned {
+                return false;
+            }
+        }
+        true
+    });
+    orphaned
 }
 
 /// Notify the parent of `child_pid` that the child stopped (`stopped == true`)
@@ -38454,7 +39483,7 @@ pub(crate) fn notify_job_parent_if_current(
         (p.tgid, p.thread_group.id())
     });
     let (leader_pid, parent_pid, parent_arc, child_host_uid, child_pid_ns_chain) = {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         let resolved_arc = match table.get(child_pid).and_then(Option::as_ref) {
             Some(child_arc) if expected.is_none_or(|orig| Arc::ptr_eq(orig, child_arc)) => {
                 Some(Arc::clone(child_arc))
@@ -39204,16 +40233,13 @@ pub(crate) fn wake_group_child_waiters(group: &Arc<ThreadGroup>, child_pid: Proc
     let mut woke = false;
     let table = PROCESS_TABLE.read();
     let now_tick = crate::get_ticks();
-    for slot in table.iter() {
-        let Some(arc) = slot else {
-            continue;
-        };
+    group.for_each_member_in_table(&table, |_member_pid, arc| {
         let mut proc = arc.lock();
-        if !Arc::ptr_eq(&proc.thread_group, group) {
-            continue;
+        if Arc::ptr_eq(&proc.thread_group, group) {
+            woke |= proc.wake_for_child_exit(child_pid, now_tick);
         }
-        woke |= proc.wake_for_child_exit(child_pid, now_tick);
-    }
+        true
+    });
     woke
 }
 
@@ -39254,12 +40280,10 @@ fn select_process_directed_target_locked(
 ) -> ProcessId {
     let draining = group.exec_draining();
     let mut preferred_live = false;
+    let mut preferred_unblocked = false;
     let mut first_unblocked = None;
     let mut first_live = None;
-    for (member, slot) in table.iter().enumerate() {
-        let Some(arc) = slot else {
-            continue;
-        };
+    group.for_each_member_in_table(table, |member, arc| {
         let proc = arc.lock();
         if !Arc::ptr_eq(&proc.thread_group, group)
             || matches!(
@@ -39269,7 +40293,7 @@ fn select_process_directed_target_locked(
             || (draining && proc.tgid != member)
             || proc.needs_exit_progress()
         {
-            continue;
+            return true;
         }
         // Linux `wants_signal()`: any live thread that leaves the signal
         // unblocked — or is actively awaiting it in `rt_sigtimedwait` — can
@@ -39278,13 +40302,18 @@ fn select_process_directed_target_locked(
         drop(proc);
         if member == pid {
             if unblocked {
-                return pid;
+                preferred_unblocked = true;
+                return false;
             }
             preferred_live = true;
         } else if unblocked && first_unblocked.is_none() {
             first_unblocked = Some(member);
         }
         first_live.get_or_insert(member);
+        true
+    });
+    if preferred_unblocked {
+        return pid;
     }
     first_unblocked
         .or(preferred_live.then_some(pid))
@@ -39353,51 +40382,57 @@ pub(crate) fn propagate_pinned_job_control(
     // the call site. A sole survivor here can be a different member.
     // Flush stopped-sibling notifications in stack batches outside
     // `PROCESS_TABLE` so groups with >32 threads never drop a notification.
+    // Use a member-PID cursor (resuming in O(1) when still linked, or cleanly
+    // restarting from head while skipping already-stopped siblings if the
+    // cursor member was concurrently reaped) instead of an ordinal skip count.
     let mut stopped_siblings = [0usize; 32];
-    let mut cursor = 0usize;
+    let mut resume_cursor: Option<u16> = None;
     let mut kick = false;
     loop {
         let mut stopped_count = 0usize;
         let mut done = true;
         {
             let table = PROCESS_TABLE.read();
-            for (member, slot) in table.iter().enumerate().skip(cursor) {
-                let Some(arc) = slot else {
-                    continue;
-                };
-                if Arc::ptr_eq(arc, selected) {
-                    continue;
-                }
-                let mut proc = arc.lock();
-                if !Arc::ptr_eq(&proc.thread_group, group)
-                    || matches!(
-                        proc.state,
-                        ProcessState::Provisioning
-                            | ProcessState::Zombie
-                            | ProcessState::Terminated
-                    )
-                {
-                    continue;
-                }
-                if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
-                    break;
-                }
-                if resume {
-                    let generation = proc.generation;
-                    kick |= resume_job_control_locked(&mut proc, member, generation);
-                } else {
-                    // A posted fatal exit wins over the stop (RF178-35 precedence).
-                    if try_mark_job_control_stopped_locked(&mut proc) {
+            group.for_each_member_in_table_from(
+                &table,
+                resume_cursor,
+                |member, arc, has_more, next_hint| {
+                    if Arc::ptr_eq(arc, selected) {
+                        return true;
+                    }
+                    let mut proc = arc.lock();
+                    if !Arc::ptr_eq(&proc.thread_group, group)
+                        || matches!(
+                            proc.state,
+                            ProcessState::Provisioning
+                                | ProcessState::Zombie
+                                | ProcessState::Terminated
+                        )
+                    {
+                        return true;
+                    }
+                    if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+                        return false;
+                    }
+                    if resume {
+                        let generation = proc.generation;
+                        kick |= resume_job_control_locked(&mut proc, member, generation);
+                    } else if !proc.stopped && try_mark_job_control_stopped_locked(&mut proc) {
+                        // A posted fatal exit wins over the stop (RF178-35 precedence).
+                        if let Some(stop_sig) = group.peek_stop_event() {
+                            proc.ptrace_group_stop_sig = stop_sig;
+                        }
                         stopped_siblings[stopped_count] = member;
                         stopped_count += 1;
-                        if stopped_count == stopped_siblings.len() {
-                            cursor = member + 1;
+                        if stopped_count == stopped_siblings.len() && has_more {
+                            resume_cursor = next_hint;
                             done = false;
-                            break;
+                            return false;
                         }
                     }
-                }
-            }
+                    true
+                },
+            );
         }
         for &member in &stopped_siblings[..stopped_count] {
             notify_job_stopped(member);
@@ -39422,13 +40457,10 @@ pub(crate) fn discard_signal_in_group_siblings(
         return;
     }
     let table = PROCESS_TABLE.read();
-    for (member, slot) in table.iter().enumerate() {
+    group.for_each_member_in_table(&table, |member, arc| {
         if member == self_pid {
-            continue;
+            return true;
         }
-        let Some(arc) = slot else {
-            continue;
-        };
         let mut proc = arc.lock();
         if !Arc::ptr_eq(&proc.thread_group, group)
             || matches!(
@@ -39436,20 +40468,21 @@ pub(crate) fn discard_signal_in_group_siblings(
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
             )
         {
-            continue;
+            return true;
         }
         proc.rt_sigqueue.remove_all(signal);
         proc.pending_signals.clear(signal);
         proc.group_claimed &= !signal.bit();
         proc.shared_chosen &= !signal.bit();
-    }
+        true
+    });
 }
 
 /// G7 (review D3, Linux `retarget_shared_pending`): choose live members of
 /// `pid`'s group that do not block the released group-shared signal bits in
 /// `mask`, intersecting with `group.shared_pending()` so signals still owned by
 /// another member are never stolen. Continues scanning until every released
-/// pending bit has a recipient or the table is exhausted.
+/// pending bit has a recipient or the group list is exhausted (`kc-process-6`).
 pub(crate) fn retarget_shared_signals_mask(
     pid: ProcessId,
     group: &Arc<ThreadGroup>,
@@ -39468,16 +40501,13 @@ pub(crate) fn retarget_shared_signals_mask(
     {
         let table = PROCESS_TABLE.read();
         let now_tick = crate::get_ticks();
-        for (member, slot) in table.iter().enumerate() {
+        group.for_each_member_in_table(&table, |member, arc| {
             if remaining == 0 {
-                break;
+                return false;
             }
             if member == pid {
-                continue;
+                return true;
             }
-            let Some(arc) = slot else {
-                continue;
-            };
             let mut proc = arc.lock();
             if !Arc::ptr_eq(&proc.thread_group, group)
                 || !proc.group_live
@@ -39487,11 +40517,11 @@ pub(crate) fn retarget_shared_signals_mask(
                     ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
                 )
             {
-                continue;
+                return true;
             }
             let accepted = remaining & (!proc.blocked | proc.sigwait_mask);
             if accepted == 0 {
-                continue;
+                return true;
             }
             proc.shared_chosen |= accepted;
             remaining &= !accepted;
@@ -39514,7 +40544,8 @@ pub(crate) fn retarget_shared_signals_mask(
                 }
                 kick = true;
             }
-        }
+            true
+        });
     }
     if retargeted_any {
         group.bump_slow_event_seq();
@@ -39836,16 +40867,18 @@ fn live_group_member_locked(
     group: &Arc<ThreadGroup>,
     exclude: ProcessId,
 ) -> Option<ProcessId> {
+    #[cfg(test)]
+    let _ = TEST_LIVE_SIBLING_LOOKUPS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        Some(n.saturating_add(1))
+    });
     if group.live() == 0 {
         return None;
     }
-    for (member, slot) in table.iter().enumerate() {
+    let mut found = None;
+    group.for_each_member_in_table(table, |member, arc| {
         if member == exclude {
-            continue;
+            return true;
         }
-        let Some(arc) = slot else {
-            continue;
-        };
         let proc = arc.lock();
         if Arc::ptr_eq(&proc.thread_group, group)
             && !proc.procfs_unpublished
@@ -39854,10 +40887,12 @@ fn live_group_member_locked(
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
             )
         {
-            return Some(member);
+            found = Some(member);
+            return false;
         }
-    }
-    None
+        true
+    });
+    found
 }
 
 /// G8: the task that should adopt orphans for candidate reaper `cand`:
@@ -39908,6 +40943,12 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
     // `pdeathsig`, `autoreap`, or adopted-zombie `SIGCHLD` notification.
     const MAX_REAPER_BATCH: usize = 16;
 
+    // `kc-process-11`: look up a surviving sibling thread ONCE per call (using
+    // the O(|group|) `ThreadGroup` member list) and only re-resolve if that
+    // cached sibling dies mid-reparenting.
+    let mut cached_sibling: Option<ProcessId> = None;
+    let mut sibling_resolved = dying_group.live() == 0;
+
     let mut cursor = 0usize;
     while cursor < orphans.len() {
         let mut pdeath_signals: [(ProcessId, u8); MAX_REAPER_BATCH] = [(0, 0); MAX_REAPER_BATCH];
@@ -39938,7 +40979,10 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
 
         // G8: a thread's children go to a surviving thread of its group
         // first (Linux find_alive_thread), so they stay the process's children.
-        let sibling = live_group_member_locked(&table, dying_group, dying_pid);
+        if !sibling_resolved {
+            cached_sibling = live_group_member_locked(&table, dying_group, dying_pid);
+            sibling_resolved = true;
+        }
         let mut woke_adopter = false;
         let burst_end = orphans.len().min(cursor.saturating_add(MAX_REAPER_BATCH));
 
@@ -39959,18 +41003,38 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                     continue;
                 }
             }
-            if let Some(sibling) = sibling {
+            if let Some(sibling) = cached_sibling {
                 if sibling != child_pid {
                     if let Some(outcome) = try_commit_reaper(
                         &table,
                         &child_arc,
                         child_pid,
                         sibling,
+                        Some(dying_group),
                         false,
                         &mut adopted_sigchld,
                     ) {
                         woke_adopter |= outcome.woke;
                         continue;
+                    }
+                    // Cached sibling exited (or PID was reused by an unrelated
+                    // thread group): re-resolve once and retry.
+                    cached_sibling = live_group_member_locked(&table, dying_group, dying_pid);
+                    if let Some(next_sibling) = cached_sibling {
+                        if next_sibling != child_pid {
+                            if let Some(outcome) = try_commit_reaper(
+                                &table,
+                                &child_arc,
+                                child_pid,
+                                next_sibling,
+                                Some(dying_group),
+                                false,
+                                &mut adopted_sigchld,
+                            ) {
+                                woke_adopter |= outcome.woke;
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -40088,6 +41152,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                     &child_arc,
                     child_pid,
                     reaper,
+                    None,
                     true,
                     &mut adopted_sigchld,
                 ) {
@@ -40120,6 +41185,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                                     &child_arc,
                                     child_pid,
                                     reaper,
+                                    None,
                                     true,
                                     &mut adopted_sigchld,
                                 )
@@ -40187,6 +41253,11 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
         if woke_adopter {
             let _ = crate::signal::kernel_kick_published();
         }
+
+        #[cfg(test)]
+        if let Some(hook) = *TEST_REPARENT_AFTER_BURST_HOOK.lock() {
+            hook(cursor);
+        }
     }
 
     if !orphans.is_empty() {
@@ -40212,6 +41283,7 @@ fn try_commit_reaper(
     child_arc: &ProcessArc,
     child_pid: ProcessId,
     cand: ProcessId,
+    expected_group: Option<&Arc<ThreadGroup>>,
     reset_exit_signal: bool,
     adopted_sigchld_out: &mut Option<(ProcessId, ProcessId, ClaimedGroupExit)>,
 ) -> Option<ReaperCommitOutcome> {
@@ -40226,12 +41298,16 @@ fn try_commit_reaper(
                 adopter_proc.state,
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
             )
+            || expected_group.is_some_and(|exp| !Arc::ptr_eq(&adopter_proc.thread_group, exp))
         {
-            return None; // uncommitted/dead/Zombie adopter ⇒ advance the cursor
+            return None; // uncommitted/dead/Zombie/reused-PID adopter ⇒ advance the cursor
         }
-        if !adopter_proc.children.contains(&child_pid)
-            && adopter_proc.try_add_child(child_pid).is_err()
-        {
+        // `kc-process-11`: caller already verified `child.ppid == dying_pid != cand`
+        // under `PROCESS_TABLE.lock()`, so `child_pid` is uniquely owned by the
+        // dying parent and cannot already be present in `adopter_proc.children`.
+        // Avoid the O(n) linear `children.contains(&child_pid)` duplicate scan so
+        // adopting N orphans stays O(N) instead of O(N^2).
+        if adopter_proc.try_add_child(child_pid).is_err() {
             adopter_proc.children_incomplete = true;
         }
         if reset_exit_signal {
@@ -40490,23 +41566,14 @@ pub(crate) fn request_namespace_exit_locked(
     post
 }
 
-/// G8: claim zombie `pid` for one waiter; false when another waiter of
-/// the parent's group already holds it. Released by `release_wait_reap` when
-/// the report fails, so the zombie stays reapable.
-pub(crate) fn claim_wait_reap(pid: ProcessId) -> bool {
-    get_process(pid).is_some_and(|child| {
-        child
-            .lock()
-            .wait_claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    })
-}
-
-/// G8: undo `claim_wait_reap` after a failed report.
-pub(crate) fn release_wait_reap(pid: ProcessId) {
+/// G8: undo a locked `wait_claimed` CAS after a failed report, validating
+/// `expected_generation` so a recycled PID can never have its flag mutated.
+pub(crate) fn release_wait_reap_with_generation(pid: ProcessId, expected_generation: u64) {
     if let Some(child) = get_process(pid) {
-        child.lock().wait_claimed.store(false, Ordering::Release);
+        let g = child.lock();
+        if g.generation == expected_generation {
+            g.wait_claimed.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -40615,13 +41682,11 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
     let (reap_info, retired_process_table) = {
         let mut table = PROCESS_TABLE.lock();
 
-        // Phase 1a+1c fast path: when `memory_space == 0` or `Arc::strong_count(&proc.mm) == 1`
-        // (100% of standalone `fork()` children), no other task can share this address
-        // space, so we detach and mark `Terminated` in ONE `child.lock()` instead of
-        // unlocking and re-locking the zombie PCB.
-        let mut need_shared_scan = false;
-        let mut shared_memory_space = 0usize;
-        let fast_result = if let Some(slot) = table.get_mut(pid) {
+        // Phase 1 (`kc-process-4` / `kc-process-6`): use explicit `MmLock::mm_users()`
+        // (`detach_mm_user_locked()`) to decide `keep_address_space` in O(1) inside
+        // ONE `child.lock()` without scanning `PROCESS_TABLE` — even when `CLONE_VM`
+        // shares `mm` or `khugepaged`/swap pins a temporary `Arc<MmLock>`.
+        let result = if let Some(slot) = table.get_mut(pid) {
             if let Some(process) = slot.as_ref() {
                 let mut proc = process.lock();
                 if proc.state == ProcessState::Zombie
@@ -40631,42 +41696,37 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
                     && !proc.switch_reap_pending.load(Ordering::Acquire)
                     && (proc.tgid != pid || proc.thread_group.members() == 1)
                 {
-                    let mm_sole_owner = Arc::strong_count(&proc.mm) == 1;
-                    if proc.memory_space == 0 || mm_sole_owner {
-                        proc.state = ProcessState::Terminated;
-                        proc.dl.release_bandwidth();
-                        let nproc_release = proc.detach_nproc_for_release_locked();
-                        let reaped_pid = proc.pid;
-                        let reaped_generation = proc.generation;
-                        let tgid = proc.tgid;
-                        let ipc_ns_id = proc.ipc_ns.id();
-                        let cpuset_id = proc.cpuset_id;
-                        let group = Arc::clone(&proc.thread_group);
-                        if tgid != reaped_pid {
-                            let s = proc.sys_ticks_u64();
-                            let u = proc.user_ticks();
-                            group.record_exited_member_ticks(u, s);
-                        }
-                        begin_reaping_identity(reaped_pid, tgid);
-                        drop(proc);
-                        let detached = slot.take().expect("zombie slot occupied under write lock");
-                        note_process_table_remove_locked();
-                        Some((
-                            detached,
-                            false,
-                            reaped_pid,
-                            reaped_generation,
-                            tgid,
-                            ipc_ns_id,
-                            cpuset_id,
-                            group,
-                            nproc_release,
-                        ))
-                    } else {
-                        need_shared_scan = true;
-                        shared_memory_space = proc.memory_space;
-                        None
+                    let remaining_mm_users = proc.detach_mm_user_locked();
+                    let keep_address_space = proc.memory_space != 0 && remaining_mm_users > 0;
+                    proc.state = ProcessState::Terminated;
+                    proc.dl.release_bandwidth();
+                    let nproc_release = proc.detach_nproc_for_release_locked();
+                    let reaped_pid = proc.pid;
+                    let reaped_generation = proc.generation;
+                    let tgid = proc.tgid;
+                    let ipc_ns_id = proc.ipc_ns.id();
+                    let cpuset_id = proc.cpuset_id;
+                    let group = Arc::clone(&proc.thread_group);
+                    if tgid != reaped_pid {
+                        let s = proc.sys_ticks_u64();
+                        let u = proc.user_ticks();
+                        group.record_exited_member_ticks(u, s);
                     }
+                    begin_reaping_identity(reaped_pid, tgid);
+                    drop(proc);
+                    let detached = slot.take().expect("zombie slot occupied under write lock");
+                    note_process_table_remove_locked();
+                    Some((
+                        detached,
+                        keep_address_space,
+                        reaped_pid,
+                        reaped_generation,
+                        tgid,
+                        ipc_ns_id,
+                        cpuset_id,
+                        group,
+                        nproc_release,
+                    ))
                 } else {
                     None
                 }
@@ -40676,85 +41736,25 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
         } else {
             None
         };
-
-        let result = if fast_result.is_some() || !need_shared_scan {
-            fast_result
-        } else {
-            // Phase 1b (CLONE_VM shared address space): check if any other non-Terminated
-            // process in PROCESS_TABLE still references `shared_memory_space`.
-            let keep_address_space = table.iter().enumerate().any(|(idx, other_slot)| {
-                if idx == pid {
-                    return false;
-                }
-                if let Some(other_proc_arc) = other_slot {
-                    let other = other_proc_arc.lock();
-                    other.memory_space == shared_memory_space
-                        && other.state != ProcessState::Terminated
-                } else {
-                    false
-                }
-            });
-
-            // Phase 1c: Detach the Arc<OwnerCpuMutex<Process>> from the table and mark Terminated.
-            if let Some(slot) = table.get_mut(pid) {
-                if let Some(process) = slot.take() {
-                    let mut proc = process.lock();
-                    if proc.state == ProcessState::Zombie
-                        && expected_generation.is_none_or(|g| proc.generation == g)
-                        && proc.teardown_done.load(Ordering::Acquire)
-                    {
-                        proc.state = ProcessState::Terminated;
-                        proc.dl.release_bandwidth();
-                        let nproc_release = proc.detach_nproc_for_release_locked();
-                        let reaped_pid = proc.pid;
-                        let reaped_generation = proc.generation;
-                        let tgid = proc.tgid;
-                        let ipc_ns_id = proc.ipc_ns.id();
-                        let cpuset_id = proc.cpuset_id;
-                        let group = Arc::clone(&proc.thread_group);
-                        if tgid != reaped_pid {
-                            let s = proc.sys_ticks_u64();
-                            let u = proc.user_ticks();
-                            group.record_exited_member_ticks(u, s);
-                        }
-                        begin_reaping_identity(reaped_pid, tgid);
-                        drop(proc);
-                        note_process_table_remove_locked();
-                        Some((
-                            process,
-                            keep_address_space,
-                            reaped_pid,
-                            reaped_generation,
-                            tgid,
-                            ipc_ns_id,
-                            cpuset_id,
-                            group,
-                            nproc_release,
-                        ))
-                    } else {
-                        drop(proc);
-                        *slot = Some(process);
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        // Membership follows the table slot. When the last
-        // non-leader leaves a group whose leader is already a torn-down zombie,
-        // this removal is what makes the group reportable to its parent.
+        // Membership follows the table slot. When the last non-leader leaves a
+        // group whose leader is already a torn-down zombie, finalize the
+        // leader's `autoreap` / coredump metadata BEFORE `leave_member_locked()`
+        // drops `members` from 2 -> 1 so a concurrent lockless `DirectCandidate` /
+        // `WNOWAIT` waiter cannot observe `members() == 1 && !autoreap` before
+        // the parent's `SIGCHLD = SIG_IGN` / `SA_NOCLDWAIT` decision commits.
         let group_report =
             result
                 .as_ref()
                 .and_then(|(_, _, reaped_pid, _, tgid, _, _, group, _)| {
-                    let remaining = group.leave_locked_pid(*reaped_pid);
-                    if *tgid == *reaped_pid || remaining != 1 {
-                        return None;
-                    }
-                    claim_group_exit_report_locked(&table, *tgid, group)
+                    let becoming_last = *tgid != *reaped_pid && group.members() == 2;
+                    let report = if becoming_last {
+                        claim_group_exit_report_locked(&table, *tgid, group)
+                    } else {
+                        None
+                    };
+                    let remaining = group.leave_member_locked(*reaped_pid);
+                    debug_assert!(!becoming_last || remaining == 1);
+                    report
                 });
         let retired = result
             .as_ref()
@@ -40907,7 +41907,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                 // Membership follows the table slot. A
                 // never-run thread leaves a group whose creator is still alive,
                 // so its removal can never be the group's last-member report.
-                let remaining = proc.thread_group.leave_locked_pid(pid);
+                let remaining = proc.thread_group.leave_member_locked(pid);
                 debug_assert!(
                     proc.tgid == pid || remaining >= 1,
                     "GAP-5 G1: rolled-back thread emptied its group"
@@ -40961,26 +41961,13 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                     (remaining == 0 && proc.tgid == pid && proc.tgid == proc.thread_group.sid())
                         .then(|| proc.thread_group.job());
 
-                // Determine whether another live process shares this address space.
-                // If memory_space was already zeroed by the caller (to prevent
-                // freeing a shared CLONE_VM address space), keep_address_space is
-                // irrelevant since free_process_resources won't touch it.
-                let keep_address_space = if memory_space == 0 || Arc::strong_count(&proc.mm) == 1 {
-                    false
-                } else {
-                    table.iter().enumerate().any(|(idx, other_slot)| {
-                        if idx == pid {
-                            return false;
-                        }
-                        if let Some(other_arc) = other_slot {
-                            let other = other_arc.lock();
-                            other.memory_space == memory_space
-                                && other.state != ProcessState::Terminated
-                        } else {
-                            false
-                        }
-                    })
-                };
+                // Determine whether another live process shares this address space
+                // in O(1) via explicit `MmLock::mm_users()` (`kc-process-4` /
+                // `kc-process-6`). If `memory_space` was already zeroed by the
+                // caller, `keep_address_space` stays false while `detach_mm_user_locked`
+                // still releases this rolled-back child's `mm_users` count.
+                let remaining_mm_users = proc.detach_mm_user_locked();
+                let keep_address_space = memory_space != 0 && remaining_mm_users > 0;
 
                 drop(proc);
                 // Atomically unlink `pid` from its final live parent while
@@ -41772,7 +42759,7 @@ fn detach_sole_owner_mm_for_exit(
     self_exit: bool,
 ) -> Option<(DeferredProcessTeardown, u64)> {
     if proc.memory_space == 0
-        || Arc::strong_count(&proc.mm) > 1
+        || proc.mm.mm_users() > 1
         || (!self_exit && proc.on_cpu.load(Ordering::Acquire))
     {
         return None;
@@ -41853,9 +42840,11 @@ fn detach_sole_owner_mm_for_exit(
 
 fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> DeferredProcessTeardown {
     // Lock the shared MmState to access mmap/brk metadata.
-    // For shared MmState (CLONE_VM), Arc::strong_count > 1 means other tasks
-    // still reference this mm — non-last exit must NOT uncharge cgroup memory.
-    let mm_shared = Arc::strong_count(&proc.mm) > 1;
+    // `kc-process-4`: decide cgroup uncharge and VMA teardown from
+    // `keep_address_space` (computed from explicit `MmLock::mm_users()`), NEVER
+    // from `Arc::strong_count(&proc.mm) > 1`, so temporary `Arc<MmLock>` pins
+    // held by `khugepaged` or `swap` cannot cause page tables to be freed while
+    // skipping cgroup uncharge.
     let mut mm = proc.mm.lock();
     let mut shared_regions_to_drop = None;
     let mut file_regions_to_drop = None;
@@ -41905,7 +42894,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
     //
     // Skip PROT_NONE reservations: they never allocated physical frames or
     // charged cgroup memory (R123-1 invariant INV-MM-PROT-NONE).
-    if !keep_address_space && !mm_shared && proc.memory_space != 0 {
+    if !keep_address_space && proc.memory_space != 0 {
         let cgroup_id = proc.cgroup_id;
         // Detach shared-region metadata now, but defer dropping the Arcs until
         // after page-table teardown below.  The region pin must outlive every
@@ -41982,7 +42971,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         mm.membarrier_state = 0;
         mm.pt_inherited_bytes = 0;
         mm.pt_ledger_authoritative = true;
-    } else if (keep_address_space || mm_shared) && proc.memory_space != 0 {
+    } else if keep_address_space && proc.memory_space != 0 {
         // Non-last CLONE_VM exit keeps the shared address space and MmState.
         // Do NOT uncharge — pages remain mapped in the shared page tables.
         // Do NOT zero vm_charged_bytes on shared MmState —
@@ -41990,8 +42979,11 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         // counter used by compute_cgroup_charged_bytes() for diagnostics.
     }
 
-    // 清理 mmap 区域跟踪 (only clear if we are the last holder)
-    if !mm_shared {
+    // Clear mmap region tracking whenever this task owned the address space
+    // (`!keep_address_space && proc.memory_space != 0`) or had an unshared
+    // private `MmState` (`proc.mm.mm_users() == 0` — never clobbering a live
+    // parent's `mm` on a rolled-back `CLONE_VM` child with `memory_space == 0`).
+    if !keep_address_space && (proc.memory_space != 0 || proc.mm.mm_users() == 0) {
         mm.mmap_regions.clear();
         mm.reset_lazy_anon_cache_empty();
     }
@@ -44635,7 +45627,7 @@ mod process_hotpath_tests {
             let mut c = child.lock();
             c.memory_space = SHARED_AS;
             c.user_memory_space = SHARED_USER_AS;
-            c.mm = Arc::clone(&shared_mm);
+            c.attach_shared_mm_for_test(Arc::clone(&shared_mm));
             c.state = ProcessState::Zombie;
             c.exit_code = Some(42);
         }
@@ -44695,7 +45687,7 @@ mod process_hotpath_tests {
             let mut c = child.lock();
             c.memory_space = SHARED_AS;
             c.user_memory_space = SHARED_USER_AS;
-            c.mm = Arc::clone(&shared_mm);
+            c.attach_shared_mm_for_test(Arc::clone(&shared_mm));
             c.state = ProcessState::Running;
         }
         let mm_bytes = mm::arc_charge_bytes::<MmLock>().unwrap();
@@ -44747,12 +45739,16 @@ mod process_hotpath_tests {
 
         // (3) If parent is already Terminated, child's exec swap takes sole final
         // ownership (`owns_old == true` and returns `owned_mm`).
-        parent.lock().state = ProcessState::Terminated;
+        {
+            let mut p = parent.lock();
+            p.state = ProcessState::Terminated;
+            let _ = p.detach_mm_user_locked();
+        }
         {
             let mut c = child.lock();
             c.memory_space = SHARED_AS;
             c.user_memory_space = SHARED_USER_AS;
-            c.mm = Arc::clone(&shared_mm);
+            c.attach_shared_mm_for_test(Arc::clone(&shared_mm));
         }
         let res2 = mm::try_reserve_heap(HeapClass::CoreProcess, mm_bytes).unwrap();
         let new_mm2 = Arc::try_new(MmLock::new(MmState::new(DEFAULT_MMAP_BASE))).unwrap();
@@ -49878,6 +50874,1340 @@ mod cap_clone_reconcile_tests {
             kcov_owner_cov_before,
             "C55-m2: dropping reused PCB must release fresh out-of-line KCOV Coverage charge"
         );
+    }
+
+    #[test]
+    fn audit_447_kc_process_4_pinned_mm_arc_still_uncharges_cgroup_on_reap_and_early_exit() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Create an isolated memory cgroup so `memory.current` reflects only
+        // our test zombie's charges.
+        let cg = crate::cgroup::create_cgroup(0, crate::cgroup::CgroupControllers::MEMORY)
+            .expect("create memory cgroup");
+        let cgid = cg.id();
+        assert_eq!(cg.get_stats().memory_current, 0);
+
+        const MMAP_BYTES: u64 = 64 * 4096;
+        const ELF_BYTES: u64 = 16 * 4096;
+        const PT_BYTES: u64 = 4 * 4096;
+        const TOTAL_BYTES: u64 = MMAP_BYTES + ELF_BYTES + PT_BYTES;
+        crate::cgroup::charge_memory_forced(cgid, TOTAL_BYTES);
+        assert_eq!(cg.get_stats().memory_current, TOTAL_BYTES);
+
+        // Build a zombie whose `MmState` has a pinned extra `Arc` clone
+        // simulating `khugepaged` or background `swap-out` holding `pinned_mm`.
+        let zombie_pid = 801usize;
+        let zombie = Process::try_new_pcb(
+            zombie_pid,
+            1,
+            ProcessNameSnapshot::from_parts("kc-p4-zombie", ""),
+            10,
+        )
+        .expect("zombie PCB");
+        let pinned_mm = {
+            let mut p = zombie.lock();
+            p.cgroup_id = cgid;
+            // Exit teardown already released descriptors before publishing Zombie.
+            p.files_released = true;
+            p.memory_space = 0xdead_0000;
+            p.user_memory_space = 0xdead_1000;
+            p.state = ProcessState::Zombie;
+            p.teardown_done.store(true, Ordering::Release);
+            {
+                let mut mm = p.mm.lock();
+                mm.mmap_regions
+                    .try_insert(
+                        0x1000_0000,
+                        crate::syscall::MmapEntry::from_len_flags(
+                            MMAP_BYTES as usize,
+                            crate::syscall::MMAP_REGION_FLAG_PROT_READ
+                                | crate::syscall::MMAP_REGION_FLAG_PROT_WRITE,
+                        ),
+                    )
+                    .expect("insert mmap region");
+                mm.elf_charged_bytes = ELF_BYTES;
+                mm.pt_charged_bytes = PT_BYTES;
+                mm.pt_inherited_bytes = PT_BYTES;
+                mm.vm_charged_bytes = MMAP_BYTES;
+            }
+            Arc::clone(&p.mm)
+        };
+        assert_eq!(Arc::strong_count(&pinned_mm), 2);
+        assert_eq!(pinned_mm.mm_users(), 1);
+
+        // Path A: Simulate reap (`detach_mm_user_locked` -> `keep_address_space == false`)
+        // followed by `free_process_resources` while `pinned_mm` keeps strong_count == 2.
+        let (keep_address_space, teardown) = {
+            let mut p = zombie.lock();
+            let remaining = p.detach_mm_user_locked();
+            let keep = p.memory_space != 0 && remaining > 0;
+            let td = free_process_resources(&mut p, keep);
+            (keep, td)
+        };
+        assert!(
+            !keep_address_space,
+            "kc-process-4: background Arc pin must not count as a sharing task"
+        );
+        assert_eq!(teardown.memory_space, 0xdead_0000);
+        assert_eq!(
+            cg.get_stats().memory_current,
+            0,
+            "kc-process-4: reap MUST uncharge cgroup memory even when a worker pins proc.mm"
+        );
+        assert!(
+            pinned_mm.lock().mmap_regions.is_empty(),
+            "kc-process-4: mmap_regions must be cleared on sole-owner reap"
+        );
+        assert_eq!(zombie.lock().memory_space, 0);
+        drop(pinned_mm);
+        drop(zombie);
+
+        // Path B: Early exit `detach_sole_owner_mm_for_exit` also succeeds when a
+        // background worker holds an extra `Arc<MmLock>` (`mm_users == 1`), yet
+        // still refuses when a real CLONE_VM sibling shares the mm (`mm_users == 2`).
+        let solo = Process::try_new_pcb(
+            14_402,
+            1,
+            ProcessNameSnapshot::from_parts("kc-p4-solo", ""),
+            10,
+        )
+        .expect("solo PCB");
+        let worker_pin = {
+            let mut p = solo.lock();
+            p.memory_space = 0xbeef_0000;
+            p.mm.lock().elf_charged_bytes = ELF_BYTES;
+            Arc::clone(&p.mm)
+        };
+        assert_eq!(Arc::strong_count(&worker_pin), 2);
+        assert_eq!(worker_pin.mm_users(), 1);
+        let early = detach_sole_owner_mm_for_exit(&mut solo.lock(), true);
+        assert!(
+            early.is_some(),
+            "kc-process-4: early exit must succeed when only a background Arc pins mm"
+        );
+        assert_eq!(early.unwrap().1, ELF_BYTES);
+        drop(worker_pin);
+        drop(solo);
+
+        let sibling_a = Process::try_new_pcb(
+            14_403,
+            1,
+            ProcessNameSnapshot::from_parts("kc-p4-sib-a", ""),
+            10,
+        )
+        .expect("sib a");
+        let sibling_b = Process::try_new_pcb(
+            14_404,
+            1,
+            ProcessNameSnapshot::from_parts("kc-p4-sib-b", ""),
+            10,
+        )
+        .expect("sib b");
+        {
+            let mut a = sibling_a.lock();
+            let mut b = sibling_b.lock();
+            a.memory_space = 0xcafe_0000;
+            b.memory_space = 0xcafe_0000;
+            share_parent_mm_locked(&a, &mut b, true);
+            assert_eq!(a.mm.mm_users(), 2);
+            assert!(
+                detach_sole_owner_mm_for_exit(&mut a, true).is_none(),
+                "real CLONE_VM sharer must keep early exit from tearing down shared mm"
+            );
+        }
+        drop(sibling_a);
+        drop(sibling_b);
+        let _ = crate::cgroup::delete_cgroup(cgid);
+    }
+
+    #[test]
+    fn audit_447_kc_process_6_group_and_pgrp_paths_avoid_full_table_scans_and_exclusive_lock() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Pick guaranteed-free PIDs under `HOSTED_CPU_CONTEXT_TEST_LOCK` so
+        // concurrent `process::` tests never collide on fixed slot numbers.
+        let free_pids = |count: usize| -> alloc::vec::Vec<ProcessId> {
+            let table = PROCESS_TABLE.read();
+            let mut out = alloc::vec::Vec::new();
+            out.try_reserve_exact(count).expect("reserve free pids");
+            let mut cand = 1_100usize;
+            while out.len() < count {
+                if table.get(cand).and_then(Option::as_ref).is_none() {
+                    out.push(cand);
+                }
+                cand += 1;
+            }
+            out
+        };
+
+        let all_pids = free_pids(43);
+        let parent_pid = all_pids[0];
+        let leader_pid = all_pids[1];
+        let worker_pid = all_pids[2];
+        let parent = Process::try_new_pcb(
+            parent_pid,
+            1,
+            ProcessNameSnapshot::from_parts("kc-p6-parent", ""),
+            10,
+        )
+        .expect("parent PCB");
+        let leader = Process::try_new_pcb(
+            leader_pid,
+            parent_pid,
+            ProcessNameSnapshot::from_parts("kc-p6-leader", ""),
+            10,
+        )
+        .expect("leader PCB");
+        let worker = Process::try_new_pcb(
+            worker_pid,
+            0,
+            ProcessNameSnapshot::from_parts("kc-p6-worker", ""),
+            10,
+        )
+        .expect("worker PCB");
+
+        let parent_job = JobGroup::new_session(parent_pid);
+        let child_job = parent_job.new_group(leader_pid);
+        parent.lock().thread_group.set_job(parent_job);
+        let group = {
+            let mut l = leader.lock();
+            l.memory_space = 0x5100_0000;
+            l.thread_group.set_job(child_job);
+            l.thread_group.note_child_waiter(true);
+            Arc::clone(&l.thread_group)
+        };
+        {
+            let mut w = worker.lock();
+            w.tgid = leader_pid;
+            w.is_thread = true;
+            w.memory_space = 0x5100_0000;
+            w.thread_group = Arc::clone(&group);
+            w.attach_shared_mm_for_test(Arc::clone(&leader.lock().mm));
+        }
+        insert_process_for_test(parent_pid, Arc::clone(&parent));
+        insert_process_for_test(leader_pid, Arc::clone(&leader));
+        insert_process_for_test(worker_pid, Arc::clone(&worker));
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            group.join_member_locked(worker_pid);
+        }
+
+        // Cleanup guard to ensure every slot inserted by this test is removed.
+        struct TableBatchCleanup {
+            pids: alloc::vec::Vec<ProcessId>,
+        }
+        impl Drop for TableBatchCleanup {
+            fn drop(&mut self) {
+                let mut table = PROCESS_TABLE.lock();
+                for &p in &self.pids {
+                    if let Some(slot) = table.get_mut(p) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        let mut cleanup = TableBatchCleanup {
+            pids: alloc::vec![parent_pid, leader_pid, worker_pid],
+        };
+
+        let mut add_unrelated = |slice: &[ProcessId]| {
+            for &upid in slice {
+                let u = Process::try_new_pcb(
+                    upid,
+                    1,
+                    ProcessNameSnapshot::from_parts("kc-p6-noise", ""),
+                    10,
+                )
+                .expect("unrelated PCB");
+                insert_process_for_test(upid, u);
+                cleanup.pids.push(upid);
+            }
+        };
+
+        let measure = || {
+            // (1) Verify read-only helpers never take exclusive PROCESS_TABLE.lock()
+            // by holding a shared PROCESS_TABLE.read() guard across every call!
+            let prev_cur = current_pid();
+            set_current_pid(Some(leader_pid));
+            {
+                let _read_guard = PROCESS_TABLE.read();
+                let _ = current_has_cap_rights(cap::CapRights::empty());
+                assert!(current_umask().is_some());
+                assert_eq!(job_in_session(leader_pid, parent_job), Some(child_job));
+                assert!(!is_orphaned_pgrp(child_job));
+                assert_eq!(non_thread_group_vm_share_count(0x5100_0000, leader_pid), 0);
+                let snap = process_table_snapshot().expect("snapshot under read lock");
+                assert!(snap.contains(&leader_pid));
+            }
+            set_current_pid(prev_cur);
+
+            // (2) Count group member visits across group-wide operations.
+            TEST_GROUP_MEMBER_VISITS.store(0, Ordering::Relaxed);
+            let _ = wake_group_child_waiters(&group, 99_999);
+            let _ = select_process_directed_target(leader_pid, 1u64 << 10);
+            group.queue_shared(1u64 << 10);
+            let _ = retarget_shared_signals_mask(leader_pid, &group, 1u64 << 10);
+            group.discard_shared(1u64 << 10);
+            let _ = {
+                let tbl = PROCESS_TABLE.read();
+                live_group_member_locked(&tbl, &group, leader_pid)
+            };
+            let group_visits = TEST_GROUP_MEMBER_VISITS.load(Ordering::Relaxed);
+
+            // (3) Count pgrp leader visits across pgrp/session operations.
+            TEST_PGRP_LEADER_VISITS.store(0, Ordering::Relaxed);
+            assert_eq!(job_in_session(leader_pid, parent_job), Some(child_job));
+            assert!(!is_orphaned_pgrp(child_job));
+            {
+                let tbl = PROCESS_TABLE.read();
+                let found = find_job_in_session_locked(&tbl, leader_pid, parent_job).unwrap();
+                assert_eq!(found.map(|(j, _)| j), Some(child_job));
+            }
+            let pgrp_visits = TEST_PGRP_LEADER_VISITS.load(Ordering::Relaxed);
+            (group_visits, pgrp_visits)
+        };
+
+        // Load 1: 5 unrelated processes.
+        add_unrelated(&all_pids[3..8]);
+        let (group_visits_10, pgrp_visits_10) = measure();
+
+        // Load 2: +35 more unrelated processes (40 total unrelated).
+        add_unrelated(&all_pids[8..43]);
+        let (group_visits_120, pgrp_visits_120) = measure();
+
+        assert_eq!(
+            group_visits_10, group_visits_120,
+            "kc-process-6: group operations must not scale with unrelated processes ({} vs {})",
+            group_visits_10, group_visits_120
+        );
+        assert!(
+            group_visits_120 <= 8,
+            "kc-process-6: expected <= 8 member visits across 4 ops on 2-thread group, got {}",
+            group_visits_120
+        );
+        assert_eq!(
+            pgrp_visits_10, pgrp_visits_120,
+            "kc-process-6: pgrp lookups must not scale with unrelated processes ({} vs {})",
+            pgrp_visits_10, pgrp_visits_120
+        );
+        assert_eq!(
+            pgrp_visits_120, 3,
+            "kc-process-6: each of 3 pgrp lookups must visit only the 1 leader in child_job"
+        );
+
+        // (4) Verify `request_exit_group_atomic` visits ONLY the 2 group members.
+        TEST_GROUP_MEMBER_VISITS.store(0, Ordering::Relaxed);
+        let marked = request_exit_group_atomic(leader_pid, &group, 0);
+        assert_eq!(marked, 1);
+        assert_eq!(
+            TEST_GROUP_MEMBER_VISITS.load(Ordering::Relaxed),
+            2,
+            "kc-process-6: exit_group must visit only the 2 group members, not 120 unrelated PCBs"
+        );
+
+        // (5) Verify `detach_vfork_child_shared_vm` succeeds in O(1) even while
+        // `PROCESS_TABLE.lock()` is held (proving zero table lock/scan!).
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            assert!(detach_vfork_child_shared_vm(worker_pid, &worker));
+            assert_eq!(worker.lock().memory_space, 0);
+            assert_eq!(leader.lock().mm.mm_users(), 1);
+        }
+
+        group.note_child_waiter(false);
+        drop(cleanup);
+    }
+
+    #[test]
+    fn audit_447_kc_process_7_pid_hint_lock_free_during_stack_alloc_and_reservation_prevents_collision(
+    ) {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // (1) Direct reservation bitmap isolation: reserving a PID prevents
+        // `allocate_global_pid` from returning it until the guard drops.
+        let (first_pid, guard) = {
+            let mut hint = NEXT_PID_HINT.lock();
+            let table = PROCESS_TABLE.read();
+            let chosen = allocate_global_pid(&mut hint, &table, table.capacity(), false, false)
+                .expect("pick first pid");
+            (chosen, PidReservationGuard::new(chosen))
+        };
+        assert!(reserved_pid_is_set(first_pid));
+        {
+            let mut hint = NEXT_PID_HINT.lock();
+            *hint = first_pid;
+            let table = PROCESS_TABLE.read();
+            let second_pid = allocate_global_pid(&mut hint, &table, table.capacity(), false, false)
+                .expect("pick second pid");
+            assert_ne!(
+                second_pid, first_pid,
+                "kc-process-7: reserved PID must not be handed to a concurrent fork"
+            );
+        }
+        drop(guard);
+        assert!(
+            !reserved_pid_is_set(first_pid),
+            "kc-process-7: dropping PidReservationGuard must clear the reservation bit"
+        );
+
+        // (2) Verify `NEXT_PID_HINT` is unlocked and `RESERVED_PID_BITS` is set
+        // when `create_process_arc` enters `allocate_kernel_stack(pid)`.
+        static HOOK_SAW_HINT_FREE: AtomicBool = AtomicBool::new(false);
+        static HOOK_SAW_PID_RESERVED: AtomicBool = AtomicBool::new(false);
+        static HOOK_OBSERVED_PID: AtomicUsize = AtomicUsize::new(0);
+        HOOK_SAW_HINT_FREE.store(false, Ordering::SeqCst);
+        HOOK_SAW_PID_RESERVED.store(false, Ordering::SeqCst);
+        HOOK_OBSERVED_PID.store(0, Ordering::SeqCst);
+
+        fn observe_kstack_alloc(pid: ProcessId) -> bool {
+            HOOK_OBSERVED_PID.store(pid, Ordering::SeqCst);
+            HOOK_SAW_PID_RESERVED.store(reserved_pid_is_set(pid), Ordering::SeqCst);
+            HOOK_SAW_HINT_FREE.store(NEXT_PID_HINT.try_lock().is_some(), Ordering::SeqCst);
+            // Abort before touching bare-metal kernel page tables on the Linux host.
+            false
+        }
+
+        struct HookCleanup;
+        impl Drop for HookCleanup {
+            fn drop(&mut self) {
+                *TEST_KSTACK_ALLOC_OBSERVE_HOOK.lock() = None;
+            }
+        }
+        *TEST_KSTACK_ALLOC_OBSERVE_HOOK.lock() = Some(observe_kstack_alloc);
+        let _hook_cleanup = HookCleanup;
+
+        // Hosted harness may succeed or fail inside `allocate_kernel_stack`
+        // depending on whether kernel page tables are initialized; either way
+        // the hook runs inside `allocate_kernel_stack` and proves the lock contract.
+        let create_res = create_process_arc("kc-p7-probe", 0, 10);
+        let observed_pid = HOOK_OBSERVED_PID.load(Ordering::SeqCst);
+        assert_ne!(
+            observed_pid, 0,
+            "allocate_kernel_stack hook must have fired"
+        );
+        assert!(
+            HOOK_SAW_HINT_FREE.load(Ordering::SeqCst),
+            "kc-process-7: NEXT_PID_HINT must NOT be held during allocate_kernel_stack"
+        );
+        assert!(
+            HOOK_SAW_PID_RESERVED.load(Ordering::SeqCst),
+            "kc-process-7: chosen PID must be marked in RESERVED_PID_BITS during stack allocation"
+        );
+        assert!(
+            !reserved_pid_is_set(observed_pid),
+            "kc-process-7: reservation bit must be cleared after publication or error rollback"
+        );
+        if let Ok((created_pid, created_arc)) = create_res {
+            remove_process_for_test(created_pid, &created_arc);
+        }
+    }
+
+    #[test]
+    fn audit_447_kc_process_8_root_userns_rejects_setgroups_deny_and_preserves_setuid_setgroups() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // (1) Task in root user namespace: `set_process_setgroups_denied` must
+        // fail with PermissionDenied (EPERM), and `setgroups` must still succeed
+        // for a privileged/setuid-root task.
+        let (root_pid, child_pid) = {
+            let table = PROCESS_TABLE.read();
+            let mut found = [0usize; 2];
+            let mut n = 0usize;
+            let mut cand = 1_200usize;
+            while n < 2 {
+                if table.get(cand).and_then(Option::as_ref).is_none() {
+                    found[n] = cand;
+                    n += 1;
+                }
+                cand += 1;
+            }
+            (found[0], found[1])
+        };
+        let root_proc = Process::try_new_pcb(
+            root_pid,
+            1,
+            ProcessNameSnapshot::from_parts("kc-p8-root", ""),
+            10,
+        )
+        .expect("root proc");
+        {
+            let mut p = root_proc.lock();
+            p.user_ns = crate::user_namespace::root_user_namespace();
+            p.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.cap_effective = u64::MAX;
+                c.cap_permitted = u64::MAX;
+            });
+        }
+        insert_process_for_test(root_pid, Arc::clone(&root_proc));
+        let prev_cur = current_pid();
+        set_current_pid(Some(root_pid));
+
+        assert_eq!(
+            set_process_setgroups_denied(root_pid),
+            Err(CredentialsError::PermissionDenied),
+            "kc-process-8: writing 'deny' to setgroups in root userns must return EPERM"
+        );
+        assert!(!crate::user_namespace::root_user_namespace().is_setgroups_denied());
+        assert_eq!(
+            set_current_supplementary_groups(&[100, 200]),
+            Ok(()),
+            "kc-process-8: setuid-root / CAP_SETGID task in root userns must still call setgroups"
+        );
+
+        // (2) Task in a non-root child user namespace (gid_map unset): writing
+        // "deny" succeeds on the namespace, stays sticky, and blocks setgroups.
+        let child_ns = crate::user_namespace::UserNamespace::new_child(
+            crate::user_namespace::root_user_namespace(),
+        )
+        .expect("child userns");
+        let child_proc = Process::try_new_pcb(
+            child_pid,
+            root_pid,
+            ProcessNameSnapshot::from_parts("kc-p8-child", ""),
+            10,
+        )
+        .expect("child proc");
+        {
+            let mut p = child_proc.lock();
+            p.user_ns = Arc::clone(&child_ns);
+            p.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.cap_effective = u64::MAX;
+                c.cap_permitted = u64::MAX;
+            });
+        }
+        insert_process_for_test(child_pid, Arc::clone(&child_proc));
+        set_current_pid(Some(child_pid));
+
+        assert_eq!(set_process_setgroups_denied(child_pid), Ok(()));
+        assert!(child_ns.is_setgroups_denied());
+        assert_eq!(
+            set_current_supplementary_groups(&[0]),
+            Err(CredentialsError::PermissionDenied),
+            "kc-process-8: denied non-root userns must still block setgroups"
+        );
+
+        set_current_pid(prev_cur);
+        remove_process_for_test(root_pid, &root_proc);
+        remove_process_for_test(child_pid, &child_proc);
+    }
+
+    #[test]
+    fn audit_447_kc_process_11_reparent_orphans_caches_sibling_and_scales_linearly() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Build a 2-thread dying group (dying thread + surviving sibling) and
+        // 48 orphans (3 bursts of 16, comfortably inside CoreProcess budget),
+        // verifying sibling lookup happens ONCE across all 3 bursts and every
+        // orphan is adopted without quadratic contains scans.
+        const ORPHAN_COUNT: usize = 48;
+        let free_pids = {
+            let table = PROCESS_TABLE.read();
+            let mut out = alloc::vec::Vec::new();
+            out.try_reserve_exact(ORPHAN_COUNT + 2)
+                .expect("reserve orphan pids");
+            let mut cand = 1_300usize;
+            while out.len() < ORPHAN_COUNT + 2 {
+                if table.get(cand).and_then(Option::as_ref).is_none() {
+                    out.push(cand);
+                }
+                cand += 1;
+            }
+            out
+        };
+        let dying_pid = free_pids[0];
+        let sibling_pid = free_pids[1];
+        let dying = Process::try_new_pcb(
+            dying_pid,
+            1,
+            ProcessNameSnapshot::from_parts("kc-p11-dying", ""),
+            10,
+        )
+        .expect("dying PCB");
+        let sibling = Process::try_new_pcb(
+            sibling_pid,
+            0,
+            ProcessNameSnapshot::from_parts("kc-p11-sib", ""),
+            10,
+        )
+        .expect("sibling PCB");
+        let group = Arc::clone(&dying.lock().thread_group);
+        {
+            let mut s = sibling.lock();
+            s.tgid = dying_pid;
+            s.is_thread = true;
+            s.thread_group = Arc::clone(&group);
+        }
+        insert_process_for_test(dying_pid, Arc::clone(&dying));
+        insert_process_for_test(sibling_pid, Arc::clone(&sibling));
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            group.join_member_locked(sibling_pid);
+        }
+        // Dying thread has left `live`, sibling remains live (`live == 1`).
+        dying.lock().state = ProcessState::Zombie;
+        let _ = group.leave_live();
+
+        let mut orphan_pids = alloc::vec::Vec::new();
+        let mut orphan_arcs = alloc::vec::Vec::new();
+        orphan_pids
+            .try_reserve_exact(ORPHAN_COUNT)
+            .expect("reserve orphan pids");
+        orphan_arcs
+            .try_reserve_exact(ORPHAN_COUNT)
+            .expect("reserve orphan arcs");
+        for &opid in &free_pids[2..] {
+            let o = Process::try_new_pcb(
+                opid,
+                dying_pid,
+                ProcessNameSnapshot::from_parts("kc-p11-orphan", ""),
+                10,
+            )
+            .expect("orphan PCB");
+            insert_process_for_test(opid, Arc::clone(&o));
+            orphan_pids.push(opid);
+            orphan_arcs.push(o);
+        }
+
+        TEST_LIVE_SIBLING_LOOKUPS.store(0, Ordering::Relaxed);
+        TEST_GROUP_MEMBER_VISITS.store(0, Ordering::Relaxed);
+        reparent_orphans(&orphan_pids, dying_pid, &group);
+
+        assert_eq!(
+            TEST_LIVE_SIBLING_LOOKUPS.load(Ordering::Relaxed),
+            1,
+            "kc-process-11: reparent_orphans must resolve live sibling ONCE across all 5 bursts"
+        );
+        assert!(
+            TEST_GROUP_MEMBER_VISITS.load(Ordering::Relaxed) <= 2,
+            "kc-process-11: sibling lookup must use O(|group|) member list"
+        );
+        assert_eq!(sibling.lock().children.len(), ORPHAN_COUNT);
+        for o in &orphan_arcs {
+            assert_eq!(o.lock().ppid, sibling_pid);
+        }
+
+        for (opid, o) in orphan_pids.iter().zip(orphan_arcs.iter()) {
+            remove_process_for_test(*opid, o);
+        }
+        remove_process_for_test(sibling_pid, &sibling);
+        remove_process_for_test(dying_pid, &dying);
+    }
+
+    #[test]
+    fn audit_447_process_table_snapshot_over_64_live_entries_completes_without_livelock() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Reserve 72 distinct PID slots (> 64) using one shared PCB Arc so we stay
+        // comfortably inside the 512 KiB CoreProcess budget while creating >64 live
+        // entries in `PROCESS_TABLE`.
+        const COUNT: usize = 72;
+        let pids = reserve_test_pids::<COUNT>();
+        let shared_pcb = Process::try_new_pcb(
+            pids[0],
+            1,
+            ProcessNameSnapshot::from_parts("kc-snap72", ""),
+            10,
+        )
+        .expect("shared snapshot PCB");
+
+        struct Cleanup {
+            pids: [ProcessId; COUNT],
+            pcb: ProcessArc,
+            live_delta: usize,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if self.live_delta > 0 {
+                    let delta = self.live_delta;
+                    let _ =
+                        LIVE_PROCESS_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            Some(n.saturating_add(delta))
+                        });
+                }
+                for &pid in &self.pids {
+                    remove_process_for_test(pid, &self.pcb);
+                }
+            }
+        }
+        for &pid in &pids {
+            insert_process_for_test(pid, Arc::clone(&shared_pcb));
+        }
+        let mut cleanup = Cleanup {
+            pids,
+            pcb: shared_pcb,
+            live_delta: 0,
+        };
+
+        // Force the initial capacity estimate to 64 (`LIVE_PROCESS_COUNT == 48` ->
+        // `initial_est == 64 < 72`) so `process_table_snapshot()` MUST execute its
+        // growth retry loop where the old `try_reserve_exact(extra)` livelocked.
+        let lowered = LIVE_PROCESS_COUNT
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.min(48)))
+            .unwrap_or(0);
+        cleanup.live_delta = lowered.saturating_sub(48);
+
+        let snap = process_table_snapshot().expect("snapshot with >64 live entries must succeed");
+        assert!(snap.len() >= COUNT);
+        for &pid in &pids {
+            assert!(
+                snap.contains(&pid),
+                "snapshot missing live PID {} after capacity growth retry",
+                pid
+            );
+        }
+
+        // Restore `LIVE_PROCESS_COUNT` delta and verify the fast path also returns all PIDs.
+        let delta = core::mem::take(&mut cleanup.live_delta);
+        if delta > 0 {
+            let _ = LIVE_PROCESS_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_add(delta))
+            });
+        }
+        let snap2 = process_table_snapshot().expect("snapshot fast path");
+        for &pid in &pids {
+            assert!(snap2.contains(&pid));
+        }
+    }
+
+    #[test]
+    fn audit_447_reparent_rejects_reused_sibling_pid_with_unrelated_thread_group() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // (1) Direct `try_commit_reaper` check: an unrelated live process occupying
+        //     a reused sibling PID slot MUST be rejected when `expected_group` is set.
+        {
+            let [dying_pid, reused_pid, real_sib_pid, child_pid] = reserve_test_pids::<4>();
+            let dying = Process::try_new_pcb(
+                dying_pid,
+                1,
+                ProcessNameSnapshot::from_parts("repar-dying", ""),
+                10,
+            )
+            .expect("dying");
+            let impostor = Process::try_new_pcb(
+                reused_pid,
+                1,
+                ProcessNameSnapshot::from_parts("repar-imp", ""),
+                10,
+            )
+            .expect("impostor");
+            let real_sib = Process::try_new_pcb(
+                real_sib_pid,
+                0,
+                ProcessNameSnapshot::from_parts("repar-sib", ""),
+                10,
+            )
+            .expect("real_sib");
+            let child = Process::try_new_pcb(
+                child_pid,
+                dying_pid,
+                ProcessNameSnapshot::from_parts("repar-child", ""),
+                10,
+            )
+            .expect("child");
+
+            let dying_group = Arc::clone(&dying.lock().thread_group);
+            {
+                let mut s = real_sib.lock();
+                s.tgid = dying_pid;
+                s.is_thread = true;
+                s.thread_group = Arc::clone(&dying_group);
+            }
+            assert!(!Arc::ptr_eq(&impostor.lock().thread_group, &dying_group));
+
+            insert_process_for_test(dying_pid, Arc::clone(&dying));
+            insert_process_for_test(reused_pid, Arc::clone(&impostor));
+            insert_process_for_test(real_sib_pid, Arc::clone(&real_sib));
+            insert_process_for_test(child_pid, Arc::clone(&child));
+
+            {
+                let table = PROCESS_TABLE.lock();
+                let mut adopted_sigchld = None;
+                assert!(
+                    try_commit_reaper(
+                        &table,
+                        &child,
+                        child_pid,
+                        reused_pid,
+                        Some(&dying_group),
+                        false,
+                        &mut adopted_sigchld,
+                    )
+                    .is_none(),
+                    "try_commit_reaper must reject a live process with an unrelated ThreadGroup"
+                );
+                assert!(impostor.lock().children.is_empty());
+                assert_eq!(child.lock().ppid, dying_pid);
+
+                assert!(
+                    try_commit_reaper(
+                        &table,
+                        &child,
+                        child_pid,
+                        real_sib_pid,
+                        Some(&dying_group),
+                        false,
+                        &mut adopted_sigchld,
+                    )
+                    .is_some(),
+                    "try_commit_reaper must accept a live sibling sharing dying_group"
+                );
+            }
+            assert_eq!(child.lock().ppid, real_sib_pid);
+            assert!(real_sib.lock().children.contains(&child_pid));
+
+            remove_process_for_test(child_pid, &child);
+            remove_process_for_test(real_sib_pid, &real_sib);
+            remove_process_for_test(reused_pid, &impostor);
+            remove_process_for_test(dying_pid, &dying);
+        }
+
+        // (2) End-to-end `reparent_orphans` across two bursts (18 orphans > MAX_REAPER_BATCH=16):
+        //     between burst 1 and burst 2, the cached sibling exits and its PID is
+        //     reused by an unrelated live process. Burst 2 MUST reject the impostor
+        //     and re-resolve to the remaining real sibling of `dying_group`.
+        const ORPHAN_COUNT: usize = 18;
+        let all_pids = reserve_test_pids::<21>();
+        let dying_pid = all_pids[0];
+        let sib1_pid = all_pids[1];
+        let sib2_pid = all_pids[2];
+        let orphan_pids = &all_pids[3..];
+
+        let dying = Process::try_new_pcb(
+            dying_pid,
+            1,
+            ProcessNameSnapshot::from_parts("repar2-dying", ""),
+            10,
+        )
+        .expect("dying2");
+        let sib1 = Process::try_new_pcb(
+            sib1_pid,
+            0,
+            ProcessNameSnapshot::from_parts("repar2-sib1", ""),
+            10,
+        )
+        .expect("sib1");
+        let sib2 = Process::try_new_pcb(
+            sib2_pid,
+            0,
+            ProcessNameSnapshot::from_parts("repar2-sib2", ""),
+            10,
+        )
+        .expect("sib2");
+        let impostor = Process::try_new_pcb(
+            sib1_pid,
+            1,
+            ProcessNameSnapshot::from_parts("repar2-imp", ""),
+            10,
+        )
+        .expect("impostor2");
+
+        let dying_group = Arc::clone(&dying.lock().thread_group);
+        for sib in [&sib1, &sib2] {
+            let mut s = sib.lock();
+            s.tgid = dying_pid;
+            s.is_thread = true;
+            s.thread_group = Arc::clone(&dying_group);
+        }
+        insert_process_for_test(dying_pid, Arc::clone(&dying));
+        insert_process_for_test(sib1_pid, Arc::clone(&sib1));
+        insert_process_for_test(sib2_pid, Arc::clone(&sib2));
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            // Add sib2 first, then sib1 so sib1 is at the head of TG_MEMBER_INDEX
+            // and is cached first by burst 1.
+            dying_group.join_member_locked(sib2_pid);
+            dying_group.join_member_locked(sib1_pid);
+        }
+        dying.lock().state = ProcessState::Zombie;
+        let _ = dying_group.leave_live();
+
+        let mut orphan_arcs = alloc::vec::Vec::new();
+        orphan_arcs
+            .try_reserve_exact(ORPHAN_COUNT)
+            .expect("reserve orphan arcs");
+        for &opid in orphan_pids {
+            let o = Process::try_new_pcb(
+                opid,
+                dying_pid,
+                ProcessNameSnapshot::from_parts("repar2-orph", ""),
+                10,
+            )
+            .expect("orphan2");
+            insert_process_for_test(opid, Arc::clone(&o));
+            orphan_arcs.push(o);
+        }
+
+        struct BurstSwapState {
+            sib1_pid: ProcessId,
+            sib1: ProcessArc,
+            impostor: ProcessArc,
+            dying_group: Arc<ThreadGroup>,
+            swapped: bool,
+        }
+        static BURST_SWAP: Mutex<Option<BurstSwapState>> = Mutex::new(None);
+        fn swap_cached_sibling_after_burst1(cursor: usize) {
+            let mut guard = BURST_SWAP.lock();
+            if let Some(st) = guard.as_mut() {
+                if !st.swapped && cursor > 0 {
+                    st.swapped = true;
+                    {
+                        let mut tbl = PROCESS_TABLE.lock();
+                        st.dying_group.leave_member_locked(st.sib1_pid);
+                        tbl[st.sib1_pid] = Some(Arc::clone(&st.impostor));
+                    }
+                    // Ensure `sib1` itself is no longer considered live either.
+                    st.sib1.lock().state = ProcessState::Zombie;
+                }
+            }
+        }
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                *TEST_REPARENT_AFTER_BURST_HOOK.lock() = None;
+                *BURST_SWAP.lock() = None;
+            }
+        }
+        *BURST_SWAP.lock() = Some(BurstSwapState {
+            sib1_pid,
+            sib1: Arc::clone(&sib1),
+            impostor: Arc::clone(&impostor),
+            dying_group: Arc::clone(&dying_group),
+            swapped: false,
+        });
+        *TEST_REPARENT_AFTER_BURST_HOOK.lock() = Some(swap_cached_sibling_after_burst1);
+        let _hook_guard = HookGuard;
+
+        reparent_orphans(orphan_pids, dying_pid, &dying_group);
+        drop(_hook_guard);
+
+        assert!(
+            impostor.lock().children.is_empty(),
+            "reparent_orphans must NEVER adopt orphans onto an unrelated process reusing a sibling PID"
+        );
+        assert_eq!(sib1.lock().children.len(), 16);
+        assert_eq!(sib2.lock().children.len(), ORPHAN_COUNT - 16);
+        for (idx, o) in orphan_arcs.iter().enumerate() {
+            let expected_ppid = if idx < 16 { sib1_pid } else { sib2_pid };
+            assert_eq!(o.lock().ppid, expected_ppid);
+        }
+
+        for (&opid, o) in orphan_pids.iter().zip(orphan_arcs.iter()) {
+            remove_process_for_test(opid, o);
+        }
+        remove_process_for_test(sib1_pid, &impostor);
+        remove_process_for_test(sib2_pid, &sib2);
+        remove_process_for_test(dying_pid, &dying);
+    }
+
+    #[test]
+    fn audit_447_tg_member_index_mark_incomplete_fallback_and_unlinked_cursor_resume() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // (1) Unit invariants on an isolated boxed `TgMemberIndex`.
+        {
+            let mut idx = alloc::boxed::Box::new(TgMemberIndex::new());
+            let slot_a: u16 = 3;
+            let slot_b: u16 = 4;
+            for pid in [10usize, 20, 30, 40] {
+                idx.add(slot_a, pid);
+            }
+            // Head-inserted order is 40 -> 30 -> 20 -> 10.
+            assert_eq!(idx.validate_cursor(slot_a, Some(30)), Some(30));
+            assert_eq!(idx.validate_cursor(slot_b, Some(30)), None);
+
+            let mut buf = [0usize; 32];
+            let (n, next, fb) = idx.copy_chunk(slot_a, 4, Some(30), &mut buf);
+            assert!(!fb);
+            assert_eq!(next, None);
+            assert_eq!(&buf[..n], &[30, 20, 10]);
+
+            // Unlinking the cursor PID invalidates it and forces fallback if passed directly.
+            idx.remove(slot_a, 30);
+            assert_eq!(idx.validate_cursor(slot_a, Some(30)), None);
+            let (n_unlinked, _, fb_unlinked) = idx.copy_chunk(slot_a, 3, Some(30), &mut buf);
+            assert!(fb_unlinked);
+            assert_eq!(n_unlinked, 0);
+
+            // Re-linking PID 20 into `slot_b` detaches it from `slot_a` and updates cursor validity.
+            idx.add(slot_b, 20);
+            assert_eq!(idx.validate_cursor(slot_a, Some(20)), None);
+            assert_eq!(idx.validate_cursor(slot_b, Some(20)), Some(20));
+
+            // `mark_incomplete` forces `copy_chunk` into table-scan fallback.
+            idx.mark_incomplete(slot_a);
+            let (n_inc, _, fb_inc) = idx.copy_chunk(slot_a, 2, None, &mut buf);
+            assert!(fb_inc);
+            assert_eq!(n_inc, 0);
+        }
+
+        // (2) End-to-end `ThreadGroup::for_each_member_in_table_from` with concurrent
+        //     cursor unlinking and `mark_incomplete` fallback on `PROCESS_TABLE`.
+        let [m0_pid, m1_pid, m2_pid, m3_pid, other_pid] = reserve_test_pids::<5>();
+        let m0 = Process::try_new_pcb(m0_pid, 1, ProcessNameSnapshot::from_parts("tg-m0", ""), 10)
+            .expect("m0");
+        let m1 = Process::try_new_pcb(m1_pid, 0, ProcessNameSnapshot::from_parts("tg-m1", ""), 10)
+            .expect("m1");
+        let m2 = Process::try_new_pcb(m2_pid, 0, ProcessNameSnapshot::from_parts("tg-m2", ""), 10)
+            .expect("m2");
+        let m3 = Process::try_new_pcb(m3_pid, 0, ProcessNameSnapshot::from_parts("tg-m3", ""), 10)
+            .expect("m3");
+        let other = Process::try_new_pcb(
+            other_pid,
+            1,
+            ProcessNameSnapshot::from_parts("tg-other", ""),
+            10,
+        )
+        .expect("other");
+
+        let group = Arc::clone(&m0.lock().thread_group);
+        for m in [&m1, &m2, &m3] {
+            let mut p = m.lock();
+            p.tgid = m0_pid;
+            p.is_thread = true;
+            p.thread_group = Arc::clone(&group);
+        }
+        insert_process_for_test(m0_pid, Arc::clone(&m0));
+        insert_process_for_test(m1_pid, Arc::clone(&m1));
+        insert_process_for_test(m2_pid, Arc::clone(&m2));
+        insert_process_for_test(m3_pid, Arc::clone(&m3));
+        insert_process_for_test(other_pid, Arc::clone(&other));
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            group.join_member_locked(m1_pid);
+            group.join_member_locked(m2_pid);
+            group.join_member_locked(m3_pid);
+        }
+
+        // Capture the first member and `next_hint` cursor.
+        let mut first_seen = None;
+        let mut resume_cursor = None;
+        {
+            let table = PROCESS_TABLE.read();
+            group.for_each_member_in_table_from(&table, None, |pid, _, has_more, next_hint| {
+                first_seen = Some(pid);
+                assert!(has_more);
+                resume_cursor = next_hint;
+                false
+            });
+        }
+        let first_pid = first_seen.expect("visited first member");
+        let cursor_pid = resume_cursor.expect("non-empty next_hint cursor");
+        assert_ne!(cursor_pid as usize, first_pid);
+
+        // (a) Valid cursor resumes in O(1) without repeating `first_pid`.
+        let mut resumed = alloc::vec::Vec::new();
+        {
+            let table = PROCESS_TABLE.read();
+            group.for_each_member_in_table_from(&table, Some(cursor_pid), |pid, _, _, _| {
+                resumed.push(pid);
+                true
+            });
+        }
+        assert_eq!(resumed.len(), 3);
+        assert_eq!(resumed[0], cursor_pid as usize);
+        assert!(!resumed.contains(&first_pid));
+        assert!(!resumed.contains(&other_pid));
+
+        // (b) Concurrently unlink the cursor PID before resuming: `validate_cursor`
+        //     returns `None`, so traversal cleanly restarts from head and visits all
+        //     3 remaining live members (never panicking or skipping).
+        let cursor_arc = match cursor_pid as usize {
+            p if p == m0_pid => Arc::clone(&m0),
+            p if p == m1_pid => Arc::clone(&m1),
+            p if p == m2_pid => Arc::clone(&m2),
+            p if p == m3_pid => Arc::clone(&m3),
+            p => panic!("unexpected cursor pid {p}"),
+        };
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            let remaining = group.leave_member_locked(cursor_pid as usize);
+            assert_eq!(remaining, 3);
+        }
+        remove_process_for_test(cursor_pid as usize, &cursor_arc);
+
+        let mut after_unlink = alloc::vec::Vec::new();
+        {
+            let table = PROCESS_TABLE.read();
+            group.for_each_member_in_table_from(&table, Some(cursor_pid), |pid, _, _, _| {
+                after_unlink.push(pid);
+                true
+            });
+        }
+        assert_eq!(after_unlink.len(), 3);
+        assert!(!after_unlink.contains(&(cursor_pid as usize)));
+        assert!(!after_unlink.contains(&other_pid));
+        for expected in [m0_pid, m1_pid, m2_pid, m3_pid]
+            .into_iter()
+            .filter(|&p| p != cursor_pid as usize)
+        {
+            assert!(
+                after_unlink.contains(&expected),
+                "missing live member {} after unlinked cursor restart",
+                expected
+            );
+        }
+
+        // (c) Marking the slot incomplete falls back to scanning `PROCESS_TABLE`
+        //     (visiting `other_pid` with `next_hint == None`) while still delivering
+        //     every live member of `group` when filtered by `ThreadGroup` identity.
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.mark_incomplete(group.job.0));
+        let mut fallback_visited_other = false;
+        let mut fallback_group_members = alloc::vec::Vec::new();
+        {
+            let table = PROCESS_TABLE.read();
+            group.for_each_member_in_table_from(&table, None, |pid, arc, _, next_hint| {
+                assert_eq!(
+                    next_hint, None,
+                    "fallback table scan must pass next_hint=None"
+                );
+                if pid == other_pid {
+                    fallback_visited_other = true;
+                }
+                if Arc::ptr_eq(&arc.lock().thread_group, &group) {
+                    fallback_group_members.push(pid);
+                }
+                true
+            });
+        }
+        assert!(
+            fallback_visited_other,
+            "mark_incomplete must fall back to scanning PROCESS_TABLE"
+        );
+        assert_eq!(fallback_group_members.len(), 3);
+        for expected in [m0_pid, m1_pid, m2_pid, m3_pid]
+            .into_iter()
+            .filter(|&p| p != cursor_pid as usize)
+        {
+            assert!(fallback_group_members.contains(&expected));
+        }
+
+        remove_process_for_test(other_pid, &other);
+        for (pid, arc) in [(m0_pid, &m0), (m1_pid, &m1), (m2_pid, &m2), (m3_pid, &m3)] {
+            remove_process_for_test(pid, arc);
+        }
+    }
+
+    #[test]
+    fn pidfd_wait_key_epoch_defers_past_early_terminate_and_fires_before_adoption_standdown() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Reserve 6 unique PIDs: parent, adopter, group 1 (leader + sibling),
+        // and group 2 (leader + sibling).
+        let [parent_pid, adopter_pid, leader_pid, sibling_pid, leader2_pid, sibling2_pid] =
+            reserve_test_pids::<6>();
+
+        let parent = Process::try_new_pcb(
+            parent_pid,
+            1,
+            ProcessNameSnapshot::from_parts("pfd-parent", ""),
+            10,
+        )
+        .expect("parent PCB");
+        let adopter = Process::try_new_pcb(
+            adopter_pid,
+            1,
+            ProcessNameSnapshot::from_parts("pfd-adopter", ""),
+            10,
+        )
+        .expect("adopter PCB");
+        let leader = Process::try_new_pcb(
+            leader_pid,
+            parent_pid,
+            ProcessNameSnapshot::from_parts("pfd-leader", ""),
+            10,
+        )
+        .expect("leader PCB");
+        let sibling = Process::try_new_pcb(
+            sibling_pid,
+            0,
+            ProcessNameSnapshot::from_parts("pfd-sibling", ""),
+            10,
+        )
+        .expect("sibling PCB");
+        let leader2 = Process::try_new_pcb(
+            leader2_pid,
+            parent_pid,
+            ProcessNameSnapshot::from_parts("pfd-leader2", ""),
+            10,
+        )
+        .expect("leader2 PCB");
+        let sibling2 = Process::try_new_pcb(
+            sibling2_pid,
+            0,
+            ProcessNameSnapshot::from_parts("pfd-sibling2", ""),
+            10,
+        )
+        .expect("sibling2 PCB");
+
+        let group = Arc::clone(&leader.lock().thread_group);
+        {
+            let mut s = sibling.lock();
+            s.tgid = leader_pid;
+            s.is_thread = true;
+            s.thread_group = Arc::clone(&group);
+            // Non-leader sibling already exited (Zombie, unreaped): `live == 1`
+            // (leader is last live thread), `members == 2` (group exit NOT yet complete).
+            s.state = ProcessState::Zombie;
+            s.teardown_done.store(true, Ordering::Release);
+        }
+        let group2 = Arc::clone(&leader2.lock().thread_group);
+        let sibling2_gen = {
+            let mut s = sibling2.lock();
+            s.tgid = leader2_pid;
+            s.is_thread = true;
+            s.thread_group = Arc::clone(&group2);
+            s.state = ProcessState::Zombie;
+            s.teardown_done.store(true, Ordering::Release);
+            s.generation
+        };
+        {
+            let mut p = parent.lock();
+            let _ = p.try_add_child(leader_pid);
+            let _ = p.try_add_child(leader2_pid);
+        }
+
+        insert_process_for_test(parent_pid, Arc::clone(&parent));
+        insert_process_for_test(adopter_pid, Arc::clone(&adopter));
+        insert_process_for_test(leader_pid, Arc::clone(&leader));
+        insert_process_for_test(sibling_pid, Arc::clone(&sibling));
+        insert_process_for_test(leader2_pid, Arc::clone(&leader2));
+        insert_process_for_test(sibling2_pid, Arc::clone(&sibling2));
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            group.join_locked();
+            let _ = group.leave_live();
+            group2.join_locked();
+            let _ = group2.leave_live();
+        }
+        assert_eq!(group.live(), 1);
+        assert_eq!(group.members(), 2);
+        assert_eq!(group2.live(), 1);
+        assert_eq!(group2.members(), 2);
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            entries: [(ProcessId, ProcessArc); 6],
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_current_pid(self.prev_pid);
+                for (pid, arc) in &self.entries {
+                    remove_process_for_test(*pid, arc);
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            entries: [
+                (parent_pid, Arc::clone(&parent)),
+                (adopter_pid, Arc::clone(&adopter)),
+                (leader_pid, Arc::clone(&leader)),
+                (sibling_pid, Arc::clone(&sibling)),
+                (leader2_pid, Arc::clone(&leader2)),
+                (sibling2_pid, Arc::clone(&sibling2)),
+            ],
+        };
+        set_current_pid(Some(parent_pid));
+
+        // 1. Register an active waiter on `WaitKey::PidFd(leader_pid)` so
+        //    `wait_key::has_active_waiters()` is true, then run early
+        //    `terminate_process(leader_pid, 0)` while `members() == 2` (before
+        //    group exit). The `WaitKey::PidFd` epoch MUST NOT advance early.
+        let key1 = crate::wait_key::WaitKey::PidFd(leader_pid as u64);
+        let guard1 = crate::wait_key::PollWaitGuard::try_acquire(&[key1])
+            .expect("acquire pidfd poll guard 1");
+        guard1.prepare_scan();
+        let epoch1_before = crate::wait_key::current_epoch(key1);
+
+        terminate_process(leader_pid, 0);
+
+        assert_eq!(leader.lock().state, ProcessState::Zombie);
+        assert!(leader.lock().teardown_done.load(Ordering::Acquire));
+        assert_eq!(group.live(), 0);
+        assert_eq!(group.members(), 2);
+        assert_eq!(
+            crate::wait_key::current_epoch(key1),
+            epoch1_before,
+            "WaitKey::PidFd epoch must NOT advance during early terminate_process before group exit"
+        );
+        assert!(
+            !guard1.try_consume_wakeup_for_test(),
+            "pidfd waiter must NOT wake before group exit"
+        );
+
+        // 2. Simulate cross-process adoption transferring `notified_parent_pid`
+        //    to `adopter_pid`, then invoke `notify_parent_of_group_exit` with a
+        //    stale `claimed.ppid == parent_pid` that triggers adoption stand-down.
+        //    `WaitKey::PidFd` MUST still advance unconditionally BEFORE stand-down,
+        //    while `parent` receives NO duplicate SIGCHLD.
+        {
+            let _tbl = PROCESS_TABLE.lock();
+            assert!(group.claim_parent_notification(adopter_pid));
+        }
+        assert_eq!(group.notified_parent_pid(), Some(adopter_pid));
+        assert!(!parent
+            .lock()
+            .pending_signals
+            .is_pending(crate::signal::Signal::SIGCHLD));
+        let mut stale_claim = ClaimedGroupExit::from_leader_locked(&leader.lock());
+        stale_claim.ppid = parent_pid;
+
+        notify_parent_of_group_exit(&stale_claim, leader_pid, &group, false);
+
+        assert!(
+            crate::wait_key::current_epoch(key1) > epoch1_before,
+            "WaitKey::PidFd epoch must advance unconditionally in notify_parent_of_group_exit before adoption stand-down"
+        );
+        assert!(
+            guard1.try_consume_wakeup_for_test(),
+            "pidfd waiter must be woken even when notify_parent_of_group_exit stands down for adoption"
+        );
+        assert!(
+            !parent
+                .lock()
+                .pending_signals
+                .is_pending(crate::signal::Signal::SIGCHLD),
+            "adoption stand-down must suppress SIGCHLD to the superseded parent"
+        );
+        drop(guard1);
+
+        // 3. Full group-exit sequence on group 2: early `terminate_process(leader2_pid, 0)`
+        //    leaves `WaitKey::PidFd(leader2_pid)` untouched while `members() == 2`,
+        //    then reaping the last non-leader (`cleanup_zombie_with_generation`) drops
+        //    `members` 2 -> 1 -> calls `notify_parent_of_group_exit` -> advances epoch!
+        let key2 = crate::wait_key::WaitKey::PidFd(leader2_pid as u64);
+        let guard2 = crate::wait_key::PollWaitGuard::try_acquire(&[key2])
+            .expect("acquire pidfd poll guard 2");
+        guard2.prepare_scan();
+        let epoch2_before = crate::wait_key::current_epoch(key2);
+
+        terminate_process(leader2_pid, 0);
+        assert_eq!(crate::wait_key::current_epoch(key2), epoch2_before);
+        assert!(!guard2.try_consume_wakeup_for_test());
+
+        cleanup_zombie_with_generation(sibling2_pid, sibling2_gen);
+        assert_eq!(group2.members(), 1);
+        assert!(
+            crate::wait_key::current_epoch(key2) > epoch2_before,
+            "WaitKey::PidFd epoch must advance once group exit reaches notify_parent_of_group_exit"
+        );
+        assert!(guard2.try_consume_wakeup_for_test());
+        drop(guard2);
     }
 }
 

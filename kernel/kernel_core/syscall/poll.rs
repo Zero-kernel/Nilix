@@ -556,7 +556,7 @@ pub(crate) fn try_poll_probe_for_caller(
             };
             if !allowed {
                 Ok(POLLERR)
-            } else if drivers::keyboard_available() > 0 {
+            } else if crate::tty::console_input_ready() {
                 Ok(POLLIN | POLLRDNORM)
             } else {
                 Ok(0)

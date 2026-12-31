@@ -157,13 +157,17 @@ struct MappedRange {
     page_count: usize,
 }
 
-/// Optional setuid/setgid bits captured from the executable's inode at
-/// `execve(59)` resolution time (host UID/GID; mapped into the caller's user
-/// namespace and gated on `!no_new_privs` before commit).
+/// Optional setuid/setgid bits and readability metadata captured from the
+/// executable's inode at `execve(59)` resolution time (host UID/GID; mapped
+/// into the caller's user namespace and gated on `!no_new_privs` before commit).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExecSetid {
     pub setuid: Option<u32>,
     pub setgid: Option<u32>,
+    /// True when the executed binary (or any script/interpreter hop) was not
+    /// readable by the caller (e.g. `0711` / `4711` execute-only binary),
+    /// requiring the post-exec process to be marked non-dumpable (`dumpable = false`).
+    pub non_readable: bool,
 }
 
 /// Immutable page-cache-backed executable frames shared across `execve(2)` calls.
@@ -440,6 +444,7 @@ impl ExecImage {
             setid: ExecSetid {
                 setuid: None,
                 setgid: None,
+                non_readable: false,
             },
         }
     }
@@ -452,6 +457,7 @@ impl ExecImage {
             setid: ExecSetid {
                 setuid: None,
                 setgid: None,
+                non_readable: false,
             },
         }
     }

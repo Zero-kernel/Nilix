@@ -1523,6 +1523,20 @@ impl IoUringOwnerCtx {
         Some(Self::from_process(pid, &proc_arc))
     }
 
+    /// Read the owning process's live soft `RLIMIT_FSIZE` ceiling so async
+    /// `io-wq` / `SQPOLL` writes enforce the submitter's limit rather than
+    /// the background kernel worker thread's (`RLIM_INFINITY`).
+    fn rlimit_fsize(&self) -> Result<u64, SyscallError> {
+        let Some(proc_arc) = self.proc_weak.upgrade() else {
+            return Err(SyscallError::ESRCH);
+        };
+        let proc = proc_arc.lock();
+        if !self.matches_proc(&proc) {
+            return Err(SyscallError::ESRCH);
+        }
+        Ok(proc.effective_rlimit(crate::process::RLIMIT_FSIZE).rlim_cur)
+    }
+
     /// Re-snapshot the owning process's live `user_ns` and host-mapped
     /// effective UID/GID at the start of an `SQPOLL` submission batch,
     /// returning `None` if the owner exited or exec'd so the ring can preserve
@@ -13266,16 +13280,18 @@ impl IoWqJob {
         result
     }
 
-    fn write_once(
+    fn write_once_with_rlimit(
         &self,
         desc: &FileDescriptor,
         direct: &crate::poll::OwnedDirectRw,
         buf: &[u8],
         rwf_flags: u32,
+        rlimit_fsize: u64,
+        sigxfsz_pid: Option<crate::process::ProcessId>,
         blocked: &mut bool,
     ) -> Result<usize, SyscallError> {
         if self.subscription.is_none() {
-            return direct.write_flags(buf, rwf_flags);
+            return direct.write_flags_with_rlimit(buf, rwf_flags, rlimit_fsize, sigxfsz_pid);
         }
         if desc.pipe_is_read_end() != Some(false) {
             return Err(SyscallError::EBADF);
@@ -14081,6 +14097,55 @@ fn execute_iowq_job_body(
             let Some(direct) = desc.direct_rw_arm() else {
                 return (SyscallError::EOPNOTSUPP as i32, 0);
             };
+            let owner_rlim = match owner.rlimit_fsize() {
+                Ok(r) => r,
+                Err(e) => return (e as i32, 0),
+            };
+            let direct_align = direct.direct_io_align();
+            let count = if direct.enforces_rlimit_fsize()
+                && owner_rlim != crate::process::RLIM_INFINITY
+            {
+                let effective_append = (direct.is_append_mode() || (sqe.op_flags & 0x10u32 != 0))
+                    && (sqe.op_flags & 0x20u32 == 0);
+                if let Err(e) = direct.preflight_write(
+                    (sqe.off != u64::MAX).then_some(sqe.off),
+                    count,
+                    sqe.op_flags,
+                ) {
+                    return (e as i32, 0);
+                }
+                if let Some(align) = direct_align {
+                    if !count.is_multiple_of(align) || !(sqe.addr as usize).is_multiple_of(align) {
+                        return (SyscallError::EINVAL as i32, 0);
+                    }
+                    if sqe.off != u64::MAX
+                        && !effective_append
+                        && !sqe.off.is_multiple_of(align as u64)
+                    {
+                        return (SyscallError::EINVAL as i32, 0);
+                    }
+                }
+                let eff_off = if sqe.off == u64::MAX || effective_append {
+                    direct.current_write_offset(sqe.op_flags)
+                } else {
+                    Some(sqe.off)
+                };
+                match eff_off {
+                    Some(off) => match crate::process::check_rlimit_fsize_write_aligned(
+                        owner_rlim,
+                        off,
+                        count,
+                        direct_align,
+                        Some(owner.pid),
+                    ) {
+                        Ok(allowed) => allowed,
+                        Err(e) => return (e as i32, 0),
+                    },
+                    None => count,
+                }
+            } else {
+                count
+            };
             let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Write);
             if is_throttled && job.io_admitted_len.is_none() {
                 if let Err(e) =
@@ -14145,9 +14210,23 @@ fn execute_iowq_job_body(
                     None
                 };
                 let r = if sqe.off == u64::MAX {
-                    job.write_once(desc, &direct, tmp.as_slice(), rwf_flags, blocked)
+                    job.write_once_with_rlimit(
+                        desc,
+                        &direct,
+                        tmp.as_slice(),
+                        rwf_flags,
+                        owner_rlim,
+                        Some(owner.pid),
+                        blocked,
+                    )
                 } else {
-                    direct.pwrite_flags(sqe.off, tmp.as_slice(), rwf_flags)
+                    direct.pwrite_flags_with_rlimit(
+                        sqe.off,
+                        tmp.as_slice(),
+                        rwf_flags,
+                        owner_rlim,
+                        Some(owner.pid),
+                    )
                 };
                 if let Some(g) = pre_scope {
                     outer_lease_used = !g.was_mismatched();
@@ -14577,8 +14656,12 @@ fn execute_iowq_job_body(
             let Some(direct) = desc.direct_rw_arm() else {
                 return (SyscallError::EOPNOTSUPP as i32, 0);
             };
+            let owner_rlim = match owner.rlimit_fsize() {
+                Ok(r) => r,
+                Err(e) => return (e as i32, 0),
+            };
             let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Write);
-            let admitted_cap = if is_throttled {
+            let mut admitted_cap = if is_throttled {
                 if let Some(planned) = job.io_admitted_len {
                     planned
                 } else {
@@ -14625,6 +14708,58 @@ fn execute_iowq_job_body(
                 }
                 total_req
             };
+            if direct.enforces_rlimit_fsize()
+                && owner_rlim != crate::process::RLIM_INFINITY
+                && admitted_cap > 0
+            {
+                let effective_append = (direct.is_append_mode() || (sqe.op_flags & 0x10u32 != 0))
+                    && (sqe.op_flags & 0x20u32 == 0);
+                if let Err(e) = direct.preflight_write(
+                    (sqe.off != u64::MAX).then_some(sqe.off),
+                    admitted_cap,
+                    sqe.op_flags,
+                ) {
+                    return (e as i32, 0);
+                }
+                let direct_align = direct.direct_io_align();
+                if let Some(align) = direct_align {
+                    if sqe.off != u64::MAX
+                        && !effective_append
+                        && !sqe.off.is_multiple_of(align as u64)
+                    {
+                        return (SyscallError::EINVAL as i32, 0);
+                    }
+                    if let Some(&(first_base, first_len)) =
+                        iovecs.as_slice().iter().find(|&&(_, len)| len != 0)
+                    {
+                        if first_len > MAX_RW_SIZE {
+                            return (SyscallError::E2BIG as i32, 0);
+                        }
+                        if !first_base.is_multiple_of(align) || !first_len.is_multiple_of(align) {
+                            return (SyscallError::EINVAL as i32, 0);
+                        }
+                    }
+                }
+                let eff_off = if sqe.off == u64::MAX || effective_append {
+                    direct.current_write_offset(sqe.op_flags)
+                } else {
+                    Some(sqe.off)
+                };
+                if let Some(off) = eff_off {
+                    match crate::process::check_rlimit_fsize_write_aligned(
+                        owner_rlim,
+                        off,
+                        admitted_cap,
+                        direct_align,
+                        Some(owner.pid),
+                    ) {
+                        Ok(allowed) => {
+                            admitted_cap = allowed;
+                        }
+                        Err(e) => return (e as i32, 0),
+                    }
+                }
+            }
             let (io_lease, owner_cgid) = match advance_iowq_io_admission(
                 job,
                 owner,
@@ -14785,16 +14920,25 @@ fn execute_iowq_job_body(
                     } else {
                         None
                     };
+                    let sigxfsz_pid = if total == 0 { Some(owner.pid) } else { None };
                     let r = if cur_off == u64::MAX {
-                        job.write_once(
+                        job.write_once_with_rlimit(
                             desc,
                             &direct,
                             &tmp.as_slice()[..filled],
                             sqe.op_flags,
+                            owner_rlim,
+                            sigxfsz_pid,
                             blocked,
                         )
                     } else {
-                        direct.pwrite_flags(cur_off, &tmp.as_slice()[..filled], sqe.op_flags)
+                        direct.pwrite_flags_with_rlimit(
+                            cur_off,
+                            &tmp.as_slice()[..filled],
+                            sqe.op_flags,
+                            owner_rlim,
+                            sigxfsz_pid,
+                        )
                     };
                     if let Some(g) = pre_scope {
                         batch_used_outer = !g.was_mismatched();
@@ -17928,7 +18072,7 @@ fn fixed_file_writev_slice_flags(
         // Delegate offset/`O_APPEND` EOF alignment and aligned-prefix sizing to
         // `io_uring_preflight_iov` so `O_DIRECT | O_APPEND` with a misaligned
         // `offset` is never spuriously rejected and aligned prefixes succeed.
-        let est = desc.io_uring_preflight_iov(
+        let mut est = desc.io_uring_preflight_iov(
             crate::cgroup::IoDirection::Write,
             offset,
             iovecs,
@@ -17936,6 +18080,26 @@ fn fixed_file_writev_slice_flags(
         )?;
         if est == 0 {
             return Ok(0);
+        }
+        let rlim = crate::process::current_rlimit_fsize();
+        if direct.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
+            direct.preflight_write((offset != u64::MAX).then_some(offset), est, rwf_flags)?;
+            let effective_append = (direct.is_append_mode() || (rwf_flags & 0x10u32 != 0))
+                && (rwf_flags & 0x20u32 == 0);
+            let eff_off = if offset == u64::MAX || effective_append {
+                direct.current_write_offset(rwf_flags)
+            } else {
+                Some(offset)
+            };
+            if let Some(off) = eff_off {
+                est = crate::process::check_rlimit_fsize_write_aligned(
+                    rlim,
+                    off,
+                    est,
+                    direct_align,
+                    current_pid(),
+                )?;
+            }
         }
         let dev_key = desc.io_device_key(crate::cgroup::IoDirection::Write);
         let lease = crate::cgroup::acquire_io_lease_current_for_device(
@@ -18123,10 +18287,23 @@ fn fixed_file_writev_slice_flags(
             } else {
                 None
             };
+            let rlim = crate::process::current_rlimit_fsize();
+            let sigxfsz_pid = if total == 0 { current_pid() } else { None };
             let r = if cur_off == u64::MAX {
-                direct.write_flags(&tmp.as_slice()[..filled], rwf_flags)
+                direct.write_flags_with_rlimit(
+                    &tmp.as_slice()[..filled],
+                    rwf_flags,
+                    rlim,
+                    sigxfsz_pid,
+                )
             } else {
-                direct.pwrite_flags(cur_off, &tmp.as_slice()[..filled], rwf_flags)
+                direct.pwrite_flags_with_rlimit(
+                    cur_off,
+                    &tmp.as_slice()[..filled],
+                    rwf_flags,
+                    rlim,
+                    sigxfsz_pid,
+                )
             };
             if let Some(g) = pre_scope {
                 batch_used_outer = !g.was_mismatched();
@@ -22022,6 +22199,41 @@ impl SecretMemState {
         .map_err(|_| SyscallError::ENOMEM)
     }
 
+    pub(crate) fn ftruncate_with_rlimit(
+        &self,
+        length: u64,
+        rlim_fsize: u64,
+        pid: crate::process::ProcessId,
+    ) -> Result<(), SyscallError> {
+        if length > SECRETMEM_MAX_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
+        let mut hit_efbig = false;
+        {
+            let mut guard = self.inner.lock();
+            if guard.backing.is_some() || guard.creating {
+                if guard.backing.is_some() && guard.size == length {
+                    return Ok(());
+                }
+                return Err(SyscallError::EBUSY);
+            }
+            if crate::process::check_rlimit_fsize_newsize_for_limit(
+                rlim_fsize, guard.size, length, None,
+            )
+            .is_err()
+            {
+                hit_efbig = true;
+            } else {
+                guard.size = length;
+            }
+        }
+        if hit_efbig {
+            crate::process::deliver_sigxfsz_to_pid(pid);
+            return Err(SyscallError::EFBIG);
+        }
+        Ok(())
+    }
+
     pub(crate) fn ftruncate(&self, length: u64) -> Result<(), SyscallError> {
         if length > SECRETMEM_MAX_SIZE {
             return Err(SyscallError::EINVAL);
@@ -22149,13 +22361,17 @@ pub(super) fn try_secretmem_ftruncate_for_process(
     fd: i32,
     length: u64,
 ) -> Option<Result<(), SyscallError>> {
-    let state = {
+    let (state, pid, rlim_fsize) = {
         let proc = process.lock();
         let desc = proc.get_fd(fd)?;
         let sm = desc.as_any().downcast_ref::<SecretMemFile>()?;
-        Arc::clone(&sm.state)
+        (
+            Arc::clone(&sm.state),
+            proc.pid,
+            proc.effective_rlimit(crate::process::RLIMIT_FSIZE).rlim_cur,
+        )
     };
-    Some(state.ftruncate(length))
+    Some(state.ftruncate_with_rlimit(length, rlim_fsize, pid))
 }
 
 /// Extract a cloned `Arc<SecretMemState>` and `owner_cgroup` under PCB lock if
@@ -22825,13 +23041,15 @@ impl PerfRingBacking {
 
 /// Slot states in `ACTIVE_PERF_SAMPLERS`:
 /// - `Empty`: free slot.
-/// - `Reserved(event_id)`: capacity reserved during first-`mmap` before ring
-///   allocation / VMA attachment commits; invisible to IRQ samplers and PMU
-///   arming, and immune to interfering with a concurrent `SET_BPF` promotion.
+/// - `Reserved { id, count }`: refcounted capacity reservation held by one or
+///   more concurrent `mmap` transactions before ring allocation / VMA
+///   attachment commits; invisible to IRQ samplers and PMU arming, immune to
+///   a racing failed sibling `mmap` stealing the slot, and upgraded in place
+///   by `register_active_perf_sampler` / concurrent `SET_BPF`.
 /// - `Active(Arc<PerfEventState>)`: committed live sampler.
 enum ActiveSamplerSlot {
     Empty,
-    Reserved(u64),
+    Reserved { id: u64, count: usize },
     Active(Arc<PerfEventState>),
 }
 
@@ -23858,93 +24076,214 @@ fn perf_sampler_quota_policy() -> mm::QuotaPolicy {
     )
 }
 
-/// Ensure `state` holds a single `PERF_SAMPLER_LEDGER` quota reservation before
-/// taking `ACTIVE_PERF_REGISTER_LOCK` or disabling interrupts.
-fn ensure_perf_sampler_quota(state: &PerfEventState) -> Result<(), SyscallError> {
-    if state.sampler_quota.lock().is_some() {
-        return Ok(());
-    }
-    let guard = PERF_SAMPLER_LEDGER
+/// Reserve a local `PERF_SAMPLER_LEDGER` guard strictly outside
+/// `ACTIVE_PERF_REGISTER_LOCK` and IRQ-disabled sections.
+fn acquire_perf_sampler_quota_guard(
+    state: &PerfEventState,
+) -> Result<mm::LedgerGuard<'static>, SyscallError> {
+    PERF_SAMPLER_LEDGER
         .try_reserve(state.sampler_principal, 1, perf_sampler_quota_policy())
         .map_err(|err| match err {
             mm::LedgerError::OutOfMemory => SyscallError::ENOMEM,
             _ => SyscallError::ENOSPC,
-        })?;
-    let redundant = {
-        let mut slot = state.sampler_quota.lock();
-        if slot.is_none() {
-            *slot = Some(guard);
-            None
-        } else {
-            Some(guard)
-        }
-    };
-    drop(redundant);
-    Ok(())
+        })
 }
 
-/// Reserve capacity in `ACTIVE_PERF_SAMPLERS` as `ActiveSamplerSlot::Reserved(state.id)`
-/// during first-`mmap` WITHOUT marking `state.registered = true` or allowing PMU arming.
-/// Returns `Ok(false)` if `state` is already stopping/dead, `Ok(true)` if reserved or
-/// already active, or `Err(ENOSPC)` if quota or all 64 slots are occupied.
-fn reserve_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<bool, SyscallError> {
-    if state.is_stopping() {
-        return Ok(false);
+/// Outcome of `reserve_active_perf_sampler`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerfSamplerReserveOutcome {
+    /// Target event is already stopping/dead; caller holds no reservation.
+    Stopping,
+    /// Target event is already registered as `Active`; caller holds no
+    /// separate `Reserved` reference count and must NOT decrement on rollback.
+    AlreadyActive,
+    /// Caller acquired one counted reference on `ActiveSamplerSlot::Reserved`
+    /// and MUST either promote via `register_active_perf_sampler` or release
+    /// via `release_reserved_perf_sampler`.
+    Reserved,
+}
+
+/// Reserve one counted reference in `ACTIVE_PERF_SAMPLERS` as
+/// `ActiveSamplerSlot::Reserved { id: state.id, count }` during `mmap` WITHOUT
+/// marking `state.registered = true` or allowing PMU arming.
+fn reserve_active_perf_sampler(
+    state: &Arc<PerfEventState>,
+) -> Result<PerfSamplerReserveOutcome, SyscallError> {
+    enum Step {
+        Done(Result<PerfSamplerReserveOutcome, SyscallError>),
+        NeedQuota,
     }
-    if state.registered.load(Ordering::Acquire) {
-        return Ok(true);
+    enum ReserveSlotOutcome {
+        Ok(PerfSamplerReserveOutcome),
+        CountOverflow,
+        TableFull,
     }
-    ensure_perf_sampler_quota(state)?;
-    let (res, dropped_quota) = {
-        let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+    let mut local_quota: Option<mm::LedgerGuard<'static>> = None;
+    let mut force_acquire = false;
+    let mut quota_err: Option<SyscallError> = None;
+    loop {
+        let must_acquire = core::mem::take(&mut force_acquire);
         if state.is_stopping() {
-            (Ok(false), state.sampler_quota.lock().take())
+            drop(local_quota.take());
+            quota_err = None;
         } else if state.registered.load(Ordering::Acquire) {
-            (Ok(true), None)
-        } else {
-            let reserved = perf_without_irqs(|| {
-                let mut empty_idx: Option<usize> = None;
-                for (idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
-                    let g = slot.lock();
-                    match *g {
-                        ActiveSamplerSlot::Reserved(id) if id == state.id => return true,
-                        ActiveSamplerSlot::Active(ref s) if s.id == state.id => return true,
-                        ActiveSamplerSlot::Empty if empty_idx.is_none() => empty_idx = Some(idx),
-                        _ => {}
-                    }
+            drop(local_quota);
+            return Ok(PerfSamplerReserveOutcome::AlreadyActive);
+        } else if local_quota.is_none() && (must_acquire || state.sampler_quota.lock().is_none()) {
+            match acquire_perf_sampler_quota_guard(state) {
+                Ok(guard) => {
+                    local_quota = Some(guard);
+                    quota_err = None;
                 }
-                if let Some(idx) = empty_idx {
-                    let mut g = ACTIVE_PERF_SAMPLERS[idx].lock();
-                    if matches!(*g, ActiveSamplerSlot::Empty) {
-                        *g = ActiveSamplerSlot::Reserved(state.id);
-                        return true;
-                    }
+                Err(err) => {
+                    quota_err = Some(err);
                 }
-                false
-            });
-            if !reserved {
-                (Err(SyscallError::ENOSPC), state.sampler_quota.lock().take())
-            } else {
-                (Ok(true), None)
             }
         }
-    };
-    drop(dropped_quota);
-    res
+        let (step, dropped_quota) = {
+            let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+            if state.is_stopping() {
+                // Only clear `Reserved` and release quota when not `Active` so
+                // an in-flight `Active` slot never loses its ledger guard.
+                let is_active = state.registered.load(Ordering::Acquire);
+                if !is_active {
+                    perf_without_irqs(|| {
+                        for slot in ACTIVE_PERF_SAMPLERS.iter() {
+                            let mut g = slot.lock();
+                            if matches!(*g, ActiveSamplerSlot::Reserved { id, .. } if id == state.id)
+                            {
+                                *g = ActiveSamplerSlot::Empty;
+                                break;
+                            }
+                        }
+                    });
+                    (
+                        Step::Done(Ok(PerfSamplerReserveOutcome::Stopping)),
+                        state.sampler_quota.lock().take(),
+                    )
+                } else {
+                    (Step::Done(Ok(PerfSamplerReserveOutcome::Stopping)), None)
+                }
+            } else if state.registered.load(Ordering::Acquire) {
+                (
+                    Step::Done(Ok(PerfSamplerReserveOutcome::AlreadyActive)),
+                    None,
+                )
+            } else {
+                // Re-verify `state.sampler_quota` strictly under
+                // `ACTIVE_PERF_REGISTER_LOCK` so a racing
+                // `release_reserved_perf_sampler` can never leave a live
+                // `Reserved` slot without an owning ledger guard, and a racing
+                // sibling that already installed quota is not rejected on a
+                // speculative `ENOSPC`.
+                let has_quota = {
+                    let mut slot = state.sampler_quota.lock();
+                    if slot.is_none() {
+                        if let Some(g) = local_quota.take() {
+                            *slot = Some(g);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if !has_quota {
+                    if let Some(err) = quota_err.take() {
+                        (Step::Done(Err(err)), None)
+                    } else {
+                        (Step::NeedQuota, None)
+                    }
+                } else {
+                    quota_err = None;
+                    let outcome = perf_without_irqs(|| {
+                        let mut empty_idx: Option<usize> = None;
+                        for (idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
+                            let mut g = slot.lock();
+                            match *g {
+                                ActiveSamplerSlot::Reserved { id, ref mut count }
+                                    if id == state.id =>
+                                {
+                                    let Some(next) = count.checked_add(1) else {
+                                        return ReserveSlotOutcome::CountOverflow;
+                                    };
+                                    *count = next;
+                                    return ReserveSlotOutcome::Ok(
+                                        PerfSamplerReserveOutcome::Reserved,
+                                    );
+                                }
+                                ActiveSamplerSlot::Active(ref s) if s.id == state.id => {
+                                    return ReserveSlotOutcome::Ok(
+                                        PerfSamplerReserveOutcome::AlreadyActive,
+                                    );
+                                }
+                                ActiveSamplerSlot::Empty if empty_idx.is_none() => {
+                                    empty_idx = Some(idx)
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(idx) = empty_idx {
+                            let mut g = ACTIVE_PERF_SAMPLERS[idx].lock();
+                            if matches!(*g, ActiveSamplerSlot::Empty) {
+                                *g = ActiveSamplerSlot::Reserved {
+                                    id: state.id,
+                                    count: 1,
+                                };
+                                return ReserveSlotOutcome::Ok(PerfSamplerReserveOutcome::Reserved);
+                            }
+                        }
+                        ReserveSlotOutcome::TableFull
+                    });
+                    match outcome {
+                        ReserveSlotOutcome::Ok(res) => (Step::Done(Ok(res)), None),
+                        // Existing `Reserved` slot still owns `sampler_quota` on count overflow.
+                        ReserveSlotOutcome::CountOverflow => {
+                            (Step::Done(Err(SyscallError::ENOSPC)), None)
+                        }
+                        ReserveSlotOutcome::TableFull => (
+                            Step::Done(Err(SyscallError::ENOSPC)),
+                            state.sampler_quota.lock().take(),
+                        ),
+                    }
+                }
+            }
+        };
+        drop(dropped_quota);
+        match step {
+            Step::Done(res) => {
+                drop(local_quota);
+                return res;
+            }
+            Step::NeedQuota => {
+                force_acquire = true;
+                continue;
+            }
+        }
+    }
 }
 
-/// Release a speculative `ActiveSamplerSlot::Reserved(state.id)` on failed
-/// first-`mmap` without ever touching an `Active` slot (so a concurrent
-/// `PERF_EVENT_IOC_SET_BPF` that promoted the reservation is preserved).
+/// Release one speculative reference on `ActiveSamplerSlot::Reserved` after a
+/// failed `mmap`, freeing the slot and `sampler_quota` ONLY when the last
+/// concurrent reservation holder drops (`count: 1 -> 0`) and NEVER touching an
+/// `Active` slot (so a concurrent promotion or sibling `mmap` is preserved).
 fn release_reserved_perf_sampler(state: &PerfEventState) {
     let released_quota = {
         let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
         let cleared_reserved = perf_without_irqs(|| {
             for slot in ACTIVE_PERF_SAMPLERS.iter() {
                 let mut g = slot.lock();
-                if matches!(*g, ActiveSamplerSlot::Reserved(id) if id == state.id) {
-                    *g = ActiveSamplerSlot::Empty;
-                    return true;
+                if let ActiveSamplerSlot::Reserved { id, ref mut count } = *g {
+                    if id == state.id {
+                        let next = count.saturating_sub(1);
+                        if next == 0 {
+                            *g = ActiveSamplerSlot::Empty;
+                            return true;
+                        }
+                        *count = next;
+                        return false;
+                    }
                 }
             }
             false
@@ -23959,76 +24298,146 @@ fn release_reserved_perf_sampler(state: &PerfEventState) {
 }
 
 /// Register `state` into the bounded 64-slot IRQ-safe sampler table, upgrading
-/// any existing `Reserved(state.id)` slot in place.
+/// any existing `Reserved { id: state.id, .. }` slot in place.
 /// Returns:
 /// - `Ok(true)` if the sampler is active in `ACTIVE_PERF_SAMPLERS`,
 /// - `Ok(false)` if `state` is already stopping/terminal,
 /// - `Err(ENOSPC)` if quota or all 64 active sampler slots are occupied.
 fn register_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<bool, SyscallError> {
-    if !state.is_stopping() && !state.registered.load(Ordering::Acquire) {
-        ensure_perf_sampler_quota(state)?;
+    enum Step {
+        Done(Result<bool, SyscallError>),
+        NeedQuota,
     }
-    let (res, dropped_quota) = {
-        let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+    let mut local_quota: Option<mm::LedgerGuard<'static>> = None;
+    let mut force_acquire = false;
+    let mut quota_err: Option<SyscallError> = None;
+    loop {
+        let must_acquire = core::mem::take(&mut force_acquire);
         if state.is_stopping() {
-            perf_without_irqs(|| {
-                for slot in ACTIVE_PERF_SAMPLERS.iter() {
-                    let mut g = slot.lock();
-                    if matches!(*g, ActiveSamplerSlot::Reserved(id) if id == state.id) {
-                        *g = ActiveSamplerSlot::Empty;
-                        break;
-                    }
-                }
-            });
-            (Ok(false), state.sampler_quota.lock().take())
+            drop(local_quota.take());
+            quota_err = None;
+            // Fall into the locked cleanup below to clear any leftover Reserved slot.
         } else if state.registered.load(Ordering::Acquire) {
-            (Ok(true), None)
-        } else {
-            let cloned = Arc::clone(state);
-            let inserted = perf_without_irqs(|| {
-                let mut empty_idx: Option<usize> = None;
-                for (idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
-                    let mut g = slot.lock();
-                    match *g {
-                        ActiveSamplerSlot::Reserved(id) if id == state.id => {
-                            *g = ActiveSamplerSlot::Active(cloned);
-                            let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                                |c| c.checked_add(1),
-                            );
-                            return true;
-                        }
-                        ActiveSamplerSlot::Empty if empty_idx.is_none() => {
-                            empty_idx = Some(idx);
-                        }
-                        _ => {}
-                    }
+            drop(local_quota);
+            return Ok(true);
+        } else if local_quota.is_none() && (must_acquire || state.sampler_quota.lock().is_none()) {
+            match acquire_perf_sampler_quota_guard(state) {
+                Ok(guard) => {
+                    local_quota = Some(guard);
+                    quota_err = None;
                 }
-                if let Some(idx) = empty_idx {
-                    let mut g = ACTIVE_PERF_SAMPLERS[idx].lock();
-                    if matches!(*g, ActiveSamplerSlot::Empty) {
-                        *g = ActiveSamplerSlot::Active(cloned);
-                        let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                            |c| c.checked_add(1),
-                        );
-                        return true;
-                    }
+                Err(err) => {
+                    quota_err = Some(err);
                 }
-                false
-            });
-            if !inserted {
-                (Err(SyscallError::ENOSPC), state.sampler_quota.lock().take())
-            } else {
-                state.registered.store(true, Ordering::Release);
-                (Ok(true), None)
             }
         }
-    };
-    drop(dropped_quota);
-    res
+        let (step, dropped_quota) = {
+            let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+            if state.is_stopping() {
+                let is_active = state.registered.load(Ordering::Acquire);
+                if !is_active {
+                    perf_without_irqs(|| {
+                        for slot in ACTIVE_PERF_SAMPLERS.iter() {
+                            let mut g = slot.lock();
+                            if matches!(*g, ActiveSamplerSlot::Reserved { id, .. } if id == state.id)
+                            {
+                                *g = ActiveSamplerSlot::Empty;
+                                break;
+                            }
+                        }
+                    });
+                    (Step::Done(Ok(false)), state.sampler_quota.lock().take())
+                } else {
+                    (Step::Done(Ok(false)), None)
+                }
+            } else if state.registered.load(Ordering::Acquire) {
+                (Step::Done(Ok(true)), None)
+            } else {
+                // Atomically ensure `state.sampler_quota` is populated under
+                // `ACTIVE_PERF_REGISTER_LOCK` before publishing an `Active`
+                // slot; if a racing `release_reserved_perf_sampler` reclaimed
+                // the guard before we acquired `_reg_guard`, force acquisition
+                // outside the lock on the next iteration.
+                let has_quota = {
+                    let mut slot = state.sampler_quota.lock();
+                    if slot.is_none() {
+                        if let Some(g) = local_quota.take() {
+                            *slot = Some(g);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if !has_quota {
+                    if let Some(err) = quota_err.take() {
+                        (Step::Done(Err(err)), None)
+                    } else {
+                        (Step::NeedQuota, None)
+                    }
+                } else {
+                    quota_err = None;
+                    let cloned = Arc::clone(state);
+                    let inserted = perf_without_irqs(|| {
+                        let mut empty_idx: Option<usize> = None;
+                        for (idx, slot) in ACTIVE_PERF_SAMPLERS.iter().enumerate() {
+                            let mut g = slot.lock();
+                            match *g {
+                                ActiveSamplerSlot::Reserved { id, .. } if id == state.id => {
+                                    *g = ActiveSamplerSlot::Active(cloned);
+                                    let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                        |c| c.checked_add(1),
+                                    );
+                                    return true;
+                                }
+                                ActiveSamplerSlot::Empty if empty_idx.is_none() => {
+                                    empty_idx = Some(idx);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(idx) = empty_idx {
+                            let mut g = ACTIVE_PERF_SAMPLERS[idx].lock();
+                            if matches!(*g, ActiveSamplerSlot::Empty) {
+                                *g = ActiveSamplerSlot::Active(cloned);
+                                let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |c| c.checked_add(1),
+                                );
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if !inserted {
+                        (
+                            Step::Done(Err(SyscallError::ENOSPC)),
+                            state.sampler_quota.lock().take(),
+                        )
+                    } else {
+                        state.registered.store(true, Ordering::Release);
+                        (Step::Done(Ok(true)), None)
+                    }
+                }
+            }
+        };
+        drop(dropped_quota);
+        match step {
+            Step::Done(res) => {
+                drop(local_quota);
+                return res;
+            }
+            Step::NeedQuota => {
+                force_acquire = true;
+                continue;
+            }
+        }
+    }
 }
 
 /// Unconditionally serialize against `ACTIVE_PERF_REGISTER_LOCK`, clear any
@@ -24062,7 +24471,7 @@ fn unregister_active_perf_sampler(state: &PerfEventState) {
                         }
                         break;
                     }
-                    ActiveSamplerSlot::Reserved(id) if id == state.id => {
+                    ActiveSamplerSlot::Reserved { id, .. } if id == state.id => {
                         *g = ActiveSamplerSlot::Empty;
                         break;
                     }
@@ -26925,14 +27334,33 @@ pub(super) fn mmap_perf_event_transactional<R>(
         return Err(SyscallError::EINVAL);
     }
     // Fast path for subsequent mappings on an already-initialized ring:
-    // clone the backing `Arc` with ZERO locks held before attaching the VMA
-    // (avoiding holding any lock across `ForkInhibitGuard::acquire_and_wait_mm`).
+    // reserve a counted sampler reference BEFORE attaching the VMA so quota/slot
+    // `ENOSPC` never leaks an attached VMA and a racing failed sibling `mmap`
+    // cannot steal our reservation before post-attach promotion, while keeping
+    // ZERO locks held across `attach_vma`.
     if let Some(existing) = state.ring.get() {
         if existing.data_pages != data_pages {
             return Err(SyscallError::EINVAL);
         }
-        let res = attach_vma(Arc::clone(&existing.pages))?;
-        if state.needs_active_sampler_slot_on_mmap() && register_active_perf_sampler(state)? {
+        let reserve_outcome = if state.needs_active_sampler_slot_on_mmap() {
+            reserve_active_perf_sampler(state)?
+        } else {
+            PerfSamplerReserveOutcome::Stopping
+        };
+        let res = match attach_vma(Arc::clone(&existing.pages)) {
+            Ok(r) => r,
+            Err(e) => {
+                if reserve_outcome == PerfSamplerReserveOutcome::Reserved {
+                    release_reserved_perf_sampler(state);
+                }
+                return Err(e);
+            }
+        };
+        if matches!(
+            reserve_outcome,
+            PerfSamplerReserveOutcome::Reserved | PerfSamplerReserveOutcome::AlreadyActive
+        ) && register_active_perf_sampler(state)?
+        {
             arm_hw_pmu_if_needed(state);
         }
         return Ok(res);
@@ -26948,28 +27376,45 @@ pub(super) fn mmap_perf_event_transactional<R>(
         }
         let pages = Arc::clone(&existing.pages);
         drop(_ring_init);
-        let res = attach_vma(pages)?;
-        if state.needs_active_sampler_slot_on_mmap() && register_active_perf_sampler(state)? {
+        let reserve_outcome = if state.needs_active_sampler_slot_on_mmap() {
+            reserve_active_perf_sampler(state)?
+        } else {
+            PerfSamplerReserveOutcome::Stopping
+        };
+        let res = match attach_vma(pages) {
+            Ok(r) => r,
+            Err(e) => {
+                if reserve_outcome == PerfSamplerReserveOutcome::Reserved {
+                    release_reserved_perf_sampler(state);
+                }
+                return Err(e);
+            }
+        };
+        if matches!(
+            reserve_outcome,
+            PerfSamplerReserveOutcome::Reserved | PerfSamplerReserveOutcome::AlreadyActive
+        ) && register_active_perf_sampler(state)?
+        {
             arm_hw_pmu_if_needed(state);
         }
         return Ok(res);
     }
 
-    // Reserve a sampler slot (`ActiveSamplerSlot::Reserved(state.id)`) BEFORE
-    // allocating the ring or attaching the VMA so `ENOSPC` fails closed without
-    // arming PMU or interfering with concurrent `PERF_EVENT_IOC_SET_BPF`.
+    // Reserve a counted sampler slot BEFORE allocating the ring or attaching
+    // the VMA so `ENOSPC` fails closed without arming PMU or interfering with
+    // concurrent `PERF_EVENT_IOC_SET_BPF` or sibling `mmap` attempts.
     // Pure `PERF_COUNT_SW_DUMMY` rings without an attached eBPF program do not
     // consume an active sampler slot.
     let need_sampler = state.needs_active_sampler_slot_on_mmap();
-    let reserved = if need_sampler {
+    let reserve_outcome = if need_sampler {
         reserve_active_perf_sampler(state)?
     } else {
-        false
+        PerfSamplerReserveOutcome::Stopping
     };
     let candidate = match PerfRingBacking::try_new(data_pages, owner_cgroup) {
         Ok(b) => b,
         Err(e) => {
-            if reserved {
+            if reserve_outcome == PerfSamplerReserveOutcome::Reserved {
                 release_reserved_perf_sampler(state);
             }
             return Err(e);
@@ -26980,7 +27425,7 @@ pub(super) fn mmap_perf_event_transactional<R>(
         Ok(r) => r,
         Err(e) => {
             drop(candidate);
-            if reserved {
+            if reserve_outcome == PerfSamplerReserveOutcome::Reserved {
                 release_reserved_perf_sampler(state);
             }
             return Err(e);
@@ -26989,7 +27434,11 @@ pub(super) fn mmap_perf_event_transactional<R>(
     state.publish_mapped_ring(candidate);
     // Commit sampler registration (promoting `Reserved` -> `Active`) and arm
     // hardware PMU strictly AFTER ring publication and VMA attachment succeed.
-    if reserved && register_active_perf_sampler(state)? {
+    if matches!(
+        reserve_outcome,
+        PerfSamplerReserveOutcome::Reserved | PerfSamplerReserveOutcome::AlreadyActive
+    ) && register_active_perf_sampler(state)?
+    {
         arm_hw_pmu_if_needed(state);
     }
     Ok(res)
@@ -30516,33 +30965,40 @@ impl FlatArrayStripeLock {
 /// `BPF_MAP_TYPE_ARRAY` and `BPF_MAP_TYPE_PERCPU_ARRAY` (#441
 /// `kc-ebpf-probes-kexec-11`).
 ///
-/// - `BPF_MAP_TYPE_PERCPU_ARRAY`: allocates one 64-byte-aligned stripe lock
-///   per CPU slot (`0..num_cpus`), eliminating cross-CPU lock contention on
-///   all BPF lookup/update/writeback hot paths.
+/// - `BPF_MAP_TYPE_PERCPU_ARRAY`: uses a 64-byte-aligned SoA layout
+///   (`cpu_idx * cpu_slab_len + idx * percpu_stride`) with one cache-line-aligned
+///   stripe lock per CPU slot (`0..num_cpus`), eliminating both cross-CPU lock
+///   contention and cross-CPU data-cache false sharing on all BPF hot paths.
 /// - `BPF_MAP_TYPE_ARRAY`: allocates up to 64 striped locks indexed by
 ///   `idx % stripes.len()`, eliminating both `O(max_entries)` per-entry heap
 ///   allocations and global `entries.lock()` contention.
 pub struct BpfFlatArrayStorage {
-    /// Owns the backing allocation for the lifetime of the map; never mutably
-    /// re-borrowed after construction (`base_ptr` provides disjoint slice access).
-    _backing: mm::AdmittedVec<u8>,
-    base_ptr: *mut u8,
+    /// 64-byte-aligned fixed-length interior-mutable backing buffer; raw
+    /// pointers are derived via `self.backing.as_ptr()` (NEVER `as_slice()`)
+    /// so concurrent disjoint stripe accesses never trigger whole-buffer
+    /// Stacked Borrows retags and every per-CPU slab starts on its own 64-byte
+    /// hardware cache line.
+    backing: mm::AdmittedVec<mm::Aligned64Cells>,
     total_len: usize,
     max_entries: usize,
     value_size: usize,
     percpu_stride: usize,
+    /// Per-CPU slab stride in bytes (64-byte aligned when `is_percpu`, else 0).
+    cpu_slab_len: usize,
     num_cpus: usize,
     is_percpu: bool,
     stripes: mm::AdmittedVec<FlatArrayStripeLock>,
 }
 
-// SAFETY: `base_ptr` points into the immutable, fixed-length heap allocation
-// owned by `_backing`. Every stripe `s` guards a mathematically disjoint set
-// of byte ranges in `[base_ptr, base_ptr + total_len)`:
-// - `is_percpu == true`: stripe `c` owns `{ idx * elem_size + c * percpu_stride .. +percpu_stride }`.
+// SAFETY: `backing` is an immutable, fixed-length, 64-byte-aligned
+// `AdmittedVec<Aligned64Cells>` whose heap allocation is never reallocated
+// after construction. Every stripe `s` guards a mathematically disjoint set
+// of byte ranges inside `backing`:
+// - `is_percpu == true`: stripe `c` owns `[c * cpu_slab_len .. c * cpu_slab_len + max_entries * percpu_stride)`.
 // - `is_percpu == false`: stripe `s` owns `{ idx * value_size .. +value_size | idx % stripes.len() == s }`.
-// Accessing a slice exclusively while holding its owning stripe lock guarantees
-// zero data races and zero overlapping `&mut` references.
+// Deriving raw pointers directly from `backing.as_ptr()` (no whole-buffer `&[_]`
+// retag) while holding the owning stripe lock guarantees zero data races, zero
+// overlapping `&mut` references, and Stacked/Tree Borrows soundness.
 unsafe impl Send for BpfFlatArrayStorage {}
 unsafe impl Sync for BpfFlatArrayStorage {}
 
@@ -30565,15 +31021,25 @@ impl BpfFlatArrayStorage {
         } else {
             value_size_usize
         };
-        let elem_size = percpu_stride
-            .checked_mul(num_cpus_usize)
-            .ok_or(SyscallError::ENOMEM)?;
-        let total_len = max_entries_usize
-            .checked_mul(elem_size)
-            .ok_or(SyscallError::ENOMEM)?;
-        let mut backing = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, total_len)
+        let (cpu_slab_len, total_len) = if is_percpu {
+            let raw_slab = max_entries_usize
+                .checked_mul(percpu_stride)
+                .ok_or(SyscallError::ENOMEM)?;
+            let aligned_slab = raw_slab
+                .checked_next_multiple_of(64)
+                .ok_or(SyscallError::ENOMEM)?;
+            let total = aligned_slab
+                .checked_mul(num_cpus_usize)
+                .ok_or(SyscallError::ENOMEM)?;
+            (aligned_slab, total)
+        } else {
+            let total = max_entries_usize
+                .checked_mul(value_size_usize)
+                .ok_or(SyscallError::ENOMEM)?;
+            (0, total)
+        };
+        let backing = mm::AdmittedVec::try_zeroed_aligned64(mm::HeapClass::CoreProcess, total_len)
             .map_err(|_| SyscallError::ENOMEM)?;
-        let base_ptr = backing.as_mut_slice().as_mut_ptr();
         let num_stripes = if is_percpu {
             num_cpus_usize
         } else {
@@ -30590,12 +31056,12 @@ impl BpfFlatArrayStorage {
                 .map_err(|_| SyscallError::ENOMEM)?;
         }
         Ok(Self {
-            _backing: backing,
-            base_ptr,
+            backing,
             total_len,
             max_entries: max_entries_usize,
             value_size: value_size_usize,
             percpu_stride,
+            cpu_slab_len,
             num_cpus: num_cpus_usize,
             is_percpu,
             stripes,
@@ -30612,7 +31078,13 @@ impl BpfFlatArrayStorage {
         if idx >= self.max_entries || cpu_idx >= self.num_cpus {
             return None;
         }
-        let off = idx * self.elem_size() + cpu_idx * self.percpu_stride;
+        let off = if self.is_percpu {
+            cpu_idx
+                .checked_mul(self.cpu_slab_len)?
+                .checked_add(idx.checked_mul(self.percpu_stride)?)?
+        } else {
+            idx.checked_mul(self.value_size)?
+        };
         if off.checked_add(self.value_size)? <= self.total_len {
             Some(off)
         } else {
@@ -30632,8 +31104,11 @@ impl BpfFlatArrayStorage {
 
     #[inline]
     unsafe fn slot_ref(&self, off: usize, len: usize) -> &[u8] {
+        let base = core::cell::UnsafeCell::raw_get(
+            self.backing.as_ptr().cast::<core::cell::UnsafeCell<u8>>(),
+        ) as *const u8;
         // lint-repr-c-copy: allow (contiguous u8 byte buffer slice inside flat BPF array)
-        core::slice::from_raw_parts(self.base_ptr.add(off), len)
+        core::slice::from_raw_parts(base.add(off), len)
     }
 
     #[inline]
@@ -30643,8 +31118,11 @@ impl BpfFlatArrayStorage {
         off: usize,
         len: usize,
     ) -> &'a mut [u8] {
+        let base = core::cell::UnsafeCell::raw_get(
+            self.backing.as_ptr().cast::<core::cell::UnsafeCell<u8>>(),
+        );
         // lint-repr-c-copy: allow (contiguous u8 byte buffer slice inside flat BPF array)
-        core::slice::from_raw_parts_mut(self.base_ptr.add(off), len)
+        core::slice::from_raw_parts_mut(base.add(off), len)
     }
 
     fn lookup_full(&self, idx: usize, out: &mut [u8]) -> bool {
@@ -30652,11 +31130,11 @@ impl BpfFlatArrayStorage {
             return false;
         }
         if self.is_percpu {
-            let elem_base = idx * self.elem_size();
+            let entry_off = idx * self.percpu_stride;
             for c in 0..self.num_cpus {
                 let _g = self.stripes.as_slice()[c].lock.lock();
                 let dst_off = c * self.percpu_stride;
-                let src_off = elem_base + dst_off;
+                let src_off = c * self.cpu_slab_len + entry_off;
                 // SAFETY: Stripe `c` exclusively owns `[src_off..src_off + percpu_stride]`.
                 let src = unsafe { self.slot_ref(src_off, self.percpu_stride) };
                 out[dst_off..dst_off + self.percpu_stride].copy_from_slice(src);
@@ -30672,6 +31150,9 @@ impl BpfFlatArrayStorage {
         }
     }
 
+    /// Userspace full-element write. Caller MUST hold `BpfMapState::entries`
+    /// when `check_frozen == true` so `BPF_MAP_FREEZE` cannot interleave
+    /// mid-loop and leave a partially written `PERCPU_ARRAY` element.
     fn update_full(
         &self,
         idx: usize,
@@ -30685,15 +31166,15 @@ impl BpfFlatArrayStorage {
         if val.len() != self.elem_size() {
             return Err(SyscallError::EINVAL);
         }
+        if check_frozen && frozen.load(Ordering::Acquire) {
+            return Err(SyscallError::EPERM);
+        }
         if self.is_percpu {
-            let elem_base = idx * self.elem_size();
+            let entry_off = idx * self.percpu_stride;
             for c in 0..self.num_cpus {
                 let mut g = self.stripes.as_slice()[c].lock.lock();
-                if check_frozen && frozen.load(Ordering::Acquire) {
-                    return Err(SyscallError::EPERM);
-                }
                 let src_off = c * self.percpu_stride;
-                let dst_off = elem_base + src_off;
+                let dst_off = c * self.cpu_slab_len + entry_off;
                 // SAFETY: Stripe `c` exclusively owns `[dst_off..dst_off + percpu_stride]`.
                 let dst = unsafe { self.slot_mut(&mut g, dst_off, self.percpu_stride) };
                 dst.copy_from_slice(&val[src_off..src_off + self.percpu_stride]);
@@ -30701,9 +31182,6 @@ impl BpfFlatArrayStorage {
             Ok(())
         } else {
             let mut g = self.stripe_for(idx, 0).lock.lock();
-            if check_frozen && frozen.load(Ordering::Acquire) {
-                return Err(SyscallError::EPERM);
-            }
             let off = idx * self.value_size;
             // SAFETY: Stripe `idx % num_stripes` exclusively owns `[off..off + value_size]`.
             let dst = unsafe { self.slot_mut(&mut g, off, self.value_size) };
@@ -31297,6 +31775,11 @@ impl BpfMapState {
                 return Err(SyscallError::E2BIG);
             }
             if let Some(ref flat) = self.flat_array {
+                // Serialize userspace full writes with `BPF_MAP_FREEZE` via
+                // `self.entries.lock()` (same lock order `entries -> stripe`
+                // used by `freeze()`), preventing partial multi-CPU torn writes
+                // while keeping eBPF/IRQ per-CPU paths strictly stripe-only.
+                let _freeze_serial = self.entries.lock();
                 return flat.update_full(
                     idx as usize,
                     val_owned.as_slice(),
@@ -43485,7 +43968,10 @@ mod uring_wave4_tests {
         // Step 1: Reserve a sampler slot (as first-`mmap` does before ring
         // allocation/VMA attachment): `registered` MUST stay `false` and PMU
         // MUST NOT arm even if `IOC_PERIOD` / `ENABLE` runs concurrently.
-        assert_eq!(reserve_active_perf_sampler(&hw), Ok(true));
+        assert_eq!(
+            reserve_active_perf_sampler(&hw),
+            Ok(PerfSamplerReserveOutcome::Reserved)
+        );
         assert!(!hw.registered.load(Ordering::Acquire));
         assert_eq!(perf_event_ioc_period(&hw, 200_000), Ok(()));
         assert_eq!(hw.hw_pmu_state.load(Ordering::Acquire), 0);
@@ -45343,8 +45829,11 @@ mod uring_wave4_tests {
 
         // Simulate first mmap on the already-retired descriptor (exactly as
         // `mmap_perf_event_transactional` does after `reserve_active_perf_sampler`
-        // returns `Ok(false)`).
-        assert_eq!(reserve_active_perf_sampler(&st), Ok(false));
+        // returns `Ok(PerfSamplerReserveOutcome::Stopping)`).
+        assert_eq!(
+            reserve_active_perf_sampler(&st),
+            Ok(PerfSamplerReserveOutcome::Stopping)
+        );
         let retired_backing = PerfRingBacking::try_new_hosted_for_test(1).expect("retired ring");
         st.publish_mapped_ring(retired_backing);
         assert_eq!(
@@ -63863,6 +64352,38 @@ mod uring_wave4_tests {
             0,
             "quota must release to 0 after unregistration"
         );
+
+        // 3. Releasing a speculative reservation before `register_active_perf_sampler`
+        //    must still install a ledger guard inside `ACTIVE_PERF_REGISTER_LOCK`
+        //    so no `Active` sampler can ever exist with `sampler_quota == None`.
+        //    Additionally, refcounted `Reserved` slots prevent one failed sibling
+        //    `mmap` from stealing a concurrent holder's reservation.
+        let ev_race = make_uid_ev(99_910, PERF_COUNT_SW_TASK_CLOCK, uid_a);
+        assert_eq!(
+            reserve_active_perf_sampler(&ev_race),
+            Ok(PerfSamplerReserveOutcome::Reserved)
+        );
+        assert_eq!(
+            reserve_active_perf_sampler(&ev_race),
+            Ok(PerfSamplerReserveOutcome::Reserved)
+        );
+        // First sibling fails and releases its ref -> slot & quota remain held for sibling 2.
+        release_reserved_perf_sampler(&ev_race);
+        assert!(ev_race.sampler_quota.lock().is_some());
+        assert_eq!(PERF_SAMPLER_LEDGER.owner_used(uid_a.owner), 1);
+        // Second sibling also fails -> final ref release clears slot & quota cleanly.
+        release_reserved_perf_sampler(&ev_race);
+        assert!(ev_race.sampler_quota.lock().is_none());
+        assert_eq!(PERF_SAMPLER_LEDGER.owner_used(uid_a.owner), 0);
+        // Subsequent registration re-acquires and installs quota atomically.
+        assert_eq!(register_active_perf_sampler(&ev_race), Ok(true));
+        assert!(
+            ev_race.sampler_quota.lock().is_some(),
+            "active sampler must always hold a PERF_SAMPLER_LEDGER guard"
+        );
+        assert_eq!(PERF_SAMPLER_LEDGER.owner_used(uid_a.owner), 1);
+        unregister_active_perf_sampler(&ev_race);
+        assert_eq!(PERF_SAMPLER_LEDGER.owner_used(uid_a.owner), 0);
     }
 
     #[test]
@@ -63870,9 +64391,13 @@ mod uring_wave4_tests {
         use crate::ebpf::BpfMapRuntime;
         mm::publish_heap_budgets();
 
-        // 1. Flat `PERCPU_ARRAY`: single backing buffer, per-CPU stripe locks,
+        // 1. Flat `PERCPU_ARRAY`: single 64-byte-aligned `Aligned64Cells` backing
+        //    buffer with 64-byte-aligned SoA per-CPU slabs, per-CPU stripe locks,
         //    independent of `entries.lock()`.
         let flat_pc = BpfFlatArrayStorage::try_new(true, 4, 8, 4).expect("flat percpu");
+        assert_eq!((flat_pc.backing.as_ptr() as usize) % 64, 0);
+        assert_eq!(flat_pc.cpu_slab_len % 64, 0);
+        assert!(flat_pc.cpu_slab_len >= 64);
         let pc_map = Arc::try_new(BpfMapState {
             id: 99_701,
             map_type: BPF_MAP_TYPE_PERCPU_ARRAY,
@@ -63946,5 +64471,249 @@ mod uring_wave4_tests {
             pc_map.update_owned(k_owned, v_owned, BPF_ANY, true),
             Err(SyscallError::EPERM)
         );
+    }
+
+    #[test]
+    fn audit_444_secretmem_ftruncate_enforces_rlimit_fsize() {
+        use crate::process::{Process, ProcessNameSnapshot, RLIMIT_FSIZE, RLIM_INFINITY};
+        use crate::signal::Signal;
+
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let proc_arc =
+            Process::try_new_pcb(pid, 0, ProcessNameSnapshot::from_parts("sm-fsize", ""), 120)
+                .expect("proc_arc");
+        crate::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        struct RemoveProc {
+            pid: crate::process::ProcessId,
+            proc_arc: crate::process::ProcessArc,
+        }
+        impl Drop for RemoveProc {
+            fn drop(&mut self) {
+                crate::process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        let _remove = RemoveProc {
+            pid,
+            proc_arc: Arc::clone(&proc_arc),
+        };
+
+        let sm_state = SecretMemState::try_new().expect("secretmem state");
+        let sm_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+            .expect("prepare sm fd")
+            .finalize(SecretMemFile {
+                state: Arc::clone(&sm_state),
+            });
+        let fd = proc_arc.lock().allocate_fd(sm_desc).expect("alloc sm fd");
+
+        {
+            let mut proc = proc_arc.lock();
+            let mut fsize = proc.effective_rlimit(RLIMIT_FSIZE);
+            fsize.rlim_cur = 4096;
+            proc.set_rlimit(RLIMIT_FSIZE, fsize);
+            proc.blocked |= Signal::SIGXFSZ.bit();
+            proc.pending_signals.clear(Signal::SIGXFSZ);
+        }
+
+        // Growing past RLIMIT_FSIZE (8192 > 4096) fails with EFBIG and delivers SIGXFSZ.
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 8192),
+            Some(Err(SyscallError::EFBIG))
+        );
+        assert!(proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 0);
+
+        // Truncating up to RLIMIT_FSIZE (4096) succeeds without SIGXFSZ.
+        proc_arc.lock().pending_signals.clear(Signal::SIGXFSZ);
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 4096),
+            Some(Ok(()))
+        );
+        assert!(!proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 4096);
+
+        // Shrinking succeeds without SIGXFSZ; growing past limit again fails with EFBIG + SIGXFSZ.
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 2048),
+            Some(Ok(()))
+        );
+        assert!(!proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 2048);
+
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 4097),
+            Some(Err(SyscallError::EFBIG))
+        );
+        assert!(proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 2048);
+
+        {
+            let proc = proc_arc.lock();
+            let mut fsize = proc.effective_rlimit(RLIMIT_FSIZE);
+            fsize.rlim_cur = RLIM_INFINITY;
+            proc.set_rlimit(RLIMIT_FSIZE, fsize);
+        }
+        let _ = proc_arc.lock().remove_fd(fd);
+    }
+
+    #[test]
+    fn flat_array_and_percpu_array_update_full_freeze_serialization() {
+        extern crate std;
+        use crate::ebpf::BpfMapRuntime;
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        for (map_type, is_percpu, num_cpus, map_id) in [
+            (BPF_MAP_TYPE_ARRAY, false, 1usize, 99_710u32),
+            (BPF_MAP_TYPE_PERCPU_ARRAY, true, 4usize, 99_711u32),
+        ] {
+            let flat = BpfFlatArrayStorage::try_new(is_percpu, 4, 8, num_cpus as u32)
+                .expect("flat storage");
+            let elem_size = flat.elem_size();
+            assert_eq!(elem_size, 8 * num_cpus);
+
+            let map = Arc::try_new(BpfMapState {
+                id: map_id,
+                map_type,
+                key_size: 4,
+                value_size: 8,
+                max_entries: 4,
+                map_flags: 0,
+                name: [0u8; 16],
+                num_cpus: num_cpus as u32,
+                uref: AtomicUsize::new(1),
+                owner_prog_type: AtomicU32::new(0),
+                owner_net_ns_id: 0,
+                frozen: AtomicBool::new(false),
+                entries: spin::Mutex::new(BpfMapEntries::new()),
+                prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                ringbuf: spin::Once::new(),
+                ringbuf_bytes: AtomicU64::new(0),
+                flat_array: Some(flat),
+            })
+            .expect("flat map");
+
+            let k1 = 1u32.to_ne_bytes();
+            let make_val = |gen: u64| {
+                let mut v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, elem_size)
+                    .expect("val vec");
+                for c in 0..num_cpus {
+                    v.as_mut_slice()[c * 8..(c + 1) * 8].copy_from_slice(&gen.to_ne_bytes());
+                }
+                v
+            };
+
+            // 1. Pre-freeze userspace `update_owned` (`update_full`) succeeds and is readable.
+            let k_init = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                .expect("k_init");
+            assert_eq!(map.update_owned(k_init, make_val(1), BPF_ANY, true), Ok(()));
+            let mut snap = alloc::vec![0u8; elem_size];
+            assert!(map.lookup_full_copy(&k1, &mut snap));
+            for c in 0..num_cpus {
+                assert_eq!(
+                    u64::from_ne_bytes(snap[c * 8..(c + 1) * 8].try_into().unwrap()),
+                    1
+                );
+            }
+
+            // 2. Race concurrent userspace `update_owned` (`update_full`) against
+            //    `freeze()` across threads: `freeze()` must serialize cleanly on
+            //    `entries.lock()`, leaving zero torn multi-CPU values after freeze.
+            struct SignalOnDrop(std::sync::Arc<AtomicBool>);
+            impl Drop for SignalOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let started = std::sync::Arc::new(AtomicBool::new(false));
+            let writer_map = Arc::clone(&map);
+            let writer_started = std::sync::Arc::clone(&started);
+            let writer = std::thread::spawn(move || {
+                let _signal_on_exit = SignalOnDrop(std::sync::Arc::clone(&writer_started));
+                let mut gen = 2u64;
+                loop {
+                    let k = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                        .expect("writer key");
+                    let mut v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, elem_size)
+                        .expect("writer val");
+                    for c in 0..num_cpus {
+                        v.as_mut_slice()[c * 8..(c + 1) * 8].copy_from_slice(&gen.to_ne_bytes());
+                    }
+                    let res = writer_map.update_owned(k, v, BPF_ANY, true);
+                    writer_started.store(true, Ordering::Release);
+                    match res {
+                        Ok(()) => {
+                            gen += 1;
+                            std::thread::yield_now();
+                        }
+                        Err(SyscallError::EPERM) => return gen,
+                        Err(other) => panic!("unexpected error during freeze race: {other:?}"),
+                    }
+                }
+            });
+
+            while !started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            assert_eq!(map.freeze(), Ok(()));
+            let stopped_at_gen = writer.join().expect("writer join");
+            assert!(stopped_at_gen >= 2);
+
+            // Snapshot immediately after `freeze()` must be completely coherent
+            // across all CPU slabs (every CPU carries the exact same generation).
+            let mut frozen_snap = alloc::vec![0u8; elem_size];
+            assert!(map.lookup_full_copy(&k1, &mut frozen_snap));
+            let frozen_gen = u64::from_ne_bytes(frozen_snap[0..8].try_into().unwrap());
+            for c in 1..num_cpus {
+                assert_eq!(
+                    u64::from_ne_bytes(frozen_snap[c * 8..(c + 1) * 8].try_into().unwrap()),
+                    frozen_gen,
+                    "freeze() serialization must prevent torn PERCPU_ARRAY writes"
+                );
+            }
+
+            // 3. Post-freeze userspace `update_owned` and direct `update_full(..., true)`
+            //    reject with EPERM without altering frozen contents; double-freeze -> EBUSY.
+            let k_post = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                .expect("k_post");
+            assert_eq!(
+                map.update_owned(k_post, make_val(999_999), BPF_ANY, true),
+                Err(SyscallError::EPERM)
+            );
+            let direct_val = alloc::vec![0xFFu8; elem_size];
+            assert_eq!(
+                map.flat_array
+                    .as_ref()
+                    .unwrap()
+                    .update_full(1, &direct_val, &map.frozen, true),
+                Err(SyscallError::EPERM)
+            );
+            assert_eq!(map.freeze(), Err(SyscallError::EBUSY));
+
+            let mut verify_snap = alloc::vec![0u8; elem_size];
+            assert!(map.lookup_full_copy(&k1, &mut verify_snap));
+            assert_eq!(
+                verify_snap, frozen_snap,
+                "rejected post-freeze updates must leave map contents unchanged"
+            );
+
+            // 4. Kernel-internal update (`check_frozen == false`) still succeeds on frozen map.
+            let k_kern = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &k1)
+                .expect("k_kern");
+            assert_eq!(
+                map.update_owned(k_kern, make_val(777_777), BPF_ANY, false),
+                Ok(())
+            );
+            assert!(map.lookup_full_copy(&k1, &mut verify_snap));
+            for c in 0..num_cpus {
+                assert_eq!(
+                    u64::from_ne_bytes(verify_snap[c * 8..(c + 1) * 8].try_into().unwrap()),
+                    777_777
+                );
+            }
+        }
     }
 }

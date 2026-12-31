@@ -316,6 +316,8 @@ pub enum FsError {
     Range,
     /// Value too large for defined data type (EOVERFLOW, e.g. unmapped UID/GID on inode create).
     Overflow,
+    /// File too large (EFBIG, e.g. `RLIMIT_FSIZE` exceeded).
+    FileTooBig,
 }
 
 impl FsError {
@@ -349,6 +351,7 @@ impl FsError {
             FsError::OpNotSupp => -95,    // EOPNOTSUPP
             FsError::Range => -34,        // ERANGE
             FsError::Overflow => -75,     // EOVERFLOW
+            FsError::FileTooBig => -27,   // EFBIG
         }
     }
 }
@@ -427,6 +430,7 @@ impl From<FsError> for SyscallError {
             FsError::OpNotSupp => SyscallError::EOPNOTSUPP,
             FsError::Range => SyscallError::ERANGE,
             FsError::Overflow => SyscallError::EOVERFLOW,
+            FsError::FileTooBig => SyscallError::EFBIG,
             FsError::CrossDev => SyscallError::EXDEV,
             FsError::SymlinkLoop => SyscallError::ELOOP,
             FsError::NotSupported => SyscallError::ENOSYS,

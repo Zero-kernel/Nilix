@@ -2294,7 +2294,9 @@ pub const AUDIT_EXPORT_MAGIC: u32 = u32::from_le_bytes(*b"ZAUD");
 /// - v2: Added ring_usage + dropped_since_cursor for remote delivery (64-byte header)
 /// - v3: Added batch_first_prev_hash + backpressure_high_water_bps (96-byte header)
 /// - v4: Added `user_ns_id` to `AuditExportRecord` (136-byte records)
-pub const AUDIT_EXPORT_VERSION: u16 = 4;
+/// - v5: Unified `AuditExportRecord::object_disc` with canonical `AuditObject::discriminant()`
+///       (`Capability = 4`, `Socket = 5`, `Memory = 6`)
+pub const AUDIT_EXPORT_VERSION: u16 = 5;
 
 /// Default high-water mark for userspace backpressure polling (basis points).
 ///
@@ -3028,13 +3030,13 @@ pub const fn is_security_relevant_syscall(
         | 444 | 446 => true,
         // Mutating prctl (read-only PR_GET_* queries do not alter security state)
         157 => !matches!(arg0, 2 | 3 | 7 | 16 | 21 | 23 | 30 | 37 | 39 | 52),
-        // DAC mode/ownership/xattr/device-node mutations, mounts (incl. New Mount API),
-        // process accounting (acct=163), swap admin, chroot/fchroot, namespaces,
-        // kernel/system/time/kexec/iopl admin (#431 `audit-11`)
+        // DAC mode/ownership/xattr/device-node mutations (incl. `*xattrat`, `file_setattr`,
+        // `lsm_set_self_attr`), mounts (incl. New Mount API), process accounting (`acct=163`),
+        // swap admin, chroot/fchroot, namespaces, kernel/system/time/kexec/iopl admin (#431 `audit-11`)
         90 | 91 | 92 | 93 | 94 | 133 | 155 | 161 | 163 | 164 | 165 | 166 | 167 | 168 | 169
         | 170 | 171 | 172 | 173 | 175 | 176 | 188 | 189 | 190 | 197 | 198 | 199 | 227 | 246
         | 259 | 260 | 268 | 272 | 304 | 308 | 313 | 320 | 321 | 428 | 429 | 430 | 431 | 432
-        | 433 | 442 | 452 | 467 | 472 => true,
+        | 433 | 442 | 452 | 460 | 463 | 466 | 467 | 469 | 472 => true,
         // Zero-OS native governance, FIPS, audit export, livepatch, netns device move, KCOV
         500 | 501 | 502 | 503 | 506 | 508 | 509 | 510 | 511 | 512 | 513 | 514 | 515 | 518 | 520
         | 521 | 522 | 523 | 524 => true,
@@ -3718,19 +3720,43 @@ fn flush_new_events_to_durable_sink() {
     let mut count = 0usize;
     let mut has_more = false;
     let mut ring_contended = false;
-    let mut oldest_retained_id: Option<u64> = None;
+    let mut gap_record: Option<(u64, u64, [u8; 32])> = None;
     without_interrupts_if_bare_metal(|| {
         if let Some(guard) = AUDIT_RING.0.try_lock() {
             if let Some(ref ring) = *guard {
                 LATEST_FINALIZED_AUDIT_ID.store(ring.next_id, Ordering::Release);
                 let cap = ring.buf.len();
-                if cap > 0 {
-                    for i in 0..ring.len {
+                let gap_range = if ring.len == 0 {
+                    // `audit::snapshot()` can drain `AUDIT_RING` before durable
+                    // export catches up; emit an authenticated `AGAP` covering
+                    // `next_id..ring.next_id` so the export cursor advances.
+                    if ring.next_id > next_id {
+                        Some((next_id, ring.next_id - 1))
+                    } else {
+                        None
+                    }
+                } else if cap > 0 {
+                    // Ring IDs are strictly consecutive, so start directly at
+                    // `next_id - oldest` in O(1) instead of rescanning from head.
+                    let oldest_id = ring.buf[ring.head].as_ref().map(|e| e.id);
+                    let start_i = match oldest_id {
+                        Some(oldest) if next_id > oldest => {
+                            usize::try_from(next_id - oldest).unwrap_or(ring.len)
+                        }
+                        _ => 0,
+                    };
+                    let mut idx_i = start_i.min(ring.len);
+                    // Defensive fallback if an entry at `start_i` is somehow > `next_id`.
+                    if idx_i < ring.len
+                        && ring.buf[(ring.head + idx_i) % cap]
+                            .as_ref()
+                            .is_some_and(|e| e.id > next_id)
+                    {
+                        idx_i = 0;
+                    }
+                    for i in idx_i..ring.len {
                         let idx = (ring.head + i) % cap;
                         if let Some(ref ev) = ring.buf[idx] {
-                            if oldest_retained_id.is_none() {
-                                oldest_retained_id = Some(ev.id);
-                            }
                             if ev.id >= next_id {
                                 if count == batch.len() {
                                     has_more = true;
@@ -3741,6 +3767,24 @@ fn flush_new_events_to_durable_sink() {
                             }
                         }
                     }
+                    match oldest_id {
+                        Some(oldest) if oldest > next_id => Some((next_id, oldest - 1)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((first, last)) = gap_range {
+                    if let Some(tag) = durable_sink::compute_gap_frame_tag_from_midstates(
+                        first,
+                        last,
+                        ring.hmac_key.is_set(),
+                        &ring.hmac_key.ipad_state,
+                        &ring.hmac_key.opad_state,
+                    ) {
+                        gap_record = Some((first, last, tag));
+                    }
                 }
             }
         } else {
@@ -3750,22 +3794,21 @@ fn flush_new_events_to_durable_sink() {
     let mut all_ok = true;
     let mut sink_contended = false;
     let mut committed_next_id = next_id;
-    // #431 `audit-8`: if ring eviction overtook `next_id`, record an explicit
-    // `AGAP` frame covering `next_id..=(oldest - 1)` before exporting newer
-    // records so downstream verifiers never observe a silent ID skip.
-    if let Some(oldest) = oldest_retained_id {
-        if oldest > next_id {
-            match durable_sink::record_gap_if_enabled(next_id, oldest - 1) {
-                durable_sink::DurableExportOutcome::Exported => {
-                    committed_next_id = oldest;
-                }
-                durable_sink::DurableExportOutcome::Contended => {
-                    sink_contended = true;
-                    all_ok = false;
-                }
-                durable_sink::DurableExportOutcome::Failed => {
-                    all_ok = false;
-                }
+    // #431 `audit-8`: if ring eviction or snapshot drain overtook `next_id`,
+    // record an explicit authenticated `AGAP` frame covering `first..=last`
+    // before exporting newer records so downstream verifiers never observe a
+    // silent ID skip or unauthenticated gap.
+    if let Some((first_missing, last_missing, tag)) = gap_record {
+        match durable_sink::record_gap_if_enabled(first_missing, last_missing, tag) {
+            durable_sink::DurableExportOutcome::Exported => {
+                committed_next_id = last_missing.saturating_add(1);
+            }
+            durable_sink::DurableExportOutcome::Contended => {
+                sink_contended = true;
+                all_ok = false;
+            }
+            durable_sink::DurableExportOutcome::Failed => {
+                all_ok = false;
             }
         }
     }
@@ -6235,6 +6278,7 @@ impl Drop for ActiveHashMidstates {
         for word in self.opad_state.iter_mut() {
             unsafe { core::ptr::write_volatile(word, 0) };
         }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -6250,34 +6294,52 @@ pub fn verify_exported_frames(
 {
     ensure_snapshot_authorized()?;
 
-    let midstates = without_interrupts_if_bare_metal(|| {
+    // Populate directly in-place on the caller's stack frame so key-derived
+    // midstates are never copied by value through a `Result` temporary.
+    let mut midstates = ActiveHashMidstates {
+        is_hmac: false,
+        ipad_state: [0u32; 8],
+        opad_state: [0u32; 8],
+    };
+    without_interrupts_if_bare_metal(|| {
         let guard = AUDIT_RING.lock();
         let ring = guard.as_ref().ok_or(AuditError::Uninitialized)?;
-        Ok(ActiveHashMidstates {
-            is_hmac: ring.hmac_key.is_set(),
-            ipad_state: ring.hmac_key.ipad_state,
-            opad_state: ring.hmac_key.opad_state,
-        })
+        midstates.is_hmac = ring.hmac_key.is_set();
+        midstates.ipad_state = ring.hmac_key.ipad_state;
+        midstates.opad_state = ring.hmac_key.opad_state;
+        Ok(())
     })?;
 
     let mut scratch = [0u8; MAX_SERIALIZED_EVENT_BYTES];
-    let outcome = durable_sink::verify_exported_frames_with_hasher(frames, |ev| {
-        if midstates.is_hmac {
-            let len = serialize_event_payload_raw(
-                &mut scratch,
-                b"AUDIT-HMAC-SHA256-V2",
-                ev.prev_hash,
-                ev,
-            );
-            Sha256::hmac_from_midstates(
+    let outcome = durable_sink::verify_exported_frames_with_hasher(
+        frames,
+        |ev| {
+            if midstates.is_hmac {
+                let len = serialize_event_payload_raw(
+                    &mut scratch,
+                    b"AUDIT-HMAC-SHA256-V2",
+                    ev.prev_hash,
+                    ev,
+                );
+                Sha256::hmac_from_midstates(
+                    &midstates.ipad_state,
+                    &midstates.opad_state,
+                    &scratch[..len],
+                )
+            } else {
+                hash_event(ev.prev_hash, ev)
+            }
+        },
+        |first, last| {
+            durable_sink::compute_gap_frame_tag_from_midstates(
+                first,
+                last,
+                midstates.is_hmac,
                 &midstates.ipad_state,
                 &midstates.opad_state,
-                &scratch[..len],
             )
-        } else {
-            hash_event(ev.prev_hash, ev)
-        }
-    });
+        },
+    );
     Ok(outcome)
 }
 
@@ -7541,8 +7603,10 @@ mod tests {
 
     #[test]
     fn audit_431_object_disc_parity_frame_hmac_verification_and_policy_syscalls() {
-        // audit-11: acct (163) and *xattr mutations (188-190, 197-199) are security-relevant.
-        for nr in [163u64, 188, 189, 190, 197, 198, 199] {
+        // audit-11: acct (163), *xattr mutations (188-190, 197-199), modern
+        // *xattrat (463, 466), file_setattr (469), and lsm_set_self_attr (460)
+        // are all security-relevant.
+        for nr in [163u64, 188, 189, 190, 197, 198, 199, 460, 463, 466, 469] {
             assert!(
                 is_security_relevant_syscall(nr, 0, 0, 0),
                 "expected syscall nr={nr} to be security-relevant"
@@ -7639,11 +7703,33 @@ mod tests {
             durable_sink::verify_exported_frames_with_key(&tampered, Some(key)),
             Err(durable_sink::AuditVerifyError::HashMismatch)
         );
+
+        // Wire non-malleability: non-canonical padding/presence bytes or arg_count > MAX_ARGS fail decode.
+        let mut malleable = durable_sink::encode_audit_event_frame(&pushed[0]);
+        malleable[57] = 1;
+        assert!(durable_sink::decode_audit_event_frame(&malleable).is_none());
+        let mut bad_cap_flag = durable_sink::encode_audit_event_frame(&pushed[0]);
+        bad_cap_flag[207] = 2;
+        assert!(durable_sink::decode_audit_event_frame(&bad_cap_flag).is_none());
+        let mut bad_arg_count = durable_sink::encode_audit_event_frame(&pushed[0]);
+        bad_arg_count[56] = (MAX_ARGS as u8) + 1;
+        assert!(durable_sink::decode_audit_event_frame(&bad_arg_count).is_none());
+        let mut unused_arg_dirty = durable_sink::encode_audit_event_frame(&AuditEvent::new(
+            200,
+            AuditKind::Syscall,
+            AuditOutcome::Success,
+            AuditSubject::new(1, 0, 0, None),
+            AuditObject::None,
+            &[188],
+            0,
+        ));
+        unused_arg_dirty[128 + 8] = 0xAA; // args[1] outside arg_count=1
+        assert!(durable_sink::decode_audit_event_frame(&unused_arg_dirty).is_none());
     }
 
     #[test]
     fn audit_431_durable_sink_gap_record_and_stream_reader() {
-        // audit-8: simulate events 0..=4 committed, then gap over 2..=3, then event 4.
+        // audit-8: simulate events 0..=5 committed, then authenticated gap over 2..=3, then 4..=5.
         let key = b"audit-431-gap-hmac-key-32-bytes!";
         let mut ring = AuditRing::with_capacity(8).expect("ring");
         ring.set_key(key).expect("set key");
@@ -7673,8 +7759,10 @@ mod tests {
         );
         pipe.export_event(&evs[0]).unwrap();
         pipe.export_event(&evs[1]).unwrap();
-        // Events 2 and 3 were evicted before export -> emit explicit AGAP frame.
-        pipe.record_gap(evs[2].id, evs[3].id).unwrap();
+        // Events 2 and 3 were evicted before export -> emit authenticated AGAP frame.
+        let gap_tag = durable_sink::compute_gap_frame_tag(evs[2].id, evs[3].id, Some(key))
+            .expect("compute gap tag");
+        pipe.record_gap(evs[2].id, evs[3].id, gap_tag).unwrap();
         pipe.export_event(&evs[4]).unwrap();
         pipe.export_event(&evs[5]).unwrap();
 
@@ -7685,10 +7773,13 @@ mod tests {
 
         // Stream back via MemorySegmentSink::read_at in arbitrary chunk sizes.
         let mut stream = alloc::vec::Vec::new();
-        let mut off = 0u64;
+        let mut off = pipe.backend().base_offset();
         let mut chunk = [0u8; 300];
         loop {
-            let n = pipe.backend().read_at(off, &mut chunk);
+            let n = pipe
+                .backend()
+                .read_at(off, &mut chunk)
+                .expect("non-evicted read");
             if n == 0 {
                 break;
             }
@@ -7703,6 +7794,49 @@ mod tests {
         assert_eq!(verified.gap_frames, 1);
         assert_eq!(verified.skipped_events, 2);
 
+        // Forged / tampered AGAP frame (wrong MAC or widened span) is rejected with HashMismatch.
+        let mut forged = stream.clone();
+        forged[2 * durable_sink::AUDIT_FRAME_SIZE + 32] ^= 1;
+        assert_eq!(
+            durable_sink::verify_exported_frames_with_key(&forged, Some(key)),
+            Err(durable_sink::AuditVerifyError::HashMismatch)
+        );
+        let unauthed_gap =
+            durable_sink::encode_audit_gap_frame(evs[2].id, evs[3].id, [0u8; 32]).unwrap();
+        let mut forged_zero = stream.clone();
+        forged_zero[2 * durable_sink::AUDIT_FRAME_SIZE..3 * durable_sink::AUDIT_FRAME_SIZE]
+            .copy_from_slice(&unauthed_gap);
+        assert_eq!(
+            durable_sink::verify_exported_frames_with_key(&forged_zero, Some(key)),
+            Err(durable_sink::AuditVerifyError::HashMismatch)
+        );
+
+        // Leading consecutive non-contiguous AGAP frames are rejected with ChainBroken.
+        let g1_tag = durable_sink::compute_gap_frame_tag(0, 2, Some(key)).unwrap();
+        let g2_tag = durable_sink::compute_gap_frame_tag(5, 6, Some(key)).unwrap();
+        let mut bad_leading = alloc::vec::Vec::new();
+        bad_leading.extend_from_slice(&durable_sink::encode_audit_gap_frame(0, 2, g1_tag).unwrap());
+        bad_leading.extend_from_slice(&durable_sink::encode_audit_gap_frame(5, 6, g2_tag).unwrap());
+        assert_eq!(
+            durable_sink::verify_exported_frames_with_key(&bad_leading, Some(key)),
+            Err(durable_sink::AuditVerifyError::ChainBroken)
+        );
+
+        // u64::MAX gap cannot wrap via saturating_add(1) to allow replay of u64::MAX.
+        let max_tag = durable_sink::compute_gap_frame_tag(u64::MAX, u64::MAX, Some(key)).unwrap();
+        let mut max_ev = evs[0];
+        max_ev.id = u64::MAX;
+        max_ev.hash = hash_event_prefixed(max_ev.prev_hash, &max_ev, Some(key));
+        let mut max_replay = alloc::vec::Vec::new();
+        max_replay.extend_from_slice(
+            &durable_sink::encode_audit_gap_frame(u64::MAX, u64::MAX, max_tag).unwrap(),
+        );
+        max_replay.extend_from_slice(&durable_sink::encode_audit_event_frame(&max_ev));
+        assert_eq!(
+            durable_sink::verify_exported_frames_with_key(&max_replay, Some(key)),
+            Err(durable_sink::AuditVerifyError::ChainBroken)
+        );
+
         // Removing the AGAP frame causes ChainBroken (silent skip is rejected).
         let mut without_gap = alloc::vec::Vec::new();
         without_gap.extend_from_slice(&stream[..2 * durable_sink::AUDIT_FRAME_SIZE]);
@@ -7711,7 +7845,148 @@ mod tests {
             durable_sink::verify_exported_frames_with_key(&without_gap, Some(key)),
             Err(durable_sink::AuditVerifyError::ChainBroken)
         );
+
+        // Rotation invalidates stale absolute offsets with Evicted instead of silently skipping.
+        let rot_sink = durable_sink::MemorySegmentSink::new(4 * durable_sink::AUDIT_FRAME_SIZE);
+        let rot_pipe = durable_sink::AuditSinkPipeline::new(
+            rot_sink,
+            durable_sink::AuditRotationConfig {
+                max_segment_bytes: 2 * durable_sink::AUDIT_FRAME_SIZE as u64,
+                max_retained_segments: 2,
+                backpressure: durable_sink::BackpressurePolicy::DropOldest,
+            },
+        );
+        for ev in &evs[..4] {
+            rot_pipe.export_event(ev).unwrap();
+        }
+        let mut first_half = [0u8; durable_sink::AUDIT_FRAME_SIZE];
+        assert_eq!(rot_pipe.backend().base_offset(), 0);
+        assert_eq!(
+            rot_pipe.backend().read_at(0, &mut first_half),
+            Ok(durable_sink::AUDIT_FRAME_SIZE)
+        );
+        // Trigger rotation evicting segment 1 (first 2 frames = 512 bytes).
+        rot_pipe.export_event(&evs[4]).unwrap();
+        assert_eq!(
+            rot_pipe.backend().base_offset(),
+            2 * durable_sink::AUDIT_FRAME_SIZE as u64
+        );
+        // Stale reader continuing at offset 256 sees Evicted rather than frame 4.
+        assert_eq!(
+            rot_pipe
+                .backend()
+                .read_at(durable_sink::AUDIT_FRAME_SIZE as u64, &mut first_half),
+            Err(durable_sink::AuditSinkReadError::Evicted)
+        );
+        // Fresh reader anchored at current base_offset reads retained frames contiguously.
+        let fresh_base = rot_pipe.backend().base_offset();
+        assert_eq!(
+            rot_pipe.backend().read_at(fresh_base, &mut first_half),
+            Ok(durable_sink::AUDIT_FRAME_SIZE)
+        );
+        assert_eq!(
+            durable_sink::decode_audit_event_frame(&first_half)
+                .unwrap()
+                .id,
+            evs[2].id
+        );
     }
+
+    #[test]
+    fn verify_exported_frames_uses_active_ring_hmac_for_events_and_gaps() {
+        let _guard = PER_CPU_TEST_LOCK.lock();
+        let key = b"kernel-assisted-verify-hmac-key!";
+        let mut prev_ring = {
+            let mut ring = AUDIT_RING.lock();
+            ring.take()
+        };
+        let mut test_ring = AuditRing::with_capacity(8).expect("ring");
+        test_ring.set_key(key).expect("set key");
+        for i in 0..4u64 {
+            test_ring.push(AuditEvent::new(
+                100 + i,
+                AuditKind::Syscall,
+                AuditOutcome::Denied,
+                AuditSubject::new(10, 1000, 1000, None),
+                AuditObject::None,
+                &[463, i],
+                -13,
+            ));
+        }
+        let mut evs = alloc::vec::Vec::with_capacity(4);
+        let _ = test_ring.drain_into(&mut evs).expect("drain");
+        {
+            let mut ring = AUDIT_RING.lock();
+            *ring = Some(test_ring);
+        }
+
+        let gap_tag = durable_sink::compute_gap_frame_tag(evs[1].id, evs[2].id, Some(key)).unwrap();
+        let mut stream = alloc::vec::Vec::new();
+        stream.extend_from_slice(&durable_sink::encode_audit_event_frame(&evs[0]));
+        stream.extend_from_slice(
+            &durable_sink::encode_audit_gap_frame(evs[1].id, evs[2].id, gap_tag).unwrap(),
+        );
+        stream.extend_from_slice(&durable_sink::encode_audit_event_frame(&evs[3]));
+
+        let res_denied = {
+            let prev_auth = SNAPSHOT_AUTHORIZER.lock().take();
+            let r = verify_exported_frames(&stream);
+            *SNAPSHOT_AUTHORIZER.lock() = prev_auth;
+            r
+        };
+        assert_eq!(res_denied, Err(AuditError::AccessDenied));
+
+        fn allow_test_snapshot() -> Result<(), AuditError> {
+            Ok(())
+        }
+        let prev_auth = SNAPSHOT_AUTHORIZER.lock().replace(allow_test_snapshot);
+
+        let res = verify_exported_frames(&stream)
+            .expect("ring initialized")
+            .expect("kernel-assisted verification passes");
+        assert_eq!(res.verified_events, 2);
+        assert_eq!(res.gap_frames, 1);
+        assert_eq!(res.skipped_events, 2);
+
+        let mut bad = stream.clone();
+        bad[durable_sink::AUDIT_FRAME_SIZE + 33] ^= 0x80;
+        assert_eq!(
+            verify_exported_frames(&bad).expect("ring initialized"),
+            Err(durable_sink::AuditVerifyError::HashMismatch)
+        );
+
+        *SNAPSHOT_AUTHORIZER.lock() = prev_auth;
+        let mut ring = AUDIT_RING.lock();
+        *ring = prev_ring.take();
+    }
+
+    #[test]
+    fn audit_all_boot_cmdline_tokens_match_case_insensitively_and_default_false() {
+        assert!(!parse_audit_all_cmdline(""));
+        assert!(!parse_audit_all_cmdline(
+            "root=/dev/vda selftest=0 audit=0 audit_all=0 audit=all_extra"
+        ));
+        assert!(parse_audit_all_cmdline(
+            "root=/dev/vda audit=all selftest=1"
+        ));
+        assert!(parse_audit_all_cmdline("AUDIT=ALL"));
+        assert!(parse_audit_all_cmdline("audit_all=1"));
+        assert!(parse_audit_all_cmdline("quiet AUDIT_ALL=1 init=/bin/sh"));
+    }
+}
+
+/// Return `true` iff a single whitespace-delimited kernel command-line token
+/// enables full-syscall auditing (`SyscallAuditMode::All`, `#863`).
+#[inline]
+pub fn is_audit_all_cmdline_token(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("audit=all") || tok.eq_ignore_ascii_case("audit_all=1")
+}
+
+/// Return `true` iff `cmdline` enables full-syscall auditing via `audit=all` or `audit_all=1`.
+pub fn parse_audit_all_cmdline(cmdline: &str) -> bool {
+    cmdline
+        .split_ascii_whitespace()
+        .any(is_audit_all_cmdline_token)
 }
 
 #[cfg(test)]

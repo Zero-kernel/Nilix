@@ -20,7 +20,7 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 const NO_OWNER: usize = usize::MAX;
 
@@ -96,6 +96,10 @@ fn cpu_token_exception() -> usize {
 pub struct OwnerCpuMutex<T: ?Sized> {
     owner: AtomicUsize,
     locked: AtomicBool,
+    /// Optional 16-bit atomic metadata for wrappers such as `MmLock` (`mm_users`).
+    /// Packs into the existing 3-byte padding between `locked` and
+    /// `write_generation` with zero size growth to `OwnerCpuMutex<T>`.
+    aux_u16: AtomicU16,
     /// Optional write tracking for wrappers such as MmLock. Fits alongside
     /// `locked` in the existing header for MmState and Process payloads.
     write_generation: AtomicU32,
@@ -122,6 +126,7 @@ impl<T> OwnerCpuMutex<T> {
         Self {
             owner: AtomicUsize::new(NO_OWNER),
             locked: AtomicBool::new(false),
+            aux_u16: AtomicU16::new(0),
             write_generation: AtomicU32::new(0),
             data: UnsafeCell::new(value),
         }
@@ -141,6 +146,7 @@ impl<T> OwnerCpuMutex<T> {
     pub unsafe fn init_in_place(slot: *mut Self, init_data: impl FnOnce(*mut T)) {
         core::ptr::addr_of_mut!((*slot).owner).write(AtomicUsize::new(NO_OWNER));
         core::ptr::addr_of_mut!((*slot).locked).write(AtomicBool::new(false));
+        core::ptr::addr_of_mut!((*slot).aux_u16).write(AtomicU16::new(0));
         core::ptr::addr_of_mut!((*slot).write_generation).write(AtomicU32::new(0));
         let data_ptr = UnsafeCell::raw_get(core::ptr::addr_of!((*slot).data));
         init_data(data_ptr);
@@ -199,6 +205,11 @@ impl<T: ?Sized> OwnerCpuMutex<T> {
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
+    }
+
+    #[inline]
+    pub(crate) fn aux_u16(&self) -> &AtomicU16 {
+        &self.aux_u16
     }
 }
 

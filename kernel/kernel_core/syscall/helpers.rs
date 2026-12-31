@@ -1075,15 +1075,19 @@ impl IoScratchBuffer {
                 };
                 let mut off = 0usize;
                 for iov in iovs {
+                    if off >= total_req {
+                        break;
+                    }
                     if iov.iov_len == 0 {
                         continue;
                     }
+                    let take = iov.iov_len.min(total_req - off);
                     crate::usercopy::copy_from_user_uninit(
-                        &mut dst[off..off + iov.iov_len],
+                        &mut dst[off..off + take],
                         iov.iov_base as *const u8,
                     )
                     .map_err(|_| SyscallError::EFAULT)?;
-                    off += iov.iov_len;
+                    off += take;
                 }
                 if off != total_req {
                     return Err(SyscallError::EINVAL);
@@ -1094,14 +1098,18 @@ impl IoScratchBuffer {
             let mut tmp = Self::Heap(try_admitted_zeroed_io_buffer(total_req)?);
             let mut off = 0usize;
             for iov in iovs {
+                if off >= total_req {
+                    break;
+                }
                 if iov.iov_len == 0 {
                     continue;
                 }
+                let take = iov.iov_len.min(total_req - off);
                 copy_from_user(
-                    &mut tmp.as_mut_slice()[off..off + iov.iov_len],
+                    &mut tmp.as_mut_slice()[off..off + take],
                     iov.iov_base as *const u8,
                 )?;
-                off += iov.iov_len;
+                off += take;
             }
             Ok(tmp)
         }

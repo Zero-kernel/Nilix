@@ -40,6 +40,7 @@
 //! [`LedgerError::RootReserveProtected`]). Every guard declares an explicit
 //! [`TransferPolicy`] (`CreationOwnerOnly` vs `Transferable`).
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
@@ -242,6 +243,8 @@ pub enum ResourceClass {
     PerfSampler,
     PosixTimer,
     RealItimer,
+    Ext2DirtyPages,
+    Ext2MappingBytes,
     Custom(&'static str),
 }
 
@@ -385,6 +388,7 @@ impl LedgerError {
 
 struct LedgerInner {
     global: u64,
+    heap_class: HeapClass,
     owners: AdmittedMap<OwnerKey, u64>,
 }
 
@@ -392,7 +396,24 @@ impl LedgerInner {
     const fn new(heap_class: HeapClass) -> Self {
         Self {
             global: 0,
+            heap_class,
             owners: AdmittedMap::new(heap_class),
+        }
+    }
+
+    #[inline]
+    fn dec_owner_saturating(&mut self, owner: OwnerKey, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        let remove = if let Some(slot) = self.owners.get_mut(&owner) {
+            *slot = slot.saturating_sub(amount);
+            *slot == 0
+        } else {
+            false
+        };
+        if remove {
+            let _ = self.owners.remove(&owner);
         }
     }
 
@@ -639,6 +660,223 @@ impl ResourceLedger {
             charged_owner: track_owner,
             transfer_policy,
         })
+    }
+
+    /// Fallibly reserve `amount` units for `principal` under `policy`, returning
+    /// an owned `Arc`-backed RAII [`ArcLedgerGuard`] suitable for per-mount or
+    /// dynamically-scoped ledgers whose entries outlive a single stack frame.
+    pub fn try_reserve_arc(
+        self: &Arc<Self>,
+        principal: ResourcePrincipal,
+        amount: u64,
+        policy: QuotaPolicy,
+    ) -> Result<ArcLedgerGuard, LedgerError> {
+        let mut retired: Option<RetiredAdmittedMapCapacity<OwnerKey, u64>> = None;
+        let generation = self.generation.load(Ordering::Acquire);
+        let track_owner = policy.tracks_owner(principal);
+
+        {
+            let mut inner = self.inner.lock();
+            let cur_owner = if track_owner {
+                inner.owners.get(&principal.owner).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            Self::check_policy_only(inner.global, cur_owner, principal, amount, policy)?;
+
+            let next_global = inner
+                .global
+                .checked_add(amount)
+                .ok_or(LedgerError::Overflow)?;
+
+            if track_owner && amount > 0 {
+                let next_owner = cur_owner.checked_add(amount).ok_or(LedgerError::Overflow)?;
+                if let Some(slot) = inner.owners.get_mut(&principal.owner) {
+                    *slot = next_owner;
+                } else {
+                    if let Some(prepared) = inner
+                        .owners
+                        .prepare_capacity_for(1)
+                        .map_err(|_| LedgerError::OutOfMemory)?
+                    {
+                        retired = Some(
+                            inner
+                                .owners
+                                .install_prepared_deferred(prepared)
+                                .map_err(|_| LedgerError::OutOfMemory)?,
+                        );
+                    }
+                    inner
+                        .owners
+                        .insert_unique_reserved(principal.owner, next_owner)
+                        .expect("pre-reserved ledger owner slot must accept unique insert");
+                }
+            }
+
+            inner.global = next_global;
+            self.global_used.store(next_global, Ordering::Release);
+        }
+        drop(retired);
+
+        Ok(ArcLedgerGuard {
+            ledger: Arc::clone(self),
+            principal,
+            amount,
+            generation,
+            charged_owner: track_owner,
+        })
+    }
+
+    /// Record a persistent (disk-backed) charge for `owner` without tying it to
+    /// an in-RAM guard lifetime (e.g. on-disk Ext2 mapping blocks that outlive
+    /// individual cached inode instances).
+    ///
+    /// When `ignore_oom` is `true` (used for emergency root / mount-seeded paths),
+    /// an owner-table growth OOM still updates `global` rather than failing.
+    pub fn try_charge_persistent(
+        &self,
+        owner: OwnerKey,
+        amount: u64,
+        ignore_oom: bool,
+    ) -> Result<(), LedgerError> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let mut retired: Option<RetiredAdmittedMapCapacity<OwnerKey, u64>> = None;
+        {
+            let mut inner = self.inner.lock();
+            let next_global = inner
+                .global
+                .checked_add(amount)
+                .ok_or(LedgerError::Overflow)?;
+            if !owner.is_kernel_internal() {
+                if let Some(slot) = inner.owners.get_mut(&owner) {
+                    *slot = slot.checked_add(amount).ok_or(LedgerError::Overflow)?;
+                } else {
+                    match inner.owners.prepare_capacity_for(1) {
+                        Ok(Some(prepared)) => {
+                            match inner.owners.install_prepared_deferred(prepared) {
+                                Ok(old) => {
+                                    retired = Some(old);
+                                    inner
+                                        .owners
+                                        .insert_unique_reserved(owner, amount)
+                                        .expect("pre-reserved persistent owner slot");
+                                }
+                                Err(_) if ignore_oom => {}
+                                Err(_) => return Err(LedgerError::OutOfMemory),
+                            }
+                        }
+                        Ok(None) => {
+                            inner
+                                .owners
+                                .insert_unique_reserved(owner, amount)
+                                .expect("pre-reserved persistent owner slot");
+                        }
+                        Err(_) if ignore_oom => {}
+                        Err(_) => return Err(LedgerError::OutOfMemory),
+                    }
+                }
+            }
+            inner.global = next_global;
+            self.global_used.store(next_global, Ordering::Release);
+        }
+        drop(retired);
+        Ok(())
+    }
+
+    /// Release a persistent (disk-backed) charge for `owner`. Allocation-free.
+    pub fn release_persistent(&self, owner: OwnerKey, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        inner.global = inner.global.saturating_sub(amount);
+        self.global_used.store(inner.global, Ordering::Release);
+        if !owner.is_kernel_internal() {
+            inner.dec_owner_saturating(owner, amount);
+        }
+    }
+
+    /// Pre-reserve capacity in the owner table for `owner` so a subsequent
+    /// post-commit `transfer_persistent` or `try_charge_persistent` for `owner`
+    /// under an external serializer (e.g. `Ext2Fs::meta_lock`) cannot fail with
+    /// OOM. Drops any retired table backing strictly outside the ledger lock.
+    pub fn try_reserve_owner_slot(&self, owner: OwnerKey) -> Result<(), LedgerError> {
+        if owner.is_kernel_internal() {
+            return Ok(());
+        }
+        let mut retired: Option<RetiredAdmittedMapCapacity<OwnerKey, u64>> = None;
+        {
+            let mut inner = self.inner.lock();
+            if !inner.owners.contains_key(&owner) {
+                if let Some(prepared) = inner
+                    .owners
+                    .prepare_capacity_for(1)
+                    .map_err(|_| LedgerError::OutOfMemory)?
+                {
+                    retired = Some(
+                        inner
+                            .owners
+                            .install_prepared_deferred(prepared)
+                            .map_err(|_| LedgerError::OutOfMemory)?,
+                    );
+                }
+            }
+        }
+        drop(retired);
+        Ok(())
+    }
+
+    /// Transfer a persistent (disk-backed) charge from `from` to `to` (e.g.
+    /// `chown` on a file owning on-disk mapping blocks). Best-effort on table
+    /// growth OOM: still debits `from` so ownership cannot leak.
+    pub fn transfer_persistent(&self, from: OwnerKey, to: OwnerKey, amount: u64) {
+        if amount == 0 || from == to {
+            return;
+        }
+        let mut retired: Option<RetiredAdmittedMapCapacity<OwnerKey, u64>> = None;
+        {
+            let mut inner = self.inner.lock();
+            // Credit destination before debiting source so removing the last
+            // source row never discards freshly reserved map capacity.
+            if !to.is_kernel_internal() {
+                if let Some(slot) = inner.owners.get_mut(&to) {
+                    *slot = slot.saturating_add(amount);
+                } else if let Ok(prep) = inner.owners.prepare_capacity_for(1) {
+                    let installed = match prep {
+                        Some(prepared) => match inner.owners.install_prepared_deferred(prepared) {
+                            Ok(old) => {
+                                retired = Some(old);
+                                true
+                            }
+                            Err(_) => false,
+                        },
+                        None => true,
+                    };
+                    if installed {
+                        let _ = inner.owners.insert_unique_reserved(to, amount);
+                    }
+                }
+            }
+            if !from.is_kernel_internal() {
+                inner.dec_owner_saturating(from, amount);
+            }
+        }
+        drop(retired);
+    }
+
+    /// Clear all persistent entries and reset counters (dropping old map backing
+    /// strictly outside the ledger spinlock).
+    pub fn clear_persistent(&self) {
+        let old_map = {
+            let mut inner = self.inner.lock();
+            let heap_class = inner.heap_class;
+            inner.global = 0;
+            self.global_used.store(0, Ordering::Release);
+            core::mem::replace(&mut inner.owners, AdmittedMap::new(heap_class))
+        };
+        drop(old_map);
     }
 
     /// Atomically reserve `amount` units against the global counter AND every
@@ -1113,6 +1351,52 @@ impl<'a> LedgerGuard<'a> {
 }
 
 impl Drop for LedgerGuard<'_> {
+    fn drop(&mut self) {
+        self.ledger.release_single(
+            self.principal.owner,
+            self.charged_owner,
+            self.amount,
+            self.generation,
+        );
+    }
+}
+
+/// Owned `Arc`-backed RAII charge token returned by [`ResourceLedger::try_reserve_arc`].
+///
+/// Automatically releases its charge when dropped. Allocation-free on `Drop`.
+#[must_use = "dropping an ArcLedgerGuard immediately releases the reserved resource quota"]
+pub struct ArcLedgerGuard {
+    ledger: Arc<ResourceLedger>,
+    principal: ResourcePrincipal,
+    amount: u64,
+    generation: u64,
+    charged_owner: bool,
+}
+
+impl core::fmt::Debug for ArcLedgerGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ArcLedgerGuard")
+            .field("class", &self.ledger.class)
+            .field("principal", &self.principal)
+            .field("amount", &self.amount)
+            .field("charged_owner", &self.charged_owner)
+            .finish()
+    }
+}
+
+impl ArcLedgerGuard {
+    #[inline]
+    pub const fn principal(&self) -> ResourcePrincipal {
+        self.principal
+    }
+
+    #[inline]
+    pub const fn amount(&self) -> u64 {
+        self.amount
+    }
+}
+
+impl Drop for ArcLedgerGuard {
     fn drop(&mut self) {
         self.ledger.release_single(
             self.principal.owner,
@@ -2813,5 +3097,61 @@ mod tests {
         ));
         assert_eq!(table.used_slots(), 0);
         assert!(!table.contains_key(keys_at_zero[1]));
+    }
+
+    #[test]
+    fn s7_ledger_transfer_persistent_noop_normal_and_saturating() {
+        let _serial = crate::heap_admission::TEST_LEDGER_LOCK.lock();
+        crate::publish_heap_budgets();
+        let ledger = ResourceLedger::new(ResourceClass::Ext2MappingBytes, HeapClass::Vfs);
+
+        let uid_a = OwnerKey::FsHostUid(9100);
+        let uid_b = OwnerKey::FsHostUid(9200);
+        ledger
+            .try_charge_persistent(uid_a, 8192, false)
+            .expect("charge uid_a");
+        assert_eq!(ledger.owner_used(uid_a), 8192);
+        assert_eq!(ledger.owner_used(uid_b), 0);
+        assert_eq!(ledger.global_used(), 8192);
+
+        // Self-transfer and zero-amount transfer are no-ops.
+        ledger.transfer_persistent(uid_a, uid_a, 4096);
+        assert_eq!(ledger.owner_used(uid_a), 8192);
+        assert_eq!(ledger.global_used(), 8192);
+        ledger.transfer_persistent(uid_a, uid_b, 0);
+        assert_eq!(ledger.owner_used(uid_a), 8192);
+        assert_eq!(ledger.owner_used(uid_b), 0);
+        assert_eq!(ledger.global_used(), 8192);
+
+        // Normal partial then full transfer across distinct UIDs.
+        ledger.transfer_persistent(uid_a, uid_b, 4096);
+        assert_eq!(ledger.owner_used(uid_a), 4096);
+        assert_eq!(ledger.owner_used(uid_b), 4096);
+        assert_eq!(ledger.global_used(), 8192);
+
+        ledger.transfer_persistent(uid_a, uid_b, 4096);
+        assert_eq!(ledger.owner_used(uid_a), 0);
+        assert_eq!(ledger.owner_used(uid_b), 8192);
+        assert_eq!(ledger.tracked_owner_count(), 1);
+        assert_eq!(ledger.global_used(), 8192);
+
+        // Saturating subtraction when debit exceeds source balance (both from 0 and partial).
+        ledger.transfer_persistent(uid_a, uid_b, 16_384);
+        assert_eq!(ledger.owner_used(uid_a), 0);
+        assert_eq!(ledger.owner_used(uid_b), 8192 + 16_384);
+
+        ledger
+            .try_charge_persistent(uid_a, 1024, false)
+            .expect("recharge uid_a");
+        ledger.transfer_persistent(uid_a, uid_b, 4096);
+        assert_eq!(ledger.owner_used(uid_a), 0);
+        assert_eq!(ledger.owner_used(uid_b), 8192 + 16_384 + 4096);
+        assert_eq!(ledger.tracked_owner_count(), 1);
+
+        ledger.clear_persistent();
+        assert_eq!(ledger.owner_used(uid_a), 0);
+        assert_eq!(ledger.owner_used(uid_b), 0);
+        assert_eq!(ledger.global_used(), 0);
+        assert_eq!(ledger.tracked_owner_count(), 0);
     }
 }

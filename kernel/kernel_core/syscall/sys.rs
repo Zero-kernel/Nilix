@@ -4038,7 +4038,7 @@ pub(super) static AUDIT_EXPORT_LIMITER: spin::Mutex<AuditExportTokenBucket> =
 /// # ABI
 ///
 /// The buffer is filled with:
-/// - [`audit::AuditExportHeader`] (96 bytes): magic `"ZAUD"`, version 4, record_count, next cursor,
+/// - [`audit::AuditExportHeader`] (96 bytes): magic `"ZAUD"`, version 5, record_count, next cursor,
 ///   tail_hash, dropped_since_cursor, ring_usage, backpressure_high_water_bps, batch_first_prev_hash
 /// - [`audit::AuditExportRecord`] array (136 bytes each): fixed-size per-event records (includes `user_ns_id`)
 ///
@@ -5343,7 +5343,6 @@ mod sysinfo_rusage_priority_tests {
             drop(displaced_tg);
             drop(displaced_files);
         }
-        group.reserve_member_slot();
         {
             let mut table = crate::process::PROCESS_TABLE.lock();
             let need = pid_child + 1;
@@ -5357,7 +5356,7 @@ mod sysinfo_rusage_priority_tests {
             table[pid_a] = Some(Arc::clone(&thread_a));
             table[pid_b] = Some(Arc::clone(&thread_b));
             table[pid_child] = Some(Arc::clone(&child));
-            group.join_locked_pid(pid_b);
+            group.join_member_locked(pid_b);
         }
 
         let encode_rlim = |cur: u64, max: u64| -> [u8; 16] {
@@ -5554,7 +5553,7 @@ mod sysinfo_rusage_priority_tests {
         let _cr3_guard = UsercopyCr3Guard { prev_boot };
 
         // Reserve a clean range of PIDs:
-        // - 6-thread parent group (tests >4 overflow in TG_MEMBER_SLOTS!)
+        // - 6-thread parent group (exercises multi-thread TG_MEMBER_INDEX traversal)
         // - 2-thread stopped child group
         // - 1 target process for PRIO_PROCESS getpriority/setpriority
         // - 64 unrelated bystander processes
@@ -5710,8 +5709,6 @@ mod sysinfo_rusage_priority_tests {
             bystanders.push(b);
         }
 
-        parent_group.reserve_member_slots(worker_pids.len());
-        child_group.reserve_member_slot();
         {
             let mut table = crate::process::PROCESS_TABLE.lock();
             let need = base + total_slots;
@@ -5725,11 +5722,11 @@ mod sysinfo_rusage_priority_tests {
             table[leader_pid] = Some(Arc::clone(&leader));
             for (&wpid, w) in worker_pids.iter().zip(workers.iter()) {
                 table[wpid] = Some(Arc::clone(w));
-                parent_group.join_locked_pid(wpid);
+                parent_group.join_member_locked(wpid);
             }
             table[child_leader_pid] = Some(Arc::clone(&child_leader));
             table[child_worker_pid] = Some(Arc::clone(&child_worker));
-            child_group.join_locked_pid(child_worker_pid);
+            child_group.join_member_locked(child_worker_pid);
             table[prio_target_pid] = Some(Arc::clone(&prio_target));
             for (i, b) in bystanders.iter().enumerate() {
                 table[bystander_start + i] = Some(Arc::clone(b));

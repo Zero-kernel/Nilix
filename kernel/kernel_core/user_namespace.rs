@@ -863,6 +863,22 @@ impl UserNamespace {
         !self.is_setgroups_denied() && (self.is_root() || self.gid_map_is_set())
     }
 
+    /// Atomically validate and latch `setgroups = "deny"` against concurrent
+    /// `gid_map` writes by serializing on `self.gid_map.write()`.
+    ///
+    /// Rejects the initial (root) user namespace and any namespace whose
+    /// `gid_map` was already committed while `setgroups` is still allowed.
+    pub fn try_set_setgroups_denied(&self) -> Result<bool, UserNsError> {
+        if self.is_root() {
+            return Err(UserNsError::PermissionDenied);
+        }
+        let _gid_guard = self.gid_map.write();
+        if self.gid_map_set.load(Ordering::Acquire) && !self.is_setgroups_denied() {
+            return Err(UserNsError::PermissionDenied);
+        }
+        Ok(!self.setgroups_denied.swap(true, Ordering::AcqRel))
+    }
+
     /// Return `true` iff `setgroups` has been permanently denied for this
     /// user namespace or any of its ancestors.
     pub fn is_setgroups_denied(&self) -> bool {
@@ -2412,5 +2428,63 @@ mod tests {
         let idmap2 = MountIdmap::try_from_user_ns(ns).expect("idmap2");
         assert_eq!(idmap2.map_gid_from_fs(0), Some(100_000));
         assert_eq!(idmap2.map_gid_to_fs(100_000), Some(0));
+    }
+
+    #[test]
+    fn audit_447_try_set_setgroups_denied_rejects_root_and_post_gid_map() {
+        mm::publish_heap_budgets();
+        let root = root_user_namespace();
+
+        // 1. Initial (root) user namespace must always reject `setgroups = "deny"`.
+        assert_eq!(
+            root.try_set_setgroups_denied(),
+            Err(UserNsError::PermissionDenied)
+        );
+        assert!(!root.is_setgroups_denied());
+
+        // 2. Child user namespace with `gid_map` already committed must reject
+        //    `try_set_setgroups_denied()` with `PermissionDenied` (EPERM).
+        let child_mapped = UserNamespace::new_child(root.clone()).expect("child_mapped");
+        child_mapped
+            .set_gid_map_from_parent(
+                vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &root,
+                0,
+                true,
+                true,
+            )
+            .expect("commit gid_map in child userns");
+        assert!(child_mapped.gid_map_is_set());
+        assert_eq!(
+            child_mapped.try_set_setgroups_denied(),
+            Err(UserNsError::PermissionDenied),
+            "setting setgroups=deny after gid_map is written must return PermissionDenied"
+        );
+        assert!(!child_mapped.is_setgroups_denied());
+
+        // 3. Child user namespace denied BEFORE `gid_map` transitions once (`Ok(true)`),
+        //    permits unprivileged single-extent `gid_map`, and stays idempotent (`Ok(false)`).
+        let child_denied = UserNamespace::new_child(root.clone()).expect("child_denied");
+        assert_eq!(child_denied.try_set_setgroups_denied(), Ok(true));
+        assert!(child_denied.is_setgroups_denied());
+        child_denied
+            .set_gid_map_from_parent(
+                vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &root,
+                1000,
+                false,
+                false,
+            )
+            .expect("unprivileged gid_map after setgroups=deny");
+        assert_eq!(child_denied.try_set_setgroups_denied(), Ok(false));
+        assert!(child_denied.is_setgroups_denied());
     }
 }
