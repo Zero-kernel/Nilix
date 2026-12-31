@@ -1628,6 +1628,10 @@ impl FileSystem for SysFs {
         Ok(())
     }
 
+    fn enforces_rlimit_fsize(&self) -> bool {
+        false
+    }
+
     fn fs_id(&self) -> u64 {
         self.fs_id
     }

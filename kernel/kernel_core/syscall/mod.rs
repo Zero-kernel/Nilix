@@ -1479,7 +1479,8 @@ fn try_dispatch_tier1_leaf(
             }
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
-            if !slot.verify_seqlock() {
+            let fsize_inf = slot.rlim_fsize_cur() == crate::process::RLIM_INFINITY;
+            if !fsize_inf || !slot.verify_seqlock() {
                 return None;
             }
             match sys_write_fast_on_cpu(
@@ -1515,7 +1516,8 @@ fn try_dispatch_tier1_leaf(
         }
         18 => {
             let files_ptr = slot.files_table_ptr();
-            if !slot.verify_seqlock() {
+            let fsize_inf = slot.rlim_fsize_cur() == crate::process::RLIM_INFINITY;
+            if !fsize_inf || !slot.verify_seqlock() {
                 return None;
             }
             match sys_pwrite64_fast_on_cpu(
@@ -1543,7 +1545,8 @@ fn try_dispatch_tier1_leaf(
         }
         20 => {
             let files_ptr = slot.files_table_ptr();
-            if !slot.verify_seqlock() {
+            let fsize_inf = slot.rlim_fsize_cur() == crate::process::RLIM_INFINITY;
+            if !fsize_inf || !slot.verify_seqlock() {
                 return None;
             }
             match sys_writev_fast_on_cpu(files_ptr, arg0 as i32, arg1 as *const Iovec, arg2 as i32)
@@ -1574,7 +1577,8 @@ fn try_dispatch_tier1_leaf(
         }
         296 => {
             let files_ptr = slot.files_table_ptr();
-            if !slot.verify_seqlock() {
+            let fsize_inf = slot.rlim_fsize_cur() == crate::process::RLIM_INFINITY;
+            if !fsize_inf || !slot.verify_seqlock() {
                 return None;
             }
             match sys_pwritev_fast_on_cpu(
@@ -1614,7 +1618,8 @@ fn try_dispatch_tier1_leaf(
         }
         328 => {
             let files_ptr = slot.files_table_ptr();
-            if !slot.verify_seqlock() {
+            let fsize_inf = slot.rlim_fsize_cur() == crate::process::RLIM_INFINITY;
+            if !fsize_inf || !slot.verify_seqlock() {
                 return None;
             }
             match sys_pwritev_fast_on_cpu(
@@ -1779,10 +1784,16 @@ fn try_dispatch_tier1_leaf(
             Some(r) => r,
             None => return None,
         },
-        77 => match sys_ftruncate_fast_on_cpu(cpu, pid, arg0 as i32, arg1 as i64) {
-            Some(r) => r,
-            None => return None,
-        },
+        77 => {
+            let fsize_inf = slot.rlim_fsize_cur() == crate::process::RLIM_INFINITY;
+            if !fsize_inf || !slot.verify_seqlock() {
+                return None;
+            }
+            match sys_ftruncate_fast_on_cpu(cpu, pid, arg0 as i32, arg1 as i64) {
+                Some(r) => r,
+                None => return None,
+            }
+        }
         41 if arg0 as u32 == AF_UNIX => {
             if !slot.is_root_user_ns() {
                 return None;
@@ -3053,7 +3064,8 @@ fn try_dispatch_tier1_leaf(
         // Extended VFS I/O, zero-copy & FD management leaf fast paths
         40 => {
             let files_ptr = slot.files_table_ptr();
-            if !slot.verify_seqlock() {
+            let fsize_inf = slot.rlim_fsize_cur() == crate::process::RLIM_INFINITY;
+            if !fsize_inf || !slot.verify_seqlock() {
                 return None;
             }
             match sys_sendfile_fast_on_cpu(
@@ -3071,7 +3083,8 @@ fn try_dispatch_tier1_leaf(
         }
         326 => {
             let files_ptr = slot.files_table_ptr();
-            if !slot.verify_seqlock() {
+            let fsize_inf = slot.rlim_fsize_cur() == crate::process::RLIM_INFINITY;
+            if !fsize_inf || !slot.verify_seqlock() {
                 return None;
             }
             match sys_copy_file_range_fast_on_cpu(
@@ -3849,19 +3862,24 @@ fn try_dispatch_tier1_leaf(
         },
         209 => {
             let files_ptr = slot.files_table_ptr();
+            let fsize_inf = slot.rlim_fsize_cur() == crate::process::RLIM_INFINITY;
             if !slot.verify_seqlock() {
                 return None;
             }
-            match sys_io_submit_fast_on_cpu(
-                cpu,
-                pid,
-                files_ptr,
-                arg0,
-                arg1 as i64,
-                arg2 as *const usize,
-            ) {
-                Some(r) => r,
-                None => sys_io_submit(arg0, arg1 as i64, arg2 as *const usize),
+            if !fsize_inf {
+                sys_io_submit(arg0, arg1 as i64, arg2 as *const usize)
+            } else {
+                match sys_io_submit_fast_on_cpu(
+                    cpu,
+                    pid,
+                    files_ptr,
+                    arg0,
+                    arg1 as i64,
+                    arg2 as *const usize,
+                ) {
+                    Some(r) => r,
+                    None => sys_io_submit(arg0, arg1 as i64, arg2 as *const usize),
+                }
             }
         }
         237 => match sys_mbind_fast_on_cpu(
@@ -4493,7 +4511,8 @@ fn try_dispatch_tier1_leaf(
             }
         }
         76 => {
-            if slot.root_abs_fast() {
+            let fsize_inf = slot.rlim_fsize_cur() == crate::process::RLIM_INFINITY;
+            if fsize_inf && slot.root_abs_fast() {
                 if !slot.verify_seqlock() {
                     return None;
                 }

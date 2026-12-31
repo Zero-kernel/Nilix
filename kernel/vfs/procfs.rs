@@ -206,6 +206,10 @@ impl FileSystem for ProcFs {
         Ok(())
     }
 
+    fn enforces_rlimit_fsize(&self) -> bool {
+        false
+    }
+
     /// Linux procfs rejects directory-tree mutations (`unlink`, `rmdir`, `create`,
     /// `mknod_device`, `rename`, `symlink`, `link`) with `EPERM` (`FsError::NotPermitted`)
     /// rather than `ENOSYS` (`FsError::NotSupported`), while preserving Linux VFS

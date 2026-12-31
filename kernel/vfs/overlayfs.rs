@@ -6456,6 +6456,21 @@ impl Inode for OverlayInode {
         upper.append_write_buffered(data)
     }
 
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        sync: bool,
+    ) -> Result<Option<(usize, u64)>, FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.append_write_limited(data, max_file_size, direct_align, sync)
+    }
+
     fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
         if self.file_type == FileType::Directory {
             return Err(FsError::IsDir);

@@ -1523,6 +1523,20 @@ impl IoUringOwnerCtx {
         Some(Self::from_process(pid, &proc_arc))
     }
 
+    /// Read the owning process's live soft `RLIMIT_FSIZE` ceiling so async
+    /// `io-wq` / `SQPOLL` writes enforce the submitter's limit rather than
+    /// the background kernel worker thread's (`RLIM_INFINITY`).
+    fn rlimit_fsize(&self) -> Result<u64, SyscallError> {
+        let Some(proc_arc) = self.proc_weak.upgrade() else {
+            return Err(SyscallError::ESRCH);
+        };
+        let proc = proc_arc.lock();
+        if !self.matches_proc(&proc) {
+            return Err(SyscallError::ESRCH);
+        }
+        Ok(proc.rlimits[crate::process::RLIMIT_FSIZE].rlim_cur)
+    }
+
     /// Re-snapshot the owning process's live `user_ns` and host-mapped
     /// effective UID/GID at the start of an `SQPOLL` submission batch,
     /// returning `None` if the owner exited or exec'd so the ring can preserve
@@ -13266,16 +13280,18 @@ impl IoWqJob {
         result
     }
 
-    fn write_once(
+    fn write_once_with_rlimit(
         &self,
         desc: &FileDescriptor,
         direct: &crate::poll::OwnedDirectRw,
         buf: &[u8],
         rwf_flags: u32,
+        rlimit_fsize: u64,
+        sigxfsz_pid: Option<crate::process::ProcessId>,
         blocked: &mut bool,
     ) -> Result<usize, SyscallError> {
         if self.subscription.is_none() {
-            return direct.write_flags(buf, rwf_flags);
+            return direct.write_flags_with_rlimit(buf, rwf_flags, rlimit_fsize, sigxfsz_pid);
         }
         if desc.pipe_is_read_end() != Some(false) {
             return Err(SyscallError::EBADF);
@@ -14081,6 +14097,55 @@ fn execute_iowq_job_body(
             let Some(direct) = desc.direct_rw_arm() else {
                 return (SyscallError::EOPNOTSUPP as i32, 0);
             };
+            let owner_rlim = match owner.rlimit_fsize() {
+                Ok(r) => r,
+                Err(e) => return (e as i32, 0),
+            };
+            let direct_align = direct.direct_io_align();
+            let count = if direct.enforces_rlimit_fsize()
+                && owner_rlim != crate::process::RLIM_INFINITY
+            {
+                let effective_append = (direct.is_append_mode() || (sqe.op_flags & 0x10u32 != 0))
+                    && (sqe.op_flags & 0x20u32 == 0);
+                if let Err(e) = direct.preflight_write(
+                    (sqe.off != u64::MAX).then_some(sqe.off),
+                    count,
+                    sqe.op_flags,
+                ) {
+                    return (e as i32, 0);
+                }
+                if let Some(align) = direct_align {
+                    if !count.is_multiple_of(align) || !(sqe.addr as usize).is_multiple_of(align) {
+                        return (SyscallError::EINVAL as i32, 0);
+                    }
+                    if sqe.off != u64::MAX
+                        && !effective_append
+                        && !sqe.off.is_multiple_of(align as u64)
+                    {
+                        return (SyscallError::EINVAL as i32, 0);
+                    }
+                }
+                let eff_off = if sqe.off == u64::MAX || effective_append {
+                    direct.current_write_offset(sqe.op_flags)
+                } else {
+                    Some(sqe.off)
+                };
+                match eff_off {
+                    Some(off) => match crate::process::check_rlimit_fsize_write_aligned(
+                        owner_rlim,
+                        off,
+                        count,
+                        direct_align,
+                        Some(owner.pid),
+                    ) {
+                        Ok(allowed) => allowed,
+                        Err(e) => return (e as i32, 0),
+                    },
+                    None => count,
+                }
+            } else {
+                count
+            };
             let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Write);
             if is_throttled && job.io_admitted_len.is_none() {
                 if let Err(e) =
@@ -14145,9 +14210,23 @@ fn execute_iowq_job_body(
                     None
                 };
                 let r = if sqe.off == u64::MAX {
-                    job.write_once(desc, &direct, tmp.as_slice(), rwf_flags, blocked)
+                    job.write_once_with_rlimit(
+                        desc,
+                        &direct,
+                        tmp.as_slice(),
+                        rwf_flags,
+                        owner_rlim,
+                        Some(owner.pid),
+                        blocked,
+                    )
                 } else {
-                    direct.pwrite_flags(sqe.off, tmp.as_slice(), rwf_flags)
+                    direct.pwrite_flags_with_rlimit(
+                        sqe.off,
+                        tmp.as_slice(),
+                        rwf_flags,
+                        owner_rlim,
+                        Some(owner.pid),
+                    )
                 };
                 if let Some(g) = pre_scope {
                     outer_lease_used = !g.was_mismatched();
@@ -14577,8 +14656,12 @@ fn execute_iowq_job_body(
             let Some(direct) = desc.direct_rw_arm() else {
                 return (SyscallError::EOPNOTSUPP as i32, 0);
             };
+            let owner_rlim = match owner.rlimit_fsize() {
+                Ok(r) => r,
+                Err(e) => return (e as i32, 0),
+            };
             let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Write);
-            let admitted_cap = if is_throttled {
+            let mut admitted_cap = if is_throttled {
                 if let Some(planned) = job.io_admitted_len {
                     planned
                 } else {
@@ -14625,6 +14708,58 @@ fn execute_iowq_job_body(
                 }
                 total_req
             };
+            if direct.enforces_rlimit_fsize()
+                && owner_rlim != crate::process::RLIM_INFINITY
+                && admitted_cap > 0
+            {
+                let effective_append = (direct.is_append_mode() || (sqe.op_flags & 0x10u32 != 0))
+                    && (sqe.op_flags & 0x20u32 == 0);
+                if let Err(e) = direct.preflight_write(
+                    (sqe.off != u64::MAX).then_some(sqe.off),
+                    admitted_cap,
+                    sqe.op_flags,
+                ) {
+                    return (e as i32, 0);
+                }
+                let direct_align = direct.direct_io_align();
+                if let Some(align) = direct_align {
+                    if sqe.off != u64::MAX
+                        && !effective_append
+                        && !sqe.off.is_multiple_of(align as u64)
+                    {
+                        return (SyscallError::EINVAL as i32, 0);
+                    }
+                    if let Some(&(first_base, first_len)) =
+                        iovecs.as_slice().iter().find(|&&(_, len)| len != 0)
+                    {
+                        if first_len > MAX_RW_SIZE {
+                            return (SyscallError::E2BIG as i32, 0);
+                        }
+                        if !first_base.is_multiple_of(align) || !first_len.is_multiple_of(align) {
+                            return (SyscallError::EINVAL as i32, 0);
+                        }
+                    }
+                }
+                let eff_off = if sqe.off == u64::MAX || effective_append {
+                    direct.current_write_offset(sqe.op_flags)
+                } else {
+                    Some(sqe.off)
+                };
+                if let Some(off) = eff_off {
+                    match crate::process::check_rlimit_fsize_write_aligned(
+                        owner_rlim,
+                        off,
+                        admitted_cap,
+                        direct_align,
+                        Some(owner.pid),
+                    ) {
+                        Ok(allowed) => {
+                            admitted_cap = allowed;
+                        }
+                        Err(e) => return (e as i32, 0),
+                    }
+                }
+            }
             let (io_lease, owner_cgid) = match advance_iowq_io_admission(
                 job,
                 owner,
@@ -14785,16 +14920,25 @@ fn execute_iowq_job_body(
                     } else {
                         None
                     };
+                    let sigxfsz_pid = if total == 0 { Some(owner.pid) } else { None };
                     let r = if cur_off == u64::MAX {
-                        job.write_once(
+                        job.write_once_with_rlimit(
                             desc,
                             &direct,
                             &tmp.as_slice()[..filled],
                             sqe.op_flags,
+                            owner_rlim,
+                            sigxfsz_pid,
                             blocked,
                         )
                     } else {
-                        direct.pwrite_flags(cur_off, &tmp.as_slice()[..filled], sqe.op_flags)
+                        direct.pwrite_flags_with_rlimit(
+                            cur_off,
+                            &tmp.as_slice()[..filled],
+                            sqe.op_flags,
+                            owner_rlim,
+                            sigxfsz_pid,
+                        )
                     };
                     if let Some(g) = pre_scope {
                         batch_used_outer = !g.was_mismatched();
@@ -17928,7 +18072,7 @@ fn fixed_file_writev_slice_flags(
         // Delegate offset/`O_APPEND` EOF alignment and aligned-prefix sizing to
         // `io_uring_preflight_iov` so `O_DIRECT | O_APPEND` with a misaligned
         // `offset` is never spuriously rejected and aligned prefixes succeed.
-        let est = desc.io_uring_preflight_iov(
+        let mut est = desc.io_uring_preflight_iov(
             crate::cgroup::IoDirection::Write,
             offset,
             iovecs,
@@ -17936,6 +18080,26 @@ fn fixed_file_writev_slice_flags(
         )?;
         if est == 0 {
             return Ok(0);
+        }
+        let rlim = crate::process::current_rlimit_fsize();
+        if direct.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
+            direct.preflight_write((offset != u64::MAX).then_some(offset), est, rwf_flags)?;
+            let effective_append = (direct.is_append_mode() || (rwf_flags & 0x10u32 != 0))
+                && (rwf_flags & 0x20u32 == 0);
+            let eff_off = if offset == u64::MAX || effective_append {
+                direct.current_write_offset(rwf_flags)
+            } else {
+                Some(offset)
+            };
+            if let Some(off) = eff_off {
+                est = crate::process::check_rlimit_fsize_write_aligned(
+                    rlim,
+                    off,
+                    est,
+                    direct_align,
+                    current_pid(),
+                )?;
+            }
         }
         let dev_key = desc.io_device_key(crate::cgroup::IoDirection::Write);
         let lease = crate::cgroup::acquire_io_lease_current_for_device(
@@ -18123,10 +18287,23 @@ fn fixed_file_writev_slice_flags(
             } else {
                 None
             };
+            let rlim = crate::process::current_rlimit_fsize();
+            let sigxfsz_pid = if total == 0 { current_pid() } else { None };
             let r = if cur_off == u64::MAX {
-                direct.write_flags(&tmp.as_slice()[..filled], rwf_flags)
+                direct.write_flags_with_rlimit(
+                    &tmp.as_slice()[..filled],
+                    rwf_flags,
+                    rlim,
+                    sigxfsz_pid,
+                )
             } else {
-                direct.pwrite_flags(cur_off, &tmp.as_slice()[..filled], rwf_flags)
+                direct.pwrite_flags_with_rlimit(
+                    cur_off,
+                    &tmp.as_slice()[..filled],
+                    rwf_flags,
+                    rlim,
+                    sigxfsz_pid,
+                )
             };
             if let Some(g) = pre_scope {
                 batch_used_outer = !g.was_mismatched();
@@ -22022,6 +22199,41 @@ impl SecretMemState {
         .map_err(|_| SyscallError::ENOMEM)
     }
 
+    pub(crate) fn ftruncate_with_rlimit(
+        &self,
+        length: u64,
+        rlim_fsize: u64,
+        pid: crate::process::ProcessId,
+    ) -> Result<(), SyscallError> {
+        if length > SECRETMEM_MAX_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
+        let mut hit_efbig = false;
+        {
+            let mut guard = self.inner.lock();
+            if guard.backing.is_some() || guard.creating {
+                if guard.backing.is_some() && guard.size == length {
+                    return Ok(());
+                }
+                return Err(SyscallError::EBUSY);
+            }
+            if crate::process::check_rlimit_fsize_newsize_for_limit(
+                rlim_fsize, guard.size, length, None,
+            )
+            .is_err()
+            {
+                hit_efbig = true;
+            } else {
+                guard.size = length;
+            }
+        }
+        if hit_efbig {
+            crate::process::deliver_sigxfsz_to_pid(pid);
+            return Err(SyscallError::EFBIG);
+        }
+        Ok(())
+    }
+
     pub(crate) fn ftruncate(&self, length: u64) -> Result<(), SyscallError> {
         if length > SECRETMEM_MAX_SIZE {
             return Err(SyscallError::EINVAL);
@@ -22149,13 +22361,17 @@ pub(super) fn try_secretmem_ftruncate_for_process(
     fd: i32,
     length: u64,
 ) -> Option<Result<(), SyscallError>> {
-    let state = {
+    let (state, pid, rlim_fsize) = {
         let proc = process.lock();
         let desc = proc.get_fd(fd)?;
         let sm = desc.as_any().downcast_ref::<SecretMemFile>()?;
-        Arc::clone(&sm.state)
+        (
+            Arc::clone(&sm.state),
+            proc.pid,
+            proc.rlimits[crate::process::RLIMIT_FSIZE].rlim_cur,
+        )
     };
-    Some(state.ftruncate(length))
+    Some(state.ftruncate_with_rlimit(length, rlim_fsize, pid))
 }
 
 /// Extract a cloned `Arc<SecretMemState>` and `owner_cgroup` under PCB lock if
@@ -64255,6 +64471,84 @@ mod uring_wave4_tests {
             pc_map.update_owned(k_owned, v_owned, BPF_ANY, true),
             Err(SyscallError::EPERM)
         );
+    }
+
+    #[test]
+    fn audit_444_secretmem_ftruncate_enforces_rlimit_fsize() {
+        use crate::process::{Process, ProcessNameSnapshot, RLIMIT_FSIZE, RLIM_INFINITY};
+        use crate::signal::Signal;
+
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let proc_arc =
+            Process::try_new_pcb(pid, 0, ProcessNameSnapshot::from_parts("sm-fsize", ""), 120)
+                .expect("proc_arc");
+        crate::process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        struct RemoveProc {
+            pid: crate::process::ProcessId,
+            proc_arc: crate::process::ProcessArc,
+        }
+        impl Drop for RemoveProc {
+            fn drop(&mut self) {
+                crate::process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        let _remove = RemoveProc {
+            pid,
+            proc_arc: Arc::clone(&proc_arc),
+        };
+
+        let sm_state = SecretMemState::try_new().expect("secretmem state");
+        let sm_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+            .expect("prepare sm fd")
+            .finalize(SecretMemFile {
+                state: Arc::clone(&sm_state),
+            });
+        let fd = proc_arc.lock().allocate_fd(sm_desc).expect("alloc sm fd");
+
+        {
+            let mut proc = proc_arc.lock();
+            proc.rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+            proc.blocked |= Signal::SIGXFSZ.bit();
+            proc.pending_signals.clear(Signal::SIGXFSZ);
+        }
+
+        // Growing past RLIMIT_FSIZE (8192 > 4096) fails with EFBIG and delivers SIGXFSZ.
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 8192),
+            Some(Err(SyscallError::EFBIG))
+        );
+        assert!(proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 0);
+
+        // Truncating up to RLIMIT_FSIZE (4096) succeeds without SIGXFSZ.
+        proc_arc.lock().pending_signals.clear(Signal::SIGXFSZ);
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 4096),
+            Some(Ok(()))
+        );
+        assert!(!proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 4096);
+
+        // Shrinking succeeds without SIGXFSZ; growing past limit again fails with EFBIG + SIGXFSZ.
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 2048),
+            Some(Ok(()))
+        );
+        assert!(!proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 2048);
+
+        assert_eq!(
+            try_secretmem_ftruncate_for_process(&proc_arc, fd, 4097),
+            Some(Err(SyscallError::EFBIG))
+        );
+        assert!(proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
+        assert_eq!(sm_state.size(), 2048);
+
+        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = RLIM_INFINITY;
+        let _ = proc_arc.lock().remove_fd(fd);
     }
 
     #[test]

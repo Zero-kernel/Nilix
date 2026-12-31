@@ -6033,6 +6033,40 @@ impl Inode for Fat32Inode {
         fs.write_at_with_io_lock(self.ino, None, Some(align), data)
     }
 
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        _sync: bool,
+    ) -> Result<Option<(usize, u64)>, FsError> {
+        if self.is_dir {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        fs.require_writable()?;
+        let _io = self.io_lock.write();
+        let eof = {
+            let st = fs.state.lock();
+            u64::from(st.metas.get(&self.ino).ok_or(FsError::NotFound)?.size)
+        };
+        if let Some(align) = direct_align {
+            if !data.is_empty()
+                && (!data.len().is_multiple_of(align) || !eof.is_multiple_of(align as u64))
+            {
+                return Err(FsError::Invalid);
+            }
+        }
+        let Some(allowed) =
+            crate::traits::rlimit_fsize_clamp_len(max_file_size, eof, data.len(), direct_align)
+        else {
+            return Ok(None);
+        };
+        let eof_align = direct_align.map(|a| a as u64);
+        fs.write_at_with_io_lock(self.ino, None, eof_align, &data[..allowed])
+            .map(Some)
+    }
+
     fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
         if self.is_dir {
             return Err(FsError::IsDir);

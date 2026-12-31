@@ -7352,6 +7352,7 @@ pub const RLIM_INFINITY: u64 = u64::MAX;
 pub const RLIMIT_NLIMITS: usize = 16;
 
 // Linux x86-64 resource indices (the ones referenced by name; the array spans 0..16).
+pub const RLIMIT_FSIZE: usize = 1;
 pub const RLIMIT_DATA: usize = 2;
 pub const RLIMIT_STACK: usize = 3;
 pub const RLIMIT_CORE: usize = 4;
@@ -9155,6 +9156,46 @@ impl FdState {
         } else {
             Err(SyscallError::EBADF)
         }
+    }
+
+    /// Reserve a lowest-free capability-free FD slot below `limit` BEFORE any
+    /// irreversible filesystem side effect (such as `O_CREAT` / `O_TRUNC` in
+    /// `sys_open_at_fast_on_cpu`). Distinguishes hard `EMFILE`/`ENOMEM` errors
+    /// (`Err(Some(err))`) from table-teardown fallback (`Err(None)`).
+    #[inline]
+    pub(crate) fn reserve_fd_no_cap_fast(
+        &mut self,
+        cloexec: bool,
+        limit: i32,
+    ) -> Result<i32, Option<SyscallError>> {
+        if self.owners == 0 {
+            return Err(None);
+        }
+        let upper = limit.min(MAX_FD);
+        let Some(fd) = self.next_available_fd_from(0, upper) else {
+            return Err(Some(SyscallError::EMFILE));
+        };
+        if self
+            .prepare_fd_reservation_storage_for(fd, cloexec)
+            .is_err()
+        {
+            return Err(Some(SyscallError::ENOMEM));
+        }
+        if crate::cgroup::try_charge_fds(self.charge_cgroup, 1).is_err() {
+            return Err(Some(SyscallError::EMFILE));
+        }
+        let Some(next_reserved_count) = self.fd_reservations_charged_count.checked_add(1) else {
+            crate::cgroup::uncharge_fds(self.charge_cgroup, 1);
+            return Err(Some(SyscallError::EMFILE));
+        };
+        if self.set_fd_reserved(fd, true) {
+            panic!("R180-23: free-FD scan selected an already reserved slot");
+        }
+        if cloexec && self.set_fd_cloexec_reserved(fd, true) {
+            panic!("R180-23: CLOEXEC reservation bit duplicated");
+        }
+        self.fd_reservations_charged_count = next_reserved_count;
+        Ok(fd)
     }
 
     /// Single-lock fast FD allocation for capability-free descriptors (e.g.,
@@ -23846,6 +23887,7 @@ struct SyscallEntryLine2 {
     net_ns_id: u64,
     sigactions_non_dfl_mask: u64,
     personality: u64,
+    rlim_fsize_cur: u64,
 }
 
 /// 320-byte (5 cache lines, 64-byte aligned) per-CPU seqlock cache for clean
@@ -23904,10 +23946,11 @@ struct SyscallEntryCacheSlot {
     blocked_sig_seq: AtomicU64,
     sigactions_non_dfl_mask: AtomicU64,
     personality: AtomicU64,
-    // Cache line 4 (64 bytes, touched only for non-root user namespaces and switch-time generation checks)
+    // Cache line 4 (64 bytes, touched only for non-root user namespaces, RLIMIT_FSIZE, and switch-time generation checks)
     audit_host_euid_egid: AtomicU64,
     audit_user_ns_id: AtomicU64,
     generation: AtomicU64,
+    rlim_fsize_cur: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<SyscallEntryCacheSlot>() == 320);
@@ -23950,6 +23993,7 @@ impl SyscallEntryCacheSlot {
             audit_host_euid_egid: AtomicU64::new(0),
             audit_user_ns_id: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            rlim_fsize_cur: AtomicU64::new(RLIM_INFINITY),
         }
     }
 }
@@ -24356,6 +24400,8 @@ fn populate_syscall_entry_cache(
                 Ordering::Relaxed,
             );
             slot.audit_user_ns_id.store(audit_ids.2, Ordering::Relaxed);
+            slot.rlim_fsize_cur
+                .store(line2.rlim_fsize_cur, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     });
@@ -24742,6 +24788,18 @@ impl FastLeafSlot {
         #[cfg(not(target_os = "none"))]
         {
             u64::MAX
+        }
+    }
+
+    #[inline(always)]
+    pub fn rlim_fsize_cur(&self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            self.slot.rlim_fsize_cur.load(Ordering::Relaxed)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            RLIM_INFINITY
         }
     }
 
@@ -25168,6 +25226,173 @@ pub fn try_borrow_fast_leaf_slot_on_cpu(cpu: usize, pid: ProcessId) -> Option<Fa
 /// Lock order: `FilesTable` is strictly a leaf under `Process` (`PCB -> files`),
 /// so taking only `files` (and never taking `PCB` or `PROCESS_TABLE` inside `f`)
 /// preserves the canonical lock hierarchy.
+/// Lock-free read of the current task's cached soft `RLIMIT_FSIZE` from the
+/// per-CPU seqlock cache (bare-metal only; returns `None` on cache miss or
+/// hosted builds).
+#[inline]
+fn try_current_rlimit_fsize_fast() -> Option<u64> {
+    #[cfg(target_os = "none")]
+    {
+        let pid = current_pid()?;
+        let cpu = cpu_local::current_cpu_id();
+        let slot = SYSCALL_ENTRY_CACHE.get(cpu)?;
+        let current_event_seq = syscall_slow_event_seq();
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) == 0
+            && slot.event_seq.load(Ordering::Relaxed) == current_event_seq
+            && slot.pid.load(Ordering::Relaxed) == pid as u64
+        {
+            let val = slot.rlim_fsize_cur.load(Ordering::Relaxed);
+            core::sync::atomic::compiler_fence(Ordering::Acquire);
+            if slot.seq.load(Ordering::Relaxed) == s1 {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Return the calling task's current soft `RLIMIT_FSIZE` (`RLIM_INFINITY` when
+/// unlimited or when called outside process context).
+///
+/// Must NEVER be called while holding `FilesTable.lock()` or `Process.lock()`
+/// because a cache miss falls back to `PROCESS_TABLE.read() -> Process.lock()`.
+#[inline]
+pub fn current_rlimit_fsize() -> u64 {
+    if let Some(cached) = try_current_rlimit_fsize_fast() {
+        return cached;
+    }
+    let Some(pid) = current_pid() else {
+        return RLIM_INFINITY;
+    };
+    with_process_ref(pid, |p| p.lock().rlimits[RLIMIT_FSIZE].rlim_cur).unwrap_or(RLIM_INFINITY)
+}
+
+/// Deliver synchronous thread-directed `SIGXFSZ` to `pid`.
+///
+/// Must be called strictly outside `Process.lock()` and `FilesTable.lock()`.
+#[inline]
+pub fn deliver_sigxfsz_to_pid(pid: ProcessId) {
+    let _ = crate::signal::send_signal_kernel_thread(pid, crate::signal::Signal::SIGXFSZ);
+}
+
+/// Deliver synchronous thread-directed `SIGXFSZ` to the calling task.
+///
+/// Must be called strictly outside `Process.lock()` and `FilesTable.lock()`.
+#[inline]
+pub fn deliver_sigxfsz_current() {
+    if let Some(pid) = current_pid() {
+        deliver_sigxfsz_to_pid(pid);
+    }
+}
+
+/// Enforce `RLIMIT_FSIZE` for a regular-file write of `len` bytes at `offset`
+/// against an explicit `limit` (matching Linux `generic_write_check_limits`):
+/// - `len == 0` or `limit == RLIM_INFINITY` -> `Ok(len)`.
+/// - `offset >= limit` -> sends `SIGXFSZ` to `pid_for_signal` (if `Some`) and
+///   returns `Err(SyscallError::EFBIG)`.
+/// - `offset < limit` -> returns `Ok(min(len, limit - offset))` without raising
+///   `SIGXFSZ` (a subsequent write starting at `limit` raises `SIGXFSZ` + `EFBIG`).
+#[inline]
+pub fn check_rlimit_fsize_write_aligned(
+    limit: u64,
+    offset: u64,
+    len: usize,
+    direct_align: Option<usize>,
+    pid_for_signal: Option<ProcessId>,
+) -> Result<usize, SyscallError> {
+    if len == 0 || limit == RLIM_INFINITY {
+        return Ok(len);
+    }
+    if offset >= limit {
+        if let Some(pid) = pid_for_signal {
+            deliver_sigxfsz_to_pid(pid);
+        }
+        return Err(SyscallError::EFBIG);
+    }
+    let avail = limit - offset;
+    if avail >= len as u64 {
+        // RLIMIT_FSIZE is non-binding for this write; preserve `len` untouched
+        // so misaligned O_DIRECT lengths still return EINVAL rather than EFBIG.
+        return Ok(len);
+    }
+    let mut allowed = avail as usize;
+    if let Some(align) = direct_align {
+        if align > 1 {
+            allowed -= allowed % align;
+            if allowed == 0 {
+                if let Some(pid) = pid_for_signal {
+                    deliver_sigxfsz_to_pid(pid);
+                }
+                return Err(SyscallError::EFBIG);
+            }
+        }
+    }
+    Ok(allowed)
+}
+
+#[inline]
+pub fn check_rlimit_fsize_write_for_limit(
+    limit: u64,
+    offset: u64,
+    len: usize,
+    pid_for_signal: Option<ProcessId>,
+) -> Result<usize, SyscallError> {
+    check_rlimit_fsize_write_aligned(limit, offset, len, None, pid_for_signal)
+}
+
+/// Enforce the calling task's soft `RLIMIT_FSIZE` for a regular-file write of
+/// `len` bytes at `offset`.
+///
+/// Must be called strictly outside `Process.lock()` and `FilesTable.lock()`.
+#[inline]
+pub fn check_rlimit_fsize_write(offset: u64, len: usize) -> Result<usize, SyscallError> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let limit = current_rlimit_fsize();
+    if limit == RLIM_INFINITY {
+        return Ok(len);
+    }
+    check_rlimit_fsize_write_for_limit(limit, offset, len, current_pid())
+}
+
+/// Enforce `RLIMIT_FSIZE` for a regular-file size change (`truncate`, `ftruncate`,
+/// size-extending `fallocate`), matching Linux `inode_newsize_ok`:
+/// - Shrinking or unchanged size (`new_size <= old_size`) is always allowed.
+/// - Growing past `limit` (`new_size > old_size && new_size > limit`) sends
+///   `SIGXFSZ` to `pid_for_signal` (if `Some`) and returns `Err(SyscallError::EFBIG)`.
+#[inline]
+pub fn check_rlimit_fsize_newsize_for_limit(
+    limit: u64,
+    old_size: u64,
+    new_size: u64,
+    pid_for_signal: Option<ProcessId>,
+) -> Result<(), SyscallError> {
+    if limit == RLIM_INFINITY || new_size <= old_size || new_size <= limit {
+        return Ok(());
+    }
+    if let Some(pid) = pid_for_signal {
+        deliver_sigxfsz_to_pid(pid);
+    }
+    Err(SyscallError::EFBIG)
+}
+
+/// Enforce the calling task's soft `RLIMIT_FSIZE` for a regular-file size change.
+///
+/// Must be called strictly outside `Process.lock()` and `FilesTable.lock()`.
+#[inline]
+pub fn check_rlimit_fsize_newsize(old_size: u64, new_size: u64) -> Result<(), SyscallError> {
+    if new_size <= old_size {
+        return Ok(());
+    }
+    let limit = current_rlimit_fsize();
+    if limit == RLIM_INFINITY {
+        return Ok(());
+    }
+    check_rlimit_fsize_newsize_for_limit(limit, old_size, new_size, current_pid())
+}
+
 #[inline]
 pub fn with_current_files_locked_on_cpu<R>(
     cpu: usize,
@@ -25689,6 +25914,7 @@ pub fn syscall_entry_prepare(
                             | (((proc.numa_mempolicy & 0xff) as u64) << 32)
                             | (encoded_ipc << 40)
                     },
+                    rlim_fsize_cur: proc.rlimits[RLIMIT_FSIZE].rlim_cur,
                 };
                 let is_root_user_ns = proc.user_ns.is_root();
                 let has_chown = (cap_effective & (1u64 << CAP_CHOWN)) != 0;
