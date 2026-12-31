@@ -678,16 +678,27 @@ impl Shell {
 /// Global shell instance (lazy initialization)
 static SHELL: spin::Once<Shell> = spin::Once::new();
 
-/// Initialize and run the shell
-pub fn init_and_run() -> ! {
-    if compliance::policy().debug_interfaces_enabled
-        && !cfg!(feature = "busybox_gate")
-        && !kernel_core::process::ring3_init_active()
-    {
+/// Initialize and run the shell (only when explicitly opted in via
+/// `debug_shell=1` / `ring0_shell=1` or `--features debug_shell` under a
+/// debug-enabled profile) or enter the orderly BSP idle loop.
+pub fn init_and_run(debug_shell_opt_in: bool) -> ! {
+    if crate::boot_program::should_start_ring0_debug_shell(
+        compliance::policy().debug_interfaces_enabled,
+        debug_shell_opt_in,
+        cfg!(feature = "busybox_gate"),
+        kernel_core::process::ring3_init_active(),
+    ) {
+        kernel_core::process::set_ring0_debug_shell_active(true);
         let shell = SHELL.call_once(|| Shell::new());
         shell.run();
+        // If the operator exited the Ring-0 debug shell (`exit`/`quit`/Ctrl+D),
+        // release console ownership before entering the BSP idle loop.
+        kernel_core::process::set_ring0_debug_shell_active(false);
     } else {
-        klog_always!("Ring-0 debug shell disabled (Ring-3 console active or hardening policy)");
+        kernel_core::process::set_ring0_debug_shell_active(false);
+        klog_always!(
+            "Ring-0 debug shell disabled (Ring-3 console active, hardening policy, or not opted in)"
+        );
         sched::enhanced_scheduler::Scheduler::reschedule_now(
             true,
             kernel_core::ReschedOrigin::Process,

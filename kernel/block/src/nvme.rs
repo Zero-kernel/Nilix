@@ -9,19 +9,24 @@
 //! LSM enforcement, real `READ`/`WRITE`/`FLUSH` commands, and DMA-quiescent rollback.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::mem::size_of;
 use core::ptr::{self, read_volatile, write_volatile};
-use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use iommu::IommuError;
 use mm::dma::{alloc_dma_buffer_for_domain, DmaBuffer, DmaDirection, DomainId};
-use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
+use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use crate::pcie::{
     self, MsiAllocation, PciBdf, PCI_REG_CLASS_REV, PCI_REG_HEADER_TYPE, PCI_REG_SECONDARY_BUS,
     PCI_REG_VENDOR_ID,
 };
-use crate::request_wait::{RequestWait, REQUEST_WAIT_TIMEOUT_NS};
+use crate::request_wait::{
+    can_sleep_for_io, current_cpu_id, io_wake_epoch, online_cpu_count,
+    signal_io_wake_range_from_irq, wait_io_since, wake_io_waiters, IoWaitMode, RequestWait,
+    IO_SLEEP_QUANTUM_NS, NVME_WAIT_CHANNEL_BASE, REQUEST_WAIT_TIMEOUT_NS,
+};
 use crate::{
     Bio, BioOp, BlockDevice, BlockError, BlockGeometry, DurabilityGuarantee, MappedMmioWindow,
     ProbedBlockDevice,
@@ -52,8 +57,18 @@ pub const NVME_PAGE_SIZE: usize = 4096;
 /// Target Admin and I/O queue depth (clamped to controller `CAP.MQES + 1` and 1-page SQ limit).
 const NVME_DESIRED_QUEUE_DEPTH: usize = 64;
 
-/// Contiguous DMA staging buffer size per controller (64 KiB = 16 pages).
+/// Maximum per-CPU I/O submission/completion queue pairs created per controller.
+/// Bounded to 8 so wait channels `NVME_WAIT_CHANNEL_BASE + 0..8` fit comfortably
+/// within the 16 kernel block I/O waitqueue channels.
+const NVME_MAX_IO_QUEUES: usize = 8;
+
+/// Contiguous DMA staging buffer size cap per command (64 KiB = 16 pages).
 const NVME_IO_BOUNCE_BYTES: usize = 64 * 1024;
+
+/// Persistent DMA bounce-pool capacities (active in both Legacy and IOMMU modes).
+const NVME_POOL_DATA_4K_SLOTS: usize = 16;
+const NVME_POOL_DATA_64K_SLOTS: usize = 4;
+const NVME_POOL_PRP_4K_SLOTS: usize = 4;
 
 /// Device node name exposed in `/dev` for the primary NVMe namespace.
 const NVME_DEVICE_NAME: &str = "nvme0n1";
@@ -90,6 +105,10 @@ const NVME_CSTS_CFS: u32 = 1 << 1;
 pub const NVME_ADMIN_CREATE_IO_SQ: u8 = 0x01;
 pub const NVME_ADMIN_CREATE_IO_CQ: u8 = 0x05;
 pub const NVME_ADMIN_IDENTIFY: u8 = 0x06;
+pub const NVME_ADMIN_SET_FEATURES: u8 = 0x09;
+
+// Set Features Feature Identifiers (NVMe 1.4 §5.21.1)
+pub const NVME_FEAT_NUMBER_OF_QUEUES: u32 = 0x07;
 
 // Identify `CNS` values
 const NVME_IDENTIFY_CNS_NAMESPACE: u32 = 0x00;
@@ -111,6 +130,9 @@ fn nvme_msi_irq_handler(_vector: u8) {
     let _ = NVME_MSI_IRQ_EVENTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
         Some(v.wrapping_add(1))
     });
+    // Hard-IRQ safe wakeup: latch wait channels lock-free and raise
+    // `SoftirqVec::Block` to wake any sleeping waiters without taking locks.
+    signal_io_wake_range_from_irq(NVME_WAIT_CHANNEL_BASE, NVME_MAX_IO_QUEUES);
 }
 
 /// Return cumulative NVMe MSI/MSI-X interrupts observed across all controllers.
@@ -215,9 +237,46 @@ impl NvmeSubmissionEntry {
         cmd
     }
 
+    pub const fn set_features_num_queues(cid: u16, requested_queues: u16) -> Self {
+        let mut cmd = Self::new(NVME_ADMIN_SET_FEATURES, cid, 0);
+        let zero_based = requested_queues.saturating_sub(1) as u32;
+        cmd.cdw10 = NVME_FEAT_NUMBER_OF_QUEUES;
+        // Bits 15:0 = NSQR (0-based), Bits 31:16 = NCQR (0-based) (NVMe 1.4 §5.21.1.7).
+        cmd.cdw11 = (zero_based << 16) | zero_based;
+        cmd
+    }
+
     pub const fn flush(cid: u16, nsid: u32) -> Self {
         Self::new(NVME_IO_FLUSH, cid, nsid)
     }
+}
+
+/// Decode `Set Features (Number of Queues)` CQE `DW0` (0-based `NSQA` in `[15:0]`,
+/// `NCQA` in `[31:16]`) clamped to `[1, requested]`.
+pub fn parse_set_features_num_queues(dw0: u32, requested: usize) -> usize {
+    let nsqa = ((dw0 & 0xFFFF) as usize).saturating_add(1);
+    let ncqa = (((dw0 >> 16) & 0xFFFF) as usize).saturating_add(1);
+    nsqa.min(ncqa).min(requested).max(1)
+}
+
+/// Compute the maximum number of I/O queue pairs (QID `1..=N`) whose SQ and CQ
+/// doorbells fit inside `map_len` bytes of BAR0 MMIO space, capped at
+/// `NVME_MAX_IO_QUEUES`.
+pub fn max_doorbell_io_queues(map_len: usize, doorbell_stride: usize) -> usize {
+    if doorbell_stride == 0 || map_len <= NVME_REG_DOORBELL_BASE {
+        return 0;
+    }
+    let mut supported = 0usize;
+    for qid in 1..=NVME_MAX_IO_QUEUES {
+        let cq_db_end = NVME_REG_DOORBELL_BASE
+            .checked_add((2 * qid + 1).saturating_mul(doorbell_stride))
+            .and_then(|o| o.checked_add(4));
+        match cq_db_end {
+            Some(end) if end <= map_len => supported = qid,
+            _ => break,
+        }
+    }
+    supported
 }
 
 /// NVMe Completion Queue Entry (16 bytes, NVMe 1.4 Figure 25).
@@ -450,7 +509,7 @@ impl NvmeQueuePair {
     /// Both rings are one page each. This is only called after the
     /// controller has acknowledged disable and all old DMA has stopped.
     fn reset_disabled(&mut self) {
-        // SAFETY: exclusive ownership under io_state and CSTS.RDY == 0.
+        // SAFETY: exclusive ownership under controller_lock and CSTS.RDY == 0.
         unsafe {
             ptr::write_bytes(self.sq_dma.virt_ptr(), 0, NVME_PAGE_SIZE);
             ptr::write_bytes(self.cq_dma.virt_ptr(), 0, NVME_PAGE_SIZE);
@@ -468,30 +527,44 @@ impl NvmeQueuePair {
         NvmeNamespaceDevice::reg_write64(bar, NVME_REG_ACQ, self.cq_dma.iova());
     }
 
+    /// Request `requested` I/O SQ/CQ pairs via `Set Features (Number of Queues)`
+    /// (FID `0x07`). If the controller cleanly rejects the command with a
+    /// completion error, fall back to a single I/O queue pair (`Ok(1)`).
+    fn set_features_num_queues(
+        &mut self,
+        bar: u64,
+        stride: usize,
+        requested: usize,
+    ) -> Result<usize, BlockError> {
+        let clamped = requested.clamp(1, NVME_MAX_IO_QUEUES);
+        let cmd = NvmeSubmissionEntry::set_features_num_queues(self.alloc_cid(), clamped as u16);
+        match self.submit_and_wait(bar, stride, cmd) {
+            Ok(cqe) => Ok(parse_set_features_num_queues(cqe.dw0, clamped)),
+            Err((_, CommandFailure::Completed)) => Ok(1),
+            Err((err, _)) => Err(err),
+        }
+    }
+
     fn create_io_pair(
         &mut self,
         bar: u64,
         stride: usize,
-        io: &Self,
+        io: &NvmeIoQueue,
         irq_enable: bool,
     ) -> Result<(), BlockError> {
+        let (sq_iova, cq_iova) = io.ring_iovas()?;
         let cq = NvmeSubmissionEntry::create_io_cq(
             self.alloc_cid(),
             io.qid,
             io.depth,
-            io.cq_dma.iova(),
+            cq_iova,
             0,
             irq_enable,
         );
         self.submit_and_wait(bar, stride, cq)
             .map_err(|(err, _)| err)?;
-        let sq = NvmeSubmissionEntry::create_io_sq(
-            self.alloc_cid(),
-            io.qid,
-            io.depth,
-            io.qid,
-            io.sq_dma.iova(),
-        );
+        let sq =
+            NvmeSubmissionEntry::create_io_sq(self.alloc_cid(), io.qid, io.depth, io.qid, sq_iova);
         self.submit_and_wait(bar, stride, sq)
             .map_err(|(err, _)| err)?;
         Ok(())
@@ -634,19 +707,1026 @@ impl NvmeQueuePair {
     }
 }
 
-/// Owned controller hardware I/O resources.
+// ============================================================================
+// Multi-In-Flight Per-CID I/O Queue & Persistent DMA Pool
+// ============================================================================
+
+const NVME_CID_SLOT_MASK: u16 = 0x003F;
+
+const NVME_SLOT_FREE: u8 = 0;
+const NVME_SLOT_IN_FLIGHT: u8 = 1;
+const NVME_SLOT_COMPLETED: u8 = 2;
+
+/// Encode `(slot, tag)` into a 16-bit NVMe Command Identifier:
+/// low 6 bits carry the O(1) slot index (`0..63`), upper 10 bits carry a
+/// non-zero monotonic sequence tag to reject stale/ABA or fabricated CQEs.
+#[inline]
+pub(crate) const fn encode_cid(slot: usize, tag: u16) -> u16 {
+    let masked_tag = tag & 0x03FF;
+    let non_zero_tag = if masked_tag == 0 { 1 } else { masked_tag };
+    (non_zero_tag << 6) | ((slot as u16) & NVME_CID_SLOT_MASK)
+}
+
+#[inline]
+pub(crate) const fn decode_cid_slot(cid: u16) -> usize {
+    (cid & NVME_CID_SLOT_MASK) as usize
+}
+
+/// Volatile zero-scrub helper preventing compiler dead-store elimination.
+#[inline]
+unsafe fn scrub_volatile_zero(ptr: *mut u8, len: usize) {
+    let mut i = 0usize;
+    while i < len {
+        write_volatile(ptr.add(i), 0);
+        i += 1;
+    }
+    fence(Ordering::SeqCst);
+}
+
+trait NvmePoolDmaBuf: Send {
+    fn iova(&self) -> u64;
+    fn virt_ptr(&self) -> *mut u8;
+    fn size(&self) -> usize;
+    fn is_iommu_mapped(&self) -> bool;
+    fn domain_id(&self) -> DomainId;
+    fn scrub_all(&self);
+}
+
+impl NvmePoolDmaBuf for DmaBuffer {
+    #[inline]
+    fn iova(&self) -> u64 {
+        DmaBuffer::iova(self)
+    }
+
+    #[inline]
+    fn virt_ptr(&self) -> *mut u8 {
+        DmaBuffer::virt_ptr(self)
+    }
+
+    #[inline]
+    fn size(&self) -> usize {
+        DmaBuffer::size(self)
+    }
+
+    #[inline]
+    fn is_iommu_mapped(&self) -> bool {
+        DmaBuffer::is_iommu_mapped(self)
+    }
+
+    #[inline]
+    fn domain_id(&self) -> DomainId {
+        DmaBuffer::domain_id(self)
+    }
+
+    #[inline]
+    fn scrub_all(&self) {
+        // SAFETY: Buffer is exclusively owned and detached from hardware before scrub.
+        unsafe { scrub_volatile_zero(self.virt_ptr(), self.size()) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvmeDmaPoolMode {
+    Legacy,
+    IommuActive,
+    Bypass,
+}
+
+#[inline]
+fn current_nvme_dma_pool_mode() -> NvmeDmaPoolMode {
+    if mm::dma::is_iommu_enabled() {
+        NvmeDmaPoolMode::IommuActive
+    } else if mm::dma::is_iommu_legacy() {
+        NvmeDmaPoolMode::Legacy
+    } else {
+        NvmeDmaPoolMode::Bypass
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvmeBufKind {
+    /// Read bounce buffer: controller DMA-writes sector data -> `FromDevice` (RW in IOMMU).
+    ReadData,
+    /// Write bounce buffer: controller only DMA-reads sector data -> `ToDevice` (RO in IOMMU).
+    WriteData,
+    /// PRP list page: controller only DMA-reads PRP entries -> `ToDevice` (RO in IOMMU).
+    PrpList,
+}
+
+impl NvmeBufKind {
+    #[inline]
+    const fn dma_direction(self) -> DmaDirection {
+        match self {
+            Self::ReadData => DmaDirection::FromDevice,
+            Self::WriteData | Self::PrpList => DmaDirection::ToDevice,
+        }
+    }
+}
+
+/// Bounded persistent DMA bounce/PRP buffer pool active in BOTH Legacy and
+/// IOMMU-active modes. Buffers are segregated by transfer direction (`ReadData`
+/// `FromDevice` vs `WriteData`/`PrpList` `ToDevice`) and verified against this
+/// controller's isolated `dma_domain`, so a read-only `ToDevice` write page can
+/// never be handed to a read DMA (causing a VT-d write fault) and a writable
+/// `FromDevice` page can never weaken outbound write isolation. Buffers are
+/// scrubbed outside locks before returning to the pool, so read commands need
+/// no redundant pre-DMA zeroing and concurrent in-flight commands each own
+/// independent DMA staging pages.
+struct NvmeDmaPool<B> {
+    dma_domain: DomainId,
+    mode_iommu: bool,
+    quarantined: bool,
+    read_4k: [Option<B>; NVME_POOL_DATA_4K_SLOTS],
+    read_64k: [Option<B>; NVME_POOL_DATA_64K_SLOTS],
+    write_4k: [Option<B>; NVME_POOL_DATA_4K_SLOTS],
+    write_64k: [Option<B>; NVME_POOL_DATA_64K_SLOTS],
+    prp_4k: [Option<B>; NVME_POOL_PRP_4K_SLOTS],
+}
+
+impl<B: NvmePoolDmaBuf> NvmeDmaPool<B> {
+    const fn new(dma_domain: DomainId) -> Self {
+        Self {
+            dma_domain,
+            mode_iommu: false,
+            quarantined: false,
+            read_4k: [const { None }; NVME_POOL_DATA_4K_SLOTS],
+            read_64k: [const { None }; NVME_POOL_DATA_64K_SLOTS],
+            write_4k: [const { None }; NVME_POOL_DATA_4K_SLOTS],
+            write_64k: [const { None }; NVME_POOL_DATA_64K_SLOTS],
+            prp_4k: [const { None }; NVME_POOL_PRP_4K_SLOTS],
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.quarantined {
+            self.quarantine();
+            return;
+        }
+        for slot in &mut self.read_4k {
+            *slot = None;
+        }
+        for slot in &mut self.read_64k {
+            *slot = None;
+        }
+        for slot in &mut self.write_4k {
+            *slot = None;
+        }
+        for slot in &mut self.write_64k {
+            *slot = None;
+        }
+        for slot in &mut self.prp_4k {
+            *slot = None;
+        }
+    }
+
+    fn quarantine(&mut self) {
+        self.quarantined = true;
+        for slot in &mut self.read_4k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+        for slot in &mut self.read_64k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+        for slot in &mut self.write_4k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+        for slot in &mut self.write_64k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+        for slot in &mut self.prp_4k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+    }
+
+    fn try_pop(&mut self, mode: NvmeDmaPoolMode, size: usize, kind: NvmeBufKind) -> Option<B> {
+        if self.quarantined {
+            return None;
+        }
+        let want_iommu = match mode {
+            NvmeDmaPoolMode::Legacy => false,
+            NvmeDmaPoolMode::IommuActive => true,
+            NvmeDmaPoolMode::Bypass => {
+                self.clear();
+                return None;
+            }
+        };
+        if self.mode_iommu != want_iommu {
+            self.clear();
+            self.mode_iommu = want_iommu;
+        }
+        let tier: &mut [Option<B>] = match kind {
+            NvmeBufKind::PrpList if size <= NVME_PAGE_SIZE => &mut self.prp_4k,
+            NvmeBufKind::ReadData if size <= NVME_PAGE_SIZE => &mut self.read_4k,
+            NvmeBufKind::ReadData if size <= NVME_IO_BOUNCE_BYTES => &mut self.read_64k,
+            NvmeBufKind::WriteData if size <= NVME_PAGE_SIZE => &mut self.write_4k,
+            NvmeBufKind::WriteData if size <= NVME_IO_BOUNCE_BYTES => &mut self.write_64k,
+            _ => return None,
+        };
+        for slot in tier.iter_mut() {
+            if let Some(buf) = slot.take() {
+                let domain_ok = !want_iommu || buf.domain_id() == self.dma_domain;
+                if buf.is_iommu_mapped() == want_iommu && domain_ok && buf.size() >= size {
+                    return Some(buf);
+                }
+                drop(buf);
+            }
+        }
+        None
+    }
+
+    fn can_accept(
+        &self,
+        mode: NvmeDmaPoolMode,
+        buf_size: usize,
+        buf_iommu: bool,
+        buf_domain: DomainId,
+        kind: NvmeBufKind,
+    ) -> bool {
+        if self.quarantined {
+            return false;
+        }
+        let want_iommu = match mode {
+            NvmeDmaPoolMode::Legacy => false,
+            NvmeDmaPoolMode::IommuActive => true,
+            NvmeDmaPoolMode::Bypass => return false,
+        };
+        if buf_iommu != want_iommu || (want_iommu && buf_domain != self.dma_domain) {
+            return false;
+        }
+        match kind {
+            NvmeBufKind::PrpList if buf_size == NVME_PAGE_SIZE => {
+                self.prp_4k.iter().any(Option::is_none)
+            }
+            NvmeBufKind::ReadData if buf_size == NVME_PAGE_SIZE => {
+                self.read_4k.iter().any(Option::is_none)
+            }
+            NvmeBufKind::ReadData if buf_size == NVME_IO_BOUNCE_BYTES => {
+                self.read_64k.iter().any(Option::is_none)
+            }
+            NvmeBufKind::WriteData if buf_size == NVME_PAGE_SIZE => {
+                self.write_4k.iter().any(Option::is_none)
+            }
+            NvmeBufKind::WriteData if buf_size == NVME_IO_BOUNCE_BYTES => {
+                self.write_64k.iter().any(Option::is_none)
+            }
+            _ => false,
+        }
+    }
+
+    fn push_scrubbed(&mut self, mode: NvmeDmaPoolMode, buf: B, kind: NvmeBufKind) {
+        if self.quarantined {
+            core::mem::forget(buf);
+            return;
+        }
+        let want_iommu = match mode {
+            NvmeDmaPoolMode::Legacy => false,
+            NvmeDmaPoolMode::IommuActive => true,
+            NvmeDmaPoolMode::Bypass => {
+                drop(buf);
+                return;
+            }
+        };
+        if buf.is_iommu_mapped() != want_iommu || (want_iommu && buf.domain_id() != self.dma_domain)
+        {
+            drop(buf);
+            return;
+        }
+        if self.mode_iommu != want_iommu {
+            self.clear();
+            self.mode_iommu = want_iommu;
+        }
+        let tier: Option<&mut [Option<B>]> = match kind {
+            NvmeBufKind::PrpList if buf.size() == NVME_PAGE_SIZE => Some(&mut self.prp_4k),
+            NvmeBufKind::ReadData if buf.size() == NVME_PAGE_SIZE => Some(&mut self.read_4k),
+            NvmeBufKind::ReadData if buf.size() == NVME_IO_BOUNCE_BYTES => Some(&mut self.read_64k),
+            NvmeBufKind::WriteData if buf.size() == NVME_PAGE_SIZE => Some(&mut self.write_4k),
+            NvmeBufKind::WriteData if buf.size() == NVME_IO_BOUNCE_BYTES => {
+                Some(&mut self.write_64k)
+            }
+            _ => None,
+        };
+        if let Some(slots) = tier {
+            for slot in slots.iter_mut() {
+                if slot.is_none() {
+                    *slot = Some(buf);
+                    return;
+                }
+            }
+        }
+        drop(buf);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct NvmeSlotMeta {
+    expected_cid: u16,
+    tag: u16,
+    in_use: bool,
+    completed: bool,
+    cqe: NvmeCompletionEntry,
+}
+
+struct NvmeIoQueueInner {
+    qid: u16,
+    depth: u16,
+    sq_base: *mut NvmeSubmissionEntry,
+    cq_base: *const NvmeCompletionEntry,
+    sq_db: *mut u32,
+    cq_db: *mut u32,
+    sq_dma: Option<DmaBuffer>,
+    cq_dma: Option<DmaBuffer>,
+    sq_tail: u16,
+    sq_head: u16,
+    cq_head: u16,
+    cq_phase: bool,
+    in_flight: usize,
+    fatal: bool,
+    slots: [NvmeSlotMeta; NVME_DESIRED_QUEUE_DEPTH],
+}
+
+// SAFETY: Access to raw SQ/CQ/doorbell pointers is serialized by `NvmeIoQueue::inner`.
+unsafe impl Send for NvmeIoQueueInner {}
+
+/// Multi-in-flight NVMe I/O submission/completion queue pair.
+///
+/// Holds `inner` ONLY while claiming a CID slot, writing the 64-byte SQE, and
+/// ringing the SQ doorbell (or briefly reaping a batch of ready CQEs and
+/// ringing the CQ head doorbell once). The lock is NEVER held across device
+/// waits, allowing up to `depth - 1` concurrent out-of-order commands per queue.
+struct NvmeIoQueue {
+    qid: u16,
+    depth: u16,
+    wait_channel: u64,
+    queue_epoch: AtomicU64,
+    slot_states: [AtomicU8; NVME_DESIRED_QUEUE_DEPTH],
+    inner: Mutex<NvmeIoQueueInner>,
+}
+
+// SAFETY: All interior state is guarded by `Mutex` or atomic operations.
+unsafe impl Send for NvmeIoQueue {}
+unsafe impl Sync for NvmeIoQueue {}
+
+impl NvmeIoQueue {
+    fn empty(qid: u16, depth: u16, wait_channel: u64) -> Self {
+        Self {
+            qid,
+            depth,
+            wait_channel,
+            queue_epoch: AtomicU64::new(0),
+            slot_states: [const { AtomicU8::new(NVME_SLOT_FREE) }; NVME_DESIRED_QUEUE_DEPTH],
+            inner: Mutex::new(NvmeIoQueueInner {
+                qid,
+                depth,
+                sq_base: ptr::null_mut(),
+                cq_base: ptr::null(),
+                sq_db: ptr::null_mut(),
+                cq_db: ptr::null_mut(),
+                sq_dma: None,
+                cq_dma: None,
+                sq_tail: 0,
+                sq_head: 0,
+                cq_head: 0,
+                cq_phase: true,
+                in_flight: 0,
+                fatal: false,
+                slots: [NvmeSlotMeta::default(); NVME_DESIRED_QUEUE_DEPTH],
+            }),
+        }
+    }
+
+    fn try_new(
+        qid: u16,
+        depth: u16,
+        dma_domain: DomainId,
+        bar0_virt: u64,
+        doorbell_stride: usize,
+        wait_channel: u64,
+    ) -> Result<Self, BlockError> {
+        let sq_bytes = (depth as usize)
+            .checked_mul(size_of::<NvmeSubmissionEntry>())
+            .ok_or(BlockError::Invalid)?;
+        let cq_bytes = (depth as usize)
+            .checked_mul(size_of::<NvmeCompletionEntry>())
+            .ok_or(BlockError::Invalid)?;
+        if qid == 0
+            || depth < 2
+            || (depth as usize) > NVME_DESIRED_QUEUE_DEPTH
+            || sq_bytes > NVME_PAGE_SIZE
+            || cq_bytes > NVME_PAGE_SIZE
+        {
+            return Err(BlockError::Invalid);
+        }
+        let sq_db = bar0_virt
+            .checked_add(NVME_REG_DOORBELL_BASE as u64)
+            .and_then(|base| base.checked_add(((2 * qid as usize) * doorbell_stride) as u64))
+            .ok_or(BlockError::Invalid)? as *mut u32;
+        let cq_db = bar0_virt
+            .checked_add(NVME_REG_DOORBELL_BASE as u64)
+            .and_then(|base| base.checked_add(((2 * qid as usize + 1) * doorbell_stride) as u64))
+            .ok_or(BlockError::Invalid)? as *mut u32;
+        // SQ: host writes commands, controller only reads -> ToDevice (RO in IOMMU).
+        // CQ: controller writes completion entries -> FromDevice.
+        let sq_dma =
+            alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::ToDevice)
+                .map_err(|_| BlockError::NoMem)?;
+        let cq_dma =
+            alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::FromDevice)
+                .map_err(|_| BlockError::NoMem)?;
+        let sq_base = sq_dma.virt_ptr() as *mut NvmeSubmissionEntry;
+        let cq_base = cq_dma.virt_ptr() as *const NvmeCompletionEntry;
+        Ok(Self {
+            qid,
+            depth,
+            wait_channel,
+            queue_epoch: AtomicU64::new(0),
+            slot_states: [const { AtomicU8::new(NVME_SLOT_FREE) }; NVME_DESIRED_QUEUE_DEPTH],
+            inner: Mutex::new(NvmeIoQueueInner {
+                qid,
+                depth,
+                sq_base,
+                cq_base,
+                sq_db,
+                cq_db,
+                sq_dma: Some(sq_dma),
+                cq_dma: Some(cq_dma),
+                sq_tail: 0,
+                sq_head: 0,
+                cq_head: 0,
+                cq_phase: true,
+                in_flight: 0,
+                fatal: false,
+                slots: [NvmeSlotMeta::default(); NVME_DESIRED_QUEUE_DEPTH],
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    unsafe fn new_for_test(
+        qid: u16,
+        depth: u16,
+        sq_base: *mut NvmeSubmissionEntry,
+        cq_base: *const NvmeCompletionEntry,
+        sq_db: *mut u32,
+        cq_db: *mut u32,
+        wait_channel: u64,
+    ) -> Self {
+        Self {
+            qid,
+            depth,
+            wait_channel,
+            queue_epoch: AtomicU64::new(0),
+            slot_states: [const { AtomicU8::new(NVME_SLOT_FREE) }; NVME_DESIRED_QUEUE_DEPTH],
+            inner: Mutex::new(NvmeIoQueueInner {
+                qid,
+                depth,
+                sq_base,
+                cq_base,
+                sq_db,
+                cq_db,
+                sq_dma: None,
+                cq_dma: None,
+                sq_tail: 0,
+                sq_head: 0,
+                cq_head: 0,
+                cq_phase: true,
+                in_flight: 0,
+                fatal: false,
+                slots: [NvmeSlotMeta::default(); NVME_DESIRED_QUEUE_DEPTH],
+            }),
+        }
+    }
+
+    /// Infallibly transfer owned DMA rings and doorbell pointers from a probe
+    /// guard queue into the published device queue.
+    fn take_backing_from(&self, src: &Self) {
+        let mut s = src.inner.lock();
+        let mut d = self.inner.lock();
+        d.sq_base = s.sq_base;
+        d.cq_base = s.cq_base;
+        d.sq_db = s.sq_db;
+        d.cq_db = s.cq_db;
+        d.sq_dma = s.sq_dma.take();
+        d.cq_dma = s.cq_dma.take();
+        s.sq_base = ptr::null_mut();
+        s.cq_base = ptr::null();
+    }
+
+    fn ring_iovas(&self) -> Result<(u64, u64), BlockError> {
+        let inner = self.inner.lock();
+        let sq = inner.sq_dma.as_ref().ok_or(BlockError::Offline)?.iova();
+        let cq = inner.cq_dma.as_ref().ok_or(BlockError::Offline)?.iova();
+        Ok((sq, cq))
+    }
+
+    #[inline]
+    fn bump_epoch(&self) {
+        let _ = self
+            .queue_epoch
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |e| {
+                Some(e.wrapping_add(1))
+            });
+    }
+
+    /// Reset ring memory and software slot state ONLY after `CSTS.RDY == 0`
+    /// has been proven and all concurrent submitters/reapers are fenced out.
+    fn reset_disabled(&self) {
+        let mut inner = self.inner.lock();
+        if let Some(ref sq_dma) = inner.sq_dma {
+            // SAFETY: controller disabled (`CSTS.RDY == 0`) and queue locked.
+            unsafe { ptr::write_bytes(sq_dma.virt_ptr(), 0, NVME_PAGE_SIZE) };
+        }
+        if let Some(ref cq_dma) = inner.cq_dma {
+            // SAFETY: controller disabled (`CSTS.RDY == 0`) and queue locked.
+            unsafe { ptr::write_bytes(cq_dma.virt_ptr(), 0, NVME_PAGE_SIZE) };
+        }
+        inner.sq_tail = 0;
+        inner.sq_head = 0;
+        inner.cq_head = 0;
+        inner.cq_phase = true;
+        inner.in_flight = 0;
+        inner.fatal = false;
+        for (idx, slot) in inner.slots.iter_mut().enumerate() {
+            slot.in_use = false;
+            slot.completed = false;
+            slot.expected_cid = 0;
+            self.slot_states[idx].store(NVME_SLOT_FREE, Ordering::Release);
+        }
+        self.bump_epoch();
+    }
+
+    /// Drop SQ/CQ DMA ring buffers after full hardware quiescence
+    /// (`CSTS.RDY == 0` and PCI MSE/BME disabled) is proven so the isolated
+    /// IOMMU domain reaches `mapping_count() == 0` before `detach_device`.
+    fn release_disabled(&self) {
+        let mut inner = self.inner.lock();
+        inner.sq_base = ptr::null_mut();
+        inner.cq_base = ptr::null();
+        drop(inner.sq_dma.take());
+        drop(inner.cq_dma.take());
+        inner.sq_tail = 0;
+        inner.sq_head = 0;
+        inner.cq_head = 0;
+        inner.cq_phase = true;
+        inner.in_flight = 0;
+        inner.fatal = true;
+        for (idx, slot) in inner.slots.iter_mut().enumerate() {
+            slot.in_use = false;
+            slot.completed = false;
+            slot.expected_cid = 0;
+            self.slot_states[idx].store(NVME_SLOT_FREE, Ordering::Release);
+        }
+        self.bump_epoch();
+    }
+
+    /// Mark queue dead and quarantine its SQ/CQ DMA pages permanently when
+    /// controller quiescence cannot be proven.
+    fn quarantine(&self) {
+        let mut inner = self.inner.lock();
+        inner.fatal = true;
+        if let Some(sq) = inner.sq_dma.take() {
+            core::mem::forget(sq);
+        }
+        if let Some(cq) = inner.cq_dma.take() {
+            core::mem::forget(cq);
+        }
+        inner.sq_base = ptr::null_mut();
+        inner.cq_base = ptr::null();
+        self.bump_epoch();
+    }
+
+    /// Reap all currently ready CQEs in one batch, writing the CQ head doorbell
+    /// once at the end. Supports arbitrary out-of-order completion across all
+    /// in-flight CIDs on this queue.
+    fn drain_cq_locked(&self, inner: &mut NvmeIoQueueInner) -> (usize, bool) {
+        if inner.fatal || inner.cq_base.is_null() {
+            return (0, inner.fatal);
+        }
+        let depth = inner.depth as usize;
+        let mut reaped = 0usize;
+        let mut completed_live = 0usize;
+
+        while reaped < depth {
+            let cq_idx = inner.cq_head as usize;
+            // SAFETY: `cq_idx < depth <= 64` within the mapped 4 KiB CQ page.
+            let cq_ptr = unsafe { inner.cq_base.add(cq_idx) };
+            let status_ptr = unsafe { ptr::addr_of!((*cq_ptr).status) };
+            // Strict NVMe 1.4 §4.6 phase-first volatile load before Acquire fence.
+            let observed_status = unsafe { read_volatile(status_ptr) };
+            if ((observed_status & 1) != 0) != inner.cq_phase {
+                break;
+            }
+            fence(Ordering::Acquire);
+
+            let cqe = unsafe {
+                NvmeCompletionEntry {
+                    dw0: read_volatile(ptr::addr_of!((*cq_ptr).dw0)),
+                    dw1: read_volatile(ptr::addr_of!((*cq_ptr).dw1)),
+                    sq_head: read_volatile(ptr::addr_of!((*cq_ptr).sq_head)),
+                    sq_id: read_volatile(ptr::addr_of!((*cq_ptr).sq_id)),
+                    cid: read_volatile(ptr::addr_of!((*cq_ptr).cid)),
+                    status: observed_status,
+                }
+            };
+
+            inner.cq_head += 1;
+            if inner.cq_head >= inner.depth {
+                inner.cq_head = 0;
+                inner.cq_phase = !inner.cq_phase;
+            }
+            reaped += 1;
+
+            let slot_idx = decode_cid_slot(cqe.cid);
+            if cqe.sq_head >= inner.depth
+                || cqe.sq_id != inner.qid
+                || slot_idx >= depth
+                || !inner.slots[slot_idx].in_use
+                || inner.slots[slot_idx].completed
+                || inner.slots[slot_idx].expected_cid != cqe.cid
+            {
+                inner.fatal = true;
+                break;
+            }
+            inner.sq_head = cqe.sq_head;
+
+            inner.slots[slot_idx].cqe = cqe;
+            inner.slots[slot_idx].completed = true;
+            // Command completed in hardware; decrement hardware-active count
+            // immediately so free slots are not starved behind parked sleepers.
+            inner.in_flight = inner.in_flight.saturating_sub(1);
+            self.slot_states[slot_idx].store(NVME_SLOT_COMPLETED, Ordering::Release);
+            completed_live += 1;
+        }
+
+        if reaped > 0 && !inner.cq_db.is_null() {
+            // Single CQ head doorbell write for the entire reaped batch.
+            unsafe { write_volatile(inner.cq_db, inner.cq_head as u32) };
+        }
+
+        (completed_live, inner.fatal)
+    }
+
+    /// Reap ready CQEs without holding `self.inner` across waitqueue wakeups.
+    fn drain_cq(&self, blocking: bool, resetting: &AtomicBool) -> (usize, bool) {
+        let (completed, fatal) = if blocking {
+            let mut inner = self.inner.lock();
+            if resetting.load(Ordering::Acquire) {
+                return (0, inner.fatal);
+            }
+            self.drain_cq_locked(&mut inner)
+        } else if let Some(mut inner) = self.inner.try_lock() {
+            if resetting.load(Ordering::Acquire) {
+                return (0, inner.fatal);
+            }
+            self.drain_cq_locked(&mut inner)
+        } else {
+            return (0, false);
+        };
+        if completed > 0 || fatal {
+            wake_io_waiters(self.wait_channel);
+        }
+        (completed, fatal)
+    }
+
+    fn harvest_completed_slot(
+        &self,
+        slot_idx: usize,
+        expected_cid: u16,
+        submit_epoch: u64,
+        submit_gen: u64,
+        online: &AtomicBool,
+    ) -> Option<Result<NvmeCompletionEntry, (BlockError, CommandFailure, u64)>> {
+        let mut inner = self.inner.lock();
+        if self.queue_epoch.load(Ordering::Acquire) != submit_epoch {
+            let err = if online.load(Ordering::Acquire) {
+                BlockError::Io
+            } else {
+                BlockError::Offline
+            };
+            return Some(Err((err, CommandFailure::Completed, submit_gen)));
+        }
+        let slot = &mut inner.slots[slot_idx];
+        if !slot.in_use || !slot.completed || slot.expected_cid != expected_cid {
+            return None;
+        }
+        let cqe = slot.cqe;
+        slot.in_use = false;
+        slot.completed = false;
+        slot.expected_cid = 0;
+        self.slot_states[slot_idx].store(NVME_SLOT_FREE, Ordering::Release);
+        drop(inner);
+        // Wake any submitter waiting for a queue slot to open.
+        wake_io_waiters(self.wait_channel);
+        if cqe.is_success() {
+            Some(Ok(cqe))
+        } else {
+            Some(Err((BlockError::Io, CommandFailure::Completed, submit_gen)))
+        }
+    }
+
+    /// Submit one NVMe I/O command and wait for its completion WITHOUT holding
+    /// `self.inner` across the wait so up to `depth - 1` concurrent commands
+    /// run in flight and complete out of order.
+    ///
+    /// Captures `recovery_gen` strictly inside `self.inner.lock()` after
+    /// verifying `!resetting` so any ambiguous failure reports the exact
+    /// controller generation in which the command was submitted (never a stale
+    /// pre-recovery generation that could skip quiescence and UAF live DMA).
+    fn submit_and_wait(
+        &self,
+        online: &AtomicBool,
+        resetting: &AtomicBool,
+        recovery_gen: &AtomicU64,
+        wait_mode: IoWaitMode,
+        make_cmd: impl FnOnce(u16) -> NvmeSubmissionEntry,
+    ) -> Result<NvmeCompletionEntry, (BlockError, CommandFailure, u64)> {
+        let mut submit_wait =
+            RequestWait::with_deadline(REQUEST_WAIT_TIMEOUT_NS, NVME_CMD_POLL_LIMIT);
+        let mut make_cmd = Some(make_cmd);
+
+        // Phase 1: Claim a free CID slot, write SQE, ring SQ doorbell, then RELEASE `inner`.
+        let (slot_idx, cid, submit_epoch, submit_gen) = loop {
+            if !online.load(Ordering::Acquire) {
+                return Err((
+                    BlockError::Offline,
+                    CommandFailure::Completed,
+                    recovery_gen.load(Ordering::Acquire),
+                ));
+            }
+            if resetting.load(Ordering::Acquire) {
+                if !submit_wait.spend() {
+                    return Err((
+                        BlockError::Io,
+                        CommandFailure::Completed,
+                        recovery_gen.load(Ordering::Acquire),
+                    ));
+                }
+                if wait_mode == IoWaitMode::SleepIfPreemptible && can_sleep_for_io() {
+                    let epoch = io_wake_epoch(self.wait_channel);
+                    if resetting.load(Ordering::Acquire) && online.load(Ordering::Acquire) {
+                        let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                        if !submit_wait.check_clock_now() {
+                            return Err((
+                                BlockError::Io,
+                                CommandFailure::Completed,
+                                recovery_gen.load(Ordering::Acquire),
+                            ));
+                        }
+                    }
+                } else {
+                    core::hint::spin_loop();
+                }
+                continue;
+            }
+
+            let wake_after = {
+                let mut inner = self.inner.lock();
+                if !online.load(Ordering::Acquire) || inner.sq_base.is_null() {
+                    return Err((
+                        BlockError::Offline,
+                        CommandFailure::Completed,
+                        recovery_gen.load(Ordering::Acquire),
+                    ));
+                }
+                if resetting.load(Ordering::Acquire) {
+                    false
+                } else if inner.fatal {
+                    let gen = recovery_gen.load(Ordering::Acquire);
+                    return Err((BlockError::Io, CommandFailure::UnexpectedCompletion, gen));
+                } else {
+                    let submit_gen = recovery_gen.load(Ordering::Acquire);
+                    let depth = inner.depth as usize;
+                    let max_inflight = depth.saturating_sub(1);
+                    let mut reaped_any = false;
+                    let sq_next = (inner.sq_tail + 1) % inner.depth;
+                    if inner.in_flight >= max_inflight || sq_next == inner.sq_head {
+                        let (c, fatal) = self.drain_cq_locked(&mut inner);
+                        reaped_any = c > 0;
+                        if fatal {
+                            drop(inner);
+                            wake_io_waiters(self.wait_channel);
+                            return Err((
+                                BlockError::Io,
+                                CommandFailure::UnexpectedCompletion,
+                                submit_gen,
+                            ));
+                        }
+                    }
+
+                    let sq_next = (inner.sq_tail + 1) % inner.depth;
+                    if inner.in_flight < max_inflight && sq_next != inner.sq_head {
+                        if let Some(idx) = inner.slots[..depth].iter().position(|s| !s.in_use) {
+                            let next_tag = {
+                                let t = inner.slots[idx].tag.wrapping_add(1) & 0x03FF;
+                                if t == 0 {
+                                    1
+                                } else {
+                                    t
+                                }
+                            };
+                            let cid = encode_cid(idx, next_tag);
+                            let cmd = (make_cmd.take().unwrap())(cid);
+                            inner.slots[idx].tag = next_tag;
+                            inner.slots[idx].expected_cid = cid;
+                            inner.slots[idx].in_use = true;
+                            inner.slots[idx].completed = false;
+                            inner.in_flight += 1;
+                            self.slot_states[idx].store(NVME_SLOT_IN_FLIGHT, Ordering::Release);
+
+                            let sq_idx = inner.sq_tail as usize;
+                            // SAFETY: `sq_idx < depth` within mapped SQ ring.
+                            unsafe {
+                                write_volatile(inner.sq_base.add(sq_idx), cmd);
+                            }
+                            fence(Ordering::SeqCst);
+                            inner.sq_tail = sq_next;
+                            unsafe {
+                                write_volatile(inner.sq_db, inner.sq_tail as u32);
+                            }
+                            let epoch = self.queue_epoch.load(Ordering::Acquire);
+                            drop(inner);
+                            if reaped_any {
+                                wake_io_waiters(self.wait_channel);
+                            }
+                            break (idx, cid, epoch, submit_gen);
+                        }
+                    }
+                    reaped_any
+                }
+            };
+            if wake_after {
+                wake_io_waiters(self.wait_channel);
+            }
+            if !submit_wait.spend() {
+                return Err((
+                    BlockError::Busy,
+                    CommandFailure::Completed,
+                    recovery_gen.load(Ordering::Acquire),
+                ));
+            }
+            if wait_mode == IoWaitMode::SleepIfPreemptible && can_sleep_for_io() {
+                let epoch = io_wake_epoch(self.wait_channel);
+                let (drained, fatal) = self.drain_cq(true, resetting);
+                let ready_or_stopping = drained > 0
+                    || fatal
+                    || !online.load(Ordering::Acquire)
+                    || resetting.load(Ordering::Acquire)
+                    || {
+                        let inner = self.inner.lock();
+                        inner.sq_base.is_null() || inner.depth == 0 || inner.fatal || {
+                            let depth = (inner.depth as usize).min(inner.slots.len());
+                            let max_inflight = depth.saturating_sub(1);
+                            let sq_next = (inner.sq_tail + 1) % inner.depth;
+                            inner.in_flight < max_inflight
+                                && sq_next != inner.sq_head
+                                && inner.slots[..depth].iter().any(|s| !s.in_use)
+                        }
+                    };
+                if !ready_or_stopping {
+                    let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                }
+                if !submit_wait.check_clock_now() {
+                    return Err((
+                        BlockError::Busy,
+                        CommandFailure::Completed,
+                        recovery_gen.load(Ordering::Acquire),
+                    ));
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        };
+        // `self.inner` is RELEASED here! Wait concurrently for our CID slot with a fresh budget.
+        let mut wait = RequestWait::with_deadline(REQUEST_WAIT_TIMEOUT_NS, NVME_CMD_POLL_LIMIT);
+
+        let mut observed_fatal = false;
+        loop {
+            if self.queue_epoch.load(Ordering::Acquire) != submit_epoch {
+                let err = if online.load(Ordering::Acquire) {
+                    BlockError::Io
+                } else {
+                    BlockError::Offline
+                };
+                return Err((err, CommandFailure::Completed, submit_gen));
+            }
+            if self.slot_states[slot_idx].load(Ordering::Acquire) == NVME_SLOT_COMPLETED {
+                if let Some(res) =
+                    self.harvest_completed_slot(slot_idx, cid, submit_epoch, submit_gen, online)
+                {
+                    return res;
+                }
+            }
+
+            let (_, fatal) = self.drain_cq(false, resetting);
+            if fatal {
+                observed_fatal = true;
+            }
+
+            if self.queue_epoch.load(Ordering::Acquire) != submit_epoch {
+                let err = if online.load(Ordering::Acquire) {
+                    BlockError::Io
+                } else {
+                    BlockError::Offline
+                };
+                return Err((err, CommandFailure::Completed, submit_gen));
+            }
+            if self.slot_states[slot_idx].load(Ordering::Acquire) == NVME_SLOT_COMPLETED {
+                if let Some(res) =
+                    self.harvest_completed_slot(slot_idx, cid, submit_epoch, submit_gen, online)
+                {
+                    return res;
+                }
+            }
+            if observed_fatal {
+                break;
+            }
+            if !wait.spend() {
+                break;
+            }
+
+            if wait_mode == IoWaitMode::SleepIfPreemptible && can_sleep_for_io() {
+                let epoch = io_wake_epoch(self.wait_channel);
+                let (_, fatal_blk) = self.drain_cq(true, resetting);
+                if fatal_blk {
+                    observed_fatal = true;
+                }
+                if self.queue_epoch.load(Ordering::Acquire) != submit_epoch {
+                    let err = if online.load(Ordering::Acquire) {
+                        BlockError::Io
+                    } else {
+                        BlockError::Offline
+                    };
+                    return Err((err, CommandFailure::Completed, submit_gen));
+                }
+                if self.slot_states[slot_idx].load(Ordering::Acquire) == NVME_SLOT_COMPLETED {
+                    if let Some(res) =
+                        self.harvest_completed_slot(slot_idx, cid, submit_epoch, submit_gen, online)
+                    {
+                        return res;
+                    }
+                }
+                if observed_fatal {
+                    break;
+                }
+                let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                let _ = wait.check_clock_now();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+
+        // One final blocking drain before declaring timeout/fatal so a CQE that
+        // raced with timeout expiry does not trigger an unnecessary reset.
+        let (_, fatal_final) = self.drain_cq(true, resetting);
+        if fatal_final {
+            observed_fatal = true;
+        }
+        if self.queue_epoch.load(Ordering::Acquire) != submit_epoch {
+            let err = if online.load(Ordering::Acquire) {
+                BlockError::Io
+            } else {
+                BlockError::Offline
+            };
+            return Err((err, CommandFailure::Completed, submit_gen));
+        }
+        if self.slot_states[slot_idx].load(Ordering::Acquire) == NVME_SLOT_COMPLETED {
+            if let Some(res) =
+                self.harvest_completed_slot(slot_idx, cid, submit_epoch, submit_gen, online)
+            {
+                return res;
+            }
+        }
+
+        let failure = if observed_fatal {
+            CommandFailure::UnexpectedCompletion
+        } else {
+            CommandFailure::Timeout
+        };
+        Err((BlockError::Io, failure, submit_gen))
+    }
+}
+
+/// Owned controller-level resources serialized ONLY during probe, recovery,
+/// publication commit/rollback, and shutdown. NEVER touched by normal I/O.
 /// `msi` is declared FIRST so if `Drop` ever runs in normal order, MSI is
 /// disabled before DMA queue buffers are released.
-struct NvmeIoState {
+struct NvmeControllerState {
     msi: Option<MsiAllocation>,
     admin_q: Option<NvmeQueuePair>,
-    io_q: Option<NvmeQueuePair>,
-    prp_list_dma: Option<DmaBuffer>,
-    io_bounce_dma: Option<DmaBuffer>,
+    admin_scratch_dma: Option<DmaBuffer>,
     iommu_attached: bool,
 }
 
-impl NvmeIoState {
+impl NvmeControllerState {
     fn quarantine_all(&mut self) {
         if let Some(msi) = self.msi.take() {
             msi.quarantine();
@@ -654,14 +1734,31 @@ impl NvmeIoState {
         if let Some(q) = self.admin_q.take() {
             core::mem::forget(q);
         }
-        if let Some(q) = self.io_q.take() {
-            core::mem::forget(q);
-        }
-        if let Some(buf) = self.prp_list_dma.take() {
+        if let Some(buf) = self.admin_scratch_dma.take() {
             core::mem::forget(buf);
         }
-        if let Some(buf) = self.io_bounce_dma.take() {
-            core::mem::forget(buf);
+    }
+}
+
+/// Quarantine (leak) DMA buffers when hardware quiescence could not be proven
+/// (`dma_quarantined == true`), or scrub and drop them once DMA is proven
+/// stopped.
+fn dispose_dma_buf_with_quarantine<B: NvmePoolDmaBuf>(
+    dma_quarantined: &AtomicBool,
+    bounce: B,
+    prp_buf: Option<B>,
+) {
+    if dma_quarantined.load(Ordering::Acquire) {
+        core::mem::forget(bounce);
+        if let Some(p) = prp_buf {
+            core::mem::forget(p);
+        }
+    } else {
+        bounce.scrub_all();
+        drop(bounce);
+        if let Some(p) = prp_buf {
+            p.scrub_all();
+            drop(p);
         }
     }
 }
@@ -670,6 +1767,8 @@ impl NvmeIoState {
 pub struct NvmeNamespaceDevice {
     name: &'static str,
     bdf: PciBdf,
+    /// Per-device isolated IOMMU DMA domain ID (`0` in Legacy mode).
+    dma_domain: DomainId,
     bar0_virt: u64,
     doorbell_stride: usize,
     max_chunk_bytes: usize,
@@ -678,13 +1777,26 @@ pub struct NvmeNamespaceDevice {
     nsid: u32,
     geometry: BlockGeometry,
     online: AtomicBool,
-    io_state: Mutex<NvmeIoState>,
+    /// Set during controller reset/quiesce to fence out new SQ/CQ touches.
+    resetting: AtomicBool,
+    /// Set permanently when hardware quiescence fails so no DMA page from this
+    /// controller can ever be freed back to the page allocator.
+    dma_quarantined: AtomicBool,
+    /// Monotonic controller recovery generation preventing duplicate resets.
+    recovery_gen: AtomicU64,
+    /// Controller-level lock (Level 1: admin queue, MSI, reset/quiesce).
+    controller_lock: Mutex<NvmeControllerState>,
+    /// Per-CPU I/O queue pairs (Level 2: independent lock per queue, unlocked across waits).
+    io_queues: Vec<NvmeIoQueue>,
+    /// Persistent DMA bounce/PRP buffer pool (Level 3: active in Legacy & IOMMU modes).
+    dma_pool: Mutex<NvmeDmaPool<DmaBuffer>>,
     /// Kept last so controller state drops before heap admission uncharges.
     _heap_charge: HeapCharge,
 }
 
-// SAFETY: All hardware registers and DMA buffers are exclusively owned by this
-// controller and serialized through `self.io_state: Mutex<NvmeIoState>`.
+// SAFETY: Hardware registers and DMA buffers are exclusively owned by this
+// controller and synchronized via acyclic locking (`controller_lock` ->
+// `io_queues[0..N]` -> `dma_pool`).
 unsafe impl Send for NvmeNamespaceDevice {}
 unsafe impl Sync for NvmeNamespaceDevice {}
 
@@ -756,11 +1868,88 @@ impl NvmeNamespaceDevice {
         Self::wait_csts_rdy(bar0_virt, false)
     }
 
+    /// Wake all NVMe I/O queue wait channels (caller must hold zero queue locks).
+    fn wake_all_io_queues(&self) {
+        for q in &self.io_queues {
+            wake_io_waiters(q.wait_channel);
+        }
+    }
+
+    /// Acquire a zeroed DMA staging or PRP-list buffer from the persistent pool
+    /// (both Legacy and IOMMU-active modes), allocating on miss in this
+    /// controller's isolated IOMMU domain with least-privilege direction.
+    fn acquire_dma_buffer(&self, size: usize, kind: NvmeBufKind) -> Result<DmaBuffer, BlockError> {
+        let mode = current_nvme_dma_pool_mode();
+        if let Some(buf) = self.dma_pool.lock().try_pop(mode, size, kind) {
+            return Ok(buf);
+        }
+        let alloc_size = match kind {
+            NvmeBufKind::PrpList => NVME_PAGE_SIZE,
+            NvmeBufKind::ReadData | NvmeBufKind::WriteData
+                if mode != NvmeDmaPoolMode::Bypass && size <= NVME_PAGE_SIZE =>
+            {
+                NVME_PAGE_SIZE
+            }
+            NvmeBufKind::ReadData | NvmeBufKind::WriteData
+                if mode != NvmeDmaPoolMode::Bypass && size <= NVME_IO_BOUNCE_BYTES =>
+            {
+                NVME_IO_BOUNCE_BYTES
+            }
+            NvmeBufKind::ReadData | NvmeBufKind::WriteData => size,
+        };
+        alloc_dma_buffer_for_domain(self.dma_domain, alloc_size, kind.dma_direction())
+            .map_err(|_| BlockError::NoMem)
+    }
+
+    /// Scrub outside locks and return a cleanly retired DMA buffer to the pool,
+    /// or quarantine/drop it if unsafe.
+    fn recycle_dma_buffer(&self, buf: DmaBuffer, kind: NvmeBufKind) {
+        if self.dma_quarantined.load(Ordering::Acquire) {
+            core::mem::forget(buf);
+            return;
+        }
+        let mode = current_nvme_dma_pool_mode();
+        if !self.online.load(Ordering::Acquire) || mode == NvmeDmaPoolMode::Bypass {
+            drop(buf);
+            return;
+        }
+        let can_pool = self.dma_pool.lock().can_accept(
+            mode,
+            buf.size(),
+            buf.is_iommu_mapped(),
+            buf.domain_id(),
+            kind,
+        );
+        if can_pool {
+            buf.scrub_all();
+            if self.dma_quarantined.load(Ordering::Acquire) {
+                core::mem::forget(buf);
+                return;
+            }
+            self.dma_pool.lock().push_scrubbed(mode, buf, kind);
+        } else {
+            drop(buf);
+        }
+    }
+
+    /// Dispose of DMA buffers held across an error/timeout AFTER controller
+    /// recovery or quiesce has either proven `CSTS.RDY == 0` or raised
+    /// `self.dma_quarantined`.
+    fn dispose_dma_after_error(&self, bounce: DmaBuffer, prp_buf: Option<DmaBuffer>) {
+        dispose_dma_buf_with_quarantine(&self.dma_quarantined, bounce, prp_buf);
+    }
+
     /// Attempt to prove DMA quiescence: disable controller (`CSTS.RDY == 0`),
     /// clear & verify PCI MSE/BME, fence, disable MSI, and detach IOMMU.
-    /// Quarantines DMA buffers if hardware quiescence cannot be proven.
-    fn quiesce_locked(&self, state: &mut NvmeIoState) -> Result<(), BlockError> {
+    /// Quarantines all DMA buffers (controller, I/O queues, and pool) if
+    /// hardware quiescence cannot be proven.
+    fn quiesce_locked(&self, state: &mut NvmeControllerState) -> Result<(), BlockError> {
         self.online.store(false, Ordering::Release);
+        self.resetting.store(true, Ordering::SeqCst);
+        // Fence out any in-progress submit/reap critical sections across all queues.
+        for q in &self.io_queues {
+            let _g = q.inner.lock();
+        }
         let reset_ok = Self::disable_controller(self.bar0_virt).is_ok();
         let pci_off = pcie::disable_memory_and_bus_master(self.bdf);
         fence(Ordering::SeqCst);
@@ -772,16 +1961,28 @@ impl NvmeNamespaceDevice {
             // isolated IOMMU domain reaches `mapping_count() == 0` and can be
             // reclaimed immediately on detach.
             drop(state.admin_q.take());
-            drop(state.io_q.take());
-            drop(state.prp_list_dma.take());
-            drop(state.io_bounce_dma.take());
+            drop(state.admin_scratch_dma.take());
+            self.dma_pool.lock().clear();
+            for q in &self.io_queues {
+                q.release_disabled();
+            }
             if state.iommu_attached {
                 state.iommu_attached = false;
                 let _ = iommu::detach_device(self.bdf.to_iommu_id());
             }
+            self.resetting.store(false, Ordering::Release);
             Ok(())
         } else {
+            // Raise `dma_quarantined` BEFORE bumping queue epochs so every
+            // concurrently waking waiter observes quarantine and forgets its DMA.
+            self.dma_quarantined.store(true, Ordering::Release);
+            fence(Ordering::SeqCst);
             state.quarantine_all();
+            self.dma_pool.lock().quarantine();
+            for q in &self.io_queues {
+                q.quarantine();
+            }
+            self.resetting.store(false, Ordering::Release);
             Err(BlockError::Io)
         }
     }
@@ -807,30 +2008,61 @@ impl NvmeNamespaceDevice {
         Ok(())
     }
 
-    /// One outstanding command per controller, serialized by io_state.
-    /// Never resubmit it. A failed write or flush has an unknown outcome.
-    fn handle_failure_locked(&self, state: &mut NvmeIoState, failure: CommandFailure) {
-        match failure {
-            CommandFailure::Completed => return,
-            CommandFailure::Timeout if self.recover_locked(state).is_ok() => return,
-            _ => {}
+    /// Coordinate controller recovery or fail-closed quiescence across concurrent
+    /// waiters. Never resubmit a failed command; deduplicate concurrent failures
+    /// via `recovery_gen`.
+    fn handle_io_failure(&self, failure: CommandFailure, observed_gen: u64) {
+        if failure == CommandFailure::Completed {
+            return;
         }
-        // Ambiguous completions and failed resets keep the original
-        // offline and quarantine path. No other submitter can enter yet.
-        let _ = self.quiesce_locked(state);
+        {
+            let mut state = self.controller_lock.lock();
+            if !self.online.load(Ordering::Acquire)
+                || self.recovery_gen.load(Ordering::Acquire) != observed_gen
+            {
+                return;
+            }
+            self.resetting.store(true, Ordering::SeqCst);
+            // Synchronize with every queue so no SQ/CQ/doorbell access runs during reset.
+            for q in &self.io_queues {
+                let _g = q.inner.lock();
+            }
+            let recovered = match failure {
+                CommandFailure::Timeout => self.recover_locked(&mut state).is_ok(),
+                CommandFailure::UnexpectedCompletion | CommandFailure::Completed => false,
+            };
+            if recovered {
+                let _ = self
+                    .recovery_gen
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| {
+                        Some(g.wrapping_add(1))
+                    });
+                self.resetting.store(false, Ordering::Release);
+            } else {
+                let _ = self.quiesce_locked(&mut state);
+                let _ = self
+                    .recovery_gen
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| {
+                        Some(g.wrapping_add(1))
+                    });
+            }
+        }
+        self.wake_all_io_queues();
     }
 
-    fn recover_locked(&self, state: &mut NvmeIoState) -> Result<(), BlockError> {
+    fn recover_locked(&self, state: &mut NvmeControllerState) -> Result<(), BlockError> {
         if !self.identity.supports_live_recovery() {
             return Err(BlockError::Io);
         }
         let bar = self.bar0_virt;
         let mode = state.msi.as_ref().map(MsiAllocation::mode);
         let admin = state.admin_q.as_mut().ok_or(BlockError::Offline)?;
-        let io = state.io_q.as_mut().ok_or(BlockError::Offline)?;
-        // Use the Bidirectional `io_bounce_dma` (not the ToDevice `prp_list_dma`)
-        // so the controller can DMA-write Identify data under directional VT-d SLPT.
-        let scratch = state.io_bounce_dma.as_mut().ok_or(BlockError::Offline)?;
+        // `admin_scratch_dma` is mapped `FromDevice` in this controller's
+        // isolated IOMMU domain so Identify DMA writes succeed under VT-d.
+        let scratch = state
+            .admin_scratch_dma
+            .as_mut()
+            .ok_or(BlockError::Offline)?;
         if Self::reg_read32(bar, NVME_REG_CC) & NVME_CC_ENABLE == 0 {
             return Err(BlockError::Io);
         }
@@ -840,18 +2072,21 @@ impl NvmeNamespaceDevice {
         {
             return Err(BlockError::Io);
         }
-        // The old commands can no longer DMA. Reuse only the original
-        // pinned mappings and keep PCI bus mastering and the domain intact.
+        // The old commands can no longer DMA (`CSTS.RDY == 0` proven above).
+        // Reuse only the original pinned mappings and keep PCI bus mastering
+        // and the IOMMU domain intact.
         fence(Ordering::SeqCst);
+        self.dma_pool.lock().clear();
         admin.reset_disabled();
-        io.reset_disabled();
+        for q in &self.io_queues {
+            q.reset_disabled();
+        }
         fence(Ordering::SeqCst);
         admin.program_admin(bar);
         Self::enable_controller(bar, mode)?;
 
-        // No user I/O can reference `io_bounce_dma` under `&mut NvmeIoState`.
-        // Scrub the first page strictly after confirmed completion so we never
-        // overlap outstanding DMA on timeout (failed recovery quiesces/scrubs).
+        // Scrub `admin_scratch_dma` strictly after confirmed completion so we
+        // never overlap outstanding DMA on timeout (failed recovery quiesces/quarantines).
         let (identity, geometry, max_bytes) =
             admin.identify_device(bar, self.doorbell_stride, scratch)?;
         unsafe {
@@ -863,16 +2098,35 @@ impl NvmeNamespaceDevice {
         {
             return Err(BlockError::Io);
         }
-        admin.create_io_pair(bar, self.doorbell_stride, io, mode.is_some())
+        if self.io_queues.len() > 1 {
+            let granted =
+                admin.set_features_num_queues(bar, self.doorbell_stride, self.io_queues.len())?;
+            if granted < self.io_queues.len() {
+                return Err(BlockError::Io);
+            }
+        }
+        for q in &self.io_queues {
+            admin.create_io_pair(bar, self.doorbell_stride, q, mode.is_some())?;
+        }
+        Ok(())
     }
 
-    fn execute_rw_locked(
+    #[inline]
+    fn select_io_queue(&self) -> Option<&NvmeIoQueue> {
+        let len = self.io_queues.len();
+        if len == 0 {
+            return None;
+        }
+        Some(&self.io_queues[current_cpu_id() % len])
+    }
+
+    fn execute_rw(
         &self,
-        state: &mut NvmeIoState,
         is_write: bool,
         start_sector: u64,
         mut buf_ptr: *mut u8,
         total_bytes: usize,
+        wait_mode: IoWaitMode,
     ) -> Result<usize, BlockError> {
         if !self.online.load(Ordering::Acquire) {
             return Err(BlockError::Offline);
@@ -892,6 +2146,26 @@ impl NvmeNamespaceDevice {
             return Err(BlockError::Invalid);
         }
 
+        let io_q = self.select_io_queue().ok_or(BlockError::Offline)?;
+        let alloc_chunk = total_bytes.min(self.max_chunk_bytes);
+        let data_kind = if is_write {
+            NvmeBufKind::WriteData
+        } else {
+            NvmeBufKind::ReadData
+        };
+        let bounce = self.acquire_dma_buffer(alloc_chunk, data_kind)?;
+        let prp_buf = if alloc_chunk > 2 * NVME_PAGE_SIZE {
+            match self.acquire_dma_buffer(NVME_PAGE_SIZE, NvmeBufKind::PrpList) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    self.recycle_dma_buffer(bounce, data_kind);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
         let mut remaining = total_bytes;
         let mut cur_lba = start_sector;
         let opcode = if is_write {
@@ -904,48 +2178,44 @@ impl NvmeNamespaceDevice {
             let chunk_bytes = remaining.min(self.max_chunk_bytes);
             let chunk_blocks = (chunk_bytes / sector_size) as u16;
 
-            let bounce_iova = {
-                let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
-                if is_write {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            buf_ptr as *const u8,
-                            bounce.virt_ptr(),
-                            chunk_bytes,
-                        );
-                    }
+            if is_write {
+                unsafe {
+                    ptr::copy_nonoverlapping(buf_ptr as *const u8, bounce.virt_ptr(), chunk_bytes);
                 }
-                bounce.iova()
+            }
+
+            let (prp1, prp2) = if chunk_bytes <= NVME_PAGE_SIZE {
+                (bounce.iova(), 0u64)
+            } else if chunk_bytes <= 2 * NVME_PAGE_SIZE {
+                let second = bounce
+                    .iova()
+                    .checked_add(NVME_PAGE_SIZE as u64)
+                    .ok_or(BlockError::Invalid)?;
+                (bounce.iova(), second)
+            } else {
+                let p = prp_buf.as_ref().ok_or(BlockError::Invalid)?;
+                let prp_entries = unsafe { &mut *(p.virt_ptr() as *mut [u64; 512]) };
+                build_prp_plan(bounce.iova(), chunk_bytes, prp_entries, p.iova())?
             };
 
-            let (prp1, prp2) = {
-                let prp_buf = state.prp_list_dma.as_ref().ok_or(BlockError::Offline)?;
-                let prp_entries = unsafe { &mut *(prp_buf.virt_ptr() as *mut [u64; 512]) };
-                build_prp_plan(bounce_iova, chunk_bytes, prp_entries, prp_buf.iova())?
-            };
+            let nsid = self.nsid;
+            let io_res = io_q.submit_and_wait(
+                &self.online,
+                &self.resetting,
+                &self.recovery_gen,
+                wait_mode,
+                |cid| NvmeSubmissionEntry::rw(opcode, cid, nsid, cur_lba, chunk_blocks, prp1, prp2),
+            );
 
-            let io_res = {
-                let io_q = state.io_q.as_mut().ok_or(BlockError::Offline)?;
-                let cid = io_q.alloc_cid();
-                let cmd = NvmeSubmissionEntry::rw(
-                    opcode,
-                    cid,
-                    self.nsid,
-                    cur_lba,
-                    chunk_blocks,
-                    prp1,
-                    prp2,
-                );
-                io_q.submit_and_wait(self.bar0_virt, self.doorbell_stride, cmd)
-            };
-
-            if let Err((err, failure)) = io_res {
-                self.handle_failure_locked(state, failure);
+            if let Err((err, failure, submit_gen)) = io_res {
+                // Keep `bounce` and `prp_buf` alive across `handle_io_failure`
+                // so hardware DMA is either proven stopped or quarantined first.
+                self.handle_io_failure(failure, submit_gen);
+                self.dispose_dma_after_error(bounce, prp_buf);
                 return Err(err);
             }
 
             if !is_write {
-                let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
                 unsafe {
                     ptr::copy_nonoverlapping(bounce.virt_ptr() as *const u8, buf_ptr, chunk_bytes);
                 }
@@ -958,14 +2228,38 @@ impl NvmeNamespaceDevice {
             remaining -= chunk_bytes;
         }
 
+        self.recycle_dma_buffer(bounce, data_kind);
+        if let Some(p) = prp_buf {
+            self.recycle_dma_buffer(p, NvmeBufKind::PrpList);
+        }
         Ok(total_bytes)
+    }
+
+    fn execute_flush(&self, wait_mode: IoWaitMode) -> Result<(), BlockError> {
+        if !self.online.load(Ordering::Acquire) {
+            return Err(BlockError::Offline);
+        }
+        let io_q = self.select_io_queue().ok_or(BlockError::Offline)?;
+        let nsid = self.nsid;
+        let io_res = io_q.submit_and_wait(
+            &self.online,
+            &self.resetting,
+            &self.recovery_gen,
+            wait_mode,
+            |cid| NvmeSubmissionEntry::flush(cid, nsid),
+        );
+        if let Err((err, failure, submit_gen)) = io_res {
+            self.handle_io_failure(failure, submit_gen);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
 impl Drop for NvmeNamespaceDevice {
     fn drop(&mut self) {
         if self.online.load(Ordering::Acquire) {
-            let mut state = self.io_state.lock();
+            let mut state = self.controller_lock.lock();
             let _ = self.quiesce_locked(&mut state);
         }
     }
@@ -1099,31 +2393,51 @@ impl BlockDevice for NvmeNamespaceDevice {
     }
 
     fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
-        let mut state = self.io_state.lock();
-        self.execute_rw_locked(&mut state, false, sector, buf.as_mut_ptr(), buf.len())
+        self.execute_rw(
+            false,
+            sector,
+            buf.as_mut_ptr(),
+            buf.len(),
+            IoWaitMode::PollOnly,
+        )
+    }
+
+    fn read_sync_sleepable(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        self.execute_rw(
+            false,
+            sector,
+            buf.as_mut_ptr(),
+            buf.len(),
+            IoWaitMode::SleepIfPreemptible,
+        )
     }
 
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
-        let mut state = self.io_state.lock();
-        self.execute_rw_locked(&mut state, true, sector, buf.as_ptr() as *mut u8, buf.len())
+        self.execute_rw(
+            true,
+            sector,
+            buf.as_ptr() as *mut u8,
+            buf.len(),
+            IoWaitMode::PollOnly,
+        )
+    }
+
+    fn write_sync_sleepable(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        self.execute_rw(
+            true,
+            sector,
+            buf.as_ptr() as *mut u8,
+            buf.len(),
+            IoWaitMode::SleepIfPreemptible,
+        )
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        let mut state = self.io_state.lock();
-        if !self.online.load(Ordering::Acquire) {
-            return Err(BlockError::Offline);
-        }
-        let io_res = {
-            let io_q = state.io_q.as_mut().ok_or(BlockError::Offline)?;
-            let cid = io_q.alloc_cid();
-            let cmd = NvmeSubmissionEntry::flush(cid, self.nsid);
-            io_q.submit_and_wait(self.bar0_virt, self.doorbell_stride, cmd)
-        };
-        if let Err((err, failure)) = io_res {
-            self.handle_failure_locked(&mut state, failure);
-            return Err(err);
-        }
-        Ok(())
+        self.execute_flush(IoWaitMode::PollOnly)
+    }
+
+    fn flush_sleepable(&self) -> Result<(), BlockError> {
+        self.execute_flush(IoWaitMode::SleepIfPreemptible)
     }
 
     fn durability(&self) -> DurabilityGuarantee {
@@ -1131,12 +2445,12 @@ impl BlockDevice for NvmeNamespaceDevice {
     }
 
     fn rollback_unpublished(&self) -> Result<(), BlockError> {
-        let mut state = self.io_state.lock();
+        let mut state = self.controller_lock.lock();
         self.quiesce_locked(&mut state)
     }
 
     fn commit_published(&self) {
-        let mut state = self.io_state.lock();
+        let mut state = self.controller_lock.lock();
         if let Some(ref mut msi) = state.msi {
             msi.commit_mmio();
         }
@@ -1285,10 +2599,8 @@ struct NvmeInitGuard {
     pci_enabled: bool,
     msi: Option<MsiAllocation>,
     admin_q: Option<NvmeQueuePair>,
-    io_q: Option<NvmeQueuePair>,
-    prp_list_dma: Option<DmaBuffer>,
-    io_bounce_dma: Option<DmaBuffer>,
-    identify_dma: Option<DmaBuffer>,
+    io_queues: Vec<NvmeIoQueue>,
+    admin_scratch_dma: Option<DmaBuffer>,
     disarmed: bool,
 }
 
@@ -1316,13 +2628,12 @@ impl Drop for NvmeInitGuard {
             if let Some(msi) = self.msi.take() {
                 msi.disable();
             }
-            // Drop DMA buffers before detaching so `detach_device` sees
-            // `mapping_count() == 0` and reclaims the isolated domain & SLPT.
+            // Drop all domain-scoped DMA buffers before detaching so
+            // `detach_device` sees `mapping_count() == 0` and reclaims the
+            // isolated domain & SLPT.
             drop(self.admin_q.take());
-            drop(self.io_q.take());
-            drop(self.prp_list_dma.take());
-            drop(self.io_bounce_dma.take());
-            drop(self.identify_dma.take());
+            self.io_queues.clear();
+            drop(self.admin_scratch_dma.take());
             if self.iommu_attached {
                 self.iommu_attached = false;
                 let _ = iommu::detach_device(self.bdf.to_iommu_id());
@@ -1336,16 +2647,10 @@ impl Drop for NvmeInitGuard {
             if let Some(q) = self.admin_q.take() {
                 core::mem::forget(q);
             }
-            if let Some(q) = self.io_q.take() {
-                core::mem::forget(q);
+            for q in &self.io_queues {
+                q.quarantine();
             }
-            if let Some(b) = self.prp_list_dma.take() {
-                core::mem::forget(b);
-            }
-            if let Some(b) = self.io_bounce_dma.take() {
-                core::mem::forget(b);
-            }
-            if let Some(b) = self.identify_dma.take() {
+            if let Some(b) = self.admin_scratch_dma.take() {
                 core::mem::forget(b);
             }
             if let Some(ref mut bar0) = self.bar0_mapping {
@@ -1394,10 +2699,8 @@ fn init_nvme_controller(
         pci_enabled: false,
         msi: None,
         admin_q: None,
-        io_q: None,
-        prp_list_dma: None,
-        io_bounce_dma: None,
-        identify_dma: None,
+        io_queues: Vec::new(),
+        admin_scratch_dma: None,
         disarmed: false,
     };
 
@@ -1452,22 +2755,10 @@ fn init_nvme_controller(
     // 5. Reset controller (`CC.EN = 0`, wait `CSTS.RDY == 0`).
     NvmeNamespaceDevice::disable_controller(bar0_virt)?;
 
-    // 6. Allocate Admin + I/O queue pairs and DMA staging buffers in this device's domain.
+    // 6. Allocate Admin queue pair and persistent 4 KiB Admin Identify scratch
+    //    page in this controller's isolated IOMMU domain.
     guard.admin_q = Some(NvmeQueuePair::try_new(0, qdepth as u16, dma_domain)?);
-    guard.io_q = Some(NvmeQueuePair::try_new(1, qdepth as u16, dma_domain)?);
-    guard.prp_list_dma = Some(
-        alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::ToDevice)
-            .map_err(|_| BlockError::NoMem)?,
-    );
-    guard.io_bounce_dma = Some(
-        alloc_dma_buffer_for_domain(
-            dma_domain,
-            NVME_IO_BOUNCE_BYTES,
-            DmaDirection::Bidirectional,
-        )
-        .map_err(|_| BlockError::NoMem)?,
-    );
-    guard.identify_dma = Some(
+    guard.admin_scratch_dma = Some(
         alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::FromDevice)
             .map_err(|_| BlockError::NoMem)?,
     );
@@ -1496,26 +2787,86 @@ fn init_nvme_controller(
         guard.msi = Some(alloc);
     }
 
-    // 9-11. Keep discovery and recovery on the same command sequence.
+    // 9-11. Identify controller/namespace and negotiate per-CPU I/O queue pairs.
     let admin = guard.admin_q.as_mut().unwrap();
     let (identity, geometry, max_chunk_bytes) = admin.identify_device(
         bar0_virt,
         doorbell_stride,
-        guard.identify_dma.as_mut().unwrap(),
-    )?;
-    admin.create_io_pair(
-        bar0_virt,
-        doorbell_stride,
-        guard.io_q.as_ref().unwrap(),
-        guard.msi.is_some(),
+        guard.admin_scratch_dma.as_mut().unwrap(),
     )?;
 
-    let charge_bytes = arc_charge_bytes::<NvmeNamespaceDevice>().map_err(|_| BlockError::NoMem)?;
+    let doorbell_max_queues = max_doorbell_io_queues(map_len, doorbell_stride);
+    if doorbell_max_queues == 0 {
+        return Err(BlockError::Invalid);
+    }
+    let desired_io_queues = online_cpu_count()
+        .clamp(1, NVME_MAX_IO_QUEUES)
+        .min(doorbell_max_queues)
+        .max(1);
+    let num_io_queues = if desired_io_queues > 1 {
+        admin
+            .set_features_num_queues(bar0_virt, doorbell_stride, desired_io_queues)?
+            .clamp(1, desired_io_queues)
+    } else {
+        1
+    };
+
+    guard
+        .io_queues
+        .try_reserve_exact(num_io_queues)
+        .map_err(|_| BlockError::NoMem)?;
+    for idx in 0..num_io_queues {
+        let qid = (idx + 1) as u16;
+        let wait_ch = NVME_WAIT_CHANNEL_BASE + idx as u64;
+        let io_q = NvmeIoQueue::try_new(
+            qid,
+            qdepth as u16,
+            dma_domain,
+            bar0_virt,
+            doorbell_stride,
+            wait_ch,
+        )?;
+        // Transfer queue ownership into `guard` BEFORE issuing CREATE_IO_CQ/SQ
+        // so any partial failure or ambiguous timeout disables/quarantines the
+        // controller before `io_q`'s ring DMA buffers can ever drop.
+        guard.io_queues.push(io_q);
+        admin.create_io_pair(
+            bar0_virt,
+            doorbell_stride,
+            guard.io_queues.last().unwrap(),
+            guard.msi.is_some(),
+        )?;
+    }
+
+    // Pre-build empty placeholder queue slots for `NvmeNamespaceDevice` before
+    // transferring hardware DMA ownership out of `guard`, so any OOM still
+    // triggers full fail-closed quiescence/quarantine inside `guard::drop`.
+    let mut device_io_queues = Vec::new();
+    device_io_queues
+        .try_reserve_exact(num_io_queues)
+        .map_err(|_| BlockError::NoMem)?;
+    for idx in 0..num_io_queues {
+        let qid = (idx + 1) as u16;
+        let wait_ch = NVME_WAIT_CHANNEL_BASE + idx as u64;
+        device_io_queues.push(NvmeIoQueue::empty(qid, qdepth as u16, wait_ch));
+    }
+
+    let charge_bytes = arc_charge_bytes::<NvmeNamespaceDevice>()
+        .and_then(|arc_bytes| {
+            vec_charge_bytes::<NvmeIoQueue>(device_io_queues.capacity()).and_then(|vec_bytes| {
+                arc_bytes
+                    .checked_add(vec_bytes)
+                    .ok_or(mm::HeapAdmissionError::ArithmeticOverflow)
+            })
+        })
+        .map_err(|_| BlockError::NoMem)?;
     let reservation =
         try_reserve_heap(HeapClass::Device, charge_bytes).map_err(|_| BlockError::NoMem)?;
     let heap_charge = reservation.commit().map_err(|_| BlockError::NoMem)?;
 
-    // Allocate device Arc BEFORE disarming guard (so OOM still triggers full quiescence!).
+    // Allocate device Arc BEFORE moving any hardware/DMA resources out of `guard`.
+    // On OOM, the empty `NvmeNamespaceDevice` drops as a no-op (`online == false`)
+    // and `guard` retains full ownership to prove quiescence or quarantine DMA + MMIO.
     let msi_desc = match &guard.msi {
         Some(m) => match m.mode() {
             pcie::MsiMode::MsiX => "MSI-X",
@@ -1525,12 +2876,10 @@ fn init_nvme_controller(
     };
     let msi_vec = guard.msi.as_ref().map(|m| m.vector()).unwrap_or(0);
 
-    // Allocate device Arc BEFORE moving any hardware/DMA resources out of `guard`.
-    // On OOM, the empty `NvmeNamespaceDevice` drops as a no-op (`online == false`)
-    // and `guard` retains full ownership to prove quiescence or quarantine DMA + MMIO.
     let device = Arc::try_new(NvmeNamespaceDevice {
         name: dev_name,
         bdf,
+        dma_domain,
         bar0_virt,
         doorbell_stride,
         max_chunk_bytes,
@@ -1539,37 +2888,39 @@ fn init_nvme_controller(
         nsid: 1,
         geometry,
         online: AtomicBool::new(false),
-        io_state: Mutex::new(NvmeIoState {
+        resetting: AtomicBool::new(false),
+        dma_quarantined: AtomicBool::new(false),
+        recovery_gen: AtomicU64::new(0),
+        controller_lock: Mutex::new(NvmeControllerState {
             msi: None,
             admin_q: None,
-            io_q: None,
-            prp_list_dma: None,
-            io_bounce_dma: None,
+            admin_scratch_dma: None,
             iommu_attached: false,
         }),
+        io_queues: device_io_queues,
+        dma_pool: Mutex::new(NvmeDmaPool::new(dma_domain)),
         _heap_charge: heap_charge,
     })
     .map_err(|_| BlockError::NoMem)?;
 
     // Infallible ownership transfer from `guard` into `device`.
     {
-        let mut state = device.io_state.lock();
+        let mut state = device.controller_lock.lock();
         state.msi = guard.msi.take();
         state.admin_q = guard.admin_q.take();
-        state.io_q = guard.io_q.take();
-        state.prp_list_dma = guard.prp_list_dma.take();
-        state.io_bounce_dma = guard.io_bounce_dma.take();
+        state.admin_scratch_dma = guard.admin_scratch_dma.take();
         state.iommu_attached = guard.iommu_attached;
+        for (dst, src) in device.io_queues.iter().zip(guard.io_queues.iter()) {
+            dst.take_backing_from(src);
+        }
     }
     device.online.store(true, Ordering::Release);
 
     let bar0_mapping = guard.bar0_mapping.take().unwrap();
-    // Temporary `identify_dma` is no longer referenced by any in-flight command.
-    drop(guard.identify_dma.take());
     guard.disarmed = true;
 
     klog_always!(
-        "      ✓ NVMe {:04x}:{:02x}:{:02x}.{} v{}.{} ({}, vec={:#x}): /dev/{} {} sectors x {}B (chunk={}B)",
+        "      ✓ NVMe {:04x}:{:02x}:{:02x}.{} v{}.{} ({}, vec={:#x}, queues={}x{}): /dev/{} {} sectors x {}B (chunk={}B)",
         bdf.segment,
         bdf.bus,
         bdf.device,
@@ -1578,6 +2929,8 @@ fn init_nvme_controller(
         (vs >> 8) & 0xFF,
         msi_desc,
         msi_vec,
+        num_io_queues,
+        qdepth,
         dev_name,
         geometry.capacity_sectors(),
         geometry.sector_size(),
@@ -1597,6 +2950,7 @@ fn init_nvme_controller(
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -1843,5 +3197,1031 @@ mod tests {
             build_prp_plan(0x10_0000, usize::MAX, &mut prp_list, 0x20_0000),
             Err(BlockError::TooLarge)
         );
+    }
+
+    #[test]
+    fn block6_nvme_set_features_num_queues_and_doorbell_bounds() {
+        let cmd = NvmeSubmissionEntry::set_features_num_queues(42, 4);
+        assert_eq!(cmd.cdw0 & 0xFF, NVME_ADMIN_SET_FEATURES as u32);
+        assert_eq!((cmd.cdw0 >> 16) as u16, 42);
+        assert_eq!(cmd.cdw10, NVME_FEAT_NUMBER_OF_QUEUES);
+        // 4 requested queues -> 0-based NSQR=3, NCQR=3 -> 0x0003_0003.
+        assert_eq!(cmd.cdw11, 0x0003_0003);
+
+        // Asymmetric controller allocation (NSQA=2 -> 3 SQs, NCQA=5 -> 6 CQs) clamps to min=3.
+        assert_eq!(parse_set_features_num_queues((5 << 16) | 2, 4), 3);
+        // Controller granting more than requested clamps to requested.
+        assert_eq!(parse_set_features_num_queues((15 << 16) | 15, 4), 4);
+        // Zero-based 0 -> 1 queue.
+        assert_eq!(parse_set_features_num_queues(0, 4), 1);
+
+        // BAR0 = 0x2000 (4 KiB doorbells), stride = 4: supports all NVME_MAX_IO_QUEUES (8).
+        assert_eq!(max_doorbell_io_queues(0x2000, 4), NVME_MAX_IO_QUEUES);
+        // Tight BAR0 with large stride (512B): 0x1000 + (2*q + 1)*512 + 4 <= 0x2000 -> q <= 3.
+        assert_eq!(max_doorbell_io_queues(0x2000, 512), 3);
+    }
+
+    #[test]
+    fn block6_nvme_multi_inflight_out_of_order_and_phase_wrap() {
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        // Use depth=8 so 3 waves of 4 concurrent commands (12 total) exercise
+        // BOTH queue depth > 1 (4 simultaneous CIDs) AND CQ/SQ wrap + phase flip!
+        const DEPTH: u16 = 8;
+        let mut sq_mem =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut cq_mem =
+            alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db = alloc::boxed::Box::new(0u32);
+        let mut cq_db = alloc::boxed::Box::new(0u32);
+
+        let sq_ptr = sq_mem.as_mut_ptr();
+        let cq_ptr = cq_mem.as_mut_ptr();
+        let sq_db_ptr: *mut u32 = &mut *sq_db;
+        let cq_db_ptr: *mut u32 = &mut *cq_db;
+
+        let io_q = Arc::new(unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_ptr,
+                cq_ptr as *const NvmeCompletionEntry,
+                sq_db_ptr,
+                cq_db_ptr,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        });
+        let online = Arc::new(AtomicBool::new(true));
+        let resetting = Arc::new(AtomicBool::new(false));
+        let max_concurrent_seen = Arc::new(AtomicUsize::new(0));
+
+        // Send raw pointers into mock NVMe controller thread via usize.
+        let sq_addr = sq_ptr as usize;
+        let cq_addr = cq_ptr as usize;
+        let sq_db_addr = sq_db_ptr as usize;
+        let max_seen_dev = Arc::clone(&max_concurrent_seen);
+
+        let dev_thread = thread::spawn(move || {
+            let sq = sq_addr as *const NvmeSubmissionEntry;
+            let cq = cq_addr as *mut NvmeCompletionEntry;
+            let sq_db = sq_db_addr as *const u32;
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            let mut dev_sq_head = 0u16;
+            let mut dev_cq_tail = 0u16;
+            let mut dev_phase = true;
+
+            for _wave in 0..3 {
+                // Wait until ALL 4 concurrent commands in this wave are posted to SQ
+                // before writing ANY CQE. If `io_q.inner` were held across wait,
+                // only 1 command could ever enter and this wait would time out!
+                loop {
+                    let tail = unsafe { read_volatile(sq_db) } as u16;
+                    let pending = (tail + DEPTH - dev_sq_head) % DEPTH;
+                    if pending >= 4 {
+                        max_seen_dev.fetch_max(pending as usize, Ordering::SeqCst);
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for 4 simultaneous in-flight NVMe CIDs (pending={})",
+                        pending
+                    );
+                    thread::yield_now();
+                }
+
+                let mut cmds = [NvmeSubmissionEntry::default(); 4];
+                for cmd in &mut cmds {
+                    *cmd = unsafe { read_volatile(sq.add(dev_sq_head as usize)) };
+                    dev_sq_head = (dev_sq_head + 1) % DEPTH;
+                }
+
+                // Complete in OUT-OF-ORDER permutation: [2, 0, 3, 1].
+                for &idx in &[2usize, 0, 3, 1] {
+                    let cid = (cmds[idx].cdw0 >> 16) as u16;
+                    let tag_lba = cmds[idx].cdw10;
+                    let cqe = NvmeCompletionEntry {
+                        dw0: tag_lba ^ 0xA5A5_0000,
+                        dw1: 0,
+                        sq_head: dev_sq_head,
+                        sq_id: 1,
+                        cid,
+                        status: if dev_phase { 1 } else { 0 },
+                    };
+                    unsafe {
+                        // Write fields before phase-bearing status, matching real NVMe DMA.
+                        let dst = cq.add(dev_cq_tail as usize);
+                        write_volatile(ptr::addr_of_mut!((*dst).dw0), cqe.dw0);
+                        write_volatile(ptr::addr_of_mut!((*dst).dw1), cqe.dw1);
+                        write_volatile(ptr::addr_of_mut!((*dst).sq_head), cqe.sq_head);
+                        write_volatile(ptr::addr_of_mut!((*dst).sq_id), cqe.sq_id);
+                        write_volatile(ptr::addr_of_mut!((*dst).cid), cqe.cid);
+                        fence(Ordering::Release);
+                        write_volatile(ptr::addr_of_mut!((*dst).status), cqe.status);
+                    }
+                    dev_cq_tail += 1;
+                    if dev_cq_tail >= DEPTH {
+                        dev_cq_tail = 0;
+                        dev_phase = !dev_phase;
+                    }
+                }
+            }
+        });
+
+        let recovery_gen = Arc::new(AtomicU64::new(7));
+        for wave in 0..3u32 {
+            let mut handles = Vec::new();
+            for lane in 0..4u32 {
+                let q = Arc::clone(&io_q);
+                let on = Arc::clone(&online);
+                let rst = Arc::clone(&resetting);
+                let rg = Arc::clone(&recovery_gen);
+                let lba = (wave * 100 + lane + 1) as u64;
+                handles.push(thread::spawn(move || {
+                    let res = q.submit_and_wait(&on, &rst, &rg, IoWaitMode::PollOnly, |cid| {
+                        NvmeSubmissionEntry::rw(NVME_IO_READ, cid, 1, lba, 1, 0x4000, 0)
+                    });
+                    (lba, res)
+                }));
+            }
+            for h in handles {
+                let (lba, res) = h.join().unwrap();
+                let cqe = res.expect("concurrent out-of-order NVMe command must succeed");
+                assert_eq!(
+                    cqe.dw0,
+                    (lba as u32) ^ 0xA5A5_0000,
+                    "thread for LBA {} received mismatched completion",
+                    lba
+                );
+            }
+        }
+        dev_thread.join().unwrap();
+
+        assert!(
+            max_concurrent_seen.load(Ordering::SeqCst) >= 4,
+            "expected >= 4 concurrent in-flight NVMe CIDs simultaneously"
+        );
+        // After 12 completions on depth=8, CQ head must have wrapped to 4 with phase flipped.
+        assert_eq!(unsafe { read_volatile(cq_db_ptr) }, 4);
+        assert!(!io_q.inner.lock().cq_phase);
+
+        // Verify unexpected/fabricated CID marks the queue fatal and fails closed,
+        // reporting the exact in-lock `recovery_gen`.
+        recovery_gen.store(9, Ordering::Release);
+        let bad_cqe = NvmeCompletionEntry {
+            dw0: 0,
+            dw1: 0,
+            sq_head: 4,
+            sq_id: 1,
+            cid: 0xBEEF, // matches no in-flight slot
+            status: 0,   // matches flipped phase=false!
+        };
+        unsafe {
+            write_volatile(cq_ptr.add(4), bad_cqe);
+        }
+        let (_, fatal) = io_q.drain_cq(true, &resetting);
+        assert!(fatal, "fabricated CID must quarantine queue as fatal");
+        let err = io_q.submit_and_wait(
+            &online,
+            &resetting,
+            &recovery_gen,
+            IoWaitMode::PollOnly,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        );
+        assert_eq!(
+            err,
+            Err((BlockError::Io, CommandFailure::UnexpectedCompletion, 9))
+        );
+    }
+
+    #[test]
+    fn block6_nvme_sleepable_wait_wakes_from_irq_and_poll_only_never_sleeps() {
+        use crate::request_wait::{
+            drain_pending_irq_io_wakes, install_test_wait_hooks, BlockIoWaitHooks, BlockWaitStep,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Condvar, Mutex as StdMutex};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        static NVME_MOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
+        static NVME_MOCK_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static NVME_MOCK_CV: std::sync::LazyLock<(StdMutex<u64>, Condvar)> =
+            std::sync::LazyLock::new(|| (StdMutex::new(0), Condvar::new()));
+
+        fn can_sleep() -> bool {
+            true
+        }
+        fn wake_epoch(_ch: u64) -> u64 {
+            NVME_MOCK_EPOCH.load(Ordering::Acquire)
+        }
+        fn wait_since(_ch: u64, expected: u64, _timeout_ns: u64) -> BlockWaitStep {
+            NVME_MOCK_WAIT_CALLS.fetch_add(1, Ordering::SeqCst);
+            let (lock, cv) = &*NVME_MOCK_CV;
+            let mut guard = lock.lock().unwrap();
+            if *guard == expected {
+                let (g, _) = cv.wait_timeout(guard, Duration::from_millis(50)).unwrap();
+                guard = g;
+            }
+            if *guard != expected {
+                BlockWaitStep::Woken
+            } else {
+                BlockWaitStep::TimedOut
+            }
+        }
+        fn wake_all(_ch: u64) {
+            let (lock, cv) = &*NVME_MOCK_CV;
+            let mut guard = lock.lock().unwrap();
+            *guard = guard.wrapping_add(1);
+            NVME_MOCK_EPOCH.store(*guard, Ordering::Release);
+            cv.notify_all();
+        }
+
+        NVME_MOCK_WAIT_CALLS.store(0, Ordering::SeqCst);
+        let _guard = install_test_wait_hooks(BlockIoWaitHooks {
+            can_sleep,
+            wake_epoch,
+            wait_since,
+            wake_all,
+        });
+
+        const DEPTH: u16 = 8;
+        let mut sq_mem =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut cq_mem =
+            alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db = alloc::boxed::Box::new(0u32);
+        let mut cq_db = alloc::boxed::Box::new(0u32);
+        let sq_ptr = sq_mem.as_mut_ptr();
+        let cq_ptr = cq_mem.as_mut_ptr();
+        let sq_db_ptr: *mut u32 = &mut *sq_db;
+        let cq_db_ptr: *mut u32 = &mut *cq_db;
+
+        let io_q = Arc::new(unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_ptr,
+                cq_ptr as *const NvmeCompletionEntry,
+                sq_db_ptr,
+                cq_db_ptr,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        });
+        let online = Arc::new(AtomicBool::new(true));
+        let resetting = Arc::new(AtomicBool::new(false));
+        let recovery_gen = AtomicU64::new(0);
+
+        // 1) PollOnly never calls wait_since.
+        let sq_addr = sq_ptr as usize;
+        let cq_addr = cq_ptr as usize;
+        let sq_db_addr = sq_db_ptr as usize;
+        let dev1 = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while unsafe { read_volatile(sq_db_addr as *const u32) } < 1 {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(2));
+            let cmd = unsafe { read_volatile(sq_addr as *const NvmeSubmissionEntry) };
+            let cid = (cmd.cdw0 >> 16) as u16;
+            let cqe = NvmeCompletionEntry {
+                dw0: 0,
+                dw1: 0,
+                sq_head: 1,
+                sq_id: 1,
+                cid,
+                status: 1,
+            };
+            unsafe {
+                write_volatile(cq_addr as *mut NvmeCompletionEntry, cqe);
+            }
+        });
+        io_q.submit_and_wait(
+            &online,
+            &resetting,
+            &recovery_gen,
+            IoWaitMode::PollOnly,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        )
+        .expect("PollOnly flush must succeed");
+        dev1.join().unwrap();
+        assert_eq!(NVME_MOCK_WAIT_CALLS.load(Ordering::SeqCst), 0);
+
+        // 2) SleepIfPreemptible parks and wakes when `nvme_msi_irq_handler` +
+        //    `drain_pending_irq_io_wakes()` run.
+        let dev2 = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while NVME_MOCK_WAIT_CALLS.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let cmd = unsafe { read_volatile((sq_addr as *const NvmeSubmissionEntry).add(1)) };
+            let cid = (cmd.cdw0 >> 16) as u16;
+            let cqe = NvmeCompletionEntry {
+                dw0: 0,
+                dw1: 0,
+                sq_head: 2,
+                sq_id: 1,
+                cid,
+                status: 1,
+            };
+            unsafe {
+                write_volatile((cq_addr as *mut NvmeCompletionEntry).add(1), cqe);
+            }
+            nvme_msi_irq_handler(0x40);
+            drain_pending_irq_io_wakes();
+        });
+        io_q.submit_and_wait(
+            &online,
+            &resetting,
+            &recovery_gen,
+            IoWaitMode::SleepIfPreemptible,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        )
+        .expect("SleepIfPreemptible flush must wake on NVMe IRQ");
+        dev2.join().unwrap();
+        assert!(NVME_MOCK_WAIT_CALLS.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn block6_nvme_dma_pool_reuses_iommu_buffers_and_quarantines_safely() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FakeNvmeBuf {
+            mem: alloc::boxed::Box<[u8]>,
+            iommu: bool,
+            domain_id: DomainId,
+            scrubs: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl NvmePoolDmaBuf for FakeNvmeBuf {
+            fn iova(&self) -> u64 {
+                self.mem.as_ptr() as u64
+            }
+            fn virt_ptr(&self) -> *mut u8 {
+                self.mem.as_ptr() as *mut u8
+            }
+            fn size(&self) -> usize {
+                self.mem.len()
+            }
+            fn is_iommu_mapped(&self) -> bool {
+                self.iommu
+            }
+            fn domain_id(&self) -> DomainId {
+                self.domain_id
+            }
+            fn scrub_all(&self) {
+                self.scrubs.fetch_add(1, Ordering::SeqCst);
+                unsafe { scrub_volatile_zero(self.virt_ptr(), self.size()) };
+            }
+        }
+        impl Drop for FakeNvmeBuf {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        const TEST_DOMAIN: DomainId = 5;
+        let scrubs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut pool = NvmeDmaPool::<FakeNvmeBuf>::new(TEST_DOMAIN);
+
+        let b1 = FakeNvmeBuf {
+            mem: alloc::vec![0xCCu8; NVME_PAGE_SIZE].into_boxed_slice(),
+            iommu: true,
+            domain_id: TEST_DOMAIN,
+            scrubs: Arc::clone(&scrubs),
+            drops: Arc::clone(&drops),
+        };
+        assert!(pool.can_accept(
+            NvmeDmaPoolMode::IommuActive,
+            b1.size(),
+            true,
+            b1.domain_id,
+            NvmeBufKind::ReadData
+        ));
+        b1.scrub_all();
+        pool.push_scrubbed(NvmeDmaPoolMode::IommuActive, b1, NvmeBufKind::ReadData);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Directional segregation: a ReadData (`FromDevice`) buffer must NEVER
+        // satisfy a WriteData (`ToDevice`) or PrpList pop.
+        assert!(pool
+            .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::WriteData)
+            .is_none());
+        assert!(pool
+            .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::PrpList)
+            .is_none());
+
+        // Per-device domain guard: a buffer from a foreign domain is rejected.
+        let foreign = FakeNvmeBuf {
+            mem: alloc::vec![0u8; NVME_PAGE_SIZE].into_boxed_slice(),
+            iommu: true,
+            domain_id: TEST_DOMAIN + 1,
+            scrubs: Arc::clone(&scrubs),
+            drops: Arc::clone(&drops),
+        };
+        assert!(!pool.can_accept(
+            NvmeDmaPoolMode::IommuActive,
+            foreign.size(),
+            true,
+            foreign.domain_id,
+            NvmeBufKind::WriteData
+        ));
+        pool.push_scrubbed(
+            NvmeDmaPoolMode::IommuActive,
+            foreign,
+            NvmeBufKind::WriteData,
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let reused = pool
+            .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::ReadData)
+            .expect("IOMMU 4KiB NVMe buffer must be reused from persistent pool");
+        assert!(reused.mem.iter().all(|&x| x == 0));
+
+        // Return and quarantine: must never drop back to allocator.
+        pool.push_scrubbed(NvmeDmaPoolMode::IommuActive, reused, NvmeBufKind::ReadData);
+        pool.quarantine();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(pool
+            .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::ReadData)
+            .is_none());
+    }
+
+    #[test]
+    fn audit_432_nvme_malformed_sq_head_marks_fatal_without_updating_sq_head() {
+        const DEPTH: u16 = 8;
+        let mut sq_mem =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut cq_mem =
+            alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db = alloc::boxed::Box::new(0u32);
+        let mut cq_db = alloc::boxed::Box::new(0u32);
+        let sq_ptr = sq_mem.as_mut_ptr();
+        let cq_ptr = cq_mem.as_mut_ptr();
+        let sq_db_ptr: *mut u32 = &mut *sq_db;
+        let cq_db_ptr: *mut u32 = &mut *cq_db;
+
+        let io_q = unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_ptr,
+                cq_ptr as *const NvmeCompletionEntry,
+                sq_db_ptr,
+                cq_db_ptr,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        };
+        let resetting = AtomicBool::new(false);
+
+        // Seed slot 0 in-flight at sq_head=0, then complete validly with sq_head=2.
+        let cid0 = encode_cid(0, 1);
+        {
+            let mut inner = io_q.inner.lock();
+            inner.slots[0].in_use = true;
+            inner.slots[0].completed = false;
+            inner.slots[0].expected_cid = cid0;
+            inner.slots[0].tag = 1;
+            inner.sq_tail = 2;
+            inner.in_flight = 1;
+            io_q.slot_states[0].store(NVME_SLOT_IN_FLIGHT, Ordering::Release);
+        }
+        unsafe {
+            write_volatile(
+                cq_ptr,
+                NvmeCompletionEntry {
+                    dw0: 0,
+                    dw1: 0,
+                    sq_head: 2,
+                    sq_id: 1,
+                    cid: cid0,
+                    status: 1, // phase=true, SC=0
+                },
+            );
+        }
+        let (completed, fatal) = io_q.drain_cq(true, &resetting);
+        assert_eq!(completed, 1);
+        assert!(!fatal);
+        assert_eq!(io_q.inner.lock().sq_head, 2);
+        assert!(!io_q.inner.lock().fatal);
+
+        // Now seed slot 1 in-flight and inject a CQE with malformed `sq_head == DEPTH`
+        // (even though `sq_id`, `cid`, and `phase` are all otherwise valid).
+        let cid1 = encode_cid(1, 1);
+        {
+            let mut inner = io_q.inner.lock();
+            inner.slots[1].in_use = true;
+            inner.slots[1].completed = false;
+            inner.slots[1].expected_cid = cid1;
+            inner.slots[1].tag = 1;
+            inner.sq_tail = 3;
+            inner.in_flight = 1;
+            io_q.slot_states[1].store(NVME_SLOT_IN_FLIGHT, Ordering::Release);
+        }
+        unsafe {
+            write_volatile(
+                cq_ptr.add(1),
+                NvmeCompletionEntry {
+                    dw0: 0,
+                    dw1: 0,
+                    sq_head: DEPTH, // invalid: >= inner.depth
+                    sq_id: 1,
+                    cid: cid1,
+                    status: 1, // phase=true
+                },
+            );
+        }
+        let (completed_bad, fatal_bad) = io_q.drain_cq(true, &resetting);
+        assert_eq!(completed_bad, 0);
+        assert!(
+            fatal_bad,
+            "cqe.sq_head >= inner.depth must mark queue fatal"
+        );
+        {
+            let inner = io_q.inner.lock();
+            assert!(inner.fatal);
+            assert_eq!(
+                inner.sq_head, 2,
+                "malformed cqe.sq_head must leave inner.sq_head unchanged"
+            );
+            assert!(
+                !inner.slots[1].completed,
+                "malformed CQE must not mark slot completed"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_432_nvme_submission_backpressure_waits_and_times_out_busy() {
+        use crate::request_wait::{
+            install_test_thread_clock, install_test_wait_hooks, BlockIoWaitHooks, BlockWaitStep,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        // Part 1: Filling all `depth - 1` (3) submission slots exercises the
+        // submission backpressure loop; a 4th concurrent submitter waits until
+        // a slot frees and then completes cleanly.
+        const DEPTH: u16 = 4; // max_inflight = depth - 1 = 3
+        let mut sq_mem =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut cq_mem =
+            alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db = alloc::boxed::Box::new(0u32);
+        let mut cq_db = alloc::boxed::Box::new(0u32);
+        let sq_ptr = sq_mem.as_mut_ptr();
+        let cq_ptr = cq_mem.as_mut_ptr();
+        let sq_db_ptr: *mut u32 = &mut *sq_db;
+        let cq_db_ptr: *mut u32 = &mut *cq_db;
+
+        let io_q = Arc::new(unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_ptr,
+                cq_ptr as *const NvmeCompletionEntry,
+                sq_db_ptr,
+                cq_db_ptr,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        });
+        let online = Arc::new(AtomicBool::new(true));
+        let resetting = Arc::new(AtomicBool::new(false));
+        let recovery_gen = Arc::new(AtomicU64::new(3));
+
+        let sq_addr = sq_ptr as usize;
+        let cq_addr = cq_ptr as usize;
+        let sq_db_addr = sq_db_ptr as usize;
+        let dev_thread = thread::spawn(move || {
+            let sq = sq_addr as *const NvmeSubmissionEntry;
+            let cq = cq_addr as *mut NvmeCompletionEntry;
+            let sq_db_p = sq_db_addr as *const u32;
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            // Wait until all `depth - 1 = 3` slots are saturated (`sq_db == 3`).
+            while unsafe { read_volatile(sq_db_p) } != 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out saturating 3 NVMe slots"
+                );
+                thread::yield_now();
+            }
+            // Brief pause to ensure the 4th submitter hits the full-queue backpressure path
+            // and cannot advance `sq_db` past 3 while all 3 slots are occupied.
+            thread::sleep(Duration::from_millis(2));
+            assert_eq!(unsafe { read_volatile(sq_db_p) }, 3);
+
+            // Complete slot 0 only (advancing sq_head=1) so the 4th submitter can claim slot 0
+            // and wrap `sq_tail` from 3 -> 0.
+            let cmd0 = unsafe { read_volatile(sq.add(0)) };
+            let cid0 = (cmd0.cdw0 >> 16) as u16;
+            unsafe {
+                write_volatile(
+                    cq.add(0),
+                    NvmeCompletionEntry {
+                        dw0: cmd0.cdw10 ^ 0x1111_0000,
+                        dw1: 0,
+                        sq_head: 1,
+                        sq_id: 1,
+                        cid: cid0,
+                        status: 1,
+                    },
+                );
+            }
+
+            // Wait for the 4th submitter to submit (wrapping `sq_db` from 3 -> 0).
+            while unsafe { read_volatile(sq_db_p) } != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "4th submitter did not exit backpressure after slot freed"
+                );
+                thread::yield_now();
+            }
+
+            // Complete remaining 3 commands (SQ indices 1, 2, 3).
+            for (i, sq_idx) in [1usize, 2, 3].into_iter().enumerate() {
+                let cmd = unsafe { read_volatile(sq.add(sq_idx)) };
+                let cid = (cmd.cdw0 >> 16) as u16;
+                let cq_idx = i + 1;
+                let next_sq_head = ((sq_idx + 1) % (DEPTH as usize)) as u16;
+                unsafe {
+                    write_volatile(
+                        cq.add(cq_idx),
+                        NvmeCompletionEntry {
+                            dw0: cmd.cdw10 ^ 0x1111_0000,
+                            dw1: 0,
+                            sq_head: next_sq_head,
+                            sq_id: 1,
+                            cid,
+                            status: 1,
+                        },
+                    );
+                }
+            }
+        });
+
+        let mut handles = Vec::new();
+        for lane in 0..4u64 {
+            let q = Arc::clone(&io_q);
+            let on = Arc::clone(&online);
+            let rst = Arc::clone(&resetting);
+            let rg = Arc::clone(&recovery_gen);
+            let lba = 500 + lane;
+            handles.push(thread::spawn(move || {
+                let res = q.submit_and_wait(&on, &rst, &rg, IoWaitMode::PollOnly, |cid| {
+                    NvmeSubmissionEntry::rw(NVME_IO_READ, cid, 1, lba, 1, 0x4000, 0)
+                });
+                (lba, res)
+            }));
+        }
+        for h in handles {
+            let (lba, res) = h.join().unwrap();
+            let cqe = res.expect("all 4 commands must succeed across depth-1=3 backpressure");
+            assert_eq!(cqe.dw0, (lba as u32) ^ 0x1111_0000);
+        }
+        dev_thread.join().unwrap();
+
+        // Part 2: Saturated queue (`in_flight == depth - 1`) with no completions
+        // returns `Err((BlockError::Busy, CommandFailure::Completed, current_gen))`
+        // on submit timeout in both PollOnly and SleepIfPreemptible modes.
+        let mut sq_mem2 =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let cq_mem2 =
+            alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db2 = alloc::boxed::Box::new(0u32);
+        let mut cq_db2 = alloc::boxed::Box::new(0u32);
+        let io_q2 = unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_mem2.as_mut_ptr(),
+                cq_mem2.as_ptr(),
+                &mut *sq_db2,
+                &mut *cq_db2,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        };
+        {
+            let mut inner = io_q2.inner.lock();
+            for slot in 0..((DEPTH - 1) as usize) {
+                inner.slots[slot].in_use = true;
+                inner.slots[slot].expected_cid = encode_cid(slot, 1);
+                io_q2.slot_states[slot].store(NVME_SLOT_IN_FLIGHT, Ordering::Release);
+            }
+            inner.sq_tail = DEPTH - 1;
+            inner.sq_head = 0;
+            inner.in_flight = (DEPTH - 1) as usize;
+        }
+        let online2 = AtomicBool::new(true);
+        let resetting2 = AtomicBool::new(false);
+        let recovery_gen2 = AtomicU64::new(42);
+
+        static BUSY_CLOCK_NS: AtomicU64 = AtomicU64::new(0);
+        fn advancing_timeout_clock() -> u64 {
+            BUSY_CLOCK_NS.fetch_add(
+                crate::request_wait::REQUEST_WAIT_TIMEOUT_NS + 1,
+                Ordering::SeqCst,
+            )
+        }
+        BUSY_CLOCK_NS.store(1_000, Ordering::SeqCst);
+        let _clk = install_test_thread_clock(advancing_timeout_clock);
+
+        let err_poll = io_q2.submit_and_wait(
+            &online2,
+            &resetting2,
+            &recovery_gen2,
+            IoWaitMode::PollOnly,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        );
+        assert_eq!(
+            err_poll,
+            Err((BlockError::Busy, CommandFailure::Completed, 42))
+        );
+
+        static SLEEP_BUSY_WAITS: AtomicUsize = AtomicUsize::new(0);
+        fn busy_can_sleep() -> bool {
+            true
+        }
+        fn busy_epoch(_ch: u64) -> u64 {
+            0
+        }
+        fn busy_wait_since(_ch: u64, _expected: u64, _timeout_ns: u64) -> BlockWaitStep {
+            SLEEP_BUSY_WAITS.fetch_add(1, Ordering::SeqCst);
+            BlockWaitStep::TimedOut
+        }
+        fn busy_wake_all(_ch: u64) {}
+
+        SLEEP_BUSY_WAITS.store(0, Ordering::SeqCst);
+        let _hooks = install_test_wait_hooks(BlockIoWaitHooks {
+            can_sleep: busy_can_sleep,
+            wake_epoch: busy_epoch,
+            wait_since: busy_wait_since,
+            wake_all: busy_wake_all,
+        });
+        let err_sleep = io_q2.submit_and_wait(
+            &online2,
+            &resetting2,
+            &recovery_gen2,
+            IoWaitMode::SleepIfPreemptible,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        );
+        assert_eq!(
+            err_sleep,
+            Err((BlockError::Busy, CommandFailure::Completed, 42))
+        );
+        assert!(SLEEP_BUSY_WAITS.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn audit_432_nvme_recovery_gen_mismatch_and_dma_quarantine() {
+        use crate::request_wait::install_test_thread_clock;
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        struct TrackedNvmeBuf {
+            mem: alloc::boxed::Box<[u8]>,
+            scrubs: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl NvmePoolDmaBuf for TrackedNvmeBuf {
+            fn iova(&self) -> u64 {
+                self.mem.as_ptr() as u64
+            }
+            fn virt_ptr(&self) -> *mut u8 {
+                self.mem.as_ptr() as *mut u8
+            }
+            fn size(&self) -> usize {
+                self.mem.len()
+            }
+            fn is_iommu_mapped(&self) -> bool {
+                true
+            }
+            fn domain_id(&self) -> DomainId {
+                0
+            }
+            fn scrub_all(&self) {
+                self.scrubs.fetch_add(1, Ordering::SeqCst);
+                unsafe { scrub_volatile_zero(self.virt_ptr(), self.size()) };
+            }
+        }
+        impl Drop for TrackedNvmeBuf {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        const DEPTH: u16 = 8;
+
+        // Part 1: Bumping `recovery_gen` while a command is in-flight
+        // (`submit_gen != recovery_gen`) during a failed quiesce aborts the
+        // waiter with the exact submission generation (`submit_gen = 10`,
+        // live `recovery_gen = 11`) and routes its DMA buffers to quarantine
+        // rather than reusing or freeing them unsafely.
+        let mut sq_mem =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let cq_mem = alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db = alloc::boxed::Box::new(0u32);
+        let mut cq_db = alloc::boxed::Box::new(0u32);
+        let sq_db_ptr: *mut u32 = &mut *sq_db;
+        let io_q = Arc::new(unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_mem.as_mut_ptr(),
+                cq_mem.as_ptr(),
+                sq_db_ptr,
+                &mut *cq_db,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        });
+        let online = Arc::new(AtomicBool::new(true));
+        let resetting = Arc::new(AtomicBool::new(false));
+        let dma_quarantined = Arc::new(AtomicBool::new(false));
+        let recovery_gen = Arc::new(AtomicU64::new(10));
+        let dma_pool = Arc::new(Mutex::new(NvmeDmaPool::<TrackedNvmeBuf>::new(0)));
+
+        let scrubs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let bounce = TrackedNvmeBuf {
+            mem: alloc::vec![0xABu8; NVME_PAGE_SIZE].into_boxed_slice(),
+            scrubs: Arc::clone(&scrubs),
+            drops: Arc::clone(&drops),
+        };
+        let prp = TrackedNvmeBuf {
+            mem: alloc::vec![0xCDu8; NVME_PAGE_SIZE].into_boxed_slice(),
+            scrubs: Arc::clone(&scrubs),
+            drops: Arc::clone(&drops),
+        };
+
+        let sq_db_addr = sq_db_ptr as usize;
+        let q_quiesce = Arc::clone(&io_q);
+        let on_quiesce = Arc::clone(&online);
+        let dq_quiesce = Arc::clone(&dma_quarantined);
+        let rg_quiesce = Arc::clone(&recovery_gen);
+        let pool_quiesce = Arc::clone(&dma_pool);
+        let killer = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while unsafe { read_volatile(sq_db_addr as *const u32) } < 1 {
+                assert!(Instant::now() < deadline, "command never submitted");
+                thread::yield_now();
+            }
+            // Mirror `quiesce_locked` + `handle_io_failure` fail-closed ordering:
+            // raise `dma_quarantined` and quarantine pool/queue BEFORE bumping
+            // `recovery_gen` from 10 -> 11.
+            on_quiesce.store(false, Ordering::Release);
+            dq_quiesce.store(true, Ordering::Release);
+            fence(Ordering::SeqCst);
+            pool_quiesce.lock().quarantine();
+            q_quiesce.quarantine();
+            rg_quiesce.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let io_res = io_q.submit_and_wait(
+            &online,
+            &resetting,
+            &recovery_gen,
+            IoWaitMode::PollOnly,
+            |cid| NvmeSubmissionEntry::rw(NVME_IO_READ, cid, 1, 0, 1, bounce.iova(), 0),
+        );
+        killer.join().unwrap();
+
+        let (err, failure, submit_gen) = io_res.expect_err("quarantined in-flight I/O must fail");
+        assert_eq!(err, BlockError::Offline);
+        assert_eq!(failure, CommandFailure::Completed);
+        assert_eq!(submit_gen, 10);
+        assert_ne!(
+            submit_gen,
+            recovery_gen.load(Ordering::Acquire),
+            "in-flight submission must observe submit_gen != live recovery_gen"
+        );
+        assert!(dma_quarantined.load(Ordering::Acquire));
+
+        // Route aborted bounce + PRP buffers through quarantine disposal:
+        // must NOT scrub or drop them back to the allocator, and late pool
+        // pushes must also quarantine rather than reuse.
+        dispose_dma_buf_with_quarantine(&dma_quarantined, bounce, Some(prp));
+        let late_buf = TrackedNvmeBuf {
+            mem: alloc::vec![0xEFu8; NVME_PAGE_SIZE].into_boxed_slice(),
+            scrubs: Arc::clone(&scrubs),
+            drops: Arc::clone(&drops),
+        };
+        dma_pool.lock().push_scrubbed(
+            NvmeDmaPoolMode::IommuActive,
+            late_buf,
+            NvmeBufKind::ReadData,
+        );
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "quarantined DMA buffers must never be freed back to allocator"
+        );
+        assert_eq!(
+            scrubs.load(Ordering::SeqCst),
+            0,
+            "quarantined DMA buffers must not be touched/scrubbed while device may still DMA"
+        );
+        assert!(dma_pool
+            .lock()
+            .try_pop(
+                NvmeDmaPoolMode::IommuActive,
+                NVME_PAGE_SIZE,
+                NvmeBufKind::ReadData
+            )
+            .is_none());
+
+        // Part 2: When `recovery_gen` bumps while waiting in Phase 1 (`resetting`),
+        // `submit_and_wait` captures the post-recovery generation strictly inside
+        // `self.inner.lock()` (never reporting the stale pre-reset generation).
+        let mut sq_mem2 =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let cq_mem2 =
+            alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db2 = alloc::boxed::Box::new(0u32);
+        let mut cq_db2 = alloc::boxed::Box::new(0u32);
+        let sq_db2_ptr: *mut u32 = &mut *sq_db2;
+        let io_q2 = Arc::new(unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_mem2.as_mut_ptr(),
+                cq_mem2.as_ptr(),
+                sq_db2_ptr,
+                &mut *cq_db2,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        });
+        let online2 = Arc::new(AtomicBool::new(true));
+        let resetting2 = Arc::new(AtomicBool::new(true));
+        let recovery_gen2 = Arc::new(AtomicU64::new(5));
+
+        static GEN2_PHASE1_ENTERED: AtomicBool = AtomicBool::new(false);
+        static GEN2_SQ_DB_PTR: AtomicUsize = AtomicUsize::new(0);
+        static GEN2_CLOCK_NS: AtomicU64 = AtomicU64::new(0);
+        GEN2_PHASE1_ENTERED.store(false, Ordering::SeqCst);
+        GEN2_SQ_DB_PTR.store(sq_db2_ptr as usize, Ordering::SeqCst);
+        GEN2_CLOCK_NS.store(1_000, Ordering::SeqCst);
+
+        fn gen_timeout_clock() -> u64 {
+            GEN2_PHASE1_ENTERED.store(true, Ordering::Release);
+            let db_ptr = GEN2_SQ_DB_PTR.load(Ordering::Acquire) as *const u32;
+            if !db_ptr.is_null() && unsafe { read_volatile(db_ptr) } >= 1 {
+                GEN2_CLOCK_NS.fetch_add(
+                    crate::request_wait::REQUEST_WAIT_TIMEOUT_NS / 2 + 1,
+                    Ordering::SeqCst,
+                )
+            } else {
+                GEN2_CLOCK_NS.load(Ordering::SeqCst)
+            }
+        }
+
+        let rst2 = Arc::clone(&resetting2);
+        let rg2 = Arc::clone(&recovery_gen2);
+        let unblocker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !GEN2_PHASE1_ENTERED.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "Phase 1 never entered");
+                thread::yield_now();
+            }
+            rg2.store(6, Ordering::SeqCst);
+            rst2.store(false, Ordering::Release);
+        });
+
+        let _clk = install_test_thread_clock(gen_timeout_clock);
+
+        let res2 = io_q2.submit_and_wait(
+            &online2,
+            &resetting2,
+            &recovery_gen2,
+            IoWaitMode::PollOnly,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        );
+        unblocker.join().unwrap();
+        GEN2_SQ_DB_PTR.store(0, Ordering::SeqCst);
+        assert_eq!(
+            res2,
+            Err((BlockError::Io, CommandFailure::Timeout, 6)),
+            "in-lock capture must report post-reset submit_gen=6, never stale pre-reset gen=5"
+        );
+
+        // Contrast: when `dma_quarantined == false` (quiescence proven),
+        // `dispose_dma_buf_with_quarantine` scrubs and drops cleanly.
+        let safe_q = AtomicBool::new(false);
+        let safe_scrubs = Arc::new(AtomicUsize::new(0));
+        let safe_drops = Arc::new(AtomicUsize::new(0));
+        let safe_buf = TrackedNvmeBuf {
+            mem: alloc::vec![0x99u8; NVME_PAGE_SIZE].into_boxed_slice(),
+            scrubs: Arc::clone(&safe_scrubs),
+            drops: Arc::clone(&safe_drops),
+        };
+        dispose_dma_buf_with_quarantine(&safe_q, safe_buf, None);
+        assert_eq!(safe_scrubs.load(Ordering::SeqCst), 1);
+        assert_eq!(safe_drops.load(Ordering::SeqCst), 1);
     }
 }

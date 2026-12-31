@@ -534,6 +534,41 @@ struct Slot0Error {
     task_file_error: bool,
 }
 
+/// Poll interval (iterations) between periodic `PxIS` error checks while
+/// waiting for `PxCI` slot 0 to clear (must be a power of two). Polling only
+/// `PxCI` in the hot loop cuts MMIO reads / VM exits in half while still
+/// detecting `TFES` promptly if the HBA halts with `PxCI` bit 0 set.
+const AHCI_PXIS_POLL_STRIDE: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot0PollOutcome {
+    Completed,
+    TaskFileError,
+    TimedOut,
+}
+
+fn poll_slot0_completion(
+    max_polls: usize,
+    mut read_ci: impl FnMut() -> u32,
+    mut read_is: impl FnMut() -> u32,
+    mut clear_is: impl FnMut(u32),
+) -> Slot0PollOutcome {
+    for iter in 0..max_polls {
+        if (read_ci() & 1) == 0 {
+            return Slot0PollOutcome::Completed;
+        }
+        if ((iter + 1) & (AHCI_PXIS_POLL_STRIDE - 1)) == 0 {
+            let is = read_is();
+            if (is & PORT_IS_TFES) != 0 {
+                clear_is(is);
+                return Slot0PollOutcome::TaskFileError;
+            }
+        }
+        core::hint::spin_loop();
+    }
+    Slot0PollOutcome::TimedOut
+}
+
 /// Issue one synchronous ATA or ATAPI PACKET command on slot 0 of `port` and
 /// wait for completion.
 #[allow(clippy::too_many_arguments)]
@@ -634,28 +669,21 @@ fn execute_slot0_raw(
     reg_write32(abar_virt, ci_off, 1);
 
     let is_off = port_reg(port, PORT_REG_IS);
-    let mut completed = false;
-    let mut saw_tfes = false;
-    for _ in 0..CMD_COMPLETE_MAX_POLLS {
-        let is = reg_read32(abar_virt, is_off);
-        if (is & PORT_IS_TFES) != 0 {
-            reg_write32(abar_virt, is_off, is);
-            saw_tfes = true;
-            break;
-        }
-        if (reg_read32(abar_virt, ci_off) & 1) == 0 {
-            completed = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
+    let outcome = poll_slot0_completion(
+        CMD_COMPLETE_MAX_POLLS,
+        || reg_read32(abar_virt, ci_off),
+        || reg_read32(abar_virt, is_off),
+        |is| reg_write32(abar_virt, is_off, is),
+    );
+    let completed = outcome == Slot0PollOutcome::Completed;
+    let saw_tfes = outcome == Slot0PollOutcome::TaskFileError;
     fence(Ordering::Acquire);
 
     let is = reg_read32(abar_virt, is_off);
     if is != 0 {
         reg_write32(abar_virt, is_off, is);
     }
-    if saw_tfes {
+    if saw_tfes || (is & PORT_IS_TFES) != 0 {
         return Err(Slot0Error {
             err: BlockError::Io,
             task_file_error: true,
@@ -665,7 +693,7 @@ fn execute_slot0_raw(
         return Err(fail(BlockError::Io));
     }
     let tfd = reg_read32(abar_virt, tfd_off);
-    if (is & PORT_IS_TFES) != 0 || (tfd & (PORT_TFD_ERR | PORT_TFD_DF)) != 0 {
+    if (tfd & (PORT_TFD_ERR | PORT_TFD_DF)) != 0 {
         return Err(Slot0Error {
             err: BlockError::Io,
             task_file_error: true,
@@ -2953,5 +2981,105 @@ mod tests {
         assert_eq!(res3, Err(BlockError::Io));
         assert_eq!(timeout_sense, 0);
         assert_eq!(timeout_quiesce, 1);
+    }
+
+    #[test]
+    fn block6_ahci_poll_loop_reads_only_pxci_and_checks_pxis_periodically_for_tfes() {
+        // 1) Normal completion within < AHCI_PXIS_POLL_STRIDE iterations performs
+        //    ZERO PxIS reads inside the hot poll loop (1 MMIO read per iteration).
+        let mut ci_reads = 0usize;
+        let mut is_reads = 0usize;
+        let mut is_clears = 0usize;
+        let out = poll_slot0_completion(
+            1024,
+            || {
+                ci_reads += 1;
+                if ci_reads < 30 {
+                    1
+                } else {
+                    0
+                }
+            },
+            || {
+                is_reads += 1;
+                0
+            },
+            |_| {
+                is_clears += 1;
+            },
+        );
+        assert_eq!(out, Slot0PollOutcome::Completed);
+        assert_eq!(ci_reads, 30);
+        assert_eq!(
+            is_reads, 0,
+            "hot loop must poll only PxCI before stride boundary"
+        );
+        assert_eq!(is_clears, 0);
+
+        // 2) Longer normal completion checks PxIS strictly once per AHCI_PXIS_POLL_STRIDE.
+        let mut ci_reads = 0usize;
+        let mut is_reads = 0usize;
+        let out = poll_slot0_completion(
+            1024,
+            || {
+                ci_reads += 1;
+                if ci_reads < 150 {
+                    1
+                } else {
+                    0
+                }
+            },
+            || {
+                is_reads += 1;
+                0
+            },
+            |_| {},
+        );
+        assert_eq!(out, Slot0PollOutcome::Completed);
+        assert_eq!(ci_reads, 150);
+        assert_eq!(is_reads, 150 / AHCI_PXIS_POLL_STRIDE);
+
+        // 3) TFES with stuck PxCI=1 is detected on the very first periodic PxIS
+        //    check (iteration 64) and clears PxIS.
+        let mut ci_reads = 0usize;
+        let mut is_reads = 0usize;
+        let mut cleared_val = 0u32;
+        let out = poll_slot0_completion(
+            1024,
+            || {
+                ci_reads += 1;
+                1
+            },
+            || {
+                is_reads += 1;
+                PORT_IS_TFES | 1
+            },
+            |val| {
+                cleared_val = val;
+            },
+        );
+        assert_eq!(out, Slot0PollOutcome::TaskFileError);
+        assert_eq!(ci_reads, AHCI_PXIS_POLL_STRIDE);
+        assert_eq!(is_reads, 1);
+        assert_eq!(cleared_val, PORT_IS_TFES | 1);
+
+        // 4) Persistent stuck PxCI=1 with PxIS=0 times out cleanly at max_polls.
+        let mut ci_reads = 0usize;
+        let mut is_reads = 0usize;
+        let out = poll_slot0_completion(
+            200,
+            || {
+                ci_reads += 1;
+                1
+            },
+            || {
+                is_reads += 1;
+                0
+            },
+            |_| {},
+        );
+        assert_eq!(out, Slot0PollOutcome::TimedOut);
+        assert_eq!(ci_reads, 200);
+        assert_eq!(is_reads, 200 / AHCI_PXIS_POLL_STRIDE);
     }
 }

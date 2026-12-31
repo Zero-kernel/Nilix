@@ -15,6 +15,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use mm::{AdmittedMap, AdmittedString, AdmittedVec, HeapClass};
 use spin::RwLock;
 
@@ -144,11 +145,11 @@ struct VethEndpoint {
     admin_flags: u16,
     mtu: u32,
     addrs: AdmittedVec<VethIpv4Addr>,
-    tx_packets: u64,
-    tx_bytes: u64,
-    tx_dropped: u64,
-    rx_packets: u64,
-    rx_bytes: u64,
+    tx_packets: AtomicU64,
+    tx_bytes: AtomicU64,
+    tx_dropped: AtomicU64,
+    rx_packets: AtomicU64,
+    rx_bytes: AtomicU64,
 }
 
 struct VethRegistry {
@@ -250,11 +251,11 @@ impl VethRegistry {
             mac: ep.mac,
             flags: self.effective_flags(ep),
             mtu: ep.mtu,
-            tx_packets: ep.tx_packets,
-            tx_bytes: ep.tx_bytes,
-            tx_dropped: ep.tx_dropped,
-            rx_packets: ep.rx_packets,
-            rx_bytes: ep.rx_bytes,
+            tx_packets: ep.tx_packets.load(Ordering::Relaxed),
+            tx_bytes: ep.tx_bytes.load(Ordering::Relaxed),
+            tx_dropped: ep.tx_dropped.load(Ordering::Relaxed),
+            rx_packets: ep.rx_packets.load(Ordering::Relaxed),
+            rx_bytes: ep.rx_bytes.load(Ordering::Relaxed),
             addrs,
         })
     }
@@ -387,11 +388,11 @@ pub fn create_veth_pair(
         admin_flags: IFF_BROADCAST | IFF_MULTICAST,
         mtu: DEFAULT_ETH_MTU,
         addrs: AdmittedVec::new(HeapClass::NetnsConfig),
-        tx_packets: 0,
-        tx_bytes: 0,
-        tx_dropped: 0,
-        rx_packets: 0,
-        rx_bytes: 0,
+        tx_packets: AtomicU64::new(0),
+        tx_bytes: AtomicU64::new(0),
+        tx_dropped: AtomicU64::new(0),
+        rx_packets: AtomicU64::new(0),
+        rx_bytes: AtomicU64::new(0),
     };
     let ep_b = VethEndpoint {
         quota_owner: owner_b,
@@ -404,11 +405,11 @@ pub fn create_veth_pair(
         admin_flags: IFF_BROADCAST | IFF_MULTICAST,
         mtu: DEFAULT_ETH_MTU,
         addrs: AdmittedVec::new(HeapClass::NetnsConfig),
-        tx_packets: 0,
-        tx_bytes: 0,
-        tx_dropped: 0,
-        rx_packets: 0,
-        rx_bytes: 0,
+        tx_packets: AtomicU64::new(0),
+        tx_bytes: AtomicU64::new(0),
+        tx_dropped: AtomicU64::new(0),
+        rx_packets: AtomicU64::new(0),
+        rx_bytes: AtomicU64::new(0),
     };
 
     if reg.endpoints.try_insert(idx_a, ep_a).is_err() {
@@ -886,24 +887,28 @@ pub fn resolve_veth_tx_peer_gen(
 }
 
 /// Increment TX counter on `src_ifindex` and RX counter on `peer_ifindex`.
+///
+/// Uses `VETH_REGISTRY.read()` with atomic counters so concurrent L2 transfers
+/// across CPUs and unrelated namespaces never contend on a global write lock
+/// (#457 `net-filter-l2l3-13`).
 pub fn record_veth_transfer(src_ifindex: u32, peer_ifindex: u32, frame_bytes: usize) {
     let bytes = frame_bytes as u64;
-    let mut reg = VETH_REGISTRY.write();
-    if let Some(src) = reg.endpoints.get_mut(&src_ifindex) {
-        src.tx_packets = src.tx_packets.saturating_add(1);
-        src.tx_bytes = src.tx_bytes.saturating_add(bytes);
+    let reg = VETH_REGISTRY.read();
+    if let Some(src) = reg.endpoints.get(&src_ifindex) {
+        src.tx_packets.fetch_add(1, Ordering::Relaxed);
+        src.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
-    if let Some(peer) = reg.endpoints.get_mut(&peer_ifindex) {
-        peer.rx_packets = peer.rx_packets.saturating_add(1);
-        peer.rx_bytes = peer.rx_bytes.saturating_add(bytes);
+    if let Some(peer) = reg.endpoints.get(&peer_ifindex) {
+        peer.rx_packets.fetch_add(1, Ordering::Relaxed);
+        peer.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
 /// Increment TX drop counter on `src_ifindex` when a virtual hop could not be enqueued.
 pub fn record_veth_tx_drop(src_ifindex: u32) {
-    let mut reg = VETH_REGISTRY.write();
-    if let Some(src) = reg.endpoints.get_mut(&src_ifindex) {
-        src.tx_dropped = src.tx_dropped.saturating_add(1);
+    let reg = VETH_REGISTRY.read();
+    if let Some(src) = reg.endpoints.get(&src_ifindex) {
+        src.tx_dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1135,11 +1140,11 @@ mod tests {
             admin_flags: IFF_BROADCAST,
             mtu: DEFAULT_ETH_MTU,
             addrs: AdmittedVec::new(HeapClass::NetnsConfig),
-            tx_packets: 0,
-            tx_bytes: 0,
-            tx_dropped: 0,
-            rx_packets: 0,
-            rx_bytes: 0,
+            tx_packets: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            tx_dropped: AtomicU64::new(0),
+            rx_packets: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
         };
         reg.endpoints.try_insert(occupied, ep).unwrap();
         let third = reg
@@ -1180,6 +1185,7 @@ mod tests {
 
     #[test]
     fn veth_delete_purges_socket_multicast_ipv6_refs_and_protects_recycled_link() {
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = 905_101;
         let (a_idx, b_idx) = create_veth_pair(ns, "vsck0", ns, "vsck1").expect("create veth pair");
@@ -1563,11 +1569,11 @@ mod tests {
             admin_flags: IFF_BROADCAST,
             mtu: DEFAULT_ETH_MTU,
             addrs: AdmittedVec::new(HeapClass::NetnsConfig),
-            tx_packets: 0,
-            tx_bytes: 0,
-            tx_dropped: 0,
-            rx_packets: 0,
-            rx_bytes: 0,
+            tx_packets: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            tx_dropped: AtomicU64::new(0),
+            rx_packets: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
         };
         reg.endpoints
             .try_insert(IFINDEX_VETH_END - 1, mk_ep(IFINDEX_VETH_END - 1))
@@ -1734,5 +1740,37 @@ mod tests {
 
         let _ = delete_veth_link(ns_a, a_idx);
         crate::igmp::cleanup_namespace(ns_a);
+    }
+
+    #[test]
+    fn veth_record_transfer_and_drop_use_read_lock_and_update_atomic_counters() {
+        mm::publish_heap_budgets();
+        let ns = 908_457;
+        let (a_idx, b_idx) = create_veth_pair(ns, "vrl0", ns, "vrl1").expect("create veth pair");
+
+        {
+            let _read_guard = VETH_REGISTRY.read();
+            record_veth_transfer(a_idx, b_idx, 120);
+            record_veth_transfer(a_idx, b_idx, 80);
+            record_veth_transfer(b_idx, a_idx, 64);
+            record_veth_tx_drop(a_idx);
+            record_veth_tx_drop(a_idx);
+
+            let a_snap = lookup_veth_by_index(ns, a_idx).expect("lookup a under read lock");
+            let b_snap = lookup_veth_by_index(ns, b_idx).expect("lookup b under read lock");
+            assert_eq!(a_snap.tx_packets, 2);
+            assert_eq!(a_snap.tx_bytes, 200);
+            assert_eq!(a_snap.tx_dropped, 2);
+            assert_eq!(a_snap.rx_packets, 1);
+            assert_eq!(a_snap.rx_bytes, 64);
+
+            assert_eq!(b_snap.tx_packets, 1);
+            assert_eq!(b_snap.tx_bytes, 64);
+            assert_eq!(b_snap.tx_dropped, 0);
+            assert_eq!(b_snap.rx_packets, 2);
+            assert_eq!(b_snap.rx_bytes, 200);
+        }
+
+        let _ = veth_drain_ns(ns);
     }
 }

@@ -169,7 +169,7 @@ def main() -> int:
                            CARGO_TARGET_DIR=str(ROOT / "kernel-target/trace-phase-probe"),
                            RUSTFLAGS=f"-C link-arg=-T{ROOT}/kernel/kernel.ld -C link-arg=-nostdlib "
                                      "-C link-arg=-static -C link-arg=-pie -C relocation-model=pie "
-                                     "-C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline")
+                                     "-C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong")
         build = ["cargo", "build", "--release", "--target", "x86_64-unknown-none",
                  "-Z", "build-std=core,alloc,compiler_builtins", "--features", "retpoline,trace_phase_probe"]
         with (case_dir / "kernel-build.log").open("wb") as log:
