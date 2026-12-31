@@ -3184,6 +3184,183 @@ mod rmrr_tests {
         assert!(rmrr_devices.contains_key(&device_key(&invalid_dev)));
         assert!(!rmrr_devices.contains_key(&device_key(&unrelated_dev)));
     }
+
+    #[test]
+    fn host_domain_id_allocator_skips_kernel_and_occupied_wraps_and_recycles() {
+        mm::publish_heap_budgets();
+        let _op_guard = HOST_DOMAIN_OP_LOCK.lock();
+
+        let mut domains: AdmittedVec<Arc<Domain>> = AdmittedVec::new(HeapClass::Device);
+        // Units with <= 1 domain have no non-kernel IDs available.
+        assert_eq!(
+            allocate_host_domain_id_locked(&domains, 0),
+            Err(IommuError::TooManyDomains)
+        );
+        assert_eq!(
+            allocate_host_domain_id_locked(&domains, 1),
+            Err(IommuError::TooManyDomains)
+        );
+
+        // Seed KERNEL_DOMAIN_ID (0) and exhaust all 3 non-kernel IDs for unit_num_domains = 4.
+        let kern_dom = Domain::new_identity(KERNEL_DOMAIN_ID)
+            .expect("kernel domain")
+            .try_into_arc()
+            .expect("kernel domain arc");
+        assert!(domains.try_push(kern_dom).is_ok());
+
+        let mut allocated = Vec::new();
+        for _ in 0..3 {
+            let did = allocate_host_domain_id_locked(&domains, 4).expect("alloc non-kernel did");
+            assert_ne!(did, KERNEL_DOMAIN_ID);
+            assert!((1..=3).contains(&did));
+            assert!(!allocated.contains(&did));
+            allocated.push(did);
+            let dom = Domain::new_identity(did)
+                .expect("host domain")
+                .try_into_arc()
+                .expect("host domain arc");
+            assert!(domains.try_push(dom).is_ok());
+        }
+
+        // All non-kernel IDs (1..=3) are now occupied -> TooManyDomains.
+        assert_eq!(
+            allocate_host_domain_id_locked(&domains, 4),
+            Err(IommuError::TooManyDomains)
+        );
+
+        // Free one occupied domain ID and verify wrap-around recycles exactly that ID.
+        let freed_id = allocated[1];
+        domains.retain(|d| d.id() != freed_id);
+        assert_eq!(allocate_host_domain_id_locked(&domains, 4), Ok(freed_id));
+
+        // Re-occupying `freed_id` restores full exhaustion.
+        let dom_again = Domain::new_identity(freed_id)
+            .expect("re-alloc host domain")
+            .try_into_arc()
+            .expect("re-alloc host domain arc");
+        assert!(domains.try_push(dom_again).is_ok());
+        assert_eq!(
+            allocate_host_domain_id_locked(&domains, 4),
+            Err(IommuError::TooManyDomains)
+        );
+    }
+
+    #[test]
+    fn host_domain_cleanup_defers_for_alias_peers_and_mappings_and_protects_non_host_domains() {
+        mm::publish_heap_budgets();
+        let _op_guard = HOST_DOMAIN_OP_LOCK.lock();
+
+        const VM_DID: DomainId = 41;
+        const HOST_DID: DomainId = 42;
+        const ALIAS_KEY: u32 = 0x0000_0300;
+        let dev_a = PciDeviceId::new(0, 3, 1, 0);
+        let dev_b = PciDeviceId::new(0, 3, 2, 0);
+        let key_a = device_key(&dev_a);
+        let key_b = device_key(&dev_b);
+
+        struct HostDomainCleanupGuard {
+            key_a: DeviceKey,
+            key_b: DeviceKey,
+        }
+        impl Drop for HostDomainCleanupGuard {
+            fn drop(&mut self) {
+                HOST_DEVICE_DOMAINS.lock().remove(&self.key_a);
+                HOST_DEVICE_DOMAINS.lock().remove(&self.key_b);
+                HOST_ALIAS_GROUPS.lock().remove(&ALIAS_KEY);
+                HOST_MANAGED_DOMAINS.lock().remove(&HOST_DID);
+                DOMAINS
+                    .write()
+                    .retain(|d| !matches!(d.id(), KERNEL_DOMAIN_ID | VM_DID | HOST_DID));
+            }
+        }
+        let _cleanup = HostDomainCleanupGuard { key_a, key_b };
+
+        let dom_kernel = Domain::new_identity(KERNEL_DOMAIN_ID)
+            .expect("kernel domain")
+            .try_into_arc()
+            .expect("kernel arc");
+        let dom_vm = Domain::new_identity(VM_DID)
+            .expect("vm domain")
+            .try_into_arc()
+            .expect("vm arc");
+        let dom_host = Domain::new_identity(HOST_DID)
+            .expect("host domain")
+            .try_into_arc()
+            .expect("host arc");
+
+        // Install a live mapping on `dom_host` to test deferred retirement.
+        dom_host
+            .map_range(0x2000, 0x2000, domain::IOMMU_PAGE_SIZE, true)
+            .expect("install host domain mapping");
+        assert_eq!(dom_host.mapping_count(), 1);
+
+        {
+            let mut domains = DOMAINS.write();
+            assert!(domains.try_push(Arc::clone(&dom_kernel)).is_ok());
+            assert!(domains.try_push(Arc::clone(&dom_vm)).is_ok());
+            assert!(domains.try_push(Arc::clone(&dom_host)).is_ok());
+        }
+        HOST_MANAGED_DOMAINS
+            .lock()
+            .try_insert(HOST_DID)
+            .expect("track host-managed domain");
+        HOST_ALIAS_GROUPS
+            .lock()
+            .try_insert(ALIAS_KEY, HOST_DID)
+            .expect("track alias group");
+        HOST_DEVICE_DOMAINS
+            .lock()
+            .try_insert(key_a, HOST_DID)
+            .expect("attach dev_a");
+        HOST_DEVICE_DOMAINS
+            .lock()
+            .try_insert(key_b, HOST_DID)
+            .expect("attach dev_b");
+
+        assert_eq!(device_domain_id(dev_a), Some(HOST_DID));
+        assert_eq!(device_domain_id(dev_b), Some(HOST_DID));
+
+        // 1. Detach first alias peer (`dev_a`): second peer (`dev_b`) still references
+        //    `HOST_DID`, so domain, alias group, and managed set must all be retained.
+        HOST_DEVICE_DOMAINS.lock().remove(&key_a);
+        assert_eq!(device_domain_id(dev_a), None);
+        assert_eq!(device_domain_id(dev_b), Some(HOST_DID));
+        cleanup_host_domain_if_unused_locked(HOST_DID);
+        assert!(DOMAINS.read().iter().any(|d| d.id() == HOST_DID));
+        assert_eq!(HOST_ALIAS_GROUPS.lock().get(&ALIAS_KEY), Some(&HOST_DID));
+        assert!(HOST_MANAGED_DOMAINS.lock().contains(&HOST_DID));
+
+        // 2. Detach second alias peer (`dev_b`) while `mapping_count() == 1`:
+        //    alias-group binding clears so no new device joins a retiring domain,
+        //    but `DOMAINS` and `HOST_MANAGED_DOMAINS` retain `HOST_DID` until unmapped.
+        HOST_DEVICE_DOMAINS.lock().remove(&key_b);
+        assert_eq!(device_domain_id(dev_b), None);
+        cleanup_host_domain_if_unused_locked(HOST_DID);
+        assert_eq!(HOST_ALIAS_GROUPS.lock().get(&ALIAS_KEY), None);
+        assert!(DOMAINS.read().iter().any(|d| d.id() == HOST_DID));
+        assert!(HOST_MANAGED_DOMAINS.lock().contains(&HOST_DID));
+
+        // 3. Unmap the remaining mapping so both device refs and mappings hit 0:
+        //    `cleanup_host_domain_if_unused_locked` reaps `HOST_DID` and clears
+        //    `HOST_MANAGED_DOMAINS`.
+        let gen = dom_host
+            .prepare_unmap(0x2000, domain::IOMMU_PAGE_SIZE)
+            .expect("prepare unmap");
+        dom_host
+            .commit_unmap(0x2000, domain::IOMMU_PAGE_SIZE, gen)
+            .expect("commit unmap");
+        assert_eq!(dom_host.mapping_count(), 0);
+        cleanup_host_domain_if_unused_locked(HOST_DID);
+        assert!(!DOMAINS.read().iter().any(|d| d.id() == HOST_DID));
+        assert!(!HOST_MANAGED_DOMAINS.lock().contains(&HOST_DID));
+        assert_eq!(HOST_ALIAS_GROUPS.lock().get(&ALIAS_KEY), None);
+
+        // 4. KERNEL_DOMAIN_ID and non-host-managed VM domains must never be reaped.
+        cleanup_host_domain_if_unused_locked(KERNEL_DOMAIN_ID);
+        cleanup_host_domain_if_unused_locked(VM_DID);
+        assert!(DOMAINS.read().iter().any(|d| d.id() == KERNEL_DOMAIN_ID));
+        assert!(DOMAINS.read().iter().any(|d| d.id() == VM_DID));
+    }
 }
 
 #[cfg(test)]

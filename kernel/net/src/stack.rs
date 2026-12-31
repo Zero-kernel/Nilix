@@ -25351,4 +25351,76 @@ mod tests {
         }
         assert_eq!(rx_pool_slot(crate::MAX_NET_DEVICES, 1), None);
     }
+
+    #[test]
+    fn rx_ingress_pool_guards_domain_mismatch_and_aggregates_multi_slot_stats() {
+        mm::publish_heap_budgets();
+        // Use dedicated high device indices (5 and 6 -> slots 6 and 7) disjoint
+        // from slot 0 and MOCK_DEV_IDX (7) so parallel tests are unaffected.
+        let dev_a = crate::MAX_NET_DEVICES - 3;
+        let dev_b = crate::MAX_NET_DEVICES - 2;
+        let dom_a: DomainId = 71;
+        let dom_b: DomainId = 72;
+        let slot_a = rx_pool_slot(dev_a, dom_a).expect("slot_a");
+        let slot_b = rx_pool_slot(dev_b, dom_b).expect("slot_b");
+        assert_ne!(slot_a, slot_b);
+        assert_ne!(slot_a, 0);
+        assert_ne!(slot_b, 0);
+
+        assert!(rx_ingress_pool_if_ready_for_device(dev_a, dom_a).is_none());
+        assert!(rx_ingress_pool_if_ready_for_device(dev_b, dom_b).is_none());
+
+        RX_INGRESS_POOLS[slot_a].call_once(|| (dom_a, BufPool::new_host_for_test(4)));
+        RX_INGRESS_POOLS[slot_b].call_once(|| (dom_b, BufPool::new_host_for_test(6)));
+
+        // Matching domain resolves through both ready-check and ensure fast path.
+        let pool_a = rx_ingress_pool_if_ready_for_device(dev_a, dom_a).expect("pool_a ready");
+        let pool_a_ensured =
+            ensure_rx_ingress_pool_for_device(dev_a, dom_a).expect("pool_a ensured");
+        assert!(core::ptr::eq(pool_a, pool_a_ensured));
+
+        let pool_b = rx_ingress_pool_if_ready_for_device(dev_b, dom_b).expect("pool_b ready");
+        let pool_b_ensured =
+            ensure_rx_ingress_pool_for_device(dev_b, dom_b).expect("pool_b ensured");
+        assert!(core::ptr::eq(pool_b, pool_b_ensured));
+
+        // Domain-mismatch fail-closed guard (`*pool_domain == dma_domain`) rejects
+        // mismatched domain lookups on both helpers, as well as out-of-range devices.
+        assert!(rx_ingress_pool_if_ready_for_device(dev_a, dom_a + 1).is_none());
+        assert!(ensure_rx_ingress_pool_for_device(dev_a, dom_a + 1).is_none());
+        assert!(rx_ingress_pool_if_ready_for_device(dev_b, dom_a).is_none());
+        assert!(ensure_rx_ingress_pool_for_device(dev_b, dom_a).is_none());
+        assert!(ensure_rx_ingress_pool_for_device(crate::MAX_NET_DEVICES, 1).is_none());
+
+        // Multi-slot `rx_ingress_pool_stats` aggregates totals, in_use, dma_bytes,
+        // and pool_empty_allocs across installed slots.
+        let b_a0 = pool_a.alloc().expect("alloc from pool_a");
+        let mut drained_b = alloc::vec::Vec::new();
+        for _ in 0..6 {
+            drained_b.push(pool_b.alloc().expect("drain pool_b"));
+        }
+        assert!(
+            pool_b.alloc().is_none(),
+            "empty pool_b increments pool_empty_allocs"
+        );
+        for buf in drained_b.drain(..4) {
+            pool_b.free(buf);
+        }
+
+        let stats = rx_ingress_pool_stats().expect("multi-slot rx pool stats");
+        assert_eq!(stats.total, 10);
+        assert_eq!(stats.in_use, 3);
+        assert_eq!(stats.available, 7);
+        assert_eq!(stats.dma_bytes, 10 * DMA_PAGE_SIZE);
+        assert_eq!(stats.pool_empty_allocs, 1);
+
+        pool_a.free(b_a0);
+        for buf in drained_b {
+            pool_b.free(buf);
+        }
+        let stats_after = rx_ingress_pool_stats().expect("rx pool stats after free");
+        assert_eq!(stats_after.total, 10);
+        assert_eq!(stats_after.in_use, 0);
+        assert_eq!(stats_after.available, 10);
+    }
 }
