@@ -8660,7 +8660,9 @@ impl SocketTable {
                 total_pruned += pruned;
             }
         }
-        let _ = self.tcp_v4_pruned_epoch.fetch_max(cur_epoch, Ordering::AcqRel);
+        let _ = self
+            .tcp_v4_pruned_epoch
+            .fetch_max(cur_epoch, Ordering::AcqRel);
         total_pruned
     }
 
@@ -8855,7 +8857,9 @@ impl SocketTable {
                 total_pruned += pruned;
             }
         }
-        let _ = self.tcp_v6_pruned_epoch.fetch_max(cur_epoch, Ordering::AcqRel);
+        let _ = self
+            .tcp_v6_pruned_epoch
+            .fetch_max(cur_epoch, Ordering::AcqRel);
         total_pruned
     }
 
@@ -16916,6 +16920,7 @@ impl SocketTable {
     /// can independently use the same ephemeral port without conflict.
     fn alloc_ephemeral_tcp_port(&self, net_ns_id: NamespaceId) -> Result<u16, SocketError> {
         let range = (EPHEMERAL_PORT_END - EPHEMERAL_PORT_START + 1) as u16;
+        let pruned_epoch_before;
         {
             let mut tcp_bindings = self.tcp_bindings.lock();
             // Prune dead-Weak bindings scoped strictly to `net_ns_id` (O(log N + K_ns),
@@ -16943,6 +16948,10 @@ impl SocketTable {
             }
 
             // Phase 2: Deterministic sweep fallback, O(1) port-use check.
+            // Snapshot `tcp_v4_pruned_epoch` before the sweep so any concurrent
+            // prune that completes between Phase 2 and the slow-path fallback
+            // still triggers a retry pass.
+            pruned_epoch_before = self.tcp_v4_pruned_epoch.load(Ordering::Acquire);
             for offset in 0..range {
                 let candidate = EPHEMERAL_PORT_START + offset;
                 let key = (net_ns_id, candidate);
@@ -16955,14 +16964,15 @@ impl SocketTable {
 
         // Slow-path fallback: only when all ephemeral ports appeared occupied,
         // lazily prune any dead-Weak entries from `tcp_conns` (which uncharges
-        // `tcp_local_port_counts`) and retry the sweep once if we pruned, if
-        // another CPU advanced `tcp_v4_pruned_epoch`, or if a concurrent sweep
-        // is already freeing slots.
-        let pruned_epoch_before = self.tcp_v4_pruned_epoch.load(Ordering::Acquire);
+        // `tcp_local_port_counts`) and retry the sweep once if we pruned, if a
+        // concurrent sweep is in progress, or if another CPU advanced
+        // `tcp_v4_pruned_epoch`. Read `prune_in_progress` BEFORE `pruned_epoch`
+        // (reverse of the sweeper's `fetch_max` -> `PruneGuard::drop` order)
+        // so observing `false` synchronizes-with the finished sweep's epoch.
         let pruned = self.prune_dead_tcp_conns_v4();
         if pruned > 0
-            || self.tcp_v4_pruned_epoch.load(Ordering::Acquire) != pruned_epoch_before
             || self.tcp_v4_prune_in_progress.load(Ordering::Acquire)
+            || self.tcp_v4_pruned_epoch.load(Ordering::Acquire) != pruned_epoch_before
         {
             let tcp_bindings = self.tcp_bindings.lock();
             let port_counts = self.tcp_local_port_counts.lock();
@@ -42294,7 +42304,8 @@ mod tests {
             Err(SocketError::QuotaExceeded)
         );
         table.tcp_conn_full_prunes.store(0, Ordering::SeqCst);
-        let epoch_before = TCP_DEAD_WEAK_EPOCH.load(Ordering::SeqCst);
+        let v4_pruned_before = table.tcp_v4_pruned_epoch.load(Ordering::SeqCst);
+        let v6_pruned_before = table.tcp_v6_pruned_epoch.load(Ordering::SeqCst);
         for _ in 0..16 {
             assert_eq!(
                 table.try_insert_tcp_conn_v4(extra, &live_sock),
@@ -42302,7 +42313,9 @@ mod tests {
             );
         }
         let epoch_after = TCP_DEAD_WEAK_EPOCH.load(Ordering::SeqCst);
-        let max_expected_prunes = epoch_after.saturating_sub(epoch_before).saturating_mul(2);
+        let max_expected_prunes = epoch_after
+            .saturating_sub(v4_pruned_before)
+            .saturating_add(epoch_after.saturating_sub(v6_pruned_before));
         let observed_prunes = table.tcp_conn_full_prunes.load(Ordering::SeqCst);
         assert!(
             observed_prunes <= max_expected_prunes,
