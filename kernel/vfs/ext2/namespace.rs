@@ -2925,10 +2925,14 @@ impl Ext2Fs {
         // concurrent `flush_all_dirty_inodes()` snapshots and emit a single
         // `UNLINK_FREE` transaction that removes the dirent and frees the inode,
         // bypassing the orphan chain and eliminating the second `INODE_FREE` tx.
+        // When inotify/fanotify watches are active, route through the orphan
+        // path so `Ext2Inode::drop` fires `notify_inode_destroyed` strictly
+        // BEFORE the on-disk inode bitmap bit is freed and reusable.
         let unlink_free_candidate = !directory
             && child_raw.links_count == 1
             && child_raw.dtime == 0
             && child_raw.blocks_lo == 0
+            && !kernel_core::fs_notify::has_active_watches()
             && (is_inline(&child_raw)
                 || (child_raw.size_lo == 0
                     && child_raw.size_high_or_dir_acl == 0

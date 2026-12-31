@@ -85,6 +85,15 @@ struct IdMapParentAuth {
 // ProcFs
 // ============================================================================
 
+/// Mount-time options for a `proc` filesystem instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcMountOptions {
+    /// When `true` (`subset=pid`), hide all non-PID root entries (`/proc/sys`,
+    /// `/proc/net`, `/proc/meminfo`, etc.) and expose only PID directories,
+    /// `self`, and `thread-self`.
+    pub subset_pid: bool,
+}
+
 /// Process filesystem
 pub struct ProcFs {
     fs_id: u64,
@@ -98,17 +107,26 @@ impl ProcFs {
     /// When mounted at boot without a pinned PID namespace, lookups use the
     /// caller's active PID namespace.
     pub fn try_new() -> Result<Arc<Self>, FsError> {
-        Self::try_new_with_pid_ns(None)
+        Self::try_new_with_pid_ns_and_options(None, ProcMountOptions::default())
     }
 
     /// Create a procfs instance pinned to the mounter's active PID namespace
     /// (Linux `proc_fill_super` / `fs_context` PID namespace binding).
     pub fn try_new_for_pid_ns(pid_ns: kernel_core::PidNamespaceArc) -> Result<Arc<Self>, FsError> {
-        Self::try_new_with_pid_ns(Some(pid_ns))
+        Self::try_new_with_pid_ns_and_options(Some(pid_ns), ProcMountOptions::default())
     }
 
-    fn try_new_with_pid_ns(
+    /// Create a procfs instance pinned to `pid_ns` with explicit mount options.
+    pub fn try_new_for_pid_ns_with_options(
+        pid_ns: kernel_core::PidNamespaceArc,
+        options: ProcMountOptions,
+    ) -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_pid_ns_and_options(Some(pid_ns), options)
+    }
+
+    fn try_new_with_pid_ns_and_options(
         pid_ns: Option<kernel_core::PidNamespaceArc>,
+        options: ProcMountOptions,
     ) -> Result<Arc<Self>, FsError> {
         // overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
@@ -116,6 +134,7 @@ impl ProcFs {
         let root = try_new_procfs_arc(|charge| ProcRootInode {
             fs_id,
             pid_ns,
+            subset_pid: options.subset_pid,
             _heap_charge: Some(charge),
         })?;
 
@@ -567,6 +586,10 @@ impl FileSystem for ProcFs {
         "proc"
     }
 
+    fn is_proc_subset_pid(&self) -> bool {
+        self.root.subset_pid
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root.clone()
     }
@@ -686,11 +709,28 @@ impl FileSystem for ProcFs {
 struct ProcRootInode {
     fs_id: u64,
     pid_ns: Option<kernel_core::PidNamespaceArc>,
+    subset_pid: bool,
     _heap_charge: Option<HeapCharge>,
 }
 
 impl ProcRootInode {
     fn lookup_child(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        if self.subset_pid && !matches!(name, "self" | "thread-self") {
+            if !name.is_empty()
+                && !name.starts_with('0')
+                && name.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(ns_pid) = name.parse::<u32>() {
+                    let identity = bind_named_proc_identity_in(ns_pid, self.pid_ns.clone())?;
+                    return Ok(try_new_procfs_arc(|charge| ProcPidDirInode {
+                        fs_id: self.fs_id,
+                        identity,
+                        _heap_charge: Some(charge),
+                    })?);
+                }
+            }
+            return Err(FsError::NotFound);
+        }
         match name {
             "self" => {
                 // G8: Linux `/proc/self` names the caller's thread group
@@ -815,14 +855,19 @@ impl ProcRootInode {
                 _heap_charge: Some(charge),
             })?),
             _ => {
-                // Try to parse as PID
-                if let Ok(ns_pid) = name.parse::<u32>() {
-                    let identity = bind_named_proc_identity_in(ns_pid, self.pid_ns.clone())?;
-                    return Ok(try_new_procfs_arc(|charge| ProcPidDirInode {
-                        fs_id: self.fs_id,
-                        identity,
-                        _heap_charge: Some(charge),
-                    })?);
+                // Try to parse as canonical decimal PID (reject "+1", "01", "0").
+                if !name.is_empty()
+                    && !name.starts_with('0')
+                    && name.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let Ok(ns_pid) = name.parse::<u32>() {
+                        let identity = bind_named_proc_identity_in(ns_pid, self.pid_ns.clone())?;
+                        return Ok(try_new_procfs_arc(|charge| ProcPidDirInode {
+                            fs_id: self.fs_id,
+                            identity,
+                            _heap_charge: Some(charge),
+                        })?);
+                    }
                 }
                 Err(FsError::NotFound)
             }
@@ -875,9 +920,7 @@ impl Inode for ProcRootInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        // Static entries. `thread-self` is last so the older entries keep
-        // their offsets and inode numbers (offset + 2).
-        let static_entries = [
+        const ALL_STATIC_ENTRIES: &[&str] = &[
             "self",
             "meminfo",
             "cpuinfo",
@@ -900,6 +943,12 @@ impl Inode for ProcRootInode {
             "pressure",
             "softirqs",
         ];
+        const SUBSET_PID_ENTRIES: &[&str] = &["self", "thread-self"];
+        let static_entries: &[&str] = if self.subset_pid {
+            SUBSET_PID_ENTRIES
+        } else {
+            ALL_STATIC_ENTRIES
+        };
 
         if offset < static_entries.len() {
             let name = static_entries[offset];
@@ -921,6 +970,7 @@ impl Inode for ProcRootInode {
                 "cmdline" => 32,
                 "pressure" => 70,
                 "softirqs" => PROC_SOFTIRQS_INO,
+                "thread-self" => 9,
                 _ => (offset + 2) as u64,
             };
             return Ok(Some((

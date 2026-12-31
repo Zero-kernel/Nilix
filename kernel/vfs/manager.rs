@@ -119,6 +119,10 @@ pub(crate) fn sync_acct_target_handle(
     fsync_res.and(shutdown_res).map_err(fs_error_to_syscall)
 }
 
+#[cfg(test)]
+pub(crate) static TEST_HASH_PATH_CALLS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 /// Cryptographic path identifier for LSM contexts.  Policy decisions must not
 /// be keyed by a forgeable FNV hash: an attacker who can choose a colliding
 /// path could otherwise alias another policy entry.  The first eight bytes of
@@ -126,6 +130,11 @@ pub(crate) fn sync_acct_target_handle(
 /// practical collision attack.
 #[inline]
 pub(crate) fn hash_path(path: &str) -> u64 {
+    #[cfg(test)]
+    {
+        // Test-only call counter, never an identity. lint-fetch-add: allow
+        TEST_HASH_PATH_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     let digest = kernel_crypto::sha256::Sha256::digest(path.as_bytes());
     u64::from_le_bytes(
         digest[..8]
@@ -449,6 +458,17 @@ pub(crate) struct VfsSharedRegistry {
     /// `Mount` has a clear intrusive retirement slot before entering any
     /// `topology::write()` mutation.
     pub(crate) has_pending_intrusive_retire: core::sync::atomic::AtomicBool,
+    /// Weak registry of live non-directory open-file breadcrumbs keyed by
+    /// `(fs_id, ino, reg_id)` for O(log F) live rename tracking of `/proc/PID/fd/N`
+    /// and `/dev/fd/N` without any directory scan or BFS.
+    pub(crate) open_fd_locations: RwLock<
+        mm::AdmittedMap<(u64, u64, u64), alloc::sync::Weak<crate::traits::OpenFdBreadcrumb>>,
+    >,
+    /// Monotonic registration ID counter for `open_fd_locations`.
+    pub(crate) next_open_fd_reg_id: core::sync::atomic::AtomicU64,
+    /// Set if an `OpenFdBreadcrumb::drop` could not immediately acquire
+    /// `open_fd_locations.write()`, prompting the next lookup/update to prune.
+    pub(crate) open_fd_locations_dirty: core::sync::atomic::AtomicBool,
     pub(crate) _charge: mm::HeapCharge,
 }
 

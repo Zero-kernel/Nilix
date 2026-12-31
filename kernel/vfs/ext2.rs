@@ -20447,6 +20447,14 @@ impl Ext2Fs {
 }
 
 impl FileSystem for Ext2Fs {
+    fn is_disk_backed_fs(&self) -> bool {
+        true
+    }
+
+    fn retires_watches_and_handles_on_unlink(&self) -> bool {
+        true
+    }
+
     fn supports_idmap(&self) -> bool {
         true
     }
@@ -27069,6 +27077,11 @@ impl Inode for Ext2Inode {
     }
 
     fn is_disk_backed(&self) -> bool {
+        true
+    }
+
+    fn mark_unlinked_for_watch_retire(&self) -> bool {
+        self.unlinked.store(true, Ordering::Release);
         true
     }
 
