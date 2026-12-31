@@ -1641,6 +1641,29 @@ impl NvmeControllerState {
     }
 }
 
+/// Quarantine (leak) DMA buffers when hardware quiescence could not be proven
+/// (`dma_quarantined == true`), or scrub and drop them once DMA is proven
+/// stopped.
+fn dispose_dma_buf_with_quarantine<B: NvmePoolDmaBuf>(
+    dma_quarantined: &AtomicBool,
+    bounce: B,
+    prp_buf: Option<B>,
+) {
+    if dma_quarantined.load(Ordering::Acquire) {
+        core::mem::forget(bounce);
+        if let Some(p) = prp_buf {
+            core::mem::forget(p);
+        }
+    } else {
+        bounce.scrub_all();
+        drop(bounce);
+        if let Some(p) = prp_buf {
+            p.scrub_all();
+            drop(p);
+        }
+    }
+}
+
 /// Active NVMe namespace block device (`/dev/nvme0n1`).
 pub struct NvmeNamespaceDevice {
     name: &'static str,
@@ -1805,19 +1828,7 @@ impl NvmeNamespaceDevice {
     /// recovery or quiesce has either proven `CSTS.RDY == 0` or raised
     /// `self.dma_quarantined`.
     fn dispose_dma_after_error(&self, bounce: DmaBuffer, prp_buf: Option<DmaBuffer>) {
-        if self.dma_quarantined.load(Ordering::Acquire) {
-            core::mem::forget(bounce);
-            if let Some(p) = prp_buf {
-                core::mem::forget(p);
-            }
-        } else {
-            bounce.scrub_all();
-            drop(bounce);
-            if let Some(p) = prp_buf {
-                p.scrub_all();
-                drop(p);
-            }
-        }
+        dispose_dma_buf_with_quarantine(&self.dma_quarantined, bounce, prp_buf);
     }
 
     /// Attempt to prove DMA quiescence: disable controller (`CSTS.RDY == 0`),
@@ -3459,5 +3470,573 @@ mod tests {
         assert!(pool
             .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::Data)
             .is_none());
+    }
+
+    #[test]
+    fn audit_432_nvme_malformed_sq_head_marks_fatal_without_updating_sq_head() {
+        const DEPTH: u16 = 8;
+        let mut sq_mem =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut cq_mem =
+            alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db = alloc::boxed::Box::new(0u32);
+        let mut cq_db = alloc::boxed::Box::new(0u32);
+        let sq_ptr = sq_mem.as_mut_ptr();
+        let cq_ptr = cq_mem.as_mut_ptr();
+        let sq_db_ptr: *mut u32 = &mut *sq_db;
+        let cq_db_ptr: *mut u32 = &mut *cq_db;
+
+        let io_q = unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_ptr,
+                cq_ptr as *const NvmeCompletionEntry,
+                sq_db_ptr,
+                cq_db_ptr,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        };
+        let resetting = AtomicBool::new(false);
+
+        // Seed slot 0 in-flight at sq_head=0, then complete validly with sq_head=2.
+        let cid0 = encode_cid(0, 1);
+        {
+            let mut inner = io_q.inner.lock();
+            inner.slots[0].in_use = true;
+            inner.slots[0].completed = false;
+            inner.slots[0].expected_cid = cid0;
+            inner.slots[0].tag = 1;
+            inner.sq_tail = 2;
+            inner.in_flight = 1;
+            io_q.slot_states[0].store(NVME_SLOT_IN_FLIGHT, Ordering::Release);
+        }
+        unsafe {
+            write_volatile(
+                cq_ptr,
+                NvmeCompletionEntry {
+                    dw0: 0,
+                    dw1: 0,
+                    sq_head: 2,
+                    sq_id: 1,
+                    cid: cid0,
+                    status: 1, // phase=true, SC=0
+                },
+            );
+        }
+        let (completed, fatal) = io_q.drain_cq(true, &resetting);
+        assert_eq!(completed, 1);
+        assert!(!fatal);
+        assert_eq!(io_q.inner.lock().sq_head, 2);
+        assert!(!io_q.inner.lock().fatal);
+
+        // Now seed slot 1 in-flight and inject a CQE with malformed `sq_head == DEPTH`
+        // (even though `sq_id`, `cid`, and `phase` are all otherwise valid).
+        let cid1 = encode_cid(1, 1);
+        {
+            let mut inner = io_q.inner.lock();
+            inner.slots[1].in_use = true;
+            inner.slots[1].completed = false;
+            inner.slots[1].expected_cid = cid1;
+            inner.slots[1].tag = 1;
+            inner.sq_tail = 3;
+            inner.in_flight = 1;
+            io_q.slot_states[1].store(NVME_SLOT_IN_FLIGHT, Ordering::Release);
+        }
+        unsafe {
+            write_volatile(
+                cq_ptr.add(1),
+                NvmeCompletionEntry {
+                    dw0: 0,
+                    dw1: 0,
+                    sq_head: DEPTH, // invalid: >= inner.depth
+                    sq_id: 1,
+                    cid: cid1,
+                    status: 1, // phase=true
+                },
+            );
+        }
+        let (completed_bad, fatal_bad) = io_q.drain_cq(true, &resetting);
+        assert_eq!(completed_bad, 0);
+        assert!(
+            fatal_bad,
+            "cqe.sq_head >= inner.depth must mark queue fatal"
+        );
+        {
+            let inner = io_q.inner.lock();
+            assert!(inner.fatal);
+            assert_eq!(
+                inner.sq_head, 2,
+                "malformed cqe.sq_head must leave inner.sq_head unchanged"
+            );
+            assert!(
+                !inner.slots[1].completed,
+                "malformed CQE must not mark slot completed"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_432_nvme_submission_backpressure_waits_and_times_out_busy() {
+        use crate::request_wait::{
+            install_test_thread_clock, install_test_wait_hooks, BlockIoWaitHooks, BlockWaitStep,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        // Part 1: Filling all `depth - 1` (3) submission slots exercises the
+        // submission backpressure loop; a 4th concurrent submitter waits until
+        // a slot frees and then completes cleanly.
+        const DEPTH: u16 = 4; // max_inflight = depth - 1 = 3
+        let mut sq_mem =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut cq_mem =
+            alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db = alloc::boxed::Box::new(0u32);
+        let mut cq_db = alloc::boxed::Box::new(0u32);
+        let sq_ptr = sq_mem.as_mut_ptr();
+        let cq_ptr = cq_mem.as_mut_ptr();
+        let sq_db_ptr: *mut u32 = &mut *sq_db;
+        let cq_db_ptr: *mut u32 = &mut *cq_db;
+
+        let io_q = Arc::new(unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_ptr,
+                cq_ptr as *const NvmeCompletionEntry,
+                sq_db_ptr,
+                cq_db_ptr,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        });
+        let online = Arc::new(AtomicBool::new(true));
+        let resetting = Arc::new(AtomicBool::new(false));
+        let recovery_gen = Arc::new(AtomicU64::new(3));
+
+        let sq_addr = sq_ptr as usize;
+        let cq_addr = cq_ptr as usize;
+        let sq_db_addr = sq_db_ptr as usize;
+        let dev_thread = thread::spawn(move || {
+            let sq = sq_addr as *const NvmeSubmissionEntry;
+            let cq = cq_addr as *mut NvmeCompletionEntry;
+            let sq_db_p = sq_db_addr as *const u32;
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            // Wait until all `depth - 1 = 3` slots are saturated (`sq_db == 3`).
+            while unsafe { read_volatile(sq_db_p) } != 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out saturating 3 NVMe slots"
+                );
+                thread::yield_now();
+            }
+            // Brief pause to ensure the 4th submitter hits the full-queue backpressure path
+            // and cannot advance `sq_db` past 3 while all 3 slots are occupied.
+            thread::sleep(Duration::from_millis(2));
+            assert_eq!(unsafe { read_volatile(sq_db_p) }, 3);
+
+            // Complete slot 0 only (advancing sq_head=1) so the 4th submitter can claim slot 0
+            // and wrap `sq_tail` from 3 -> 0.
+            let cmd0 = unsafe { read_volatile(sq.add(0)) };
+            let cid0 = (cmd0.cdw0 >> 16) as u16;
+            unsafe {
+                write_volatile(
+                    cq.add(0),
+                    NvmeCompletionEntry {
+                        dw0: cmd0.cdw10 ^ 0x1111_0000,
+                        dw1: 0,
+                        sq_head: 1,
+                        sq_id: 1,
+                        cid: cid0,
+                        status: 1,
+                    },
+                );
+            }
+
+            // Wait for the 4th submitter to submit (wrapping `sq_db` from 3 -> 0).
+            while unsafe { read_volatile(sq_db_p) } != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "4th submitter did not exit backpressure after slot freed"
+                );
+                thread::yield_now();
+            }
+
+            // Complete remaining 3 commands (SQ indices 1, 2, 3).
+            for (i, sq_idx) in [1usize, 2, 3].into_iter().enumerate() {
+                let cmd = unsafe { read_volatile(sq.add(sq_idx)) };
+                let cid = (cmd.cdw0 >> 16) as u16;
+                let cq_idx = i + 1;
+                let next_sq_head = ((sq_idx + 1) % (DEPTH as usize)) as u16;
+                unsafe {
+                    write_volatile(
+                        cq.add(cq_idx),
+                        NvmeCompletionEntry {
+                            dw0: cmd.cdw10 ^ 0x1111_0000,
+                            dw1: 0,
+                            sq_head: next_sq_head,
+                            sq_id: 1,
+                            cid,
+                            status: 1,
+                        },
+                    );
+                }
+            }
+        });
+
+        let mut handles = Vec::new();
+        for lane in 0..4u64 {
+            let q = Arc::clone(&io_q);
+            let on = Arc::clone(&online);
+            let rst = Arc::clone(&resetting);
+            let rg = Arc::clone(&recovery_gen);
+            let lba = 500 + lane;
+            handles.push(thread::spawn(move || {
+                let res = q.submit_and_wait(&on, &rst, &rg, IoWaitMode::PollOnly, |cid| {
+                    NvmeSubmissionEntry::rw(NVME_IO_READ, cid, 1, lba, 1, 0x4000, 0)
+                });
+                (lba, res)
+            }));
+        }
+        for h in handles {
+            let (lba, res) = h.join().unwrap();
+            let cqe = res.expect("all 4 commands must succeed across depth-1=3 backpressure");
+            assert_eq!(cqe.dw0, (lba as u32) ^ 0x1111_0000);
+        }
+        dev_thread.join().unwrap();
+
+        // Part 2: Saturated queue (`in_flight == depth - 1`) with no completions
+        // returns `Err((BlockError::Busy, CommandFailure::Completed, current_gen))`
+        // on submit timeout in both PollOnly and SleepIfPreemptible modes.
+        let mut sq_mem2 =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let cq_mem2 =
+            alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db2 = alloc::boxed::Box::new(0u32);
+        let mut cq_db2 = alloc::boxed::Box::new(0u32);
+        let io_q2 = unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_mem2.as_mut_ptr(),
+                cq_mem2.as_ptr(),
+                &mut *sq_db2,
+                &mut *cq_db2,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        };
+        {
+            let mut inner = io_q2.inner.lock();
+            for slot in 0..((DEPTH - 1) as usize) {
+                inner.slots[slot].in_use = true;
+                inner.slots[slot].expected_cid = encode_cid(slot, 1);
+                io_q2.slot_states[slot].store(NVME_SLOT_IN_FLIGHT, Ordering::Release);
+            }
+            inner.sq_tail = DEPTH - 1;
+            inner.sq_head = 0;
+            inner.in_flight = (DEPTH - 1) as usize;
+        }
+        let online2 = AtomicBool::new(true);
+        let resetting2 = AtomicBool::new(false);
+        let recovery_gen2 = AtomicU64::new(42);
+
+        static BUSY_CLOCK_NS: AtomicU64 = AtomicU64::new(0);
+        fn advancing_timeout_clock() -> u64 {
+            BUSY_CLOCK_NS.fetch_add(
+                crate::request_wait::REQUEST_WAIT_TIMEOUT_NS + 1,
+                Ordering::SeqCst,
+            )
+        }
+        BUSY_CLOCK_NS.store(1_000, Ordering::SeqCst);
+        let _clk = install_test_thread_clock(advancing_timeout_clock);
+
+        let err_poll = io_q2.submit_and_wait(
+            &online2,
+            &resetting2,
+            &recovery_gen2,
+            IoWaitMode::PollOnly,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        );
+        assert_eq!(
+            err_poll,
+            Err((BlockError::Busy, CommandFailure::Completed, 42))
+        );
+
+        static SLEEP_BUSY_WAITS: AtomicUsize = AtomicUsize::new(0);
+        fn busy_can_sleep() -> bool {
+            true
+        }
+        fn busy_epoch(_ch: u64) -> u64 {
+            0
+        }
+        fn busy_wait_since(_ch: u64, _expected: u64, _timeout_ns: u64) -> BlockWaitStep {
+            SLEEP_BUSY_WAITS.fetch_add(1, Ordering::SeqCst);
+            BlockWaitStep::TimedOut
+        }
+        fn busy_wake_all(_ch: u64) {}
+
+        SLEEP_BUSY_WAITS.store(0, Ordering::SeqCst);
+        let _hooks = install_test_wait_hooks(BlockIoWaitHooks {
+            can_sleep: busy_can_sleep,
+            wake_epoch: busy_epoch,
+            wait_since: busy_wait_since,
+            wake_all: busy_wake_all,
+        });
+        let err_sleep = io_q2.submit_and_wait(
+            &online2,
+            &resetting2,
+            &recovery_gen2,
+            IoWaitMode::SleepIfPreemptible,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        );
+        assert_eq!(
+            err_sleep,
+            Err((BlockError::Busy, CommandFailure::Completed, 42))
+        );
+        assert!(SLEEP_BUSY_WAITS.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn audit_432_nvme_recovery_gen_mismatch_and_dma_quarantine() {
+        use crate::request_wait::install_test_thread_clock;
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        struct TrackedNvmeBuf {
+            mem: alloc::boxed::Box<[u8]>,
+            scrubs: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl NvmePoolDmaBuf for TrackedNvmeBuf {
+            fn iova(&self) -> u64 {
+                self.mem.as_ptr() as u64
+            }
+            fn virt_ptr(&self) -> *mut u8 {
+                self.mem.as_ptr() as *mut u8
+            }
+            fn size(&self) -> usize {
+                self.mem.len()
+            }
+            fn is_iommu_mapped(&self) -> bool {
+                true
+            }
+            fn scrub_all(&self) {
+                self.scrubs.fetch_add(1, Ordering::SeqCst);
+                unsafe { scrub_volatile_zero(self.virt_ptr(), self.size()) };
+            }
+        }
+        impl Drop for TrackedNvmeBuf {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        const DEPTH: u16 = 8;
+
+        // Part 1: Bumping `recovery_gen` while a command is in-flight
+        // (`submit_gen != recovery_gen`) during a failed quiesce aborts the
+        // waiter with the exact submission generation (`submit_gen = 10`,
+        // live `recovery_gen = 11`) and routes its DMA buffers to quarantine
+        // rather than reusing or freeing them unsafely.
+        let mut sq_mem =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let cq_mem = alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db = alloc::boxed::Box::new(0u32);
+        let mut cq_db = alloc::boxed::Box::new(0u32);
+        let sq_db_ptr: *mut u32 = &mut *sq_db;
+        let io_q = Arc::new(unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_mem.as_mut_ptr(),
+                cq_mem.as_ptr(),
+                sq_db_ptr,
+                &mut *cq_db,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        });
+        let online = Arc::new(AtomicBool::new(true));
+        let resetting = Arc::new(AtomicBool::new(false));
+        let dma_quarantined = Arc::new(AtomicBool::new(false));
+        let recovery_gen = Arc::new(AtomicU64::new(10));
+        let dma_pool = Arc::new(Mutex::new(NvmeDmaPool::<TrackedNvmeBuf>::new()));
+
+        let scrubs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let bounce = TrackedNvmeBuf {
+            mem: alloc::vec![0xABu8; NVME_PAGE_SIZE].into_boxed_slice(),
+            scrubs: Arc::clone(&scrubs),
+            drops: Arc::clone(&drops),
+        };
+        let prp = TrackedNvmeBuf {
+            mem: alloc::vec![0xCDu8; NVME_PAGE_SIZE].into_boxed_slice(),
+            scrubs: Arc::clone(&scrubs),
+            drops: Arc::clone(&drops),
+        };
+
+        let sq_db_addr = sq_db_ptr as usize;
+        let q_quiesce = Arc::clone(&io_q);
+        let on_quiesce = Arc::clone(&online);
+        let dq_quiesce = Arc::clone(&dma_quarantined);
+        let rg_quiesce = Arc::clone(&recovery_gen);
+        let pool_quiesce = Arc::clone(&dma_pool);
+        let killer = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while unsafe { read_volatile(sq_db_addr as *const u32) } < 1 {
+                assert!(Instant::now() < deadline, "command never submitted");
+                thread::yield_now();
+            }
+            // Mirror `quiesce_locked` + `handle_io_failure` fail-closed ordering:
+            // raise `dma_quarantined` and quarantine pool/queue BEFORE bumping
+            // `recovery_gen` from 10 -> 11.
+            on_quiesce.store(false, Ordering::Release);
+            dq_quiesce.store(true, Ordering::Release);
+            fence(Ordering::SeqCst);
+            pool_quiesce.lock().quarantine();
+            q_quiesce.quarantine();
+            rg_quiesce.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let io_res = io_q.submit_and_wait(
+            &online,
+            &resetting,
+            &recovery_gen,
+            IoWaitMode::PollOnly,
+            |cid| NvmeSubmissionEntry::rw(NVME_IO_READ, cid, 1, 0, 1, bounce.iova(), 0),
+        );
+        killer.join().unwrap();
+
+        let (err, failure, submit_gen) = io_res.expect_err("quarantined in-flight I/O must fail");
+        assert_eq!(err, BlockError::Offline);
+        assert_eq!(failure, CommandFailure::Completed);
+        assert_eq!(submit_gen, 10);
+        assert_ne!(
+            submit_gen,
+            recovery_gen.load(Ordering::Acquire),
+            "in-flight submission must observe submit_gen != live recovery_gen"
+        );
+        assert!(dma_quarantined.load(Ordering::Acquire));
+
+        // Route aborted bounce + PRP buffers through quarantine disposal:
+        // must NOT scrub or drop them back to the allocator, and late pool
+        // pushes must also quarantine rather than reuse.
+        dispose_dma_buf_with_quarantine(&dma_quarantined, bounce, Some(prp));
+        let late_buf = TrackedNvmeBuf {
+            mem: alloc::vec![0xEFu8; NVME_PAGE_SIZE].into_boxed_slice(),
+            scrubs: Arc::clone(&scrubs),
+            drops: Arc::clone(&drops),
+        };
+        dma_pool
+            .lock()
+            .push_scrubbed(NvmeDmaPoolMode::IommuActive, late_buf, NvmeBufKind::Data);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "quarantined DMA buffers must never be freed back to allocator"
+        );
+        assert_eq!(
+            scrubs.load(Ordering::SeqCst),
+            0,
+            "quarantined DMA buffers must not be touched/scrubbed while device may still DMA"
+        );
+        assert!(dma_pool
+            .lock()
+            .try_pop(
+                NvmeDmaPoolMode::IommuActive,
+                NVME_PAGE_SIZE,
+                NvmeBufKind::Data
+            )
+            .is_none());
+
+        // Part 2: When `recovery_gen` bumps while waiting in Phase 1 (`resetting`),
+        // `submit_and_wait` captures the post-recovery generation strictly inside
+        // `self.inner.lock()` (never reporting the stale pre-reset generation).
+        let mut sq_mem2 =
+            alloc::vec![NvmeSubmissionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let cq_mem2 =
+            alloc::vec![NvmeCompletionEntry::default(); DEPTH as usize].into_boxed_slice();
+        let mut sq_db2 = alloc::boxed::Box::new(0u32);
+        let mut cq_db2 = alloc::boxed::Box::new(0u32);
+        let sq_db2_ptr: *mut u32 = &mut *sq_db2;
+        let io_q2 = Arc::new(unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                DEPTH,
+                sq_mem2.as_mut_ptr(),
+                cq_mem2.as_ptr(),
+                sq_db2_ptr,
+                &mut *cq_db2,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        });
+        let online2 = Arc::new(AtomicBool::new(true));
+        let resetting2 = Arc::new(AtomicBool::new(true));
+        let recovery_gen2 = Arc::new(AtomicU64::new(5));
+
+        static GEN2_PHASE1_ENTERED: AtomicBool = AtomicBool::new(false);
+        static GEN2_SQ_DB_PTR: AtomicUsize = AtomicUsize::new(0);
+        static GEN2_CLOCK_NS: AtomicU64 = AtomicU64::new(0);
+        GEN2_PHASE1_ENTERED.store(false, Ordering::SeqCst);
+        GEN2_SQ_DB_PTR.store(sq_db2_ptr as usize, Ordering::SeqCst);
+        GEN2_CLOCK_NS.store(1_000, Ordering::SeqCst);
+
+        fn gen_timeout_clock() -> u64 {
+            GEN2_PHASE1_ENTERED.store(true, Ordering::Release);
+            let db_ptr = GEN2_SQ_DB_PTR.load(Ordering::Acquire) as *const u32;
+            if !db_ptr.is_null() && unsafe { read_volatile(db_ptr) } >= 1 {
+                GEN2_CLOCK_NS.fetch_add(
+                    crate::request_wait::REQUEST_WAIT_TIMEOUT_NS / 2 + 1,
+                    Ordering::SeqCst,
+                )
+            } else {
+                GEN2_CLOCK_NS.load(Ordering::SeqCst)
+            }
+        }
+
+        let rst2 = Arc::clone(&resetting2);
+        let rg2 = Arc::clone(&recovery_gen2);
+        let unblocker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !GEN2_PHASE1_ENTERED.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "Phase 1 never entered");
+                thread::yield_now();
+            }
+            rg2.store(6, Ordering::SeqCst);
+            rst2.store(false, Ordering::Release);
+        });
+
+        let _clk = install_test_thread_clock(gen_timeout_clock);
+
+        let res2 = io_q2.submit_and_wait(
+            &online2,
+            &resetting2,
+            &recovery_gen2,
+            IoWaitMode::PollOnly,
+            |cid| NvmeSubmissionEntry::flush(cid, 1),
+        );
+        unblocker.join().unwrap();
+        GEN2_SQ_DB_PTR.store(0, Ordering::SeqCst);
+        assert_eq!(
+            res2,
+            Err((BlockError::Io, CommandFailure::Timeout, 6)),
+            "in-lock capture must report post-reset submit_gen=6, never stale pre-reset gen=5"
+        );
+
+        // Contrast: when `dma_quarantined == false` (quiescence proven),
+        // `dispose_dma_buf_with_quarantine` scrubs and drops cleanly.
+        let safe_q = AtomicBool::new(false);
+        let safe_scrubs = Arc::new(AtomicUsize::new(0));
+        let safe_drops = Arc::new(AtomicUsize::new(0));
+        let safe_buf = TrackedNvmeBuf {
+            mem: alloc::vec![0x99u8; NVME_PAGE_SIZE].into_boxed_slice(),
+            scrubs: Arc::clone(&safe_scrubs),
+            drops: Arc::clone(&safe_drops),
+        };
+        dispose_dma_buf_with_quarantine(&safe_q, safe_buf, None);
+        assert_eq!(safe_scrubs.load(Ordering::SeqCst), 1);
+        assert_eq!(safe_drops.load(Ordering::SeqCst), 1);
     }
 }

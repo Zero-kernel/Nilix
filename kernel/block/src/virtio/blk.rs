@@ -5124,4 +5124,539 @@ mod tests {
             "interrupts must be re-suppressed once no sleepable waiters remain"
         );
     }
+
+    #[test]
+    fn audit_432_virtio_blk_submission_backpressure_waits_and_times_out_busy() {
+        use crate::request_wait::{
+            install_test_thread_clock, install_test_wait_hooks, BlockIoWaitHooks, BlockWaitStep,
+        };
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        // Part 1: Queue size 16 holds at most `16 / 3 = 5` simultaneous 3-desc I/O
+        // chains (15 descriptors, leaving 1 < 3). Submitting 6 concurrent reads
+        // forces the 6th through submission backpressure until 1 completes.
+        let (core, _backing) = build_host_virtio_core(16);
+        let scrubs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let core_dev = Arc::clone(&core);
+        let dev_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // Wait until all 5 slots are saturated (`avail.idx == 5`).
+            while unsafe { read_volatile(&(*core_dev.queue.avail).idx) } < 5 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out saturating 5 virtio-blk request chains"
+                );
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(2));
+            assert_eq!(unsafe { read_volatile(&(*core_dev.queue.avail).idx) }, 5);
+            assert!(
+                core_dev.queue.available_descs() < 3,
+                "5 x 3-desc chains must leave < 3 descriptors available"
+            );
+
+            // Complete ONLY chain 0 so the 6th request exits backpressure.
+            let complete_avail = |avail_pos: usize, used_pos: usize| unsafe {
+                let head = read_volatile(
+                    (*core_dev.queue.avail)
+                        .ring
+                        .as_ptr()
+                        .add(avail_pos % core_dev.queue.size as usize),
+                );
+                let d0 = *core_dev.queue.desc(head);
+                let d1 = *core_dev.queue.desc(d0.next);
+                let d2 = *core_dev.queue.desc(d1.next);
+                let hdr = read_volatile(d0.addr as *const VirtioBlkReqHeader);
+                let fill = (hdr.sector as u8).wrapping_add(0x20);
+                core::ptr::write_bytes(d1.addr as *mut u8, fill, d1.len as usize);
+                write_volatile(d2.addr as *mut u8, 0u8);
+                let used = core_dev.queue.used;
+                write_volatile(
+                    (*used)
+                        .ring
+                        .as_mut_ptr()
+                        .add(used_pos % core_dev.queue.size as usize),
+                    VringUsedElem {
+                        id: u32::from(head),
+                        len: d1.len + 1,
+                    },
+                );
+                mb();
+                write_volatile(&mut (*used).idx, (used_pos + 1) as u16);
+            };
+            complete_avail(0, 0);
+
+            // 6th request must now claim the freed chain and post `avail.idx == 6`.
+            while unsafe { read_volatile(&(*core_dev.queue.avail).idx) } < 6 {
+                assert!(
+                    Instant::now() < deadline,
+                    "6th request did not submit after slot freed"
+                );
+                thread::yield_now();
+            }
+            for i in 1..6usize {
+                complete_avail(i, i);
+            }
+        });
+
+        let mut handles = Vec::new();
+        for sector in 1..=6u64 {
+            let c = Arc::clone(&core);
+            let s = Arc::clone(&scrubs);
+            let d = Arc::clone(&drops);
+            handles.push(thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                let res = c.do_request_with(
+                    sector,
+                    sector,
+                    SyncRequestData::Read(&mut buf),
+                    IoWaitMode::PollOnly,
+                    || DmaPoolMode::IommuActive,
+                    |sz| -> Result<FakeDmaBuf, ()> {
+                        Ok(FakeDmaBuf::new(sz, true, 0, Arc::clone(&s), Arc::clone(&d)))
+                    },
+                    || {},
+                    |_| Err(BlockError::Offline),
+                );
+                (sector, res, buf)
+            }));
+        }
+        for h in handles {
+            let (sector, res, buf) = h.join().unwrap();
+            assert_eq!(res, Ok(512));
+            let expected = (sector as u8).wrapping_add(0x20);
+            assert!(buf.iter().all(|&b| b == expected));
+        }
+        dev_thread.join().unwrap();
+
+        // Part 2: Permanently saturated descriptors return `Err(BlockError::Busy)`
+        // on submit timeout without triggering a device reset (both PollOnly and
+        // SleepIfPreemptible).
+        let (full_core, _full_backing) = build_host_virtio_core(16);
+        while full_core.queue.available_descs() >= 3 {
+            assert!(full_core.queue.alloc_desc().is_some());
+        }
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        let scrubs2 = Arc::new(AtomicUsize::new(0));
+        let drops2 = Arc::new(AtomicUsize::new(0));
+
+        static VIRTIO_BUSY_CLOCK: AtomicU64 = AtomicU64::new(0);
+        fn virtio_busy_clock() -> u64 {
+            VIRTIO_BUSY_CLOCK.fetch_add(
+                crate::request_wait::REQUEST_WAIT_TIMEOUT_NS + 1,
+                Ordering::SeqCst,
+            )
+        }
+        VIRTIO_BUSY_CLOCK.store(1_000, Ordering::SeqCst);
+        let _clk = install_test_thread_clock(virtio_busy_clock);
+
+        let mut dst = [0u8; 512];
+        let rc_poll = Arc::clone(&reset_calls);
+        let res_poll = full_core.do_request_with(
+            0,
+            0,
+            SyncRequestData::Read(&mut dst),
+            IoWaitMode::PollOnly,
+            || DmaPoolMode::IommuActive,
+            |sz| -> Result<FakeDmaBuf, ()> {
+                Ok(FakeDmaBuf::new(
+                    sz,
+                    true,
+                    0,
+                    Arc::clone(&scrubs2),
+                    Arc::clone(&drops2),
+                ))
+            },
+            || {},
+            |_| {
+                rc_poll.fetch_add(1, Ordering::SeqCst);
+                Err(BlockError::Offline)
+            },
+        );
+        assert_eq!(res_poll, Err(BlockError::Busy));
+        assert_eq!(
+            reset_calls.load(Ordering::SeqCst),
+            0,
+            "submit backpressure timeout must not trigger device reset"
+        );
+
+        static VIRTIO_BUSY_SLEEPS: AtomicUsize = AtomicUsize::new(0);
+        fn vb_can_sleep() -> bool {
+            true
+        }
+        fn vb_epoch(_ch: u64) -> u64 {
+            0
+        }
+        fn vb_wait_since(_ch: u64, _expected: u64, _timeout_ns: u64) -> BlockWaitStep {
+            VIRTIO_BUSY_SLEEPS.fetch_add(1, Ordering::SeqCst);
+            BlockWaitStep::TimedOut
+        }
+        fn vb_wake_all(_ch: u64) {}
+
+        VIRTIO_BUSY_SLEEPS.store(0, Ordering::SeqCst);
+        let _hooks = install_test_wait_hooks(BlockIoWaitHooks {
+            can_sleep: vb_can_sleep,
+            wake_epoch: vb_epoch,
+            wait_since: vb_wait_since,
+            wake_all: vb_wake_all,
+        });
+        let rc_sleep = Arc::clone(&reset_calls);
+        let res_sleep = full_core.do_request_with(
+            0,
+            0,
+            SyncRequestData::Read(&mut dst),
+            IoWaitMode::SleepIfPreemptible,
+            || DmaPoolMode::IommuActive,
+            |sz| -> Result<FakeDmaBuf, ()> {
+                Ok(FakeDmaBuf::new(
+                    sz,
+                    true,
+                    0,
+                    Arc::clone(&scrubs2),
+                    Arc::clone(&drops2),
+                ))
+            },
+            || {},
+            |_| {
+                rc_sleep.fetch_add(1, Ordering::SeqCst);
+                Err(BlockError::Offline)
+            },
+        );
+        assert_eq!(res_sleep, Err(BlockError::Busy));
+        assert!(VIRTIO_BUSY_SLEEPS.load(Ordering::SeqCst) >= 1);
+        assert_eq!(reset_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn audit_432_virtio_blk_timeout_drains_full_used_ring_and_quarantines_hang() {
+        use crate::request_wait::{
+            install_test_thread_clock, install_test_wait_hooks, BlockIoWaitHooks, BlockWaitStep,
+        };
+
+        // Part 1: Late completion sitting behind 4 other used-ring entries
+        // (5th entry > 4-entry batch size) is recovered by the full post-timeout
+        // drain WITHOUT falsely resetting the device.
+        let (core, _backing) = build_host_virtio_core(32);
+        let scrubs = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+
+        // Seed 4 synthetic in-flight flush slots (slots 0..4) occupying 2 descs each.
+        let mut synthetic_heads = [0u16; 4];
+        {
+            let mut buffers = core.req_buffers.lock();
+            for (slot_idx, head_out) in synthetic_heads.iter_mut().enumerate() {
+                let d0 = core.queue.alloc_desc().expect("d0");
+                let d1 = core.queue.alloc_desc().expect("d1");
+                *head_out = d0;
+                let hdr_dma =
+                    FakeDmaBuf::new(4096, true, 0, Arc::clone(&scrubs), Arc::clone(&drops));
+                let gen = core.next_req_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                buffers[slot_idx].in_use = true;
+                buffers[slot_idx].generation = gen;
+                buffers[slot_idx].completion = None;
+                buffers[slot_idx].pending = Some(RequestMeta {
+                    head: d0,
+                    desc_chain: [d0, d1, 0],
+                    desc_count: 2,
+                    header_status_dma: hdr_dma,
+                    header_size: core::mem::size_of::<VirtioBlkReqHeader>(),
+                    kind: RequestKind::Flush,
+                    abandoned: false,
+                });
+                core.slot_states[slot_idx].store(SLOT_IN_FLIGHT, Ordering::Release);
+            }
+        }
+
+        static LATE_CLOCK_NS: AtomicU64 = AtomicU64::new(0);
+        static LATE_POSTED: AtomicBool = AtomicBool::new(false);
+        static LATE_CORE_PTR: AtomicUsize = AtomicUsize::new(0);
+        static LATE_SYNTH_HEADS: [AtomicU16; 4] = [
+            AtomicU16::new(0),
+            AtomicU16::new(0),
+            AtomicU16::new(0),
+            AtomicU16::new(0),
+        ];
+
+        for (i, &h) in synthetic_heads.iter().enumerate() {
+            LATE_SYNTH_HEADS[i].store(h, Ordering::SeqCst);
+        }
+        LATE_CLOCK_NS.store(1_000, Ordering::SeqCst);
+        LATE_POSTED.store(false, Ordering::SeqCst);
+        LATE_CORE_PTR.store(Arc::as_ptr(&core) as usize, Ordering::SeqCst);
+
+        fn late_clock() -> u64 {
+            LATE_CLOCK_NS.load(Ordering::SeqCst)
+        }
+        fn late_can_sleep() -> bool {
+            true
+        }
+        fn late_epoch(_ch: u64) -> u64 {
+            0
+        }
+        fn late_wait_since(_ch: u64, _expected: u64, _timeout_ns: u64) -> BlockWaitStep {
+            if !LATE_POSTED.swap(true, Ordering::SeqCst) {
+                // SAFETY: `core` stays alive on this thread's stack across `do_request_with`.
+                let core_ref = unsafe {
+                    &*(LATE_CORE_PTR.load(Ordering::SeqCst) as *const VirtioBlkCore<FakeDmaBuf>)
+                };
+                unsafe {
+                    let used = core_ref.queue.used;
+                    // Post 4 synthetic completions first (indices 0..4), then our
+                    // target Read completion LAST at index 4 (5th entry > batch size 4).
+                    for i in 0..4usize {
+                        write_volatile(
+                            (*used).ring.as_mut_ptr().add(i),
+                            VringUsedElem {
+                                id: u32::from(LATE_SYNTH_HEADS[i].load(Ordering::SeqCst)),
+                                len: 1,
+                            },
+                        );
+                    }
+                    let target_head = read_volatile((*core_ref.queue.avail).ring.as_ptr());
+                    let d0 = *core_ref.queue.desc(target_head);
+                    let d1 = *core_ref.queue.desc(d0.next);
+                    let d2 = *core_ref.queue.desc(d1.next);
+                    core::ptr::write_bytes(d1.addr as *mut u8, 0x7A, d1.len as usize);
+                    write_volatile(d2.addr as *mut u8, 0u8);
+                    write_volatile(
+                        (*used).ring.as_mut_ptr().add(4),
+                        VringUsedElem {
+                            id: u32::from(target_head),
+                            len: d1.len + 1,
+                        },
+                    );
+                    mb();
+                    write_volatile(&mut (*used).idx, 5);
+                }
+                // Expire the request wait deadline immediately so `wait_for_slot`
+                // returns `None` and forces the post-timeout full-ring drain!
+                LATE_CLOCK_NS.store(
+                    1_000 + crate::request_wait::REQUEST_WAIT_TIMEOUT_NS + 1_000,
+                    Ordering::SeqCst,
+                );
+            }
+            BlockWaitStep::TimedOut
+        }
+        fn late_wake_all(_ch: u64) {}
+
+        let _clk = install_test_thread_clock(late_clock);
+        let _hooks = install_test_wait_hooks(BlockIoWaitHooks {
+            can_sleep: late_can_sleep,
+            wake_epoch: late_epoch,
+            wait_since: late_wait_since,
+            wake_all: late_wake_all,
+        });
+
+        let mut out = [0u8; 512];
+        let rc_late = Arc::clone(&reset_calls);
+        let late_res = core.do_request_with(
+            7,
+            7,
+            SyncRequestData::Read(&mut out),
+            IoWaitMode::SleepIfPreemptible,
+            || DmaPoolMode::IommuActive,
+            |sz| -> Result<FakeDmaBuf, ()> {
+                Ok(FakeDmaBuf::new(
+                    sz,
+                    true,
+                    0,
+                    Arc::clone(&scrubs),
+                    Arc::clone(&drops),
+                ))
+            },
+            || {},
+            |_| {
+                rc_late.fetch_add(1, Ordering::SeqCst);
+                Err(BlockError::Offline)
+            },
+        );
+        drop(_hooks);
+        LATE_CORE_PTR.store(0, Ordering::SeqCst);
+
+        assert_eq!(
+            late_res,
+            Ok(512),
+            "post-timeout full-ring drain must recover 5th used-ring completion"
+        );
+        assert!(out.iter().all(|&b| b == 0x7A));
+        assert_eq!(
+            reset_calls.load(Ordering::SeqCst),
+            0,
+            "recovered late completion must not trigger device reset"
+        );
+
+        // Part 2: Genuine hang (no completion ever posted) triggers reset &
+        // quarantine, leaking/protecting in-flight DMA buffers (`drops == 0`).
+        let (hang_core, _hang_backing) = build_host_virtio_core(16);
+        let hang_scrubs = Arc::new(AtomicUsize::new(0));
+        let hang_drops = Arc::new(AtomicUsize::new(0));
+        let hang_resets = Arc::new(AtomicUsize::new(0));
+        let leaked_before = timeout_leaked_count();
+
+        static HANG_CLOCK_NS: AtomicU64 = AtomicU64::new(0);
+        fn hang_clock() -> u64 {
+            // First read (submit_wait) + second read (wait start) stay < timeout;
+            // subsequent reads jump past REQUEST_WAIT_TIMEOUT_NS.
+            HANG_CLOCK_NS.fetch_add(
+                crate::request_wait::REQUEST_WAIT_TIMEOUT_NS / 2 + 1,
+                Ordering::SeqCst,
+            )
+        }
+        HANG_CLOCK_NS.store(0, Ordering::SeqCst);
+        let _hang_clk = install_test_thread_clock(hang_clock);
+
+        let mut hang_out = [0u8; 512];
+        let hr = Arc::clone(&hang_resets);
+        let hc = Arc::clone(&hang_core);
+        let hang_res = hang_core.do_request_with(
+            9,
+            9,
+            SyncRequestData::Read(&mut hang_out),
+            IoWaitMode::PollOnly,
+            || DmaPoolMode::IommuActive,
+            |sz| -> Result<FakeDmaBuf, ()> {
+                Ok(FakeDmaBuf::new(
+                    sz,
+                    true,
+                    0,
+                    Arc::clone(&hang_scrubs),
+                    Arc::clone(&hang_drops),
+                ))
+            },
+            || {},
+            |lock| {
+                hr.fetch_add(1, Ordering::SeqCst);
+                hc.quarantine_on_unacked_reset_locked(lock);
+                Err(BlockError::Offline)
+            },
+        );
+        assert_eq!(hang_res, Err(BlockError::Offline));
+        assert_eq!(hang_resets.load(Ordering::SeqCst), 1);
+        assert!(hang_core.dma_quarantined.load(Ordering::Acquire));
+        assert!(hang_core.device_failed.load(Ordering::Acquire));
+        assert!(timeout_leaked_count() > leaked_before);
+        assert_eq!(
+            hang_drops.load(Ordering::SeqCst),
+            0,
+            "quarantined hang DMA buffers must never be freed back to allocator"
+        );
+    }
+
+    #[test]
+    fn audit_432_virtio_blk_sleep_waiter_guard_serializes_avail_flags() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let (core, _backing) = build_host_virtio_core(16);
+        core.has_msix.store(true, Ordering::Release);
+        core.queue.set_interrupts_enabled(false);
+
+        let is_no_irq = |c: &VirtioBlkCore<FakeDmaBuf>| unsafe {
+            (read_volatile(&(*c.queue.avail).flags) & VRING_AVAIL_F_NO_INTERRUPT) != 0
+        };
+
+        // 1) Nested single-thread transitions: unmask on 0->1, keep unmasked on 1->2->1,
+        //    re-mask strictly on 1->0.
+        assert_eq!(core.sleeping_waiters.load(Ordering::Acquire), 0);
+        assert!(is_no_irq(&core));
+
+        let g1 = SleepWaiterGuard::enter(&core);
+        assert_eq!(core.sleeping_waiters.load(Ordering::Acquire), 1);
+        assert!(!is_no_irq(&core));
+
+        let g2 = SleepWaiterGuard::enter(&core);
+        assert_eq!(core.sleeping_waiters.load(Ordering::Acquire), 2);
+        assert!(!is_no_irq(&core));
+
+        drop(g1);
+        assert_eq!(core.sleeping_waiters.load(Ordering::Acquire), 1);
+        assert!(
+            !is_no_irq(&core),
+            "dropping one of two guards must keep interrupts unmasked"
+        );
+
+        drop(g2);
+        assert_eq!(core.sleeping_waiters.load(Ordering::Acquire), 0);
+        assert!(
+            is_no_irq(&core),
+            "dropping final guard must re-suppress interrupts"
+        );
+
+        // 2) Concurrent serialization stress across 8 worker threads + 1 observer:
+        //    under `core.lock`, `NO_INTERRUPT` MUST ALWAYS equal `sleeping_waiters == 0`.
+        const WORKERS: usize = 8;
+        const ITERS: usize = 400;
+        let start = Arc::new(Barrier::new(WORKERS + 1));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut handles = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let c = Arc::clone(&core);
+            let b = Arc::clone(&start);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for _ in 0..ITERS {
+                    let guard = SleepWaiterGuard::enter(&c);
+                    {
+                        let _lock = c.lock.lock();
+                        let sw = c.sleeping_waiters.load(Ordering::Acquire);
+                        let no_irq = unsafe {
+                            (read_volatile(&(*c.queue.avail).flags) & VRING_AVAIL_F_NO_INTERRUPT)
+                                != 0
+                        };
+                        assert!(sw >= 1);
+                        assert!(
+                            !no_irq,
+                            "avail.flags must never be masked while a SleepWaiterGuard is active"
+                        );
+                    }
+                    thread::yield_now();
+                    drop(guard);
+                }
+            }));
+        }
+
+        let obs_core = Arc::clone(&core);
+        let obs_done = Arc::clone(&done);
+        let obs_start = Arc::clone(&start);
+        let observer = thread::spawn(move || {
+            obs_start.wait();
+            let mut checks = 0usize;
+            while !obs_done.load(Ordering::Acquire) {
+                {
+                    let _lock = obs_core.lock.lock();
+                    let sw = obs_core.sleeping_waiters.load(Ordering::Acquire);
+                    let no_irq = unsafe {
+                        (read_volatile(&(*obs_core.queue.avail).flags) & VRING_AVAIL_F_NO_INTERRUPT)
+                            != 0
+                    };
+                    assert_eq!(
+                        no_irq,
+                        sw == 0,
+                        "under core.lock, VRING_AVAIL_F_NO_INTERRUPT ({no_irq}) must match sleeping_waiters==0 (sw={sw})"
+                    );
+                }
+                checks += 1;
+                thread::yield_now();
+            }
+            checks
+        });
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let checks = observer.join().unwrap();
+        assert!(checks >= 1);
+
+        assert_eq!(core.sleeping_waiters.load(Ordering::Acquire), 0);
+        assert!(
+            is_no_irq(&core),
+            "after all concurrent SleepWaiterGuards drop, interrupts must be cleanly re-masked"
+        );
+    }
 }

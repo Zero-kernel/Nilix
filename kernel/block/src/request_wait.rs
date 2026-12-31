@@ -253,6 +253,41 @@ pub type MonotonicNsClock = fn() -> u64;
 
 static MONOTONIC_NS_CLOCK: spin::Once<MonotonicNsClock> = spin::Once::new();
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_THREAD_CLOCK: core::cell::Cell<Option<MonotonicNsClock>> =
+        const { core::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestThreadClockGuard {
+    prev: Option<MonotonicNsClock>,
+}
+
+#[cfg(test)]
+impl Drop for TestThreadClockGuard {
+    fn drop(&mut self) {
+        TEST_THREAD_CLOCK.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Install a deterministic per-thread monotonic clock override for hosted
+/// timeout tests without affecting sibling test threads.
+#[cfg(test)]
+pub(crate) fn install_test_thread_clock(clock: MonotonicNsClock) -> TestThreadClockGuard {
+    let prev = TEST_THREAD_CLOCK.with(|slot| slot.replace(Some(clock)));
+    TestThreadClockGuard { prev }
+}
+
+#[inline]
+fn active_monotonic_clock() -> Option<MonotonicNsClock> {
+    #[cfg(test)]
+    if let Some(clock) = TEST_THREAD_CLOCK.with(|slot| slot.get()) {
+        return Some(clock);
+    }
+    MONOTONIC_NS_CLOCK.get().copied()
+}
+
 /// Register the kernel's monotonic nanosecond clocksource (HPET / calibrated
 /// invariant TSC) so synchronous block waits enforce a real wall-clock
 /// timeout independent of host CPU speed.
@@ -279,11 +314,7 @@ impl RequestWait {
     }
 
     pub(crate) fn with_deadline(timeout_ns: u64, fallback_spins: u32) -> Self {
-        Self::new(
-            MONOTONIC_NS_CLOCK.get().copied(),
-            timeout_ns,
-            fallback_spins,
-        )
+        Self::new(active_monotonic_clock(), timeout_ns, fallback_spins)
     }
 
     #[cfg(test)]
