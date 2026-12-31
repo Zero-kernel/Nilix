@@ -481,7 +481,7 @@ struct DirectRwInlineVtable {
     is_append_mode: unsafe fn(*const u8) -> bool,
     current_write_offset: unsafe fn(*const u8, u32) -> Option<u64>,
     preflight_write:
-        unsafe fn(*const u8, Option<u64>, u32) -> Result<(), crate::syscall::SyscallError>,
+        unsafe fn(*const u8, Option<u64>, usize, u32) -> Result<(), crate::syscall::SyscallError>,
     drop_in_place: unsafe fn(*mut u8),
 }
 
@@ -595,10 +595,11 @@ impl<T: DirectRwInline> HasDirectRwInlineVtable for T {
         unsafe fn preflight_write_trampoline<T: DirectRwInline>(
             raw: *const u8,
             offset: Option<u64>,
+            len: usize,
             rwf_flags: u32,
         ) -> Result<(), crate::syscall::SyscallError> {
             let this = &*(raw as *const T);
-            this.preflight_write(offset, rwf_flags)
+            this.preflight_write(offset, len, rwf_flags)
         }
         unsafe fn drop_trampoline<T>(raw: *mut u8) {
             core::ptr::drop_in_place(raw as *mut T);
@@ -1196,6 +1197,7 @@ impl OwnedDirectRw {
     pub fn preflight_write(
         &self,
         offset: Option<u64>,
+        len: usize,
         rwf_flags: u32,
     ) -> Result<(), crate::syscall::SyscallError> {
         match &self.inner {
@@ -1205,7 +1207,7 @@ impl OwnedDirectRw {
                 vtable,
                 ..
             } => unsafe {
-                (vtable.preflight_write)(storage.as_ptr().cast::<u8>(), offset, rwf_flags)
+                (vtable.preflight_write)(storage.as_ptr().cast::<u8>(), offset, len, rwf_flags)
             },
         }
     }
@@ -1395,6 +1397,7 @@ pub trait DirectRwInline {
     fn preflight_write(
         &self,
         _offset: Option<u64>,
+        _len: usize,
         _rwf_flags: u32,
     ) -> Result<(), crate::syscall::SyscallError> {
         Ok(())

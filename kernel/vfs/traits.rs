@@ -1176,7 +1176,9 @@ pub trait Inode: Send + Sync {
     /// Check immutable/memfd write seals (`F_SEAL_WRITE`, `F_SEAL_FUTURE_WRITE`,
     /// `F_SEAL_GROW`) BEFORE `RLIMIT_FSIZE` checks so sealed memfds return
     /// `EPERM` without delivering `SIGXFSZ`.
-    fn check_write_seals(&self, _may_grow: bool) -> Result<(), FsError> {
+    /// `offset == None` denotes an append write; `offset == Some(off)` denotes a
+    /// positioned or current-offset write of `len` bytes.
+    fn check_write_seals(&self, _offset: Option<u64>, _len: usize) -> Result<(), FsError> {
         Ok(())
     }
 
@@ -2520,7 +2522,7 @@ impl Drop for SleepableInodeLockGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         if self.lock.0.swap(0, Ordering::Release) == 2 {
-            kernel_core::wait_key::wake_wait_key(self.lock.wait_key());
+            kernel_core::wait_key::notify_wait_key(self.lock.wait_key());
         }
     }
 }
@@ -5112,7 +5114,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         cur_flags.is_append()
     }
 
-    fn preflight_write(&self, offset: Option<u64>, rwf_flags: u32) -> Result<(), SyscallError> {
+    fn preflight_write(
+        &self,
+        offset: Option<u64>,
+        len: usize,
+        rwf_flags: u32,
+    ) -> Result<(), SyscallError> {
         const RWF_APPEND: u32 = 0x0000_0010;
         const RWF_NOAPPEND: u32 = 0x0000_0020;
 
@@ -5139,8 +5146,13 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
         let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
             && (rwf_flags & RWF_NOAPPEND == 0);
+        let seal_off = if append {
+            None
+        } else {
+            Some(offset.unwrap_or_else(|| *self.offset.lock()))
+        };
         self.inode
-            .check_write_seals(append)
+            .check_write_seals(seal_off, len)
             .map_err(SyscallError::from)?;
         if cur_flags.is_direct() {
             if let Some(align) = self.inode.direct_io_align() {
@@ -6050,15 +6062,21 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         };
         let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
             && (rwf_flags & RWF_NOAPPEND == 0);
-        let may_grow = !buf.is_empty()
-            && (append
-                || self.inode.stat().is_ok_and(|st| {
-                    let snap_off = *self.offset.lock();
-                    snap_off.saturating_add(buf.len() as u64) > st.size
-                }));
-        self.inode
-            .check_write_seals(may_grow)
-            .map_err(SyscallError::from)?;
+        let rlim_fsize = if self.enforces_rlimit_fsize() && !buf.is_empty() {
+            rlimit_fsize
+        } else {
+            kernel_core::process::RLIM_INFINITY
+        };
+        if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            let seal_off = if append {
+                None
+            } else {
+                Some(*self.offset.lock())
+            };
+            self.inode
+                .check_write_seals(seal_off, buf.len())
+                .map_err(SyscallError::from)?;
+        }
         if let Some(align) = direct_align {
             if !buf.is_empty() {
                 if !buf.len().is_multiple_of(align) {
@@ -6078,11 +6096,6 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
         }
-        let rlim_fsize = if self.enforces_rlimit_fsize() && !buf.is_empty() {
-            rlimit_fsize
-        } else {
-            kernel_core::process::RLIM_INFINITY
-        };
         if rlim_fsize != kernel_core::process::RLIM_INFINITY {
             if append && self.seekable {
                 let eof = self.inode.stat().map_err(SyscallError::from)?.size;
@@ -6367,15 +6380,17 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         // Linux 6.9+ RWF_NOAPPEND overrides O_APPEND for this positioned write.
         let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
             && (rwf_flags & RWF_NOAPPEND == 0);
-        let may_grow = !data.is_empty()
-            && (append
-                || self
-                    .inode
-                    .stat()
-                    .is_ok_and(|st| offset.saturating_add(data.len() as u64) > st.size));
-        self.inode
-            .check_write_seals(may_grow)
-            .map_err(SyscallError::from)?;
+        let rlim_fsize = if self.enforces_rlimit_fsize() && !data.is_empty() {
+            rlimit_fsize
+        } else {
+            kernel_core::process::RLIM_INFINITY
+        };
+        if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            let seal_off = if append { None } else { Some(offset) };
+            self.inode
+                .check_write_seals(seal_off, data.len())
+                .map_err(SyscallError::from)?;
+        }
         if let Some(align) = direct_align {
             if !data.is_empty() {
                 if !data.len().is_multiple_of(align) {
@@ -6392,11 +6407,6 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
         }
-        let rlim_fsize = if self.enforces_rlimit_fsize() && !data.is_empty() {
-            rlimit_fsize
-        } else {
-            kernel_core::process::RLIM_INFINITY
-        };
         let (data, charge_len) = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
             if append {
                 let eof = self.inode.stat().map_err(SyscallError::from)?.size;

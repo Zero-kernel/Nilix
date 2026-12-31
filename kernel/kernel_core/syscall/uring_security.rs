@@ -14107,9 +14107,11 @@ fn execute_iowq_job_body(
             {
                 let effective_append = (direct.is_append_mode() || (sqe.op_flags & 0x10u32 != 0))
                     && (sqe.op_flags & 0x20u32 == 0);
-                if let Err(e) =
-                    direct.preflight_write((sqe.off != u64::MAX).then_some(sqe.off), sqe.op_flags)
-                {
+                if let Err(e) = direct.preflight_write(
+                    (sqe.off != u64::MAX).then_some(sqe.off),
+                    count,
+                    sqe.op_flags,
+                ) {
                     return (e as i32, 0);
                 }
                 if let Some(align) = direct_align {
@@ -14712,9 +14714,11 @@ fn execute_iowq_job_body(
             {
                 let effective_append = (direct.is_append_mode() || (sqe.op_flags & 0x10u32 != 0))
                     && (sqe.op_flags & 0x20u32 == 0);
-                if let Err(e) =
-                    direct.preflight_write((sqe.off != u64::MAX).then_some(sqe.off), sqe.op_flags)
-                {
+                if let Err(e) = direct.preflight_write(
+                    (sqe.off != u64::MAX).then_some(sqe.off),
+                    admitted_cap,
+                    sqe.op_flags,
+                ) {
                     return (e as i32, 0);
                 }
                 let direct_align = direct.direct_io_align();
@@ -18079,7 +18083,7 @@ fn fixed_file_writev_slice_flags(
         }
         let rlim = crate::process::current_rlimit_fsize();
         if direct.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
-            direct.preflight_write((offset != u64::MAX).then_some(offset), rwf_flags)?;
+            direct.preflight_write((offset != u64::MAX).then_some(offset), est, rwf_flags)?;
             let effective_append = (direct.is_append_mode() || (rwf_flags & 0x10u32 != 0))
                 && (rwf_flags & 0x20u32 == 0);
             let eff_off = if offset == u64::MAX || effective_append {

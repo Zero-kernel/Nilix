@@ -5952,14 +5952,25 @@ impl Inode for RamFsInode {
     }
 
     // Atomic append write with inode-level serialization
-    fn check_write_seals(&self, may_grow: bool) -> Result<(), FsError> {
-        if let Some(ref seal_lock) = self.memfd_seals {
-            let seals = seal_lock.lock().seals;
-            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-                return Err(FsError::NotPermitted);
-            }
-            if may_grow && (seals & F_SEAL_GROW) != 0 {
-                return Err(FsError::NotPermitted);
+    fn check_write_seals(&self, offset: Option<u64>, len: usize) -> Result<(), FsError> {
+        let Some(ref seal_lock) = self.memfd_seals else {
+            return Ok(());
+        };
+        let seals = seal_lock.lock().seals;
+        if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+            return Err(FsError::NotPermitted);
+        }
+        if len > 0 && (seals & F_SEAL_GROW) != 0 {
+            match offset {
+                None => return Err(FsError::NotPermitted),
+                Some(off) => {
+                    if let NodeKind::File { state: state_lock } = &self.kind {
+                        let cur_size = state_lock.read().len();
+                        if off.saturating_add(len as u64) > cur_size {
+                            return Err(FsError::NotPermitted);
+                        }
+                    }
+                }
             }
         }
         Ok(())

@@ -655,9 +655,12 @@ impl Inode for HugeTlbFileInode {
     ) -> Result<Option<(usize, u64)>, FsError> {
         let mut st = self.inner.lock();
         let off = st.byte_len();
-        let Some(allowed) =
-            crate::traits::rlimit_fsize_clamp_len(max_file_size, off as u64, data.len(), direct_align)
-        else {
+        let Some(allowed) = crate::traits::rlimit_fsize_clamp_len(
+            max_file_size,
+            off as u64,
+            data.len(),
+            direct_align,
+        ) else {
             return Ok(None);
         };
         let slice = &data[..allowed];

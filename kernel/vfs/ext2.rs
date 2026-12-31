@@ -22086,7 +22086,9 @@ impl Ext2Inode {
         if sync {
             Self::finish_direct_sync_durability(&fs)?;
         }
-        page_cache::record_direct_io_write();
+        if written > 0 {
+            page_cache::record_direct_io_write();
+        }
         Ok((written, end_offset))
     }
 

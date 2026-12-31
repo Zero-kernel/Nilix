@@ -996,7 +996,7 @@ fn check_rlimit_fsize_positioned_write(
             if !direct.enforces_rlimit_fsize() {
                 return Ok(len);
             }
-            direct.preflight_write(Some(offset), rwf_flags)?;
+            direct.preflight_write(Some(offset), len, rwf_flags)?;
             let append = (direct.is_append_mode() || (rwf_flags & RWF_APPEND != 0))
                 && (rwf_flags & RWF_NOAPPEND == 0);
             let eff_off = if append {
@@ -1055,7 +1055,7 @@ fn check_rlimit_fsize_pinned_write(
             if !direct.enforces_rlimit_fsize() {
                 return Ok(len);
             }
-            direct.preflight_write(None, rwf_flags)?;
+            direct.preflight_write(None, len, rwf_flags)?;
             let Some(eff_off) = direct.current_write_offset(rwf_flags) else {
                 return Ok(len);
             };
@@ -2889,7 +2889,7 @@ pub(super) fn sys_writev_with_flags(
             let write_budget = if direct.enforces_rlimit_fsize()
                 && rlim != crate::process::RLIM_INFINITY
             {
-                direct.preflight_write(None, rwf_flags)?;
+                direct.preflight_write(None, total_req, rwf_flags)?;
                 match direct.current_write_offset(rwf_flags) {
                     Some(eff_off) => crate::process::check_rlimit_fsize_write_aligned(
                         rlim,
@@ -6559,7 +6559,7 @@ fn sys_sendfile_resolved(
     if let Some(PinnedIoTarget::Direct(ref d)) = out_target {
         let rlim = crate::process::current_rlimit_fsize();
         if d.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
-            d.preflight_write(None, 0)?;
+            d.preflight_write(None, remaining, 0)?;
             let out_off = match d.current_write_offset(0) {
                 Some(off) => off,
                 None => seek_pinned_cur(out_desc, 0)?,
@@ -6789,7 +6789,7 @@ fn sys_copy_file_range_resolved(
     if out_direct.enforces_rlimit_fsize() {
         let rlim = crate::process::current_rlimit_fsize();
         if rlim != crate::process::RLIM_INFINITY {
-            out_direct.preflight_write(Some(start_out), 0)?;
+            out_direct.preflight_write(Some(start_out), remaining, 0)?;
             remaining = crate::process::check_rlimit_fsize_write_aligned(
                 rlim,
                 start_out,
@@ -7087,7 +7087,7 @@ fn sys_splice_resolved(
         if let Some(PinnedIoTarget::Direct(ref d)) = out_target {
             let rlim = crate::process::current_rlimit_fsize();
             if d.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
-                d.preflight_write(user_off_out, 0)?;
+                d.preflight_write(user_off_out, remaining, 0)?;
                 let out_off = match user_off_out {
                     Some(off) => off,
                     None => match d.current_write_offset(0) {
