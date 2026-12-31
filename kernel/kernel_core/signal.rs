@@ -3611,6 +3611,11 @@ fn send_signal_inner_with_arc(
             Disposition::Default(_)
                 if proc.tracer_pid.is_some()
                     && signal != Signal::SIGKILL
+                    && !(signal.is_continue()
+                        && proc.ptrace_seized
+                        && (proc.stopped
+                            || proc.ptrace_in_group_stop
+                            || proc.ptrace_listening))
                     && (proc.blocked & signal.bit() == 0
                         || uncatchable_mask() & signal.bit() != 0) =>
             {
