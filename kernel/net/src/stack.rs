@@ -25718,7 +25718,22 @@ mod tests {
             .is_none(),
             "ECE-flagged segment must not be coalesced"
         );
-        let psh_first = [&batch[1], &batch[2]];
+        // Leading PSH with identical options (`ts_opts_a`) must still refuse
+        // coalescing purely due to the PSH guard.
+        let s_after_psh = crate::tcp::try_build_tcp_segment_with_options(
+            src_ip,
+            dst_ip,
+            44321,
+            443,
+            10_000 + 2 * mss as u32,
+            99_000,
+            TCP_FLAG_ACK,
+            32_768,
+            &ts_opts_a,
+            &p2,
+        )
+        .expect("s_after_psh");
+        let psh_first = [&batch[1], &s_after_psh];
         assert!(
             coalesce_tcp_v4_gso_run(
                 psh_first.len(),
@@ -25731,6 +25746,109 @@ mod tests {
             .is_none(),
             "PSH on leading segment must end run instead of coalescing"
         );
+        // Mid-run PSH terminates the coalesced run at the PSH segment (`count = 2`).
+        let psh_mid = [&batch[0], &batch[1], &s_after_psh];
+        let psh_mid_res = coalesce_tcp_v4_gso_run(
+            psh_mid.len(),
+            0,
+            &|i| (psh_mid[i].as_slice(), psh_mid[i].tcp_csum_deferred()),
+            1500,
+            1460,
+            max_gso_l4,
+        )
+        .expect("mid-run PSH must coalesce leading ACK + PSH and stop");
+        assert_eq!(psh_mid_res.count, 2);
+
+        // URG, CWR, mismatched ACK, reserved header bits, and non-zero urgent_ptr
+        // on a trailing segment must all refuse coalescing.
+        let s_urg = crate::tcp::try_build_tcp_segment_with_options(
+            src_ip,
+            dst_ip,
+            44321,
+            443,
+            10_000 + mss as u32,
+            99_000,
+            TCP_FLAG_ACK | crate::tcp::TCP_FLAG_URG,
+            32_768,
+            &ts_opts_a,
+            &p1,
+        )
+        .expect("s_urg");
+        let s_cwr = crate::tcp::try_build_tcp_segment_with_options(
+            src_ip,
+            dst_ip,
+            44321,
+            443,
+            10_000 + mss as u32,
+            99_000,
+            TCP_FLAG_ACK | crate::tcp::TCP_FLAG_CWR,
+            32_768,
+            &ts_opts_a,
+            &p1,
+        )
+        .expect("s_cwr");
+        let s_no_ack = crate::tcp::try_build_tcp_segment_with_options(
+            src_ip,
+            dst_ip,
+            44321,
+            443,
+            10_000 + mss as u32,
+            99_000,
+            0,
+            32_768,
+            &ts_opts_a,
+            &p1,
+        )
+        .expect("s_no_ack");
+        let mut s_reserved = crate::tcp::try_build_tcp_segment_with_options(
+            src_ip,
+            dst_ip,
+            44321,
+            443,
+            10_000 + mss as u32,
+            99_000,
+            TCP_FLAG_ACK,
+            32_768,
+            &ts_opts_a,
+            &p1,
+        )
+        .expect("s_reserved");
+        s_reserved.as_mut_slice()[12] |= 0x01;
+        let mut s_urg_ptr = crate::tcp::try_build_tcp_segment_with_options(
+            src_ip,
+            dst_ip,
+            44321,
+            443,
+            10_000 + mss as u32,
+            99_000,
+            TCP_FLAG_ACK,
+            32_768,
+            &ts_opts_a,
+            &p1,
+        )
+        .expect("s_urg_ptr");
+        s_urg_ptr.as_mut_slice()[18..20].copy_from_slice(&42u16.to_be_bytes());
+        for (label, bad_seg) in [
+            ("URG", &s_urg),
+            ("CWR", &s_cwr),
+            ("mismatched ACK", &s_no_ack),
+            ("reserved TCP bits", &s_reserved),
+            ("non-zero urgent_ptr", &s_urg_ptr),
+        ] {
+            let pair = [&batch[0], bad_seg];
+            assert!(
+                coalesce_tcp_v4_gso_run(
+                    pair.len(),
+                    0,
+                    &|i| (pair[i].as_slice(), pair[i].tcp_csum_deferred()),
+                    1500,
+                    1460,
+                    max_gso_l4,
+                )
+                .is_none(),
+                "{label} segment must not be coalesced"
+            );
+        }
     }
 
     /// Regression test for #459 (`net-tcp-stack-11`): verifies that off-box

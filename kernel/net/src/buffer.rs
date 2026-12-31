@@ -261,8 +261,8 @@ impl NetBufBacking {
 /// Fixed-capacity recycling pool for 4 KiB TX DMA buffers (`net-tcp-stack-11`).
 ///
 /// Avoids per-packet buddy/IOMMU page allocation and teardown on steady-state
-/// off-box transmit. Returned pages are scrubbed across their written region
-/// before re-entering the pool so stale bytes can never leak across tenants.
+/// off-box transmit. Returned pages are volatile-scrubbed across the full 4 KiB
+/// page before re-entering the pool so stale bytes can never leak across tenants.
 const TX_DMA_POOL_CAP: usize = 64;
 
 struct TxDmaPool<T = DmaBuffer> {
@@ -334,18 +334,18 @@ fn scrub_page_volatile(bytes: &mut [u8]) {
 /// allocations go through `alloc_dma_buffer` so VT-d mapping and fail-closed
 /// contracts are never bypassed.
 pub fn alloc_tx_dma_buffer() -> Result<DmaBuffer, DmaError> {
-    if mm::dma::is_iommu_legacy() {
-        if let Some(mut pool) = TX_DMA_POOL.try_lock() {
+    if let Some(mut pool) = TX_DMA_POOL.try_lock() {
+        if mm::dma::is_iommu_legacy() {
             while let Some(dma) = pool.pop() {
                 if !dma.is_iommu_mapped() && dma.size() == DMA_PAGE_SIZE {
                     return Ok(dma);
                 }
                 drop(dma);
             }
-        }
-    } else if let Some(mut pool) = TX_DMA_POOL.try_lock() {
-        while let Some(stale) = pool.pop() {
-            drop(stale);
+        } else {
+            while let Some(stale) = pool.pop() {
+                drop(stale);
+            }
         }
     }
     alloc_dma_buffer(DMA_PAGE_SIZE)
@@ -373,8 +373,8 @@ pub struct NetBuf {
     sg: NetBufFragList,
     /// Optional `MSG_ZEROCOPY` completion token.
     zc_token: Option<ZeroCopyToken>,
-    /// When true, `Drop` scrubs the written data region and returns the 4 KiB
-    /// DMA page to `TX_DMA_POOL` instead of immediately freeing it.
+    /// When true, `Drop` volatile-scrubs the full 4 KiB DMA page and returns it
+    /// to `TX_DMA_POOL` (only in Legacy mode) instead of immediately freeing it.
     recycle_to_tx_pool: bool,
     /// Hosted test-only counter tracking how many times `NetBuf::reset()` ran
     /// on this buffer instance.
@@ -413,9 +413,17 @@ impl Drop for NetBuf {
                     let page = unsafe { &mut dma.as_mut_slice()[..DMA_PAGE_SIZE] };
                     scrub_page_volatile(page);
                     if let Some(mut pool) = TX_DMA_POOL.try_lock() {
-                        if let Err(unpooled) = pool.push(dma) {
+                        if mm::dma::is_iommu_legacy() {
+                            if let Err(unpooled) = pool.push(dma) {
+                                drop(pool);
+                                drop(unpooled);
+                            }
+                        } else {
+                            while let Some(stale) = pool.pop() {
+                                drop(stale);
+                            }
                             drop(pool);
-                            drop(unpooled);
+                            drop(dma);
                         }
                     } else {
                         drop(dma);
@@ -425,7 +433,10 @@ impl Drop for NetBuf {
                 }
             }
             #[cfg(test)]
-            NetBufBacking::Host { mut page, fake_phys } => {
+            NetBufBacking::Host {
+                mut page,
+                fake_phys,
+            } => {
                 scrub_page_volatile(page.as_mut_slice());
                 if let Some(mut pool) = HOST_TX_DMA_POOL.try_lock() {
                     if let Err(unpooled) = pool.push_with_size((page, fake_phys), DMA_PAGE_SIZE) {
@@ -1306,8 +1317,8 @@ mod tests {
         assert_eq!(pool.len, 0);
         assert_eq!(drops.load(Ordering::Acquire), 2 + TX_DMA_POOL_CAP);
 
-        // 2) NetBuf::drop scrubs written payload bytes before recycling to pool,
-        //    leaves non-pooled NetBufs unrecycled, and caps recycling at 64.
+        // 2) NetBuf::drop volatile-scrubs the full 4 KiB page before recycling
+        //    to pool, leaves non-pooled NetBufs unrecycled, and caps at 64.
         let mut non_pooled = NetBuf::new_host_for_test(0x4590_0000);
         non_pooled.push_tail(32).unwrap().fill(0xEE);
         drop(non_pooled);
