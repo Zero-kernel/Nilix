@@ -5772,7 +5772,7 @@ impl Inode for BlockDevInode {
                 if full_len > 0 {
                     let aligned_buf = &mut buf[buf_pos..buf_pos + full_len];
                     self.device
-                        .read_sync(sector_idx, aligned_buf)
+                        .read_sync_sleepable(sector_idx, aligned_buf)
                         .map_err(|_| FsError::Io)?;
                     buf_pos += full_len;
                     file_offset += full_len as u64;
@@ -5782,7 +5782,7 @@ impl Inode for BlockDevInode {
 
             // Handle partial sector read
             self.device
-                .read_sync(sector_idx, &mut sector_buf)
+                .read_sync_sleepable(sector_idx, &mut sector_buf)
                 .map_err(|_| FsError::Io)?;
             buf[buf_pos..buf_pos + available]
                 .copy_from_slice(&sector_buf[sector_off..sector_off + available]);
@@ -5814,7 +5814,7 @@ pub(crate) fn fsync_block_dev_inode(inode: &dyn Inode) -> Option<Result<(), FsEr
     let device = block_device_from_inode(inode)?;
     let res = match device.durability() {
         block::DurabilityGuarantee::WriteThrough => Ok(()),
-        block::DurabilityGuarantee::FlushBarrier => match device.flush() {
+        block::DurabilityGuarantee::FlushBarrier => match device.flush_sleepable() {
             Ok(()) => Ok(()),
             Err(block::BlockError::NoMem) => Err(FsError::NoMem),
             Err(block::BlockError::ReadOnly) => Err(FsError::ReadOnly),
