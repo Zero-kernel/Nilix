@@ -13230,14 +13230,25 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                 .push_reserved((start, entry.raw(), file_meta, madv_flags))
                 .map_err(|_| FsError::NoMem)?;
         }
-        let heap = snapshot_brk_heap_range(mm.brk_start, mm.brk)
-            .map(|(lo, hi)| (lo, hi, range_madv_flags_union(&mm, lo as usize, hi as usize)));
+        let heap = snapshot_brk_heap_range(mm.brk_start, mm.brk).map(|(lo, hi)| {
+            (
+                lo,
+                hi,
+                range_madv_flags_union(&mm, lo as usize, hi as usize),
+            )
+        });
         let stack = snapshot_user_stack_range(
             mm.stack_floor_committed,
             mm.stack_top,
             proc.user_stack.map(|s| s.as_u64()),
         )
-        .map(|(lo, hi)| (lo, hi, range_madv_flags_union(&mm, lo as usize, hi as usize)));
+        .map(|(lo, hi)| {
+            (
+                lo,
+                hi,
+                range_madv_flags_union(&mm, lo as usize, hi as usize),
+            )
+        });
         Ok::<_, FsError>((regions, heap, stack))
     })??;
 
