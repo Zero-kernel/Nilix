@@ -250,6 +250,8 @@ run_standalone_rust_suite lsm-hook-census kernel tests/lsm_hook_census.rs
 run_standalone_rust_suite iommu-register-window kernel/iommu register_window.rs
 run_standalone_rust_suite iommu-init-state kernel/iommu init_state.rs
 run_standalone_rust_suite virtio-inflight kernel/src virtio_inflight.rs
+run_standalone_rust_suite ac97-dma-ring kernel/src ac97_dma_ring.rs
+run_standalone_rust_suite pci-caps kernel/src pci_caps.rs
 run_standalone_rust_suite bootloader-config bootloader/src boot_config_host_test.rs
 
 # Legacy VT-d encodings, QI completion/error handling and fault ownership are

@@ -3531,9 +3531,19 @@ mod tests {
         drop(root_guard);
         drop(guards);
 
-        // Re-allocation for UID A succeeds after release on the production ledger.
-        let ep_a_again = allocate_pty_with_options_for_principal(make_opts(21_001), uid_a)
-            .expect("uid_a quota released on close");
-        drop(ep_a_again);
+        // Re-allocation for UID A succeeds up to the exact same `per_uid = 4`
+        // test cap after release, and the 5th allocation fails again with ENOSPC.
+        let mut uid_a_again = Vec::new();
+        for _ in 0..4 {
+            uid_a_again.push(
+                allocate_pty_with_options_and_policy(make_opts(21_001), uid_a, test_policy)
+                    .expect("uid_a quota released on close"),
+            );
+        }
+        assert_eq!(
+            allocate_pty_with_options_and_policy(make_opts(21_001), uid_a, test_policy).err(),
+            Some(SyscallError::ENOSPC)
+        );
+        drop(uid_a_again);
     }
 }

@@ -481,9 +481,9 @@ where
 {
     let key = WaitKey::NetlinkSocket(sock.id);
     loop {
-        match sock.recv_with_commit(peek, |msg, grp| on_msg(msg, grp)) {
-            Ok(val) => return Ok(val),
-            Err(SyscallError::EAGAIN) if sock.peek_message_len().is_none() => {
+        match sock.try_recv_with_commit(peek, |msg, grp| on_msg(msg, grp)) {
+            Ok(Some(val)) => return Ok(val),
+            Ok(None) => {
                 if dontwait {
                     return Err(SyscallError::EAGAIN);
                 }
@@ -563,14 +563,16 @@ pub(super) fn sys_netlink_recvfrom(
     })
 }
 
-/// `sendmsg(fd, msg, flags)` on `AF_NETLINK`.
-pub(super) fn sys_netlink_sendmsg(
+/// `sendmsg(fd, msg, flags)` on `AF_NETLINK` using an already-resolved socket
+/// snapshot (`#449` kc-socket-syscalls-15: zero extra `Process` locks).
+pub(super) fn sys_netlink_sendmsg_resolved(
     cap_id: cap::CapId,
-    netlink_id: u64,
+    entry: &cap::CapEntry,
+    sock: &Arc<NetlinkSocketState>,
+    task_ctx: &lsm::ProcessCtx,
     msg: *const MsgHdr,
     flags: u32,
 ) -> SyscallResult {
-    let (entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
     if !entry.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
@@ -598,9 +600,8 @@ pub(super) fn sys_netlink_sendmsg(
     if total_len > MAX_NETLINK_REQ_BYTES {
         return Err(SyscallError::EMSGSIZE);
     }
-    let task_ctx = current_lsm_process_ctx()?;
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_send(&task_ctx, &lsm_ctx, total_len).map_err(lsm_error_to_syscall)?;
+    lsm::hook_net_send(task_ctx, &lsm_ctx, total_len).map_err(lsm_error_to_syscall)?;
 
     let mut kbuf = AdmittedVec::<u8>::try_zeroed(HeapClass::SocketPayload, total_len)
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -618,22 +619,24 @@ pub(super) fn sys_netlink_sendmsg(
     }
 
     let caller_pid = caller_ns_tgid();
-    let caps = NetlinkCallerCaps::from_current_process_for_socket(&sock);
-    netlink::handle_netlink_send_with_caps(&sock, kbuf.as_slice(), caller_pid, caps)
+    let caps = NetlinkCallerCaps::from_current_process_for_socket(sock);
+    netlink::handle_netlink_send_with_caps(sock, kbuf.as_slice(), caller_pid, caps)
 }
 
-/// `recvmsg(fd, msg, flags)` on `AF_NETLINK`.
+/// `recvmsg(fd, msg, flags)` on `AF_NETLINK` using an already-resolved socket
+/// snapshot (`#449` kc-socket-syscalls-15: zero extra `Process` locks).
 ///
 /// Transactional via `recv_with_commit`: any `EFAULT`/`EINVAL` restores the
-/// message to the front of `rx_queue` with zero message loss.
-pub(super) fn sys_netlink_recvmsg(
+/// message to the front of `rx_queue` with zero message loss and wakes readers.
+pub(super) fn sys_netlink_recvmsg_resolved(
     cap_id: cap::CapId,
-    netlink_id: u64,
+    entry: &cap::CapEntry,
+    sock: &Arc<NetlinkSocketState>,
     nonblock: bool,
+    task_ctx: &lsm::ProcessCtx,
     msg: *mut MsgHdr,
     flags: u32,
 ) -> SyscallResult {
-    let (entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
     if !entry.rights.allows(cap::CapRights::READ) {
         return Err(SyscallError::EACCES);
     }
@@ -649,18 +652,15 @@ pub(super) fn sys_netlink_recvmsg(
     if total_cap > MAX_RW_SIZE {
         return Err(SyscallError::EINVAL);
     }
-    let task_ctx = current_lsm_process_ctx()?;
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_recv(&task_ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
+    lsm::hook_net_recv(task_ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
 
     let peek = (flags & NL_MSG_PEEK) != 0;
     let trunc_ret = (flags & NL_MSG_TRUNC) != 0;
     let dontwait = nonblock || (flags & NL_MSG_DONTWAIT) != 0;
-    let caller_user_ns = current_pid()
-        .and_then(get_process)
-        .map(|p| Arc::clone(&p.lock().user_ns));
+    let mut caller_user_ns: Option<Arc<crate::user_namespace::UserNamespace>> = None;
 
-    netlink_recv_with_commit_blocking(&sock, peek, dontwait, |data, src_groups| {
+    netlink_recv_with_commit_blocking(sock, peek, dontwait, |data, src_groups| {
         let full_len = data.len();
         let mut copied = 0usize;
         for iov in iov_array.iter() {
@@ -711,6 +711,14 @@ pub(super) fn sys_netlink_recvmsg(
             if hdr.msg_controllen >= CMSG_LEN_UCRED {
                 if hdr.msg_control.is_null() {
                     return Err(SyscallError::EFAULT);
+                }
+                // Populate lazily so zero extra `Process` locks occur when
+                // `SO_PASSCRED` is off AND concurrent enabling while blocked
+                // cannot fabricate overflow credentials `(65534, 65534)`.
+                if caller_user_ns.is_none() {
+                    caller_user_ns = current_pid()
+                        .and_then(get_process)
+                        .map(|p| Arc::clone(&p.lock().user_ns));
                 }
                 let (ns_uid, ns_gid) = match caller_user_ns.as_ref() {
                     Some(uns) => (
@@ -893,4 +901,250 @@ pub(super) fn sys_netlink_getsockopt(
     }
     copy_to_user(optlen as *mut u8, &(copy_len as u32).to_ne_bytes())?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn audit_449_netlink_recvmsg_lazily_resolves_user_ns_on_concurrent_passcred() {
+        use crate::process::{self, Process, ProcessNameSnapshot};
+        use crate::user_namespace::{UidGidMapping, UserNamespace};
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        mm::publish_heap_budgets();
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        // Activate a simulated non-boot user CR3 so `copy_from_user`/`copy_to_user`
+        // operate cleanly on host test stack buffers.
+        const TEST_BOOT_CR3: u64 = 0x1000_0000;
+        const TEST_USER_CR3: u64 = 0x2000_0000;
+        let prev_boot_cr3 = process::swap_boot_cr3_phys_for_test(TEST_BOOT_CR3);
+        let prev_active_cr3 = mm::tlb_shootdown::current_cpu_cr3();
+        mm::tlb_shootdown::track_cr3_switch(TEST_USER_CR3);
+
+        let [pid] = process::reserve_test_pids();
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            0,
+            ProcessNameSnapshot::from_parts("audit-449-nl", ""),
+            120,
+        )
+        .expect("netlink test pcb");
+
+        struct Cleanup {
+            pid: ProcessId,
+            prev_pid: Option<ProcessId>,
+            proc_arc: ProcessArc,
+            prev_boot_cr3: u64,
+            prev_active_cr3: u64,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                process::set_current_pid(self.prev_pid);
+                process::remove_process_for_test(self.pid, &self.proc_arc);
+                mm::tlb_shootdown::track_cr3_switch(self.prev_active_cr3);
+                let _ = process::swap_boot_cr3_phys_for_test(self.prev_boot_cr3);
+            }
+        }
+        process::insert_process_for_test(pid, proc_arc.clone());
+        let _cleanup = Cleanup {
+            pid,
+            prev_pid: current_pid(),
+            proc_arc: proc_arc.clone(),
+            prev_boot_cr3,
+            prev_active_cr3,
+        };
+        process::set_current_pid(Some(pid));
+
+        // Build a child UserNamespace mapping kernel host root (0, 0) -> (777, 888)
+        // so lazy translation returns exact mapped credentials rather than (65534, 65534)
+        // or hardcoded (0, 0).
+        let root_user_ns = Arc::clone(&proc_arc.lock().user_ns);
+        let child_user_ns =
+            UserNamespace::new_child(Arc::clone(&root_user_ns)).expect("child user_ns");
+        child_user_ns
+            .set_uid_map_from_parent(
+                alloc::vec![UidGidMapping {
+                    ns_id: 777,
+                    host_id: 0,
+                    count: 1,
+                }],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("uid_map");
+        child_user_ns
+            .set_gid_map_from_parent(
+                alloc::vec![UidGidMapping {
+                    ns_id: 888,
+                    host_id: 0,
+                    count: 1,
+                }],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("gid_map");
+
+        let net_ns = Arc::clone(&proc_arc.lock().net_ns);
+        let task_ctx = lsm::ProcessCtx::new(pid, pid, 0, 0, 0, 0);
+
+        struct ConcurrentPasscredHooks {
+            target: spin::Mutex<Option<(Arc<NetlinkSocketState>, u32, &'static [u8])>>,
+            fired: AtomicBool,
+        }
+        impl net::SocketWaitHooks for ConcurrentPasscredHooks {
+            fn wait(&self, _queue: &net::WaitQueue, _timeout_ns: Option<u64>) -> net::WaitOutcome {
+                if let Some((sock, group_bit, payload)) = self.target.lock().take() {
+                    assert!(
+                        !sock.passcred(),
+                        "SO_PASSCRED must still be off when blocking wait begins"
+                    );
+                    sock.set_passcred(true);
+                    crate::netlink::broadcast_netlink_group(
+                        crate::netlink::NETLINK_ROUTE,
+                        sock.net_ns_id().raw(),
+                        group_bit,
+                        payload,
+                    );
+                    self.fired.store(true, Ordering::SeqCst);
+                }
+                net::WaitOutcome::Woken
+            }
+            fn wait_since(
+                &self,
+                queue: &net::WaitQueue,
+                _expected_epoch: u64,
+                timeout_ns: Option<u64>,
+            ) -> net::WaitOutcome {
+                self.wait(queue, timeout_ns)
+            }
+            fn wake_one(&self, _queue: &net::WaitQueue) {}
+            fn wake_all(&self, _queue: &net::WaitQueue) {}
+            fn get_ticks(&self) -> u64 {
+                crate::get_ticks()
+            }
+            fn monotonic_ns(&self) -> u64 {
+                crate::time::monotonic_ns()
+            }
+            fn realtime_ns(&self) -> u64 {
+                crate::time::realtime_ns()
+            }
+        }
+
+        static HOOKS: ConcurrentPasscredHooks = ConcurrentPasscredHooks {
+            target: spin::Mutex::new(None),
+            fired: AtomicBool::new(false),
+        };
+        struct ClearHooksTarget;
+        impl Drop for ClearHooksTarget {
+            fn drop(&mut self) {
+                *HOOKS.target.lock() = None;
+            }
+        }
+        let _clear_target = ClearHooksTarget;
+        let _hooks_guard = net::install_socket_wait_hooks_for_test(&HOOKS);
+
+        // Verify both child user_ns (mapped to 777:888) and root user_ns (0:0).
+        const GROUP_BIT: u32 = 1 << 29;
+        for (user_ns, expected_uid, expected_gid, payload) in [
+            (
+                Arc::clone(&child_user_ns),
+                777u32,
+                888u32,
+                b"nl-child-passcred".as_slice(),
+            ),
+            (
+                Arc::clone(&root_user_ns),
+                0u32,
+                0u32,
+                b"nl-root-passcred".as_slice(),
+            ),
+        ] {
+            proc_arc.lock().user_ns = Arc::clone(&user_ns);
+            let sock = crate::netlink::create_netlink_socket_in_user_ns(
+                Arc::clone(&net_ns),
+                Arc::clone(&user_ns),
+                SOCK_DGRAM,
+                crate::netlink::NETLINK_ROUTE,
+                0,
+                NetlinkCallerCaps::all(false),
+                false,
+            )
+            .expect("create netlink socket");
+            sock.bind(0, GROUP_BIT, pid as u32)
+                .expect("bind netlink group");
+            assert!(!sock.passcred());
+
+            let cap_entry = cap::CapEntry::with_flags(
+                cap::CapObject::NetlinkSocket(cap::Socket::new(sock.id, sock.net_ns_id().raw())),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+                cap::CapFlags::empty(),
+            );
+
+            HOOKS.fired.store(false, Ordering::SeqCst);
+            *HOOKS.target.lock() = Some((Arc::clone(&sock), GROUP_BIT, payload));
+
+            let mut rx_buf = [0u8; 64];
+            let iov = [Iovec {
+                iov_base: rx_buf.as_mut_ptr() as *const u8,
+                iov_len: rx_buf.len(),
+            }];
+            let mut cmsg_buf = [0u8; 32];
+            let mut msg = MsgHdr {
+                msg_name: core::ptr::null_mut(),
+                msg_namelen: 0,
+                _pad0: 0,
+                msg_iov: iov.as_ptr(),
+                msg_iovlen: iov.len(),
+                msg_control: cmsg_buf.as_mut_ptr(),
+                msg_controllen: cmsg_buf.len(),
+                msg_flags: 0,
+                _pad1: 0,
+            };
+
+            let recvd = sys_netlink_recvmsg_resolved(
+                cap::CapId(1),
+                &cap_entry,
+                &sock,
+                false,
+                &task_ctx,
+                &mut msg as *mut MsgHdr,
+                0,
+            )
+            .expect("sys_netlink_recvmsg_resolved");
+
+            assert!(HOOKS.fired.load(Ordering::SeqCst));
+            assert_eq!(recvd, payload.len());
+            assert_eq!(&rx_buf[..recvd], payload);
+            assert_eq!(msg.msg_controllen, 32);
+            assert_eq!(msg.msg_flags, 0);
+
+            let cmsg_len = u64::from_ne_bytes(cmsg_buf[0..8].try_into().unwrap());
+            let cmsg_level = i32::from_ne_bytes(cmsg_buf[8..12].try_into().unwrap());
+            let cmsg_type = i32::from_ne_bytes(cmsg_buf[12..16].try_into().unwrap());
+            let ucred_pid = u32::from_ne_bytes(cmsg_buf[16..20].try_into().unwrap());
+            let ucred_uid = u32::from_ne_bytes(cmsg_buf[20..24].try_into().unwrap());
+            let ucred_gid = u32::from_ne_bytes(cmsg_buf[24..28].try_into().unwrap());
+
+            assert_eq!(cmsg_len, 28);
+            assert_eq!(cmsg_level, 1); // SOL_SOCKET
+            assert_eq!(cmsg_type, 2); // SCM_CREDENTIALS
+            assert_eq!(ucred_pid, 0);
+            assert_eq!(
+                (ucred_uid, ucred_gid),
+                (expected_uid, expected_gid),
+                "lazy caller_user_ns lookup must translate kernel creds instead of (65534, 65534)"
+            );
+
+            crate::netlink::close_netlink_socket(sock.id);
+        }
+    }
 }

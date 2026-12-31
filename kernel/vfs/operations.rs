@@ -34740,8 +34740,14 @@ mod tests {
             assert!(weak.upgrade().is_some());
             // Enumerating this real Ext2 directory performs uncached block I/O
             // through the owner retained solely by the open descriptions.
-            let before = device.upgrade().unwrap().read_count();
             let handle = directory.as_any().downcast_ref::<FileHandle>().unwrap();
+            handle
+                .inode
+                .as_any()
+                .downcast_ref::<crate::ext2::Ext2Inode>()
+                .unwrap()
+                .invalidate_fs_meta_cache_for_test();
+            let before = device.upgrade().unwrap().read_count();
             let mut offset = 0;
             let mut found = false;
             while let Some((next, entry)) = handle.inode.readdir(offset).unwrap() {
