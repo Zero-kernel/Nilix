@@ -4851,6 +4851,98 @@ mod tests {
         let _ = drain_all_recycled_pipe_storage();
     }
 
+    /// Regression test for PR #504: transactional pipe read rollback (`EFAULT`)
+    /// and zero-length partial commit release the in-flight read reservation and
+    /// must advance `WaitKey::Pipe(id)` so parked io_uring/epoll readers wake.
+    #[test]
+    fn pipe_close_read_rollback_and_zero_commit_advance_wait_key_epoch() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+
+        let (read_end, write_end) = create_pipe(PipeFlags {
+            nonblock: true,
+            cloexec: false,
+        })
+        .expect("create nonblock pipe");
+        let payload = b"pipe-wait-key-rollback";
+        assert_eq!(write_end.write(payload), Ok(payload.len()));
+
+        struct UringPollGuard;
+        impl Drop for UringPollGuard {
+            fn drop(&mut self) {
+                kernel_core::wait_key::dec_active_io_uring_polls();
+            }
+        }
+        kernel_core::wait_key::inc_active_io_uring_polls();
+        let _active_watcher = UringPollGuard;
+        let pipe = OwnedPipe(&read_end.pipe);
+        let key = kernel_core::wait_key::WaitKey::Pipe(read_end.pipe.id as u64);
+        let mut buf = [0u8; 32];
+
+        // 1. `read_with_partial_commit_nonblock` commit error (EFAULT rollback) advances WaitKey::Pipe.
+        let epoch_before = kernel_core::wait_key::current_epoch(key);
+        let err =
+            read_end.read_with_partial_commit_nonblock(&mut buf, true, |_| Err::<usize, i32>(-14));
+        assert!(matches!(err, Err(PipeReadTransactionError::Commit(-14))));
+        let epoch_after_efault = kernel_core::wait_key::current_epoch(key);
+        assert_ne!(
+            epoch_after_efault, epoch_before,
+            "partial-commit EFAULT rollback must advance WaitKey::Pipe epoch"
+        );
+        assert_eq!(pipe.available_read_bytes(), payload.len());
+
+        // 2. `read_with_partial_commit_nonblock` zero-length commit (`Ok(0)`) advances WaitKey::Pipe.
+        let zero =
+            read_end.read_with_partial_commit_nonblock(&mut buf, true, |_| Ok::<usize, i32>(0));
+        assert!(matches!(zero, Ok(0)));
+        let epoch_after_zero = kernel_core::wait_key::current_epoch(key);
+        assert_ne!(
+            epoch_after_zero, epoch_after_efault,
+            "zero-length partial commit must advance WaitKey::Pipe epoch"
+        );
+        assert_eq!(pipe.available_read_bytes(), payload.len());
+
+        // 3. `read_with_commit` and `read_nonblock_uninit_with_commit` rollbacks also advance WaitKey::Pipe.
+        let commit_err = pipe.read_with_commit(
+            &mut buf,
+            PipeFlags {
+                nonblock: true,
+                cloexec: false,
+            },
+            |_| Err::<(), i32>(-14),
+        );
+        assert!(matches!(
+            commit_err,
+            Err(PipeReadTransactionError::Commit(-14))
+        ));
+        let epoch_after_commit_err = kernel_core::wait_key::current_epoch(key);
+        assert_ne!(
+            epoch_after_commit_err, epoch_after_zero,
+            "read_with_commit rollback must advance WaitKey::Pipe epoch"
+        );
+
+        let mut uninit = [core::mem::MaybeUninit::uninit(); 32];
+        let uninit_err =
+            pipe.read_nonblock_uninit_with_commit(&mut uninit, |_| Err::<(), i32>(-14));
+        assert!(matches!(
+            uninit_err,
+            Err(PipeReadTransactionError::Commit(-14))
+        ));
+        let epoch_after_uninit_err = kernel_core::wait_key::current_epoch(key);
+        assert_ne!(
+            epoch_after_uninit_err, epoch_after_commit_err,
+            "read_nonblock_uninit_with_commit rollback must advance WaitKey::Pipe epoch"
+        );
+
+        // Unconsumed bytes remain intact for the next reader.
+        let n = read_end.read(&mut buf).expect("drain after rollbacks");
+        assert_eq!(&buf[..n], payload);
+
+        drop(read_end);
+        drop(write_end);
+        let _ = drain_all_recycled_pipe_storage();
+    }
+
     // 基本管道测试（在内核环境中运行）
     fn test_pipe_basic() {
         let flags = PipeFlags::default();

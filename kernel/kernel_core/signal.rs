@@ -5154,6 +5154,278 @@ fn si_uid_translates_across_user_namespaces_and_rejects_cred_contention() {
         .expect("credential contention probe");
 }
 
+/// Regression test for PR #502: a pre-Zombie PCB with `teardown_claimed == true`
+/// (still in `ProcessState::Blocked` or `Running`) must be rejected by
+/// `send_signal_inner_with_arc` with `NoSuchProcess` and skipped by
+/// `find_live_tid_for_tgid` and `find_live_tid_for_mm_root`.
+#[cfg(test)]
+#[test]
+fn teardown_claimed_pre_zombie_blocks_signals_and_live_tid_lookup() {
+    use alloc::sync::Arc;
+    use core::sync::atomic::Ordering;
+
+    let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+
+    let [leader_pid, worker_pid] = process::reserve_test_pids::<2>();
+    let mm_root = 0x5020_0000usize;
+    let leader = process::Process::try_new_pcb(
+        leader_pid,
+        1,
+        process::ProcessNameSnapshot::from_parts("td-leader", ""),
+        120,
+    )
+    .expect("leader pcb");
+    let worker = process::Process::try_new_pcb(
+        worker_pid,
+        1,
+        process::ProcessNameSnapshot::from_parts("td-worker", ""),
+        120,
+    )
+    .expect("worker pcb");
+    {
+        let mut l = leader.lock();
+        l.pid = leader_pid;
+        l.tgid = leader_pid;
+        l.state = process::ProcessState::Blocked;
+        l.memory_space = mm_root;
+        let group = Arc::clone(&l.thread_group);
+        drop(l);
+        let mut w = worker.lock();
+        w.pid = worker_pid;
+        w.tgid = leader_pid;
+        w.thread_group = group;
+        w.state = process::ProcessState::Running;
+        w.memory_space = mm_root;
+    }
+    {
+        let mut table = process::PROCESS_TABLE.lock();
+        let prev_l = table[leader_pid].replace(Arc::clone(&leader));
+        let prev_w = table[worker_pid].replace(Arc::clone(&worker));
+        drop(prev_l);
+        drop(prev_w);
+    }
+    struct Cleanup {
+        leader_pid: ProcessId,
+        worker_pid: ProcessId,
+        leader: ProcessArc,
+        worker: ProcessArc,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            process::remove_process_for_test(self.leader_pid, &self.leader);
+            process::remove_process_for_test(self.worker_pid, &self.worker);
+        }
+    }
+    let _cleanup = Cleanup {
+        leader_pid,
+        worker_pid,
+        leader: Arc::clone(&leader),
+        worker: Arc::clone(&worker),
+    };
+
+    // Before teardown is claimed, both lookups return the live leader.
+    assert_eq!(
+        process::find_live_tid_for_tgid(leader_pid),
+        Some(leader_pid)
+    );
+    assert_eq!(
+        process::find_live_tid_for_mm_root(leader_pid, mm_root as u64),
+        Some(leader_pid)
+    );
+
+    // Mark leader pre-Zombie `teardown_claimed = true` while keeping state `Blocked`.
+    leader
+        .lock()
+        .teardown_claimed
+        .store(true, Ordering::Release);
+    assert_eq!(leader.lock().state, process::ProcessState::Blocked);
+
+    assert_eq!(
+        send_signal_inner_with_arc(
+            leader_pid,
+            Arc::clone(&leader),
+            Signal::SIGUSR1,
+            false,
+            false,
+            SignalScope::Thread,
+            None,
+            false,
+            None,
+            None,
+            true,
+        ),
+        Err(SignalError::NoSuchProcess),
+        "pre-Zombie teardown_claimed PCB must reject signal delivery with NoSuchProcess"
+    );
+    assert_eq!(
+        process::find_live_tid_for_tgid(leader_pid),
+        Some(worker_pid),
+        "find_live_tid_for_tgid must skip pre-Zombie teardown_claimed leader"
+    );
+    assert_eq!(
+        process::find_live_tid_for_mm_root(leader_pid, mm_root as u64),
+        Some(worker_pid),
+        "find_live_tid_for_mm_root must skip pre-Zombie teardown_claimed leader"
+    );
+
+    // Once worker also claims teardown (still Running), both lookups return None.
+    worker
+        .lock()
+        .teardown_claimed
+        .store(true, Ordering::Release);
+    assert_eq!(worker.lock().state, process::ProcessState::Running);
+    assert_eq!(process::find_live_tid_for_tgid(leader_pid), None);
+    assert_eq!(
+        process::find_live_tid_for_mm_root(leader_pid, mm_root as u64),
+        None
+    );
+}
+
+/// Regression test for PR #511: `TtyAttachPin::Console` and `TtyAttachPin::Pty`
+/// must reject stale pre-hangup `SIGTSTP` after hangup + same-session reattach
+/// (new attachment epoch) while delivering `SIGTSTP` carrying the current epoch.
+#[cfg(test)]
+#[test]
+fn tty_attach_pin_rejects_stale_sigtstp_after_hangup_and_same_session_reattach() {
+    use alloc::sync::Arc;
+
+    let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+
+    let [pid] = process::reserve_test_pids::<1>();
+    let pcb = process::Process::try_new_pcb(
+        pid,
+        1,
+        process::ProcessNameSnapshot::from_parts("tty-pin", ""),
+        120,
+    )
+    .expect("tty-pin pcb");
+    let (job, tg_id) = {
+        let mut p = pcb.lock();
+        p.pid = pid;
+        p.tgid = pid;
+        p.state = process::ProcessState::Running;
+        p.blocked |= Signal::SIGTSTP.bit();
+        (p.thread_group.job(), p.thread_group.id())
+    };
+    {
+        let mut table = process::PROCESS_TABLE.lock();
+        let prev = table[pid].replace(Arc::clone(&pcb));
+        drop(prev);
+    }
+    struct Cleanup {
+        pid: ProcessId,
+        pcb: ProcessArc,
+        job: process::JobGroup,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = process::console_tty_release_session_for_hangup(self.job);
+            process::remove_process_for_test(self.pid, &self.pcb);
+        }
+    }
+    let _cleanup = Cleanup {
+        pid,
+        pcb: Arc::clone(&pcb),
+        job,
+    };
+
+    // 1. Console TTY: attach -> capture epoch1 -> hangup -> same-session reattach -> epoch2.
+    process::console_tty_attach(job, true, true).expect("console attach 1");
+    let console_epoch1 = process::console_tty_attach_epoch();
+    assert_ne!(console_epoch1, 0);
+    let _ = process::console_tty_release_session_for_hangup(job);
+    process::console_tty_attach(job, true, true).expect("console reattach 2");
+    let console_epoch2 = process::console_tty_attach_epoch();
+    assert_ne!(console_epoch2, 0);
+    assert_ne!(console_epoch2, console_epoch1);
+
+    assert_eq!(
+        send_tty_signal_deferred_pinned(
+            pid,
+            Signal::SIGTSTP,
+            tg_id,
+            job,
+            Some(TtyAttachPin::Console(console_epoch1)),
+        ),
+        Err(SignalError::NoSuchProcess),
+        "stale pre-hangup console attach epoch must reject SIGTSTP"
+    );
+    assert_eq!(pcb.lock().pending_bits() & Signal::SIGTSTP.bit(), 0);
+
+    assert!(
+        send_tty_signal_deferred_pinned(
+            pid,
+            Signal::SIGTSTP,
+            tg_id,
+            job,
+            Some(TtyAttachPin::Console(console_epoch2)),
+        )
+        .is_ok(),
+        "current console attach epoch must allow SIGTSTP"
+    );
+    assert_ne!(pcb.lock().pending_bits() & Signal::SIGTSTP.bit(), 0);
+
+    // Clear pending SIGTSTP before PTY leg.
+    {
+        let mut p = pcb.lock();
+        p.pending_signals.clear(Signal::SIGTSTP);
+        p.thread_group.discard_shared_signal(Signal::SIGTSTP);
+    }
+    assert_eq!(pcb.lock().pending_bits() & Signal::SIGTSTP.bit(), 0);
+
+    // 2. PTY: attach -> capture pty_epoch1 -> detach -> same-session reattach -> pty_epoch2.
+    let master = crate::pty::allocate_pty(0, 0).expect("allocate pty");
+    let pty_idx = master.index() as usize;
+    let pair = crate::pty::get_pty_by_generation(master.generation()).expect("pty pair");
+    pair.attach_session(job, true, true).expect("pty attach 1");
+    let pty_epoch1 = crate::pty::pty_session_attach_epoch(pty_idx);
+    assert_ne!(pty_epoch1, 0);
+    let _ = pair.detach_session(job);
+    pair.attach_session(job, true, true)
+        .expect("pty reattach 2");
+    let pty_epoch2 = crate::pty::pty_session_attach_epoch(pty_idx);
+    assert_ne!(pty_epoch2, 0);
+    assert_ne!(pty_epoch2, pty_epoch1);
+
+    assert_eq!(
+        send_tty_signal_deferred_pinned(
+            pid,
+            Signal::SIGTSTP,
+            tg_id,
+            job,
+            Some(TtyAttachPin::Pty {
+                index: pty_idx,
+                epoch: pty_epoch1,
+            }),
+        ),
+        Err(SignalError::NoSuchProcess),
+        "stale pre-detach PTY attach epoch must reject SIGTSTP"
+    );
+    assert_eq!(pcb.lock().pending_bits() & Signal::SIGTSTP.bit(), 0);
+
+    assert!(
+        send_tty_signal_deferred_pinned(
+            pid,
+            Signal::SIGTSTP,
+            tg_id,
+            job,
+            Some(TtyAttachPin::Pty {
+                index: pty_idx,
+                epoch: pty_epoch2,
+            }),
+        )
+        .is_ok(),
+        "current PTY attach epoch must allow SIGTSTP"
+    );
+    assert_ne!(pcb.lock().pending_bits() & Signal::SIGTSTP.bit(), 0);
+
+    let _ = pair.detach_session(job);
+    drop(pair);
+    drop(master);
+}
+
 /// Get signal name for debugging
 pub fn signal_name(signal: Signal) -> &'static str {
     match signal.as_u8() {

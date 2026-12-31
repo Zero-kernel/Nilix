@@ -14196,4 +14196,79 @@ mod tests {
         assert!(sock.0.poll_readiness().writable);
         drop(guard);
     }
+
+    /// Regression test for PR #502: `KernelSocketWaitHooks` must reject a
+    /// `Zombie` or `Terminated` PCB with `WaitOutcome::NoProcess` across all
+    /// wait modes without transitioning the PCB back to `Blocked`.
+    #[test]
+    fn socket_wait_hook_rejects_zombie_and_terminated_without_blocking() {
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let saved_pid = crate::process::current_pid();
+        let pcb = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("sock-zomb", ""),
+            120,
+        )
+        .expect("sock-zomb pcb");
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let prev = table[pid].replace(Arc::clone(&pcb));
+            drop(prev);
+        }
+        struct Cleanup {
+            pid: crate::process::ProcessId,
+            pcb: crate::process::ProcessArc,
+            saved_pid: Option<crate::process::ProcessId>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.saved_pid);
+                crate::process::remove_process_for_test(self.pid, &self.pcb);
+            }
+        }
+        let _cleanup = Cleanup {
+            pid,
+            pcb: Arc::clone(&pcb),
+            saved_pid,
+        };
+        crate::process::set_current_pid(Some(pid));
+
+        let wq = net::WaitQueue::new(mm::HeapClass::SocketObject);
+        let hooks = KernelSocketWaitHooks;
+
+        for terminal_state in [
+            crate::process::ProcessState::Zombie,
+            crate::process::ProcessState::Terminated,
+        ] {
+            for mode in [
+                SocketWaitMode::Interruptible,
+                SocketWaitMode::Killable,
+                SocketWaitMode::Uninterruptible,
+            ] {
+                pcb.lock().state = terminal_state;
+                assert_eq!(
+                    hooks.wait_impl(&wq, None, None, mode),
+                    net::WaitOutcome::NoProcess,
+                    "wait_impl must return NoProcess for {:?} in mode {:?}",
+                    terminal_state,
+                    mode
+                );
+                let p = pcb.lock();
+                assert_eq!(
+                    p.state, terminal_state,
+                    "wait_impl must never flip {:?} back to Blocked",
+                    terminal_state
+                );
+                assert_eq!(
+                    p.active_socket_wait_gen
+                        .load(core::sync::atomic::Ordering::Acquire),
+                    0
+                );
+            }
+        }
+    }
 }

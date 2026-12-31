@@ -13762,6 +13762,19 @@ pub(super) fn sys_mremap(
             )
         } else {
             // ---- Grow, MREMAP_FIXED relocation (grow/equal/shrink), or MREMAP_DONTUNMAP ----
+            // For non-fixed growth / MREMAP_DONTUNMAP, enforce RLIMIT_AS before
+            // probing candidate ranges via page-table walks (`range_is_free`),
+            // matching `sys_brk`, `sys_shmat`, and `MREMAP_FIXED` Phase 0.
+            if !is_fixed {
+                let pre_as_delta = if is_dontunmap {
+                    old_len
+                } else {
+                    new_len.saturating_sub(old_len)
+                };
+                if pre_as_delta > 0 && !may_expand_as(&proc, &mm, pre_as_delta as u64, 0) {
+                    return Err(SyscallError::ENOMEM);
+                }
+            }
             let (new_base, reserved_base, reserved_len) = if let Some(target_base) = fixed_new_base
             {
                 let target_end = target_base
@@ -21139,5 +21152,518 @@ mod elf_bss_memory_tests {
         // mprotect Path A (`may_expand_as(&proc, &mm, 0, 0)`) rejects the upgrade.
         proc.rlimits[crate::process::RLIMIT_AS].rlim_cur = 8 * 1024 * 1024;
         assert!(!may_expand_as(&proc, &mm, 0, 0));
+    }
+
+    /// Regression test for #446 / PR #860 (`kc-memory-syscalls-8`):
+    /// `SharedFilePages::mark_dirty_for_unmapped_page` (wired into `sys_munmap`
+    /// single-page unmap) and `SharedFilePages::mark_dirty_from_bitmap` (wired
+    /// into multi-page `sys_munmap`, `evict_map_fixed_overlaps`, and
+    /// `sys_mremap_shared_file` shrink/relocate) must propagate atomically
+    /// captured `PTE.DIRTY` bits into `mm::PAGE_CACHE` only for matching writable
+    /// backing frames.
+    #[test]
+    fn shared_file_pages_dirty_pte_propagation_marks_page_cache_dirty() {
+        use crate::process::{MmapFileBacking, SharedFilePages};
+        use alloc::sync::Arc;
+
+        mm::publish_heap_budgets();
+
+        struct DummyBacking(u64);
+        impl MmapFileBacking for DummyBacking {
+            fn dev_ino(&self) -> (u64, u64) {
+                (860, self.0)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(4 * 4096)
+            }
+            fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+
+        const TEST_INO: u64 = 0x8600_0001;
+        struct CacheCleanup(u64);
+        impl Drop for CacheCleanup {
+            fn drop(&mut self) {
+                mm::PAGE_CACHE.retire_inode(self.0);
+            }
+        }
+        let _cache_cleanup = CacheCleanup(TEST_INO);
+        mm::PAGE_CACHE.retire_inode(TEST_INO);
+
+        let noop_uncharge: mm::page_cache::PageCacheUnchargeFn = |_, _| {};
+        let mut pages = alloc::vec::Vec::new();
+        for idx in 0..4u64 {
+            let pfn = 0x8600_0000u64 + idx;
+            let entry = mm::page_cache::find_or_create_page(
+                TEST_INO,
+                idx,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("insert clean test page into PAGE_CACHE");
+            assert!(!entry.is_dirty(), "fresh page {} must start clean", idx);
+            pages.push(entry);
+        }
+
+        let backing: Arc<dyn MmapFileBacking> = Arc::new(DummyBacking(TEST_INO));
+        let rw_sfp = SharedFilePages::try_new(Arc::clone(&backing), true, 0, 4).expect("rw sfp");
+        let ro_sfp = SharedFilePages::try_new(Arc::clone(&backing), false, 0, 4).expect("ro sfp");
+        for (i, page) in pages.iter().enumerate() {
+            rw_sfp.insert_initial_slot(i, Arc::clone(page));
+            ro_sfp.insert_initial_slot(i, Arc::clone(page));
+        }
+
+        let vma_base = 0x2000_0000usize;
+        // 1. Read-only SharedFilePages ignores dirty PTE transfer.
+        ro_sfp.mark_dirty_for_unmapped_page(vma_base, 0, vma_base, pages[0].physical_address());
+        assert!(!pages[0].is_dirty());
+
+        // 2. Mismatched physical address does not falsely mark cached page dirty.
+        rw_sfp.mark_dirty_for_unmapped_page(
+            vma_base,
+            0,
+            vma_base,
+            pages[0].physical_address() + 0x1000,
+        );
+        assert!(!pages[0].is_dirty());
+
+        // 3. Single-page `sys_munmap` transfer with matching phys_addr marks page 0 dirty,
+        //    and a split child VMA (`vma_file_offset = 4096`) marks slot 1 dirty.
+        rw_sfp.mark_dirty_for_unmapped_page(vma_base, 0, vma_base, pages[0].physical_address());
+        assert!(
+            pages[0].is_dirty(),
+            "matching writable single-page unmap must mark page 0 dirty"
+        );
+        assert!(!pages[1].is_dirty());
+
+        let child_base = 0x2000_8000usize;
+        rw_sfp.mark_dirty_for_unmapped_page(
+            child_base,
+            4096,
+            child_base,
+            pages[1].physical_address(),
+        );
+        assert!(
+            pages[1].is_dirty(),
+            "split child VMA unmap must mark slot 1 dirty"
+        );
+        assert!(!pages[2].is_dirty());
+        assert!(!pages[3].is_dirty());
+
+        // 4. Multi-page / MAP_FIXED / mremap bitmap transfer marks ONLY flagged bits.
+        mm::PAGE_CACHE.clear_dirty(&pages[0]);
+        mm::PAGE_CACHE.clear_dirty(&pages[1]);
+        assert!(!pages[0].is_dirty() && !pages[1].is_dirty());
+        let mut bitmap = [0u64; 8];
+        bitmap[0] = (1u64 << 0) | (1u64 << 3);
+        rw_sfp.mark_dirty_from_bitmap(vma_base, 0, vma_base, &bitmap);
+        assert!(pages[0].is_dirty(), "bitmap bit 0 must mark page 0 dirty");
+        assert!(
+            !pages[1].is_dirty(),
+            "unset bitmap bit 1 must leave page 1 clean"
+        );
+        assert!(
+            !pages[2].is_dirty(),
+            "unset bitmap bit 2 must leave page 2 clean"
+        );
+        assert!(pages[3].is_dirty(), "bitmap bit 3 must mark page 3 dirty");
+    }
+
+    /// Regression test for #446 / PR #860 (`kc-memory-syscalls-7`): end-to-end
+    /// `sys_brk`, `sys_mremap`, and `sys_shmat` enforce `RLIMIT_AS` / `RLIMIT_DATA`.
+    #[test]
+    fn sys_brk_mremap_and_shmat_enforce_rlimit_as_and_rlimit_data() {
+        use alloc::sync::Arc;
+
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let saved_pid = crate::process::current_pid();
+        let pcb = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("rlim-syscalls", ""),
+            120,
+        )
+        .expect("rlim pcb");
+        let ipc_ns_id = {
+            let mut p = pcb.lock();
+            p.pid = pid;
+            p.tgid = pid;
+            p.state = crate::process::ProcessState::Running;
+            p.memory_space = 0x8600_0000;
+            {
+                let mut mm = p.mm.lock();
+                mm.brk_start = 0x0060_0000;
+                mm.brk = 0x0060_0000;
+                mm.elf_charged_bytes = 2 * 1024 * 1024;
+            }
+            p.ipc_ns.id().raw()
+        };
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let prev = table[pid].replace(Arc::clone(&pcb));
+            drop(prev);
+        }
+        struct Cleanup {
+            pid: crate::process::ProcessId,
+            pcb: crate::process::ProcessArc,
+            saved_pid: Option<crate::process::ProcessId>,
+            ipc_ns_id: u64,
+            shmid: Option<i32>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(id) = self.shmid.take() {
+                    let _ = crate::ipc_sysv::shm_rmid(self.ipc_ns_id, id, 0, true);
+                }
+                crate::process::set_current_pid(self.saved_pid);
+                crate::process::remove_process_for_test(self.pid, &self.pcb);
+            }
+        }
+        let mut cleanup = Cleanup {
+            pid,
+            pcb: Arc::clone(&pcb),
+            saved_pid,
+            ipc_ns_id,
+            shmid: None,
+        };
+        crate::process::set_current_pid(Some(pid));
+
+        // 1. `sys_brk` rejects expansion past RLIMIT_AS and past RLIMIT_DATA (returns old brk).
+        {
+            let mut p = pcb.lock();
+            p.rlimits[crate::process::RLIMIT_AS].rlim_cur = 4 * 1024 * 1024;
+            p.rlimits[crate::process::RLIMIT_AS].rlim_max = 4 * 1024 * 1024;
+            p.rlimits[crate::process::RLIMIT_DATA].rlim_cur = crate::process::RLIM_INFINITY;
+        }
+        assert_eq!(
+            sys_brk(0x0060_0000 + 2 * 1024 * 1024 + 0x1000),
+            Ok(0x0060_0000),
+            "sys_brk must reject expansion past RLIMIT_AS by returning unchanged brk"
+        );
+        {
+            let mut p = pcb.lock();
+            p.rlimits[crate::process::RLIMIT_AS].rlim_cur = crate::process::RLIM_INFINITY;
+            p.rlimits[crate::process::RLIMIT_DATA].rlim_cur = 1024 * 1024;
+        }
+        assert_eq!(
+            sys_brk(0x0060_0000 + 1024 * 1024 + 0x1000),
+            Ok(0x0060_0000),
+            "sys_brk must reject expansion past RLIMIT_DATA by returning unchanged brk"
+        );
+
+        // 2. `sys_mremap` rejects growth past RLIMIT_AS (both non-FIXED and MREMAP_FIXED).
+        {
+            let mut p = pcb.lock();
+            p.rlimits[crate::process::RLIMIT_AS].rlim_cur = 4 * 1024 * 1024;
+            p.rlimits[crate::process::RLIMIT_DATA].rlim_cur = crate::process::RLIM_INFINITY;
+            let mut mm = p.mm.lock();
+            let vma =
+                MmapEntry::from_len_flags(1024 * 1024, mmap_prot_to_flags(PROT_READ | PROT_WRITE));
+            mm.mmap_regions.try_insert(0x1000_0000, vma).unwrap();
+            mm.vm_charged_bytes = 1024 * 1024;
+        }
+        // Current total_as_bytes = 2 MiB ELF + 1 MiB VMA = 3 MiB; +2 MiB -> 5 MiB > 4 MiB.
+        assert_eq!(
+            sys_mremap(0x1000_0000, 1024 * 1024, 3 * 1024 * 1024, MREMAP_MAYMOVE, 0),
+            Err(SyscallError::ENOMEM),
+            "sys_mremap grow past RLIMIT_AS must return ENOMEM"
+        );
+        assert_eq!(
+            sys_mremap(
+                0x1000_0000,
+                1024 * 1024,
+                3 * 1024 * 1024,
+                MREMAP_MAYMOVE | MREMAP_FIXED,
+                0x2000_0000,
+            ),
+            Err(SyscallError::ENOMEM),
+            "sys_mremap MREMAP_FIXED grow past RLIMIT_AS must return ENOMEM"
+        );
+
+        // 3. `sys_shmat` rejects attaching a 2 MiB SHM segment when total_as_bytes + 2 MiB > 4 MiB.
+        let (caller_euid, caller_egid) = {
+            let creds = pcb.lock().shared_credentials();
+            let guard = creds.try_read().expect("read caller credentials");
+            (guard.euid, guard.egid)
+        };
+        let shmid = crate::ipc_sysv::shm_get(
+            ipc_ns_id,
+            crate::ipc_sysv::IPC_PRIVATE,
+            2 * 1024 * 1024,
+            crate::ipc_sysv::IPC_CREAT | 0o600,
+            pid as i32,
+            caller_euid,
+            caller_egid,
+            true,
+        )
+        .expect("create 2 MiB shm segment");
+        cleanup.shmid = Some(shmid);
+        assert_eq!(
+            super::ipc_sysv::sys_shmat(shmid, 0, 0),
+            Err(SyscallError::ENOMEM),
+            "sys_shmat past RLIMIT_AS must return ENOMEM"
+        );
+    }
+
+    /// Regression test for PR #545: `check_file_mapping` enforces active LSM
+    /// `hook_file_mmap` denial (`EPERM`) and fails closed (`EPERM`) when
+    /// `subject == None`, while allowing permitted mappings.
+    #[test]
+    fn check_file_mapping_enforces_lsm_hook_and_missing_subject_fail_closed() {
+        use super::{check_file_mapping, MappingBacking, MAP_PRIVATE, PROT_READ};
+        use crate::process::MmapFileBacking;
+        use alloc::sync::Arc;
+
+        const DENIED_INO: u64 = 0x5450_0000_0001;
+        const ALLOWED_INO: u64 = 0x5450_0000_0002;
+
+        struct SentinelFileMmapPolicy;
+        impl lsm::LsmPolicy for SentinelFileMmapPolicy {
+            fn name(&self) -> &'static str {
+                "sentinel-file-mmap-545"
+            }
+            fn file_mmap(
+                &self,
+                _ctx: &lsm::ProcessCtx,
+                inode: u64,
+                _prot: u32,
+                _flags: u32,
+            ) -> lsm::LsmResult {
+                if inode == DENIED_INO {
+                    Err(lsm::LsmError::Denied)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        static SENTINEL_POLICY: SentinelFileMmapPolicy = SentinelFileMmapPolicy;
+
+        struct TestBacking(u64);
+        impl MmapFileBacking for TestBacking {
+            fn dev_ino(&self) -> (u64, u64) {
+                (545, self.0)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(4096)
+            }
+            fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+
+        // Hold both CPU-context and IMA locks so no concurrent syscall/IMA test
+        // observes the transient non-noop LSM policy.
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _ima_lock = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
+        struct RestoreLsm;
+        impl Drop for RestoreLsm {
+            fn drop(&mut self) {
+                lsm::init();
+            }
+        }
+        lsm::set_policy(&SENTINEL_POLICY);
+        let _restore = RestoreLsm;
+        assert!(!lsm::is_permissive_noop());
+
+        let ctx = lsm::ProcessCtx::new(545, 545, 1000, 1000, 1000, 1000);
+        let denied_img: MappingBacking = Arc::new(TestBacking(DENIED_INO));
+        let allowed_img: MappingBacking = Arc::new(TestBacking(ALLOWED_INO));
+
+        assert_eq!(
+            check_file_mapping(|| Some(ctx), &denied_img, PROT_READ, MAP_PRIVATE).err(),
+            Some(SyscallError::EPERM),
+            "active LSM file_mmap denial must return EPERM"
+        );
+        assert_eq!(
+            check_file_mapping(|| None, &allowed_img, PROT_READ, MAP_PRIVATE).err(),
+            Some(SyscallError::EPERM),
+            "missing subject under enforcing LSM policy must fail closed with EPERM"
+        );
+        assert!(
+            matches!(
+                check_file_mapping(|| Some(ctx), &allowed_img, PROT_READ, MAP_PRIVATE),
+                Ok(None)
+            ),
+            "permitted non-exec mapping under active policy must succeed"
+        );
+    }
+
+    /// Regression test for PR #545: `MappingAppraisals::permits_region` allows
+    /// unfaulted demand-file regions (`MMAP_REGION_FLAG_UNFAULTED`) and live
+    /// `MAP_SHARED` page-cache regions (`shared_pages.is_some()`), while
+    /// rejecting faulted resident copies lacking both `shared_pages` and `ima_pin`.
+    #[test]
+    fn mapping_appraisals_permits_unfaulted_and_shared_page_cache_regions() {
+        use super::{MappingAppraisals, MappingBacking, MmapEntry, PROT_EXEC, PROT_READ};
+        use crate::process::{FileMmapRegion, MmLock, MmState, MmapFileBacking, SharedFilePages};
+        use alloc::sync::Arc;
+
+        struct TestImg(u64);
+        impl MmapFileBacking for TestImg {
+            fn dev_ino(&self) -> (u64, u64) {
+                (545, 99)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(4096)
+            }
+            fn ima_path_hash(&self) -> Option<u64> {
+                Some(self.0)
+            }
+            fn ima_exec_pin(&self) -> Result<MappingBacking, SyscallError> {
+                Ok(Arc::new(TestImg(self.0)))
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+                let n = buf.len().min(4096usize.saturating_sub(offset as usize));
+                buf[..n].fill(0x5a);
+                Ok(n)
+            }
+        }
+
+        struct RestoreIma(lsm::ImaMode);
+        impl Drop for RestoreIma {
+            fn drop(&mut self) {
+                lsm::set_ima_mode(self.0);
+            }
+        }
+        let _serial = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let _restore = RestoreIma(lsm::ima_mode());
+
+        let path_id = lsm::hash_ima_path("/lib/pr545-permits-region.so");
+        lsm::register_reference_hash(path_id, audit::crypto::sha256_digest(&[0x5a; 4096]))
+            .expect("register IMA reference hash");
+        lsm::set_ima_mode(lsm::ImaMode::Enforce);
+
+        let image: MappingBacking = Arc::new(TestImg(path_id));
+        let mm = Arc::new(MmLock::new(MmState::new(0x1000_0000)));
+        mm.lock()
+            .mmap_regions
+            .try_insert(0x4000, MmapEntry::prot_none_file(4096))
+            .unwrap();
+        let base_fr = FileMmapRegion::new(Arc::clone(&image), 0, 4096, false, 4096, None, false);
+        mm.lock().file_regions.try_insert(0x4000, base_fr).unwrap();
+
+        let checked =
+            MappingAppraisals::prepare(|| Arc::clone(&mm), 0x4000, 0x5000, PROT_EXEC).unwrap();
+        assert!(checked.allows(&image));
+
+        // 1. Unfaulted demand-file region is permitted; clearing UNFAULTED rejects it.
+        let unfaulted = MmapEntry::from_len_flags(
+            4096,
+            MMAP_REGION_FLAG_FILE | MMAP_REGION_FLAG_UNFAULTED | mmap_prot_to_flags(PROT_READ),
+        );
+        let faulted =
+            MmapEntry::from_len_flags(4096, MMAP_REGION_FLAG_FILE | mmap_prot_to_flags(PROT_READ));
+        {
+            let guard = mm.lock();
+            let fr = guard.file_regions.get(&0x4000).unwrap();
+            assert!(
+                checked.permits_region(fr, unfaulted),
+                "unfaulted demand-file VMA must be permitted by MappingAppraisals"
+            );
+            assert!(
+                !checked.permits_region(fr, faulted),
+                "faulted private file VMA without ima_pin must be rejected"
+            );
+        }
+
+        // 2. Live MAP_SHARED page-cache region (`shared_pages.is_some()`) is permitted,
+        //    whereas `shared_pages == None` on a faulted shared entry is rejected.
+        let shared_entry = MmapEntry::from_len_flags(
+            4096,
+            MMAP_REGION_FLAG_FILE | MMAP_REGION_FLAG_SHARED | mmap_prot_to_flags(PROT_READ),
+        );
+        let sfp = SharedFilePages::try_new(Arc::clone(&image), false, 0, 1).expect("sfp");
+        let fr_with_sfp =
+            FileMmapRegion::new(Arc::clone(&image), 0, 4096, true, 4096, Some(sfp), false);
+        let fr_without_sfp =
+            FileMmapRegion::new(Arc::clone(&image), 0, 4096, true, 4096, None, false);
+        assert!(
+            checked.permits_region(&fr_with_sfp, shared_entry),
+            "MAP_SHARED file region backed by live SharedFilePages must be permitted"
+        );
+        assert!(
+            !checked.permits_region(&fr_without_sfp, shared_entry),
+            "faulted MAP_SHARED file region without shared_pages must be rejected"
+        );
+    }
+
+    /// Regression test for PR #552: `MlockPopulation::account` updates
+    /// `lazy_anon_resident_bytes`, forces cgroup memory charging for page-table
+    /// frames, records `pt_charged_bytes`, and folds `unledgered_pt_frames` into
+    /// `pt_charged_bytes`, `pt_inherited_bytes`, and `pt_ledger_authoritative`.
+    #[test]
+    fn mlock_population_account_charges_resident_bytes_pt_frames_and_unledgered_fallback() {
+        use super::MlockPopulation;
+        use x86_64::structures::paging::PhysFrame;
+        use x86_64::PhysAddr;
+
+        mm::publish_heap_budgets();
+        cgroup::init();
+
+        let cg = cgroup::create_cgroup(0, cgroup::CgroupControllers::MEMORY)
+            .expect("create memory cgroup");
+        struct CgCleanup(cgroup::CgroupId, u64);
+        impl Drop for CgCleanup {
+            fn drop(&mut self) {
+                if self.1 > 0 {
+                    cgroup::uncharge_memory(self.0, self.1);
+                }
+                let _ = cgroup::delete_cgroup(self.0);
+            }
+        }
+        let mut cg_cleanup = CgCleanup(cg.id(), 0);
+
+        let mut mm = crate::process::MmState::new(0x0040_0000);
+        // Model an unledgered/forked address space whose ledger is not yet
+        // authoritative until `MlockPopulation::account` folds unledgered PT frames.
+        mm.pt_ledger_authoritative = false;
+        let mem_before = cg.get_stats().memory_current;
+
+        // 1. Anon-only population (0 PT frames) updates lazy_anon_resident_bytes
+        //    without charging cgroup memory or flipping pt_ledger_authoritative.
+        let anon_only = MlockPopulation {
+            anon_pages: 2,
+            pt_frames: alloc::vec::Vec::new(),
+            unledgered_pt_frames: 0,
+        };
+        anon_only.account(&mut mm, cg.id());
+        assert_eq!(mm.lazy_anon_resident_bytes, 2 * 4096);
+        assert_eq!(cg.get_stats().memory_current, mem_before);
+        assert_eq!(mm.pt_charged_bytes, 0);
+        assert_eq!(mm.pt_inherited_bytes, 0);
+        assert!(!mm.pt_ledger_authoritative);
+
+        // 2. Mixed population: 3 anon pages + 2 ledgered PT frames + 2 unledgered PT frames.
+        let f1 = PhysFrame::containing_address(PhysAddr::new(0x5520_1000));
+        let f2 = PhysFrame::containing_address(PhysAddr::new(0x5520_2000));
+        let mixed = MlockPopulation {
+            anon_pages: 3,
+            pt_frames: alloc::vec![f1, f2],
+            unledgered_pt_frames: 2,
+        };
+        mixed.account(&mut mm, cg.id());
+        cg_cleanup.1 = 4 * 4096;
+
+        assert_eq!(mm.lazy_anon_resident_bytes, 5 * 4096);
+        assert_eq!(
+            cg.get_stats().memory_current,
+            mem_before + 4 * 4096,
+            "both ledgered and unledgered PT frames must be force-charged to cgroup"
+        );
+        assert_eq!(mm.pt_charged_bytes, 4 * 4096);
+        assert_eq!(mm.pt_inherited_bytes, 2 * 4096);
+        assert!(
+            mm.pt_ledger_authoritative,
+            "unledgered_pt_frames > 0 must mark pt_ledger_authoritative"
+        );
     }
 }

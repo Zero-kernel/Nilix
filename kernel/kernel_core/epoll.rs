@@ -5766,6 +5766,219 @@ mod tests {
         close_epoll_instance(ep.id);
         crate::process::remove_process_for_test(target_pid, &target_pcb);
     }
+
+    /// Regression test for PR #498: `collect_ready_events_mode(..., leaf = true)`
+    /// must return `Err(SyscallError::EAGAIN)` without invoking the commit closure
+    /// for nested epoll targets and for `FastOrGeneral::General` cases (multiple
+    /// watches or `EPOLLET`).
+    #[test]
+    fn epoll_leaf_fast_path_defers_nested_epoll_and_general_cases() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1. Single nested epoll watch -> `leaf = true` defers with EAGAIN.
+        let outer = create_epoll_instance().expect("outer epoll");
+        let inner = create_epoll_instance().expect("inner epoll");
+        epoll_ctl_add(
+            &outer,
+            10,
+            WaitKey::Epoll(inner.id),
+            1,
+            EpollTarget::Epoll { epoll_id: inner.id },
+            EPOLLIN,
+            inner.id,
+        )
+        .expect("add nested epoll");
+        let mut out = [ReadyEpollEvent::default(); 4];
+        assert_eq!(
+            outer.collect_ready_events_mode(1, &mut out, true, |_| {
+                panic!("leaf fast path must not commit nested epoll")
+            }),
+            Err(SyscallError::EAGAIN)
+        );
+        close_epoll_instance(outer.id);
+        close_epoll_instance(inner.id);
+
+        // 2. Two watches (`FastOrGeneral::General`) -> `leaf = true` defers with EAGAIN.
+        let multi = create_epoll_instance().expect("multi epoll");
+        epoll_ctl_add(
+            &multi,
+            20,
+            WaitKey::ConsoleStdin,
+            1,
+            EpollTarget::Console {
+                readable: true,
+                writable: false,
+            },
+            EPOLLIN,
+            20,
+        )
+        .expect("add watch 1");
+        epoll_ctl_add(
+            &multi,
+            21,
+            WaitKey::ConsoleOut,
+            1,
+            EpollTarget::Console {
+                readable: false,
+                writable: true,
+            },
+            EPOLLOUT,
+            21,
+        )
+        .expect("add watch 2");
+        assert_eq!(
+            multi.collect_ready_events_mode(2, &mut out, true, |_| {
+                panic!("leaf fast path must not commit multi-watch General case")
+            }),
+            Err(SyscallError::EAGAIN)
+        );
+        close_epoll_instance(multi.id);
+
+        // 3. Single `EPOLLET` watch (`FastOrGeneral::General`) -> `leaf = true` defers with EAGAIN.
+        let et_ep = create_epoll_instance().expect("et epoll");
+        epoll_ctl_add(
+            &et_ep,
+            30,
+            WaitKey::ConsoleOut,
+            1,
+            EpollTarget::Console {
+                readable: false,
+                writable: true,
+            },
+            EPOLLOUT | EPOLLET,
+            30,
+        )
+        .expect("add EPOLLET watch");
+        assert_eq!(
+            et_ep.collect_ready_events_mode(1, &mut out, true, |_| {
+                panic!("leaf fast path must not commit EPOLLET General case")
+            }),
+            Err(SyscallError::EAGAIN)
+        );
+        close_epoll_instance(et_ep.id);
+    }
+
+    /// Regression test for PR #498: `EpollProbeScan::step()` checks
+    /// `wait_should_abort(pid)` every 64 probes (returning latched `EINTR`),
+    /// and `EpollProbeScan::poll()` reports `ENOMEM` when memo overflow
+    /// allocation fails with `report_oom == true`.
+    #[test]
+    fn epoll_probe_scan_aborts_on_signal_at_64_probes_and_reports_oom() {
+        use mm::heap_admission::{set_current_owner, try_reserve_owned, HeapOwner};
+
+        let _epoll_lock = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct OwnerGuard;
+        impl Drop for OwnerGuard {
+            fn drop(&mut self) {
+                set_current_owner(None);
+            }
+        }
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let pcb = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("ep-scan", ""),
+            120,
+        )
+        .expect("ep-scan pcb");
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let prev = table[pid].replace(Arc::clone(&pcb));
+            drop(prev);
+        }
+        struct ProcCleanup(crate::process::ProcessId, crate::process::ProcessArc);
+        impl Drop for ProcCleanup {
+            fn drop(&mut self) {
+                crate::process::remove_process_for_test(self.0, &self.1);
+            }
+        }
+        let _proc_cleanup = ProcCleanup(pid, Arc::clone(&pcb));
+
+        // 1. Pending kill -> step() succeeds for probes 1..=63 and returns
+        //    latched EINTR at probe 64 and thereafter.
+        pcb.lock().pending_kill.store(true, Ordering::Release);
+        assert!(crate::process::wait_should_abort(pid));
+        let mut scan = EpollProbeScan::new(Some(pid));
+        for i in 0..63 {
+            assert_eq!(
+                scan.step(),
+                Ok(()),
+                "probe {} must not abort before 64",
+                i + 1
+            );
+        }
+        assert_eq!(
+            scan.step(),
+            Err(SyscallError::EINTR),
+            "64th probe must check wait_should_abort and return EINTR"
+        );
+        assert_eq!(
+            scan.step(),
+            Err(SyscallError::EINTR),
+            "EINTR error must stay latched on subsequent step() calls"
+        );
+        pcb.lock().pending_kill.store(false, Ordering::Release);
+        assert!(!crate::process::wait_should_abort(pid));
+
+        // 2. Overflow memo insertion OOM with `report_oom == true` returns ENOMEM.
+        let root = create_epoll_instance().expect("root epoll");
+        let mut children = alloc::vec::Vec::new();
+        for i in 0..10usize {
+            let child = create_epoll_instance().expect("child epoll");
+            epoll_ctl_add(
+                &root,
+                (100 + i) as i32,
+                WaitKey::Epoll(child.id),
+                1,
+                EpollTarget::Epoll { epoll_id: child.id },
+                EPOLLIN,
+                child.id,
+            )
+            .expect("add child epoll");
+            children.push(child);
+        }
+
+        let owner = HeapOwner::try_new_for_uid(59_497).expect("private owner");
+        set_current_owner(Some(Arc::clone(&owner)));
+        let _owner_guard = OwnerGuard;
+        // Exhaust this private owner's non_exec ceiling via Pipe/RamFs/Coverage
+        // so global BlockingIo/CoreProcess budgets stay intact for parallel tests.
+        let fill_total = mm::heap_admission::runtime_owner_non_exec_bytes()
+            .saturating_sub(owner.snapshot().used_bytes);
+        let p_part = (fill_total / 2).min(256 * 1024);
+        let r_part = (fill_total - p_part) / 2;
+        let c_part = fill_total - p_part - r_part;
+        let ballast = (
+            try_reserve_owned(HeapClass::Pipe, p_part, Some(Arc::clone(&owner)))
+                .expect("pipe filler"),
+            try_reserve_owned(HeapClass::RamFs, r_part, Some(Arc::clone(&owner)))
+                .expect("ramfs filler"),
+            try_reserve_owned(HeapClass::Coverage, c_part, Some(Arc::clone(&owner)))
+                .expect("cov filler"),
+        );
+        assert!(
+            try_reserve_owned(HeapClass::BlockingIo, 1, Some(Arc::clone(&owner))).is_err(),
+            "BlockingIo owner budget must be exhausted"
+        );
+
+        let mut oom_scan = EpollProbeScan::new(Some(pid));
+        assert_eq!(
+            oom_scan.poll(&root),
+            Err(SyscallError::ENOMEM),
+            "spilling past 8 inline memo slots under BlockingIo OOM must report ENOMEM"
+        );
+
+        drop(ballast);
+        drop(_owner_guard);
+        close_epoll_instance(root.id);
+        for child in children {
+            close_epoll_instance(child.id);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "host_harness"))]

@@ -3387,6 +3387,277 @@ mod tests {
         assert_eq!(inotify_uid_watch_count(uid), 0);
         assert_eq!(fanotify_uid_mark_count(uid), 0);
     }
+
+    /// Regression test for PR #499: events emitted by tenant UID B into inotify
+    /// and fanotify instances owned by listener UID A must charge UID A's
+    /// `HeapOwner` (leaving UID B at 0 bytes) and degrade to `IN_Q_OVERFLOW` /
+    /// `FAN_Q_OVERFLOW` when UID A's budget is exhausted.
+    #[test]
+    fn fsnotify_events_charge_listener_owner_not_emitter_and_degrade_to_overflow() {
+        use mm::heap_admission::{set_current_owner, try_reserve_owned, HeapOwner};
+
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct Cleanup {
+            in_id: Option<u64>,
+            fan_id: Option<u64>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_current_owner(None);
+                if let Some(id) = self.in_id.take() {
+                    close_inotify(id);
+                }
+                if let Some(id) = self.fan_id.take() {
+                    close_fanotify(id);
+                }
+            }
+        }
+        let mut cleanup = Cleanup {
+            in_id: None,
+            fan_id: None,
+        };
+
+        const LISTENER_UID: u32 = 59_499;
+        const EMITTER_UID: u32 = 59_500;
+        const TEST_FS_ID: u64 = 0x4990_0001;
+        const TEST_INO: u64 = 49901;
+
+        let owner_listener = HeapOwner::try_new_for_uid(LISTENER_UID).expect("listener owner");
+        let owner_emitter = HeapOwner::try_new_for_uid(EMITTER_UID).expect("emitter owner");
+        let listener_principal = ResourcePrincipal::effective_host_uid(LISTENER_UID, false);
+
+        set_current_owner(Some(Arc::clone(&owner_listener)));
+        let in_id = create_inotify_for_principal(IN_NONBLOCK, listener_principal)
+            .expect("create listener inotify");
+        cleanup.in_id = Some(in_id);
+        let in_inst = get_inotify(in_id).expect("get listener inotify");
+        let _wd = in_inst
+            .add_watch(TEST_FS_ID, TEST_INO, IN_CREATE | IN_MODIFY)
+            .expect("add listener inotify watch");
+
+        let fan_id = create_fanotify_for_principal(
+            FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK,
+            0,
+            false,
+            listener_principal,
+        )
+        .expect("create listener fanotify");
+        cleanup.fan_id = Some(fan_id);
+        let fan_inst = get_fanotify(fan_id).expect("get listener fanotify");
+        fan_inst
+            .apply_mark(FAN_MARK_ADD, FAN_MODIFY, TEST_FS_ID, 0, TEST_INO)
+            .expect("add listener fanotify mark");
+
+        let listener_used_before = owner_listener.snapshot().used_bytes;
+        assert_eq!(owner_emitter.snapshot().used_bytes, 0);
+
+        // Switch current owner to UID B and emit a named VFS event.
+        set_current_owner(Some(Arc::clone(&owner_emitter)));
+        emit_vfs_event_with_object(
+            TEST_FS_ID,
+            0,
+            TEST_INO,
+            Some(TEST_INO),
+            IN_MODIFY | IN_CREATE,
+            0,
+            Some("cross_tenant_named_event_payload_for_pr499.txt"),
+            None,
+        );
+        assert_eq!(
+            owner_emitter.snapshot().used_bytes,
+            0,
+            "emitter UID B must not be billed for listener UID A's queued fsnotify events"
+        );
+        assert!(
+            owner_listener.snapshot().used_bytes > listener_used_before,
+            "listener UID A must be billed for queued fsnotify event and name storage"
+        );
+
+        // Drain the first events so queue capacities are minimal, then saturate
+        // listener UID A's CoreProcess budget while keeping emitter UID B active.
+        let _ = in_inst.read_with_commit(512, |_| Ok(()));
+        let _ = fan_inst.read_with_commit(512, |_| Ok(()));
+
+        // Exhaust listener UID A's per-owner non_exec budget using orthogonal
+        // classes (Pipe/RamFs/Coverage) so global CoreProcess headroom remains
+        // untouched for concurrent parallel tests.
+        let fill_total = mm::heap_admission::runtime_owner_non_exec_bytes()
+            .saturating_sub(owner_listener.snapshot().used_bytes);
+        let p_part = (fill_total / 2).min(256 * 1024);
+        let r_part = (fill_total - p_part) / 2;
+        let c_part = fill_total - p_part - r_part;
+        let ballast = (
+            try_reserve_owned(HeapClass::Pipe, p_part, Some(Arc::clone(&owner_listener)))
+                .expect("pipe filler"),
+            try_reserve_owned(HeapClass::RamFs, r_part, Some(Arc::clone(&owner_listener)))
+                .expect("ramfs filler"),
+            try_reserve_owned(
+                HeapClass::Coverage,
+                c_part,
+                Some(Arc::clone(&owner_listener)),
+            )
+            .expect("cov filler"),
+        );
+        assert!(
+            try_reserve_owned(HeapClass::CoreProcess, 1, Some(Arc::clone(&owner_listener)))
+                .is_err(),
+            "listener CoreProcess budget must be exhausted"
+        );
+
+        // Emit enough distinct events under UID B so both inotify (name alloc)
+        // and fanotify (deque growth beyond initial capacity) hit UID A OOM.
+        let fan_cap = fan_inst.inner.lock().queue.events.capacity();
+        for seq in 0..(fan_cap + 4) {
+            emit_vfs_event_with_object(
+                TEST_FS_ID,
+                0,
+                TEST_INO,
+                Some(TEST_INO),
+                IN_MODIFY,
+                seq as u32 + 1,
+                Some("overflow_triggering_named_event_pr499.txt"),
+                None,
+            );
+        }
+        assert_eq!(
+            owner_emitter.snapshot().used_bytes,
+            0,
+            "emitter UID B must stay at 0 bytes even when listener UID A hits OOM"
+        );
+
+        // Release ballast so the listener can serialize its overflow records.
+        drop(ballast);
+        set_current_owner(Some(Arc::clone(&owner_listener)));
+
+        let mut saw_in_overflow = false;
+        while let Ok(n) = in_inst.read_with_commit(512, |buf| {
+            let mut off = 0usize;
+            while off + INOTIFY_EVENT_HDR_SIZE <= buf.len() {
+                let mask = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
+                let name_len =
+                    u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+                if (mask & IN_Q_OVERFLOW) != 0 {
+                    saw_in_overflow = true;
+                }
+                off += INOTIFY_EVENT_HDR_SIZE + name_len;
+            }
+            Ok(())
+        }) {
+            if n == 0 {
+                break;
+            }
+        }
+        assert!(
+            saw_in_overflow,
+            "listener inotify instance must degrade to IN_Q_OVERFLOW on UID A OOM"
+        );
+
+        let mut saw_fan_overflow = false;
+        while let Ok(n) = fan_inst.read_with_commit(512, |buf| {
+            let mut off = 0usize;
+            while off + FANOTIFY_METADATA_SIZE <= buf.len() {
+                let rec_len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                let mask = u64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap());
+                if (mask & FAN_Q_OVERFLOW) != 0 {
+                    saw_fan_overflow = true;
+                }
+                if rec_len == 0 {
+                    break;
+                }
+                off += rec_len;
+            }
+            Ok(())
+        }) {
+            if n == 0 {
+                break;
+            }
+        }
+        assert!(
+            saw_fan_overflow,
+            "listener fanotify instance must degrade to FAN_Q_OVERFLOW on UID A OOM"
+        );
+    }
+
+    /// Regression test for PR #499: a `FanotifyInstance` `EFAULT` rollback during
+    /// `read_with_commit` while a concurrent event is emitted must prepend the
+    /// rolled-back event ahead of the newly emitted event, preserving strict FIFO order.
+    #[test]
+    fn fanotify_efault_rollback_preserves_fifo_order_under_concurrent_emission() {
+        mm::publish_heap_budgets();
+        const TEST_FS_ID: u64 = 0x4991_0001;
+
+        let id = create_fanotify_for_principal(
+            FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK,
+            0,
+            false,
+            ResourcePrincipal::effective_host_uid(59_498, false),
+        )
+        .expect("create fanotify");
+        struct CloseGuard(u64);
+        impl Drop for CloseGuard {
+            fn drop(&mut self) {
+                close_fanotify(self.0);
+            }
+        }
+        let _close = CloseGuard(id);
+        let group = get_fanotify(id).expect("get fanotify");
+        group
+            .apply_mark(FAN_MARK_ADD, FAN_MODIFY, TEST_FS_ID, 0, 10)
+            .expect("mark ino 10");
+        group
+            .apply_mark(FAN_MARK_ADD, FAN_MODIFY, TEST_FS_ID, 0, 20)
+            .expect("mark ino 20");
+
+        // Emit event 1 (ino = 10).
+        assert!(group.handle_fs_event(TEST_FS_ID, 0, 10, FAN_MODIFY, None, None));
+
+        // During read_with_commit of event 1, concurrently emit event 2 (ino = 20)
+        // and fail the userspace copyout with EFAULT.
+        let mut batch_files = None;
+        let res = group.read_with_commit_inner(
+            FANOTIFY_FID_RECORD_SIZE,
+            true,
+            None,
+            None,
+            &mut batch_files,
+            |_buf| {
+                assert!(group.handle_fs_event(TEST_FS_ID, 0, 20, FAN_MODIFY, None, None));
+                Err(SyscallError::EFAULT)
+            },
+        );
+        assert_eq!(res, Err(SyscallError::EFAULT));
+
+        // Next read must return both events in exact FIFO order: ino 10 then ino 20.
+        let mut observed_inos = alloc::vec::Vec::new();
+        let n = group
+            .read_with_commit_inner(
+                FANOTIFY_FID_RECORD_SIZE * 2,
+                true,
+                None,
+                None,
+                &mut batch_files,
+                |buf| {
+                    let mut off = 0usize;
+                    while off + FANOTIFY_FID_RECORD_SIZE <= buf.len() {
+                        let fid =
+                            &buf[off + FANOTIFY_METADATA_SIZE..off + FANOTIFY_FID_RECORD_SIZE];
+                        let ino = u64::from_ne_bytes(fid[20..28].try_into().unwrap());
+                        observed_inos.push(ino);
+                        off += FANOTIFY_FID_RECORD_SIZE;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("read rolled-back + concurrent events");
+        assert_eq!(n, FANOTIFY_FID_RECORD_SIZE * 2);
+        assert_eq!(
+            observed_inos,
+            alloc::vec![10u64, 20u64],
+            "EFAULT rollback under concurrent emission must preserve FIFO order"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "host_harness"))]

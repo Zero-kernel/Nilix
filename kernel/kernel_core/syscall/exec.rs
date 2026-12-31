@@ -336,6 +336,102 @@ impl Drop for ExecPeakLease {
     }
 }
 
+/// RAII guard to rollback a newly created exec address space on error.
+///
+/// After switching CR3, any error must restore the old address space and free
+/// the new one (including KPTI user PML4 frames and any cgroup charge recorded
+/// by `load_elf`), while clearing `exec_loading_space` before restoring CR3.
+struct ExecSpaceGuard {
+    /// Process handle for clearing `exec_loading_space` / `exec_pending_bytes`
+    /// and re-reading `cgroup_id` on rollback (migration may have moved the
+    /// charge to a different cgroup).
+    process: crate::process::ProcessArc,
+    old_space: usize,
+    old_user_space: usize,
+    new_space: usize,
+    new_user_space: usize,
+    /// Cgroup to uncharge on rollback (may be overridden by re-read in Drop
+    /// if migration occurred).
+    cgroup_id: cgroup::CgroupId,
+    /// Total bytes charged by load_elf() (segments + stack).
+    charged_bytes: u64,
+    /// N4: True when `exec_pending_bytes` is tracked in `process.mm` (false
+    /// when detaching a `CLONE_VFORK | CLONE_VM` child from its parent's mm).
+    pending_in_mm: bool,
+    committed: bool,
+}
+
+impl ExecSpaceGuard {
+    fn new(
+        process: crate::process::ProcessArc,
+        old_space: usize,
+        old_user_space: usize,
+        new_space: usize,
+        pending_in_mm: bool,
+    ) -> Self {
+        Self {
+            process,
+            old_space,
+            old_user_space,
+            new_space,
+            new_user_space: 0,
+            cgroup_id: 0,
+            charged_bytes: 0,
+            pending_in_mm,
+            committed: false,
+        }
+    }
+
+    /// Track KPTI user PML4 for rollback cleanup.
+    fn set_new_user_space(&mut self, user_space: usize) {
+        self.new_user_space = user_space;
+    }
+
+    /// Record cgroup charges made by load_elf() so that
+    /// drop() can uncharge them if exec fails after load_elf() succeeds.
+    fn set_cgroup_charge(&mut self, cgroup_id: cgroup::CgroupId, charged_bytes: u64) {
+        self.cgroup_id = cgroup_id;
+        self.charged_bytes = charged_bytes;
+    }
+
+    /// Mark the exec as successful, preventing rollback on drop.
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ExecSpaceGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            // Clear exec_loading_space BEFORE restoring the old CR3 so any
+            // subsequent reschedule resumes on `self.old_space`.
+            {
+                let proc = self.process.lock();
+                proc.clear_exec_loading_space();
+                if self.charged_bytes > 0 {
+                    if self.pending_in_mm {
+                        proc.mm.lock().exec_pending_bytes = 0;
+                    }
+                    self.cgroup_id = proc.cgroup_id;
+                }
+            }
+
+            // Rollback: restore old address space and free new one when an
+            // actual hardware root was allocated (`new_space != 0`).
+            if self.new_space != 0 {
+                crate::process::activate_memory_space(self.old_space, Some(self.old_user_space));
+                if self.new_user_space != 0 {
+                    crate::fork::free_kpti_user_pml4(self.new_user_space);
+                }
+                crate::process::free_address_space(self.new_space);
+            }
+            if self.charged_bytes > 0 {
+                cgroup::uncharge_memory(self.cgroup_id, self.charged_bytes);
+            }
+        }
+    }
+}
+
 /// How `exec_from_bytes` was entered.
 pub(super) enum ExecEntry {
     /// `execve`/`spawn_image` by the calling task, with the front-end's staging
@@ -1310,108 +1406,6 @@ pub(super) fn exec_from_bytes(
     // EBUSY cannot leak a freshly allocated PML4.
     let (_new_pml4_frame, new_memory_space) =
         create_fresh_address_space().map_err(|_| SyscallError::ENOMEM)?;
-
-    // RAII guard to rollback address space on error
-    //
-    // After switching CR3, any error must restore the old address space
-    // and free the new one. This guard ensures automatic rollback.
-    // ExecSpaceGuard now tracks new_user_space so that KPTI user
-    // PML4 frames are freed on rollback (previously leaked on exec failure).
-    struct ExecSpaceGuard {
-        /// Process handle for clearing exec_pending_bytes and
-        /// re-reading cgroup_id on rollback (migration may have moved the
-        /// charge to a different cgroup).
-        process: crate::process::ProcessArc,
-        old_space: usize,
-        old_user_space: usize,
-        new_space: usize,
-        new_user_space: usize,
-        /// Cgroup to uncharge on rollback (may be overridden by
-        /// re-read in Drop if migration occurred).
-        cgroup_id: cgroup::CgroupId,
-        /// Total bytes charged by load_elf() (segments + stack).
-        charged_bytes: u64,
-        /// N4: True when `exec_pending_bytes` is tracked in `process.mm` (false
-        /// when detaching a `CLONE_VFORK | CLONE_VM` child from its parent's mm).
-        pending_in_mm: bool,
-        committed: bool,
-    }
-
-    impl ExecSpaceGuard {
-        fn new(
-            process: crate::process::ProcessArc,
-            old_space: usize,
-            old_user_space: usize,
-            new_space: usize,
-            pending_in_mm: bool,
-        ) -> Self {
-            Self {
-                process,
-                old_space,
-                old_user_space,
-                new_space,
-                new_user_space: 0,
-                cgroup_id: 0,
-                charged_bytes: 0,
-                pending_in_mm,
-                committed: false,
-            }
-        }
-
-        /// Track KPTI user PML4 for rollback cleanup.
-        fn set_new_user_space(&mut self, user_space: usize) {
-            self.new_user_space = user_space;
-        }
-
-        /// Record cgroup charges made by load_elf() so that
-        /// drop() can uncharge them if exec fails after load_elf() succeeds.
-        fn set_cgroup_charge(&mut self, cgroup_id: cgroup::CgroupId, charged_bytes: u64) {
-            self.cgroup_id = cgroup_id;
-            self.charged_bytes = charged_bytes;
-        }
-
-        /// Mark the exec as successful, preventing rollback on drop
-        fn commit(&mut self) {
-            self.committed = true;
-        }
-    }
-
-    impl Drop for ExecSpaceGuard {
-        fn drop(&mut self) {
-            if !self.committed {
-                // Clear exec_pending_bytes and re-read cgroup_id
-                // under lock. If cgroup migration occurred after load_elf()
-                // charged exec_cgroup_id, the charge was transferred by the
-                // Process-locked cgroup migration transaction. We must uncharge
-                // the current (post-migration) cgroup_id, not the stale one.
-                // Clear exec_loading_space BEFORE restoring the old CR3 so any
-                // subsequent reschedule resumes on `self.old_space`.
-                {
-                    let proc = self.process.lock();
-                    proc.clear_exec_loading_space();
-                    if self.charged_bytes > 0 {
-                        if self.pending_in_mm {
-                            proc.mm.lock().exec_pending_bytes = 0;
-                        }
-                        self.cgroup_id = proc.cgroup_id;
-                    }
-                }
-
-                // Rollback: restore old address space and free new one
-                crate::process::activate_memory_space(self.old_space, Some(self.old_user_space));
-                // Free KPTI user PML4 before kernel PML4
-                // (user PML4 contains shared sub-table pointers)
-                if self.new_user_space != 0 {
-                    crate::fork::free_kpti_user_pml4(self.new_user_space);
-                }
-                crate::process::free_address_space(self.new_space);
-                // Uncharge cgroup memory that load_elf() charged
-                if self.charged_bytes > 0 {
-                    cgroup::uncharge_memory(self.cgroup_id, self.charged_bytes);
-                }
-            }
-        }
-    }
 
     // Create the guard before switching CR3
     let mut space_guard = ExecSpaceGuard::new(
@@ -3654,5 +3648,171 @@ mod exec_exe_path_tests {
             check_combined_arg_env_budget(&argv, &envp),
             Err(SyscallError::E2BIG)
         );
+    }
+
+    /// Regression test for #443 / PR #853: `ExecPeakLease` sets `exec_peak_held`
+    /// on creation and clears it on both `Drop` and `into_raw()`, and
+    /// `ExecSpaceGuard::drop` clears `exec_loading_space` on rollback while
+    /// preserving it when committed.
+    #[test]
+    fn exec_peak_lease_and_space_guard_lifecycle() {
+        use super::{ExecPeakLease, ExecSpaceGuard};
+        use alloc::sync::Arc;
+        use core::sync::atomic::Ordering;
+
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let proc = crate::process::Process::try_new_pcb(
+            85301,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("exec-lease", ""),
+            120,
+        )
+        .expect("exec lease pcb");
+        assert!(!proc.lock().exec_peak_held.load(Ordering::Acquire));
+        assert!(!proc.lock().is_cgroup_throttle_exempt());
+
+        // 1. ExecPeakLease sets exec_peak_held on new() and clears on Drop.
+        let peak1 = mm::TransientPeakGuard::try_acquire_detailed().expect("peak guard 1");
+        let lease1 = ExecPeakLease::new(Arc::clone(&proc), peak1);
+        assert!(proc.lock().exec_peak_held.load(Ordering::Acquire));
+        assert!(proc.lock().is_cgroup_throttle_exempt());
+        drop(lease1);
+        assert!(!proc.lock().exec_peak_held.load(Ordering::Acquire));
+        assert!(!proc.lock().is_cgroup_throttle_exempt());
+
+        // 2. ExecPeakLease::into_raw() clears exec_peak_held while returning the guard.
+        let peak2 = mm::TransientPeakGuard::try_acquire_detailed().expect("peak guard 2");
+        let lease2 = ExecPeakLease::new(Arc::clone(&proc), peak2);
+        assert!(proc.lock().exec_peak_held.load(Ordering::Acquire));
+        let raw_guard = lease2.into_raw();
+        assert!(
+            !proc.lock().exec_peak_held.load(Ordering::Acquire),
+            "into_raw() must clear exec_peak_held when transferring guard out of caller"
+        );
+        drop(raw_guard);
+
+        // 3. Uncommitted ExecSpaceGuard::drop clears exec_loading_space and exec_pending_bytes.
+        {
+            let p = proc.lock();
+            p.set_exec_loading_space(0x2000_0000);
+            p.mm.lock().exec_pending_bytes = 8192;
+        }
+        assert_eq!(proc.lock().exec_loading_space(), 0x2000_0000);
+        {
+            let _rollback = ExecSpaceGuard::new(Arc::clone(&proc), 0, 0, 0, true);
+        }
+        assert_eq!(
+            proc.lock().exec_loading_space(),
+            0,
+            "uncommitted ExecSpaceGuard::drop must clear exec_loading_space"
+        );
+
+        // 4. Committed ExecSpaceGuard::drop leaves exec_loading_space untouched.
+        proc.lock().set_exec_loading_space(0x3000_0000);
+        {
+            let mut committed = ExecSpaceGuard::new(Arc::clone(&proc), 0, 0, 0, true);
+            committed.commit();
+        }
+        assert_eq!(proc.lock().exec_loading_space(), 0x3000_0000);
+        proc.lock().clear_exec_loading_space();
+    }
+
+    /// Regression test for PR #524: `claim_exec_drain` returns `EBUSY` immediately
+    /// while `ThreadGroup::is_seccomp_installing()`, and `exec_from_bytes` on
+    /// `ExecEntry::Handoff` early error drops `ExecDrainGuard` so `EXEC_DRAIN`
+    /// is never leaked.
+    #[test]
+    fn claim_exec_drain_returns_ebusy_while_seccomp_installing_and_handoff_early_return_drops_guard(
+    ) {
+        use super::{claim_exec_drain, exec_from_bytes, ExecEntry};
+        use alloc::sync::Arc;
+
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        struct Cleanup {
+            pid: crate::process::ProcessId,
+            saved_pid: Option<crate::process::ProcessId>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.saved_pid);
+                let taken = {
+                    let mut table = crate::process::PROCESS_TABLE.lock();
+                    table.get_mut(self.pid).and_then(Option::take)
+                };
+                drop(taken);
+            }
+        }
+        let saved_pid = crate::process::current_pid();
+        let _cleanup = Cleanup { pid, saved_pid };
+
+        let proc = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("exec-drain", ""),
+            120,
+        )
+        .expect("exec drain pcb");
+        let group = Arc::clone(&proc.lock().thread_group);
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let prev = table[pid].replace(Arc::clone(&proc));
+            drop(prev);
+        }
+        crate::process::set_current_pid(Some(pid));
+
+        // 1. While seccomp TSYNC install holds the gate, `claim_exec_drain` fails fast with EBUSY.
+        assert!(group.try_begin_seccomp_install());
+        assert!(group.is_seccomp_installing());
+        assert_eq!(
+            claim_exec_drain(&group, pid).err(),
+            Some(SyscallError::EBUSY)
+        );
+        group.end_seccomp_install();
+        assert!(!group.is_seccomp_installing());
+
+        // Once seccomp install finishes, `claim_exec_drain` acquires the guard,
+        // blocks seccomp install while live, and releases on Drop.
+        let guard = claim_exec_drain(&group, pid).expect("claim_exec_drain succeeds");
+        assert!(group.exec_draining());
+        assert!(!group.try_begin_seccomp_install());
+        drop(guard);
+        assert!(!group.exec_draining());
+        assert!(group.try_begin_seccomp_install());
+        group.end_seccomp_install();
+
+        // 2. `exec_from_bytes` with `ExecEntry::Handoff` owns the caller's
+        //    pre-acquired `EXEC_DRAIN` claim and MUST release it via
+        //    `ExecDrainGuard` on any early error (missing syscall frame -> EINVAL).
+        assert!(group.try_begin_exec_drain());
+        assert!(group.exec_draining());
+        let res = exec_from_bytes(
+            Arc::clone(&proc),
+            ExecImage::from_vec(Vec::new()),
+            Vec::new(),
+            Vec::new(),
+            b"/bin/handoff-test".to_vec(),
+            None,
+            Vec::new(),
+            ExecEntry::Handoff {
+                interp_data: None,
+                former_tid: pid,
+                former_tid_in_tracer_ns: None,
+            },
+        );
+        assert_eq!(res, Err(SyscallError::EINVAL));
+        assert!(
+            !group.exec_draining(),
+            "exec_from_bytes Handoff early return must drop ExecDrainGuard"
+        );
+        assert!(
+            group.try_begin_seccomp_install(),
+            "thread group must reopen for seccomp install after Handoff early error"
+        );
+        group.end_seccomp_install();
     }
 }

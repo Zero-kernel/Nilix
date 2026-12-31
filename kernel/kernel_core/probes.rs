@@ -5855,4 +5855,110 @@ mod tests {
         assert_eq!(code[12], 0x90);
         *HOSTED_TEXT_RANGE.lock() = None;
     }
+
+    /// Regression test for PR #503: `disarm_kprobe_slot` must release
+    /// `KPROBE_ADMIN_LOCK` before draining active `#BP` handlers (`in_flight > 0`)
+    /// so concurrent kprobe administrative operations cannot deadlock against the
+    /// drain loop.
+    #[test]
+    fn kprobe_disarm_releases_admin_lock_while_draining_active_handler() {
+        extern crate std;
+
+        let _test_guard = HOSTED_PROBE_TEST_LOCK.lock();
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        struct RangeCleanup;
+        impl Drop for RangeCleanup {
+            fn drop(&mut self) {
+                *HOSTED_TEXT_RANGE.lock() = None;
+            }
+        }
+        let _range_cleanup = RangeCleanup;
+
+        let mut code_buf = [0x90u8; 32];
+        let base = code_buf.as_mut_ptr() as usize as u64;
+        *HOSTED_TEXT_RANGE.lock() = Some((base, code_buf.len()));
+
+        let id_a = install_int3_kprobe("kp_drain_a", "drain_fn", 0, base + 4, ProbeKind::Entry, 0)
+            .expect("install slot A");
+        let id_b = install_int3_kprobe("kp_drain_b", "drain_fn", 8, base + 12, ProbeKind::Entry, 0)
+            .expect("install slot B");
+
+        let slot_a_idx = KPROBE_SLOTS
+            .iter()
+            .position(|s| s.id.load(Ordering::Acquire) == id_a)
+            .expect("locate slot A");
+        // Pin slot A in active-handler drain so `disarm_kprobe_slot` stays in
+        // its drain loop until we release `in_flight`.
+        KPROBE_SLOTS[slot_a_idx]
+            .in_flight
+            // lint-fetch-add: allow (test-only active handler pin)
+            .fetch_add(1, Ordering::AcqRel);
+
+        let remover = std::thread::spawn(move || remove_int3_kprobe(id_a));
+
+        let mut saw_disarming = false;
+        for _ in 0..1_000_000 {
+            if KPROBE_SLOTS[slot_a_idx].state.load(Ordering::Acquire) == SLOT_DISARMING {
+                saw_disarming = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if !saw_disarming {
+            KPROBE_SLOTS[slot_a_idx]
+                .in_flight
+                .fetch_sub(1, Ordering::AcqRel);
+            let _ = remover.join();
+            let _ = remove_int3_kprobe(id_b);
+            panic!("slot A did not enter SLOT_DISARMING while in_flight > 0");
+        }
+
+        // `disarm_kprobe_slot` transitions the slot to `SLOT_DISARMING` and then
+        // drops `KPROBE_ADMIN_LOCK` before entering the `in_flight` drain loop.
+        // Wait until `KPROBE_ADMIN_LOCK` becomes acquirable while `in_flight == 1`;
+        // if the lock were held across the drain loop, `try_lock()` would stay
+        // contended forever.
+        let mut saw_unlocked_while_draining = false;
+        for _ in 0..1_000_000 {
+            if let Some(admin_guard) = KPROBE_ADMIN_LOCK.try_lock() {
+                if KPROBE_SLOTS[slot_a_idx].state.load(Ordering::Acquire) == SLOT_DISARMING {
+                    saw_unlocked_while_draining = true;
+                    drop(admin_guard);
+                    break;
+                }
+            }
+            std::thread::yield_now();
+        }
+        if !saw_unlocked_while_draining {
+            KPROBE_SLOTS[slot_a_idx]
+                .in_flight
+                .fetch_sub(1, Ordering::AcqRel);
+            let _ = remover.join();
+            let _ = remove_int3_kprobe(id_b);
+            panic!("KPROBE_ADMIN_LOCK was not released before draining active kprobe handlers");
+        }
+        assert_eq!(
+            remove_int3_kprobe(id_b),
+            Ok(()),
+            "concurrent kprobe removal must succeed while sibling slot drains"
+        );
+        assert_eq!(
+            KPROBE_SLOTS[slot_a_idx].state.load(Ordering::Acquire),
+            SLOT_DISARMING,
+            "slot A must remain SLOT_DISARMING until in_flight drops to 0"
+        );
+
+        KPROBE_SLOTS[slot_a_idx]
+            .in_flight
+            .fetch_sub(1, Ordering::AcqRel);
+        let res = remover.join().expect("join slot A remover");
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            KPROBE_SLOTS[slot_a_idx].state.load(Ordering::Acquire),
+            SLOT_EMPTY
+        );
+        assert_eq!(code_buf[4], 0x90);
+        assert_eq!(code_buf[12], 0x90);
+    }
 }

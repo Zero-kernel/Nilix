@@ -3268,4 +3268,18 @@ mod host_harness_tests {
         assert_eq!(cpu.preempt_enable(), 0);
         assert!(cpu.preemptible());
     }
+
+    #[test]
+    #[should_panic(expected = "preempt_enable called with count already 0")]
+    fn preempt_enable_panics_on_underflow_at_zero() {
+        let cpu = super::PerCpuData::new();
+        let _ = cpu.preempt_enable();
+    }
+
+    #[test]
+    #[should_panic(expected = "irq_exit called with count already 0")]
+    fn irq_exit_panics_on_underflow_at_zero() {
+        let cpu = super::PerCpuData::new();
+        cpu.irq_exit();
+    }
 }

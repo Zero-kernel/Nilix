@@ -1202,6 +1202,24 @@ fn shared_cache_write_state(mm: &crate::process::MmState, va: usize) -> SharedCa
 /// tracee's cgroup, resolving nonresident `MAP_SHARED | MAP_ANONYMOUS` backing
 /// pages, and refusing writes into shared read-only mappings.
 ///
+/// Returns `true` when `page_base` / `frame` belongs to an internal or
+/// read-only shared kernel mapping (`[vvar, vdso]`, `EXEC_STUB_VA`, or
+/// `memfd_secret`) that ptrace / `process_vm_writev` must never overwrite.
+#[inline]
+fn is_protected_remote_write_page(
+    mm: &crate::process::MmState,
+    page_base: usize,
+    frame: PhysFrame,
+) -> bool {
+    (mm.vvar_va != 0 && page_base == mm.vvar_va)
+        || (mm.vdso_va != 0 && page_base == mm.vdso_va)
+        || page_base == super::exec::EXEC_STUB_VA as usize
+        || crate::vdso::is_shared_frame(frame)
+        || mm.is_secret_page(page_base)
+}
+
+/// Write a single 8-byte word into a stopped tracee's address space.
+///
 /// Safety: every replaced old frame keeps its `PAGE_REF_COUNT` reference alive
 /// until AFTER the cross-CPU TLB shootdown completes on EVERY exit path
 /// (including an error on the second page of a cross-page word).
@@ -1285,8 +1303,11 @@ fn poke_tracee_word(
                     Err(SyscallError),
                 }
 
-                // Never touch direct-map-unmapped `memfd_secret(447)` regions from ptrace.
-                if mm_guard.is_secret_page(page_base) {
+                // Never touch the internal `EXEC_STUB_VA` trampoline page or
+                // direct-map-unmapped `memfd_secret(447)` regions from ptrace.
+                if page_base == super::exec::EXEC_STUB_VA as usize
+                    || mm_guard.is_secret_page(page_base)
+                {
                     break 'step ChunkOutcome::Err(SyscallError::EIO);
                 }
 
@@ -1333,12 +1354,7 @@ fn poke_tracee_word(
                             // Protect globally shared read-only `[vvar, vdso]` frames,
                             // the internal `EXEC_STUB_VA` trampoline page, and
                             // direct-map-unmapped `memfd_secret(447)` pages.
-                            if (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
-                                || (mm_guard.vdso_va != 0 && page_base == mm_guard.vdso_va)
-                                || page_base == super::exec::EXEC_STUB_VA as usize
-                                || crate::vdso::is_shared_frame(frame_out)
-                                || mm_guard.is_secret_page(page_base)
-                            {
+                            if is_protected_remote_write_page(&mm_guard, page_base, frame_out) {
                                 return (PresentCheck::Err(SyscallError::EIO), false);
                             }
 
@@ -6947,12 +6963,7 @@ fn write_remote_vm_chunk(
                         }
                         let mut frame_out = leaf.frame();
                         let mut dirty_leaf = None;
-                        if (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
-                            || (mm_guard.vdso_va != 0 && page_base == mm_guard.vdso_va)
-                            || page_base == super::exec::EXEC_STUB_VA as usize
-                            || crate::vdso::is_shared_frame(frame_out)
-                            || mm_guard.is_secret_page(page_base)
-                        {
+                        if is_protected_remote_write_page(&mm_guard, page_base, frame_out) {
                             return (PresentCheck::Err(SyscallError::EFAULT), false);
                         }
                         let is_shared_mapping = mm_guard
@@ -9441,5 +9452,131 @@ mod ptrace_tests {
             Some(128 + 9)
         );
         assert_eq!(task.lock().thread_group.coredump_outcome(), (9, false));
+    }
+
+    /// Regression test for #469 / PR #850: `poke_tracee_word` and
+    /// `write_remote_vm_chunk` must reject writes targeting the internal
+    /// `EXEC_STUB_VA` trampoline page fail-closed (`EIO` / `EFAULT`), and
+    /// `is_protected_remote_write_page` must classify `EXEC_STUB_VA` as protected.
+    #[test]
+    fn poke_tracee_word_and_write_remote_vm_chunk_reject_exec_stub_va() {
+        let caller_pid: ProcessId = 7790;
+        let caller_gen: u64 = 42;
+        let target = remote_vm_task(7791);
+        let root_ns = Arc::clone(&crate::user_namespace::ROOT_USER_NAMESPACE);
+        let exec_stub_va = super::super::exec::EXEC_STUB_VA;
+
+        // 1. Untraced target fails with ESRCH before reaching EXEC_STUB_VA.
+        assert_eq!(
+            poke_tracee_word(
+                &target,
+                caller_pid,
+                caller_gen,
+                true,
+                &root_ns,
+                exec_stub_va,
+                0xdead_beef,
+            ),
+            Err(SyscallError::ESRCH)
+        );
+
+        // Attach tracer and mark target ptrace-stopped with valid mm_root.
+        {
+            let mut p = target.lock();
+            p.tracer_pid = Some(caller_pid);
+            p.tracer_generation = caller_gen;
+            p.ptrace_stopped = true;
+            p.state = ProcessState::Stopped;
+            p.memory_space = 0x1000;
+            let mut mm = p.mm.lock();
+            mm.dumpable = true;
+            mm.vvar_va = 0x7fff_f000_0000;
+            mm.vdso_va = 0x7fff_f000_1000;
+        }
+
+        // 2. `poke_tracee_word` rejects writes at `EXEC_STUB_VA` and within that page with `EIO`.
+        assert_eq!(
+            poke_tracee_word(
+                &target,
+                caller_pid,
+                caller_gen,
+                true,
+                &root_ns,
+                exec_stub_va,
+                0x9090_9090_9090_9090,
+            ),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(
+            poke_tracee_word(
+                &target,
+                caller_pid,
+                caller_gen,
+                true,
+                &root_ns,
+                exec_stub_va + 0xff8,
+                0x1122_3344_5566_7788,
+            ),
+            Err(SyscallError::EIO)
+        );
+
+        // 3. `write_remote_vm_chunk` rejects direct and straddling writes into
+        //    `EXEC_STUB_VA` with `EFAULT` (even with `expected_mm_ptr == 0`,
+        //    which would return `ESRCH` if the span guard had not fired first).
+        let payload = [0xAAu8; 8];
+        let mut cow_batch = RemoteCowFlushBatch::new();
+        for addr in [
+            exec_stub_va as usize,
+            (exec_stub_va as usize) + 0x100,
+            (exec_stub_va as usize) - 4,
+        ] {
+            assert_eq!(
+                write_remote_vm_chunk(
+                    &target,
+                    0,
+                    0,
+                    None,
+                    None,
+                    caller_pid,
+                    addr,
+                    &payload,
+                    true,
+                    &root_ns,
+                    false,
+                    false,
+                    &mut cow_batch,
+                ),
+                Err(SyscallError::EFAULT),
+                "write_remote_vm_chunk must reject EXEC_STUB_VA addr {:#x} with EFAULT",
+                addr
+            );
+        }
+
+        // 4. Per-page protection helper protects EXEC_STUB_VA, vvar, vdso,
+        //    while allowing ordinary user stack/code pages.
+        let proc_guard = target.lock();
+        let mm = proc_guard.mm.lock();
+        let dummy_frame = PhysFrame::containing_address(PhysAddr::new(0x10_0000));
+        assert!(is_protected_remote_write_page(
+            &mm,
+            exec_stub_va as usize,
+            dummy_frame
+        ));
+        assert!(is_protected_remote_write_page(
+            &mm,
+            0x7fff_f000_0000,
+            dummy_frame
+        ));
+        assert!(is_protected_remote_write_page(
+            &mm,
+            0x7fff_f000_1000,
+            dummy_frame
+        ));
+        assert!(!is_protected_remote_write_page(
+            &mm,
+            (exec_stub_va as usize) - 0x1000,
+            dummy_frame
+        ));
+        assert!(!is_protected_remote_write_page(&mm, 0x40_0000, dummy_frame));
     }
 }
