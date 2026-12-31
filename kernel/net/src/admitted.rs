@@ -58,6 +58,9 @@ std::thread_local! {
 pub struct WirePacket {
     bytes: AdmittedVec<u8>,
     start: usize,
+    /// True when TCPv4 wire checksum computation was deferred until the L2/L3
+    /// offload decision (`net-tcp-stack-11`), leaving bytes `[16..18]` zeroed.
+    tcp_csum_deferred: bool,
 }
 
 impl WirePacket {
@@ -65,6 +68,7 @@ impl WirePacket {
         Self {
             bytes: AdmittedVec::new(HeapClass::SocketPayload),
             start: 0,
+            tcp_csum_deferred: false,
         }
     }
 
@@ -93,6 +97,7 @@ impl WirePacket {
         Ok(Self {
             bytes: AdmittedVec::try_zeroed(HeapClass::SocketPayload, allocation_len)?,
             start: WIRE_ENCAPSULATION_HEADROOM,
+            tcp_csum_deferred: false,
         })
     }
 
@@ -170,6 +175,16 @@ impl WirePacket {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    #[inline]
+    pub(crate) fn tcp_csum_deferred(&self) -> bool {
+        self.tcp_csum_deferred
+    }
+
+    #[inline]
+    pub(crate) fn set_tcp_csum_deferred(&mut self, deferred: bool) {
+        self.tcp_csum_deferred = deferred;
     }
 
     #[cfg(test)]

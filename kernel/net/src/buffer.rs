@@ -196,6 +196,9 @@ pub struct ZeroCopyToken {
 #[derive(Debug)]
 enum NetBufBacking {
     Dma(DmaBuffer),
+    /// Placeholder used only inside `Drop` after returning a pooled TX DMA page
+    /// to `TX_DMA_POOL` (`net-tcp-stack-11`).
+    Released,
     #[cfg(test)]
     Host {
         page: alloc::boxed::Box<[u8; DMA_PAGE_SIZE]>,
@@ -208,6 +211,7 @@ impl NetBufBacking {
     fn virt_ptr(&self) -> *const u8 {
         match self {
             Self::Dma(dma) => dma.virt_ptr() as *const u8,
+            Self::Released => core::ptr::null(),
             #[cfg(test)]
             Self::Host { page, .. } => page.as_ptr(),
         }
@@ -217,6 +221,7 @@ impl NetBufBacking {
     fn virt_ptr_mut(&mut self) -> *mut u8 {
         match self {
             Self::Dma(dma) => dma.virt_ptr(),
+            Self::Released => core::ptr::null_mut(),
             #[cfg(test)]
             Self::Host { page, .. } => page.as_mut_ptr(),
         }
@@ -226,6 +231,7 @@ impl NetBufBacking {
     fn phys(&self) -> u64 {
         match self {
             Self::Dma(dma) => dma.phys(),
+            Self::Released => 0,
             #[cfg(test)]
             Self::Host { fake_phys, .. } => *fake_phys,
         }
@@ -235,6 +241,7 @@ impl NetBufBacking {
     fn iova(&self) -> u64 {
         match self {
             Self::Dma(dma) => dma.iova(),
+            Self::Released => 0,
             #[cfg(test)]
             Self::Host { fake_phys, .. } => *fake_phys,
         }
@@ -244,10 +251,60 @@ impl NetBufBacking {
     fn size(&self) -> usize {
         match self {
             Self::Dma(dma) => dma.size(),
+            Self::Released => 0,
             #[cfg(test)]
             Self::Host { .. } => DMA_PAGE_SIZE,
         }
     }
+}
+
+/// Fixed-capacity recycling pool for 4 KiB TX DMA buffers (`net-tcp-stack-11`).
+///
+/// Avoids per-packet buddy/IOMMU page allocation and teardown on steady-state
+/// off-box transmit. Returned pages are scrubbed across their written region
+/// before re-entering the pool so stale bytes can never leak across tenants.
+const TX_DMA_POOL_CAP: usize = 64;
+
+struct TxDmaPool {
+    slots: [Option<DmaBuffer>; TX_DMA_POOL_CAP],
+    len: usize,
+}
+
+impl TxDmaPool {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; TX_DMA_POOL_CAP],
+            len: 0,
+        }
+    }
+
+    fn pop(&mut self) -> Option<DmaBuffer> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        self.slots[self.len].take()
+    }
+
+    fn push(&mut self, dma: DmaBuffer) -> Result<(), DmaBuffer> {
+        if self.len >= TX_DMA_POOL_CAP || dma.size() < DMA_PAGE_SIZE {
+            return Err(dma);
+        }
+        self.slots[self.len] = Some(dma);
+        self.len += 1;
+        Ok(())
+    }
+}
+
+static TX_DMA_POOL: Mutex<TxDmaPool> = Mutex::new(TxDmaPool::new());
+
+/// Obtain a 4 KiB DMA page for off-box transmit, reusing a recycled page from
+/// `TX_DMA_POOL` when available (`net-tcp-stack-11`).
+pub fn alloc_tx_dma_buffer() -> Result<DmaBuffer, DmaError> {
+    if let Some(dma) = TX_DMA_POOL.try_lock().and_then(|mut pool| pool.pop()) {
+        return Ok(dma);
+    }
+    alloc_dma_buffer(DMA_PAGE_SIZE)
 }
 
 #[derive(Debug)]
@@ -272,6 +329,9 @@ pub struct NetBuf {
     sg: NetBufFragList,
     /// Optional `MSG_ZEROCOPY` completion token.
     zc_token: Option<ZeroCopyToken>,
+    /// When true, `Drop` scrubs the written data region and returns the 4 KiB
+    /// DMA page to `TX_DMA_POOL` instead of immediately freeing it.
+    recycle_to_tx_pool: bool,
     /// Hosted test-only counter tracking how many times `NetBuf::reset()` ran
     /// on this buffer instance.
     #[cfg(test)]
@@ -286,11 +346,38 @@ unsafe impl Sync for NetBuf {}
 
 /// Prevent leaks and information disclosure on drop.
 ///
-/// `NetBuf` owns a `DmaBuffer`, whose `Drop` implementation handles IOMMU
-/// unmapping (when enabled), scrubbing, and physical page freeing.
+/// Pooled TX buffers scrub their written frame bytes and return the DMA page
+/// to `TX_DMA_POOL`; all other `NetBuf` instances release their `DmaBuffer`
+/// directly (handling IOMMU unmapping, scrubbing, and physical page freeing).
 impl Drop for NetBuf {
     fn drop(&mut self) {
-        // Cleanup is handled by `DmaBuffer`'s Drop.
+        if !self.recycle_to_tx_pool {
+            return;
+        }
+        let end = self
+            .data_offset
+            .saturating_add(self.data_len)
+            .min(self.total_len);
+        if end > self.data_offset {
+            if let NetBufBacking::Dma(ref mut dma) = self.dma {
+                // SAFETY: `NetBuf` exclusively owns `dma` on drop (NIC TX
+                // completion has finished before dropping the buffer), and
+                // `end <= self.total_len <= dma.size()`.
+                let slice = unsafe { &mut dma.as_mut_slice()[self.data_offset..end] };
+                slice.fill(0);
+            }
+        }
+        let backing = core::mem::replace(&mut self.dma, NetBufBacking::Released);
+        if let NetBufBacking::Dma(dma) = backing {
+            if let Some(mut pool) = TX_DMA_POOL.try_lock() {
+                if let Err(unpooled) = pool.push(dma) {
+                    drop(pool);
+                    drop(unpooled);
+                }
+            } else {
+                drop(dma);
+            }
+        }
     }
 }
 
@@ -328,9 +415,28 @@ impl NetBuf {
             rx_offload: RxOffload::None,
             sg: NetBufFragList::new(),
             zc_token: None,
+            recycle_to_tx_pool: false,
             #[cfg(test)]
             reset_count: 0,
         })
+    }
+
+    /// Create a TX `NetBuf` that recycles its DMA page back to `TX_DMA_POOL`
+    /// upon completion drop (`net-tcp-stack-11`).
+    pub fn new_tx_pooled(
+        dma: DmaBuffer,
+        mtu: usize,
+        headroom: usize,
+        tailroom: usize,
+    ) -> Option<Self> {
+        let mut buf = Self::new(dma, mtu, headroom, tailroom)?;
+        buf.recycle_to_tx_pool = true;
+        Some(buf)
+    }
+
+    /// Create a default-layout TX `NetBuf` backed by `TX_DMA_POOL`.
+    pub fn with_tx_pool_defaults(dma: DmaBuffer) -> Option<Self> {
+        Self::new_tx_pooled(dma, DEFAULT_MTU, DEFAULT_HEADROOM, DEFAULT_TAILROOM)
     }
 
     /// Append a non-linear scatter-gather physical fragment to this buffer.
@@ -643,6 +749,7 @@ impl NetBuf {
             rx_offload: RxOffload::None,
             sg: NetBufFragList::new(),
             zc_token: None,
+            recycle_to_tx_pool: false,
             reset_count: 0,
         }
     }

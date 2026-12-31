@@ -101,6 +101,12 @@ struct EgressReservation {
     token: u64,
     created_entry: bool,
     victim: Option<DetachedEgressVictim>,
+    /// Detached victim key reserved against concurrent re-creation while
+    /// `queue()` runs outside `capacity_permit` (`net-tcp-stack-9`).
+    detached_victim_key: Option<FlowKey>,
+    /// Victim namespace whose `ns_entry_counts` row is pinned (`rollback_pins`)
+    /// across `queue()` so cross-namespace rollback cannot lose its row slot.
+    pinned_victim_ns: Option<u64>,
 }
 
 /// Atomic observation captured during a single conntrack ingress lookup or
@@ -1054,12 +1060,13 @@ impl ConntrackStats {
 // Conntrack Table
 // ============================================================================
 
-/// Keep the original one-word row payload. Namespace teardown can leave
-/// provisional flows alive, so the charge must stay with the row.
+/// Per-namespace flow accounting plus rollback row pins for in-flight
+/// cross-namespace evictions (`net-tcp-stack-9`).
 #[derive(Clone, Copy)]
 struct NamespaceFlows {
     uid: u32,
     flows: u32,
+    rollback_pins: u32,
 }
 const _: () = assert!(CT_MAX_SCALED_ENTRIES <= u32::MAX as usize);
 
@@ -1067,11 +1074,15 @@ impl NamespaceFlows {
     /// Take one owner snapshot for both admission and publication. An
     /// existing charge wins even after the namespace registry has drained.
     fn first(counts: &AdmittedMap<u64, Self>, ns: u64) -> Self {
-        let uid = counts.get(&ns).map_or_else(
+        let uid = counts.get(&ns).filter(|row| row.flows > 0).map_or_else(
             || crate::socket::quota_owner(ns).unwrap_or(0),
             |row| row.uid,
         );
-        Self { uid, flows: 1 }
+        Self {
+            uid,
+            flows: 1,
+            rollback_pins: 0,
+        }
     }
 
     fn count(&self) -> usize {
@@ -1085,6 +1096,11 @@ pub struct ConntrackTable {
     entries: RwLock<AdmittedMap<FlowKey, Mutex<ConntrackEntry>>>,
     /// Per-namespace entry counts for fair quota enforcement.
     ns_entry_counts: Mutex<AdmittedMap<u64, NamespaceFlows>>,
+    /// Keys of victims detached by in-flight creating egress transactions.
+    /// Blocks competing creators from stealing a detached victim's key slot
+    /// while `queue()` runs with `capacity_permit` released (`net-tcp-stack-9`).
+    /// Lock order: `entries -> ns_entry_counts -> detached_victims`.
+    detached_victims: Mutex<AdmittedMap<FlowKey, ()>>,
     /// Persistent leaf cursor for `sweep()` (mirrors Linux `nf_conntrack`
     /// `gc_worker` rotating cursor so consecutive timer sweeps resume past
     /// already-checked live prefixes instead of re-locking from key 0).
@@ -1123,6 +1139,7 @@ impl ConntrackTable {
         Self {
             entries: RwLock::new(AdmittedMap::new(HeapClass::SocketObject)),
             ns_entry_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            detached_victims: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
             sweep_cursor: Mutex::new(None),
             capacity_preparing: AtomicBool::new(false),
             #[cfg(test)]
@@ -1177,6 +1194,7 @@ impl ConntrackTable {
         self.ns_entry_counts
             .lock()
             .get(&ns)
+            .filter(|row| row.flows > 0)
             .map(NamespaceFlows::count)
     }
 
@@ -1605,6 +1623,8 @@ impl ConntrackTable {
             token,
             created_entry: false,
             victim: None,
+            detached_victim_key: None,
+            pinned_victim_ns: None,
         })
     }
 
@@ -1915,11 +1935,16 @@ impl ConntrackTable {
                 > = None;
                 let mut prepared_ns: Option<PreparedAdmittedMapCapacity<u64, NamespaceFlows>> =
                     None;
+                let mut prepared_detached: Option<PreparedAdmittedMapCapacity<FlowKey, ()>> = None;
 
                 let mut prepared = false;
                 for _ in 0..CT_CAPACITY_PREPARE_RETRIES {
                     let plans: Result<
-                        (Option<CapacityPlan>, Option<CapacityPlan>),
+                        (
+                            Option<CapacityPlan>,
+                            Option<CapacityPlan>,
+                            Option<CapacityPlan>,
+                        ),
                         AdmittedAllocError,
                     > = (|| {
                         let mut entries = self.entries.write();
@@ -1938,9 +1963,13 @@ impl ConntrackTable {
                             })
                             .unwrap_or(false);
                         if existing_live {
-                            Ok((None, None))
+                            Ok((None, None, None))
                         } else {
                             let mut ns_counts = self.ns_entry_counts.lock();
+                            let mut detached = self.detached_victims.lock();
+                            if detached.contains_key(&key) {
+                                return Err(AdmittedAllocError::Duplicate);
+                            }
                             let ns_count = ns_counts
                                 .get(&key.net_ns_id)
                                 .map_or(0, NamespaceFlows::count);
@@ -1961,7 +1990,7 @@ impl ConntrackTable {
                                 Admission::Free | Admission::Full => None,
                             };
                             if admission == Admission::Full {
-                                Ok((None, None))
+                                Ok((None, None, None))
                             } else {
                                 let victim_in_requester_ns = victim_plan
                                     .is_some_and(|victim| victim.net_ns_id == key.net_ns_id);
@@ -1969,34 +1998,35 @@ impl ConntrackTable {
                                     && ns_count.saturating_sub(usize::from(victim_in_requester_ns))
                                         >= ct_effective_max_entries_per_ns()
                                 {
-                                    Ok((None, None))
+                                    Ok((None, None, None))
                                 } else {
-                                    let victim_frees_ns_row = victim_plan
-                                        .and_then(|victim| {
-                                            ns_counts
-                                                .get(&victim.net_ns_id)
-                                                .map(|count| count.flows == 1)
-                                        })
-                                        .unwrap_or(false);
                                     let entry_plan = if victim_plan.is_none() {
                                         entries.capacity_plan_for(1)?
                                     } else {
                                         None
                                     };
-                                    let ns_plan = if !ns_counts.contains_key(&key.net_ns_id)
-                                        && !victim_frees_ns_row
-                                    {
+                                    // Always prepare a new namespace row when the requester row is
+                                    // absent: cross-namespace victims keep their row pinned via
+                                    // `rollback_pins` until settlement so rollback never needs
+                                    // allocation after `capacity_permit` is released.
+                                    let ns_plan = if !ns_counts.contains_key(&key.net_ns_id) {
                                         ns_counts.capacity_plan_for(1)?
                                     } else {
                                         None
                                     };
-                                    Ok((entry_plan, ns_plan))
+                                    let detached_plan =
+                                        if victim_plan.is_some_and(|victim| victim != key) {
+                                            detached.capacity_plan_for(1)?
+                                        } else {
+                                            None
+                                        };
+                                    Ok((entry_plan, ns_plan, detached_plan))
                                 }
                             }
                         }
                     })();
 
-                    let (entry_plan, ns_plan) = match plans {
+                    let (entry_plan, ns_plan, detached_plan) = match plans {
                         Ok(plans) => plans,
                         Err(_) => {
                             self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
@@ -2015,7 +2045,13 @@ impl ConntrackTable {
                             .map(|candidate| candidate.capacity() < plan.required())
                             .unwrap_or(true)
                     });
-                    if need_entries.is_none() && need_ns.is_none() {
+                    let need_detached = detached_plan.filter(|plan| {
+                        prepared_detached
+                            .as_ref()
+                            .map(|candidate| candidate.capacity() < plan.required())
+                            .unwrap_or(true)
+                    });
+                    if need_entries.is_none() && need_ns.is_none() && need_detached.is_none() {
                         prepared = true;
                         break;
                     }
@@ -2039,6 +2075,16 @@ impl ConntrackTable {
                             }
                         };
                     }
+                    if let Some(plan) = need_detached {
+                        drop(prepared_detached.take());
+                        prepared_detached = match PreparedAdmittedMapCapacity::try_from_plan(plan) {
+                            Ok(candidate) => Some(candidate),
+                            Err(_) => {
+                                self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                            }
+                        };
+                    }
                 }
                 if !prepared {
                     self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
@@ -2049,6 +2095,7 @@ impl ConntrackTable {
                     RetiredAdmittedMapCapacity<FlowKey, Mutex<ConntrackEntry>>,
                 > = None;
                 let mut retired_ns: Option<RetiredAdmittedMapCapacity<u64, NamespaceFlows>> = None;
+                let mut retired_detached: Option<RetiredAdmittedMapCapacity<FlowKey, ()>> = None;
                 let recheck_plan = {
                     let mut entries = self.entries.write();
 
@@ -2098,6 +2145,11 @@ impl ConntrackTable {
                         };
 
                         let mut ns_counts = self.ns_entry_counts.lock();
+                        let mut detached = self.detached_victims.lock();
+                        if detached.contains_key(&key) {
+                            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                            return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                        }
                         let ns_count = ns_counts
                             .get(&key.net_ns_id)
                             .map_or(0, NamespaceFlows::count);
@@ -2193,14 +2245,7 @@ impl ConntrackTable {
                             }
                         }
 
-                        let victim_frees_ns_row = victim_plan
-                            .and_then(|(victim_key, _)| {
-                                ns_counts
-                                    .get(&victim_key.net_ns_id)
-                                    .map(|count| count.flows == 1)
-                            })
-                            .unwrap_or(false);
-                        if !ns_counts.contains_key(&key.net_ns_id) && !victim_frees_ns_row {
+                        if !ns_counts.contains_key(&key.net_ns_id) {
                             let plan = match ns_counts.capacity_plan_for(1) {
                                 Ok(plan) => plan,
                                 Err(_) => {
@@ -2219,6 +2264,40 @@ impl ConntrackTable {
                                 }
                                 retired_ns =
                                     Some(match ns_counts.install_prepared_deferred(candidate) {
+                                        Ok(retired) => retired,
+                                        Err(_) => {
+                                            self.stats
+                                                .insert_failed
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            return CtEgressResult::Rejected(
+                                                Self::resource_rejection(dir),
+                                            );
+                                        }
+                                    });
+                            }
+                        }
+
+                        let detached_victim_needed =
+                            victim_plan.is_some_and(|(victim_key, _)| victim_key != key);
+                        if detached_victim_needed {
+                            let plan = match detached.capacity_plan_for(1) {
+                                Ok(plan) => plan,
+                                Err(_) => {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                                }
+                            };
+                            if let Some(plan) = plan {
+                                let Some(candidate) = prepared_detached.take() else {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                                };
+                                if candidate.capacity() < plan.required() {
+                                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                                    return CtEgressResult::Rejected(Self::resource_rejection(dir));
+                                }
+                                retired_detached =
+                                    Some(match detached.install_prepared_deferred(candidate) {
                                         Ok(retired) => retired,
                                         Err(_) => {
                                             self.stats
@@ -2296,50 +2375,55 @@ impl ConntrackTable {
                         let victim_before = victim_ns.and_then(|ns| ns_counts.get(&ns).copied());
                         let same_namespace = victim_ns == Some(requester_ns);
 
+                        let mut pinned_victim_ns: Option<u64> = None;
                         let publication_ok = if same_namespace {
                             requester_before.is_some_and(|count| count.flows > 0)
                         } else if let Some(victim_ns) = victim_ns {
                             if let Some(victim_count) =
                                 victim_before.filter(|count| count.flows > 0)
                             {
-                                if requester_before.is_none() && victim_count.flows == 1 {
-                                    ns_counts.remove(&victim_ns);
-                                    self.insert_ns_count_reserved(
-                                        &mut ns_counts,
-                                        requester_ns,
-                                        first,
-                                    )
-                                } else {
-                                    let requester_ok =
-                                        if let Some(count) = ns_counts.get_mut(&requester_ns) {
-                                            count
-                                                .flows
-                                                .checked_add(1)
-                                                .map(|next| count.flows = next)
-                                                .is_some()
-                                        } else {
-                                            self.insert_ns_count_reserved(
-                                                &mut ns_counts,
-                                                requester_ns,
-                                                first,
-                                            )
-                                        };
-                                    if !requester_ok {
-                                        false
-                                    } else if victim_count.flows == 1 {
-                                        ns_counts.remove(&victim_ns);
-                                        true
-                                    } else if let Some(count) = ns_counts.get_mut(&victim_ns) {
+                                let requester_ok =
+                                    if let Some(count) = ns_counts.get_mut(&requester_ns) {
+                                        if count.flows == 0 {
+                                            count.uid = first.uid;
+                                        }
+                                        count
+                                            .flows
+                                            .checked_add(1)
+                                            .map(|next| count.flows = next)
+                                            .is_some()
+                                    } else {
+                                        self.insert_ns_count_reserved(
+                                            &mut ns_counts,
+                                            requester_ns,
+                                            first,
+                                        )
+                                    };
+                                if !requester_ok {
+                                    false
+                                } else if let Some(count) = ns_counts.get_mut(&victim_ns) {
+                                    // Keep the victim namespace row pinned across `queue()` so
+                                    // rollback can restore `flows += 1` without allocation even
+                                    // after `capacity_permit` is released (`net-tcp-stack-9`).
+                                    if let Some(next_pins) = count.rollback_pins.checked_add(1) {
+                                        debug_assert_eq!(count.flows, victim_count.flows);
                                         count.flows -= 1;
+                                        count.rollback_pins = next_pins;
+                                        pinned_victim_ns = Some(victim_ns);
                                         true
                                     } else {
                                         false
                                     }
+                                } else {
+                                    false
                                 }
                             } else {
                                 false
                             }
                         } else if let Some(count) = ns_counts.get_mut(&requester_ns) {
+                            if count.flows == 0 {
+                                count.uid = first.uid;
+                            }
                             count
                                 .flows
                                 .checked_add(1)
@@ -2349,7 +2433,26 @@ impl ConntrackTable {
                             self.insert_ns_count_reserved(&mut ns_counts, requester_ns, first)
                         };
 
+                        let detached_victim_key = if publication_ok && detached_victim_needed {
+                            if let Some(ref v) = victim {
+                                if detached.insert_unique_reserved(v.key, ()).is_ok() {
+                                    Some(v.key)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let publication_ok = publication_ok
+                            && (!detached_victim_needed || detached_victim_key.is_some());
+
                         if !publication_ok {
+                            if let Some(vk) = detached_victim_key {
+                                detached.remove(&vk);
+                            }
                             let requester_restore_ok = match requester_before {
                                 Some(before) => {
                                     if let Some(current) = ns_counts.get_mut(&requester_ns) {
@@ -2404,6 +2507,7 @@ impl ConntrackTable {
                             }
                             return CtEgressResult::StateLost { queued: false };
                         }
+                        drop(detached);
                         drop(ns_counts);
                         drop(entries);
                         ExistingEgressPlan::Reserved(EgressReservation {
@@ -2412,21 +2516,27 @@ impl ConntrackTable {
                             token,
                             created_entry: true,
                             victim,
+                            detached_victim_key,
+                            pinned_victim_ns,
                         })
                     }
                 };
 
-                // Physical frees are after both conntrack locks leave publication.
+                // Physical frees are after all conntrack locks leave publication.
+                drop(retired_detached.take());
                 drop(retired_ns.take());
                 drop(retired_entries.take());
+                drop(prepared_detached.take());
                 drop(prepared_ns.take());
                 drop(prepared_entries.take());
+                // All rollback capacity (entries slot, detached victim key
+                // reservation, and pinned victim namespace row) is now owned by
+                // `reservation`, so release `capacity_permit` BEFORE running
+                // POSTROUTING NAT and physical device transmit (`net-tcp-stack-9`).
+                drop(capacity_permit.take());
 
                 match recheck_plan {
                     ExistingEgressPlan::Steady(steady) => {
-                        // A live flow appeared before the write recheck: release
-                        // the creation permit before running callbacks.
-                        drop(capacity_permit.take());
                         return self.complete_steady_egress(
                             key,
                             dir,
@@ -2439,13 +2549,7 @@ impl ConntrackTable {
                             commit_owner,
                         );
                     }
-                    ExistingEgressPlan::Reserved(reservation) => {
-                        if !reservation.created_entry {
-                            // Existing-flow reservation needs no creation permit.
-                            drop(capacity_permit.take());
-                        }
-                        reservation
-                    }
+                    ExistingEgressPlan::Reserved(reservation) => reservation,
                     ExistingEgressPlan::Contended => return CtEgressResult::Contended,
                     ExistingEgressPlan::Rejected(result) => {
                         return CtEgressResult::Rejected(result);
@@ -2458,9 +2562,11 @@ impl ConntrackTable {
             }
         };
 
-        // For creating reservations, `capacity_permit` remains held through
-        // queue settlement so no competing creator can reuse a detached
-        // victim's key or namespace-row slot before rollback completes.
+        // `capacity_permit` has already been released: competing CPUs can
+        // admit unrelated new flows concurrently while POSTROUTING NAT and
+        // physical device transmit run, while `detached_victims` and
+        // `NamespaceFlows::rollback_pins` guarantee lossless rollback if
+        // `queue()` fails (`net-tcp-stack-9`).
         // Physical NIC queues invoke `on_accept` right after `device.transmit`
         // returns `Ok(())` and BEFORE dropping `dev.lock()` so conntrack state
         // and `on_settled_live` become visible before any RX thread can observe
@@ -2498,6 +2604,7 @@ impl ConntrackTable {
             }
             // Defensive: if a caller invoked `on_accept` and still returned Err,
             // fall through to post-settlement cleanup and report `StateLost`.
+            self.release_detached_victim_pins(&mut reservation);
             drop(reservation.victim.take());
             if let Some(Some((_, _, drain_inc, post_pin))) = settled {
                 drop(post_pin);
@@ -2512,9 +2619,9 @@ impl ConntrackTable {
         }
 
         // Complete finalization for virtual/test queues that did not invoke
-        // `on_accept` inside `queue()`, then drop detached victims, reclaim any
-        // deferred drained entry, and release `capacity_permit` BEFORE invoking
-        // `commit_owner()`. `post_finalize_pin` remains alive across
+        // `on_accept` inside `queue()`, release detached-victim rollback pins,
+        // drop detached victims, and reclaim any deferred drained entry BEFORE
+        // invoking `commit_owner()`. `post_finalize_pin` remains alive across
         // `commit_owner()` so a `SynRecv + SynAckQueued` entry cannot be
         // temporarily LRU-evicted before socket commit or concurrent crossing
         // SYN-ACK pin acquisition completes (R7-A1).
@@ -2525,7 +2632,9 @@ impl ConntrackTable {
                 }
             })
         });
+        self.release_detached_victim_pins(&mut reservation);
         let Some((result, drained_veto, drain_target, post_finalize_pin)) = settled_outcome else {
+            drop(reservation.victim.take());
             return CtEgressResult::StateLost { queued: true };
         };
         // The detached victim may own nested heap allocations. Retire it only
@@ -2547,6 +2656,18 @@ impl ConntrackTable {
             CtEgressResult::Committed(result)
         } else {
             CtEgressResult::QueuedOwnerStale(result)
+        }
+    }
+
+    fn release_detached_victim_pins(&self, reservation: &mut EgressReservation) {
+        let detached_key = reservation.detached_victim_key.take();
+        let pinned_ns = reservation.pinned_victim_ns.take();
+        if let Some(vns) = pinned_ns {
+            let mut ns_counts = self.ns_entry_counts.lock();
+            Self::unpin_ns_rollback_locked(&mut ns_counts, vns);
+        }
+        if let Some(vk) = detached_key {
+            self.detached_victims.lock().remove(&vk);
         }
     }
 
@@ -2576,6 +2697,7 @@ impl ConntrackTable {
 
         let mut entries = self.entries.write();
         let mut ns_counts = self.ns_entry_counts.lock();
+        let mut detached = self.detached_victims.lock();
         let token_matches = entries
             .get(&reservation.key)
             .map(|entry_lock| {
@@ -2587,11 +2709,20 @@ impl ConntrackTable {
             })
             .unwrap_or(false);
         if !token_matches {
+            if let Some(vns) = reservation.pinned_victim_ns.take() {
+                Self::unpin_ns_rollback_locked(&mut ns_counts, vns);
+            }
+            if let Some(vk) = reservation.detached_victim_key.take() {
+                detached.remove(&vk);
+            }
             return false;
         }
         let Some(removed) = entries.remove(&reservation.key) else {
             return false;
         };
+        if let Some(vk) = reservation.detached_victim_key.take() {
+            detached.remove(&vk);
+        }
         let drained = removed.lock().pending_drain;
         // Same-namespace publication never changed the charge. Keep it
         // intact when restoring the last flow of a live namespace; if the
@@ -2613,8 +2744,12 @@ impl ConntrackTable {
                     // release its namespace charge instead of restoring it (B5-4).
                     Self::dec_ns_entry_count_locked(&mut ns_counts, reservation.key.net_ns_id);
                 }
+                if let Some(vns) = reservation.pinned_victim_ns.take() {
+                    Self::unpin_ns_rollback_locked(&mut ns_counts, vns);
+                }
                 self.stats.entries_deleted.fetch_add(1, Ordering::Relaxed);
                 self.stats.current_entries.fetch_sub(1, Ordering::Relaxed);
+                drop(detached);
                 drop(ns_counts);
                 drop(entries);
                 drop(removed);
@@ -2630,6 +2765,9 @@ impl ConntrackTable {
                 if same_ns {
                     Self::dec_ns_entry_count_locked(&mut ns_counts, reservation.key.net_ns_id);
                 }
+                if let Some(vns) = reservation.pinned_victim_ns.take() {
+                    Self::unpin_ns_rollback_locked(&mut ns_counts, vns);
+                }
                 reservation.victim = Some(DetachedEgressVictim {
                     key: victim_key,
                     entry,
@@ -2642,17 +2780,28 @@ impl ConntrackTable {
             }
             // Only a root surplus victim can cross namespace boundaries.
             debug_assert_eq!(victim_ns, CT_ROOT_NS);
-            if let Some(count) = ns_counts.get_mut(&victim_ns) {
+            let pinned_ns = reservation.pinned_victim_ns.take().unwrap_or(victim_ns);
+            if let Some(count) = ns_counts.get_mut(&pinned_ns) {
+                count.rollback_pins = count.rollback_pins.saturating_sub(1);
                 let Some(next) = count.flows.checked_add(1) else {
                     return false;
                 };
                 count.flows = next;
             } else if ns_counts
-                .insert_unique_reserved(victim_ns, NamespaceFlows { uid: 0, flows: 1 })
+                .insert_unique_reserved(
+                    pinned_ns,
+                    NamespaceFlows {
+                        uid: 0,
+                        flows: 1,
+                        rollback_pins: 0,
+                    },
+                )
                 .is_err()
             {
                 return false;
             }
+        } else if let Some(vns) = reservation.pinned_victim_ns.take() {
+            Self::unpin_ns_rollback_locked(&mut ns_counts, vns);
         }
         true
     }
@@ -2916,6 +3065,10 @@ impl ConntrackTable {
 
         // Insert entry
         let mut entries = self.entries.write();
+        if self.detached_victims.lock().contains_key(&key) {
+            self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+            return (Self::resource_rejection(dir), CtIngressObservation::Absent);
+        }
 
         // Double-check after acquiring write lock
         // Entry was inserted concurrently. Reuse the packet's real
@@ -3131,6 +3284,9 @@ impl ConntrackTable {
         }
 
         if let Some(count) = ns_counts.get_mut(&key.net_ns_id) {
+            if count.flows == 0 {
+                count.uid = first.uid;
+            }
             count.flows += 1;
         } else if ns_counts
             .insert_unique_reserved(key.net_ns_id, first)
@@ -3707,7 +3863,17 @@ impl ConntrackTable {
     fn dec_ns_entry_count_locked(counts: &mut AdmittedMap<u64, NamespaceFlows>, ns_id: u64) {
         if let Some(c) = counts.get_mut(&ns_id) {
             c.flows = c.flows.saturating_sub(1);
-            if c.flows == 0 {
+            if c.flows == 0 && c.rollback_pins == 0 {
+                counts.remove(&ns_id);
+            }
+        }
+    }
+
+    /// Release one cross-namespace victim rollback row pin under `ns_entry_counts`.
+    fn unpin_ns_rollback_locked(counts: &mut AdmittedMap<u64, NamespaceFlows>, ns_id: u64) {
+        if let Some(c) = counts.get_mut(&ns_id) {
+            c.rollback_pins = c.rollback_pins.saturating_sub(1);
+            if c.flows == 0 && c.rollback_pins == 0 {
                 counts.remove(&ns_id);
             }
         }
@@ -3985,9 +4151,9 @@ impl ConntrackTable {
         });
 
         // Preserve the row while an unresolved provisional transaction still
-        // owns a flow. Its finalizer/rollback will settle the exact charge; a
-        // later teardown drain removes the row once no protected entry remains.
-        if !provisional_remains {
+        // owns a flow or rollback pin. Its finalizer/rollback will settle the
+        // exact charge; a later teardown drain removes the row once unpinned.
+        if !provisional_remains && ns_counts.get(&ns_id).is_none_or(|c| c.rollback_pins == 0) {
             ns_counts.remove(&ns_id);
         }
         if removed > 0 {
@@ -5886,8 +6052,10 @@ mod tests {
             &udp,
             7,
             || {
-                // Keeping the creation permit must not serialize an existing
-                // flow's independent egress, even when it re-enters this table.
+                // `net-tcp-stack-9`: `capacity_permit` is released BEFORE
+                // `queue()` runs so unrelated new flows AND existing flows
+                // are admitted concurrently while this send executes NAT / NIC TX.
+                assert!(!table.capacity_preparing.load(Ordering::Acquire));
                 assert!(matches!(
                     table.update_on_egress_transaction(
                         5,
@@ -5903,9 +6071,10 @@ mod tests {
                     CtEgressResult::Committed(_)
                 ));
                 assert!(
-                    table
-                        .update_on_packet(5, IPPROTO_UDP, local, remote, 15_000, 53, &udp, 8,)
-                        .resource_exhausted
+                    !table
+                        .update_on_packet(5, IPPROTO_UDP, local, remote, 15_000, 53, &udp, 8)
+                        .resource_exhausted,
+                    "unrelated new flow must be admitted concurrently while another flow runs queue()"
                 );
                 Ok::<(), QueueFault>(())
             },
@@ -5915,7 +6084,140 @@ mod tests {
         assert_eq!(table.len(), CT_MAX_ENTRIES_PER_NS);
         assert_eq!(table.flow_count_for_test(5), Some(CT_MAX_ENTRIES_PER_NS));
         assert!(!table.capacity_preparing.load(Ordering::Acquire));
+        assert!(table.detached_victims.lock().is_empty());
         assert_eq!(table.drain_ns(5), CT_MAX_ENTRIES_PER_NS);
+    }
+
+    #[test]
+    fn audit_459_net_tcp_stack_9_concurrent_new_flow_and_cross_ns_rollback() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let table = ConntrackTable::new();
+        let (local, remote) = endpoints();
+        let udp = L4Meta::new(0, 0);
+
+        // 1. Non-eviction new flow: blocking inside `queue()` MUST NOT block
+        //    concurrent new flows in another namespace OR the same namespace.
+        let other_ns_admitted = Cell::new(false);
+        let same_ns_admitted = Cell::new(false);
+        let outer = table.update_on_egress_transaction(
+            10,
+            IPPROTO_UDP,
+            local,
+            remote,
+            40_000,
+            53,
+            &udp,
+            10,
+            || {
+                assert!(!table.capacity_preparing.load(Ordering::Acquire));
+                let r_other = table.update_on_egress_transaction(
+                    11,
+                    IPPROTO_UDP,
+                    local,
+                    remote,
+                    40_001,
+                    53,
+                    &udp,
+                    11,
+                    || Ok::<(), QueueFault>(()),
+                );
+                other_ns_admitted.set(matches!(r_other, CtEgressResult::Committed(_)));
+                let r_same =
+                    table.update_on_packet(10, IPPROTO_UDP, local, remote, 40_002, 53, &udp, 12);
+                same_ns_admitted.set(!r_same.resource_exhausted);
+                Ok::<(), QueueFault>(())
+            },
+        );
+        assert!(matches!(outer, CtEgressResult::Committed(_)));
+        assert!(other_ns_admitted.get());
+        assert!(same_ns_admitted.get());
+        assert_eq!(table.drain_ns(10), 2);
+        assert_eq!(table.drain_ns(11), 1);
+
+        // 2. Cross-namespace root-surplus eviction: fill global table with 2
+        //    tenants at share + root with the rest, evict root's oldest flow
+        //    for tenant 99, admit an unrelated concurrent flow while tenant 99
+        //    is inside `queue()`, then fail tenant 99's queue and assert
+        //    lossless restoration of the evicted root victim + namespace row.
+        let root_flows = CT_MAX_ENTRIES - 2 * CT_MAX_ENTRIES_PER_NS;
+        let mut port = 50_000u16;
+        for (ns_id, flows) in [
+            (71u64, CT_MAX_ENTRIES_PER_NS),
+            (72u64, CT_MAX_ENTRIES_PER_NS),
+            (CT_ROOT_NS, root_flows),
+        ] {
+            for idx in 0..flows {
+                let ts = if ns_id == CT_ROOT_NS && idx == 0 {
+                    1
+                } else {
+                    2
+                };
+                assert!(
+                    !table
+                        .update_on_packet(ns_id, IPPROTO_UDP, local, remote, port, 53, &udp, ts)
+                        .resource_exhausted
+                );
+                port = port.wrapping_add(1);
+            }
+        }
+        let root_victim_port = 50_000 + 2 * CT_MAX_ENTRIES_PER_NS as u16;
+        let root_victim_key =
+            FlowKey::from_packet(CT_ROOT_NS, IPPROTO_UDP, local, remote, root_victim_port, 53).0;
+        let concurrent_admitted = Cell::new(false);
+        let victim_recreate_blocked = Cell::new(false);
+        let outcome = table.update_on_egress_transaction(
+            99,
+            IPPROTO_UDP,
+            local,
+            remote,
+            60_000,
+            53,
+            &udp,
+            20,
+            || {
+                assert!(!table.capacity_preparing.load(Ordering::Acquire));
+                // Trying to recreate the detached root victim key MUST fail.
+                victim_recreate_blocked.set(
+                    table
+                        .update_on_packet(
+                            CT_ROOT_NS,
+                            IPPROTO_UDP,
+                            local,
+                            remote,
+                            root_victim_port,
+                            53,
+                            &udp,
+                            21,
+                        )
+                        .resource_exhausted,
+                );
+                // An unrelated tenant (71) replacing its own flow MUST succeed!
+                let r = table.update_on_egress_transaction(
+                    71,
+                    IPPROTO_UDP,
+                    local,
+                    remote,
+                    61_000,
+                    53,
+                    &udp,
+                    22,
+                    || Ok::<(), QueueFault>(()),
+                );
+                concurrent_admitted.set(matches!(r, CtEgressResult::Committed(_)));
+                Err(QueueFault::Full)
+            },
+        );
+        assert!(matches!(
+            outcome,
+            CtEgressResult::QueueFailed(QueueFault::Full)
+        ));
+        assert!(victim_recreate_blocked.get());
+        assert!(concurrent_admitted.get());
+        assert!(table.lookup(&root_victim_key).is_some());
+        assert_eq!(table.flow_count_for_test(CT_ROOT_NS), Some(root_flows));
+        assert_eq!(table.flow_count_for_test(99), None);
+        assert!(table.detached_victims.lock().is_empty());
+        assert_eq!(table.len(), CT_MAX_ENTRIES);
     }
 
     #[test]

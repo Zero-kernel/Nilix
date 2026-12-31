@@ -587,6 +587,13 @@ pub fn set_packet_socket_bpf_filter(
     Ok(())
 }
 
+/// True when at least one `AF_PACKET` socket is active and outgoing frames
+/// must present finalized wire checksums before tapping.
+#[inline]
+pub fn has_active_taps() -> bool {
+    ACTIVE_PACKET_SOCKS.load(Ordering::Acquire) != 0
+}
+
 /// Tap an L2 Ethernet frame for matching `AF_PACKET` sockets in `net_ns_id`.
 ///
 /// Zero-cost when no `AF_PACKET` sockets exist; slow path is `#[inline(never)]`
