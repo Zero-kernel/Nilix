@@ -18138,6 +18138,17 @@ pub fn force_init_current_pid() {}
 /// On each allocation, the scan starts from this hint and wraps around.
 static NEXT_PID_HINT: Mutex<ProcessId> = Mutex::new(1);
 
+/// Return the most recently allocated global PID (`NEXT_PID_HINT - 1`),
+/// or `0` if no process PID has been allocated yet.
+pub fn last_allocated_global_pid() -> ProcessId {
+    let hint = *NEXT_PID_HINT.lock();
+    if hint <= 1 {
+        0
+    } else {
+        hint - 1
+    }
+}
+
 /// 下一个可用的进程 generation（单调递增，永不复用）。
 ///
 /// 每个新进程实例（包括 PID 复用场景）获得唯一的 generation 值，

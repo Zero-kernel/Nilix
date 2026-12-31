@@ -1289,6 +1289,17 @@ impl PidNamespace {
         }
     }
 
+    /// Return the most recently allocated namespace-local PID (`next_pid - 1`),
+    /// or `0` if no PID has been allocated in this namespace yet.
+    pub fn last_allocated_pid(&self) -> ProcessId {
+        let next = *self.next_pid.lock();
+        if next <= 1 {
+            0
+        } else {
+            next - 1
+        }
+    }
+
     fn alloc_pid_reserved(&self, global_pid: ProcessId) -> Result<ProcessId, PidNamespaceError> {
         if self.is_shutting_down() {
             return Err(PidNamespaceError::NamespaceShuttingDown);
