@@ -788,6 +788,7 @@ impl ProcRootInode {
             })?),
             "loadavg" => Ok(try_new_procfs_arc(|charge| ProcLoadavgInode {
                 fs_id: self.fs_id,
+                pid_ns: self.pid_ns.clone(),
                 _heap_charge: Some(charge),
             })?),
             "devices" => Ok(try_new_procfs_arc(|charge| {
@@ -2828,11 +2829,20 @@ impl Inode for ProcPidMapsInode {
     ) -> Result<FileDescriptor, FsError> {
         if flags.is_path() {
             validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        } else {
-            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, true));
         }
-        let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize(inode, flags, true))
+        authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        let opened: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcPidMapsOpenInode {
+            fs_id: self.fs_id,
+            identity: self.identity.clone(),
+            kind: MapsStreamKind::Maps,
+            cursor: spin::Mutex::new(MapsCursorState::new()),
+            #[cfg(test)]
+            formatted_vmas: core::sync::atomic::AtomicUsize::new(0),
+            _heap_charge: Some(charge),
+        })?;
+        Ok(prepared.finalize(opened, flags, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -2841,6 +2851,710 @@ impl Inode for ProcPidMapsInode {
         // concurrent setuid exec cannot leak the new image's mappings.
         let content = generate_maps(&self.identity)?;
         read_from_content(&content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapsStreamKind {
+    Maps,
+    Smaps,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapsStreamStage {
+    Vmas { next_addr: usize },
+    Tail,
+    Done,
+}
+
+struct MapsCursorState {
+    file_offset: u64,
+    pending: AdmittedString,
+    pending_pos: usize,
+    stage: MapsStreamStage,
+    entries_emitted: usize,
+    bytes_emitted: usize,
+    emitted_any: bool,
+    truncated: bool,
+}
+
+impl MapsCursorState {
+    const fn new() -> Self {
+        Self {
+            file_offset: 0,
+            pending: AdmittedString::new(HeapClass::Procfs),
+            pending_pos: 0,
+            stage: MapsStreamStage::Vmas { next_addr: 0 },
+            entries_emitted: 0,
+            bytes_emitted: 0,
+            emitted_any: false,
+            truncated: false,
+        }
+    }
+
+    fn unread_len(&self) -> usize {
+        self.pending.len().saturating_sub(self.pending_pos)
+    }
+
+    fn reset(&mut self) -> AdmittedString {
+        self.file_offset = 0;
+        self.pending_pos = 0;
+        self.stage = MapsStreamStage::Vmas { next_addr: 0 };
+        self.entries_emitted = 0;
+        self.bytes_emitted = 0;
+        self.emitted_any = false;
+        self.truncated = false;
+        core::mem::replace(&mut self.pending, AdmittedString::new(HeapClass::Procfs))
+    }
+}
+
+/// Per-open streaming inode for `/proc/[pid]/maps` and `/proc/[pid]/smaps`.
+///
+/// Tracks the next VMA address and any unread tail of the last formatted batch
+/// so sequential reads scale linearly in the number of VMAs instead of
+/// regenerating and formatting the entire VMA table on every `read_at`.
+struct ProcPidMapsOpenInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    kind: MapsStreamKind,
+    cursor: spin::Mutex<MapsCursorState>,
+    #[cfg(test)]
+    formatted_vmas: core::sync::atomic::AtomicUsize,
+    _heap_charge: Option<HeapCharge>,
+}
+
+struct MapsVmaBatch {
+    chunk: AdmittedString,
+    next_stage: MapsStreamStage,
+    entries_emitted: usize,
+    bytes_emitted: usize,
+    emitted_any: bool,
+    truncated: bool,
+    formatted_now: usize,
+}
+
+impl ProcPidMapsOpenInode {
+    #[cfg(test)]
+    fn formatted_vmas_count(&self) -> usize {
+        self.formatted_vmas
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn format_vma_batch(
+        &self,
+        next_addr: usize,
+        entries_emitted: usize,
+        bytes_emitted: usize,
+        emitted_any: bool,
+        truncated: bool,
+        batch_limit: usize,
+    ) -> Result<MapsVmaBatch, FsError> {
+        let max_entries = runtime_max_maps_entries();
+        let max_output = match self.kind {
+            MapsStreamKind::Maps => runtime_max_maps_output(),
+            MapsStreamKind::Smaps => runtime_max_smaps_output(),
+        };
+        let vma_budget = match self.kind {
+            MapsStreamKind::Maps => max_output.saturating_sub(MAPS_STACK_RESERVE),
+            MapsStreamKind::Smaps => max_output,
+        };
+
+        if entries_emitted >= max_entries || bytes_emitted > vma_budget {
+            return Ok(MapsVmaBatch {
+                chunk: AdmittedString::new(HeapClass::Procfs),
+                next_stage: MapsStreamStage::Tail,
+                entries_emitted,
+                bytes_emitted,
+                emitted_any,
+                truncated: true,
+                formatted_now: 0,
+            });
+        }
+
+        let remaining_entries = max_entries - entries_emitted;
+        // Fetch one extra slot (capped by `batch_limit + 1`) so we can tell
+        // whether more VMAs remain beyond this batch without another scan.
+        let want = batch_limit.min(remaining_entries).max(1);
+        let probe = want.saturating_add(1);
+
+        let (batch, has_more) = authorize_proc_ptrace_read(&self.identity, |proc| {
+            let mm = proc.mm.lock();
+            let mut regions = AdmittedVec::new(HeapClass::Procfs);
+            regions
+                .try_reserve_exact(want)
+                .map_err(|_| FsError::NoMem)?;
+            let mut has_more = false;
+            for (&start, &entry) in mm.mmap_regions.range(next_addr..).take(probe) {
+                if regions.len() == want {
+                    has_more = true;
+                    break;
+                }
+                let file_meta = mm
+                    .file_regions
+                    .get(&start)
+                    .map(|r| (r.file_offset, r.backing.dev_ino()));
+                let madv_flags = match self.kind {
+                    MapsStreamKind::Maps => 0u8,
+                    MapsStreamKind::Smaps => mm.query_madv_flags(start),
+                };
+                regions
+                    .push_reserved((start, entry.raw(), file_meta, madv_flags))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+            Ok::<_, FsError>((regions, has_more))
+        })??;
+
+        let mut chunk = AdmittedString::new(HeapClass::Procfs);
+        let reserve_hint = match self.kind {
+            MapsStreamKind::Maps => batch.len().saturating_mul(80),
+            MapsStreamKind::Smaps => batch.len().saturating_mul(384),
+        };
+        if reserve_hint > 0 {
+            chunk
+                .try_reserve(reserve_hint)
+                .map_err(|_| FsError::NoMem)?;
+        }
+
+        let mut entries = entries_emitted;
+        let mut total_bytes = bytes_emitted;
+        let mut any = emitted_any;
+        let mut trunc = truncated;
+        let mut last_start: Option<usize> = None;
+        let mut formatted_now = 0usize;
+
+        for &(start, raw, file_meta, madv_flags) in &batch {
+            if entries >= max_entries || total_bytes > vma_budget {
+                trunc = true;
+                break;
+            }
+            let before = chunk.len();
+            match self.kind {
+                MapsStreamKind::Maps => {
+                    format_maps_vma_line(&mut chunk, start, raw, file_meta)?;
+                }
+                MapsStreamKind::Smaps => {
+                    let end = start.saturating_add(raw & !0xfff);
+                    let flags = raw & 0xfff;
+                    let perms = kernel_core::mmap_flags_to_perms(flags);
+                    let is_prot_none = (flags & (1 << 2)) != 0;
+                    let is_mlocked = (flags & (1 << 10)) != 0;
+                    format_smaps_entry(
+                        &mut chunk,
+                        start as u64,
+                        end as u64,
+                        perms,
+                        is_prot_none,
+                        madv_flags,
+                        is_mlocked,
+                        file_meta,
+                        None,
+                    )?;
+                }
+            }
+            let added = chunk.len() - before;
+            if total_bytes.saturating_add(added) > vma_budget {
+                chunk.truncate(before);
+                trunc = true;
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(added);
+            entries += 1;
+            any = true;
+            last_start = Some(start);
+            formatted_now += 1;
+        }
+
+        let next_stage = if trunc {
+            MapsStreamStage::Tail
+        } else if !has_more {
+            MapsStreamStage::Tail
+        } else if entries >= max_entries {
+            // There is at least one more VMA beyond `max_entries`.
+            trunc = true;
+            MapsStreamStage::Tail
+        } else {
+            match last_start.and_then(|s| s.checked_add(1)) {
+                Some(addr) => MapsStreamStage::Vmas { next_addr: addr },
+                None => MapsStreamStage::Tail,
+            }
+        };
+
+        Ok(MapsVmaBatch {
+            chunk,
+            next_stage,
+            entries_emitted: entries,
+            bytes_emitted: total_bytes,
+            emitted_any: any,
+            truncated: trunc,
+            formatted_now,
+        })
+    }
+
+    fn format_tail(
+        &self,
+        entries_emitted: usize,
+        bytes_emitted: usize,
+        emitted_any: bool,
+        truncated: bool,
+    ) -> Result<(AdmittedString, usize, bool, bool), FsError> {
+        let max_entries = runtime_max_maps_entries();
+        let max_output = match self.kind {
+            MapsStreamKind::Maps => runtime_max_maps_output(),
+            MapsStreamKind::Smaps => runtime_max_smaps_output(),
+        };
+
+        let stack_range = authorize_proc_ptrace_read(&self.identity, |proc| {
+            let mm = proc.mm.lock();
+            snapshot_user_stack_range(
+                mm.stack_floor_committed,
+                mm.stack_top,
+                proc.user_stack.map(|s| s.as_u64()),
+            )
+        })?;
+
+        let mut chunk = AdmittedString::new(HeapClass::Procfs);
+        let mut total_bytes = bytes_emitted;
+        let mut any = emitted_any;
+        let mut trunc = truncated;
+
+        match self.kind {
+            MapsStreamKind::Maps => {
+                if let Some((stack_bottom, stack_top)) = stack_range {
+                    let before = chunk.len();
+                    write!(
+                        &mut chunk,
+                        "{:016x}-{:016x} rw-p 00000000 00:00 0    [stack]\n",
+                        stack_bottom, stack_top
+                    )
+                    .map_err(|_| FsError::NoMem)?;
+                    let added = chunk.len() - before;
+                    if total_bytes.saturating_add(added) > max_output {
+                        chunk.truncate(before);
+                        trunc = true;
+                    } else {
+                        total_bytes = total_bytes.saturating_add(added);
+                        any = true;
+                    }
+                }
+                if !any && !trunc {
+                    let line =
+                        "0000000000400000-0000000000401000 r-xp 00000000 00:00 0    [code]\n";
+                    chunk.try_push_str(line).map_err(|_| FsError::NoMem)?;
+                    total_bytes = total_bytes.saturating_add(line.len());
+                    any = true;
+                }
+            }
+            MapsStreamKind::Smaps => {
+                if !trunc {
+                    if let Some((stack_bottom, stack_top)) = stack_range {
+                        if entries_emitted < max_entries {
+                            let before = chunk.len();
+                            format_smaps_entry(
+                                &mut chunk,
+                                stack_bottom,
+                                stack_top,
+                                *b"rw-p",
+                                false,
+                                0,
+                                false,
+                                None,
+                                Some("[stack]"),
+                            )?;
+                            let added = chunk.len() - before;
+                            if total_bytes.saturating_add(added) > max_output {
+                                chunk.truncate(before);
+                                trunc = true;
+                            } else {
+                                total_bytes = total_bytes.saturating_add(added);
+                                any = true;
+                            }
+                        } else {
+                            trunc = true;
+                        }
+                    }
+                }
+                if !any && !trunc {
+                    let before = chunk.len();
+                    format_smaps_entry(
+                        &mut chunk,
+                        0x0040_0000,
+                        0x0040_1000,
+                        *b"r-xp",
+                        false,
+                        0,
+                        false,
+                        None,
+                        Some("[code]"),
+                    )?;
+                    total_bytes = total_bytes.saturating_add(chunk.len() - before);
+                    any = true;
+                }
+            }
+        }
+
+        if trunc {
+            let marker = "... (truncated)\n";
+            chunk.try_push_str(marker).map_err(|_| FsError::NoMem)?;
+            total_bytes = total_bytes.saturating_add(marker.len());
+        }
+
+        Ok((chunk, total_bytes, any, trunc))
+    }
+}
+
+impl Inode for ProcPidMapsOpenInode {
+    fn ino(&self) -> u64 {
+        match self.kind {
+            MapsStreamKind::Maps => 40000 + self.identity.display_pid as u64,
+            MapsStreamKind::Smaps => SMAPS_INO_BASE | u64::from(self.identity.display_pid),
+        }
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(proc_pid_self_mode(
+                0o400,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_path() {
+            validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, true));
+        }
+        authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        let opened: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcPidMapsOpenInode {
+            fs_id: self.fs_id,
+            identity: self.identity.clone(),
+            kind: self.kind,
+            cursor: spin::Mutex::new(MapsCursorState::new()),
+            #[cfg(test)]
+            formatted_vmas: core::sync::atomic::AtomicUsize::new(0),
+            _heap_charge: Some(charge),
+        })?;
+        Ok(prepared.finalize(opened, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if buf.is_empty() {
+            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+            return Ok(0);
+        }
+
+        enum Step {
+            Done(usize),
+            FetchVmas {
+                expected_offset: u64,
+                next_addr: usize,
+                entries_emitted: usize,
+                bytes_emitted: usize,
+                emitted_any: bool,
+                truncated: bool,
+                batch_limit: usize,
+            },
+            FetchTail {
+                expected_offset: u64,
+                entries_emitted: usize,
+                bytes_emitted: usize,
+                emitted_any: bool,
+                truncated: bool,
+            },
+        }
+
+        loop {
+            let mut retired = AdmittedString::new(HeapClass::Procfs);
+            let step = {
+                let mut st = self.cursor.lock();
+                if offset < st.file_offset {
+                    retired = st.reset();
+                }
+
+                // Discard buffered bytes when seeking forward past `file_offset`.
+                if offset > st.file_offset {
+                    let unread = st.unread_len();
+                    if unread > 0 {
+                        let skip = ((offset - st.file_offset) as usize).min(unread);
+                        st.pending_pos += skip;
+                        st.file_offset += skip as u64;
+                        if st.pending_pos >= st.pending.len() {
+                            retired = core::mem::replace(
+                                &mut st.pending,
+                                AdmittedString::new(HeapClass::Procfs),
+                            );
+                            st.pending_pos = 0;
+                        }
+                    }
+                }
+
+                let unread = st.unread_len();
+                if offset == st.file_offset
+                    && (unread >= buf.len() || st.stage == MapsStreamStage::Done)
+                {
+                    let to_copy = buf.len().min(unread);
+                    if to_copy > 0 {
+                        buf[..to_copy].copy_from_slice(
+                            &st.pending.as_bytes()[st.pending_pos..st.pending_pos + to_copy],
+                        );
+                        st.pending_pos += to_copy;
+                        st.file_offset += to_copy as u64;
+                        if st.pending_pos >= st.pending.len() {
+                            retired = core::mem::replace(
+                                &mut st.pending,
+                                AdmittedString::new(HeapClass::Procfs),
+                            );
+                            st.pending_pos = 0;
+                        }
+                    }
+                    Step::Done(to_copy)
+                } else if offset > st.file_offset && st.stage == MapsStreamStage::Done {
+                    Step::Done(0)
+                } else {
+                    let needed = if offset > st.file_offset {
+                        ((offset - st.file_offset) as usize).saturating_add(buf.len())
+                    } else {
+                        buf.len().saturating_sub(unread)
+                    };
+                    match st.stage {
+                        MapsStreamStage::Vmas { next_addr } => {
+                            let batch_limit = match self.kind {
+                                MapsStreamKind::Maps => {
+                                    (needed / 48).saturating_add(2).clamp(1, 64)
+                                }
+                                MapsStreamKind::Smaps => {
+                                    (needed / 256).saturating_add(1).clamp(1, 16)
+                                }
+                            };
+                            Step::FetchVmas {
+                                expected_offset: st.file_offset,
+                                next_addr,
+                                entries_emitted: st.entries_emitted,
+                                bytes_emitted: st.bytes_emitted,
+                                emitted_any: st.emitted_any,
+                                truncated: st.truncated,
+                                batch_limit,
+                            }
+                        }
+                        MapsStreamStage::Tail => Step::FetchTail {
+                            expected_offset: st.file_offset,
+                            entries_emitted: st.entries_emitted,
+                            bytes_emitted: st.bytes_emitted,
+                            emitted_any: st.emitted_any,
+                            truncated: st.truncated,
+                        },
+                        MapsStreamStage::Done => Step::Done(0),
+                    }
+                }
+            };
+            drop(retired);
+
+            match step {
+                Step::Done(n) => return Ok(n),
+                Step::FetchVmas {
+                    expected_offset,
+                    next_addr,
+                    entries_emitted,
+                    bytes_emitted,
+                    emitted_any,
+                    truncated,
+                    batch_limit,
+                } => {
+                    let MapsVmaBatch {
+                        chunk,
+                        next_stage,
+                        entries_emitted: new_entries,
+                        bytes_emitted: new_bytes,
+                        emitted_any: new_any,
+                        truncated: new_trunc,
+                        formatted_now,
+                    } = self.format_vma_batch(
+                        next_addr,
+                        entries_emitted,
+                        bytes_emitted,
+                        emitted_any,
+                        truncated,
+                        batch_limit,
+                    )?;
+                    #[cfg(test)]
+                    self.formatted_vmas
+                        .fetch_add(formatted_now, core::sync::atomic::Ordering::Relaxed);
+                    #[cfg(not(test))]
+                    let _ = formatted_now;
+
+                    let mut chunk = Some(chunk);
+                    // Merge unread tail + new chunk outside the spinlock if needed.
+                    let mut old_pending = AdmittedString::new(HeapClass::Procfs);
+                    let mut retry_merge = false;
+                    {
+                        let mut st = self.cursor.lock();
+                        if st.file_offset == expected_offset
+                            && st.stage == (MapsStreamStage::Vmas { next_addr })
+                        {
+                            if st.pending_pos >= st.pending.len() {
+                                if let Some(c) = chunk.take() {
+                                    old_pending = core::mem::replace(&mut st.pending, c);
+                                }
+                                st.pending_pos = 0;
+                                st.stage = next_stage;
+                                st.entries_emitted = new_entries;
+                                st.bytes_emitted = new_bytes;
+                                st.emitted_any = new_any;
+                                st.truncated = new_trunc;
+                            } else {
+                                retry_merge = true;
+                            }
+                        }
+                    }
+                    drop(old_pending);
+
+                    if retry_merge {
+                        if let Some(c) = chunk.take() {
+                            // Snapshot the short unread tail (at most ~1 buffer), build
+                            // the combined `AdmittedString` outside the lock, and commit.
+                            let mut combined = {
+                                let st = self.cursor.lock();
+                                if st.file_offset != expected_offset
+                                    || st.stage != (MapsStreamStage::Vmas { next_addr })
+                                {
+                                    continue;
+                                }
+                                let tail = &st.pending.as_str()[st.pending_pos..];
+                                let mut copy = AdmittedString::new(HeapClass::Procfs);
+                                copy.try_reserve(tail.len().saturating_add(c.len()))
+                                    .map_err(|_| FsError::NoMem)?;
+                                copy.try_push_str(tail).map_err(|_| FsError::NoMem)?;
+                                copy
+                            };
+                            combined
+                                .try_push_str(c.as_str())
+                                .map_err(|_| FsError::NoMem)?;
+                            let mut old_pending = AdmittedString::new(HeapClass::Procfs);
+                            {
+                                let mut st = self.cursor.lock();
+                                if st.file_offset == expected_offset
+                                    && st.stage == (MapsStreamStage::Vmas { next_addr })
+                                {
+                                    old_pending = core::mem::replace(&mut st.pending, combined);
+                                    st.pending_pos = 0;
+                                    st.stage = next_stage;
+                                    st.entries_emitted = new_entries;
+                                    st.bytes_emitted = new_bytes;
+                                    st.emitted_any = new_any;
+                                    st.truncated = new_trunc;
+                                }
+                            }
+                            drop(old_pending);
+                        }
+                    }
+                }
+                Step::FetchTail {
+                    expected_offset,
+                    entries_emitted,
+                    bytes_emitted,
+                    emitted_any,
+                    truncated,
+                } => {
+                    let (chunk, new_bytes, new_any, new_trunc) =
+                        self.format_tail(entries_emitted, bytes_emitted, emitted_any, truncated)?;
+                    let mut chunk = Some(chunk);
+                    let mut old_pending = AdmittedString::new(HeapClass::Procfs);
+                    let mut retry_merge = false;
+                    {
+                        let mut st = self.cursor.lock();
+                        if st.file_offset == expected_offset && st.stage == MapsStreamStage::Tail {
+                            if st.pending_pos >= st.pending.len() {
+                                if let Some(c) = chunk.take() {
+                                    old_pending = core::mem::replace(&mut st.pending, c);
+                                }
+                                st.pending_pos = 0;
+                                st.stage = MapsStreamStage::Done;
+                                st.bytes_emitted = new_bytes;
+                                st.emitted_any = new_any;
+                                st.truncated = new_trunc;
+                            } else {
+                                retry_merge = true;
+                            }
+                        }
+                    }
+                    drop(old_pending);
+
+                    if retry_merge {
+                        if let Some(c) = chunk.take() {
+                            let mut combined = {
+                                let st = self.cursor.lock();
+                                if st.file_offset != expected_offset
+                                    || st.stage != MapsStreamStage::Tail
+                                {
+                                    continue;
+                                }
+                                let tail = &st.pending.as_str()[st.pending_pos..];
+                                let mut copy = AdmittedString::new(HeapClass::Procfs);
+                                copy.try_reserve(tail.len().saturating_add(c.len()))
+                                    .map_err(|_| FsError::NoMem)?;
+                                copy.try_push_str(tail).map_err(|_| FsError::NoMem)?;
+                                copy
+                            };
+                            combined
+                                .try_push_str(c.as_str())
+                                .map_err(|_| FsError::NoMem)?;
+                            let mut old_pending = AdmittedString::new(HeapClass::Procfs);
+                            {
+                                let mut st = self.cursor.lock();
+                                if st.file_offset == expected_offset
+                                    && st.stage == MapsStreamStage::Tail
+                                {
+                                    old_pending = core::mem::replace(&mut st.pending, combined);
+                                    st.pending_pos = 0;
+                                    st.stage = MapsStreamStage::Done;
+                                    st.bytes_emitted = new_bytes;
+                                    st.emitted_any = new_any;
+                                    st.truncated = new_trunc;
+                                }
+                            }
+                            drop(old_pending);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -3740,11 +4454,20 @@ impl Inode for ProcPidSmapsInode {
     ) -> Result<FileDescriptor, FsError> {
         if flags.is_path() {
             validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        } else {
-            authorize_proc_ptrace_read(&self.identity, |_| ())?;
+            let inode: Arc<dyn Inode> = self;
+            return Ok(prepared.finalize(inode, flags, true));
         }
-        let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize(inode, flags, true))
+        authorize_proc_ptrace_read(&self.identity, |_| ())?;
+        let opened: Arc<dyn Inode> = try_new_procfs_arc(|charge| ProcPidMapsOpenInode {
+            fs_id: self.fs_id,
+            identity: self.identity.clone(),
+            kind: MapsStreamKind::Smaps,
+            cursor: spin::Mutex::new(MapsCursorState::new()),
+            #[cfg(test)]
+            formatted_vmas: core::sync::atomic::AtomicUsize::new(0),
+            _heap_charge: Some(charge),
+        })?;
+        Ok(prepared.finalize(opened, flags, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -4564,6 +5287,7 @@ impl Inode for ProcStatInode {
 
 struct ProcLoadavgInode {
     fs_id: u64,
+    pid_ns: Option<kernel_core::PidNamespaceArc>,
     _heap_charge: Option<HeapCharge>,
 }
 
@@ -4604,7 +5328,15 @@ impl Inode for ProcLoadavgInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let pid = get_current_pid();
+        let global_pid = get_current_pid();
+        let viewer_ns = self.pid_ns.clone().or_else(current_viewer_namespace);
+        let pid = match viewer_ns.as_ref() {
+            Some(ns) => ns
+                .lookup_ns_pid(global_pid as usize)
+                .and_then(|local| u32::try_from(local).ok())
+                .unwrap_or(0),
+            None => global_pid,
+        };
         let mut out = AdmittedString::new(HeapClass::Procfs);
         write!(&mut out, "0.00 0.00 0.00 1/1 {}\n", pid).map_err(|_| FsError::NoMem)?;
         read_from_content(out.as_str(), offset, buf)
@@ -11947,6 +12679,39 @@ fn snapshot_user_stack_range(
     })
 }
 
+fn format_maps_vma_line(
+    out: &mut AdmittedString,
+    start: usize,
+    raw: usize,
+    file_meta: Option<(u64, (u64, u64))>,
+) -> Result<(), FsError> {
+    let end = start.saturating_add(raw & !0xfff);
+    let perms = kernel_core::mmap_flags_to_perms(raw & 0xfff);
+    let perms_str = core::str::from_utf8(&perms).unwrap_or("rw-p");
+    if let Some((file_off, (dev, ino))) = file_meta {
+        write!(
+            out,
+            "{:016x}-{:016x} {} {:08x} {:02x}:{:02x} {}    [file]\n",
+            start,
+            end,
+            perms_str,
+            file_off,
+            (dev >> 8) & 0xff,
+            dev & 0xff,
+            ino
+        )
+        .map_err(|_| FsError::NoMem)?;
+    } else {
+        write!(
+            out,
+            "{:016x}-{:016x} {} 00000000 00:00 0    [anon]\n",
+            start, end, perms_str
+        )
+        .map_err(|_| FsError::NoMem)?;
+    }
+    Ok(())
+}
+
 /// Generate /proc/[pid]/maps content
 ///
 /// Shows the memory mappings for the process in Linux format:
@@ -12007,31 +12772,8 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
             truncated = true;
             break;
         }
-        let end = start.saturating_add(size & !0xfff);
-        let perms = kernel_core::mmap_flags_to_perms(size & 0xfff);
-        let perms_str = core::str::from_utf8(&perms).unwrap_or("rw-p");
         let before = result.len();
-        if let Some((file_off, (dev, ino))) = file_meta {
-            write!(
-                &mut result,
-                "{:016x}-{:016x} {} {:08x} {:02x}:{:02x} {}    [file]\n",
-                start,
-                end,
-                perms_str,
-                file_off,
-                (dev >> 8) & 0xff,
-                dev & 0xff,
-                ino
-            )
-            .map_err(|_| FsError::NoMem)?;
-        } else {
-            write!(
-                &mut result,
-                "{:016x}-{:016x} {} 00000000 00:00 0    [anon]\n",
-                start, end, perms_str
-            )
-            .map_err(|_| FsError::NoMem)?;
-        }
+        format_maps_vma_line(&mut result, start, size, file_meta)?;
         if result.len() > mmap_budget {
             result.truncate(before);
             truncated = true;
@@ -12185,6 +12927,84 @@ fn write_vm_flags(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn format_smaps_entry(
+    out: &mut AdmittedString,
+    start: u64,
+    end: u64,
+    perms: [u8; 4],
+    is_prot_none: bool,
+    madv_flags: u8,
+    is_mlocked: bool,
+    file_meta: Option<(u64, (u64, u64))>,
+    label: Option<&str>,
+) -> Result<(), FsError> {
+    let perms_str = core::str::from_utf8(&perms).unwrap_or("rw-p");
+    if let Some((file_off, (dev, ino))) = file_meta {
+        write!(
+            out,
+            "{:016x}-{:016x} {} {:08x} {:02x}:{:02x} {}    [file]\n",
+            start,
+            end,
+            perms_str,
+            file_off,
+            (dev >> 8) & 0xff,
+            dev & 0xff,
+            ino
+        )
+        .map_err(|_| FsError::NoMem)?;
+    } else {
+        let tag = label.unwrap_or("[anon]");
+        write!(
+            out,
+            "{:016x}-{:016x} {} 00000000 00:00 0    {}\n",
+            start, end, perms_str, tag
+        )
+        .map_err(|_| FsError::NoMem)?;
+    }
+    let size_kb = end.saturating_sub(start) / 1024;
+    let rss_kb = if is_prot_none { 0 } else { size_kb };
+    let is_shared = perms[3] == b's';
+    let is_writable = perms[1] == b'w';
+    let is_anon = file_meta.is_none();
+    let shared_clean = if is_shared && !is_writable { rss_kb } else { 0 };
+    let shared_dirty = if is_shared && is_writable { rss_kb } else { 0 };
+    let private_clean = if !is_shared && !is_writable {
+        rss_kb
+    } else {
+        0
+    };
+    let private_dirty = if !is_shared && is_writable { rss_kb } else { 0 };
+    let anon_kb = if is_anon { rss_kb } else { 0 };
+    write!(
+        out,
+        "Size:           {:8} kB\n\
+         KernelPageSize:        4 kB\n\
+         MMUPageSize:           4 kB\n\
+         Rss:            {:8} kB\n\
+         Pss:            {:8} kB\n\
+         Shared_Clean:   {:8} kB\n\
+         Shared_Dirty:   {:8} kB\n\
+         Private_Clean:  {:8} kB\n\
+         Private_Dirty:  {:8} kB\n\
+         Referenced:     {:8} kB\n\
+         Anonymous:      {:8} kB\n\
+         Swap:                  0 kB\n",
+        size_kb,
+        rss_kb,
+        rss_kb,
+        shared_clean,
+        shared_dirty,
+        private_clean,
+        private_dirty,
+        rss_kb,
+        anon_kb,
+    )
+    .map_err(|_| FsError::NoMem)?;
+    write_vm_flags(out, &perms, madv_flags, is_mlocked)?;
+    Ok(())
+}
+
 /// Generate `/proc/[pid]/smaps` content in Linux format, authorized via
 /// `PTRACE_MODE_READ_FSCREDS` + LSM `hook_ptrace(..., READ)`.
 fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
@@ -12220,82 +13040,6 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
     let mut entries = 0usize;
     let mut truncated = false;
 
-    let emit_smaps_entry = |out: &mut AdmittedString,
-                            start: u64,
-                            end: u64,
-                            perms: [u8; 4],
-                            is_prot_none: bool,
-                            madv_flags: u8,
-                            is_mlocked: bool,
-                            file_meta: Option<(u64, (u64, u64))>,
-                            label: Option<&str>|
-     -> Result<(), FsError> {
-        let perms_str = core::str::from_utf8(&perms).unwrap_or("rw-p");
-        if let Some((file_off, (dev, ino))) = file_meta {
-            write!(
-                out,
-                "{:016x}-{:016x} {} {:08x} {:02x}:{:02x} {}    [file]\n",
-                start,
-                end,
-                perms_str,
-                file_off,
-                (dev >> 8) & 0xff,
-                dev & 0xff,
-                ino
-            )
-            .map_err(|_| FsError::NoMem)?;
-        } else {
-            let tag = label.unwrap_or("[anon]");
-            write!(
-                out,
-                "{:016x}-{:016x} {} 00000000 00:00 0    {}\n",
-                start, end, perms_str, tag
-            )
-            .map_err(|_| FsError::NoMem)?;
-        }
-        let size_kb = end.saturating_sub(start) / 1024;
-        let rss_kb = if is_prot_none { 0 } else { size_kb };
-        let is_shared = perms[3] == b's';
-        let is_writable = perms[1] == b'w';
-        let is_anon = file_meta.is_none();
-        let shared_clean = if is_shared && !is_writable { rss_kb } else { 0 };
-        let shared_dirty = if is_shared && is_writable { rss_kb } else { 0 };
-        let private_clean = if !is_shared && !is_writable {
-            rss_kb
-        } else {
-            0
-        };
-        let private_dirty = if !is_shared && is_writable { rss_kb } else { 0 };
-        let anon_kb = if is_anon { rss_kb } else { 0 };
-        write!(
-            out,
-            "Size:           {:8} kB\n\
-             KernelPageSize:        4 kB\n\
-             MMUPageSize:           4 kB\n\
-             Rss:            {:8} kB\n\
-             Pss:            {:8} kB\n\
-             Shared_Clean:   {:8} kB\n\
-             Shared_Dirty:   {:8} kB\n\
-             Private_Clean:  {:8} kB\n\
-             Private_Dirty:  {:8} kB\n\
-             Referenced:     {:8} kB\n\
-             Anonymous:      {:8} kB\n\
-             Swap:                  0 kB\n",
-            size_kb,
-            rss_kb,
-            rss_kb,
-            shared_clean,
-            shared_dirty,
-            private_clean,
-            private_dirty,
-            rss_kb,
-            anon_kb,
-        )
-        .map_err(|_| FsError::NoMem)?;
-        write_vm_flags(out, &perms, madv_flags, is_mlocked)?;
-        Ok(())
-    };
-
     for &(start, raw, file_meta, madv_flags) in &regions {
         if entries >= max_entries || result.len() > max_smaps_output {
             truncated = true;
@@ -12307,7 +13051,7 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
         let is_prot_none = (flags & (1 << 2)) != 0;
         let is_mlocked = (flags & (1 << 10)) != 0;
         let before = result.len();
-        emit_smaps_entry(
+        format_smaps_entry(
             &mut result,
             start as u64,
             end as u64,
@@ -12330,7 +13074,7 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
         if let Some((stack_bottom, stack_top)) = user_stack {
             if entries < max_entries {
                 let before = result.len();
-                emit_smaps_entry(
+                format_smaps_entry(
                     &mut result,
                     stack_bottom,
                     stack_top,
@@ -12352,7 +13096,7 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
     }
 
     if result.is_empty() && !truncated {
-        emit_smaps_entry(
+        format_smaps_entry(
             &mut result,
             0x0040_0000,
             0x0040_1000,
@@ -16672,5 +17416,288 @@ mod thread_listing_tests {
         let mut table = PROCESS_TABLE.lock();
         table[child_pid] = None;
         table[host_reader_pid] = None;
+    }
+
+    #[test]
+    fn test_proc_loadavg_translates_pid_into_mount_namespace() {
+        let _guard = TEST_LOCK.lock();
+        use kernel_core::{PidNamespace, ROOT_PID_NAMESPACE};
+        use process::{ProcessNameSnapshot, ProcessState};
+
+        let inner = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).expect("child pidns");
+        let host_pid = 481usize;
+        let child_global_pid = 482usize;
+
+        let host_arc = Process::try_new_pcb(
+            host_pid,
+            1,
+            ProcessNameSnapshot::from_parts("loadavg_host", ""),
+            120,
+        )
+        .expect("host pcb");
+        let child_arc = Process::try_new_pcb(
+            child_global_pid,
+            host_pid,
+            ProcessNameSnapshot::from_parts("loadavg_child", ""),
+            120,
+        )
+        .expect("child pcb");
+
+        // Attach host_proc only to root ns, and child_proc to root + inner ns.
+        let root_chain =
+            kernel_core::assign_pid_chain(ROOT_PID_NAMESPACE.clone(), host_pid).unwrap();
+        {
+            let mut p = host_arc.lock();
+            p.state = ProcessState::Ready;
+            p.pid_ns_chain = root_chain;
+        }
+        let child_chain = kernel_core::assign_pid_chain(inner.clone(), child_global_pid).unwrap();
+        let child_local_pid = inner
+            .lookup_ns_pid(child_global_pid)
+            .expect("child local pid");
+        assert!(child_local_pid < child_global_pid);
+        {
+            let mut p = child_arc.lock();
+            p.state = ProcessState::Ready;
+            p.pid_ns_chain = child_chain;
+        }
+
+        {
+            let mut table = PROCESS_TABLE.lock();
+            let max_pid = child_global_pid.max(host_pid);
+            if table.len() <= max_pid {
+                let missing = max_pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= max_pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[host_pid] = Some(host_arc.clone());
+            table[child_global_pid] = Some(child_arc.clone());
+        }
+
+        let prev_pid = process::current_pid();
+        let fs = ProcFs::try_new_for_pid_ns(inner.clone()).expect("ns procfs");
+        let root = fs.root_inode();
+        let loadavg = fs.lookup(&root, "loadavg").expect("lookup loadavg");
+
+        // Inside child PID namespace: reports local PID, never host global PID.
+        process::set_current_pid(Some(child_global_pid));
+        let inner_text = read_all(&loadavg);
+        let last_inner: usize = inner_text
+            .split_whitespace()
+            .last()
+            .expect("last field")
+            .parse()
+            .expect("numeric pid");
+        assert_eq!(last_inner, child_local_pid);
+        assert!(last_inner < child_global_pid);
+
+        // From host namespace reading the child procfs mount: caller has no PID
+        // in `inner`, so `/proc/loadavg` reports 0 instead of leaking `host_pid`.
+        process::set_current_pid(Some(host_pid));
+        let host_text = read_all(&loadavg);
+        let last_host: usize = host_text
+            .split_whitespace()
+            .last()
+            .expect("last field")
+            .parse()
+            .expect("numeric pid");
+        assert_eq!(last_host, 0);
+
+        process::set_current_pid(prev_pid);
+        {
+            let mut p = child_arc.lock();
+            kernel_core::detach_pid_chain(p.pid_ns_chain.as_slice(), child_global_pid);
+            p.pid_ns_chain.clear();
+        }
+        {
+            let mut p = host_arc.lock();
+            kernel_core::detach_pid_chain(p.pid_ns_chain.as_slice(), host_pid);
+            p.pid_ns_chain.clear();
+        }
+        let mut table = PROCESS_TABLE.lock();
+        table[host_pid] = None;
+        table[child_global_pid] = None;
+    }
+
+    #[test]
+    fn test_proc_maps_and_smaps_stream_linearly_with_cursor() {
+        let _guard = TEST_LOCK.lock();
+        use process::{ProcessNameSnapshot, ProcessState};
+
+        let pid = 483usize;
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            ProcessNameSnapshot::from_parts("maps_stream", ""),
+            120,
+        )
+        .expect("maps_stream pcb");
+
+        // Populate 200 distinct VMAs (enough to span multiple 4 KiB reads for both
+        // `maps` and `smaps`, while fitting comfortably in hosted 1x Procfs budget).
+        let vma_count = 200usize;
+        {
+            let mut p = proc_arc.lock();
+            p.state = ProcessState::Ready;
+            let mut mm = p.mm.lock();
+            mm.mmap_regions
+                .try_reserve(vma_count)
+                .expect("reserve mmap_regions");
+            for i in 0..vma_count {
+                let start = 0x1000_0000usize + i * 0x2000;
+                // 4 KiB RW private anonymous VMA (flags = 0x0 -> rw-p).
+                let entry = kernel_core::syscall::MmapEntry::from_raw(0x1000);
+                mm.mmap_regions
+                    .try_insert(start, entry)
+                    .expect("insert vma");
+            }
+            mm.stack_floor_committed = 0x7fff_fff0_0000;
+            mm.stack_top = 0x7fff_ffff_0000;
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= pid {
+                let missing = pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[pid] = Some(proc_arc.clone());
+        }
+
+        let prev_pid = process::current_pid();
+        process::set_current_pid(Some(pid));
+
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let pid_str = alloc::format!("{}", pid);
+        let pid_dir = fs.lookup(&root, &pid_str).expect("lookup /proc/<pid>");
+
+        let read_full = |inode: &Arc<dyn Inode>| -> String {
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            let mut out = alloc::vec::Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut off = 0u64;
+            loop {
+                let n = inode.read_at(off, &mut chunk).expect("full read");
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+                off += n as u64;
+            }
+            String::from(core::str::from_utf8(&out).expect("utf8"))
+        };
+
+        // 1) Verify `/proc/<pid>/maps` streaming matches full snapshot byte-for-byte
+        //    and formats each VMA exactly once across sequential 4 KiB reads.
+        let maps_inode = fs.lookup(&pid_dir, "maps").expect("lookup maps");
+        let expected_maps = read_full(&maps_inode);
+        let maps_fd = maps_inode
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_RDONLY),
+                PreparedFileHandle::try_new()
+                    .expect("prepare")
+                    .bind_filesystem(fs.clone()),
+            )
+            .expect("open maps");
+        let maps_fh = maps_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("file handle");
+        let maps_open = maps_fh
+            .inode
+            .as_any()
+            .downcast_ref::<ProcPidMapsOpenInode>()
+            .expect("streaming open inode");
+
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let mut streamed_maps = alloc::vec::Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut off = 0u64;
+        loop {
+            let n = maps_fh.inode.read_at(off, &mut buf).expect("read maps");
+            if n == 0 {
+                break;
+            }
+            streamed_maps.extend_from_slice(&buf[..n]);
+            off += n as u64;
+        }
+        assert_eq!(
+            core::str::from_utf8(&streamed_maps).expect("utf8"),
+            expected_maps
+        );
+        assert_eq!(
+            maps_open.formatted_vmas_count(),
+            vma_count,
+            "sequential 4 KiB reads must format each VMA once (linear, not quadratic)"
+        );
+
+        // Rewinding to offset 0 restarts cleanly and yields identical content.
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let mut rewound = alloc::vec::Vec::new();
+        off = 0;
+        loop {
+            let n = maps_fh.inode.read_at(off, &mut buf).expect("reread maps");
+            if n == 0 {
+                break;
+            }
+            rewound.extend_from_slice(&buf[..n]);
+            off += n as u64;
+        }
+        assert_eq!(core::str::from_utf8(&rewound).expect("utf8"), expected_maps);
+
+        // 2) Verify `/proc/<pid>/smaps` streaming matches full snapshot byte-for-byte
+        //    and formats each VMA at most once across sequential 4 KiB reads.
+        let smaps_inode = fs.lookup(&pid_dir, "smaps").expect("lookup smaps");
+        let expected_smaps = read_full(&smaps_inode);
+        let smaps_fd = smaps_inode
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_RDONLY),
+                PreparedFileHandle::try_new()
+                    .expect("prepare")
+                    .bind_filesystem(fs.clone()),
+            )
+            .expect("open smaps");
+        let smaps_fh = smaps_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("file handle");
+        let smaps_open = smaps_fh
+            .inode
+            .as_any()
+            .downcast_ref::<ProcPidMapsOpenInode>()
+            .expect("streaming smaps open inode");
+
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let mut streamed_smaps = alloc::vec::Vec::new();
+        off = 0;
+        loop {
+            let n = smaps_fh.inode.read_at(off, &mut buf).expect("read smaps");
+            if n == 0 {
+                break;
+            }
+            streamed_smaps.extend_from_slice(&buf[..n]);
+            off += n as u64;
+        }
+        assert_eq!(
+            core::str::from_utf8(&streamed_smaps).expect("utf8"),
+            expected_smaps
+        );
+        assert!(
+            smaps_open.formatted_vmas_count() <= vma_count,
+            "smaps sequential 4 KiB reads must not re-format VMAs quadratically (got {})",
+            smaps_open.formatted_vmas_count()
+        );
+
+        process::set_current_pid(prev_pid);
+        let mut table = PROCESS_TABLE.lock();
+        table[pid] = None;
     }
 }
