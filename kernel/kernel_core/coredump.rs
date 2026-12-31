@@ -605,7 +605,7 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
         if proc.memory_space == 0 {
             return false;
         }
-        let rlimit_core = proc.rlimits[RLIMIT_CORE].rlim_cur;
+        let rlimit_core = proc.effective_rlimit(RLIMIT_CORE).rlim_cur;
         if rlimit_core == 0 {
             return false;
         }

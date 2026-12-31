@@ -39,7 +39,8 @@ pub(super) const MEMBARRIER_SUPPORTED_CMDS: u32 = (MEMBARRIER_CMD_GLOBAL
 
 const MEMBARRIER_STATE_PRIVATE_EXPEDITED_READY: u8 = 1 << 0;
 const MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE_READY: u8 = 1 << 1;
-const MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY: u8 = 1 << 2;
+const MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY: u8 =
+    crate::process::MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MembarrierAction {
@@ -47,6 +48,7 @@ enum MembarrierAction {
     Registered,
     BarrierPrivate,
     BarrierGlobal,
+    BarrierGlobalExpedited,
 }
 
 /// Pure state-transition validator for `membarrier(2)` (unit-tested on host).
@@ -86,8 +88,12 @@ fn validate_and_apply_membarrier(
             }
             Ok(MembarrierAction::BarrierPrivate)
         }
-        MEMBARRIER_CMD_GLOBAL | MEMBARRIER_CMD_GLOBAL_EXPEDITED => {
-            Ok(MembarrierAction::BarrierGlobal)
+        MEMBARRIER_CMD_GLOBAL => Ok(MembarrierAction::BarrierGlobal),
+        MEMBARRIER_CMD_GLOBAL_EXPEDITED => {
+            if (*mm_state & MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY) == 0 {
+                return Err(SyscallError::EPERM);
+            }
+            Ok(MembarrierAction::BarrierGlobalExpedited)
         }
         _ => Err(SyscallError::EINVAL),
     }
@@ -124,17 +130,19 @@ pub(super) fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> SyscallResul
         MembarrierAction::Query(mask) => Ok(mask as usize),
         MembarrierAction::Registered => {
             // Ensure registration and core-serialization boundaries are globally
-            // visible to any already-running sibling thread sharing this MM.
+            // visible to any already-running sibling thread sharing this MM
+            // using a dedicated barrier-only IPI (no TLB flush / CR3 reload).
             fence(Ordering::SeqCst);
-            if has_other_holders
+            if cmd == MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED {
+                mm::tlb_shootdown::note_current_mm_membarrier_global_registered(has_other_holders);
+            } else if has_other_holders
                 && matches!(
                     cmd,
                     MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
                         | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
                 )
             {
-                #[cfg(not(any(test, feature = "host_harness")))]
-                mm::tlb_shootdown::flush_current_as_all();
+                mm::tlb_shootdown::membarrier_current_as();
             }
             fence(Ordering::SeqCst);
             Ok(0)
@@ -142,16 +150,20 @@ pub(super) fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> SyscallResul
         MembarrierAction::BarrierPrivate => {
             fence(Ordering::SeqCst);
             if has_other_holders {
-                #[cfg(not(any(test, feature = "host_harness")))]
-                mm::tlb_shootdown::flush_current_as_all();
+                mm::tlb_shootdown::membarrier_current_as();
             }
             fence(Ordering::SeqCst);
             Ok(0)
         }
         MembarrierAction::BarrierGlobal => {
             fence(Ordering::SeqCst);
-            #[cfg(not(any(test, feature = "host_harness")))]
-            mm::tlb_shootdown::flush_all_address_spaces();
+            mm::tlb_shootdown::membarrier_global();
+            fence(Ordering::SeqCst);
+            Ok(0)
+        }
+        MembarrierAction::BarrierGlobalExpedited => {
+            fence(Ordering::SeqCst);
+            mm::tlb_shootdown::membarrier_global_expedited();
             fence(Ordering::SeqCst);
             Ok(0)
         }
@@ -829,19 +841,23 @@ mod modern_syscall_tests {
             validate_and_apply_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, &mut state),
             Ok(MembarrierAction::BarrierPrivate)
         );
-        // GLOBAL and GLOBAL_EXPEDITED work without prior registration; explicit
-        // registration sets bit 2 and all 3 registration bits coexist in `u8`.
+        // GLOBAL works without prior registration; GLOBAL_EXPEDITED requires
+        // explicit prior REGISTER_GLOBAL_EXPEDITED (#450 kc-syscall-core-3).
         assert_eq!(
             validate_and_apply_membarrier(MEMBARRIER_CMD_GLOBAL, 0, &mut state),
             Ok(MembarrierAction::BarrierGlobal)
         );
         assert_eq!(
             validate_and_apply_membarrier(MEMBARRIER_CMD_GLOBAL_EXPEDITED, 0, &mut state),
-            Ok(MembarrierAction::BarrierGlobal)
+            Err(SyscallError::EPERM)
         );
         assert_eq!(
             validate_and_apply_membarrier(MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED, 0, &mut state),
             Ok(MembarrierAction::Registered)
+        );
+        assert_eq!(
+            validate_and_apply_membarrier(MEMBARRIER_CMD_GLOBAL_EXPEDITED, 0, &mut state),
+            Ok(MembarrierAction::BarrierGlobalExpedited)
         );
         assert_eq!(state, 0b111u8);
         // Repeated registrations are idempotent and preserve the combined bitmask.
@@ -1283,5 +1299,103 @@ mod modern_syscall_tests {
         );
         assert_eq!(res3, Err(RseqFixupError::InvalidAbi));
         assert_eq!(rip3, START_IP + 0x10);
+    }
+
+    #[test]
+    fn kc_syscall_core_3_membarrier_barrier_only_ipi_and_global_expedited_registration() {
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        let pid = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let slot = (980..1024)
+                .find(|&p| table.get(p).is_none_or(Option::is_none))
+                .expect("unused pid slot");
+            if table.len() <= slot {
+                let missing = slot + 1 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() <= slot {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            let proc_arc = Process::try_new_pcb(
+                slot,
+                0,
+                ProcessNameSnapshot::from_parts("membarrier-test", ""),
+                120,
+            )
+            .expect("pcb");
+            table[slot] = Some(proc_arc);
+            slot
+        };
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            pid: ProcessId,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev_pid);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.pid) {
+                    *slot = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            pid,
+        };
+        crate::process::set_current_pid(Some(pid));
+
+        let flushes_before = mm::tlb_shootdown::get_stats().full_flushes;
+        let (barriers_before, _) = mm::tlb_shootdown::membarrier_stats();
+
+        // GLOBAL succeeds without prior registration and never increments STATS_FULL_FLUSHES.
+        assert_eq!(sys_membarrier(MEMBARRIER_CMD_GLOBAL, 0, 0), Ok(0));
+
+        // GLOBAL_EXPEDITED MUST fail with EPERM before REGISTER_GLOBAL_EXPEDITED.
+        assert_eq!(
+            sys_membarrier(MEMBARRIER_CMD_GLOBAL_EXPEDITED, 0, 0),
+            Err(SyscallError::EPERM)
+        );
+
+        // Register GLOBAL_EXPEDITED, then GLOBAL_EXPEDITED MUST succeed.
+        let epoch_before = mm::tlb_shootdown::membarrier_global_reg_epoch();
+        assert_eq!(
+            sys_membarrier(MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED, 0, 0),
+            Ok(0)
+        );
+        assert_ne!(
+            mm::tlb_shootdown::membarrier_global_reg_epoch(),
+            epoch_before
+        );
+        assert_eq!(sys_membarrier(MEMBARRIER_CMD_GLOBAL_EXPEDITED, 0, 0), Ok(0));
+
+        // Register PRIVATE_EXPEDITED and execute it (simulate shared mm via extra Arc clone).
+        assert_eq!(
+            sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0),
+            Ok(0)
+        );
+        let pinned_mm = Arc::clone(&get_process(pid).unwrap().lock().mm);
+        assert_eq!(
+            sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0),
+            Ok(0)
+        );
+        drop(pinned_mm);
+
+        // None of GLOBAL, GLOBAL_EXPEDITED, or PRIVATE_EXPEDITED may cause a TLB full flush.
+        assert_eq!(
+            mm::tlb_shootdown::get_stats().full_flushes,
+            flushes_before,
+            "membarrier must use barrier-only IPI and never increment STATS_FULL_FLUSHES"
+        );
+        let (barriers_after, _) = mm::tlb_shootdown::membarrier_stats();
+        assert!(
+            barriers_after >= barriers_before + 3,
+            "membarrier must execute via dedicated barrier path"
+        );
     }
 }

@@ -240,6 +240,8 @@ pub enum ResourceClass {
     SignalPending,
     RlimitNproc,
     PerfSampler,
+    PosixTimer,
+    RealItimer,
     Custom(&'static str),
 }
 

@@ -1689,6 +1689,8 @@ struct PreparedSwitch {
     next_space: usize,
     next_user_space: usize,
     next_single_mm: bool,
+    next_membarrier_global: bool,
+    next_membarrier_reg_epoch: u64,
     next_ctx_ptr: *const ArchContext,
     next_kstack_top: u64,
     next_cs: u64,
@@ -6693,6 +6695,8 @@ impl Scheduler {
                             next_space: 0,
                             next_user_space: 0,
                             next_single_mm: false,
+                            next_membarrier_global: false,
+                            next_membarrier_reg_epoch: 0,
                             next_ctx_ptr: bootstrap.context,
                             next_kstack_top: bootstrap.kernel_stack_top,
                             next_cs: bootstrap.cs,
@@ -6846,6 +6850,8 @@ impl Scheduler {
                                     next_space: 0,
                                     next_user_space: 0,
                                     next_single_mm: false,
+                                    next_membarrier_global: false,
+                                    next_membarrier_reg_epoch: 0,
                                     next_ctx_ptr: bootstrap.context,
                                     next_kstack_top: bootstrap.kernel_stack_top,
                                     next_cs: bootstrap.cs,
@@ -7190,6 +7196,8 @@ impl Scheduler {
 
         let next_ctx_ptr = next_context_shadow().store(&next.context);
         let (next_space, next_user_space, next_single_mm) = next.active_switch_memory_spaces();
+        let (next_membarrier_global, next_membarrier_reg_epoch) =
+            next.membarrier_global_registered_hint();
         let next_kstack_top = next.kernel_stack_top.as_u64();
         let next_cs = next.context.cs;
         let next_ptrace_first_stop = (next_cs & 0x3) == 0x3
@@ -7455,6 +7463,8 @@ impl Scheduler {
             next_space,
             next_user_space,
             next_single_mm,
+            next_membarrier_global,
+            next_membarrier_reg_epoch,
             next_ctx_ptr,
             next_kstack_top,
             next_cs,
@@ -7498,6 +7508,13 @@ impl Scheduler {
             Some(prepared.next_user_space),
             prepared.next_single_mm,
         );
+        if prepared.next_space != 0
+            && (prepared.next_membarrier_global
+                || mm::tlb_shootdown::membarrier_global_reg_epoch()
+                    != prepared.next_membarrier_reg_epoch)
+        {
+            mm::tlb_shootdown::set_current_cpu_membarrier_global_registered(true);
+        }
         // KSA SMP TLS: stage_pending_tls_bases atomically updates both staged
         // pending_* and live IA32_FS_BASE/IA32_KERNEL_GS_BASE MSRs (skipping
         // redundant wrmsr writes when the incoming task's bases already match).

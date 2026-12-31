@@ -52,10 +52,13 @@ fn make_test_process(
     let creds_arc = {
         let mut p = proc_arc.lock();
         p.tgid = pid;
-        p.rlimits[RLIMIT_MEMLOCK] = RLimit {
-            rlim_cur,
-            rlim_max: rlim_cur,
-        };
+        p.set_rlimit(
+            RLIMIT_MEMLOCK,
+            RLimit {
+                rlim_cur,
+                rlim_max: rlim_cur,
+            },
+        );
         let mut creds = if with_cap_ipc_lock {
             Credentials::with_ids(0, 0, 0, 0)
         } else {

@@ -1455,6 +1455,25 @@ pub fn hook_task_setresuid(task: &ProcessCtx, ruid: u32, euid: u32, suid: u32) -
     }
 }
 
+/// Hook: setregid/setresgid (real/effective/saved GIDs).
+#[inline]
+pub fn hook_task_setresgid(task: &ProcessCtx, rgid: u32, egid: u32, sgid: u32) -> LsmResult {
+    #[cfg(feature = "lsm")]
+    {
+        let res = policy().task_setresgid(task, rgid, egid, sgid);
+        if let Err(ref err) = res {
+            let subject = audit_subject_from_process_ctx(task);
+            emit_denial_audit(subject, AuditObject::None, "task_setresgid", err);
+        }
+        res
+    }
+    #[cfg(not(feature = "lsm"))]
+    {
+        let _ = (task, rgid, egid, sgid);
+        Ok(())
+    }
+}
+
 /// Hook: setgroups (supplementary groups).
 #[inline]
 pub fn hook_task_setgroups(task: &ProcessCtx, groups: &[u32]) -> LsmResult {
@@ -1573,6 +1592,30 @@ pub fn hook_task_cap_modify(task: &ProcessCtx, cap_id: CapId, op: u32) -> LsmRes
     #[cfg(not(feature = "lsm"))]
     {
         let _ = (task, cap_id, op);
+        Ok(())
+    }
+}
+
+/// Hook: POSIX `capset(2)` capability set mutation.
+#[inline]
+pub fn hook_task_capset(
+    task: &ProcessCtx,
+    effective: u64,
+    permitted: u64,
+    inheritable: u64,
+) -> LsmResult {
+    #[cfg(feature = "lsm")]
+    {
+        let res = policy().task_capset(task, effective, permitted, inheritable);
+        if let Err(ref err) = res {
+            let subject = audit_subject_from_process_ctx(task);
+            emit_denial_audit(subject, AuditObject::None, "task_capset", err);
+        }
+        res
+    }
+    #[cfg(not(feature = "lsm"))]
+    {
+        let _ = (task, effective, permitted, inheritable);
         Ok(())
     }
 }
@@ -2776,6 +2819,127 @@ mod syscall_fastpath_tests {
         assert_eq!(hook_syscall_enter(&ctx), Ok(()));
         assert_eq!(hook_syscall_exit(&ctx, 0), Ok(()));
         assert_eq!(hook_file_mmap(&subject, 42, 4, 2), Ok(()));
+    }
+
+    #[test]
+    fn task_setresgid_and_task_capset_hooks_are_mediated_independently() {
+        extern crate std;
+        let _guard = POLICY_LOCK.lock();
+
+        struct RestorePermissive;
+        impl Drop for RestorePermissive {
+            fn drop(&mut self) {
+                init();
+            }
+        }
+        let _restore = RestorePermissive;
+
+        std::thread_local! {
+            static SETRESUID_HITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+            static SETRESGID_HITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+            static CAPSET_HITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        }
+
+        struct RecordingPolicy;
+        impl LsmPolicy for RecordingPolicy {
+            fn name(&self) -> &'static str {
+                "recording-gid-capset"
+            }
+
+            fn task_setresuid(
+                &self,
+                _task: &ProcessCtx,
+                _ruid: u32,
+                _euid: u32,
+                _suid: u32,
+            ) -> LsmResult {
+                SETRESUID_HITS.with(|c| c.set(c.get() + 1));
+                Ok(())
+            }
+
+            fn task_setresgid(
+                &self,
+                _task: &ProcessCtx,
+                rgid: u32,
+                egid: u32,
+                sgid: u32,
+            ) -> LsmResult {
+                SETRESGID_HITS.with(|c| c.set(c.get() + 1));
+                if rgid == 0 || egid == 0 || sgid == 0 {
+                    Err(LsmError::Denied)
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn task_capset(
+                &self,
+                _task: &ProcessCtx,
+                effective: u64,
+                permitted: u64,
+                inheritable: u64,
+            ) -> LsmResult {
+                CAPSET_HITS.with(|c| c.set(c.get() + 1));
+                if (effective | permitted | inheritable) != 0 {
+                    Err(LsmError::Denied)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        static RECORDING: RecordingPolicy = RecordingPolicy;
+        let nonroot = ProcessCtx::new(50, 50, 1000, 1000, 1000, 1000);
+        let root = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        // DenyAllPolicy denies both hooks.
+        assert_eq!(
+            DENY_ALL.task_setresgid(&root, 1000, 1000, 1000),
+            Err(LsmError::Denied)
+        );
+        assert_eq!(DENY_ALL.task_capset(&root, 0, 0, 0), Err(LsmError::Denied));
+
+        // SecureBaselinePolicy denies nonroot gid 0 and nonroot non-zero capset.
+        assert_eq!(
+            SECURE_BASELINE.task_setresgid(&nonroot, 1000, 0, 1000),
+            Err(LsmError::Denied)
+        );
+        assert_eq!(
+            SECURE_BASELINE.task_setresgid(&nonroot, 1000, 1000, 1000),
+            Ok(())
+        );
+        assert_eq!(
+            SECURE_BASELINE.task_capset(&nonroot, 1, 1, 0),
+            Err(LsmError::Denied)
+        );
+        assert_eq!(SECURE_BASELINE.task_capset(&nonroot, 0, 0, 0), Ok(()));
+        assert_eq!(SECURE_BASELINE.task_capset(&root, 1, 1, 0), Ok(()));
+
+        // StackedLsmPolicy forwards both hooks.
+        let mut stack = crate::ima::StackedLsmPolicy::new();
+        assert!(stack.push(&RECORDING).is_ok());
+        SETRESUID_HITS.with(|c| c.set(0));
+        SETRESGID_HITS.with(|c| c.set(0));
+        CAPSET_HITS.with(|c| c.set(0));
+        assert_eq!(
+            stack.task_setresgid(&nonroot, 0, 1000, 1000),
+            Err(LsmError::Denied)
+        );
+        assert_eq!(stack.task_capset(&nonroot, 1, 0, 0), Err(LsmError::Denied));
+        assert_eq!(SETRESUID_HITS.with(|c| c.get()), 0);
+        assert_eq!(SETRESGID_HITS.with(|c| c.get()), 1);
+        assert_eq!(CAPSET_HITS.with(|c| c.get()), 1);
+
+        // hook_task_setresgid / hook_task_capset dispatch to the active policy.
+        set_policy(&RECORDING);
+        assert_eq!(
+            hook_task_setresgid(&nonroot, 1000, 0, u32::MAX),
+            Err(LsmError::Denied)
+        );
+        assert_eq!(hook_task_capset(&nonroot, 1, 1, 0), Err(LsmError::Denied));
+        assert_eq!(SETRESUID_HITS.with(|c| c.get()), 0);
+        assert_eq!(SETRESGID_HITS.with(|c| c.get()), 2);
+        assert_eq!(CAPSET_HITS.with(|c| c.get()), 2);
     }
 }
 

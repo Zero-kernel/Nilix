@@ -3696,7 +3696,9 @@ mod fd_open_transaction_tests {
     fn nofile_rejection_precedes_truncate_finalization() {
         let (prepared, length, calls) = prepare_probe(false);
         let mut process = Process::new(0x004013, 1, String::from("nofile-open-test"), 120);
-        process.rlimits[crate::process::RLIMIT_NOFILE].rlim_cur = 0;
+        let mut nofile = process.effective_rlimit(crate::process::RLIMIT_NOFILE);
+        nofile.rlim_cur = 0;
+        process.set_rlimit(crate::process::RLIMIT_NOFILE, nofile);
         let result = prepared.finish_after(|_| process.reserve_fd().ok_or(SyscallError::EMFILE));
         assert!(matches!(result, Err(SyscallError::EMFILE)));
         assert_eq!(length.load(Ordering::SeqCst), 17);

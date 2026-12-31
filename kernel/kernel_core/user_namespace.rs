@@ -855,6 +855,14 @@ impl UserNamespace {
         !self.setgroups_denied.swap(true, Ordering::AcqRel)
     }
 
+    /// Return `true` iff `setgroups(2)` is permitted by this user namespace
+    /// (not denied in this namespace or any ancestor, and if non-root,
+    /// `gid_map` has been written — Linux `user_namespaces(7)`).
+    #[inline]
+    pub fn is_setgroups_allowed(&self) -> bool {
+        !self.is_setgroups_denied() && (self.is_root() || self.gid_map_is_set())
+    }
+
     /// Return `true` iff `setgroups` has been permanently denied for this
     /// user namespace or any of its ancestors.
     pub fn is_setgroups_denied(&self) -> bool {

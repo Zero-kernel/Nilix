@@ -470,7 +470,7 @@ pub(super) fn begin_exec_handoff(
             blocked: proc.blocked,
             pending: 0,
             rt_sigqueue: crate::signal::RtSigQueue::new(),
-            rlimits: proc.rlimits,
+            rlimits: proc.effective_rlimits(),
             nproc_observed_epoch: proc.nproc_observed_epoch(),
             nproc_exceeded: proc.nproc_exceeded(),
             allowed_cpus: proc.allowed_cpus,

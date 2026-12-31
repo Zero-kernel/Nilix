@@ -1309,11 +1309,17 @@ fn check_poll_nfds(nfds: u64, entry_proc: Option<&ProcessArc>) -> Result<(), Sys
         return Ok(());
     }
     let limit = match entry_proc {
-        Some(p) => p.lock().rlimits[crate::process::RLIMIT_NOFILE].rlim_cur,
+        Some(p) => {
+            p.lock()
+                .effective_rlimit(crate::process::RLIMIT_NOFILE)
+                .rlim_cur
+        }
         None => {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             crate::process::with_process_ref(pid, |p| {
-                p.lock().rlimits[crate::process::RLIMIT_NOFILE].rlim_cur
+                p.lock()
+                    .effective_rlimit(crate::process::RLIMIT_NOFILE)
+                    .rlim_cur
             })
             .ok_or(SyscallError::ESRCH)?
         }
@@ -2258,7 +2264,7 @@ pub(super) fn sys_poll_1fd_fast_on_cpu(
         return None;
     }
     let limit = crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
-        p.rlimits[crate::process::RLIMIT_NOFILE].rlim_cur
+        p.effective_rlimit(crate::process::RLIMIT_NOFILE).rlim_cur
     })?;
     if nfds > limit {
         return Some(Err(SyscallError::EINVAL));

@@ -3073,7 +3073,7 @@ fn may_expand_as(
     add_bytes: u64,
     sub_bytes: u64,
 ) -> bool {
-    let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+    let rlim_as = proc.effective_rlimit(crate::process::RLIMIT_AS).rlim_cur;
     if rlim_as == crate::process::RLIM_INFINITY {
         return true;
     }
@@ -3090,7 +3090,7 @@ fn brk_within_rlimit_data(
     mm: &crate::process::MmState,
     new_top: usize,
 ) -> bool {
-    let rlim_data = proc.rlimits[crate::process::RLIMIT_DATA].rlim_cur;
+    let rlim_data = proc.effective_rlimit(crate::process::RLIMIT_DATA).rlim_cur;
     if rlim_data == crate::process::RLIM_INFINITY {
         return true;
     }
@@ -3799,7 +3799,7 @@ fn try_demand_grow_user_stack_inner(
     }
 
     let cgroup_id = proc.cgroup_id;
-    let rlim_cur = proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur;
+    let rlim_cur = proc.effective_rlimit(crate::process::RLIMIT_STACK).rlim_cur;
     let mm_arc = Arc::clone(&proc.mm);
     let mut mm = mm_arc
         .try_lock_mut_for_fault()
@@ -4112,7 +4112,7 @@ pub fn try_grow_user_stack(
     }
     let cgroup_id = proc.cgroup_id;
     let mm_arc = Arc::clone(&proc.mm);
-    let rlim_cur = proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur;
+    let rlim_cur = proc.effective_rlimit(crate::process::RLIMIT_STACK).rlim_cur;
 
     let (old_floor, grow_size, mut grow_resv) = {
         let mut mm = mm_arc.lock();
@@ -14602,7 +14602,9 @@ pub(super) fn verify_current_mlock_within_limit(
     if privileged {
         return Ok(());
     }
-    let rlim = proc.rlimits[crate::process::RLIMIT_MEMLOCK].rlim_cur;
+    let rlim = proc
+        .effective_rlimit(crate::process::RLIMIT_MEMLOCK)
+        .rlim_cur;
     if rlim == crate::process::RLIM_INFINITY {
         return Ok(());
     }
@@ -14630,7 +14632,9 @@ fn check_mlock_limit(
     if privileged {
         return Ok(());
     }
-    let rlim = proc.rlimits[crate::process::RLIMIT_MEMLOCK].rlim_cur;
+    let rlim = proc
+        .effective_rlimit(crate::process::RLIMIT_MEMLOCK)
+        .rlim_cur;
     if rlim == crate::process::RLIM_INFINITY {
         return Ok(());
     }
@@ -14657,7 +14661,9 @@ pub(super) fn reserve_secretmem_memlock(
     let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
     let privileged = proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_IPC_LOCK);
     drop(creds);
-    let rlim = proc.rlimits[crate::process::RLIMIT_MEMLOCK].rlim_cur;
+    let rlim = proc
+        .effective_rlimit(crate::process::RLIMIT_MEMLOCK)
+        .rlim_cur;
 
     let mm_arc = Arc::clone(&proc.mm);
     let mut mm = mm_arc.lock();
@@ -17685,7 +17691,7 @@ fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
                 blocked: 0,
                 pending: 0,
                 rt_sigqueue: crate::signal::RtSigQueue::new(),
-                rlimits: proc.rlimits,
+                rlimits: proc.effective_rlimits(),
                 nproc_observed_epoch: proc.nproc_observed_epoch(),
                 nproc_exceeded: proc.nproc_exceeded(),
                 allowed_cpus: proc.allowed_cpus,
@@ -21107,15 +21113,22 @@ mod elf_bss_memory_tests {
         mm.elf_charged_bytes = 2 * 1024 * 1024; // 2 MiB ELF
 
         let limit_16m = 16 * 1024 * 1024u64;
-        proc.rlimits[crate::process::RLIMIT_AS].rlim_cur = limit_16m;
-        proc.rlimits[crate::process::RLIMIT_AS].rlim_max = limit_16m;
+        proc.set_rlimit(
+            crate::process::RLIMIT_AS,
+            crate::process::RLimit {
+                rlim_cur: limit_16m,
+                rlim_max: limit_16m,
+            },
+        );
 
         // 1) brk growth within 16 MiB succeeds; growth past 16 MiB is rejected.
         assert!(may_expand_as(&proc, &mm, 14 * 1024 * 1024, 0));
         assert!(!may_expand_as(&proc, &mm, 14 * 1024 * 1024 + 0x1000, 0));
 
         // 2) RLIMIT_DATA rejects brk growth past data ceiling even when RLIMIT_AS allows it.
-        proc.rlimits[crate::process::RLIMIT_DATA].rlim_cur = 4 * 1024 * 1024;
+        let mut data_lim = proc.effective_rlimit(crate::process::RLIMIT_DATA);
+        data_lim.rlim_cur = 4 * 1024 * 1024;
+        proc.set_rlimit(crate::process::RLIMIT_DATA, data_lim);
         assert!(brk_within_rlimit_data(
             &proc,
             &mm,
@@ -21137,7 +21150,9 @@ mod elf_bss_memory_tests {
 
         // If a larger PROT_NONE reservation existed before lowering RLIMIT_AS,
         // mprotect Path A (`may_expand_as(&proc, &mm, 0, 0)`) rejects the upgrade.
-        proc.rlimits[crate::process::RLIMIT_AS].rlim_cur = 8 * 1024 * 1024;
+        let mut as_lim = proc.effective_rlimit(crate::process::RLIMIT_AS);
+        as_lim.rlim_cur = 8 * 1024 * 1024;
+        proc.set_rlimit(crate::process::RLIMIT_AS, as_lim);
         assert!(!may_expand_as(&proc, &mm, 0, 0));
     }
 }

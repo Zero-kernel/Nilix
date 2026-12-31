@@ -610,15 +610,19 @@ fn lsm_get_ticks() -> u64 {
     get_ticks()
 }
 
+pub(crate) fn register_lsm_providers() {
+    lsm::register_context_provider(lsm_get_pid, lsm_get_credentials, lsm_get_ticks);
+    lsm::register_tgid_provider(lsm_get_tgid);
+    lsm::register_subject_provider(lsm_get_subject);
+    lsm::register_audit_subject_provider(process::audit_ids_for_pid);
+}
+
 pub fn init() {
     process::init(); // 必须最先初始化，确保 BOOT_CR3 被缓存
     time::init();
 
     // Register LSM context providers (must be after process::init)
-    lsm::register_context_provider(lsm_get_pid, lsm_get_credentials, lsm_get_ticks);
-    lsm::register_tgid_provider(lsm_get_tgid);
-    lsm::register_subject_provider(lsm_get_subject);
-    lsm::register_audit_subject_provider(process::audit_ids_for_pid);
+    register_lsm_providers();
 
     // Register seccomp current-process evaluation callbacks
     // This bridges the seccomp module to the process module for filter evaluation

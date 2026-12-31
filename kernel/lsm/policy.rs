@@ -146,6 +146,11 @@ pub trait LsmPolicy: Send + Sync {
         Ok(())
     }
 
+    /// Called when a process changes its real/effective/saved GIDs (`setregid`/`setresgid`).
+    fn task_setresgid(&self, task: &ProcessCtx, rgid: u32, egid: u32, sgid: u32) -> LsmResult {
+        Ok(())
+    }
+
     /// Called when a process changes its supplementary groups.
     fn task_setgroups(&self, task: &ProcessCtx, groups: &[u32]) -> LsmResult {
         Ok(())
@@ -174,6 +179,17 @@ pub trait LsmPolicy: Send + Sync {
 
     /// Called when a process modifies capabilities.
     fn task_cap_modify(&self, task: &ProcessCtx, cap_id: CapId, op: u32) -> LsmResult {
+        Ok(())
+    }
+
+    /// Called when a process updates its POSIX capability sets via `capset(2)`.
+    fn task_capset(
+        &self,
+        task: &ProcessCtx,
+        effective: u64,
+        permitted: u64,
+        inheritable: u64,
+    ) -> LsmResult {
         Ok(())
     }
 
@@ -637,6 +653,10 @@ impl LsmPolicy for DenyAllPolicy {
         Err(LsmError::Denied)
     }
 
+    fn task_setresgid(&self, _task: &ProcessCtx, _rgid: u32, _egid: u32, _sgid: u32) -> LsmResult {
+        Err(LsmError::Denied)
+    }
+
     fn task_setgroups(&self, _task: &ProcessCtx, _groups: &[u32]) -> LsmResult {
         Err(LsmError::Denied)
     }
@@ -655,6 +675,16 @@ impl LsmPolicy for DenyAllPolicy {
     }
 
     fn task_cap_modify(&self, _task: &ProcessCtx, _cap_id: CapId, _op: u32) -> LsmResult {
+        Err(LsmError::Denied)
+    }
+
+    fn task_capset(
+        &self,
+        _task: &ProcessCtx,
+        _effective: u64,
+        _permitted: u64,
+        _inheritable: u64,
+    ) -> LsmResult {
         Err(LsmError::Denied)
     }
 
@@ -1020,6 +1050,28 @@ impl LsmPolicy for SecureBaselinePolicy {
         }
     }
 
+    fn task_setresgid(&self, task: &ProcessCtx, rgid: u32, egid: u32, sgid: u32) -> LsmResult {
+        if task.euid != 0 && (rgid == 0 || egid == 0 || sgid == 0) {
+            Err(LsmError::Denied)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn task_capset(
+        &self,
+        task: &ProcessCtx,
+        effective: u64,
+        permitted: u64,
+        inheritable: u64,
+    ) -> LsmResult {
+        if task.euid != 0 && (effective != 0 || permitted != 0 || inheritable != 0) {
+            Err(LsmError::Denied)
+        } else {
+            Ok(())
+        }
+    }
+
     fn ptrace(&self, tracer: &ProcessCtx, target: &ProcessCtx, _op: u32) -> LsmResult {
         let target_is_root = target.uid == 0 || target.euid == 0;
         if tracer.euid != 0 && (target_is_root || tracer.euid != target.euid) {
@@ -1096,6 +1148,28 @@ pub fn run_secure_baseline_self_test() {
             .task_setresuid(&user_a, 1000, 0, 1000)
             .is_err(),
         "secure-baseline: nonroot setresuid minting euid 0 must be denied"
+    );
+    assert!(
+        SECURE_BASELINE
+            .task_setresgid(&user_a, 1000, 0, 1000)
+            .is_err(),
+        "secure-baseline: nonroot setresgid minting egid 0 must be denied"
+    );
+    assert!(
+        SECURE_BASELINE.task_setresgid(&root, 1000, 0, 1000).is_ok(),
+        "secure-baseline: root setresgid must be allowed"
+    );
+    assert!(
+        SECURE_BASELINE.task_capset(&user_a, 1, 1, 0).is_err(),
+        "secure-baseline: nonroot capset setting non-zero caps must be denied"
+    );
+    assert!(
+        SECURE_BASELINE.task_capset(&user_a, 0, 0, 0).is_ok(),
+        "secure-baseline: nonroot capset dropping all caps must be allowed"
+    );
+    assert!(
+        SECURE_BASELINE.task_capset(&root, 1, 1, 0).is_ok(),
+        "secure-baseline: root capset must be allowed"
     );
     assert!(
         SECURE_BASELINE.task_setuid(&root, 1000, 1000).is_ok(),
