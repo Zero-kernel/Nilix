@@ -239,6 +239,7 @@ pub enum ResourceClass {
     VfsXattrBytes,
     SignalPending,
     RlimitNproc,
+    PerfSampler,
     Custom(&'static str),
 }
 
