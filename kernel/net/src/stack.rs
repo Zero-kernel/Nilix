@@ -14765,7 +14765,9 @@ pub fn transmit_udp_datagram_gso_tos_opts_if(
     }
     let forced_non_eth0 = out_ifindex.is_some_and(|i| i != 0 && i != crate::route::IFINDEX_ETH0);
     let forced_eth0 = out_ifindex == Some(crate::route::IFINDEX_ETH0);
+    let no_check = datagram.len() >= 8 && datagram[6] == 0 && datagram[7] == 0;
     let bypasses_eth0_gso = forced_non_eth0
+        || no_check
         || nft_has_active_hooks()
         || dst_ip.is_loopback()
         || (!forced_eth0 && is_local_virtual_ip(net_ns_id, dst_ip))

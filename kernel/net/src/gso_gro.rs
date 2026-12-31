@@ -337,7 +337,6 @@ pub fn segment_udp_v4_gso(
     let seg_buf: &mut [u8] = heap_buf.as_mut_slice();
 
     let mut offset = 0usize;
-    let no_check = frame[udp_off + 6] == 0 && frame[udp_off + 7] == 0;
     let mut seg_idx = 0usize;
     while offset < payload.len() {
         let chunk_len = (payload.len() - offset).min(mss);
@@ -358,16 +357,13 @@ pub fn segment_udp_v4_gso(
         let ip_csum = compute_checksum(&seg_buf[ETH_HEADER_SIZE..udp_off], ip_ihl);
         seg_buf[ETH_HEADER_SIZE + 10..ETH_HEADER_SIZE + 12].copy_from_slice(&ip_csum.to_be_bytes());
 
-        // Update UDP length and checksum (RFC 768: preserve 0 when SO_NO_CHECK
-        // omitted the checksum; otherwise 0 folds to 0xffff for IPv4).
+        // Update UDP length and checksum (RFC 768: 0 folds to 0xffff for IPv4).
         seg_buf[udp_off + 4..udp_off + 6].copy_from_slice(&udp_len.to_be_bytes());
         seg_buf[udp_off + 6] = 0;
         seg_buf[udp_off + 7] = 0;
-        if !no_check {
-            let raw_csum = compute_udp_checksum(src_ip, dst_ip, &seg_buf[udp_off..total_frame_len]);
-            let udp_csum = if raw_csum == 0 { 0xffff } else { raw_csum };
-            seg_buf[udp_off + 6..udp_off + 8].copy_from_slice(&udp_csum.to_be_bytes());
-        }
+        let raw_csum = compute_udp_checksum(src_ip, dst_ip, &seg_buf[udp_off..total_frame_len]);
+        let udp_csum = if raw_csum == 0 { 0xffff } else { raw_csum };
+        seg_buf[udp_off + 6..udp_off + 8].copy_from_slice(&udp_csum.to_be_bytes());
 
         emit(&seg_buf[..total_frame_len]);
         offset += chunk_len;
