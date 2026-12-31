@@ -855,6 +855,22 @@ impl UserNamespace {
         !self.setgroups_denied.swap(true, Ordering::AcqRel)
     }
 
+    /// Atomically validate and latch `setgroups = "deny"` against concurrent
+    /// `gid_map` writes by serializing on `self.gid_map.write()`.
+    ///
+    /// Rejects the initial (root) user namespace and any namespace whose
+    /// `gid_map` was already committed while `setgroups` is still allowed.
+    pub fn try_set_setgroups_denied(&self) -> Result<bool, UserNsError> {
+        if self.is_root() {
+            return Err(UserNsError::PermissionDenied);
+        }
+        let _gid_guard = self.gid_map.write();
+        if self.gid_map_set.load(Ordering::Acquire) && !self.is_setgroups_denied() {
+            return Err(UserNsError::PermissionDenied);
+        }
+        Ok(!self.setgroups_denied.swap(true, Ordering::AcqRel))
+    }
+
     /// Return `true` iff `setgroups` has been permanently denied for this
     /// user namespace or any of its ancestors.
     pub fn is_setgroups_denied(&self) -> bool {

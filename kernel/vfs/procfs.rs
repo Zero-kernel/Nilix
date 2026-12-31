@@ -5548,15 +5548,10 @@ impl Inode for ProcPidSetgroupsInode {
         let target_user_ns = process.lock().user_ns.clone();
         match text {
             "deny" => {
-                // Linux user_namespaces(7) / kc-process-8: setgroups denial is a
-                // user-namespace property that cannot be enabled in the initial
-                // (root) user namespace or after gid_map is already written.
-                if target_user_ns.is_root()
-                    || (target_user_ns.gid_map_is_set() && !target_user_ns.is_setgroups_denied())
-                {
-                    return Err(FsError::PermDenied);
-                }
-                kernel_core::process::set_process_setgroups_denied(self.identity.pid as usize)
+                // Linux user_namespaces(7) / kc-process-8: atomically reject
+                // root user_ns and concurrent post-gid_map writes directly on
+                // the identity-validated `target_user_ns` without raw-PID re-lookup.
+                kernel_core::process::set_user_ns_setgroups_denied(&target_user_ns)
                     .map_err(|_| FsError::PermDenied)?;
                 Ok(data.len())
             }

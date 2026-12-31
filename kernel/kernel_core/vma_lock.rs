@@ -887,7 +887,7 @@ impl MmLock {
         self.inner
             .aux_u16()
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n > 1).then_some(n - 1)
+                (n > 1).then(|| n - 1)
             })
             .is_ok()
     }

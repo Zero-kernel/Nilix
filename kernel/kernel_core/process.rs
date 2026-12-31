@@ -10128,133 +10128,202 @@ const _: () = assert!(core::mem::size_of::<JobNamespaceIds>() <= 32);
 static JOB_NS_GROUP_SLOTS: [Mutex<JobNamespaceIds>; PROCESS_ARC_CHARGE_SLOTS] =
     [const { Mutex::new(JobNamespaceIds::EMPTY) }; PROCESS_ARC_CHARGE_SLOTS];
 
-/// Per-thread-group member PID list stored out-of-line in `.bss` indexed by
-/// `JobSlot(u16)` (`kc-process-6`). Inline storage covers single-threaded
-/// processes and groups up to 3 threads with zero heap allocation; larger
-/// groups spill fallibly into `extra` (marking `incomplete = true` on OOM so
-/// callers transparently fall back to scanning `PROCESS_TABLE`).
-struct ThreadGroupMembers {
-    leader_pid: u32,
-    inline: [u32; 3],
-    inline_len: u8,
+/// Allocation-free intrusive doubly-linked list of thread-group members in
+/// `.bss` (`kc-process-6`). Replaces heap-backed member vectors so joining,
+/// leaving, resetting, or dropping a `JobSlot` NEVER calls the global allocator
+/// under `PROCESS_TABLE` or any leaf spinlock (avoiding Level-5 -> Level-4 lock
+/// inversions and O(N^2) scans).
+///
+/// Uses `0` as the empty sentinel (valid PIDs are `>= 1`, and `slot_plus1`
+/// stores `slot + 1`) so every static element is all-zero and guaranteed to
+/// live in `.bss` rather than `.data`.
+const TG_MEMBER_NONE: u16 = 0;
+const TG_MEMBER_PID_SLOTS: usize = PID_MAX + 1;
+const _: () = assert!(TG_MEMBER_PID_SLOTS <= u16::MAX as usize);
+const _: () = assert!(PROCESS_ARC_CHARGE_SLOTS < u16::MAX as usize);
+
+#[derive(Clone, Copy)]
+struct TgSlotHead {
+    head: u16,
+    len: u16,
     incomplete: bool,
-    extra: Option<Box<AdmittedVec<u32>>>,
 }
 
-impl ThreadGroupMembers {
+impl TgSlotHead {
     const EMPTY: Self = Self {
-        leader_pid: 0,
-        inline: [0; 3],
-        inline_len: 0,
+        head: TG_MEMBER_NONE,
+        len: 0,
         incomplete: false,
-        extra: None,
     };
+}
+
+#[derive(Clone, Copy)]
+struct TgMemberNode {
+    prev: u16,
+    next: u16,
+    /// `0` = unlinked; `slot + 1` = linked into `JobSlot(slot)`.
+    slot_plus1: u16,
+}
+
+impl TgMemberNode {
+    const EMPTY: Self = Self {
+        prev: TG_MEMBER_NONE,
+        next: TG_MEMBER_NONE,
+        slot_plus1: TG_MEMBER_NONE,
+    };
+}
+
+struct TgMemberIndex {
+    heads: [TgSlotHead; PROCESS_ARC_CHARGE_SLOTS],
+    nodes: [TgMemberNode; TG_MEMBER_PID_SLOTS],
+}
+
+impl TgMemberIndex {
+    const fn new() -> Self {
+        Self {
+            heads: [TgSlotHead::EMPTY; PROCESS_ARC_CHARGE_SLOTS],
+            nodes: [TgMemberNode::EMPTY; TG_MEMBER_PID_SLOTS],
+        }
+    }
 
     #[inline]
-    fn len(&self) -> usize {
-        self.inline_len as usize + self.extra.as_ref().map_or(0, |v| v.len())
+    const fn encode_slot(slot: u16) -> u16 {
+        slot + 1
     }
 
-    fn set_initial(&mut self, pid: ProcessId) -> Option<Box<AdmittedVec<u32>>> {
-        let displaced = self.extra.take();
-        let pid_u32 = pid as u32;
-        self.leader_pid = pid_u32;
-        self.inline = [pid_u32, 0, 0];
-        self.inline_len = if pid != 0 { 1 } else { 0 };
-        self.incomplete = false;
-        displaced
+    fn unlink_pid(&mut self, pid: usize) {
+        if pid == 0 || pid >= TG_MEMBER_PID_SLOTS {
+            return;
+        }
+        let old_slot_plus1 = self.nodes[pid].slot_plus1;
+        if old_slot_plus1 == TG_MEMBER_NONE {
+            return;
+        }
+        let old_slot = (old_slot_plus1 - 1) as usize;
+        let prev = self.nodes[pid].prev;
+        let next = self.nodes[pid].next;
+        if prev != TG_MEMBER_NONE {
+            self.nodes[prev as usize].next = next;
+        } else if self.heads[old_slot].head == pid as u16 {
+            self.heads[old_slot].head = next;
+        }
+        if next != TG_MEMBER_NONE {
+            self.nodes[next as usize].prev = prev;
+        }
+        self.nodes[pid] = TgMemberNode::EMPTY;
+        self.heads[old_slot].len = self.heads[old_slot].len.saturating_sub(1);
     }
 
-    fn add(&mut self, pid: ProcessId) {
+    fn reset_slot(&mut self, slot: u16) {
+        let mut cur = self.heads[slot as usize].head;
+        while cur != TG_MEMBER_NONE {
+            let next = self.nodes[cur as usize].next;
+            self.nodes[cur as usize] = TgMemberNode::EMPTY;
+            cur = next;
+        }
+        self.heads[slot as usize] = TgSlotHead::EMPTY;
+    }
+
+    fn set_initial(&mut self, slot: u16, pid: ProcessId) {
+        self.reset_slot(slot);
+        if pid != 0 {
+            self.add(slot, pid);
+        }
+    }
+
+    fn add(&mut self, slot: u16, pid: ProcessId) {
         if pid == 0 {
             return;
         }
-        let pid_u32 = pid as u32;
-        let inline_n = self.inline_len as usize;
-        if self.inline[..inline_n].contains(&pid_u32) {
+        if pid >= TG_MEMBER_PID_SLOTS {
+            self.heads[slot as usize].incomplete = true;
             return;
         }
-        if let Some(ref extra) = self.extra {
-            if extra.as_slice().contains(&pid_u32) {
-                return;
-            }
-        }
-        if inline_n < self.inline.len() {
-            self.inline[inline_n] = pid_u32;
-            self.inline_len += 1;
+        let encoded = Self::encode_slot(slot);
+        if self.nodes[pid].slot_plus1 == encoded {
             return;
         }
-        if self.extra.is_none() {
-            match Box::try_new(AdmittedVec::new(HeapClass::CoreProcess)) {
-                Ok(boxed) => self.extra = Some(boxed),
-                Err(_) => {
-                    self.incomplete = true;
-                    return;
+        if self.nodes[pid].slot_plus1 != TG_MEMBER_NONE {
+            self.unlink_pid(pid);
+        }
+        let pid_u16 = pid as u16;
+        let old_head = self.heads[slot as usize].head;
+        self.nodes[pid] = TgMemberNode {
+            prev: TG_MEMBER_NONE,
+            next: old_head,
+            slot_plus1: encoded,
+        };
+        if old_head != TG_MEMBER_NONE {
+            self.nodes[old_head as usize].prev = pid_u16;
+        }
+        self.heads[slot as usize].head = pid_u16;
+        self.heads[slot as usize].len = self.heads[slot as usize].len.saturating_add(1);
+    }
+
+    fn remove(&mut self, slot: u16, pid: ProcessId) {
+        if pid == 0 || pid >= TG_MEMBER_PID_SLOTS {
+            return;
+        }
+        if self.nodes[pid].slot_plus1 != Self::encode_slot(slot) {
+            return;
+        }
+        self.unlink_pid(pid);
+    }
+
+    fn mark_incomplete(&mut self, slot: u16) {
+        self.heads[slot as usize].incomplete = true;
+    }
+
+    /// Snapshot up to 32 member PIDs starting from `cursor` (or the slot head
+    /// if `cursor` is `None`). Returns `(written, next_cursor, fallback)` where
+    /// `fallback == true` means callers must scan `PROCESS_TABLE`.
+    fn copy_chunk(
+        &self,
+        slot: u16,
+        expected: usize,
+        cursor: Option<u16>,
+        out: &mut [ProcessId; 32],
+    ) -> (usize, Option<u16>, bool) {
+        let head = self.heads[slot as usize];
+        if head.incomplete || head.len as usize != expected {
+            return (0, None, true);
+        }
+        let encoded = Self::encode_slot(slot);
+        let mut cur = match cursor {
+            Some(p) => {
+                if (p as usize) >= TG_MEMBER_PID_SLOTS
+                    || self.nodes[p as usize].slot_plus1 != encoded
+                {
+                    return (0, None, true);
                 }
+                p
             }
-        }
-        if let Some(ref mut extra) = self.extra {
-            if extra.try_push(pid_u32).is_err() {
-                self.incomplete = true;
-            }
-        }
-    }
-
-    fn remove(&mut self, pid: ProcessId) -> Option<Box<AdmittedVec<u32>>> {
-        let pid_u32 = pid as u32;
-        let inline_n = self.inline_len as usize;
-        if let Some(pos) = self.inline[..inline_n].iter().position(|&p| p == pid_u32) {
-            let last = inline_n - 1;
-            self.inline[pos] = self.inline[last];
-            self.inline[last] = 0;
-            self.inline_len = last as u8;
-            return None;
-        }
-        if let Some(ref mut extra) = self.extra {
-            extra.retain_capacity(|&p| p != pid_u32);
-            if extra.is_empty() {
-                return self.extra.take();
-            }
-        }
-        None
-    }
-
-    fn copy_chunk(&self, cursor: usize, out: &mut [ProcessId; 32]) -> (usize, bool) {
-        let inline_n = self.inline_len as usize;
-        let extra_slice: &[u32] = self.extra.as_deref().map_or(&[], AdmittedVec::as_slice);
-        let total = inline_n + extra_slice.len();
-        if cursor >= total {
-            return (0, false);
-        }
+            None => head.head,
+        };
         let mut written = 0usize;
-        let mut idx = cursor;
-        while idx < total && written < out.len() {
-            let pid_u32 = if idx < inline_n {
-                self.inline[idx]
-            } else {
-                extra_slice[idx - inline_n]
-            };
-            out[written] = pid_u32 as ProcessId;
+        while cur != TG_MEMBER_NONE && written < out.len() {
+            out[written] = cur as ProcessId;
             written += 1;
-            idx += 1;
+            cur = self.nodes[cur as usize].next;
         }
-        (written, idx < total)
+        let next = (cur != TG_MEMBER_NONE).then_some(cur);
+        (written, next, false)
     }
 
-    fn take_reset(&mut self) -> Option<Box<AdmittedVec<u32>>> {
-        let displaced = self.extra.take();
-        self.leader_pid = 0;
-        self.inline = [0; 3];
-        self.inline_len = 0;
-        self.incomplete = false;
-        displaced
+    /// Resolve a resumed cursor PID for `propagate_pinned_job_control`: returns
+    /// `Some(p)` if `p` is still linked into `slot`, else `None` (restart from
+    /// head while skipping already-stopped siblings).
+    fn validate_cursor(&self, slot: u16, cursor: Option<u16>) -> Option<u16> {
+        let encoded = Self::encode_slot(slot);
+        cursor.filter(|&p| {
+            (p as usize) < TG_MEMBER_PID_SLOTS && self.nodes[p as usize].slot_plus1 == encoded
+        })
     }
 }
 
-/// Leaf lock (never acquire `PROCESS_TABLE`, `Process`, `JOB_BANKS`, or
-/// `PGRP_INDEX` while held).
-static TG_MEMBER_SLOTS: [Mutex<ThreadGroupMembers>; PROCESS_ARC_CHARGE_SLOTS] =
-    [const { Mutex::new(ThreadGroupMembers::EMPTY) }; PROCESS_ARC_CHARGE_SLOTS];
+/// Independent leaf lock (never acquire `PROCESS_TABLE`, `Process`,
+/// `JOB_BANKS`, `PGRP_INDEX`, or heap allocator while held).
+static TG_MEMBER_INDEX: Mutex<TgMemberIndex> = Mutex::new(TgMemberIndex::new());
 
 /// Allocation-free intrusive hash index of active process groups (`pgid -> JobSlot`
 /// doubly-linked list) in `.bss` (`kc-process-6`). Enables O(|pgrp|) lookup in
@@ -10357,31 +10426,39 @@ impl PgrpIndex {
     fn snapshot_pgid_chunk(
         &self,
         pgid: ProcessId,
-        skip: usize,
+        cursor_slot: Option<u16>,
+        skip_fallback: usize,
         out: &mut [ProcessId; 32],
-    ) -> (usize, bool) {
+    ) -> (usize, Option<u16>, bool) {
         if pgid == 0 || pgid > u32::MAX as usize {
-            return (0, false);
+            return (0, None, false);
         }
         let pgid_u32 = pgid as u32;
-        let mut cur = self.buckets[Self::bucket_of(pgid_u32)];
-        let mut skipped = 0usize;
+        let (mut cur, mut to_skip) = match cursor_slot {
+            Some(slot)
+                if (slot as usize) < self.links.len()
+                    && self.links[slot as usize].pgid == pgid_u32 =>
+            {
+                (slot, 0usize)
+            }
+            _ => (self.buckets[Self::bucket_of(pgid_u32)], skip_fallback),
+        };
         let mut written = 0usize;
         while cur != PGRP_SLOT_NONE {
             let link = self.links[cur as usize];
             if link.pgid == pgid_u32 && link.leader_pid != 0 {
-                if skipped < skip {
-                    skipped += 1;
+                if to_skip > 0 {
+                    to_skip -= 1;
                 } else if written < out.len() {
                     out[written] = link.leader_pid as ProcessId;
                     written += 1;
                 } else {
-                    return (written, true);
+                    return (written, Some(cur), true);
                 }
             }
             cur = link.next;
         }
-        (written, false)
+        (written, None, false)
     }
 }
 
@@ -10400,11 +10477,12 @@ fn for_each_pgrp_leader_in_table(
     table: &[Option<ProcessArc>],
     mut visit: impl FnMut(ProcessId, &ProcessArc) -> bool,
 ) {
-    let mut skip = 0usize;
+    let mut cursor_slot: Option<u16> = None;
+    let mut skip_fallback = 0usize;
     let mut buf = [0usize; 32];
     loop {
-        let (count, more) = with_irq_safe_lock(&PGRP_INDEX, |pgrp| {
-            pgrp.snapshot_pgid_chunk(pgid, skip, &mut buf)
+        let (count, next_slot, more) = with_irq_safe_lock(&PGRP_INDEX, |pgrp| {
+            pgrp.snapshot_pgid_chunk(pgid, cursor_slot, skip_fallback, &mut buf)
         });
         for &leader_pid in &buf[..count] {
             if let Some(Some(arc)) = table.get(leader_pid) {
@@ -10419,7 +10497,8 @@ fn for_each_pgrp_leader_in_table(
                 }
             }
         }
-        skip = skip.saturating_add(count);
+        skip_fallback = skip_fallback.saturating_add(count);
+        cursor_slot = next_slot;
         if !more || count == 0 {
             return;
         }
@@ -10427,7 +10506,7 @@ fn for_each_pgrp_leader_in_table(
 }
 
 /// Independent leaf lock (never acquire `PROCESS_TABLE`, `Process`,
-/// `JOB_BANKS`, or `TG_MEMBER_SLOTS` while held).
+/// `JOB_BANKS`, or `TG_MEMBER_INDEX` while held).
 static PGRP_INDEX: Mutex<PgrpIndex> = Mutex::new(PgrpIndex::new());
 
 #[derive(Debug)]
@@ -10451,8 +10530,7 @@ impl JobSlot {
             if let Some(slot) = slot {
                 slot.acct().reset(time::current_timestamp_ms());
                 slot.clear_namespace_ids();
-                let displaced_members = slot.members_slot().lock().take_reset();
-                drop(displaced_members);
+                with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.reset_slot(slot.0));
                 with_irq_safe_lock(&PGRP_INDEX, |pgrp| pgrp.clear_slot(slot.0));
                 let fresh = GroupNprocState::default_new();
                 let old = with_nproc_irq_disabled(|| {
@@ -10480,11 +10558,6 @@ impl JobSlot {
         &JOB_NS_GROUP_SLOTS[self.0 as usize]
     }
 
-    #[inline]
-    fn members_slot(&self) -> &'static Mutex<ThreadGroupMembers> {
-        &TG_MEMBER_SLOTS[self.0 as usize]
-    }
-
     fn clear_namespace_ids(&self) {
         let old = core::mem::replace(&mut *self.namespace_ids().lock(), JobNamespaceIds::EMPTY);
         drop(old);
@@ -10504,8 +10577,7 @@ impl Drop for JobSlot {
         let index = self.0 as usize;
         ACCT_GROUP_SLOTS[index].reset(0);
         self.clear_namespace_ids();
-        let displaced_members = TG_MEMBER_SLOTS[index].lock().take_reset();
-        drop(displaced_members);
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.reset_slot(self.0));
         with_irq_safe_lock(&PGRP_INDEX, |pgrp| pgrp.clear_slot(self.0));
         let old = with_nproc_irq_disabled(|| {
             core::mem::replace(
@@ -10879,8 +10951,7 @@ impl ThreadGroup {
         self.live.store(1, Ordering::Release);
         self.child_events.store(0, Ordering::Release);
         self.child_waiters.store(0, Ordering::Release);
-        let displaced_members = self.job.members_slot().lock().take_reset();
-        drop(displaced_members);
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.reset_slot(self.job.0));
         with_irq_safe_lock(&PGRP_INDEX, |pgrp| pgrp.clear_slot(self.job.0));
         self.replace_job(JobGroup::NONE, JobNamespaceIds::EMPTY);
         self.has_execed.store(false, Ordering::Release);
@@ -12271,8 +12342,7 @@ impl ThreadGroup {
     /// Seed this thread group's initial leader member PID and `PGRP_INDEX`
     /// leader identity at PCB creation or recycle pop.
     pub(crate) fn set_initial_member(&self, pid: ProcessId) {
-        let displaced = self.job.members_slot().lock().set_initial(pid);
-        drop(displaced);
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.set_initial(self.job.0, pid));
         if pid != 0 {
             with_irq_safe_lock(&PGRP_INDEX, |pgrp| {
                 pgrp.set_leader_pid(self.job.0, pid as u32);
@@ -12283,7 +12353,7 @@ impl ThreadGroup {
     /// Count a newly published member with its PID (`kc-process-6`).
     /// Caller holds PROCESS_TABLE.
     pub(crate) fn join_member_locked(&self, pid: ProcessId) {
-        self.job.members_slot().lock().add(pid);
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.add(self.job.0, pid));
         let previous = self
             .members
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
@@ -12299,7 +12369,7 @@ impl ThreadGroup {
     /// hosted test fixtures; marks member list incomplete so iteration falls
     /// back safely to scanning `PROCESS_TABLE`). Caller holds PROCESS_TABLE.
     pub(crate) fn join_locked(&self) {
-        self.job.members_slot().lock().incomplete = true;
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.mark_incomplete(self.job.0));
         let previous = self
             .members
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
@@ -12314,8 +12384,7 @@ impl ThreadGroup {
     /// Drop a member with known `pid` removed from PROCESS_TABLE; returns the
     /// remaining count. Caller holds PROCESS_TABLE.
     fn leave_member_locked(&self, pid: ProcessId) -> usize {
-        let displaced = self.job.members_slot().lock().remove(pid);
-        drop(displaced);
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.remove(self.job.0, pid));
         let previous = self.members.fetch_sub(1, Ordering::AcqRel);
         assert!(
             previous >= 1,
@@ -12328,7 +12397,7 @@ impl ThreadGroup {
     /// Drop a member removed from PROCESS_TABLE; returns the remaining count.
     /// Caller holds PROCESS_TABLE.
     fn leave_locked(&self) -> usize {
-        self.job.members_slot().lock().incomplete = true;
+        with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.mark_incomplete(self.job.0));
         let previous = self.members.fetch_sub(1, Ordering::AcqRel);
         assert!(
             previous >= 1,
@@ -12339,37 +12408,55 @@ impl ThreadGroup {
     }
 
     /// Visit members of this thread group in `table` in O(|group|) time using
-    /// `TG_MEMBER_SLOTS`, falling back to a full `table` scan only if an OOM
-    /// overflow or PID-less test call marked the list incomplete (`kc-process-6`).
+    /// `TG_MEMBER_INDEX`, falling back to a full `table` scan if the list was
+    /// marked incomplete (out-of-range/PID-less call) or if the observed member
+    /// count/cursor no longer matches (`kc-process-6`).
     ///
-    /// Never holds the `TG_MEMBER_SLOTS` leaf lock while invoking `visit`.
+    /// Never holds the `TG_MEMBER_INDEX` leaf lock while invoking `visit`.
     /// Returning `false` from `visit` stops iteration early.
     pub(crate) fn for_each_member_in_table(
         &self,
         table: &[Option<ProcessArc>],
         mut visit: impl FnMut(ProcessId, &ProcessArc) -> bool,
     ) {
+        self.for_each_member_in_table_from(table, None, |pid, arc, _, _| visit(pid, arc));
+    }
+
+    /// Cursor-resumable member traversal passing `(pid, arc, has_more, next_hint)`
+    /// so callers that release `PROCESS_TABLE` between batches can resume in
+    /// O(1) when `next_hint` is still linked and safely restart from head when
+    /// it was concurrently reaped.
+    fn for_each_member_in_table_from(
+        &self,
+        table: &[Option<ProcessArc>],
+        resume_cursor: Option<u16>,
+        mut visit: impl FnMut(ProcessId, &ProcessArc, bool, Option<u16>) -> bool,
+    ) {
         let expected = self.members();
         if expected == 0 {
             return;
         }
-        let mut cursor = 0usize;
+        let mut cursor = resume_cursor.and_then(|p| {
+            with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| {
+                idx.validate_cursor(self.job.0, Some(p))
+            })
+        });
         let mut buf = [0usize; 32];
-        let mut use_fallback = false;
         loop {
-            let (count, more) = {
-                let guard = self.job.members_slot().lock();
-                if guard.incomplete || guard.len() != expected {
-                    use_fallback = true;
-                    (0, false)
-                } else {
-                    guard.copy_chunk(cursor, &mut buf)
-                }
-            };
-            if use_fallback {
+            let (count, next_cursor, fallback) = with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| {
+                idx.copy_chunk(self.job.0, expected, cursor, &mut buf)
+            });
+            if fallback {
                 break;
             }
-            for &pid in &buf[..count] {
+            for i in 0..count {
+                let pid = buf[i];
+                let next_hint = if i + 1 < count {
+                    u16::try_from(buf[i + 1]).ok()
+                } else {
+                    next_cursor
+                };
+                let has_more = next_hint.is_some();
                 if let Some(Some(arc)) = table.get(pid) {
                     #[cfg(test)]
                     let _ = TEST_GROUP_MEMBER_VISITS.fetch_update(
@@ -12377,13 +12464,13 @@ impl ThreadGroup {
                         Ordering::Relaxed,
                         |n| Some(n.saturating_add(1)),
                     );
-                    if !visit(pid, arc) {
+                    if !visit(pid, arc, has_more, next_hint) {
                         return;
                     }
                 }
             }
-            cursor += count;
-            if !more || count == 0 {
+            cursor = next_cursor;
+            if cursor.is_none() || count == 0 {
                 return;
             }
         }
@@ -12395,7 +12482,7 @@ impl ThreadGroup {
                     Ordering::Relaxed,
                     |n| Some(n.saturating_add(1)),
                 );
-                if !visit(pid, arc) {
+                if !visit(pid, arc, true, None) {
                     return;
                 }
             }
@@ -22555,10 +22642,10 @@ pub fn process_table_snapshot() -> Option<alloc::vec::Vec<ProcessId>> {
             }
             live
         };
-        pids.clear();
-        let extra = needed.saturating_add(16).saturating_sub(pids.capacity());
-        if extra > 0 {
-            pids.try_reserve_exact(extra).ok()?;
+        let target = needed.saturating_add(16);
+        if target > pids.capacity() {
+            pids.clear();
+            pids.try_reserve_exact(target).ok()?;
         }
     }
 }
@@ -32056,21 +32143,20 @@ fn normalize_groups(groups: &mut AdmittedVec<u32>) {
 /// Maximum number of supplementary groups per process (aligned with Linux `NGROUPS_MAX = 65536`).
 pub const NGROUPS_MAX: usize = 65_536;
 
-/// 设置当前进程的附属组列表
-///
-/// 会自动去重并排序，方便后续查找。
-/// 最多保留 NGROUPS_MAX 个组以防止资源耗尽。
-///
-/// # Security
-///
-/// 只有 root 进程 (euid == 0) 可以修改附属组列表。
-/// 非特权进程调用此函数将静默失败（返回 None）。
-///
-/// # Arguments
-/// * `groups` - 新的附属组列表
-///
-/// # Returns
-/// 成功返回 Some(())，没有当前进程或权限不足返回 None
+/// Atomically mark `user_ns` as `setgroups = "deny"` (sticky, Linux
+/// `user_namespaces(7)`), serialized against concurrent `gid_map` writes.
+pub fn set_user_ns_setgroups_denied(
+    user_ns: &Arc<crate::user_namespace::UserNamespace>,
+) -> Result<(), CredentialsError> {
+    let transitioned = user_ns
+        .try_set_setgroups_denied()
+        .map_err(|_| CredentialsError::PermissionDenied)?;
+    if transitioned {
+        bump_syscall_slow_event_seq();
+    }
+    Ok(())
+}
+
 /// Mark `/proc/<pid>/setgroups` as `"deny"` (sticky, Linux user_namespaces(7)).
 ///
 /// `kc-process-8`: setgroups denial belongs exclusively to a non-root
@@ -32080,18 +32166,10 @@ pub const NGROUPS_MAX: usize = 65_536;
 pub fn set_process_setgroups_denied(pid: ProcessId) -> Result<(), CredentialsError> {
     let process = get_process(pid).ok_or(CredentialsError::NoCurrentProcess)?;
     let user_ns = Arc::clone(&process.lock().user_ns);
-    if user_ns.is_root() {
-        return Err(CredentialsError::PermissionDenied);
-    }
-    if user_ns.gid_map_is_set() && !user_ns.is_setgroups_denied() {
-        return Err(CredentialsError::PermissionDenied);
-    }
-    if user_ns.set_setgroups_denied() {
-        bump_syscall_slow_event_seq();
-    }
-    Ok(())
+    set_user_ns_setgroups_denied(&user_ns)
 }
 
+/// Update the calling process's supplementary group list (`setgroups(2)`).
 pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), CredentialsError> {
     if groups.len() > NGROUPS_MAX {
         return Err(CredentialsError::TooManyGroups);
@@ -39571,53 +39649,54 @@ pub(crate) fn propagate_pinned_job_control(
     // the call site. A sole survivor here can be a different member.
     // Flush stopped-sibling notifications in stack batches outside
     // `PROCESS_TABLE` so groups with >32 threads never drop a notification.
+    // Use a member-PID cursor (resuming in O(1) when still linked, or cleanly
+    // restarting from head while skipping already-stopped siblings if the
+    // cursor member was concurrently reaped) instead of an ordinal skip count.
     let mut stopped_siblings = [0usize; 32];
-    let mut skip_members = 0usize;
+    let mut resume_cursor: Option<u16> = None;
     let mut kick = false;
     loop {
         let mut stopped_count = 0usize;
         let mut done = true;
-        let mut visited = 0usize;
         {
             let table = PROCESS_TABLE.read();
-            group.for_each_member_in_table(&table, |member, arc| {
-                let idx = visited;
-                visited += 1;
-                if idx < skip_members {
-                    return true;
-                }
-                if Arc::ptr_eq(arc, selected) {
-                    return true;
-                }
-                let mut proc = arc.lock();
-                if !Arc::ptr_eq(&proc.thread_group, group)
-                    || matches!(
-                        proc.state,
-                        ProcessState::Provisioning
-                            | ProcessState::Zombie
-                            | ProcessState::Terminated
-                    )
-                {
-                    return true;
-                }
-                if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
-                    return false;
-                }
-                if resume {
-                    let generation = proc.generation;
-                    kick |= resume_job_control_locked(&mut proc, member, generation);
-                } else if try_mark_job_control_stopped_locked(&mut proc) {
-                    // A posted fatal exit wins over the stop (RF178-35 precedence).
-                    stopped_siblings[stopped_count] = member;
-                    stopped_count += 1;
-                    if stopped_count == stopped_siblings.len() {
-                        skip_members = visited;
-                        done = false;
+            group.for_each_member_in_table_from(
+                &table,
+                resume_cursor,
+                |member, arc, has_more, next_hint| {
+                    if Arc::ptr_eq(arc, selected) {
+                        return true;
+                    }
+                    let mut proc = arc.lock();
+                    if !Arc::ptr_eq(&proc.thread_group, group)
+                        || matches!(
+                            proc.state,
+                            ProcessState::Provisioning
+                                | ProcessState::Zombie
+                                | ProcessState::Terminated
+                        )
+                    {
+                        return true;
+                    }
+                    if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
                         return false;
                     }
-                }
-                true
-            });
+                    if resume {
+                        let generation = proc.generation;
+                        kick |= resume_job_control_locked(&mut proc, member, generation);
+                    } else if !proc.stopped && try_mark_job_control_stopped_locked(&mut proc) {
+                        // A posted fatal exit wins over the stop (RF178-35 precedence).
+                        stopped_siblings[stopped_count] = member;
+                        stopped_count += 1;
+                        if stopped_count == stopped_siblings.len() && has_more {
+                            resume_cursor = next_hint;
+                            done = false;
+                            return false;
+                        }
+                    }
+                    true
+                },
+            );
         }
         for &member in &stopped_siblings[..stopped_count] {
             notify_job_stopped(member);
@@ -40195,13 +40274,15 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                         &child_arc,
                         child_pid,
                         sibling,
+                        Some(dying_group),
                         false,
                         &mut adopted_sigchld,
                     ) {
                         woke_adopter |= outcome.woke;
                         continue;
                     }
-                    // Cached sibling exited concurrently: re-resolve once and retry.
+                    // Cached sibling exited (or PID was reused by an unrelated
+                    // thread group): re-resolve once and retry.
                     cached_sibling = live_group_member_locked(&table, dying_group, dying_pid);
                     if let Some(next_sibling) = cached_sibling {
                         if next_sibling != child_pid {
@@ -40210,6 +40291,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                                 &child_arc,
                                 child_pid,
                                 next_sibling,
+                                Some(dying_group),
                                 false,
                                 &mut adopted_sigchld,
                             ) {
@@ -40334,6 +40416,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                     &child_arc,
                     child_pid,
                     reaper,
+                    None,
                     true,
                     &mut adopted_sigchld,
                 ) {
@@ -40366,6 +40449,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                                     &child_arc,
                                     child_pid,
                                     reaper,
+                                    None,
                                     true,
                                     &mut adopted_sigchld,
                                 )
@@ -40458,6 +40542,7 @@ fn try_commit_reaper(
     child_arc: &ProcessArc,
     child_pid: ProcessId,
     cand: ProcessId,
+    expected_group: Option<&Arc<ThreadGroup>>,
     reset_exit_signal: bool,
     adopted_sigchld_out: &mut Option<(ProcessId, ProcessId, ClaimedGroupExit)>,
 ) -> Option<ReaperCommitOutcome> {
@@ -40472,8 +40557,9 @@ fn try_commit_reaper(
                 adopter_proc.state,
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
             )
+            || expected_group.is_some_and(|exp| !Arc::ptr_eq(&adopter_proc.thread_group, exp))
         {
-            return None; // uncommitted/dead/Zombie adopter ⇒ advance the cursor
+            return None; // uncommitted/dead/Zombie/reused-PID adopter ⇒ advance the cursor
         }
         // `kc-process-11`: caller already verified `child.ppid == dying_pid != cand`
         // under `PROCESS_TABLE.lock()`, so `child_pid` is uniquely owned by the
