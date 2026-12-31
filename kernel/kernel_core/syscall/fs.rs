@@ -996,6 +996,7 @@ fn check_rlimit_fsize_positioned_write(
             if !direct.enforces_rlimit_fsize() {
                 return Ok(len);
             }
+            direct.preflight_write(Some(offset), rwf_flags)?;
             let append = (direct.is_append_mode() || (rwf_flags & RWF_APPEND != 0))
                 && (rwf_flags & RWF_NOAPPEND == 0);
             let eff_off = if append {
@@ -1054,6 +1055,7 @@ fn check_rlimit_fsize_pinned_write(
             if !direct.enforces_rlimit_fsize() {
                 return Ok(len);
             }
+            direct.preflight_write(None, rwf_flags)?;
             let Some(eff_off) = direct.current_write_offset(rwf_flags) else {
                 return Ok(len);
             };
@@ -2887,6 +2889,7 @@ pub(super) fn sys_writev_with_flags(
             let write_budget = if direct.enforces_rlimit_fsize()
                 && rlim != crate::process::RLIM_INFINITY
             {
+                direct.preflight_write(None, rwf_flags)?;
                 match direct.current_write_offset(rwf_flags) {
                     Some(eff_off) => crate::process::check_rlimit_fsize_write_aligned(
                         rlim,
@@ -6556,6 +6559,7 @@ fn sys_sendfile_resolved(
     if let Some(PinnedIoTarget::Direct(ref d)) = out_target {
         let rlim = crate::process::current_rlimit_fsize();
         if d.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
+            d.preflight_write(None, 0)?;
             let out_off = match d.current_write_offset(0) {
                 Some(off) => off,
                 None => seek_pinned_cur(out_desc, 0)?,
@@ -6785,6 +6789,7 @@ fn sys_copy_file_range_resolved(
     if out_direct.enforces_rlimit_fsize() {
         let rlim = crate::process::current_rlimit_fsize();
         if rlim != crate::process::RLIM_INFINITY {
+            out_direct.preflight_write(Some(start_out), 0)?;
             remaining = crate::process::check_rlimit_fsize_write_aligned(
                 rlim,
                 start_out,
@@ -6842,7 +6847,12 @@ fn sys_copy_file_range_resolved(
                     rlim,
                     sig_pid,
                 ),
-                None => out_direct.write_flags_with_rlimit(&buf[written_chunk..n], 0, rlim, sig_pid),
+                None => out_direct.write_flags_with_rlimit(
+                    &buf[written_chunk..n],
+                    0,
+                    rlim,
+                    sig_pid,
+                ),
             };
             match w_res {
                 Ok(0) => {
@@ -7077,6 +7087,7 @@ fn sys_splice_resolved(
         if let Some(PinnedIoTarget::Direct(ref d)) = out_target {
             let rlim = crate::process::current_rlimit_fsize();
             if d.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
+                d.preflight_write(user_off_out, 0)?;
                 let out_off = match user_off_out {
                     Some(off) => off,
                     None => match d.current_write_offset(0) {
@@ -7576,15 +7587,14 @@ fn sys_splice_resolved(
     }
 
     let barrier_err = if total > 0 {
-        let err = if let Some(ref target) = out_target {
-            target.sync_barrier().err()
-        } else {
-            None
-        };
         if out_is_buffered_file {
             crate::bdi_flush::balance_dirty_pages();
         }
-        err
+        if let Some(ref target) = out_target {
+            target.sync_barrier().err()
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -15673,14 +15683,7 @@ mod vfs_abi_tests {
             fn noop_wb(_target: usize, _nonblocking: bool) -> usize {
                 0
             }
-            let prev_wb = mm::page_cache::swap_writeback_hook_raw(noop_wb as usize);
-            struct RestoreWritebackHook(usize);
-            impl Drop for RestoreWritebackHook {
-                fn drop(&mut self) {
-                    mm::page_cache::swap_writeback_hook_raw(self.0);
-                }
-            }
-            let _restore_wb = RestoreWritebackHook(prev_wb);
+            let _restore_wb = mm::page_cache::ScopedWritebackHookGuard::replace(noop_wb);
             let max_pages = mm::page_cache::PAGE_CACHE.max_pages().max(1);
             mm::page_cache::add_external_dirty_pages(max_pages);
             struct CleanupDirty(u64);
@@ -16154,7 +16157,13 @@ mod vfs_abi_tests {
         );
         assert!(!is_sigxfsz_pending());
         assert_eq!(
-            crate::process::check_rlimit_fsize_write_aligned(5000, 4096, 4096, Some(4096), Some(pid)),
+            crate::process::check_rlimit_fsize_write_aligned(
+                5000,
+                4096,
+                4096,
+                Some(4096),
+                Some(pid),
+            ),
             Err(SyscallError::EFBIG)
         );
         assert!(is_sigxfsz_pending());

@@ -1883,7 +1883,7 @@ pub(super) fn sys_quotactl_fd(fd: u32, cmd: u32, id: u32, addr: *mut u8) -> Sysc
         return Err(SyscallError::EBADF);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    crate::process::with_process_ref(pid, |p| {
+    crate::process::with_process_ref(pid, |p| -> Result<(), SyscallError> {
         let proc = p.lock();
         proc.get_fd(fd_i32).ok_or(SyscallError::EBADF)?;
         Ok(())

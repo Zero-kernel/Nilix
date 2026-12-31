@@ -24426,7 +24426,13 @@ pub fn check_rlimit_fsize_write_aligned(
         }
         return Err(SyscallError::EFBIG);
     }
-    let mut allowed = (limit - offset).min(len as u64) as usize;
+    let avail = limit - offset;
+    if avail >= len as u64 {
+        // RLIMIT_FSIZE is non-binding for this write; preserve `len` untouched
+        // so misaligned O_DIRECT lengths still return EINVAL rather than EFBIG.
+        return Ok(len);
+    }
+    let mut allowed = avail as usize;
     if let Some(align) = direct_align {
         if align > 1 {
             allowed -= allowed % align;

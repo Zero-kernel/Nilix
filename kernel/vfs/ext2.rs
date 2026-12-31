@@ -24112,6 +24112,15 @@ impl Ext2Inode {
             {
                 return Err(FsError::PermDenied);
             }
+            {
+                let journal_inum = fs.superblock.read().journal_inum;
+                if self.ino == journal_inum {
+                    return Err(FsError::PermDenied);
+                }
+                if !fs.has_journal.load(Ordering::Acquire) {
+                    return Err(FsError::ReadOnly);
+                }
+            }
             let (active_len, snap_gen) = if let Some((src_page, ref mut dst)) = mapped_source {
                 let (valid_len, gen) =
                     Self::snapshot_mapped_page_bytes(src_page, current_size, offset, dst);
@@ -24133,15 +24142,6 @@ impl Ext2Inode {
                 .checked_add(active_len as u64)
                 .ok_or(FsError::Invalid)?;
             fs.check_tree_size(&raw_guard, end_offset)?;
-            {
-                let journal_inum = fs.superblock.read().journal_inum;
-                if self.ino == journal_inum {
-                    return Err(FsError::PermDenied);
-                }
-                if !fs.has_journal.load(Ordering::Acquire) {
-                    return Err(FsError::ReadOnly);
-                }
-            }
 
             // Sparse writes beyond current EOF fall back to the synchronous
             // ordered-data path so sparse-gap zeroing remains exact.
@@ -24175,7 +24175,7 @@ impl Ext2Inode {
             if let Some((src_page, snap)) = mapped_source {
                 (Some(src_page), &snap[..active_len])
             } else {
-                (None, data)
+                (None, &data[..active_len])
             };
 
         let mut scratch_opt: Option<Ext2MutationScratch> = None;
@@ -24499,14 +24499,6 @@ impl Ext2Inode {
         {
             return Err(FsError::PermDenied);
         }
-        let data = if let Ext2WriteMode::AppendLimited(limit) = mode {
-            let allowed =
-                crate::traits::rlimit_fsize_clamp_len(limit, offset, data.len(), direct_align)
-                    .ok_or(FsError::FileTooBig)?;
-            &data[..allowed]
-        } else {
-            data
-        };
         let inode_target = fs.inode_write_target(self.ino)?;
         let journal_inum = fs.superblock.read().journal_inum;
         let mut journal_guard = fs.journal.lock();
@@ -24520,6 +24512,14 @@ impl Ext2Inode {
         if journaled && self.ino == journal_inum {
             return Err(FsError::PermDenied);
         }
+        let data = if let Ext2WriteMode::AppendLimited(limit) = mode {
+            let allowed =
+                crate::traits::rlimit_fsize_clamp_len(limit, offset, data.len(), direct_align)
+                    .ok_or(FsError::FileTooBig)?;
+            &data[..allowed]
+        } else {
+            data
+        };
         let preflight_raw = *raw_guard;
         fs.check_tree_size(
             &preflight_raw,
@@ -26334,13 +26334,20 @@ impl Inode for Ext2Inode {
         max_file_size: u64,
         direct_align: Option<usize>,
         sync: bool,
-    ) -> Result<(usize, u64), FsError> {
-        if direct_align.is_some() {
-            self.append_write_direct_impl(data, sync, Some(max_file_size))
+    ) -> Result<Option<(usize, u64)>, FsError> {
+        // Durability barriers for direct I/O are issued once by `FileDirectRw::sync_barrier`
+        // after the write finishes; pass `sync = false` here to avoid double-syncing.
+        let res = if direct_align.is_some() {
+            self.append_write_direct_impl(data, false, Some(max_file_size))
         } else if sync {
             self.write_mutation(Ext2WriteMode::AppendLimited(max_file_size), data)
         } else {
             self.write_buffered_mutation(Ext2WriteMode::AppendLimited(max_file_size), data)
+        };
+        match res {
+            Ok(pair) => Ok(Some(pair)),
+            Err(FsError::FileTooBig) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 

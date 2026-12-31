@@ -480,6 +480,8 @@ struct DirectRwInlineVtable {
     direct_io_align: unsafe fn(*const u8) -> Option<usize>,
     is_append_mode: unsafe fn(*const u8) -> bool,
     current_write_offset: unsafe fn(*const u8, u32) -> Option<u64>,
+    preflight_write:
+        unsafe fn(*const u8, Option<u64>, u32) -> Result<(), crate::syscall::SyscallError>,
     drop_in_place: unsafe fn(*mut u8),
 }
 
@@ -590,6 +592,14 @@ impl<T: DirectRwInline> HasDirectRwInlineVtable for T {
             let this = &*(raw as *const T);
             this.current_write_offset(rwf_flags)
         }
+        unsafe fn preflight_write_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            offset: Option<u64>,
+            rwf_flags: u32,
+        ) -> Result<(), crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.preflight_write(offset, rwf_flags)
+        }
         unsafe fn drop_trampoline<T>(raw: *mut u8) {
             core::ptr::drop_in_place(raw as *mut T);
         }
@@ -607,6 +617,7 @@ impl<T: DirectRwInline> HasDirectRwInlineVtable for T {
             direct_io_align: direct_io_align_trampoline::<T>,
             is_append_mode: is_append_mode_trampoline::<T>,
             current_write_offset: current_write_offset_trampoline::<T>,
+            preflight_write: preflight_write_trampoline::<T>,
             drop_in_place: drop_trampoline::<T>,
         }
     };
@@ -1178,6 +1189,26 @@ impl OwnedDirectRw {
             } => unsafe { (vtable.sync_barrier)(storage.as_ptr().cast::<u8>(), rwf_flags) },
         }
     }
+
+    /// Validate write mode, read-only mount, write-blocked inode, seekability,
+    /// and `O_DIRECT` offset/EOF alignment BEFORE enforcing `RLIMIT_FSIZE`.
+    #[inline]
+    pub fn preflight_write(
+        &self,
+        offset: Option<u64>,
+        rwf_flags: u32,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => Ok(()),
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                vtable,
+                ..
+            } => unsafe {
+                (vtable.preflight_write)(storage.as_ptr().cast::<u8>(), offset, rwf_flags)
+            },
+        }
+    }
 }
 
 /// Trait implemented by small inline direct-I/O handles carried by [`OwnedDirectRw`].
@@ -1354,6 +1385,18 @@ pub trait DirectRwInline {
     }
 
     fn sync_barrier(&self, _rwf_flags: u32) -> Result<(), crate::syscall::SyscallError> {
+        Ok(())
+    }
+
+    /// Validate descriptor writability, mount read-only status, swap/write
+    /// blocks, seekability, and `O_DIRECT` offset/EOF alignment BEFORE
+    /// checking `RLIMIT_FSIZE` so higher-precedence errors never deliver
+    /// `SIGXFSZ`.
+    fn preflight_write(
+        &self,
+        _offset: Option<u64>,
+        _rwf_flags: u32,
+    ) -> Result<(), crate::syscall::SyscallError> {
         Ok(())
     }
 }

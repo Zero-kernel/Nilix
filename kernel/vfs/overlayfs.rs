@@ -6462,7 +6462,7 @@ impl Inode for OverlayInode {
         max_file_size: u64,
         direct_align: Option<usize>,
         sync: bool,
-    ) -> Result<(usize, u64), FsError> {
+    ) -> Result<Option<(usize, u64)>, FsError> {
         if self.file_type == FileType::Directory {
             return Err(FsError::IsDir);
         }

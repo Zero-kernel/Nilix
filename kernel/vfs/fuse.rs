@@ -2771,6 +2771,30 @@ impl Inode for FuseInode {
         self.append_write_with_fh(0, 0, data)
     }
 
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        _sync: bool,
+    ) -> Result<Option<(usize, u64)>, FsError> {
+        if self.is_dir() {
+            return Err(FsError::IsDir);
+        }
+        let st = self.stat()?;
+        let Some(allowed) = crate::traits::rlimit_fsize_clamp_len(
+            max_file_size,
+            st.size,
+            data.len(),
+            direct_align,
+        ) else {
+            return Ok(None);
+        };
+        let n = self.write_at_with_fh(0, 0, st.size, &data[..allowed])?;
+        let new_end = st.size.checked_add(n as u64).ok_or(FsError::Invalid)?;
+        Ok(Some((n, new_end)))
+    }
+
     fn truncate(&self, len: u64) -> Result<(), FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         if fs.opts.readonly {

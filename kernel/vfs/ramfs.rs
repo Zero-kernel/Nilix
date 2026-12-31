@@ -4638,6 +4638,17 @@ impl RamFsInode {
                             return Err(FsError::Io);
                         }
                     }
+                    // Enforce memfd write/grow seals BEFORE RLIMIT_FSIZE clamping
+                    // so sealed memfds return EPERM instead of EFBIG + SIGXFSZ.
+                    if let Some(ref seal_lock) = self.memfd_seals {
+                        let seals = seal_lock.lock().seals;
+                        if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                            return Err(FsError::NotPermitted);
+                        }
+                        if !data_in.is_empty() && (seals & F_SEAL_GROW) != 0 {
+                            return Err(FsError::NotPermitted);
+                        }
+                    }
                     let slice = if let Some(limit) = max_file_size {
                         let allowed = crate::traits::rlimit_fsize_clamp_len(
                             limit,
@@ -5958,9 +5969,13 @@ impl Inode for RamFsInode {
         max_file_size: u64,
         direct_align: Option<usize>,
         _sync: bool,
-    ) -> Result<(usize, u64), FsError> {
+    ) -> Result<Option<(usize, u64)>, FsError> {
         let align = direct_align.and_then(|_| self.direct_io_align());
-        self.append_write_inner(data, align, None, Some(max_file_size))
+        match self.append_write_inner(data, align, None, Some(max_file_size)) {
+            Ok(pair) => Ok(Some(pair)),
+            Err(FsError::FileTooBig) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {

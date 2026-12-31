@@ -8761,11 +8761,27 @@ pub fn register_writeback_hook(hook: DirtyWritebackHook) {
     DIRTY_WRITEBACK_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// Swap the global dirty-page writeback hook, returning the previous raw hook
-/// address (`0` if none was installed). Used by hosted tests to restore the
-/// previous hook via an RAII guard instead of leaking a no-op hook.
-pub fn swap_writeback_hook_raw(raw_hook: usize) -> usize {
-    DIRTY_WRITEBACK_HOOK.swap(raw_hook, Ordering::AcqRel)
+/// Scoped RAII guard that temporarily replaces the global dirty-page writeback
+/// hook with a typed [`DirtyWritebackHook`] and restores the previous hook on
+/// drop. Keeps raw pointer storage private so callers can never install an
+/// arbitrary integer address.
+pub struct ScopedWritebackHookGuard {
+    prev_raw: usize,
+}
+
+impl ScopedWritebackHookGuard {
+    /// Atomically replace the active dirty-page writeback hook with `hook` and
+    /// return a guard that restores the prior hook when dropped.
+    pub fn replace(hook: DirtyWritebackHook) -> Self {
+        let prev_raw = DIRTY_WRITEBACK_HOOK.swap(hook as *const () as usize, Ordering::AcqRel);
+        Self { prev_raw }
+    }
+}
+
+impl Drop for ScopedWritebackHookGuard {
+    fn drop(&mut self) {
+        DIRTY_WRITEBACK_HOOK.store(self.prev_raw, Ordering::Release);
+    }
 }
 
 /// Signal that dirty pages should be written back on the next safe top-level

@@ -14105,18 +14105,25 @@ fn execute_iowq_job_body(
             let count = if direct.enforces_rlimit_fsize()
                 && owner_rlim != crate::process::RLIM_INFINITY
             {
+                let effective_append = (direct.is_append_mode() || (sqe.op_flags & 0x10u32 != 0))
+                    && (sqe.op_flags & 0x20u32 == 0);
+                if let Err(e) =
+                    direct.preflight_write((sqe.off != u64::MAX).then_some(sqe.off), sqe.op_flags)
+                {
+                    return (e as i32, 0);
+                }
                 if let Some(align) = direct_align {
-                    if !count.is_multiple_of(align) {
+                    if !count.is_multiple_of(align) || !(sqe.addr as usize).is_multiple_of(align) {
                         return (SyscallError::EINVAL as i32, 0);
                     }
                     if sqe.off != u64::MAX
-                        && !direct.is_append_mode()
+                        && !effective_append
                         && !sqe.off.is_multiple_of(align as u64)
                     {
                         return (SyscallError::EINVAL as i32, 0);
                     }
                 }
-                let eff_off = if sqe.off == u64::MAX || direct.is_append_mode() {
+                let eff_off = if sqe.off == u64::MAX || effective_append {
                     direct.current_write_offset(sqe.op_flags)
                 } else {
                     Some(sqe.off)
@@ -14308,49 +14315,6 @@ fn execute_iowq_job_body(
                 }
                 total_req
             };
-            if direct.enforces_rlimit_fsize()
-                && owner_rlim != crate::process::RLIM_INFINITY
-                && admitted_cap > 0
-            {
-                let direct_align = direct.direct_io_align();
-                if let Some(align) = direct_align {
-                    if sqe.off != u64::MAX
-                        && !direct.is_append_mode()
-                        && !sqe.off.is_multiple_of(align as u64)
-                    {
-                        return (SyscallError::EINVAL as i32, 0);
-                    }
-                    if let Some(&(first_base, first_len)) =
-                        iovecs.as_slice().iter().find(|&&(_, len)| len != 0)
-                    {
-                        if first_len > MAX_RW_SIZE {
-                            return (SyscallError::E2BIG as i32, 0);
-                        }
-                        if !first_base.is_multiple_of(align) || !first_len.is_multiple_of(align) {
-                            return (SyscallError::EINVAL as i32, 0);
-                        }
-                    }
-                }
-                let eff_off = if sqe.off == u64::MAX || direct.is_append_mode() {
-                    direct.current_write_offset(sqe.op_flags)
-                } else {
-                    Some(sqe.off)
-                };
-                if let Some(off) = eff_off {
-                    match crate::process::check_rlimit_fsize_write_aligned(
-                        owner_rlim,
-                        off,
-                        admitted_cap,
-                        direct_align,
-                        Some(owner.pid),
-                    ) {
-                        Ok(allowed) => {
-                            admitted_cap = allowed;
-                        }
-                        Err(e) => return (e as i32, 0),
-                    }
-                }
-            }
             let (io_lease, owner_cgid) = match advance_iowq_io_admission(
                 job,
                 owner,
@@ -14746,10 +14710,17 @@ fn execute_iowq_job_body(
                 && owner_rlim != crate::process::RLIM_INFINITY
                 && admitted_cap > 0
             {
+                let effective_append = (direct.is_append_mode() || (sqe.op_flags & 0x10u32 != 0))
+                    && (sqe.op_flags & 0x20u32 == 0);
+                if let Err(e) =
+                    direct.preflight_write((sqe.off != u64::MAX).then_some(sqe.off), sqe.op_flags)
+                {
+                    return (e as i32, 0);
+                }
                 let direct_align = direct.direct_io_align();
                 if let Some(align) = direct_align {
                     if sqe.off != u64::MAX
-                        && !direct.is_append_mode()
+                        && !effective_append
                         && !sqe.off.is_multiple_of(align as u64)
                     {
                         return (SyscallError::EINVAL as i32, 0);
@@ -14765,7 +14736,7 @@ fn execute_iowq_job_body(
                         }
                     }
                 }
-                let eff_off = if sqe.off == u64::MAX || direct.is_append_mode() {
+                let eff_off = if sqe.off == u64::MAX || effective_append {
                     direct.current_write_offset(sqe.op_flags)
                 } else {
                     Some(sqe.off)
@@ -18097,7 +18068,7 @@ fn fixed_file_writev_slice_flags(
         // Delegate offset/`O_APPEND` EOF alignment and aligned-prefix sizing to
         // `io_uring_preflight_iov` so `O_DIRECT | O_APPEND` with a misaligned
         // `offset` is never spuriously rejected and aligned prefixes succeed.
-        let est = desc.io_uring_preflight_iov(
+        let mut est = desc.io_uring_preflight_iov(
             crate::cgroup::IoDirection::Write,
             offset,
             iovecs,
@@ -18105,6 +18076,26 @@ fn fixed_file_writev_slice_flags(
         )?;
         if est == 0 {
             return Ok(0);
+        }
+        let rlim = crate::process::current_rlimit_fsize();
+        if direct.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
+            direct.preflight_write((offset != u64::MAX).then_some(offset), rwf_flags)?;
+            let effective_append = (direct.is_append_mode() || (rwf_flags & 0x10u32 != 0))
+                && (rwf_flags & 0x20u32 == 0);
+            let eff_off = if offset == u64::MAX || effective_append {
+                direct.current_write_offset(rwf_flags)
+            } else {
+                Some(offset)
+            };
+            if let Some(off) = eff_off {
+                est = crate::process::check_rlimit_fsize_write_aligned(
+                    rlim,
+                    off,
+                    est,
+                    direct_align,
+                    current_pid(),
+                )?;
+            }
         }
         let dev_key = desc.io_device_key(crate::cgroup::IoDirection::Write);
         let lease = crate::cgroup::acquire_io_lease_current_for_device(
@@ -22223,7 +22214,10 @@ impl SecretMemState {
                 return Err(SyscallError::EBUSY);
             }
             if crate::process::check_rlimit_fsize_newsize_for_limit(
-                rlim_fsize, guard.size, length, None,
+                rlim_fsize,
+                guard.size,
+                length,
+                None,
             )
             .is_err()
             {
