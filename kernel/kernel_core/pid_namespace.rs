@@ -822,6 +822,9 @@ pub struct PidNamespace {
     /// Parent namespace (None for root)
     parent: Option<PidNamespaceArc>,
 
+    /// Owning user namespace (Linux `pid_namespace::user_ns`).
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+
     /// Nesting level (0 = root)
     level: u8,
 
@@ -931,6 +934,7 @@ impl PidNamespace {
         PidNamespace {
             id: NamespaceId::new(0),
             parent: None,
+            owner_user_ns: Arc::clone(&crate::user_namespace::ROOT_USER_NAMESPACE),
             level: 0,
             next_pid: Mutex::new(1),
             pid_by_ns: Mutex::new(AdmittedMap::new(HeapClass::CoreProcess)),
@@ -958,8 +962,10 @@ impl PidNamespace {
     pub fn new_child(parent: PidNamespaceArc) -> Result<PidNamespaceArc, PidNamespaceError> {
         let charge_set =
             crate::mount_namespace::namespace_accounting::NamespaceChargeSet::for_current_task();
+        let owner_user_ns = Arc::clone(&parent.owner_user_ns);
         Self::new_child_with_fault_and_charge(
             parent,
+            owner_user_ns,
             PidNamespaceCreateFault::default(),
             charge_set,
         )
@@ -969,7 +975,7 @@ impl PidNamespace {
     /// ancestor user-namespace creators.
     pub fn new_child_in_user_ns(
         parent: PidNamespaceArc,
-        owner_user_ns: &crate::user_namespace::UserNamespace,
+        owner_user_ns: &Arc<crate::user_namespace::UserNamespace>,
         creator_host_uid: u32,
     ) -> Result<PidNamespaceArc, PidNamespaceError> {
         let charge_set =
@@ -979,6 +985,7 @@ impl PidNamespace {
             );
         Self::new_child_with_fault_and_charge(
             parent,
+            Arc::clone(owner_user_ns),
             PidNamespaceCreateFault::default(),
             charge_set,
         )
@@ -988,8 +995,10 @@ impl PidNamespace {
         parent: PidNamespaceArc,
         fault: PidNamespaceCreateFault,
     ) -> Result<PidNamespaceArc, PidNamespaceError> {
+        let owner_user_ns = Arc::clone(&parent.owner_user_ns);
         Self::new_child_with_fault_and_charge(
             parent,
+            owner_user_ns,
             fault,
             crate::mount_namespace::namespace_accounting::NamespaceChargeSet::for_current_task(),
         )
@@ -997,6 +1006,7 @@ impl PidNamespace {
 
     fn new_child_with_fault_and_charge(
         parent: PidNamespaceArc,
+        owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
         fault: PidNamespaceCreateFault,
         charge_set: crate::mount_namespace::namespace_accounting::NamespaceChargeSet,
     ) -> Result<PidNamespaceArc, PidNamespaceError> {
@@ -1033,6 +1043,7 @@ impl PidNamespace {
         let child_value = PidNamespace {
             id: NamespaceId::new(id),
             parent: Some(Arc::clone(&parent)),
+            owner_user_ns,
             level: parent.level.saturating_add(1),
             next_pid: Mutex::new(1),
             pid_by_ns: Mutex::new(AdmittedMap::new(HeapClass::CoreProcess)),
@@ -1059,6 +1070,12 @@ impl PidNamespace {
     #[inline]
     pub fn id(&self) -> NamespaceId {
         self.id
+    }
+
+    /// Return the owning user namespace for this PID namespace.
+    #[inline]
+    pub fn owner_user_ns(&self) -> &Arc<crate::user_namespace::UserNamespace> {
+        &self.owner_user_ns
     }
 
     /// Get the parent namespace.

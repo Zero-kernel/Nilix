@@ -33555,6 +33555,7 @@ mod tests {
         // 3. Direct IPv4 loopback fast delivery (`tcp_send_loopback_fast`) must reset
         // keepalive probe state on both endpoints so an active connection is not closed.
         let ns_lo = NamespaceId(7493);
+        let _ = crate::firewall::firewall_table_for_ns(ns_lo.0);
         let s1 = table
             .create_tcp_socket(test_label(), ns_lo)
             .expect("create lo s1");
@@ -33636,6 +33637,7 @@ mod tests {
 
         table.close(s1.id);
         table.close(s2.id);
+        crate::firewall::firewall_remove_ns(ns_lo.0);
     }
 
     #[test]

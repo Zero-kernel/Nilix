@@ -220,11 +220,15 @@ impl EpollTarget {
         )
     }
 
-    /// Return the per-open-file-description `evdev` client ID, if applicable.
+    /// Return the per-open-file-description instance ID for targets that share
+    /// a `WaitKey` across distinct open file descriptions (`Evdev` clients share
+    /// `WaitKey::Evdev(0)`; independent `PidFd`s for the same process share
+    /// `WaitKey::PidFd(target_tgid)`).
     #[inline]
-    pub const fn evdev_client_id(&self) -> Option<u64> {
+    pub const fn watch_instance_id(&self) -> Option<u64> {
         match self {
             Self::Evdev { client_id } => Some(*client_id),
+            Self::PidFd { pidfd_id } => Some(*pidfd_id),
             _ => None,
         }
     }
@@ -454,7 +458,7 @@ fn probe_epoll_target_visited(
                 };
                 if !allowed {
                     bits |= EPOLLERR;
-                } else if drivers::keyboard_available() > 0 {
+                } else if crate::tty::console_input_ready() {
                     bits |= EPOLLIN | EPOLLRDNORM;
                 }
             }
@@ -2904,20 +2908,23 @@ pub(crate) fn epoll_has_nested_wake_gen<const TRY: bool>(
     Some(entry.inst.nested_wake_gen[parity & 1].load(Ordering::Acquire) == gen)
 }
 
-/// Hard bound on total nested-epoll edges inspected during a cycle/depth check,
-/// preventing dense bipartite epoll graphs from consuming unbounded scratch memory.
+/// Hard bound on reachable nested-epoll edges inspected during a single
+/// cycle/depth check, preventing dense bipartite subgraphs reachable from the
+/// involved instances from consuming unbounded scratch memory. Unrelated
+/// tenants' epoll instances are never visited or counted (#442 `kc-events-tty-5`).
 const EPOLL_GRAPH_MAX_EDGES: usize = 16_384;
+
+#[cfg(test)]
+static EPOLL_GRAPH_CHECK_VISITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Verify that adding `parent_id -> child_id` creates neither a cycle nor a
 /// chain deeper than [`EPOLL_MAX_DEPTH`] (caller holds `EPOLL_GRAPH_LOCK`).
 ///
-/// Snapshots sorted live epoll IDs and outgoing nested-epoll edges `(u, v)`
-/// into `HeapClass::BlockingIo`-admitted buffers (never allocating while
-/// holding an `EpollInstance::inner` lock), then runs at most
-/// `EPOLL_MAX_DEPTH + 1` edge-relaxation rounds for downward (from `child_id`)
-/// and upward (from `parent_id`) longest paths:
-/// `O(V log V + E * EPOLL_MAX_DEPTH)` worst-case, supporting all
-/// `EPOLL_MAX_INSTANCES` (4,096) without exponential DFS blowup or `.bss` bloat.
+/// Walks ONLY the subgraph reachable downward from `child_id` (via outgoing
+/// `EpollTarget::Epoll` watches in stack batches) and upward from `parent_id`
+/// (via `WAIT_KEY_HUB` reverse subscribers for `WaitKey::Epoll(_)`), never
+/// scanning unrelated epoll instances or allocating while holding any
+/// `EpollInstance::inner` lock (#442 `kc-events-tty-5`).
 #[inline(never)]
 fn check_nested_epoll_acyclic_and_depth(
     _scratch: &mut EpollGraphScratch,
@@ -2928,144 +2935,209 @@ fn check_nested_epoll_acyclic_and_depth(
         return Err(SyscallError::EINVAL);
     }
 
-    // 1. Snapshot sorted live epoll IDs into an admitted vector outside `EPOLL_TABLE`
-    //    allocation locks (read table count, reserve outside lock, re-read).
-    let mut ids: AdmittedVec<u64> = AdmittedVec::new(HeapClass::BlockingIo);
-    loop {
-        let needed = EPOLL_TABLE.read().instances.len();
-        if ids.capacity() < needed {
-            ids.try_reserve_exact(needed - ids.len())
-                .map_err(|_| SyscallError::ENOMEM)?;
-        }
-        ids.clear_retaining_capacity();
-        let table = EPOLL_TABLE.read();
-        if table.instances.len() > ids.capacity() {
-            continue;
-        }
-        for &id in table.instances.keys() {
-            ids.push_reserved(id).map_err(|_| SyscallError::ENOMEM)?;
-        }
-        break;
-    }
-    let id_slice = ids.as_slice();
-    let all_len = id_slice.len();
-    let parent_idx = id_slice.binary_search(&parent_id).ok();
-    let child_idx = id_slice.binary_search(&child_id).ok();
+    let mut visited_edges = 0usize;
 
-    // 2. Collect outgoing nested-epoll edges `(u, v)` without ever allocating
-    //    while holding `cur_ep.inner.lock()`. `EPOLL_GRAPH_LOCK` serializes all
-    //    nested-epoll `EPOLL_CTL_ADD` calls so nested edge counts cannot grow
-    //    between the count pass and the copy pass.
-    let mut edges: AdmittedVec<(u16, u16)> = AdmittedVec::new(HeapClass::BlockingIo);
-    for (u, &cur_id) in id_slice.iter().enumerate() {
-        let Some(cur_ep) = get_epoll_instance(cur_id) else {
-            continue;
-        };
-        let nested_count = {
-            let inner = cur_ep.inner.lock();
-            inner
-                .watches
-                .iter()
-                .filter(|w| matches!(w.target, EpollTarget::Epoll { .. }))
-                .count()
-        };
-        if nested_count == 0 {
-            continue;
-        }
-        if edges.len().saturating_add(nested_count) > EPOLL_GRAPH_MAX_EDGES {
-            return Err(SyscallError::ENOMEM);
-        }
-        edges
-            .try_reserve(nested_count)
+    // 1. Exact longest downward edge distance from `child_id`, walking ONLY
+    //    descendants reachable from `child_id` and rejecting any path back to
+    //    `parent_id` (cycle) or exceeding `EPOLL_MAX_DEPTH` edges once
+    //    `parent_id -> child_id` is added.
+    let mut max_down_edges = 0usize;
+    {
+        // Map epoll_id -> (best_edge_dist, last_queued_round).
+        let mut down_dist: AdmittedMap<u64, (u8, u8)> = AdmittedMap::new(HeapClass::BlockingIo);
+        down_dist
+            .try_insert(child_id, (0, 0))
             .map_err(|_| SyscallError::ENOMEM)?;
-        let inner = cur_ep.inner.lock();
-        for w in inner.watches.iter() {
-            if let EpollTarget::Epoll { epoll_id: sub_id } = w.target {
-                if let Ok(v) = id_slice.binary_search(&sub_id) {
-                    if edges.push_reserved((u as u16, v as u16)).is_err() {
-                        return Err(SyscallError::ENOMEM);
-                    }
-                }
-            }
-        }
-    }
+        let mut frontier: AdmittedVec<u64> = AdmittedVec::new(HeapClass::BlockingIo);
+        frontier
+            .try_push(child_id)
+            .map_err(|_| SyscallError::ENOMEM)?;
 
-    let mut down_dist: AdmittedVec<u8> = AdmittedVec::try_zeroed(HeapClass::BlockingIo, all_len)
-        .map_err(|_| SyscallError::ENOMEM)?;
-    let down = down_dist.as_mut_slice();
-    let edge_slice = edges.as_slice();
-
-    // 3. Exact longest downward depth from `child_id` (detecting any path back to `parent_id`).
-    let mut max_down = 1usize;
-    if let Some(cidx) = child_idx {
-        down[cidx] = 1;
         for round in 0..=EPOLL_MAX_DEPTH {
-            let mut changed = false;
-            for &(u_raw, v_raw) in edge_slice {
-                let u = u_raw as usize;
-                let v = v_raw as usize;
-                let du = down[u] as usize;
-                if du == 0 {
+            let next_round_tag = (round as u8).saturating_add(1);
+            let mut next_frontier: AdmittedVec<u64> = AdmittedVec::new(HeapClass::BlockingIo);
+
+            for &cur_id in frontier.as_slice() {
+                let cur_d = down_dist.get(&cur_id).map(|&(d, _)| d).unwrap_or(0);
+                let Some(cur_ep) = get_epoll_instance(cur_id) else {
                     continue;
-                }
-                if Some(v) == parent_idx {
-                    return Err(SyscallError::ELOOP);
-                }
-                let cand = du + 1;
-                if cand > EPOLL_MAX_DEPTH {
-                    return Err(SyscallError::ELOOP);
-                }
-                if cand > down[v] as usize {
-                    down[v] = cand as u8;
-                    if cand > max_down {
-                        max_down = cand;
+                };
+                #[cfg(test)]
+                // lint-fetch-add: allow (test-only graph-check visit counter)
+                EPOLL_GRAPH_CHECK_VISITS.fetch_add(1, Ordering::Relaxed);
+
+                // Scan outgoing nested-epoll watches in fixed stack batches so
+                // we never allocate while holding `cur_ep.inner.lock()`.
+                let mut last_watch_id: Option<WatchId> = None;
+                loop {
+                    let mut child_ids = [0u64; 32];
+                    let mut child_cnt = 0usize;
+                    let mut more = false;
+                    {
+                        let inner = cur_ep.inner.lock();
+                        if inner.closed {
+                            break;
+                        }
+                        for w in inner.watches.iter_after(last_watch_id) {
+                            if let EpollTarget::Epoll { epoll_id: sub_id } = w.target {
+                                if child_cnt == child_ids.len() {
+                                    more = true;
+                                    break;
+                                }
+                                last_watch_id = Some(w.watch_id);
+                                if !child_ids[..child_cnt].contains(&sub_id) {
+                                    child_ids[child_cnt] = sub_id;
+                                    child_cnt += 1;
+                                }
+                            } else {
+                                last_watch_id = Some(w.watch_id);
+                            }
+                        }
                     }
-                    changed = true;
+
+                    for &sub_id in &child_ids[..child_cnt] {
+                        visited_edges += 1;
+                        if visited_edges > EPOLL_GRAPH_MAX_EDGES {
+                            return Err(SyscallError::ENOMEM);
+                        }
+                        if sub_id == parent_id {
+                            return Err(SyscallError::ELOOP);
+                        }
+                        let cand = cur_d.saturating_add(1);
+                        if (cand as usize) + 1 > EPOLL_MAX_DEPTH {
+                            return Err(SyscallError::ELOOP);
+                        }
+                        if let Some((best, q_round)) = down_dist.get_mut(&sub_id) {
+                            if cand > *best {
+                                *best = cand;
+                                if (cand as usize) > max_down_edges {
+                                    max_down_edges = cand as usize;
+                                }
+                                if *q_round != next_round_tag {
+                                    *q_round = next_round_tag;
+                                    next_frontier
+                                        .try_push(sub_id)
+                                        .map_err(|_| SyscallError::ENOMEM)?;
+                                }
+                            }
+                        } else {
+                            if (cand as usize) > max_down_edges {
+                                max_down_edges = cand as usize;
+                            }
+                            down_dist
+                                .try_insert(sub_id, (cand, next_round_tag))
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                            next_frontier
+                                .try_push(sub_id)
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        }
+                    }
+
+                    if !more {
+                        break;
+                    }
                 }
             }
-            if !changed {
+
+            if next_frontier.is_empty() {
                 break;
             }
             if round == EPOLL_MAX_DEPTH {
                 return Err(SyscallError::ELOOP);
             }
+            frontier = next_frontier;
         }
     }
 
-    // 4. Exact longest upward ancestor depth of `parent_id` so `up_depth + max_down <= EPOLL_MAX_DEPTH`.
-    if let Some(pidx) = parent_idx {
-        let mut up_dist: AdmittedVec<u8> = AdmittedVec::try_zeroed(HeapClass::BlockingIo, all_len)
+    // 2. Exact longest upward edge distance from `parent_id`, walking ONLY
+    //    live ancestors subscribed to `WaitKey::Epoll(_)` so
+    //    `up_edges + 1 + max_down_edges <= EPOLL_MAX_DEPTH`.
+    if !NESTED_EPOLL_USED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    {
+        let mut up_dist: AdmittedMap<u64, (u8, u8)> = AdmittedMap::new(HeapClass::BlockingIo);
+        up_dist
+            .try_insert(parent_id, (0, 0))
             .map_err(|_| SyscallError::ENOMEM)?;
-        let up = up_dist.as_mut_slice();
-        // Encode `up = up_depth + 1` so `0` means unvisited.
-        up[pidx] = 1;
+        let mut frontier: AdmittedVec<u64> = AdmittedVec::new(HeapClass::BlockingIo);
+        frontier
+            .try_push(parent_id)
+            .map_err(|_| SyscallError::ENOMEM)?;
+
         for round in 0..=EPOLL_MAX_DEPTH {
-            let mut changed = false;
-            for &(anc_raw, u_raw) in edge_slice {
-                let anc = anc_raw as usize;
-                let u = u_raw as usize;
-                let du = up[u] as usize;
-                if du == 0 {
-                    continue;
-                }
-                if Some(anc) == child_idx {
-                    return Err(SyscallError::ELOOP);
-                }
-                let cand = du + 1; // up_depth = cand - 1
-                if (cand - 1) + max_down > EPOLL_MAX_DEPTH {
-                    return Err(SyscallError::ELOOP);
-                }
-                if cand > up[anc] as usize {
-                    up[anc] = cand as u8;
-                    changed = true;
+            let next_round_tag = (round as u8).saturating_add(1);
+            let mut next_frontier: AdmittedVec<u64> = AdmittedVec::new(HeapClass::BlockingIo);
+
+            for &cur_id in frontier.as_slice() {
+                let cur_d = up_dist.get(&cur_id).map(|&(d, _)| d).unwrap_or(0);
+                #[cfg(test)]
+                // lint-fetch-add: allow (test-only graph-check visit counter)
+                EPOLL_GRAPH_CHECK_VISITS.fetch_add(1, Ordering::Relaxed);
+
+                let mut cb_err: Option<SyscallError> = None;
+                wait_key::for_each_subscribed_epoll(WaitKey::Epoll(cur_id), |anc_id, anc_opt| {
+                    if cb_err.is_some() || anc_id == cur_id {
+                        return;
+                    }
+                    let Some(anc_ep) = anc_opt.or_else(|| get_epoll_instance(anc_id)) else {
+                        return;
+                    };
+                    let has_edge = {
+                        let inner = anc_ep.inner.lock();
+                        !inner.closed
+                            && inner.watches.iter().any(|w| {
+                                matches!(
+                                    w.target,
+                                    EpollTarget::Epoll { epoll_id } if epoll_id == cur_id
+                                )
+                            })
+                    };
+                    if !has_edge {
+                        return;
+                    }
+                    visited_edges += 1;
+                    if visited_edges > EPOLL_GRAPH_MAX_EDGES {
+                        cb_err = Some(SyscallError::ENOMEM);
+                        return;
+                    }
+                    if anc_id == child_id {
+                        cb_err = Some(SyscallError::ELOOP);
+                        return;
+                    }
+                    let cand = cur_d.saturating_add(1);
+                    if (cand as usize) + 1 + max_down_edges > EPOLL_MAX_DEPTH {
+                        cb_err = Some(SyscallError::ELOOP);
+                        return;
+                    }
+                    if let Some((best, q_round)) = up_dist.get_mut(&anc_id) {
+                        if cand > *best {
+                            *best = cand;
+                            if *q_round != next_round_tag {
+                                *q_round = next_round_tag;
+                                if next_frontier.try_push(anc_id).is_err() {
+                                    cb_err = Some(SyscallError::ENOMEM);
+                                }
+                            }
+                        }
+                    } else if up_dist.try_insert(anc_id, (cand, next_round_tag)).is_err()
+                        || next_frontier.try_push(anc_id).is_err()
+                    {
+                        cb_err = Some(SyscallError::ENOMEM);
+                    }
+                });
+                if let Some(err) = cb_err {
+                    return Err(err);
                 }
             }
-            if !changed {
+
+            if next_frontier.is_empty() {
                 break;
             }
             if round == EPOLL_MAX_DEPTH {
                 return Err(SyscallError::ELOOP);
             }
+            frontier = next_frontier;
         }
     }
 
@@ -3983,13 +4055,13 @@ pub fn epoll_ctl_mod(
     epoll_ctl_mod_for_target(ep, fd, wait_key, write_end, None, raw_events, data)
 }
 
-/// Modify an existing watch matching `(fd, wait_key, write_end, evdev_client_id)`.
+/// Modify an existing watch matching `(fd, wait_key, write_end, instance_id)`.
 pub fn epoll_ctl_mod_for_target(
     ep: &Arc<EpollInstance>,
     fd: i32,
     wait_key: WaitKey,
     write_end: bool,
-    evdev_client_id: Option<u64>,
+    instance_id: Option<u64>,
     raw_events: u32,
     data: u64,
 ) -> Result<(), SyscallError> {
@@ -4017,7 +4089,7 @@ pub fn epoll_ctl_mod_for_target(
                 fd,
                 wait_key,
                 write_end,
-                evdev_client_id,
+                instance_id,
             }) else {
                 if let Some(sec_key) = pre_subscribed {
                     drop(inner);
@@ -4084,13 +4156,13 @@ pub fn epoll_ctl_del(
     epoll_ctl_del_for_target(ep, fd, wait_key, write_end, None)
 }
 
-/// Delete a watch matching `(fd, wait_key, write_end, evdev_client_id)`.
+/// Delete a watch matching `(fd, wait_key, write_end, instance_id)`.
 pub fn epoll_ctl_del_for_target(
     ep: &Arc<EpollInstance>,
     fd: i32,
     wait_key: WaitKey,
     write_end: bool,
-    evdev_client_id: Option<u64>,
+    instance_id: Option<u64>,
 ) -> Result<(), SyscallError> {
     let track_dedup = tracks_dedup_key(wait_key) || matches!(wait_key, WaitKey::Epoll(_));
     let removed = {
@@ -4110,7 +4182,7 @@ pub fn epoll_ctl_del_for_target(
                     fd,
                     wait_key,
                     write_end,
-                    evdev_client_id,
+                    instance_id,
                 })
                 .ok_or(SyscallError::ENOENT)?
         };
@@ -4219,6 +4291,25 @@ pub fn detach_watches_for_evdev_client(client_id: u64) {
     );
 }
 
+/// Detach all epoll watches bound to a specific `pidfd` open file description
+/// (`pidfd_id`) when its final handle closes (#442 `kc-events-tty-11`).
+///
+/// All pidfds targeting the same thread group share `WaitKey::PidFd(target_tgid)`,
+/// so generic per-wait-key detach cannot distinguish two independent pidfds for
+/// the same process.
+///
+/// MUST be called strictly outside `Process` and `PIDFD_TABLE` locks.
+pub fn detach_watches_for_pidfd(pidfd_id: u64, target_tgid: ProcessId) {
+    if !has_active_watches() {
+        return;
+    }
+
+    detach_watches_for_key_matching(
+        WaitKey::PidFd(target_tgid as u64),
+        &mut |w| matches!(w.target, EpollTarget::PidFd { pidfd_id: id } if id == pidfd_id),
+    );
+}
+
 /// Detach all epoll watches registered by `owner_tgid` for `(wait_key, write_end)`
 /// once that process closes its last FD referencing that open file description
 /// (handles `dup` -> close original -> close dup, and isolates pipe read vs
@@ -4227,12 +4318,14 @@ pub fn detach_watches_for_evdev_client(client_id: u64) {
 /// MUST be called strictly outside `Process` lock.
 pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, write_end: bool) {
     // Evdev clients share `WaitKey::Evdev(0)` across independent opens and
-    // detach in `EvdevClientInner::drop`; cgroup PSI and perf_event open file
-    // descriptions can outlive one process's local FD across `fork`/`dup`/`CLOEXEC`
-    // and detach globally in `CgroupPsiOpenInode::drop` / `PerfEventFdOwner::drop`.
+    // detach in `EvdevClientInner::drop`; pidfds targeting the same process
+    // share `WaitKey::PidFd(target_tgid)` and detach by `pidfd_id` in
+    // `close_pidfd`; cgroup PSI and perf_event open file descriptions can
+    // outlive one process's local FD across `fork`/`dup`/`CLOEXEC` and detach
+    // globally in `CgroupPsiOpenInode::drop` / `PerfEventFdOwner::drop`.
     if matches!(
         wait_key,
-        WaitKey::Evdev(_) | WaitKey::CgroupPsi(_) | WaitKey::PerfEvent(_)
+        WaitKey::Evdev(_) | WaitKey::PidFd(_) | WaitKey::CgroupPsi(_) | WaitKey::PerfEvent(_)
     ) || !has_active_watches()
     {
         return;
@@ -5552,6 +5645,356 @@ mod tests {
         close_epoll_instance(b2_id);
         assert_eq!(EPOLL_TABLE.read().uid_count(uid_a), 0);
         assert_eq!(EPOLL_TABLE.read().uid_count(uid_b), 0);
+    }
+
+    #[test]
+    fn nested_epoll_graph_check_visits_only_reachable_subgraph() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Tenant A builds 48 unrelated epoll instances with nested edges.
+        let uid_a = 43_001;
+        let uid_b = 43_002;
+        let mut tenant_a_ids = alloc::vec::Vec::new();
+        for _ in 0..24 {
+            let p = create_epoll_instance_for_host_uid(uid_a).expect("tenant A parent");
+            let c = create_epoll_instance_for_host_uid(uid_a).expect("tenant A child");
+            epoll_ctl_add(
+                &p,
+                10,
+                WaitKey::Epoll(c.id),
+                1,
+                EpollTarget::Epoll { epoll_id: c.id },
+                EPOLLIN,
+                c.id,
+            )
+            .expect("tenant A nested link");
+            tenant_a_ids.push(p.id);
+            tenant_a_ids.push(c.id);
+        }
+
+        // Tenant B links two fresh epoll instances; graph validation must visit
+        // ONLY B's two reachable nodes and touch ZERO of Tenant A's instances.
+        let b_parent = create_epoll_instance_for_host_uid(uid_b).expect("tenant B parent");
+        let b_child = create_epoll_instance_for_host_uid(uid_b).expect("tenant B child");
+        EPOLL_GRAPH_CHECK_VISITS.store(0, Ordering::SeqCst);
+        epoll_ctl_add(
+            &b_parent,
+            20,
+            WaitKey::Epoll(b_child.id),
+            2,
+            EpollTarget::Epoll {
+                epoll_id: b_child.id,
+            },
+            EPOLLIN,
+            0xB2,
+        )
+        .expect("tenant B nested link");
+        let visits = EPOLL_GRAPH_CHECK_VISITS.load(Ordering::SeqCst);
+        assert!(
+            visits <= 2,
+            "nested epoll check scanned unrelated instances: visited {visits} nodes"
+        );
+
+        close_epoll_instance(b_parent.id);
+        close_epoll_instance(b_child.id);
+        for id in tenant_a_ids {
+            close_epoll_instance(id);
+        }
+    }
+
+    #[test]
+    fn closing_one_of_two_pidfds_detaches_only_closed_watch() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Register a live target PCB in PROCESS_TABLE so both pidfds start non-ready.
+        let [target_pid] = crate::process::reserve_test_pids::<1>();
+        let target_pcb = crate::process::Process::try_new_pcb(
+            target_pid,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("pidfd_ep_target", ""),
+            1,
+        )
+        .expect("create target pcb");
+        let target_gen = target_pcb.lock().generation;
+        crate::process::insert_process_for_test(target_pid, Arc::clone(&target_pcb));
+
+        let pfd_a =
+            crate::event_fd::create_pidfd(target_pid, target_gen, false).expect("create pidfd A");
+        let pfd_b =
+            crate::event_fd::create_pidfd(target_pid, target_gen, false).expect("create pidfd B");
+        let ep = create_epoll_instance().expect("create epoll");
+
+        epoll_ctl_add(
+            &ep,
+            10,
+            WaitKey::PidFd(target_pid as u64),
+            1,
+            EpollTarget::PidFd { pidfd_id: pfd_a.id },
+            EPOLLIN,
+            0xA001,
+        )
+        .expect("add pidfd A");
+        epoll_ctl_add(
+            &ep,
+            11,
+            WaitKey::PidFd(target_pid as u64),
+            1,
+            EpollTarget::PidFd { pidfd_id: pfd_b.id },
+            EPOLLIN,
+            0xB002,
+        )
+        .expect("add pidfd B");
+
+        let mut ev = [ReadyEpollEvent::default(); 4];
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 0);
+
+        // Close pidfd A while pidfd B stays open: watch for A must detach so
+        // epoll_wait returns 0 events (no permanent stale EPOLLIN|EPOLLERR|EPOLLHUP).
+        crate::event_fd::close_pidfd(pfd_a.id);
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 0);
+
+        // Mark target exited: remaining watch for pidfd B must still fire!
+        target_pcb.lock().state = crate::process::ProcessState::Terminated;
+        let n = ep.collect_ready_events(4, &mut ev).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(ev[0].data, 0xB002);
+        assert_ne!(ev[0].events & EPOLLIN, 0);
+
+        crate::event_fd::close_pidfd(pfd_b.id);
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 0);
+
+        // Two distinct pidfds for the same target reused on the SAME fd number
+        // must have distinct WatchKeys (no spurious EEXIST, MOD/DEL target only
+        // the matching pidfd_id), and `try_pin_pidfd` must defer final detach
+        // across a concurrent close until the pin drops.
+        let pfd_c =
+            crate::event_fd::create_pidfd(target_pid, target_gen, false).expect("create pidfd C");
+        let pfd_d =
+            crate::event_fd::create_pidfd(target_pid, target_gen, false).expect("create pidfd D");
+        epoll_ctl_add(
+            &ep,
+            10,
+            WaitKey::PidFd(target_pid as u64),
+            1,
+            EpollTarget::PidFd { pidfd_id: pfd_c.id },
+            EPOLLIN,
+            0xC003,
+        )
+        .expect("add pidfd C on fd 10");
+        epoll_ctl_add(
+            &ep,
+            10,
+            WaitKey::PidFd(target_pid as u64),
+            1,
+            EpollTarget::PidFd { pidfd_id: pfd_d.id },
+            EPOLLIN,
+            0xD004,
+        )
+        .expect("add pidfd D on recycled fd 10 without EEXIST");
+        epoll_ctl_mod_for_target(
+            &ep,
+            10,
+            WaitKey::PidFd(target_pid as u64),
+            false,
+            Some(pfd_d.id),
+            EPOLLIN,
+            0xD044,
+        )
+        .expect("mod pidfd D only");
+        epoll_ctl_del_for_target(
+            &ep,
+            10,
+            WaitKey::PidFd(target_pid as u64),
+            false,
+            Some(pfd_c.id),
+        )
+        .expect("del pidfd C only");
+        let n2 = ep.collect_ready_events(4, &mut ev).unwrap();
+        assert_eq!(n2, 1);
+        assert_eq!(ev[0].data, 0xD044);
+
+        // Simulate `EPOLL_CTL_ADD` pin racing final `close(pidfd)`: decrementing
+        // the FD refcount while pinned leaves the pidfd registered until pin drop,
+        // which then runs `close_pidfd` + `detach_watches_for_pidfd`.
+        let pin = crate::event_fd::try_pin_pidfd(pfd_d.id).expect("pin live pidfd D");
+        assert_eq!(pfd_d.decrement_refcount(), 1);
+        assert!(crate::event_fd::get_pidfd(pfd_d.id).is_some());
+        drop(pin);
+        assert!(crate::event_fd::get_pidfd(pfd_d.id).is_none());
+        assert!(crate::event_fd::try_pin_pidfd(pfd_d.id).is_none());
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 0);
+
+        crate::event_fd::close_pidfd(pfd_c.id);
+        close_epoll_instance(ep.id);
+        crate::process::remove_process_for_test(target_pid, &target_pcb);
+    }
+
+    #[test]
+    fn nested_epoll_graph_check_advances_cursor_across_non_epoll_watches_and_detects_cycles() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Build `ep_grandparent -> ep_parent -> ep_leaf` where `ep_parent` holds
+        // >16 (17 before + 4 after = 21) non-epoll watches alongside its nested
+        // epoll watch. All filler watches share one `WaitKey::EventFd` via
+        // distinct FD numbers (like `dup()`), exercising `inner.watches` cursor
+        // advancement across >16 non-epoll watches without permanently expanding
+        // `WAIT_KEY_HUB`'s `SocketObject` map.
+        const FILLER_EFD_ID: u64 = 882_100;
+        let ep_grandparent = create_epoll_instance().expect("ep_grandparent");
+        let ep_parent = create_epoll_instance().expect("ep_parent");
+        let ep_leaf = create_epoll_instance().expect("ep_leaf");
+
+        // Add 17 non-epoll watches (> 16) before adding the nested epoll watch.
+        for i in 0..17i32 {
+            epoll_ctl_add(
+                &ep_parent,
+                100 + i,
+                WaitKey::EventFd(FILLER_EFD_ID),
+                1,
+                EpollTarget::EventFd {
+                    eventfd_id: FILLER_EFD_ID,
+                },
+                EPOLLIN,
+                (100 + i) as u64,
+            )
+            .expect("add non-epoll pre watch");
+        }
+
+        // Add nested epoll watch `ep_parent -> ep_leaf`.
+        epoll_ctl_add(
+            &ep_parent,
+            500,
+            WaitKey::Epoll(ep_leaf.id),
+            1,
+            EpollTarget::Epoll {
+                epoll_id: ep_leaf.id,
+            },
+            EPOLLIN,
+            500,
+        )
+        .expect("link ep_parent -> ep_leaf");
+
+        // Add 4 more non-epoll watches after the nested epoll watch.
+        for i in 0..4i32 {
+            epoll_ctl_add(
+                &ep_parent,
+                200 + i,
+                WaitKey::EventFd(FILLER_EFD_ID),
+                1,
+                EpollTarget::EventFd {
+                    eventfd_id: FILLER_EFD_ID,
+                },
+                EPOLLIN,
+                (200 + i) as u64,
+            )
+            .expect("add non-epoll post watch");
+        }
+
+        // 1. Linking `ep_grandparent -> ep_parent` exercises
+        //    `check_nested_epoll_acyclic_and_depth` scanning `ep_parent` past all
+        //    44 non-epoll watches to discover `ep_leaf` (depth 2 <= EPOLL_MAX_DEPTH).
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_grandparent,
+                600,
+                WaitKey::Epoll(ep_parent.id),
+                1,
+                EpollTarget::Epoll {
+                    epoll_id: ep_parent.id,
+                },
+                EPOLLIN,
+                600,
+            ),
+            Ok(())
+        );
+
+        // 2. Attempting a cycle back through `ep_parent` (`ep_leaf -> ep_grandparent`
+        //    and `ep_leaf -> ep_parent`) MUST be detected and rejected with ELOOP.
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_leaf,
+                601,
+                WaitKey::Epoll(ep_grandparent.id),
+                1,
+                EpollTarget::Epoll {
+                    epoll_id: ep_grandparent.id,
+                },
+                EPOLLIN,
+                601,
+            ),
+            Err(SyscallError::ELOOP),
+            "cycle ep_leaf -> ep_grandparent -> ep_parent -> ep_leaf must return ELOOP"
+        );
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_leaf,
+                602,
+                WaitKey::Epoll(ep_parent.id),
+                1,
+                EpollTarget::Epoll {
+                    epoll_id: ep_parent.id,
+                },
+                EPOLLIN,
+                602,
+            ),
+            Err(SyscallError::ELOOP),
+            "cycle ep_leaf -> ep_parent -> ep_leaf must return ELOOP"
+        );
+
+        // 3. Depth bound check across `ep_parent` (with its 44 non-epoll watches):
+        //    current chain is ep_grandparent -> ep_parent -> ep_leaf (depth 2).
+        //    Extend upward to depth 5 (`EPOLL_MAX_DEPTH`) -> Ok, then depth 6 -> ELOOP!
+        let ep_d3 = create_epoll_instance().expect("ep_d3");
+        let ep_d4 = create_epoll_instance().expect("ep_d4");
+        let ep_d5 = create_epoll_instance().expect("ep_d5");
+        let ep_d6 = create_epoll_instance().expect("ep_d6");
+        for (parent, child, fd) in [
+            (&ep_d3, &ep_grandparent, 701),
+            (&ep_d4, &ep_d3, 702),
+            (&ep_d5, &ep_d4, 703),
+        ] {
+            assert_eq!(
+                epoll_ctl_add(
+                    parent,
+                    fd,
+                    WaitKey::Epoll(child.id),
+                    1,
+                    EpollTarget::Epoll { epoll_id: child.id },
+                    EPOLLIN,
+                    fd as u64,
+                ),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_d6,
+                704,
+                WaitKey::Epoll(ep_d5.id),
+                1,
+                EpollTarget::Epoll { epoll_id: ep_d5.id },
+                EPOLLIN,
+                704,
+            ),
+            Err(SyscallError::ELOOP),
+            "chain exceeding EPOLL_MAX_DEPTH through non-epoll-heavy ep_parent must return ELOOP"
+        );
+
+        for id in [
+            ep_d6.id,
+            ep_d5.id,
+            ep_d4.id,
+            ep_d3.id,
+            ep_grandparent.id,
+            ep_parent.id,
+            ep_leaf.id,
+        ] {
+            close_epoll_instance(id);
+        }
     }
 }
 

@@ -11,6 +11,7 @@ rustflags = [
     "-C", "panic=abort",
     "-Z", "retpoline",
     "--cfg", "nilix_retpoline",
+    "-Z", "stack-protector=strong",
 ]
 
 [unstable]

@@ -262,6 +262,31 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether directory-tree mutations (`create`, `mknod_device`, `symlink`,
+    /// `link`, `unlink`, `rename`, `rename_exchange`, `create_tmpfile`) perform
+    /// synchronous/polled disk or journal I/O and must execute outside the
+    /// global `TOPOLOGY` write spinlock.
+    fn is_disk_backed_fs(&self) -> bool {
+        false
+    }
+
+    /// Whether this filesystem handles exported file-handle invalidation and
+    /// `notify_inode_destroyed` watch retirement internally during `unlink` /
+    /// overwrite `rename` / final inode `Drop` (before inode-number reuse).
+    ///
+    /// Disk-backed filesystems (`Ext2Fs`, `Fat32Fs`) return `true` so
+    /// `commit_unlocked_plan` does not fire duplicate watch destruction or
+    /// race post-unlink handle eviction against a concurrently recycled inode.
+    fn retires_watches_and_handles_on_unlink(&self) -> bool {
+        false
+    }
+
+    /// True iff this is a `proc` mount configured with `subset=pid` (exposing
+    /// only process directories, `self`, and `thread-self`).
+    fn is_proc_subset_pid(&self) -> bool {
+        false
+    }
+
     /// Returns true if directory entry name lookups on this filesystem match
     /// ASCII names case-insensitively (e.g. FAT32 / `vfat`). Used so covered-
     /// entry mount checks, rename updates, and unlocked-entry reservations stay
@@ -1589,9 +1614,145 @@ impl PinnedLeafName {
         })
     }
 
+    pub(crate) fn from_name(leaf: &str) -> Option<Self> {
+        if leaf.is_empty()
+            || leaf == "."
+            || leaf == ".."
+            || leaf.len() > 255
+            || leaf.contains('/')
+            || leaf.contains('\0')
+        {
+            return None;
+        }
+        let mut bytes = [0u8; 255];
+        bytes[..leaf.len()].copy_from_slice(leaf.as_bytes());
+        Some(Self {
+            bytes,
+            len: leaf.len() as u8,
+        })
+    }
+
     #[inline]
     pub(crate) fn as_str(&self) -> Option<&str> {
         core::str::from_utf8(&self.bytes[..self.len as usize]).ok()
+    }
+
+    #[inline]
+    pub(crate) fn matches_name(&self, other: &str, case_insensitive: bool) -> bool {
+        let Some(s) = self.as_str() else {
+            return false;
+        };
+        if case_insensitive {
+            s.eq_ignore_ascii_case(other)
+        } else {
+            s == other
+        }
+    }
+}
+
+/// Lightweight live `(parent_dir, leaf_name)` breadcrumb for an open
+/// non-directory file description, enabling O(1) validation on
+/// `/proc/<pid>/fd/<N>` and `/dev/fd/<N>` `readlink` with live rename updates
+/// and deterministic unregistration on close.
+pub(crate) struct OpenFdBreadcrumb {
+    location: spin::RwLock<(Arc<dyn Inode>, PinnedLeafName)>,
+    fs_id: u64,
+    ino: u64,
+    reg_id: u64,
+    registry: alloc::sync::Weak<crate::manager::VfsSharedRegistry>,
+    _charge: HeapCharge,
+}
+
+impl OpenFdBreadcrumb {
+    pub(crate) fn try_new_registered(
+        shared: &Arc<crate::manager::VfsSharedRegistry>,
+        fs_id: u64,
+        ino: u64,
+        parent_dir: Arc<dyn Inode>,
+        leaf: PinnedLeafName,
+    ) -> Result<Arc<Self>, FsError> {
+        let bytes = mm::arc_charge_bytes::<Self>().map_err(|_| FsError::NoMem)?;
+        let charge = try_reserve_heap(HeapClass::Vfs, bytes)
+            .map_err(|_| FsError::NoMem)?
+            .commit()
+            .map_err(|_| FsError::NoMem)?;
+        let reg_id = shared
+            .next_open_fd_reg_id
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(1)
+            })
+            .map_err(|_| FsError::NoMem)?;
+        let bc = Arc::try_new(Self {
+            location: spin::RwLock::new((parent_dir, leaf)),
+            fs_id,
+            ino,
+            reg_id,
+            registry: Arc::downgrade(shared),
+            _charge: charge,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        {
+            let mut map = shared.open_fd_locations.write();
+            if shared.open_fd_locations_dirty.swap(false, Ordering::AcqRel) {
+                map.retain(|_, w| w.strong_count() > 0);
+            }
+            if map
+                .try_insert((fs_id, ino, reg_id), Arc::downgrade(&bc))
+                .is_err()
+            {
+                drop(map);
+                drop(bc);
+                return Err(FsError::NoMem);
+            }
+        }
+        Ok(bc)
+    }
+
+    #[inline]
+    pub(crate) fn snapshot(&self) -> (Arc<dyn Inode>, PinnedLeafName) {
+        let guard = self.location.read();
+        (Arc::clone(&guard.0), guard.1)
+    }
+
+    /// Update `(parent_dir, leaf)` when the tracked entry is renamed from
+    /// `(old_parent_ino, old_name)` to `(new_parent, new_leaf)`. Returns any
+    /// displaced parent inode so callers drop it outside all locks.
+    pub(crate) fn apply_rename(
+        &self,
+        old_parent_ino: u64,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_leaf: PinnedLeafName,
+        case_insensitive: bool,
+    ) -> Option<Arc<dyn Inode>> {
+        let mut guard = self.location.write();
+        if guard.0.ino() == old_parent_ino && guard.1.matches_name(old_name, case_insensitive) {
+            let old = core::mem::replace(&mut guard.0, Arc::clone(new_parent));
+            guard.1 = new_leaf;
+            Some(old)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for OpenFdBreadcrumb {
+    fn drop(&mut self) {
+        if let Some(shared) = self.registry.upgrade() {
+            if let Some(mut map) = shared.open_fd_locations.try_write() {
+                let _ = map.remove(&(self.fs_id, self.ino, self.reg_id));
+                if shared.open_fd_locations_dirty.swap(false, Ordering::AcqRel) {
+                    map.retain(|_, w| w.strong_count() > 0);
+                }
+                if map.is_empty() {
+                    *map = mm::AdmittedMap::new(HeapClass::Vfs);
+                }
+            } else {
+                shared
+                    .open_fd_locations_dirty
+                    .store(true, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -1714,6 +1875,9 @@ struct SharedFileOffsetInner {
     /// Active writable-open inode pin (`i_writecount > 0`) preventing concurrent
     /// demand-paged `execve` from aliasing a writable open file description.
     inode_write_guard: ManuallyDrop<Option<InodeWriteGuard>>,
+    /// Live `(parent_dir, leaf_name)` breadcrumb for non-directory open files
+    /// so `/proc/<pid>/fd/<N>` and `/dev/fd/<N>` validate in O(1) without BFS.
+    open_fd_breadcrumb: ManuallyDrop<Option<Arc<OpenFdBreadcrumb>>>,
     /// Lazily allocated cold fields for special endpoints, parent dir, or pending context.
     extra: ManuallyDrop<Option<OwnedSharedFileExtra>>,
     /// Initialized before publication and moved out only by the last weak
@@ -1988,6 +2152,7 @@ impl SharedFileOffset {
                 inner.flock_owner_id.store(0, Ordering::Relaxed);
                 core::ptr::write(&mut inner.owner, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.inode_write_guard, ManuallyDrop::new(None));
+                core::ptr::write(&mut inner.open_fd_breadcrumb, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.extra, ManuallyDrop::new(None));
             }
             return Ok(Self { ptr });
@@ -2011,6 +2176,7 @@ impl SharedFileOffset {
             flock_owner_id: AtomicU64::new(0),
             owner: ManuallyDrop::new(None),
             inode_write_guard: ManuallyDrop::new(None),
+            open_fd_breadcrumb: ManuallyDrop::new(None),
             extra: ManuallyDrop::new(None),
             charge: MaybeUninit::uninit(),
         })
@@ -2020,6 +2186,7 @@ impl SharedFileOffset {
             Err(_) => {
                 unsafe {
                     ManuallyDrop::drop(&mut inner.extra);
+                    ManuallyDrop::drop(&mut inner.open_fd_breadcrumb);
                     ManuallyDrop::drop(&mut inner.inode_write_guard);
                     ManuallyDrop::drop(&mut inner.owner);
                     ManuallyDrop::drop(&mut inner.value);
@@ -2047,6 +2214,7 @@ impl SharedFileOffset {
         extra: Option<OwnedSharedFileExtra>,
         pre_reserved_writer: Option<crate::path::MountWriterGuard>,
         inode_write_guard: Option<InodeWriteGuard>,
+        open_fd_breadcrumb: Option<Arc<OpenFdBreadcrumb>>,
         track_writable_mount: bool,
     ) {
         // SAFETY: `self` is uniquely owned before publication (`strong == 1`).
@@ -2071,6 +2239,7 @@ impl SharedFileOffset {
             }
             *inner.owner = Some(owner);
             *inner.inode_write_guard = inode_write_guard;
+            *inner.open_fd_breadcrumb = open_fd_breadcrumb;
             let has_ctx = extra
                 .as_ref()
                 .is_some_and(|e| e.as_ref().pending_context.lock().is_some());
@@ -2172,6 +2341,11 @@ impl SharedFileOffset {
                 .endpoint_peer
                 .as_ref()
                 .is_some_and(|p| p.has_special_endpoint())
+    }
+
+    #[inline]
+    pub(crate) fn open_fd_breadcrumb(&self) -> Option<&Arc<OpenFdBreadcrumb>> {
+        unsafe { self.ptr.as_ref().open_fd_breadcrumb.as_ref() }
     }
 
     #[inline]
@@ -2593,6 +2767,9 @@ impl Drop for SharedFileOffset {
             if (*raw).extra.is_some() {
                 ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).extra));
             }
+            if (*raw).open_fd_breadcrumb.is_some() {
+                ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).open_fd_breadcrumb));
+            }
             if (*raw).inode_write_guard.is_some() {
                 ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).inode_write_guard));
             }
@@ -2716,6 +2893,7 @@ pub struct PreparedFileHandle {
     extra: Option<OwnedSharedFileExtra>,
     writer_guard: Option<crate::path::MountWriterGuard>,
     inode_write_guard: Option<InodeWriteGuard>,
+    open_fd_breadcrumb: Option<Arc<OpenFdBreadcrumb>>,
     devpts_binding: DevPtsOpenBinding,
     landlock_allow_truncate: bool,
 }
@@ -2753,6 +2931,7 @@ impl PreparedFileHandle {
             extra: None,
             writer_guard: None,
             inode_write_guard: None,
+            open_fd_breadcrumb: None,
             devpts_binding: DevPtsOpenBinding::Unbound,
             landlock_allow_truncate: true,
         })
@@ -2772,51 +2951,97 @@ impl PreparedFileHandle {
     /// Pre-allocate the cold `SharedFileExtra` storage before an open mutates
     /// externally visible filesystem or device state (such as `O_CREAT` inode
     /// creation, PTY slave open, FIFO open, or FUSE daemon open).
-    pub(crate) fn try_reserve_extra(mut self) -> Result<Self, FsError> {
+    pub(crate) fn try_reserve_extra_in_place(&mut self) -> Result<(), FsError> {
         let _ = self.ensure_extra()?;
+        Ok(())
+    }
+
+    pub(crate) fn try_reserve_extra(mut self) -> Result<Self, FsError> {
+        self.try_reserve_extra_in_place()?;
         Ok(self)
     }
 
-    pub(crate) fn with_landlock_allow_truncate(mut self, allow: bool) -> Self {
+    pub(crate) fn set_landlock_allow_truncate(&mut self, allow: bool) {
         self.landlock_allow_truncate = allow;
+    }
+
+    pub(crate) fn with_landlock_allow_truncate(mut self, allow: bool) -> Self {
+        self.set_landlock_allow_truncate(allow);
         self
+    }
+
+    pub(crate) fn try_set_parent_dir(
+        &mut self,
+        parent_dir: Option<Arc<dyn Inode>>,
+    ) -> Result<(), FsError> {
+        if let Some(dir) = parent_dir {
+            self.ensure_extra()?.parent_dir = Some(dir);
+        }
+        Ok(())
     }
 
     pub(crate) fn try_with_parent_dir(
         mut self,
         parent_dir: Option<Arc<dyn Inode>>,
     ) -> Result<Self, FsError> {
-        if let Some(dir) = parent_dir {
-            self.ensure_extra()?.parent_dir = Some(dir);
-        }
+        self.try_set_parent_dir(parent_dir)?;
         Ok(self)
+    }
+
+    pub(crate) fn try_set_parent_leaf(
+        &mut self,
+        leaf: Option<&PinnedLeafName>,
+    ) -> Result<(), FsError> {
+        if let Some(&leaf) = leaf {
+            self.ensure_extra()?.parent_leaf = Some(leaf);
+        }
+        Ok(())
     }
 
     pub(crate) fn try_with_parent_leaf(
         mut self,
         leaf: Option<PinnedLeafName>,
     ) -> Result<Self, FsError> {
-        if let Some(leaf) = leaf {
-            self.ensure_extra()?.parent_leaf = Some(leaf);
-        }
+        self.try_set_parent_leaf(leaf.as_ref())?;
         Ok(self)
+    }
+
+    pub(crate) fn try_set_entry_track(
+        &mut self,
+        track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+    ) -> Result<(), FsError> {
+        if let Some(track) = track {
+            self.ensure_extra()?.entry_track = Some(track);
+        }
+        Ok(())
     }
 
     pub(crate) fn try_with_entry_track(
         mut self,
         track: Option<crate::devpts::ExternalPtmxLeafTrack>,
     ) -> Result<Self, FsError> {
-        if let Some(track) = track {
-            self.ensure_extra()?.entry_track = Some(track);
-        }
+        self.try_set_entry_track(track)?;
         Ok(self)
+    }
+
+    pub(crate) fn set_open_fd_breadcrumb(&mut self, bc: Option<Arc<OpenFdBreadcrumb>>) {
+        self.open_fd_breadcrumb = bc;
+    }
+
+    pub(crate) fn with_open_fd_breadcrumb(mut self, bc: Option<Arc<OpenFdBreadcrumb>>) -> Self {
+        self.open_fd_breadcrumb = bc;
+        self
+    }
+
+    pub(crate) fn set_writer_guard(&mut self, writer_guard: Option<crate::path::MountWriterGuard>) {
+        self.writer_guard = writer_guard;
     }
 
     pub(crate) fn with_writer_guard(
         mut self,
         writer_guard: Option<crate::path::MountWriterGuard>,
     ) -> Self {
-        self.writer_guard = writer_guard;
+        self.set_writer_guard(writer_guard);
         self
     }
 
@@ -2828,8 +3053,12 @@ impl PreparedFileHandle {
         self
     }
 
-    pub(crate) fn with_devpts_binding(mut self, binding: DevPtsOpenBinding) -> Self {
+    pub(crate) fn set_devpts_binding(&mut self, binding: DevPtsOpenBinding) {
         self.devpts_binding = binding;
+    }
+
+    pub(crate) fn with_devpts_binding(mut self, binding: DevPtsOpenBinding) -> Self {
+        self.set_devpts_binding(binding);
         self
     }
 
@@ -2849,14 +3078,23 @@ impl PreparedFileHandle {
         self
     }
 
+    pub(crate) fn try_bind_path_in_place(
+        &mut self,
+        path: &crate::path::ResolvedPath,
+        context: crate::context::OperationContext,
+    ) -> Result<(), FsError> {
+        let boxed = alloc::boxed::Box::try_new(context).map_err(|_| FsError::NoMem)?;
+        *self.ensure_extra()?.pending_context.get_mut() = Some(boxed);
+        self.owner = Some(FileLifetime::Mount(path.mount.clone()));
+        Ok(())
+    }
+
     pub(crate) fn try_bind_path(
         mut self,
         path: &crate::path::ResolvedPath,
         context: crate::context::OperationContext,
     ) -> Result<Self, FsError> {
-        let boxed = alloc::boxed::Box::try_new(context).map_err(|_| FsError::NoMem)?;
-        *self.ensure_extra()?.pending_context.get_mut() = Some(boxed);
-        self.owner = Some(FileLifetime::Mount(path.mount.clone()));
+        self.try_bind_path_in_place(path, context)?;
         Ok(self)
     }
 
@@ -2879,11 +3117,15 @@ impl PreparedFileHandle {
         self
     }
 
-    pub(crate) fn bind_mount_only_owned(mut self, mount: Arc<crate::path::Mount>) -> Self {
+    pub(crate) fn bind_mount_only_owned_in_place(&mut self, mount: Arc<crate::path::Mount>) {
         self.owner = Some(FileLifetime::Mount(mount));
         if let Some(extra) = self.extra.as_mut() {
             *extra.as_mut().pending_context.get_mut() = None;
         }
+    }
+
+    pub(crate) fn bind_mount_only_owned(mut self, mount: Arc<crate::path::Mount>) -> Self {
+        self.bind_mount_only_owned_in_place(mount);
         self
     }
 
@@ -3002,6 +3244,7 @@ impl PreparedFileHandle {
             }
         }
         self.owner = Some(owner);
+        self.open_fd_breadcrumb = src.offset.open_fd_breadcrumb().cloned();
         if let Some(parent) = src.offset.parent_dir().cloned() {
             let extra = self.ensure_extra()?;
             extra.parent_dir = Some(parent);
@@ -3167,6 +3410,7 @@ impl PreparedFileHandle {
             self.extra,
             self.writer_guard,
             self.inode_write_guard,
+            self.open_fd_breadcrumb,
             track_writable_mount,
         );
         let mut cached_bits = 0u8;
@@ -3557,6 +3801,11 @@ impl FileHandle {
     #[inline(always)]
     pub(crate) fn landlock_allows_truncate(&self) -> bool {
         (self.cached_bits & FILE_HANDLE_BIT_LANDLOCK_NO_TRUNCATE) == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn open_fd_location(&self) -> Option<(Arc<dyn Inode>, PinnedLeafName)> {
+        self.offset.open_fd_breadcrumb().map(|bc| bc.snapshot())
     }
 
     #[inline(always)]

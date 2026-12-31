@@ -849,10 +849,16 @@ impl NetNamespace {
             _arc_heap_charge: Some(namespace_charge),
         };
 
-        // `_count_permit` now lives inside `child`: if `Arc::try_new` or
-        // registry publication fails, dropping `child` releases both the
-        // global counter and per-UID charges exactly once.
+        // `_count_permit` now lives inside `child`: if `Arc::try_new`,
+        // firewall table admission, or registry publication fails, dropping
+        // `child` releases the firewall table, global counter, and per-UID
+        // charges cleanly via `Drop`.
         let child = Arc::try_new(child).map_err(|_| NetNsError::OutOfMemory)?;
+
+        // Eagerly create this namespace's firewall table before publishing the
+        // namespace so packet paths only perform pure lookups and can never
+        // re-create a table for a dying/destroyed namespace (#457 net-filter-l2l3-12).
+        net::firewall::firewall_create_ns(id).ok_or(NetNsError::OutOfMemory)?;
 
         // Publish the id -> namespace row consumed
         // by the TX device-ownership gate. Weak: the registry must never keep a
@@ -2491,14 +2497,11 @@ impl Drop for NetNamespace {
                 }
                 tx_gate_open_mask(all_mask);
             }
-            // Clean up per-namespace firewall table and netfilter control-plane state
-            // to prevent unbounded growth across container lifecycles.
-            net::firewall::firewall_remove_ns(self.id.0);
-            crate::netlink::netfilter_drain_ns(self.id.0);
             // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, VLANs, XDP,
-            // packet sockets, and veth pairs BEFORE the final IGMP/MLD namespace sweeps so
-            // no in-flight query on a still-registered virtual link can recreate multicast
-            // state after cleanup.
+            // packet sockets, and veth pairs BEFORE the final IGMP/MLD namespace sweeps
+            // and BEFORE removing the firewall table so no in-flight packet on a
+            // still-registered virtual link can race with firewall teardown
+            // (#457 net-filter-l2l3-12).
             net::nat::nat_drain_ns(self.id.0);
             net::tcp::tfo_cache_cleanup_namespace(self.id.0);
             let _ = net::bridge::bridge_drain_ns(self.id.0);
@@ -2533,6 +2536,11 @@ impl Drop for NetNamespace {
             // global table slots immediately (ns ids are never reused; otherwise
             // the row + flows leak until each flow individually times out).
             net::conntrack::ct_drain_ns(self.id.0);
+            // Clean up per-namespace firewall table and netfilter control-plane state
+            // AFTER all virtual links and ingress paths into this namespace are drained
+            // (#457 net-filter-l2l3-12).
+            net::firewall::firewall_remove_ns(self.id.0);
+            crate::netlink::netfilter_drain_ns(self.id.0);
             // The dead Weak already fails device lookup. Keep the UID and
             // namespace charge until all synchronous network drains finish;
             // `_count_permit` drops immediately after `Drop::drop` returns.
@@ -3218,6 +3226,21 @@ mod tests {
         assert_eq!(child.parent().unwrap().id(), root.id());
         assert!(child.has_loopback());
         assert_eq!(child.device_count(), 0); // Only loopback, no physical devices
+    }
+
+    #[test]
+    fn child_net_namespace_eagerly_creates_and_drops_firewall_table() {
+        let child = clone_net_namespace(ROOT_NET_NAMESPACE.clone()).expect("clone child netns");
+        let child_id = child.id().raw();
+        assert!(
+            net::try_firewall_table_for_ns(child_id).is_some(),
+            "child NetNamespace must eagerly publish its firewall table on construction"
+        );
+        drop(child);
+        assert!(
+            net::try_firewall_table_for_ns(child_id).is_none(),
+            "dropping child NetNamespace must remove its firewall table without lazy re-creation"
+        );
     }
 
     #[test]
