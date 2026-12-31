@@ -5315,7 +5315,7 @@ impl Ext2AllocationQuota {
 struct BufferedBlockReservation {
     owner: Weak<Ext2Fs>,
     mapping_blocks: usize,
-    mapping_guard: Option<mm::ArcLedgerGuard>,
+    _mapping_guard: Option<mm::ArcLedgerGuard>,
     held: bool,
 }
 
@@ -5370,7 +5370,7 @@ impl BufferedBlockReservation {
         let mut reservation = Self {
             owner: Arc::downgrade(fs),
             mapping_blocks,
-            mapping_guard,
+            _mapping_guard: mapping_guard,
             held: false,
         };
         reservation.charge_counters(fs);
@@ -5409,7 +5409,7 @@ impl BufferedBlockReservation {
 
 impl Drop for BufferedBlockReservation {
     fn drop(&mut self) {
-        self.mapping_guard = None;
+        self._mapping_guard = None;
         if self.held {
             if let Some(fs) = self.owner.upgrade() {
                 self.release(&fs);
@@ -19094,6 +19094,13 @@ impl Ext2Fs {
         raw: &Ext2InodeRaw,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<usize, FsError> {
+        let inode_type = raw.mode & EXT2_S_IFMT;
+        let inline_symlink = inode_type == EXT2_S_IFLNK
+            && raw.blocks_lo == 0
+            && (raw.size_lo as usize) < core::mem::size_of_val(&raw.block);
+        if !matches!(inode_type, EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK) || inline_symlink {
+            return Ok(0);
+        }
         let bs = self.block_size as usize;
         let first_data = self.superblock.read().first_data_block;
         let max_nodes = MAX_OWNERSHIP_REFERENCES;
@@ -19112,7 +19119,8 @@ impl Ext2Fs {
             const MAX_INTERNAL_LEVELS: usize = extents::EXT4_EXT_MAX_DEPTH as usize;
             let mut level_bufs: [Option<Ext2BlockBuf>; MAX_INTERNAL_LEVELS] =
                 [const { None }; MAX_INTERNAL_LEVELS];
-            let mut stack: [(u16, u16, u16); MAX_INTERNAL_LEVELS] = [(0, 0, 0); MAX_INTERNAL_LEVELS];
+            let mut stack: [(u16, u16, u16); MAX_INTERNAL_LEVELS] =
+                [(0, 0, 0); MAX_INTERNAL_LEVELS];
             let mut nodes = 0usize;
 
             for root_idx in 0..usize::from(root_hdr.entries) {
@@ -19124,7 +19132,10 @@ impl Ext2Fs {
                 let mut cur_block = child_block;
                 let mut cur_depth = child_depth;
                 loop {
-                    let slot = level_bufs[sp].get_or_insert(Ext2BlockBuf::try_new_zeroed(bs)?);
+                    if level_bufs[sp].is_none() {
+                        level_bufs[sp] = Some(Ext2BlockBuf::try_new_zeroed(bs)?);
+                    }
+                    let slot = level_bufs[sp].as_mut().ok_or(FsError::Invalid)?;
                     self.read_physical_block(cur_block, slot)?;
                     let hdr = extents::validate_node(
                         slot,
@@ -19150,7 +19161,8 @@ impl Ext2Fs {
                             let (p_depth, p_next, p_total) = stack[parent_sp];
                             if p_next < p_total {
                                 stack[parent_sp].1 = p_next + 1;
-                                let p_buf = level_bufs[parent_sp].as_ref().ok_or(FsError::Invalid)?;
+                                let p_buf =
+                                    level_bufs[parent_sp].as_ref().ok_or(FsError::Invalid)?;
                                 let idx_entry = extents::decode_idx(p_buf, usize::from(p_next))?;
                                 cur_block = idx_entry.leaf_block()?;
                                 cur_depth = p_depth - 1;
@@ -19212,7 +19224,10 @@ impl Ext2Fs {
         let tind = raw.block[EXT2_TIND_BLOCK];
         if tind != 0 {
             check_blk(tind)?;
-            nodes += 1;
+            nodes = nodes.checked_add(1).ok_or(FsError::Invalid)?;
+            if nodes > max_nodes {
+                return Err(FsError::Invalid);
+            }
             let mut tind_buf = Ext2BlockBuf::try_new_zeroed(bs)?;
             self.read_physical_block(tind, &mut tind_buf)?;
             for i in 0..ptrs_per_block {
@@ -24860,111 +24875,120 @@ impl Ext2Inode {
             }
             break (inode_guard, raw_guard, offset, active_len, snap_gen);
         };
-        let (mapped_page, data): (Option<&PageCacheEntry>, &[u8]) =
-            if let Some((src_page, snap)) = mapped_source {
-                (Some(src_page), &snap[..active_len])
-            } else {
-                (None, data)
-            };
+        enum BufferedLoopOutcome {
+            Done(Result<(usize, u64), FsError>),
+            WritebackAndRetry,
+        }
+        let loop_outcome = 'buffered: {
+            let (mapped_page, write_data): (Option<&PageCacheEntry>, &[u8]) =
+                match mapped_source.as_ref() {
+                    Some((src_page, snap)) => (Some(*src_page), &snap[..active_len]),
+                    None => (None, data),
+                };
 
-        let mut scratch_opt: Option<Ext2MutationScratch> = None;
-        let mut written = 0usize;
-        let mut cursor = offset;
-        let now_sec = ext2_now_timestamp();
+            let mut scratch_opt: Option<Ext2MutationScratch> = None;
+            let mut written = 0usize;
+            let mut cursor = offset;
+            let now_sec = ext2_now_timestamp();
 
-        while written < data.len() {
-            let block_idx = match u32::try_from(cursor / PAGE_SIZE as u64) {
-                Ok(idx) => idx,
-                Err(_) => {
-                    if self.dirty.read().is_empty() {
-                        fs.unregister_dirty_inode(self.cache_id);
-                    }
-                    return if written == 0 {
-                        Err(FsError::Invalid)
-                    } else {
-                        Ok((written, cursor))
-                    };
-                }
-            };
-            let off_in_page = (cursor % PAGE_SIZE as u64) as usize;
-            let to_copy = cmp::min(PAGE_SIZE - off_in_page, data.len() - written);
-
-            let already_present = {
-                let mut dirty = self.dirty.write();
-                if let Ok(pos) = dirty
-                    .pages
-                    .binary_search_by_key(&block_idx, |p| p.block_index)
-                {
-                    dirty.pages[pos].frame.as_mut_slice()[off_in_page..off_in_page + to_copy]
-                        .copy_from_slice(&data[written..written + to_copy]);
-                    true
-                } else {
-                    false
-                }
-            };
-
-            if !already_present {
-                // All spills must preserve the write lock and reuse an admitted
-                // scratch buffer. Only retire a mapped snapshot on full success.
-                let finish = |scratch| {
-                    let result = self.finish_buffered_write_synchronously(
-                        &fs,
-                        offset,
-                        written,
-                        &data[written..],
-                        preserve_mapped_cache,
-                        quota,
-                        scratch,
-                    );
-                    if let (Ok((count, _)), Some(src_page), Some(g)) =
-                        (&result, mapped_page, snap_gen)
-                    {
-                        if *count == data.len() {
-                            let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
+            while written < write_data.len() {
+                let block_idx = match u32::try_from(cursor / PAGE_SIZE as u64) {
+                    Ok(idx) => idx,
+                    Err(_) => {
+                        if self.dirty.read().is_empty() {
+                            fs.unregister_dirty_inode(self.cache_id);
                         }
-                    }
-                    result
-                };
-                let dirty_charge = match DirtyPageCharge::try_new(&fs, cgroup_id) {
-                    Ok(charge) => charge,
-                    Err(_) => {
-                        drop(raw_guard);
-                        return finish(scratch_opt);
+                        break 'buffered BufferedLoopOutcome::Done(if written == 0 {
+                            Err(FsError::Invalid)
+                        } else {
+                            Ok((written, cursor))
+                        });
                     }
                 };
-                let mut frame = match Ext2PageFrame::try_new() {
-                    Ok(frame) => frame,
-                    Err(_) => {
-                        drop(dirty_charge);
-                        drop(raw_guard);
-                        return finish(scratch_opt);
-                    }
-                };
-                let rollback_page = |error: FsError| -> Result<(usize, u64), FsError> {
-                    if self.dirty.read().is_empty() {
-                        fs.unregister_dirty_inode(self.cache_id);
-                    }
-                    if written == 0 {
-                        Err(error)
+                let off_in_page = (cursor % PAGE_SIZE as u64) as usize;
+                let to_copy = cmp::min(PAGE_SIZE - off_in_page, write_data.len() - written);
+
+                let already_present = {
+                    let mut dirty = self.dirty.write();
+                    if let Ok(pos) = dirty
+                        .pages
+                        .binary_search_by_key(&block_idx, |p| p.block_index)
+                    {
+                        dirty.pages[pos].frame.as_mut_slice()[off_in_page..off_in_page + to_copy]
+                            .copy_from_slice(&write_data[written..written + to_copy]);
+                        true
                     } else {
-                        Ok((written, cursor))
+                        false
                     }
                 };
-                // Full page writes need the same hole check as partial writes.
-                // A page already present in the dirty set owns its reservation.
-                let scratch = match scratch_opt.as_mut() {
-                    Some(scratch) => scratch,
-                    None => match Ext2MutationScratch::try_new_admitted(fs.block_size) {
-                        Ok(scratch) => scratch_opt.insert(scratch),
-                        Err(error) => return rollback_page(error),
-                    },
-                };
-                let reservation =
-                    match fs.map_file_block_with_scratch(&raw_guard, block_idx, scratch) {
+
+                if !already_present {
+                    // All spills must preserve the write lock and reuse an admitted
+                    // scratch buffer. Only retire a mapped snapshot on full success.
+                    let finish = |scratch| {
+                        let result = self.finish_buffered_write_synchronously(
+                            &fs,
+                            offset,
+                            written,
+                            &write_data[written..],
+                            preserve_mapped_cache,
+                            quota,
+                            scratch,
+                        );
+                        if let (Ok((count, _)), Some(src_page), Some(g)) =
+                            (&result, mapped_page, snap_gen)
+                        {
+                            if *count == write_data.len() {
+                                let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
+                            }
+                        }
+                        result
+                    };
+                    let dirty_charge = match DirtyPageCharge::try_new(&fs, cgroup_id) {
+                        Ok(charge) => charge,
+                        Err(_) => {
+                            drop(raw_guard);
+                            break 'buffered BufferedLoopOutcome::Done(finish(scratch_opt));
+                        }
+                    };
+                    let mut frame = match Ext2PageFrame::try_new() {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            drop(dirty_charge);
+                            drop(raw_guard);
+                            break 'buffered BufferedLoopOutcome::Done(finish(scratch_opt));
+                        }
+                    };
+                    let rollback_page = |error: FsError| -> Result<(usize, u64), FsError> {
+                        if self.dirty.read().is_empty() {
+                            fs.unregister_dirty_inode(self.cache_id);
+                        }
+                        if written == 0 {
+                            Err(error)
+                        } else {
+                            Ok((written, cursor))
+                        }
+                    };
+                    // Full page writes need the same hole check as partial writes.
+                    // A page already present in the dirty set owns its reservation.
+                    let scratch = match scratch_opt.as_mut() {
+                        Some(scratch) => scratch,
+                        None => match Ext2MutationScratch::try_new_admitted(fs.block_size) {
+                            Ok(scratch) => scratch_opt.insert(scratch),
+                            Err(error) => {
+                                break 'buffered BufferedLoopOutcome::Done(rollback_page(error));
+                            }
+                        },
+                    };
+                    let reservation = match fs
+                        .map_file_block_with_scratch(&raw_guard, block_idx, scratch)
+                    {
                         Ok(Some(phys)) => {
                             if to_copy != PAGE_SIZE {
                                 if let Err(error) = fs.read_block(phys, frame.as_mut_slice()) {
-                                    return rollback_page(error);
+                                    break 'buffered BufferedLoopOutcome::Done(rollback_page(
+                                        error,
+                                    ));
                                 }
                             }
                             None
@@ -24975,7 +24999,7 @@ impl Ext2Inode {
                             drop(dirty_charge);
                             drop(frame);
                             drop(raw_guard);
-                            return finish(scratch_opt);
+                            break 'buffered BufferedLoopOutcome::Done(finish(scratch_opt));
                         }
                         Ok(None) => match BufferedBlockReservation::try_new(
                             &fs, &raw_guard, block_idx, quota, scratch,
@@ -24988,141 +25012,156 @@ impl Ext2Inode {
                                 // unallocated. Flush dirty pages so conservative
                                 // reservations collapse to exact on-disk usage
                                 // before reporting ENOSPC.
-                                let has_local_dirty = !self.dirty.read().pages.is_empty();
+                                let has_local_mapping_dirty =
+                                    self.dirty.read().pages.iter().any(|p| {
+                                        p.reservation.as_ref().is_some_and(|r| r.mapping_blocks > 0)
+                                    });
                                 drop(dirty_charge);
                                 drop(frame);
                                 drop(raw_guard);
-                                if !has_local_dirty
+                                if !has_local_mapping_dirty
                                     && written == 0
                                     && fs.reserved_mapping_bytes.load(Ordering::Acquire) > 0
                                 {
-                                    drop(inode_guard);
-                                    fs.writeback_dirty(4, false);
-                                    fs.ensure_io_healthy()?;
-                                    if mapped_page.is_none() {
-                                        return self.write_mutation_inner_with_quota(
-                                            mode,
-                                            data,
-                                            false,
-                                            None,
-                                            None,
-                                            Some(quota),
-                                        );
+                                    if self.dirty.read().is_empty() {
+                                        fs.unregister_dirty_inode(self.cache_id);
                                     }
-                                    let _reacquired = self.write_lock.lock();
-                                    return finish(scratch_opt);
+                                    drop(inode_guard);
+                                    break 'buffered BufferedLoopOutcome::WritebackAndRetry;
                                 }
-                                return finish(scratch_opt);
+                                break 'buffered BufferedLoopOutcome::Done(finish(scratch_opt));
                             }
-                            Err(error) => return rollback_page(error),
+                            Err(error) => {
+                                break 'buffered BufferedLoopOutcome::Done(rollback_page(error));
+                            }
                         },
-                        Err(error) => return rollback_page(error),
-                    };
-                frame.as_mut_slice()[off_in_page..off_in_page + to_copy]
-                    .copy_from_slice(&data[written..written + to_copy]);
-
-                let mut dirty = self.dirty.write();
-                match dirty
-                    .pages
-                    .binary_search_by_key(&block_idx, |p| p.block_index)
-                {
-                    Ok(pos) => {
-                        dirty.pages[pos].frame = frame;
-                        drop(dirty);
-                        drop(dirty_charge);
-                    }
-                    Err(pos) => {
-                        if dirty.pages.try_reserve(1).is_err() {
-                            drop(dirty);
-                            return rollback_page(FsError::NoMem);
+                        Err(error) => {
+                            break 'buffered BufferedLoopOutcome::Done(rollback_page(error));
                         }
-                        // lint-fallible: PREALLOCATED(try_reserve(1) on previous branch)
-                        dirty.pages.insert(
-                            pos,
-                            Ext2DirtyPage {
-                                block_index: block_idx,
-                                reservation,
-                                frame,
-                                _charge: dirty_charge,
-                                counted_external: false,
-                                flush_dirty_gen: None,
-                            },
-                        );
-                    }
-                }
-            }
-
-            let chunk_end = match cursor.checked_add(to_copy as u64) {
-                Some(end) => end,
-                None => {
-                    return if written == 0 {
-                        Err(FsError::Invalid)
-                    } else {
-                        Ok((written, cursor))
                     };
-                }
-            };
-            let new_size = self.size.load(Ordering::Acquire).max(chunk_end);
-            {
-                let mut dirty = self.dirty.write();
-                dirty.logical_size = dirty.logical_size.max(new_size);
-                dirty.size_dirty = true;
-                dirty.ts = now_sec;
-                dirty.ts_dirty = true;
-            }
-            self.size.store(new_size, Ordering::Release);
-            let cached_dirty = if preserve_mapped_cache {
-                // Writeback snapshot originated from a live `MAP_SHARED` page:
-                // never copy the snapshot back over its source frame (which could
-                // erase newer concurrent stores) and keep external dirty accounting
-                // so `mmap_sync_page` can clear its sampled generation cleanly.
-                false
-            } else {
-                #[cfg(not(any(test, feature = "host_harness")))]
-                let page_copy_opt = {
-                    let dirty = self.dirty.read();
-                    dirty.find_page(block_idx).map(|p| {
-                        let mut copy = [0u8; PAGE_SIZE];
-                        copy.copy_from_slice(p.frame.as_slice());
-                        copy
-                    })
-                };
-                #[cfg(any(test, feature = "host_harness"))]
-                let page_copy_opt: Option<[u8; PAGE_SIZE]> = None;
-                self.publish_or_populate_cached_write(
-                    cursor,
-                    &data[written..written + to_copy],
-                    true,
-                    page_copy_opt.as_ref().map(|a| a.as_slice()),
-                    new_size,
-                )
-            };
-            {
-                let mut dirty = self.dirty.write();
-                if let Ok(pos) = dirty
-                    .pages
-                    .binary_search_by_key(&block_idx, |p| p.block_index)
-                {
-                    let page = &mut dirty.pages[pos];
-                    if cached_dirty && page.counted_external {
-                        page.counted_external = false;
-                        mm::page_cache::sub_external_dirty_pages(1);
-                    } else if !cached_dirty && !page.counted_external {
-                        page.counted_external = true;
-                        mm::page_cache::add_external_dirty_pages(1);
+                    frame.as_mut_slice()[off_in_page..off_in_page + to_copy]
+                        .copy_from_slice(&write_data[written..written + to_copy]);
+
+                    let mut dirty = self.dirty.write();
+                    match dirty
+                        .pages
+                        .binary_search_by_key(&block_idx, |p| p.block_index)
+                    {
+                        Ok(pos) => {
+                            dirty.pages[pos].frame = frame;
+                            drop(dirty);
+                            drop(dirty_charge);
+                        }
+                        Err(pos) => {
+                            if dirty.pages.try_reserve(1).is_err() {
+                                drop(dirty);
+                                break 'buffered BufferedLoopOutcome::Done(rollback_page(
+                                    FsError::NoMem,
+                                ));
+                            }
+                            // lint-fallible: PREALLOCATED(try_reserve(1) on previous branch)
+                            dirty.pages.insert(
+                                pos,
+                                Ext2DirtyPage {
+                                    block_index: block_idx,
+                                    reservation,
+                                    frame,
+                                    _charge: dirty_charge,
+                                    counted_external: false,
+                                    flush_dirty_gen: None,
+                                },
+                            );
+                        }
                     }
                 }
-            }
-            written += to_copy;
-            cursor = chunk_end;
-        }
 
-        if let (Some(src_page), Some(g)) = (mapped_page, snap_gen) {
-            let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
+                let chunk_end = match cursor.checked_add(to_copy as u64) {
+                    Some(end) => end,
+                    None => {
+                        break 'buffered BufferedLoopOutcome::Done(if written == 0 {
+                            Err(FsError::Invalid)
+                        } else {
+                            Ok((written, cursor))
+                        });
+                    }
+                };
+                let new_size = self.size.load(Ordering::Acquire).max(chunk_end);
+                {
+                    let mut dirty = self.dirty.write();
+                    dirty.logical_size = dirty.logical_size.max(new_size);
+                    dirty.size_dirty = true;
+                    dirty.ts = now_sec;
+                    dirty.ts_dirty = true;
+                }
+                self.size.store(new_size, Ordering::Release);
+                let cached_dirty = if preserve_mapped_cache {
+                    // Writeback snapshot originated from a live `MAP_SHARED` page:
+                    // never copy the snapshot back over its source frame (which could
+                    // erase newer concurrent stores) and keep external dirty accounting
+                    // so `mmap_sync_page` can clear its sampled generation cleanly.
+                    false
+                } else {
+                    #[cfg(not(any(test, feature = "host_harness")))]
+                    let page_copy_opt = {
+                        let dirty = self.dirty.read();
+                        dirty.find_page(block_idx).map(|p| {
+                            let mut copy = [0u8; PAGE_SIZE];
+                            copy.copy_from_slice(p.frame.as_slice());
+                            copy
+                        })
+                    };
+                    #[cfg(any(test, feature = "host_harness"))]
+                    let page_copy_opt: Option<[u8; PAGE_SIZE]> = None;
+                    self.publish_or_populate_cached_write(
+                        cursor,
+                        &write_data[written..written + to_copy],
+                        true,
+                        page_copy_opt.as_ref().map(|a| a.as_slice()),
+                        new_size,
+                    )
+                };
+                {
+                    let mut dirty = self.dirty.write();
+                    if let Ok(pos) = dirty
+                        .pages
+                        .binary_search_by_key(&block_idx, |p| p.block_index)
+                    {
+                        let page = &mut dirty.pages[pos];
+                        if cached_dirty && page.counted_external {
+                            page.counted_external = false;
+                            mm::page_cache::sub_external_dirty_pages(1);
+                        } else if !cached_dirty && !page.counted_external {
+                            page.counted_external = true;
+                            mm::page_cache::add_external_dirty_pages(1);
+                        }
+                    }
+                }
+                written += to_copy;
+                cursor = chunk_end;
+            }
+
+            if let (Some(src_page), Some(g)) = (mapped_page, snap_gen) {
+                let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
+            }
+            drop(raw_guard);
+            drop(inode_guard);
+            BufferedLoopOutcome::Done(Ok((written, cursor)))
+        };
+        match loop_outcome {
+            BufferedLoopOutcome::Done(res) => res,
+            BufferedLoopOutcome::WritebackAndRetry => {
+                fs.writeback_dirty(4, false);
+                fs.ensure_io_healthy()?;
+                self.write_mutation_inner_with_quota(
+                    mode,
+                    if mapped_source.is_some() { &[] } else { data },
+                    false,
+                    None,
+                    mapped_source,
+                    Some(quota),
+                )
+            }
         }
-        drop(raw_guard);
-        drop(inode_guard);
-        Ok((written, cursor))
     }
 
     /// Mapped blocks retain the ordered in-place update path, while
