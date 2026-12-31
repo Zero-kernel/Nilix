@@ -3017,13 +3017,17 @@ impl ProcPidMapsOpenInode {
                     .map_err(|_| FsError::NoMem)?;
             }
             let heap_info = if !heap_emitted {
-                snapshot_brk_heap_range(mm.brk_start, mm.brk).map(|(lo, hi)| {
-                    let madv = match self.kind {
-                        MapsStreamKind::Maps => 0u8,
-                        MapsStreamKind::Smaps => mm.query_madv_flags(lo as usize),
-                    };
-                    (lo, hi, madv)
-                })
+                snapshot_brk_heap_range(mm.brk_start, mm.brk)
+                    .filter(|&(lo, _)| lo >= next_addr as u64)
+                    .map(|(lo, hi)| {
+                        let madv = match self.kind {
+                            MapsStreamKind::Maps => 0u8,
+                            MapsStreamKind::Smaps => {
+                                range_madv_flags_union(&mm, lo as usize, hi as usize)
+                            }
+                        };
+                        (lo, hi, madv)
+                    })
             } else {
                 None
             };
@@ -3227,7 +3231,9 @@ impl ProcPidMapsOpenInode {
             .map(|(lo, hi)| {
                 let madv = match self.kind {
                     MapsStreamKind::Maps => 0u8,
-                    MapsStreamKind::Smaps => mm.query_madv_flags(lo as usize),
+                    MapsStreamKind::Smaps => {
+                        range_madv_flags_union(&mm, lo as usize, hi as usize)
+                    }
                 };
                 (lo, hi, madv)
             })
@@ -3545,6 +3551,7 @@ impl Inode for ProcPidMapsOpenInode {
                         let mut st = self.cursor.lock();
                         if st.file_offset == expected_offset
                             && st.stage == (MapsStreamStage::Vmas { next_addr })
+                            && st.heap_emitted == heap_emitted
                         {
                             if st.pending_pos >= st.pending.len() {
                                 if let Some(c) = chunk.take() {
@@ -3572,6 +3579,7 @@ impl Inode for ProcPidMapsOpenInode {
                                 let st = self.cursor.lock();
                                 if st.file_offset != expected_offset
                                     || st.stage != (MapsStreamStage::Vmas { next_addr })
+                                    || st.heap_emitted != heap_emitted
                                 {
                                     continue;
                                 }
@@ -3590,6 +3598,7 @@ impl Inode for ProcPidMapsOpenInode {
                                 let mut st = self.cursor.lock();
                                 if st.file_offset == expected_offset
                                     && st.stage == (MapsStreamStage::Vmas { next_addr })
+                                    && st.heap_emitted == heap_emitted
                                 {
                                     old_pending = core::mem::replace(&mut st.pending, combined);
                                     st.pending_pos = 0;
@@ -12814,6 +12823,22 @@ fn snapshot_brk_heap_range(brk_start: usize, brk: usize) -> Option<(u64, u64)> {
     (hi > lo).then_some((lo, hi))
 }
 
+fn range_madv_flags_union(mm: &kernel_core::process::MmState, lo: usize, hi: usize) -> u8 {
+    if lo >= hi || mm.madv_flags.is_empty() {
+        return 0;
+    }
+    let mut flags = 0u8;
+    if let Some((&_ps, &(pe, pm))) = mm.madv_flags.range(..lo).next_back() {
+        if pe > lo {
+            flags |= pm;
+        }
+    }
+    for (&_ms, &(_me, mmask)) in mm.madv_flags.range(lo..hi) {
+        flags |= mmask;
+    }
+    flags
+}
+
 fn format_maps_heap_line(out: &mut AdmittedString, start: u64, end: u64) -> Result<(), FsError> {
     write!(
         out,
@@ -13208,13 +13233,13 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                 .map_err(|_| FsError::NoMem)?;
         }
         let heap = snapshot_brk_heap_range(mm.brk_start, mm.brk)
-            .map(|(lo, hi)| (lo, hi, mm.query_madv_flags(lo as usize)));
+            .map(|(lo, hi)| (lo, hi, range_madv_flags_union(&mm, lo as usize, hi as usize)));
         let stack = snapshot_user_stack_range(
             mm.stack_floor_committed,
             mm.stack_top,
             proc.user_stack.map(|s| s.as_u64()),
         )
-        .map(|(lo, hi)| (lo, hi, mm.query_madv_flags(lo as usize)));
+        .map(|(lo, hi)| (lo, hi, range_madv_flags_union(&mm, lo as usize, hi as usize)));
         Ok::<_, FsError>((regions, heap, stack))
     })??;
 
