@@ -806,6 +806,9 @@ struct VirtioFsNodeState {
     ctime_nsec: AtomicI64,
     nlookup: AtomicU64,
     attr_valid_until_ns: AtomicU64,
+    /// Per-inode sleepable lock serializing concurrent `O_APPEND`
+    /// `stat() + rlimit_clamp + write_at()` sequences across threads.
+    append_lock: crate::traits::SleepableInodeLock,
 }
 
 impl VirtioFsNodeState {
@@ -1056,6 +1059,36 @@ impl Inode for VirtioFsInode {
         res
     }
 
+    fn append_write(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
+        self.append_write_limited(data, u64::MAX, None, false)?
+            .ok_or(FsError::FileTooBig)
+    }
+
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        _sync: bool,
+    ) -> Result<Option<(usize, u64)>, FsError> {
+        if self.node.file_mode().is_dir() {
+            return Err(FsError::IsDir);
+        }
+        let _append_guard = self.node.append_lock.lock();
+        let st = self.stat()?;
+        let Some(allowed) = crate::traits::rlimit_fsize_clamp_len(
+            max_file_size,
+            st.size,
+            data.len(),
+            direct_align,
+        ) else {
+            return Ok(None);
+        };
+        let n = self.write_at(st.size, &data[..allowed])?;
+        let new_end = st.size.checked_add(n as u64).ok_or(FsError::Invalid)?;
+        Ok(Some((n, new_end)))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1204,6 +1237,36 @@ impl Inode for VirtioFsOpenInode {
         let new_end = offset.saturating_add(written as u64);
         let _ = self.node.size.fetch_max(new_end, Ordering::AcqRel);
         Ok(written)
+    }
+
+    fn append_write(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
+        self.append_write_limited(data, u64::MAX, None, false)?
+            .ok_or(FsError::FileTooBig)
+    }
+
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        _sync: bool,
+    ) -> Result<Option<(usize, u64)>, FsError> {
+        if self.is_dir() {
+            return Err(FsError::IsDir);
+        }
+        let _append_guard = self.node.append_lock.lock();
+        let st = self.stat()?;
+        let Some(allowed) = crate::traits::rlimit_fsize_clamp_len(
+            max_file_size,
+            st.size,
+            data.len(),
+            direct_align,
+        ) else {
+            return Ok(None);
+        };
+        let n = self.write_at(st.size, &data[..allowed])?;
+        let new_end = st.size.checked_add(n as u64).ok_or(FsError::Invalid)?;
+        Ok(Some((n, new_end)))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1596,6 +1659,7 @@ impl VirtioFs {
             // Start expired so the first `stat` fetches the real exported root
             // directory mode, owner, and timestamps via `FUSE_GETATTR`.
             attr_valid_until_ns: AtomicU64::new(0),
+            append_lock: crate::traits::SleepableInodeLock::new(),
         })
         .map_err(|_| FsError::NoMem)?;
 
@@ -1703,6 +1767,7 @@ impl VirtioFs {
             ctime_nsec: AtomicI64::new(attr.ctime_nsec),
             nlookup: AtomicU64::new(0),
             attr_valid_until_ns: AtomicU64::new(valid_until),
+            append_lock: crate::traits::SleepableInodeLock::new(),
         })
         .map_err(|_| FsError::NoMem)?;
         let entry = Box::try_new(NodeEntry {

@@ -1173,6 +1173,13 @@ pub trait Inode: Send + Sync {
         self.append_write(data)
     }
 
+    /// Check immutable/memfd write seals (`F_SEAL_WRITE`, `F_SEAL_FUTURE_WRITE`,
+    /// `F_SEAL_GROW`) BEFORE `RLIMIT_FSIZE` checks so sealed memfds return
+    /// `EPERM` without delivering `SIGXFSZ`.
+    fn check_write_seals(&self, _may_grow: bool) -> Result<(), FsError> {
+        Ok(())
+    }
+
     /// Atomic `O_APPEND` write enforcing `RLIMIT_FSIZE` (`max_file_size`)
     /// against the live inode EOF under the inode's write serialization lock.
     ///
@@ -2451,6 +2458,71 @@ pub struct SharedFileOffsetGuard<'a> {
 /// RAII guard for the sleepable per-OFD `f_pos` mutex.
 pub(crate) struct SharedFilePosGuard<'a> {
     offset: &'a SharedFileOffset,
+}
+
+/// Sleepable per-inode mutual exclusion lock (4 bytes, allocation-free) used
+/// by blocking filesystems (`FuseInode`, `VirtioFsNodeState`) to serialize
+/// concurrent `O_APPEND` `stat() + rlimit_clamp + write_at()` sequences
+/// atomically without holding a spinlock across blocking daemon RPCs.
+pub(crate) struct SleepableInodeLock(AtomicU32);
+
+pub(crate) struct SleepableInodeLockGuard<'a> {
+    lock: &'a SleepableInodeLock,
+}
+
+impl SleepableInodeLock {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    #[inline]
+    fn wait_key(&self) -> kernel_core::wait_key::WaitKey {
+        kernel_core::wait_key::WaitKey::FilePos(&self.0 as *const AtomicU32 as u64)
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> SleepableInodeLockGuard<'_> {
+        if self
+            .0
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return SleepableInodeLockGuard { lock: self };
+        }
+        self.lock_slow()
+    }
+
+    #[cold]
+    fn lock_slow(&self) -> SleepableInodeLockGuard<'_> {
+        let wkey = self.wait_key();
+        let wait_guard = kernel_core::wait_key::PollWaitGuard::try_acquire(&[wkey]);
+        loop {
+            if let Some(ref guard) = wait_guard {
+                guard.prepare_scan();
+            }
+            if self.0.swap(2, Ordering::Acquire) == 0 {
+                return SleepableInodeLockGuard { lock: self };
+            }
+            if let Some(ref guard) = wait_guard {
+                guard.wait_or_yield();
+            } else {
+                #[cfg(target_os = "none")]
+                kernel_core::scheduler_hook::drain_and_force_reschedule();
+                #[cfg(not(target_os = "none"))]
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+impl Drop for SleepableInodeLockGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.lock.0.swap(0, Ordering::Release) == 2 {
+            kernel_core::wait_key::wake_wait_key(self.lock.wait_key());
+        }
+    }
 }
 
 impl Drop for SharedFilePosGuard<'_> {
@@ -5065,10 +5137,13 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
+        let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
+            && (rwf_flags & RWF_NOAPPEND == 0);
+        self.inode
+            .check_write_seals(append)
+            .map_err(SyscallError::from)?;
         if cur_flags.is_direct() {
             if let Some(align) = self.inode.direct_io_align() {
-                let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
-                    && (rwf_flags & RWF_NOAPPEND == 0);
                 if append && self.seekable {
                     if let Ok(st) = self.inode.stat() {
                         if !st.size.is_multiple_of(align as u64) {
@@ -5975,6 +6050,15 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         };
         let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
             && (rwf_flags & RWF_NOAPPEND == 0);
+        let may_grow = !buf.is_empty()
+            && (append
+                || self.inode.stat().is_ok_and(|st| {
+                    let snap_off = *self.offset.lock();
+                    snap_off.saturating_add(buf.len() as u64) > st.size
+                }));
+        self.inode
+            .check_write_seals(may_grow)
+            .map_err(SyscallError::from)?;
         if let Some(align) = direct_align {
             if !buf.is_empty() {
                 if !buf.len().is_multiple_of(align) {
@@ -6283,6 +6367,15 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         // Linux 6.9+ RWF_NOAPPEND overrides O_APPEND for this positioned write.
         let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
             && (rwf_flags & RWF_NOAPPEND == 0);
+        let may_grow = !data.is_empty()
+            && (append
+                || self
+                    .inode
+                    .stat()
+                    .is_ok_and(|st| offset.saturating_add(data.len() as u64) > st.size));
+        self.inode
+            .check_write_seals(may_grow)
+            .map_err(SyscallError::from)?;
         if let Some(align) = direct_align {
             if !data.is_empty() {
                 if !data.len().is_multiple_of(align) {

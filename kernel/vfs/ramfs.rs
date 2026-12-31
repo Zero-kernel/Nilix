@@ -4607,7 +4607,7 @@ impl RamFsInode {
         direct_align: Option<usize>,
         eof_align: Option<u64>,
         max_file_size: Option<u64>,
-    ) -> Result<(usize, u64), FsError> {
+    ) -> Result<Option<(usize, u64)>, FsError> {
         if let Some(align) = direct_align {
             if !data_in.is_empty() && !data_in.len().is_multiple_of(align) {
                 return Err(FsError::Invalid);
@@ -4650,13 +4650,14 @@ impl RamFsInode {
                         }
                     }
                     let slice = if let Some(limit) = max_file_size {
-                        let allowed = crate::traits::rlimit_fsize_clamp_len(
+                        let Some(allowed) = crate::traits::rlimit_fsize_clamp_len(
                             limit,
                             off,
                             data_in.len(),
                             direct_align,
-                        )
-                        .ok_or(FsError::FileTooBig)?;
+                        ) else {
+                            return Ok(None);
+                        };
                         &data_in[..allowed]
                     } else {
                         data_in
@@ -4732,13 +4733,13 @@ impl RamFsInode {
                     self.ensure_registered_for_swap();
                 }
 
-                Ok((data_in.len(), required_len))
+                Ok(Some((data_in.len(), required_len)))
             }
             NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
-                (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok((data_in.len(), 0)),
+                (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok(Some((data_in.len(), 0))),
                 (1, 7) => Err(FsError::NoSpace),
                 (5, 0) | (5, 1) => {
-                    crate::devfs::write_console_inode_bytes(data_in, false).map(|n| (n, 0))
+                    crate::devfs::write_console_inode_bytes(data_in, false).map(|n| Some((n, 0)))
                 }
                 _ => Err(FsError::NoDevice),
             },
@@ -5951,16 +5952,32 @@ impl Inode for RamFsInode {
     }
 
     // Atomic append write with inode-level serialization
+    fn check_write_seals(&self, may_grow: bool) -> Result<(), FsError> {
+        if let Some(ref seal_lock) = self.memfd_seals {
+            let seals = seal_lock.lock().seals;
+            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                return Err(FsError::NotPermitted);
+            }
+            if may_grow && (seals & F_SEAL_GROW) != 0 {
+                return Err(FsError::NotPermitted);
+            }
+        }
+        Ok(())
+    }
+
     fn append_write(&self, data_in: &[u8]) -> Result<(usize, u64), FsError> {
-        self.append_write_inner(data_in, None, None, None)
+        self.append_write_inner(data_in, None, None, None)?
+            .ok_or(FsError::FileTooBig)
     }
 
     fn append_write_aligned(&self, data_in: &[u8], align: u64) -> Result<(usize, u64), FsError> {
-        self.append_write_inner(data_in, None, Some(align), None)
+        self.append_write_inner(data_in, None, Some(align), None)?
+            .ok_or(FsError::FileTooBig)
     }
 
     fn append_write_direct(&self, data: &[u8], _sync: bool) -> Result<(usize, u64), FsError> {
-        self.append_write_inner(data, self.direct_io_align(), None, None)
+        self.append_write_inner(data, self.direct_io_align(), None, None)?
+            .ok_or(FsError::FileTooBig)
     }
 
     fn append_write_limited(
@@ -5971,11 +5988,7 @@ impl Inode for RamFsInode {
         _sync: bool,
     ) -> Result<Option<(usize, u64)>, FsError> {
         let align = direct_align.and_then(|_| self.direct_io_align());
-        match self.append_write_inner(data, align, None, Some(max_file_size)) {
-            Ok(pair) => Ok(Some(pair)),
-            Err(FsError::FileTooBig) => Ok(None),
-            Err(e) => Err(e),
-        }
+        self.append_write_inner(data, align, None, Some(max_file_size))
     }
 
     fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
