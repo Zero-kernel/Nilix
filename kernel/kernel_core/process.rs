@@ -2087,6 +2087,68 @@ impl SharedFilePages {
     }
 
     /// Harvest hardware PTE `DIRTY` bits for `[range_start, range_end)` of a
+    /// Mark a single unmapped `MAP_SHARED` file page dirty in `PAGE_CACHE`
+    /// when its atomically-cleared leaf PTE had `PageTableFlags::DIRTY` set.
+    ///
+    /// Must be called outside `PT_LOCK` / `IF=0`, strictly after TLB shootdown
+    /// and before `stage_dirty_shared_pages()`.
+    pub fn mark_dirty_for_unmapped_page(
+        &self,
+        vma_base: usize,
+        vma_file_offset: u64,
+        page_va: usize,
+        phys_addr: u64,
+    ) {
+        if !self.writable.load(Ordering::Acquire) || page_va < vma_base {
+            return;
+        }
+        let vma_file_page = vma_file_offset / 0x1000;
+        let Some(base_slot_u64) = vma_file_page.checked_sub(self.base_file_page) else {
+            return;
+        };
+        let slot_idx = (base_slot_u64 as usize).saturating_add((page_va - vma_base) / 0x1000);
+        if let Some(page) = self.slot_get(slot_idx) {
+            if page.physical_address() == (phys_addr & !0xfff) {
+                mm::PAGE_CACHE.mark_dirty(&page);
+            }
+        }
+    }
+
+    /// Mark all pages flagged in a 512-bit chunk bitmap (covering up to one 2 MiB
+    /// chunk starting at `chunk_base`) dirty in `PAGE_CACHE`.
+    ///
+    /// Must be called outside `PT_LOCK` / `IF=0`, strictly after TLB shootdown
+    /// and before `stage_dirty_shared_pages()`.
+    pub fn mark_dirty_from_bitmap(
+        &self,
+        vma_base: usize,
+        vma_file_offset: u64,
+        chunk_base: usize,
+        dirty_bitmap: &[u64; 8],
+    ) {
+        if !self.writable.load(Ordering::Acquire) || chunk_base < vma_base {
+            return;
+        }
+        let vma_file_page = vma_file_offset / 0x1000;
+        let Some(base_slot_u64) = vma_file_page.checked_sub(self.base_file_page) else {
+            return;
+        };
+        let chunk_slot_base =
+            (base_slot_u64 as usize).saturating_add((chunk_base - vma_base) / 0x1000);
+        for (word_idx, &word) in dirty_bitmap.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let slot_idx = chunk_slot_base.saturating_add(word_idx * 64 + bit);
+                if let Some(page) = self.slot_get(slot_idx) {
+                    mm::PAGE_CACHE.mark_dirty(&page);
+                }
+            }
+        }
+    }
+
+    /// Walk hardware PTEs in `[range_start, range_end)` belonging to this
     /// writable `MAP_SHARED` file VMA anchored at `(vma_base, vma_file_offset)`
     /// in address space `root_phys`, transferring each dirty PTE into
     /// `PAGE_CACHE.mark_dirty`. Computes the `self.pages` slot offset from
@@ -4997,6 +5059,27 @@ impl MmState {
             .saturating_add(u64::from(self.elf_unfaulted_pages).saturating_mul(4096))
     }
 
+    /// Total virtual address space size in bytes (Linux `mm->total_vm`),
+    /// summing all VMAs in `mmap_regions` (including `PROT_NONE` reservations
+    /// and shared file mappings), the current + pending `brk` heap, and ELF
+    /// image/stack bytes.
+    ///
+    /// Computed on demand when `RLIMIT_AS != RLIM_INFINITY` so the common
+    /// unlimited path incurs no overhead and `MmState` size stays within the
+    /// 888-byte 1x boot budget.
+    pub fn total_as_bytes(&self) -> u64 {
+        let mut vma_bytes = 0u64;
+        for entry in self.mmap_regions.values() {
+            vma_bytes = vma_bytes.saturating_add(entry.len() as u64);
+        }
+        let brk_top = (self.brk.saturating_add(0xfff)) & !0xfff;
+        let brk_bytes = brk_top.saturating_sub(self.brk_start) as u64;
+        vma_bytes
+            .saturating_add(brk_bytes)
+            .saturating_add(self.brk_pending_growth)
+            .saturating_add(self.elf_as_bytes())
+    }
+
     /// Account a newly faulted 4 KiB demand page into `elf_charged_bytes`,
     /// transferring one page out of `elf_unfaulted_pages` for `DemandSource::Elf`
     /// faults so `elf_as_bytes()` remains invariant across demand BSS / ELF faults.
@@ -7154,6 +7237,7 @@ pub const RLIM_INFINITY: u64 = u64::MAX;
 pub const RLIMIT_NLIMITS: usize = 16;
 
 // Linux x86-64 resource indices (the ones referenced by name; the array spans 0..16).
+pub const RLIMIT_DATA: usize = 2;
 pub const RLIMIT_STACK: usize = 3;
 pub const RLIMIT_CORE: usize = 4;
 pub const RLIMIT_NPROC: usize = 6;
