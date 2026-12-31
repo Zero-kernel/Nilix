@@ -1722,7 +1722,10 @@ pub fn mediate_file_create_lazy_hash(
         let p = policy();
         let (res, audit_hash) = if p.has_path_hash_hooks() {
             let name_hash = compute_hash();
-            (p.file_create(task, parent_inode, name_hash, mode), name_hash)
+            (
+                p.file_create(task, parent_inode, name_hash, mode),
+                name_hash,
+            )
         } else {
             let res = p.file_create(task, parent_inode, 0, mode);
             let audit_hash = if res.is_err() { compute_hash() } else { 0 };
@@ -2944,12 +2947,14 @@ mod syscall_fastpath_tests {
         assert!(!has_path_hash_hooks());
         let subject = ProcessCtx::new(99, 99, 1000, 1000, 0, 0);
         let hash_calls = AtomicUsize::new(0);
-        assert!(mediate_file_open_lazy_hash(&subject, 42, OpenFlags(0), 0, || {
-            // Test-only counter, never an identity. lint-fetch-add: allow
-            hash_calls.fetch_add(1, Ordering::Relaxed);
-            0xdead_beef
-        })
-        .is_ok());
+        assert!(
+            mediate_file_open_lazy_hash(&subject, 42, OpenFlags(0), 0, || {
+                // Test-only counter, never an identity. lint-fetch-add: allow
+                hash_calls.fetch_add(1, Ordering::Relaxed);
+                0xdead_beef
+            })
+            .is_ok()
+        );
         assert!(mediate_file_create_lazy_hash(&subject, 42, 0o644, || {
             // Test-only counter, never an identity. lint-fetch-add: allow
             hash_calls.fetch_add(1, Ordering::Relaxed);
@@ -2964,12 +2969,14 @@ mod syscall_fastpath_tests {
 
         set_policy(&DENY_ALL);
         assert!(has_path_hash_hooks());
-        assert!(mediate_file_open_lazy_hash(&subject, 42, OpenFlags(0), 0, || {
-            // Test-only counter, never an identity. lint-fetch-add: allow
-            hash_calls.fetch_add(1, Ordering::Relaxed);
-            0x1234_5678
-        })
-        .is_err());
+        assert!(
+            mediate_file_open_lazy_hash(&subject, 42, OpenFlags(0), 0, || {
+                // Test-only counter, never an identity. lint-fetch-add: allow
+                hash_calls.fetch_add(1, Ordering::Relaxed);
+                0x1234_5678
+            })
+            .is_err()
+        );
         assert_eq!(
             hash_calls.load(Ordering::Relaxed),
             1,

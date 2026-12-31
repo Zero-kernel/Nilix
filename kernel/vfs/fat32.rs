@@ -5666,10 +5666,13 @@ impl Fat32Inode {
             if dead {
                 let is_unlinked = st.metas.get(&self.ino).is_some_and(|m| m.unlinked);
                 if is_unlinked {
-                    // Retain the `st.metas` entry as an allocation-free
-                    // retiring-identity reservation while watch destruction runs
-                    // outside `fs.state.lock()` so `get_or_insert_inode_locked`
-                    // cannot hand out `self.ino` to a newly created entry first.
+                    // Claim exclusive deferred retirement by removing `st.inodes`
+                    // now (matching synchronous unlink/rename retirement) while
+                    // retaining `st.metas` as an allocation-free identity
+                    // reservation across `notify_inode_destroyed` outside locks,
+                    // preventing any racing stale drop from double-retiring or
+                    // recycling `self.ino` prematurely.
+                    st.inodes.remove(&self.ino);
                     let cluster_to_free = st
                         .metas
                         .get_mut(&self.ino)
@@ -5715,12 +5718,7 @@ impl Fat32Inode {
             let mut retired_meta: Option<Fat32InodeMeta> = None;
             {
                 let mut st = fs.state.lock();
-                if st
-                    .inodes
-                    .get(&self.ino)
-                    .is_some_and(|w| w.strong_count() == 0)
-                {
-                    st.inodes.remove(&self.ino);
+                if !st.inodes.contains_key(&self.ino) {
                     retired_meta = st.metas.remove(&self.ino);
                 }
             }

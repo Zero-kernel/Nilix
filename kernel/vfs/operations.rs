@@ -723,7 +723,10 @@ impl OpenFdBreadcrumbCleanup {
         // parent inode Arcs BEFORE committing so no Arc is dropped under locks.
         let needed = count.saturating_mul(2);
         let current_total = self.inline_len.saturating_add(self.overflow.len());
-        let planned_total = self.reserved_total.max(current_total).saturating_add(needed);
+        let planned_total = self
+            .reserved_total
+            .max(current_total)
+            .saturating_add(needed);
         let overflow_target = planned_total.saturating_sub(self.inline.len());
         let overflow_additional = overflow_target.saturating_sub(self.overflow.len());
         if overflow_additional > 0 {
@@ -4519,6 +4522,10 @@ impl Vfs {
         case_insensitive: bool,
         mut cleanup: OpenFdBreadcrumbCleanup,
     ) -> OpenFdBreadcrumbCleanup {
+        // Reset pre-commit reservation counter before any commit-time top-up
+        // so unchanged open-FD counts are never double-counted (already-reserved
+        // `overflow` capacity is preserved and reused without allocation).
+        cleanup.reserved_total = 0;
         let _ = cleanup.try_reserve_for_inode(shared, fs_id, src_ino);
         Self::notify_open_fd_renamed_into(
             shared,
@@ -4626,6 +4633,7 @@ impl Vfs {
         case_insensitive: bool,
         mut cleanup: OpenFdBreadcrumbCleanup,
     ) -> OpenFdBreadcrumbCleanup {
+        cleanup.reserved_total = 0;
         let _ = cleanup.try_reserve_for_inode(shared, fs_id, ino_a);
         if ino_b != ino_a {
             let _ = cleanup.try_reserve_for_inode(shared, fs_id, ino_b);
@@ -71417,6 +71425,7 @@ mod tests {
                     new_parent: root_mount.clone(),
                     new_name: crate::path::ExecEntryName::try_new("FOO.TXT").unwrap(),
                     source: Arc::clone(&root_inode),
+                    dest_meta: None,
                     dest: None,
                     dest_last_link: false,
                     case_only_rename: true,
