@@ -694,3 +694,9 @@ pub fn platform_sysfs_hooks() -> Option<PlatformSysfsHooks> {
 pub fn durable_audit_sink_stats() -> Option<audit::durable_sink::AuditSinkStats> {
     audit::durable_sink::global_durable_sink_stats()
 }
+
+/// Read retained 256-byte `AUDT`/`AGAP` frames from the global staged audit
+/// sink for `/sys/kernel/audit_sink_log` (`CAP_AUDIT_READ`-gated in `sysfs`).
+pub fn read_durable_audit_sink_at(offset: u64, dst: &mut [u8]) -> Option<usize> {
+    audit::durable_sink::read_global_durable_sink(offset, dst)
+}

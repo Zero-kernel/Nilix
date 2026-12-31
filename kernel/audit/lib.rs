@@ -240,6 +240,24 @@ pub enum AuditKind {
     Internal = 7,
 }
 
+impl AuditKind {
+    /// Decode a wire discriminant byte back into an [`AuditKind`].
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Syscall),
+            1 => Some(Self::Ipc),
+            2 => Some(Self::Fs),
+            3 => Some(Self::Process),
+            4 => Some(Self::Signal),
+            5 => Some(Self::Security),
+            6 => Some(Self::Network),
+            7 => Some(Self::Internal),
+            _ => None,
+        }
+    }
+}
+
 /// Outcome of the audited operation
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -252,6 +270,20 @@ pub enum AuditOutcome {
     Error = 2,
     /// Informational event (no operation)
     Info = 3,
+}
+
+impl AuditOutcome {
+    /// Decode a wire discriminant byte back into an [`AuditOutcome`].
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Success),
+            1 => Some(Self::Denied),
+            2 => Some(Self::Error),
+            3 => Some(Self::Info),
+            _ => None,
+        }
+    }
 }
 
 // ============================================================================
@@ -532,6 +564,25 @@ pub enum AuditObject {
         /// Parent namespace ID (0 if root)
         parent_id: u64,
     },
+}
+
+impl AuditObject {
+    /// Canonical single-source-of-truth wire and HMAC discriminant byte
+    /// shared across HMAC hashing, `AuditExportRecord`, and 256-byte durable
+    /// sink wire frames (#431 `audit-9`).
+    #[inline]
+    pub const fn discriminant(&self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Path { .. } => 1,
+            Self::Endpoint { .. } => 2,
+            Self::Process { .. } => 3,
+            Self::Capability { .. } => 4,
+            Self::Socket { .. } => 5,
+            Self::Memory { .. } => 6,
+            Self::Namespace { .. } => 7,
+        }
+    }
 }
 
 // ============================================================================
@@ -1011,9 +1062,9 @@ fn serialize_event_payload_after_prefix(
     pos += 12;
 
     // Object
+    buf[pos] = event.object.discriminant();
     match &event.object {
         AuditObject::None => {
-            buf[pos] = 0;
             pos += 1;
         }
         AuditObject::Path {
@@ -1021,25 +1072,21 @@ fn serialize_event_payload_after_prefix(
             mode,
             path_hash,
         } => {
-            buf[pos] = 1;
             buf[pos + 1..pos + 9].copy_from_slice(&inode.to_le_bytes());
             buf[pos + 9..pos + 13].copy_from_slice(&mode.to_le_bytes());
             buf[pos + 13..pos + 21].copy_from_slice(&path_hash.to_le_bytes());
             pos += 21;
         }
         AuditObject::Endpoint { id } => {
-            buf[pos] = 2;
             buf[pos + 1..pos + 9].copy_from_slice(&id.to_le_bytes());
             pos += 9;
         }
         AuditObject::Process { pid, signal } => {
-            buf[pos] = 3;
             buf[pos + 1..pos + 5].copy_from_slice(&pid.to_le_bytes());
             buf[pos + 5..pos + 9].copy_from_slice(&signal.unwrap_or(0).to_le_bytes());
             pos += 9;
         }
         AuditObject::Capability { cap_id } => {
-            buf[pos] = 4;
             buf[pos + 1..pos + 9].copy_from_slice(&cap_id.to_le_bytes());
             pos += 9;
         }
@@ -1050,7 +1097,6 @@ fn serialize_event_payload_after_prefix(
             remote_addr,
             remote_port,
         } => {
-            buf[pos] = 5;
             buf[pos + 1] = *proto;
             buf[pos + 2..pos + 10].copy_from_slice(&local_addr.to_le_bytes());
             buf[pos + 10..pos + 12].copy_from_slice(&local_port.to_le_bytes());
@@ -1059,7 +1105,6 @@ fn serialize_event_payload_after_prefix(
             pos += 22;
         }
         AuditObject::Memory { vaddr, size, prot } => {
-            buf[pos] = 6;
             buf[pos + 1..pos + 9].copy_from_slice(&vaddr.to_le_bytes());
             buf[pos + 9..pos + 17].copy_from_slice(&size.to_le_bytes());
             buf[pos + 17..pos + 21].copy_from_slice(&prot.to_le_bytes());
@@ -1070,7 +1115,6 @@ fn serialize_event_payload_after_prefix(
             ns_type,
             parent_id,
         } => {
-            buf[pos] = 7;
             buf[pos + 1..pos + 9].copy_from_slice(&ns_id.to_le_bytes());
             buf[pos + 9..pos + 13].copy_from_slice(&ns_type.to_le_bytes());
             buf[pos + 13..pos + 21].copy_from_slice(&parent_id.to_le_bytes());
@@ -2404,19 +2448,10 @@ impl AuditExportRecord {
     /// Serialized size in bytes.
     pub const SIZE: usize = 136;
 
-    /// Map an `AuditObject` to its discriminant byte.
+    /// Map an `AuditObject` to its canonical discriminant byte (matches HMAC encoding).
     #[inline]
     fn object_disc(obj: &AuditObject) -> u8 {
-        match obj {
-            AuditObject::None => 0,
-            AuditObject::Path { .. } => 1,
-            AuditObject::Endpoint { .. } => 2,
-            AuditObject::Process { .. } => 3,
-            AuditObject::Socket { .. } => 4,
-            AuditObject::Memory { .. } => 5,
-            AuditObject::Capability { .. } => 6,
-            AuditObject::Namespace { .. } => 7,
-        }
+        obj.discriminant()
     }
 
     /// Convert an `AuditEvent` into the fixed-size export representation.
@@ -2993,11 +3028,13 @@ pub const fn is_security_relevant_syscall(
         | 444 | 446 => true,
         // Mutating prctl (read-only PR_GET_* queries do not alter security state)
         157 => !matches!(arg0, 2 | 3 | 7 | 16 | 21 | 23 | 30 | 37 | 39 | 52),
-        // DAC mode/ownership/device-node mutations, mounts (incl. New Mount API), swap admin,
-        // chroot/fchroot, namespaces, kernel/system/time/kexec/iopl admin
-        90 | 91 | 92 | 93 | 94 | 133 | 155 | 161 | 164 | 165 | 166 | 167 | 168 | 169 | 170
-        | 171 | 172 | 173 | 175 | 176 | 227 | 246 | 259 | 260 | 268 | 272 | 304 | 308 | 313
-        | 320 | 321 | 428 | 429 | 430 | 431 | 432 | 433 | 442 | 452 | 467 | 472 => true,
+        // DAC mode/ownership/xattr/device-node mutations, mounts (incl. New Mount API),
+        // process accounting (acct=163), swap admin, chroot/fchroot, namespaces,
+        // kernel/system/time/kexec/iopl admin (#431 `audit-11`)
+        90 | 91 | 92 | 93 | 94 | 133 | 155 | 161 | 163 | 164 | 165 | 166 | 167 | 168 | 169
+        | 170 | 171 | 172 | 173 | 175 | 176 | 188 | 189 | 190 | 197 | 198 | 199 | 227 | 246
+        | 259 | 260 | 268 | 272 | 304 | 308 | 313 | 320 | 321 | 428 | 429 | 430 | 431 | 432
+        | 433 | 442 | 452 | 467 | 472 => true,
         // Zero-OS native governance, FIPS, audit export, livepatch, netns device move, KCOV
         500 | 501 | 502 | 503 | 506 | 508 | 509 | 510 | 511 | 512 | 513 | 514 | 515 | 518 | 520
         | 521 | 522 | 523 | 524 => true,
@@ -3681,6 +3718,7 @@ fn flush_new_events_to_durable_sink() {
     let mut count = 0usize;
     let mut has_more = false;
     let mut ring_contended = false;
+    let mut oldest_retained_id: Option<u64> = None;
     without_interrupts_if_bare_metal(|| {
         if let Some(guard) = AUDIT_RING.0.try_lock() {
             if let Some(ref ring) = *guard {
@@ -3690,6 +3728,9 @@ fn flush_new_events_to_durable_sink() {
                     for i in 0..ring.len {
                         let idx = (ring.head + i) % cap;
                         if let Some(ref ev) = ring.buf[idx] {
+                            if oldest_retained_id.is_none() {
+                                oldest_retained_id = Some(ev.id);
+                            }
                             if ev.id >= next_id {
                                 if count == batch.len() {
                                     has_more = true;
@@ -3709,7 +3750,26 @@ fn flush_new_events_to_durable_sink() {
     let mut all_ok = true;
     let mut sink_contended = false;
     let mut committed_next_id = next_id;
-    if count > 0 {
+    // #431 `audit-8`: if ring eviction overtook `next_id`, record an explicit
+    // `AGAP` frame covering `next_id..=(oldest - 1)` before exporting newer
+    // records so downstream verifiers never observe a silent ID skip.
+    if let Some(oldest) = oldest_retained_id {
+        if oldest > next_id {
+            match durable_sink::record_gap_if_enabled(next_id, oldest - 1) {
+                durable_sink::DurableExportOutcome::Exported => {
+                    committed_next_id = oldest;
+                }
+                durable_sink::DurableExportOutcome::Contended => {
+                    sink_contended = true;
+                    all_ok = false;
+                }
+                durable_sink::DurableExportOutcome::Failed => {
+                    all_ok = false;
+                }
+            }
+        }
+    }
+    if all_ok && count > 0 {
         for ev in batch.iter().take(count).flatten() {
             match durable_sink::export_event_if_enabled(ev) {
                 durable_sink::DurableExportOutcome::Exported => {
@@ -3726,10 +3786,10 @@ fn flush_new_events_to_durable_sink() {
                 }
             }
         }
-        if committed_next_id > next_id {
-            NEXT_UNEXPORTED_AUDIT_ID.store(committed_next_id, Ordering::Release);
-            DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
-        }
+    }
+    if committed_next_id > next_id {
+        NEXT_UNEXPORTED_AUDIT_ID.store(committed_next_id, Ordering::Release);
+        DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
     }
     let latest_id = LATEST_FINALIZED_AUDIT_ID.load(Ordering::Acquire);
     if ring_contended || sink_contended {
@@ -6158,6 +6218,69 @@ pub fn verify_chain_hmac(events: &[AuditEvent], key: &[u8]) -> bool {
     true
 }
 
+/// Zeroized stack snapshot of the active ring's HMAC-SHA256 midstates so
+/// kernel-assisted verification of exported 256-byte frames never holds
+/// `AUDIT_RING` while hashing and never leaves key-derived state on the stack.
+struct ActiveHashMidstates {
+    is_hmac: bool,
+    ipad_state: [u32; 8],
+    opad_state: [u32; 8],
+}
+
+impl Drop for ActiveHashMidstates {
+    fn drop(&mut self) {
+        for word in self.ipad_state.iter_mut() {
+            unsafe { core::ptr::write_volatile(word, 0) };
+        }
+        for word in self.opad_state.iter_mut() {
+            unsafe { core::ptr::write_volatile(word, 0) };
+        }
+    }
+}
+
+/// Verify a stream of concatenated 256-byte `AUDT`/`AGAP` wire frames (such as
+/// bytes read from `/sys/kernel/audit_sink_log`) against the running kernel's
+/// active HMAC-SHA256 (or keyless SHA-256) chain authentication material
+/// without exposing the secret key (#431 `audit-9`).
+///
+/// Requires `CAP_AUDIT_READ` via the registered snapshot authorizer.
+pub fn verify_exported_frames(
+    frames: &[u8],
+) -> Result<Result<durable_sink::VerifiedFrameSummary, durable_sink::AuditVerifyError>, AuditError>
+{
+    ensure_snapshot_authorized()?;
+
+    let midstates = without_interrupts_if_bare_metal(|| {
+        let guard = AUDIT_RING.lock();
+        let ring = guard.as_ref().ok_or(AuditError::Uninitialized)?;
+        Ok(ActiveHashMidstates {
+            is_hmac: ring.hmac_key.is_set(),
+            ipad_state: ring.hmac_key.ipad_state,
+            opad_state: ring.hmac_key.opad_state,
+        })
+    })?;
+
+    let mut scratch = [0u8; MAX_SERIALIZED_EVENT_BYTES];
+    let outcome = durable_sink::verify_exported_frames_with_hasher(frames, |ev| {
+        if midstates.is_hmac {
+            let len = serialize_event_payload_raw(
+                &mut scratch,
+                b"AUDIT-HMAC-SHA256-V2",
+                ev.prev_hash,
+                ev,
+            );
+            Sha256::hmac_from_midstates(
+                &midstates.ipad_state,
+                &midstates.opad_state,
+                &scratch[..len],
+            )
+        } else {
+            hash_event(ev.prev_hash, ev)
+        }
+    });
+    Ok(outcome)
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -7414,6 +7537,180 @@ mod tests {
         }
         assert_eq!(drained.last().unwrap().outcome, AuditOutcome::Denied);
         assert!(verify_chain_hmac(&drained, &key));
+    }
+
+    #[test]
+    fn audit_431_object_disc_parity_frame_hmac_verification_and_policy_syscalls() {
+        // audit-11: acct (163) and *xattr mutations (188-190, 197-199) are security-relevant.
+        for nr in [163u64, 188, 189, 190, 197, 198, 199] {
+            assert!(
+                is_security_relevant_syscall(nr, 0, 0, 0),
+                "expected syscall nr={nr} to be security-relevant"
+            );
+        }
+
+        // audit-9: AuditExportRecord::object_disc matches the canonical HMAC & v3 frame tags.
+        let objects = [
+            (AuditObject::None, 0u8),
+            (
+                AuditObject::Path {
+                    inode: 7,
+                    mode: 0o600,
+                    path_hash: 0x1234,
+                },
+                1,
+            ),
+            (AuditObject::Endpoint { id: 9 }, 2),
+            (
+                AuditObject::Process {
+                    pid: 42,
+                    signal: Some(15),
+                },
+                3,
+            ),
+            (AuditObject::Capability { cap_id: 0x55 }, 4),
+            (
+                AuditObject::Socket {
+                    proto: 6,
+                    local_addr: 1,
+                    local_port: 80,
+                    remote_addr: 2,
+                    remote_port: 443,
+                },
+                5,
+            ),
+            (
+                AuditObject::Memory {
+                    vaddr: 0x1000,
+                    size: 0x2000,
+                    prot: 3,
+                },
+                6,
+            ),
+            (
+                AuditObject::Namespace {
+                    ns_id: 11,
+                    ns_type: 0x20000,
+                    parent_id: 0,
+                },
+                7,
+            ),
+        ];
+
+        let key = b"audit-431-test-hmac-key-32bytes!";
+        let mut ring = AuditRing::with_capacity(16).expect("ring");
+        ring.set_key(key).expect("set key");
+
+        for (i, &(obj, _)) in objects.iter().enumerate() {
+            ring.push(AuditEvent::new(
+                (i as u64) + 100,
+                AuditKind::Security,
+                AuditOutcome::Denied,
+                AuditSubject::new_in_user_ns(100 + i as u32, 1000, 1000, Some(0xAA), 7),
+                obj,
+                &[1, 2, 3, 4, 5, 6, 7],
+                -13,
+            ));
+        }
+        let mut pushed = alloc::vec::Vec::with_capacity(objects.len());
+        let _ = ring.drain_into(&mut pushed).expect("drain");
+        assert_eq!(pushed.len(), objects.len());
+
+        let mut wire_stream = alloc::vec::Vec::new();
+        for (ev, &(_, expected_disc)) in pushed.iter().zip(objects.iter()) {
+            let export = AuditExportRecord::from_event(ev, false);
+            assert_eq!(export.object_disc, expected_disc);
+            let frame = durable_sink::encode_audit_event_frame(ev);
+            assert_eq!(frame[184], expected_disc);
+            let decoded = durable_sink::decode_audit_event_frame(&frame).expect("decode v3 frame");
+            assert_eq!(decoded, *ev);
+            wire_stream.extend_from_slice(&frame);
+        }
+
+        // Offline HMAC verification succeeds on untouched frames and rejects tampering.
+        let summary = durable_sink::verify_exported_frames_with_key(&wire_stream, Some(key))
+            .expect("valid HMAC frame stream");
+        assert_eq!(summary.verified_events, objects.len());
+        assert_eq!(summary.gap_frames, 0);
+
+        let mut tampered = wire_stream.clone();
+        tampered[28] ^= 1; // flip 1 bit in subject UID of frame 0
+        assert_eq!(
+            durable_sink::verify_exported_frames_with_key(&tampered, Some(key)),
+            Err(durable_sink::AuditVerifyError::HashMismatch)
+        );
+    }
+
+    #[test]
+    fn audit_431_durable_sink_gap_record_and_stream_reader() {
+        // audit-8: simulate events 0..=4 committed, then gap over 2..=3, then event 4.
+        let key = b"audit-431-gap-hmac-key-32-bytes!";
+        let mut ring = AuditRing::with_capacity(8).expect("ring");
+        ring.set_key(key).expect("set key");
+        for i in 0..6u64 {
+            ring.push(AuditEvent::new(
+                10 + i,
+                AuditKind::Syscall,
+                AuditOutcome::Success,
+                AuditSubject::new(10, 1000, 1000, None),
+                AuditObject::None,
+                &[188, i],
+                0,
+            ));
+        }
+        let mut evs = alloc::vec::Vec::with_capacity(6);
+        let _ = ring.drain_into(&mut evs).expect("drain");
+        assert_eq!(evs.len(), 6);
+
+        let sink = durable_sink::MemorySegmentSink::new(16 * durable_sink::AUDIT_FRAME_SIZE);
+        let pipe = durable_sink::AuditSinkPipeline::new(
+            sink,
+            durable_sink::AuditRotationConfig {
+                max_segment_bytes: 4 * durable_sink::AUDIT_FRAME_SIZE as u64,
+                max_retained_segments: 4,
+                backpressure: durable_sink::BackpressurePolicy::FailClosed,
+            },
+        );
+        pipe.export_event(&evs[0]).unwrap();
+        pipe.export_event(&evs[1]).unwrap();
+        // Events 2 and 3 were evicted before export -> emit explicit AGAP frame.
+        pipe.record_gap(evs[2].id, evs[3].id).unwrap();
+        pipe.export_event(&evs[4]).unwrap();
+        pipe.export_event(&evs[5]).unwrap();
+
+        let st = pipe.stats();
+        assert_eq!(st.records_exported, 4);
+        assert_eq!(st.gap_records, 1);
+        assert_eq!(st.skipped_events, 2);
+
+        // Stream back via MemorySegmentSink::read_at in arbitrary chunk sizes.
+        let mut stream = alloc::vec::Vec::new();
+        let mut off = 0u64;
+        let mut chunk = [0u8; 300];
+        loop {
+            let n = pipe.backend().read_at(off, &mut chunk);
+            if n == 0 {
+                break;
+            }
+            stream.extend_from_slice(&chunk[..n]);
+            off += n as u64;
+        }
+        assert_eq!(stream.len(), 5 * durable_sink::AUDIT_FRAME_SIZE);
+
+        let verified = durable_sink::verify_exported_frames_with_key(&stream, Some(key))
+            .expect("gap-annotated stream verifies cleanly");
+        assert_eq!(verified.verified_events, 4);
+        assert_eq!(verified.gap_frames, 1);
+        assert_eq!(verified.skipped_events, 2);
+
+        // Removing the AGAP frame causes ChainBroken (silent skip is rejected).
+        let mut without_gap = alloc::vec::Vec::new();
+        without_gap.extend_from_slice(&stream[..2 * durable_sink::AUDIT_FRAME_SIZE]);
+        without_gap.extend_from_slice(&stream[3 * durable_sink::AUDIT_FRAME_SIZE..]);
+        assert_eq!(
+            durable_sink::verify_exported_frames_with_key(&without_gap, Some(key)),
+            Err(durable_sink::AuditVerifyError::ChainBroken)
+        );
     }
 }
 

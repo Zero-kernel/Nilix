@@ -513,6 +513,7 @@ enum KernelAttr {
     OsRelease,
     Version,
     AuditSink,
+    AuditSinkLog,
     CetStatus,
 }
 
@@ -1110,7 +1111,10 @@ impl SysFsInode {
 
     #[inline]
     fn attr_file_perm(&self) -> u16 {
-        if matches!(self.kind, SysFsKind::KernelAttrFile(KernelAttr::AuditSink)) {
+        if matches!(
+            self.kind,
+            SysFsKind::KernelAttrFile(KernelAttr::AuditSink | KernelAttr::AuditSinkLog)
+        ) {
             0o400
         } else if self.is_writable_attr() {
             0o644
@@ -1246,14 +1250,23 @@ impl SysFsInode {
                         if let Some(st) = kernel_core::durable_audit_sink_stats() {
                             let _ = writeln!(
                                 out,
-                                "enabled=1 exported={} bytes={} rotations={} dropped={}",
+                                "enabled=1 exported={} bytes={} rotations={} dropped={} gaps={} skipped={}",
                                 st.records_exported,
                                 st.bytes_written,
                                 st.rotations,
-                                st.dropped_backpressure
+                                st.dropped_backpressure,
+                                st.gap_records,
+                                st.skipped_events
                             );
                         } else {
                             let _ = writeln!(out, "enabled=0");
+                        }
+                    }
+                    KernelAttr::AuditSinkLog => {
+                        // Streamed directly by `read_at` to avoid truncating
+                        // binary 256-byte frames into a fixed StackBuf.
+                        if !caller_can_read_audit_sink() {
+                            return Err(FsError::PermDenied);
                         }
                     }
                     KernelAttr::CetStatus => {
@@ -2746,6 +2759,7 @@ impl FileSystem for SysFs {
                         "osrelease" => KernelAttr::OsRelease,
                         "version" => KernelAttr::Version,
                         "audit_sink" => KernelAttr::AuditSink,
+                        "audit_sink_log" => KernelAttr::AuditSinkLog,
                         "cet_status" => KernelAttr::CetStatus,
                         _ => return Err(FsError::NotFound),
                     };
@@ -2989,6 +3003,15 @@ impl Inode for SysFsInode {
         }
         if self.is_dir_kind() {
             return Err(FsError::IsDir);
+        }
+        if matches!(
+            self.kind,
+            SysFsKind::KernelAttrFile(KernelAttr::AuditSinkLog)
+        ) {
+            if !caller_can_read_audit_sink() {
+                return Err(FsError::PermDenied);
+            }
+            return Ok(kernel_core::read_durable_audit_sink_at(offset, buf).unwrap_or(0));
         }
         let mut rendered = StackBuf::new();
         self.render_file(&mut rendered)?;
@@ -3698,6 +3721,7 @@ impl Inode for SysFsInode {
             SysFsKind::KernelDir => {
                 const ENTRIES: &[(&str, u64, FileType)] = &[
                     ("audit_sink", 0, FileType::Regular),
+                    ("audit_sink_log", 0, FileType::Regular),
                     ("cet_status", 0, FileType::Regular),
                     ("mm", INO_KERNEL_MM, FileType::Directory),
                     ("osrelease", 0, FileType::Regular),
@@ -4446,6 +4470,23 @@ mod tests {
         // Without CAP_AUDIT_READ, reading fails closed with PermDenied (EACCES).
         let mut buf = [0u8; 64];
         assert_eq!(audit_sink.read_at(0, &mut buf), Err(FsError::PermDenied));
+
+        // /sys/kernel/audit_sink_log enforces the exact same 0400 + CAP_AUDIT_READ gate.
+        let audit_sink_log = fs
+            .lookup(&kernel_dir, "audit_sink_log")
+            .expect("audit_sink_log");
+        assert_eq!(audit_sink_log.dac_meta().expect("dac_meta").perm, 0o400);
+        assert_eq!(
+            audit_sink_log.open_stat().expect("open_stat").dac.perm,
+            0o400
+        );
+        let log_st = audit_sink_log.stat().expect("stat");
+        assert_eq!(log_st.mode.perm, 0o400);
+        assert_eq!(log_st.size, 0);
+        assert_eq!(
+            audit_sink_log.read_at(0, &mut buf),
+            Err(FsError::PermDenied)
+        );
 
         #[cfg(feature = "host_harness")]
         {

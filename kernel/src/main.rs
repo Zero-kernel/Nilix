@@ -269,6 +269,8 @@ struct BootCmdlineOptions {
     init_path: Option<alloc::string::String>,
     init_args: alloc::vec::Vec<alloc::string::String>,
     root_dev: Option<alloc::string::String>,
+    /// Enable full-syscall auditing (`SyscallAuditMode::All`) via `audit=all` / `audit_all=1`.
+    audit_all: bool,
 }
 
 fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOptions {
@@ -278,6 +280,7 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
         init_path: None,
         init_args: alloc::vec::Vec::new(),
         root_dev: None,
+        audit_all: false,
     };
     let Some(info) = boot_info else {
         return opts;
@@ -322,6 +325,8 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
             if !trimmed.is_empty() {
                 opts.root_dev = Some(alloc::string::String::from(trimmed));
             }
+        } else if tok.eq_ignore_ascii_case("audit=all") || tok.eq_ignore_ascii_case("audit_all=1") {
+            opts.audit_all = true;
         }
     }
     opts
@@ -2284,8 +2289,20 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 },
             );
             klog_always!("      ✓ Livepatch audit callback registered (P1-4)");
+            if boot_opts.audit_all {
+                match audit::set_syscall_audit_mode(audit::SyscallAuditMode::All) {
+                    Ok(()) => {
+                        klog_always!("      ✓ Full syscall audit mode enabled (audit=all)");
+                    }
+                    Err(e) => {
+                        klog_force!("      ! Failed to enable audit=all: {:?}", e);
+                    }
+                }
+            }
             audit::durable_sink::enable_default_durable_sink();
-            klog_always!("      ✓ Durable audit sink pipeline enabled (256 KiB rotating ring)");
+            klog_always!(
+                "      ✓ Staged audit sink pipeline enabled (256 KiB rotating memory ring, /sys/kernel/audit_sink_log)"
+            );
         }
         Err(e) => {
             // D-1: Secure requires audit; Balanced/Performance degrade explicitly.
