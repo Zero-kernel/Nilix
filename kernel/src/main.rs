@@ -422,7 +422,7 @@ fn iommu_fault_capture_tick() {
     static NEXT_POLL_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     if !iommu::should_poll_iommu_faults(
         kernel_core::current_cpu_id(),
-        kernel_core::get_ticks(),
+        kernel_core::get_ticks,
         &NEXT_POLL_TICK,
     ) {
         return;

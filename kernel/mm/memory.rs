@@ -1448,12 +1448,17 @@ pub fn copy_usable_ram_spans(out: &mut [(u64, u64)]) -> usize {
     n
 }
 
+/// Serializes hosted tests that mutate the global `USABLE_RAM_*` state so
+/// `record_usable_ram_ranges` tests and `with_usable_ram_spans_for_test`
+/// callers cannot race under parallel `cargo test` execution.
+#[cfg(any(test, feature = "host_harness"))]
+static USABLE_RAM_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 /// Hosted test helper that temporarily installs usable-RAM spans for
 /// `checked_device_mmio_window` validation and restores the previous state on exit.
 #[cfg(feature = "host_harness")]
 pub fn with_usable_ram_spans_for_test<R>(spans: &[(u64, u64)], f: impl FnOnce() -> R) -> R {
-    static TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
-    let _serial = TEST_LOCK.lock();
+    let _serial = USABLE_RAM_TEST_LOCK.lock();
     let (saved_spans, saved_count, saved_init, saved_complete) = {
         let mut guard = USABLE_RAM_SPANS.lock();
         let prev = *guard;
@@ -3376,6 +3381,7 @@ mod tests {
 
     #[test]
     fn usable_ram_map_rejects_pci_mmio_hole_and_beyond_ram() {
+        let _serial = USABLE_RAM_TEST_LOCK.lock();
         let gib = 1024u64 * 1024 * 1024;
         let descriptors = [
             descriptor(1, 0x0010_0000, 0x0040_0000 / PAGE_SIZE), // EfiLoaderCode

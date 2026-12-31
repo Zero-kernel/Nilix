@@ -106,8 +106,7 @@ pub fn scan_virtio_pci_caps_with<R: FnMut(u8) -> u32>(mut read32: R) -> Option<V
 mod tests {
     use super::*;
 
-    fn put_cap(
-        cfg: &mut [u32; 64],
+    struct CapSpec {
         ptr: u8,
         next: u8,
         cap_len: u8,
@@ -116,20 +115,24 @@ mod tests {
         offset: u32,
         length: u32,
         extra: Option<u32>,
-    ) {
-        let idx = (ptr as usize) / 4;
-        cfg[idx] =
-            0x09u32 | ((next as u32) << 8) | ((cap_len as u32) << 16) | ((cfg_type as u32) << 24);
+    }
+
+    fn put_cap(cfg: &mut [u32; 64], spec: CapSpec) {
+        let idx = (spec.ptr as usize) / 4;
+        cfg[idx] = 0x09u32
+            | ((spec.next as u32) << 8)
+            | ((spec.cap_len as u32) << 16)
+            | ((spec.cfg_type as u32) << 24);
         if idx + 1 < 64 {
-            cfg[idx + 1] = bar as u32;
+            cfg[idx + 1] = spec.bar as u32;
         }
         if idx + 2 < 64 {
-            cfg[idx + 2] = offset;
+            cfg[idx + 2] = spec.offset;
         }
         if idx + 3 < 64 {
-            cfg[idx + 3] = length;
+            cfg[idx + 3] = spec.length;
         }
-        if let Some(ex) = extra {
+        if let Some(ex) = spec.extra {
             if idx + 4 < 64 {
                 cfg[idx + 4] = ex;
             }
@@ -148,36 +151,42 @@ mod tests {
         let mut cfg = base_cfg(0x40);
         put_cap(
             &mut cfg,
-            0x40,
-            0x60,
-            16,
-            VIRTIO_PCI_CAP_COMMON_CFG,
-            4,
-            0x0000,
-            0x1000,
-            None,
+            CapSpec {
+                ptr: 0x40,
+                next: 0x60,
+                cap_len: 16,
+                cfg_type: VIRTIO_PCI_CAP_COMMON_CFG,
+                bar: 4,
+                offset: 0x0000,
+                length: 0x1000,
+                extra: None,
+            },
         );
         put_cap(
             &mut cfg,
-            0x60,
-            0x80,
-            20,
-            VIRTIO_PCI_CAP_NOTIFY_CFG,
-            4,
-            0x1000,
-            0x1000,
-            Some(4),
+            CapSpec {
+                ptr: 0x60,
+                next: 0x80,
+                cap_len: 20,
+                cfg_type: VIRTIO_PCI_CAP_NOTIFY_CFG,
+                bar: 4,
+                offset: 0x1000,
+                length: 0x1000,
+                extra: Some(4),
+            },
         );
         put_cap(
             &mut cfg,
-            0x80,
-            0,
-            16,
-            VIRTIO_PCI_CAP_DEVICE_CFG,
-            4,
-            0x2000,
-            0x0100,
-            None,
+            CapSpec {
+                ptr: 0x80,
+                next: 0,
+                cap_len: 16,
+                cfg_type: VIRTIO_PCI_CAP_DEVICE_CFG,
+                bar: 4,
+                offset: 0x2000,
+                length: 0x0100,
+                extra: None,
+            },
         );
 
         let caps = scan_virtio_pci_caps_with(|off| cfg[(off as usize) / 4])
@@ -188,18 +197,22 @@ mod tests {
         assert_eq!(caps.notify.extra, 4);
         assert_eq!(caps.device.unwrap().offset, 0x2000);
 
-        // cap_ptr < 0x40 (pointing into standard PCI header) must be rejected.
-        let mut low_ptr = base_cfg(0x20);
+        // cap_ptr < 0x40 (pointing into standard PCI header) must be rejected
+        // even when valid NOTIFY_CFG and DEVICE_CFG follow in the chain.
+        let mut low_ptr = cfg;
+        low_ptr[0x34 / 4] = 0x20;
         put_cap(
             &mut low_ptr,
-            0x20,
-            0x60,
-            16,
-            VIRTIO_PCI_CAP_COMMON_CFG,
-            4,
-            0,
-            0x1000,
-            None,
+            CapSpec {
+                ptr: 0x20,
+                next: 0x60,
+                cap_len: 16,
+                cfg_type: VIRTIO_PCI_CAP_COMMON_CFG,
+                bar: 4,
+                offset: 0,
+                length: 0x1000,
+                extra: None,
+            },
         );
         assert_eq!(
             scan_virtio_pci_caps_with(|off| low_ptr[(off as usize) / 4]),
@@ -210,14 +223,16 @@ mod tests {
         let mut short_common = cfg;
         put_cap(
             &mut short_common,
-            0x40,
-            0x60,
-            15,
-            VIRTIO_PCI_CAP_COMMON_CFG,
-            4,
-            0,
-            0x1000,
-            None,
+            CapSpec {
+                ptr: 0x40,
+                next: 0x60,
+                cap_len: 15,
+                cfg_type: VIRTIO_PCI_CAP_COMMON_CFG,
+                bar: 4,
+                offset: 0,
+                length: 0x1000,
+                extra: None,
+            },
         );
         assert_eq!(
             scan_virtio_pci_caps_with(|off| short_common[(off as usize) / 4]),
@@ -228,14 +243,16 @@ mod tests {
         let mut short_notify = cfg;
         put_cap(
             &mut short_notify,
-            0x60,
-            0x80,
-            19,
-            VIRTIO_PCI_CAP_NOTIFY_CFG,
-            4,
-            0x1000,
-            0x1000,
-            Some(4),
+            CapSpec {
+                ptr: 0x60,
+                next: 0x80,
+                cap_len: 19,
+                cfg_type: VIRTIO_PCI_CAP_NOTIFY_CFG,
+                bar: 4,
+                offset: 0x1000,
+                length: 0x1000,
+                extra: Some(4),
+            },
         );
         assert_eq!(
             scan_virtio_pci_caps_with(|off| short_notify[(off as usize) / 4]),
@@ -246,25 +263,29 @@ mod tests {
         let mut past_256 = cfg;
         put_cap(
             &mut past_256,
-            0x60,
-            0xF4,
-            20,
-            VIRTIO_PCI_CAP_NOTIFY_CFG,
-            4,
-            0x1000,
-            0x1000,
-            Some(4),
+            CapSpec {
+                ptr: 0x60,
+                next: 0xF4,
+                cap_len: 20,
+                cfg_type: VIRTIO_PCI_CAP_NOTIFY_CFG,
+                bar: 4,
+                offset: 0x1000,
+                length: 0x1000,
+                extra: Some(4),
+            },
         );
         put_cap(
             &mut past_256,
-            0xF4,
-            0,
-            16,
-            VIRTIO_PCI_CAP_DEVICE_CFG,
-            4,
-            0x2000,
-            0x100,
-            None,
+            CapSpec {
+                ptr: 0xF4,
+                next: 0,
+                cap_len: 16,
+                cfg_type: VIRTIO_PCI_CAP_DEVICE_CFG,
+                bar: 4,
+                offset: 0x2000,
+                length: 0x100,
+                extra: None,
+            },
         );
         assert_eq!(
             scan_virtio_pci_caps_with(|off| past_256[(off as usize) / 4]),

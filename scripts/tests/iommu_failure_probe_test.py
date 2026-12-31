@@ -44,6 +44,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_duplicate_missing_partial_or_wrong_case_rejected(self):
         for text in (SERIAL + "KSA-001-INIT BEGIN case=constructor\n",
+                     SERIAL + "PCI-DMA-POLICY PASS case=constructor early=denied failure=denied\n",
                      SERIAL.replace("snapshot=0 ", ""),
                      SERIAL.replace("KSA-001-REGISTER-OWNER PASS", "owner"),
                      SERIAL.replace("PCI-DMA-POLICY PASS case=constructor early=denied failure=denied\n", ""),

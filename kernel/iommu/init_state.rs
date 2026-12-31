@@ -60,15 +60,18 @@ pub const fn raw_pci_dma_policy(
 pub const IOMMU_FAULT_POLL_INTERVAL_TICKS: u64 = 100;
 
 /// CPU-0 / 10 Hz pacing gate for IRQ-context VT-d fault polling (`#848`).
+/// Takes `get_now` lazily so APs return immediately without executing an
+/// atomic tick load on every 1 kHz timer interrupt.
 #[inline]
 pub fn should_poll_iommu_faults(
     cpu_id: usize,
-    now_tick: u64,
+    get_now: impl FnOnce() -> u64,
     next_poll_tick: &core::sync::atomic::AtomicU64,
 ) -> bool {
     if cpu_id != 0 {
         return false;
     }
+    let now_tick = get_now();
     if now_tick < next_poll_tick.load(core::sync::atomic::Ordering::Relaxed) {
         return false;
     }
@@ -183,15 +186,18 @@ mod tests {
         use core::sync::atomic::{AtomicU64, Ordering};
 
         let next = AtomicU64::new(0);
-        // APs must never poll or advance the deadline.
+        // APs must never evaluate the tick closure, poll, or advance the deadline.
         for cpu in 1..=8 {
-            assert!(!should_poll_iommu_faults(cpu, 0, &next));
-            assert!(!should_poll_iommu_faults(cpu, 500, &next));
+            assert!(!should_poll_iommu_faults(
+                cpu,
+                || panic!("AP must not query tick counter"),
+                &next
+            ));
         }
         assert_eq!(next.load(Ordering::Relaxed), 0);
 
         // CPU 0 polls immediately at tick 0 and schedules next at 100.
-        assert!(should_poll_iommu_faults(0, 0, &next));
+        assert!(should_poll_iommu_faults(0, || 0, &next));
         assert_eq!(
             next.load(Ordering::Relaxed),
             IOMMU_FAULT_POLL_INTERVAL_TICKS
@@ -199,7 +205,7 @@ mod tests {
 
         // Intermediate ticks are skipped without shifting the deadline.
         for t in 1..IOMMU_FAULT_POLL_INTERVAL_TICKS {
-            assert!(!should_poll_iommu_faults(0, t, &next));
+            assert!(!should_poll_iommu_faults(0, || t, &next));
         }
         assert_eq!(
             next.load(Ordering::Relaxed),
@@ -209,15 +215,15 @@ mod tests {
         // At tick 100 CPU 0 polls again and schedules 200; saturates safely near u64::MAX.
         assert!(should_poll_iommu_faults(
             0,
-            IOMMU_FAULT_POLL_INTERVAL_TICKS,
+            || IOMMU_FAULT_POLL_INTERVAL_TICKS,
             &next
         ));
         assert_eq!(
             next.load(Ordering::Relaxed),
             IOMMU_FAULT_POLL_INTERVAL_TICKS * 2
         );
-        assert!(should_poll_iommu_faults(0, u64::MAX - 5, &next));
+        assert!(should_poll_iommu_faults(0, || u64::MAX - 5, &next));
         assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
-        assert!(!should_poll_iommu_faults(0, u64::MAX - 1, &next));
+        assert!(!should_poll_iommu_faults(0, || u64::MAX - 1, &next));
     }
 }
