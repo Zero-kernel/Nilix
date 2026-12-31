@@ -5870,4 +5870,164 @@ mod sysinfo_rusage_priority_tests {
             "none of getrusage/times/CLOCK_PROCESS_CPUTIME_ID/wait4/getpriority/setpriority may take PROCESS_TABLE.lock()"
         );
     }
+
+    /// Regression test for `kc-syscall-core-7`: `PRIO_PGRP` and `PRIO_USER`
+    /// paths of both `sys_getpriority` and `sys_setpriority` scan under
+    /// `PROCESS_TABLE.read()` and never take exclusive `PROCESS_TABLE.lock()`.
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    #[test]
+    fn kc_syscall_core_7_prio_pgrp_and_prio_user_use_read_lock_only() {
+        use crate::process::{
+            current_pid, insert_process_for_test, remove_process_for_test, reserve_test_pids,
+            set_current_pid, Process, ProcessArc, ProcessId, ProcessNameSnapshot,
+        };
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [caller_pid, pgrp_a_pid, pgrp_b_pid, user_only_pid, other_pid] =
+            reserve_test_pids::<5>();
+        let target_pgid = caller_pid;
+        let other_pgid = user_only_pid;
+        const TARGET_UID: u32 = 450_071;
+        const OTHER_UID: u32 = 450_072;
+
+        let make_proc = |pid: ProcessId, pgid: ProcessId, uid: u32, nice: i32| -> ProcessArc {
+            let arc =
+                Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("kc7-pr", ""), 10)
+                    .expect("test PCB");
+            {
+                let mut p = arc.lock();
+                p.tgid = pid;
+                p.nice = nice;
+                p.thread_group.set_pgid(pgid);
+                p.shared_credentials().hosted_mutate_credentials(|c| {
+                    c.uid = uid;
+                    c.euid = uid;
+                });
+            }
+            arc
+        };
+
+        let caller = make_proc(caller_pid, target_pgid, TARGET_UID, 5);
+        let pgrp_a = make_proc(pgrp_a_pid, target_pgid, TARGET_UID, 2);
+        let pgrp_b = make_proc(pgrp_b_pid, target_pgid, TARGET_UID, 7);
+        let user_only = make_proc(user_only_pid, other_pgid, TARGET_UID, 1);
+        let other = make_proc(other_pid, other_pgid, OTHER_UID, -5);
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            entries: [(ProcessId, ProcessArc); 5],
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_current_pid(self.prev_pid);
+                for (pid, arc) in &self.entries {
+                    remove_process_for_test(*pid, arc);
+                }
+            }
+        }
+
+        insert_process_for_test(caller_pid, Arc::clone(&caller));
+        insert_process_for_test(pgrp_a_pid, Arc::clone(&pgrp_a));
+        insert_process_for_test(pgrp_b_pid, Arc::clone(&pgrp_b));
+        insert_process_for_test(user_only_pid, Arc::clone(&user_only));
+        insert_process_for_test(other_pid, Arc::clone(&other));
+
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            entries: [
+                (caller_pid, Arc::clone(&caller)),
+                (pgrp_a_pid, Arc::clone(&pgrp_a)),
+                (pgrp_b_pid, Arc::clone(&pgrp_b)),
+                (user_only_pid, Arc::clone(&user_only)),
+                (other_pid, Arc::clone(&other)),
+            ],
+        };
+        set_current_pid(Some(caller_pid));
+        crate::owner_lock::reset_rwlock_write_lock_count_for_test();
+
+        // 1. `sys_getpriority(PRIO_PGRP, 0)` and explicit `target_pgid` return
+        //    the lowest nice in `target_pgid` (2), ignoring `user_only` (1) and
+        //    `other` (-5), without taking `PROCESS_TABLE.lock()`.
+        assert_eq!(
+            sys_getpriority(PRIO_PGRP, 0, None, None),
+            Ok(nice_to_getpriority(2))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_getpriority(PRIO_PGRP, 0) must not take PROCESS_TABLE.lock()"
+        );
+        assert_eq!(
+            sys_getpriority(PRIO_PGRP, target_pgid as u32, None, None),
+            Ok(nice_to_getpriority(2))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_getpriority(PRIO_PGRP, pgid) must not take PROCESS_TABLE.lock()"
+        );
+
+        // 2. `sys_setpriority(PRIO_PGRP, target_pgid, 8)` updates only members
+        //    of `target_pgid` while taking only `PROCESS_TABLE.read()`.
+        assert_eq!(sys_setpriority(PRIO_PGRP, target_pgid as u32, 8), Ok(0));
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_setpriority(PRIO_PGRP, ...) must not take PROCESS_TABLE.lock()"
+        );
+        assert_eq!(caller.lock().nice, 8);
+        assert_eq!(pgrp_a.lock().nice, 8);
+        assert_eq!(pgrp_b.lock().nice, 8);
+        assert_eq!(user_only.lock().nice, 1);
+        assert_eq!(other.lock().nice, -5);
+
+        // 3. `sys_getpriority(PRIO_USER, 0)` and explicit `TARGET_UID` return
+        //    the lowest nice owned by `TARGET_UID` (`user_only`, nice=1),
+        //    ignoring `other` (-5), without taking `PROCESS_TABLE.lock()`.
+        assert_eq!(
+            sys_getpriority(PRIO_USER, 0, None, None),
+            Ok(nice_to_getpriority(1))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_getpriority(PRIO_USER, 0) must not take PROCESS_TABLE.lock()"
+        );
+        assert_eq!(
+            sys_getpriority(PRIO_USER, TARGET_UID, None, None),
+            Ok(nice_to_getpriority(1))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_getpriority(PRIO_USER, uid) must not take PROCESS_TABLE.lock()"
+        );
+
+        // 4. `sys_setpriority(PRIO_USER, TARGET_UID, 11)` updates all tasks
+        //    owned by `TARGET_UID` (including `user_only` in `other_pgid`),
+        //    leaves `other` untouched, and never takes `PROCESS_TABLE.lock()`.
+        assert_eq!(sys_setpriority(PRIO_USER, TARGET_UID, 11), Ok(0));
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_setpriority(PRIO_USER, ...) must not take PROCESS_TABLE.lock()"
+        );
+        assert_eq!(caller.lock().nice, 11);
+        assert_eq!(pgrp_a.lock().nice, 11);
+        assert_eq!(pgrp_b.lock().nice, 11);
+        assert_eq!(user_only.lock().nice, 11);
+        assert_eq!(other.lock().nice, -5);
+
+        assert_eq!(
+            sys_getpriority(PRIO_USER, TARGET_UID, None, None),
+            Ok(nice_to_getpriority(11))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "final sys_getpriority(PRIO_USER, ...) must not take PROCESS_TABLE.lock()"
+        );
+    }
 }
