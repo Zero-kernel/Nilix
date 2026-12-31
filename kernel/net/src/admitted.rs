@@ -357,6 +357,10 @@ impl<T> PreparedAdmittedVecCapacity<T> {
         })
     }
 
+    pub(crate) fn capacity(&self) -> usize {
+        self.values.capacity()
+    }
+
     /// D3 NETNS-SUBBUDGET-1: attach the per-owner lease mirroring this
     /// prepared backing's class reservation. Must cover exactly
     /// `self.reservation.bytes()`; installation rejects a budgeted owner
