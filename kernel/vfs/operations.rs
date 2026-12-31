@@ -17857,8 +17857,7 @@ impl Vfs {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn try_open_existing_fast_path(
-        &self,
+    fn try_open_existing_rcu_fast_path(
         table: &NamespaceMountTable,
         base_handle: Option<&FileHandle>,
         name: &str,
@@ -17866,7 +17865,6 @@ impl Vfs {
         resolve: ResolveFlags,
         final_link: FinalLink,
         need_open_parent: bool,
-        need_extra_parent: bool,
         context: &OperationContext,
     ) -> Result<
         Option<(
@@ -17874,8 +17872,6 @@ impl Vfs {
             (u64, u64, u32),
             Option<crate::path::MountWriterGuard>,
             Option<Arc<dyn Inode>>,
-            Option<crate::traits::PinnedLeafName>,
-            Option<crate::devpts::ExternalPtmxLeafTrack>,
         )>,
         FsError,
     > {
@@ -17901,9 +17897,8 @@ impl Vfs {
                 epoch: table.rcu_epoch(),
             })
         });
-        let rcu_seq_before = topology::sequence();
         let mut rcu_parent_dir: Option<Arc<dyn Inode>> = None;
-        let rcu_hit = if base_handle.is_none() || rcu_base.is_some() {
+        if base_handle.is_none() || rcu_base.is_some() {
             match path::try_resolve_rcu_walk_context_with_parent(
                 context,
                 table,
@@ -17918,200 +17913,287 @@ impl Vfs {
                     let (open_stat, guard) =
                         Self::check_open_path(flags, context, &resolved_path, false)?;
                     let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
-                    Some((resolved_path, summary, guard, rcu_parent_dir, None))
+                    Ok(Some((resolved_path, summary, guard, rcu_parent_dir)))
                 }
-                path::RcuWalkOutcome::NotFound => return Err(FsError::NotFound),
-                path::RcuWalkOutcome::Err(err) => return Err(err),
+                path::RcuWalkOutcome::NotFound => Err(FsError::NotFound),
+                path::RcuWalkOutcome::Err(err) => Err(err),
                 path::RcuWalkOutcome::Fallback => {
                     if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
                         return Err(FsError::Again);
                     }
-                    None
+                    Ok(None)
                 }
             }
         } else {
             if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
                 return Err(FsError::Again);
             }
-            None
-        };
-        let fast_resolved = if let Some(hit) = rcu_hit {
-            Some(hit)
-        } else if !need_extra_parent {
-            let _topology = topology::read();
-            let view = table.view.read();
-            // Re-check after acquiring `topology::read()` so a concurrent
-            // `mount -t fuse` cannot race past the pre-lock check.
-            if crate::fuse::has_active_fuse_mounts() {
-                None
-            } else {
-                context.revalidate()?;
-                const CAP_DAC_OVERRIDE: u32 = 1;
-                const CAP_DAC_READ_SEARCH: u32 = 2;
-                let cache_key = if let (Some(fsuid), Some(fsgid)) = (context.fsuid, context.fsgid) {
-                    let fsuid_is_root = fsuid == 0;
-                    let caps_match_fsuid = context.has_root_cap(CAP_DAC_OVERRIDE) == fsuid_is_root
-                        && context.has_root_cap(CAP_DAC_READ_SEARCH) == fsuid_is_root;
-                    let cache_eligible = base_handle.is_none()
-                        && resolve == ResolveFlags::empty()
-                        && context.is_root_mount_ns()
-                        && context.groups.is_empty()
-                        && caps_match_fsuid
-                        && name.starts_with('/')
-                        && !name.ends_with('/')
-                        && name.len() <= OPEN_PATH_CACHE_MAX_LEN
-                        && !name.contains('\0');
-                    if cache_eligible {
-                        path::root_identity(&context.fs.root, &view).map(
-                            |(root_mnt_id, root_ino)| {
-                                (topology::sequence(), root_mnt_id, root_ino, fsuid, fsgid)
-                            },
-                        )
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let resolved_fast = if let Some((seq, root_mnt_id, root_ino, fsuid, fsgid)) =
-                    cache_key
-                {
-                    if let Some((hit, cached_parent)) = probe_open_path_cache_with_parent(
-                        seq,
-                        view.epoch,
-                        root_mnt_id,
-                        root_ino,
-                        fsuid,
-                        fsgid,
-                        matches!(final_link, FinalLink::Follow),
-                        false,
-                        name,
-                    ) {
-                        let (st, g) = Self::check_open_path(flags, context, &hit, false)?;
-                        Some((hit, st, g, cached_parent, None))
-                    } else {
-                        let mut borrowed = path::ViewLock::Borrowed(&view);
-                        match path::resolve_at_tracked_with_parent_locks(
-                            context,
-                            &mut borrowed,
-                            None,
-                            name,
-                            resolve,
-                            final_link,
-                            false,
-                            need_open_parent,
-                        ) {
-                            Ok((plan, static_no_symlink, parent_opt, leaf_opt)) => {
-                                let resolved_path = plan.found()?;
-                                let parent_inode = parent_opt.map(|p| p.inode);
-                                let (st, g) =
-                                    Self::check_open_path(flags, context, &resolved_path, false)?;
-                                if static_no_symlink
-                                    && !resolved_path.mount.is_idmapped()
-                                    && st.file_type == FileType::Regular
-                                    && !resolved_path
-                                        .inode
-                                        .as_any()
-                                        .is::<crate::devfs::DevFdEntryInode>()
-                                    && !resolved_path
-                                        .inode
-                                        .as_any()
-                                        .is::<crate::devfs::DevFdSpecialTargetInode>()
-                                {
-                                    insert_open_path_cache(
-                                        seq,
-                                        view.epoch,
-                                        root_mnt_id,
-                                        root_ino,
-                                        fsuid,
-                                        fsgid,
-                                        matches!(final_link, FinalLink::Follow),
-                                        false,
-                                        name,
-                                        &resolved_path,
-                                        parent_inode.clone(),
-                                    );
-                                }
-                                Some((resolved_path, st, g, parent_inode, leaf_opt))
-                            }
-                            Err(FsError::Again) => None,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                } else {
-                    let base = match base_handle {
-                        Some(h) => Some(h.resolved_path(&view)?),
-                        None => None,
-                    };
-                    let mut borrowed = path::ViewLock::Borrowed(&view);
-                    match path::resolve_at_tracked_with_parent_locks(
-                        context,
-                        &mut borrowed,
-                        base.as_ref(),
-                        name,
-                        resolve,
-                        final_link,
-                        false,
-                        need_open_parent,
-                    ) {
-                        Ok((plan, _, parent_opt, leaf_opt)) => {
-                            let resolved_path = plan.found()?;
-                            let (st, g) =
-                                Self::check_open_path(flags, context, &resolved_path, false)?;
-                            Some((resolved_path, st, g, parent_opt.map(|p| p.inode), leaf_opt))
-                        }
-                        Err(FsError::Again) => None,
-                        Err(e) => return Err(e),
-                    }
-                };
-                resolved_fast.map(|(path, open_stat, guard, parent_inode, leaf_opt)| {
-                    let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
-                    (path, summary, guard, parent_inode, leaf_opt)
+            Ok(None)
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn try_open_existing_locked_fast_path(
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        need_open_parent: bool,
+        context: &OperationContext,
+        out_leaf: &mut Option<crate::traits::PinnedLeafName>,
+    ) -> Result<
+        Option<(
+            ResolvedPath,
+            (u64, u64, u32),
+            Option<crate::path::MountWriterGuard>,
+            Option<Arc<dyn Inode>>,
+        )>,
+        FsError,
+    > {
+        let _topology = topology::read();
+        let view = table.view.read();
+        // Re-check after acquiring `topology::read()` so a concurrent
+        // `mount -t fuse` cannot race past the pre-lock check.
+        if crate::fuse::has_active_fuse_mounts() {
+            return Ok(None);
+        }
+        context.revalidate()?;
+        const CAP_DAC_OVERRIDE: u32 = 1;
+        const CAP_DAC_READ_SEARCH: u32 = 2;
+        let cache_key = if let (Some(fsuid), Some(fsgid)) = (context.fsuid, context.fsgid) {
+            let fsuid_is_root = fsuid == 0;
+            let caps_match_fsuid = context.has_root_cap(CAP_DAC_OVERRIDE) == fsuid_is_root
+                && context.has_root_cap(CAP_DAC_READ_SEARCH) == fsuid_is_root;
+            let cache_eligible = base_handle.is_none()
+                && resolve == ResolveFlags::empty()
+                && context.is_root_mount_ns()
+                && context.groups.is_empty()
+                && caps_match_fsuid
+                && name.starts_with('/')
+                && !name.ends_with('/')
+                && name.len() <= OPEN_PATH_CACHE_MAX_LEN
+                && !name.contains('\0');
+            if cache_eligible {
+                path::root_identity(&context.fs.root, &view).map(|(root_mnt_id, root_ino)| {
+                    (topology::sequence(), root_mnt_id, root_ino, fsuid, fsgid)
                 })
+            } else {
+                None
             }
         } else {
             None
         };
-        let Some((resolved, stat_summary, writer_guard, fast_parent_dir, fast_parent_leaf)) =
-            fast_resolved
-        else {
+        let resolved_fast = if let Some((seq, root_mnt_id, root_ino, fsuid, fsgid)) = cache_key {
+            if let Some((hit, cached_parent)) = probe_open_path_cache_with_parent(
+                seq,
+                view.epoch,
+                root_mnt_id,
+                root_ino,
+                fsuid,
+                fsgid,
+                matches!(final_link, FinalLink::Follow),
+                false,
+                name,
+            ) {
+                let (st, g) = Self::check_open_path(flags, context, &hit, false)?;
+                *out_leaf = None;
+                Some((hit, st, g, cached_parent))
+            } else {
+                let mut borrowed = path::ViewLock::Borrowed(&view);
+                match path::resolve_at_tracked_with_parent_locks(
+                    context,
+                    &mut borrowed,
+                    None,
+                    name,
+                    resolve,
+                    final_link,
+                    false,
+                    need_open_parent,
+                ) {
+                    Ok((plan, static_no_symlink, parent_opt, leaf_opt)) => {
+                        let resolved_path = plan.found()?;
+                        let parent_inode = parent_opt.map(|p| p.inode);
+                        let (st, g) = Self::check_open_path(flags, context, &resolved_path, false)?;
+                        if static_no_symlink
+                            && !resolved_path.mount.is_idmapped()
+                            && st.file_type == FileType::Regular
+                            && !resolved_path
+                                .inode
+                                .as_any()
+                                .is::<crate::devfs::DevFdEntryInode>()
+                            && !resolved_path
+                                .inode
+                                .as_any()
+                                .is::<crate::devfs::DevFdSpecialTargetInode>()
+                        {
+                            insert_open_path_cache(
+                                seq,
+                                view.epoch,
+                                root_mnt_id,
+                                root_ino,
+                                fsuid,
+                                fsgid,
+                                matches!(final_link, FinalLink::Follow),
+                                false,
+                                name,
+                                &resolved_path,
+                                parent_inode.clone(),
+                            );
+                        }
+                        *out_leaf = leaf_opt;
+                        Some((resolved_path, st, g, parent_inode))
+                    }
+                    Err(FsError::Again) => None,
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            let base = match base_handle {
+                Some(h) => Some(h.resolved_path(&view)?),
+                None => None,
+            };
+            let mut borrowed = path::ViewLock::Borrowed(&view);
+            match path::resolve_at_tracked_with_parent_locks(
+                context,
+                &mut borrowed,
+                base.as_ref(),
+                name,
+                resolve,
+                final_link,
+                false,
+                need_open_parent,
+            ) {
+                Ok((plan, _, parent_opt, leaf_opt)) => {
+                    let resolved_path = plan.found()?;
+                    let (st, g) = Self::check_open_path(flags, context, &resolved_path, false)?;
+                    *out_leaf = leaf_opt;
+                    Some((resolved_path, st, g, parent_opt.map(|p| p.inode)))
+                }
+                Err(FsError::Again) => None,
+                Err(e) => return Err(e),
+            }
+        };
+        Ok(resolved_fast.map(|(path, open_stat, guard, parent_inode)| {
+            let summary = (open_stat.dev, open_stat.ino, open_stat.mode_raw());
+            (path, summary, guard, parent_inode)
+        }))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn register_fast_open_entry_track(
+        resolved: &ResolvedPath,
+        name: &str,
+        flags: OpenFlags,
+        resolve: ResolveFlags,
+        rcu_seq_before: u64,
+        fast_parent_dir: Option<&Arc<dyn Inode>>,
+        fast_parent_leaf: Option<&crate::traits::PinnedLeafName>,
+    ) -> Result<Option<Option<crate::devpts::ExternalPtmxLeafTrack>>, FsError> {
+        if !flags.is_path() || resolved.inode.is_dir() {
+            return Ok(Some(None));
+        }
+        let open_leaf = fast_parent_leaf.copied().or_else(|| {
+            fast_parent_dir.and_then(|_| crate::traits::PinnedLeafName::from_path(name))
+        });
+        match (fast_parent_dir, open_leaf) {
+            (Some(pdir), Some(leaf)) => {
+                let track = crate::devpts::register_mount_leaf_tracker(
+                    pdir.fs_id(),
+                    pdir.ino(),
+                    resolved.inode.ino(),
+                    Some(leaf),
+                )?;
+                // Pair with writer `TOPOLOGY_SEQ.fetch_add` -> tracker
+                // notification so no concurrent mutation can finish
+                // observing an empty tracker set while we still read
+                // `rcu_seq_before`.
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if (rcu_seq_before & 1) == 0
+                    || topology::sequence() != rcu_seq_before
+                    || topology::has_inflight_unlocked_mutations()
+                {
+                    if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
+                        return Err(FsError::Again);
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(Some(track)))
+            }
+            _ => Ok(Some(None)),
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn try_open_existing_fast_path(
+        &self,
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        need_open_parent: bool,
+        need_extra_parent: bool,
+        context: &OperationContext,
+    ) -> Result<
+        Option<(
+            ResolvedPath,
+            (u64, u64, u32),
+            Option<crate::path::MountWriterGuard>,
+            Option<Arc<dyn Inode>>,
+            Option<crate::traits::PinnedLeafName>,
+            Option<crate::devpts::ExternalPtmxLeafTrack>,
+        )>,
+        FsError,
+    > {
+        let rcu_seq_before = topology::sequence();
+        let mut fast_parent_leaf: Option<crate::traits::PinnedLeafName> = None;
+        let fast_resolved = if let Some(hit) = Self::try_open_existing_rcu_fast_path(
+            table,
+            base_handle,
+            name,
+            flags,
+            resolve,
+            final_link,
+            need_open_parent,
+            context,
+        )? {
+            Some(hit)
+        } else if !need_extra_parent {
+            Self::try_open_existing_locked_fast_path(
+                table,
+                base_handle,
+                name,
+                flags,
+                resolve,
+                final_link,
+                need_open_parent,
+                context,
+                &mut fast_parent_leaf,
+            )?
+        } else {
+            None
+        };
+        let Some((resolved, stat_summary, writer_guard, fast_parent_dir)) = fast_resolved else {
             return Ok(None);
         };
         Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
-        let open_entry_track = if flags.is_path() && !resolved.inode.is_dir() {
-            let open_leaf = fast_parent_leaf.or_else(|| {
-                fast_parent_dir
-                    .as_ref()
-                    .and_then(|_| crate::traits::PinnedLeafName::from_path(name))
-            });
-            match (fast_parent_dir.as_ref(), open_leaf) {
-                (Some(pdir), Some(leaf)) => {
-                    let track = crate::devpts::register_mount_leaf_tracker(
-                        pdir.fs_id(),
-                        pdir.ino(),
-                        resolved.inode.ino(),
-                        Some(leaf),
-                    )?;
-                    // Pair with writer `TOPOLOGY_SEQ.fetch_add` -> tracker
-                    // notification so no concurrent mutation can finish
-                    // observing an empty tracker set while we still read
-                    // `rcu_seq_before`.
-                    core::sync::atomic::fence(Ordering::SeqCst);
-                    if (rcu_seq_before & 1) == 0
-                        || topology::sequence() != rcu_seq_before
-                        || topology::has_inflight_unlocked_mutations()
-                    {
-                        if resolve.bits() & ResolveFlags::RESOLVE_CACHED != 0 {
-                            return Err(FsError::Again);
-                        }
-                        return Ok(None);
-                    }
-                    Some(track)
-                }
-                _ => None,
-            }
-        } else {
-            None
+        let Some(open_entry_track) = Self::register_fast_open_entry_track(
+            &resolved,
+            name,
+            flags,
+            resolve,
+            rcu_seq_before,
+            fast_parent_dir.as_ref(),
+            fast_parent_leaf.as_ref(),
+        )?
+        else {
+            return Ok(None);
         };
         Ok(Some((
             resolved,
