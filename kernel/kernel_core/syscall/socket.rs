@@ -6194,11 +6194,16 @@ pub(super) fn send_tcp_payload(
             Ok(net::TcpSendOutcome::Direct {
                 bytes_sent,
                 segments,
+                mss,
             }) => {
                 // Ignore transmit failures — data is already committed
                 // to the TCP send buffer with snd_nxt advanced. The retransmission
                 // timer will re-send on failure.
-                let gso_mss = socket.tcp_maxseg().min(u32::from(u16::MAX)) as u16;
+                let gso_mss = if mss != 0 {
+                    mss
+                } else {
+                    socket.tcp_maxseg().min(u32::from(u16::MAX)) as u16
+                };
                 let _ = net::transmit_tcp_batch_opts(
                     local_ip,
                     remote_ip,

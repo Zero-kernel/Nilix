@@ -1099,7 +1099,8 @@ pub struct ConntrackTable {
     /// Keys of victims detached by in-flight creating egress transactions.
     /// Blocks competing creators from stealing a detached victim's key slot
     /// while `queue()` runs with `capacity_permit` released (`net-tcp-stack-9`).
-    /// Lock order: `entries -> ns_entry_counts -> detached_victims`.
+    /// Canonical lock order:
+    /// `entries -> ns_entry_counts -> detached_victims (-> evict_index) -> entry_lock`.
     detached_victims: Mutex<AdmittedMap<FlowKey, ()>>,
     /// Persistent leaf cursor for `sweep()` (mirrors Linux `nf_conntrack`
     /// `gc_worker` rotating cursor so consecutive timer sweeps resume past

@@ -5917,6 +5917,9 @@ pub enum TcpSendOutcome {
     Direct {
         bytes_sent: usize,
         segments: mm::AdmittedVec<WirePacket>,
+        /// Effective per-segment payload MSS (after peer MSS, TCP options such
+        /// as 12-byte RFC 7323 timestamps, and path MTU clamping).
+        mss: u16,
     },
 }
 
@@ -13070,6 +13073,7 @@ impl SocketTable {
             TcpSendOutcome::Direct {
                 bytes_sent,
                 segments,
+                ..
             } => Ok((bytes_sent, segments)),
             TcpSendOutcome::PacedEnqueued { .. } => {
                 unreachable!("tcp_send without pacing prep never returns PacedEnqueued")
@@ -13299,6 +13303,7 @@ impl SocketTable {
             return Ok(TcpSendOutcome::Direct {
                 bytes_sent: 0,
                 segments: mm::AdmittedVec::new(HeapClass::SocketObject),
+                mss: 0,
             });
         }
 
@@ -13614,6 +13619,7 @@ impl SocketTable {
             Ok(TcpSendOutcome::Direct {
                 bytes_sent: offset,
                 segments,
+                mss: mss.min(usize::from(u16::MAX)) as u16,
             })
         }
     }

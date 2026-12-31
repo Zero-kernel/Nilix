@@ -314,11 +314,39 @@ static HOST_TX_DMA_POOL: Mutex<TxDmaPool<HostTxPage>> = Mutex::new(TxDmaPool::ne
 #[cfg(test)]
 static HOST_TX_DMA_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// Volatile byte-by-byte zero scrub with a compiler fence so the compiler
+/// cannot dead-store-eliminate scrubbing of a recycled DMA page before it
+/// returns to `TX_DMA_POOL` for another tenant.
+#[inline]
+fn scrub_page_volatile(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` points to valid, exclusively owned writable memory.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
 /// Obtain a 4 KiB DMA page for off-box transmit, reusing a recycled page from
-/// `TX_DMA_POOL` when available (`net-tcp-stack-11`).
+/// `TX_DMA_POOL` only in Legacy (non-IOMMU) mode (`net-tcp-stack-11`).
+///
+/// Matches `virtio/blk.rs`: whenever IOMMU transitions away from Legacy
+/// (Probing / Active / Failed), any cached Legacy pages are drained and
+/// allocations go through `alloc_dma_buffer` so VT-d mapping and fail-closed
+/// contracts are never bypassed.
 pub fn alloc_tx_dma_buffer() -> Result<DmaBuffer, DmaError> {
-    if let Some(dma) = TX_DMA_POOL.try_lock().and_then(|mut pool| pool.pop()) {
-        return Ok(dma);
+    if mm::dma::is_iommu_legacy() {
+        if let Some(mut pool) = TX_DMA_POOL.try_lock() {
+            while let Some(dma) = pool.pop() {
+                if !dma.is_iommu_mapped() && dma.size() == DMA_PAGE_SIZE {
+                    return Ok(dma);
+                }
+                drop(dma);
+            }
+        }
+    } else if let Some(mut pool) = TX_DMA_POOL.try_lock() {
+        while let Some(stale) = pool.pop() {
+            drop(stale);
+        }
     }
     alloc_dma_buffer(DMA_PAGE_SIZE)
 }
@@ -362,48 +390,43 @@ unsafe impl Sync for NetBuf {}
 
 /// Prevent leaks and information disclosure on drop.
 ///
-/// Pooled TX buffers scrub their written frame bytes and return the DMA page
-/// to `TX_DMA_POOL`; all other `NetBuf` instances release their `DmaBuffer`
-/// directly (handling IOMMU unmapping, scrubbing, and physical page freeing).
+/// Pooled TX buffers scrub the entire 4 KiB DMA page (including headroom /
+/// `VirtioNetHdr` and tailroom) with volatile writes + `compiler_fence(SeqCst)`
+/// and recycle ONLY unmapped Legacy-mode 4 KiB pages back to `TX_DMA_POOL`.
+/// All IOMMU-mapped or non-pooled buffers release their `DmaBuffer` directly
+/// so `DmaBuffer::drop()` unmaps SLPT entries, scrubs, and frees immediately.
 impl Drop for NetBuf {
     fn drop(&mut self) {
         if !self.recycle_to_tx_pool {
             return;
         }
-        let end = self
-            .data_offset
-            .saturating_add(self.data_len)
-            .min(self.total_len);
-        if end > self.data_offset {
-            match self.dma {
-                NetBufBacking::Dma(ref mut dma) => {
-                    // SAFETY: `NetBuf` exclusively owns `dma` on drop (NIC TX
-                    // completion has finished before dropping the buffer), and
-                    // `end <= self.total_len <= dma.size()`.
-                    let slice = unsafe { &mut dma.as_mut_slice()[self.data_offset..end] };
-                    slice.fill(0);
-                }
-                #[cfg(test)]
-                NetBufBacking::Host { ref mut page, .. } => {
-                    page[self.data_offset..end].fill(0);
-                }
-                NetBufBacking::Released => {}
-            }
-        }
         let backing = core::mem::replace(&mut self.dma, NetBufBacking::Released);
         match backing {
-            NetBufBacking::Dma(dma) => {
-                if let Some(mut pool) = TX_DMA_POOL.try_lock() {
-                    if let Err(unpooled) = pool.push(dma) {
-                        drop(pool);
-                        drop(unpooled);
+            NetBufBacking::Dma(mut dma) => {
+                if !dma.is_iommu_mapped()
+                    && dma.size() == DMA_PAGE_SIZE
+                    && mm::dma::is_iommu_legacy()
+                {
+                    // SAFETY: `NetBuf` exclusively owns `dma` on drop (NIC TX
+                    // completion has finished before dropping the buffer), and
+                    // `dma.size() == DMA_PAGE_SIZE`.
+                    let page = unsafe { &mut dma.as_mut_slice()[..DMA_PAGE_SIZE] };
+                    scrub_page_volatile(page);
+                    if let Some(mut pool) = TX_DMA_POOL.try_lock() {
+                        if let Err(unpooled) = pool.push(dma) {
+                            drop(pool);
+                            drop(unpooled);
+                        }
+                    } else {
+                        drop(dma);
                     }
                 } else {
                     drop(dma);
                 }
             }
             #[cfg(test)]
-            NetBufBacking::Host { page, fake_phys } => {
+            NetBufBacking::Host { mut page, fake_phys } => {
+                scrub_page_volatile(page.as_mut_slice());
                 if let Some(mut pool) = HOST_TX_DMA_POOL.try_lock() {
                     if let Err(unpooled) = pool.push_with_size((page, fake_phys), DMA_PAGE_SIZE) {
                         drop(pool);
@@ -1312,14 +1335,14 @@ mod tests {
             "NetBuf::drop must zero-scrub written region before recycling"
         );
         assert!(
-            recycled_page[..written_offset].iter().all(|&b| b == 0xA5),
-            "headroom before data_offset must remain untouched"
+            recycled_page[..written_offset].iter().all(|&b| b == 0),
+            "headroom (incl. VirtioNetHdr) must be zero-scrubbed before cross-tenant reuse"
         );
         assert!(
             recycled_page[written_offset + 128..]
                 .iter()
-                .all(|&b| b == 0xA5),
-            "tailroom after written region must remain untouched"
+                .all(|&b| b == 0),
+            "tailroom must be zero-scrubbed before cross-tenant reuse"
         );
         drop(recycled_page);
 

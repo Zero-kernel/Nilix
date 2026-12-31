@@ -11437,27 +11437,42 @@ fn transmit_eth0_with_offload_on_accept(
     // Single-buffer fast path: reuse `buf` in place without an extra DMA allocation
     // for non-GSO frames and for hardware-TSO4 frames.
     if gso_mss.is_none() || (proto == Ipv4Proto::Tcp && caps.tso4 && caps.tx_checksum) {
-        if tcp_csum_deferred
-            && proto == Ipv4Proto::Tcp
-            && gso_mss.is_none()
-            && crate::packet_sock::has_active_taps()
-        {
-            ensure_tcp_v4_checksum_in_frame(buf.data_mut());
+        let mut deferred = tcp_csum_deferred;
+        let taps_active = crate::packet_sock::has_active_taps();
+        if taps_active {
+            if let Some(mss) = gso_mss {
+                // Never hand a checksum-zeroed hardware-TSO4 super-frame to
+                // AF_PACKET taps; emit valid segmented frames to taps instead.
+                let _ = crate::gso_gro::segment_tcp_v4_gso(buf.data(), mss, &mut |seg_frame| {
+                    crate::packet_sock::tap_packet_frame(
+                        net_ns_id,
+                        crate::route::IFINDEX_ETH0,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        seg_frame,
+                    );
+                });
+            } else {
+                if deferred && proto == Ipv4Proto::Tcp {
+                    ensure_tcp_v4_checksum_in_frame(buf.data_mut());
+                    deferred = false;
+                }
+                crate::packet_sock::tap_packet_frame(
+                    net_ns_id,
+                    crate::route::IFINDEX_ETH0,
+                    crate::packet_sock::ARPHRD_ETHER,
+                    crate::packet_sock::PACKET_OUTGOING,
+                    buf.data(),
+                );
+            }
         }
-        crate::packet_sock::tap_packet_frame(
-            net_ns_id,
-            crate::route::IFINDEX_ETH0,
-            crate::packet_sock::ARPHRD_ETHER,
-            crate::packet_sock::PACKET_OUTGOING,
-            buf.data(),
-        );
         let mut selected_offload = crate::TxOffload::None;
         dispatch_eth0_tx_offload_with_tap_csum(
             caps,
             buf.data_mut(),
             proto,
             gso_mss,
-            tcp_csum_deferred,
+            deferred,
             |_| {},
             |_bytes, offload| {
                 selected_offload = offload;
@@ -11864,10 +11879,12 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned_inner(
             Some(ifidx) if ifidx == crate::route::IFINDEX_ETH0 => true,
             Some(ifidx) if crate::is_virtual_ifindex(ifidx) => {
                 let finalized = if tcp_csum_deferred && proto == Ipv4Proto::Tcp {
+                    let veth_ip = resolve_virtual_egress_meta(net_ns_id, ifidx)
+                        .and_then(|(_, primary_ip, _)| primary_ip);
                     let src = src_ip_hint
                         .filter(|ip| !ip.is_unspecified())
-                        .or_else(|| tx_net_config(net_ns_id).ok().map(|c| c.our_ip))
-                        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                        .or(veth_ip)
+                        .ok_or(TxError::LinkDown)?;
                     Some(materialize_deferred_tcp_v4_segment(src, dst_ip, payload)?)
                 } else {
                     None
@@ -11967,10 +11984,12 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned_inner(
         {
             if crate::is_virtual_ifindex(ifindex) {
                 let finalized = if tcp_csum_deferred && proto == Ipv4Proto::Tcp {
+                    let veth_ip = resolve_virtual_egress_meta(net_ns_id, ifindex)
+                        .and_then(|(_, primary_ip, _)| primary_ip);
                     let src = src_ip_hint
                         .filter(|ip| !ip.is_unspecified())
-                        .or(eth0_ip_opt)
-                        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                        .or(veth_ip)
+                        .ok_or(TxError::LinkDown)?;
                     Some(materialize_deferred_tcp_v4_segment(src, dst_ip, payload)?)
                 } else {
                     None
@@ -13728,8 +13747,17 @@ where
     if run_effective_mss < 64 {
         return None;
     }
+    const TCP_FLAG_GSO_DISALLOWED: u8 = TCP_FLAG_SYN
+        | TCP_FLAG_RST
+        | crate::tcp::TCP_FLAG_URG
+        | crate::tcp::TCP_FLAG_ECE
+        | crate::tcp::TCP_FLAG_CWR;
     let first_payload_len = first.len().saturating_sub(hdr_len);
-    if first_payload_len == 0 || (h0.flags & (TCP_FLAG_SYN | TCP_FLAG_RST | TCP_FLAG_FIN)) != 0 {
+    if first_payload_len == 0
+        || (h0.flags & (TCP_FLAG_GSO_DISALLOWED | TCP_FLAG_FIN | crate::tcp::TCP_FLAG_PSH)) != 0
+        || h0.urgent_ptr != 0
+        || (first[12] & 0x0f) != 0
+    {
         return None;
     }
     let first_opts = &first[TCP_HEADER_MIN_LEN..hdr_len];
@@ -13754,7 +13782,10 @@ where
             || hi.ack_num != h0.ack_num
             || hi.window != h0.window
             || hi.seq_num != expected_seq
-            || (hi.flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) != 0
+            || hi.urgent_ptr != 0
+            || (seg[12] & 0x0f) != 0
+            || (hi.flags & TCP_FLAG_GSO_DISALLOWED) != 0
+            || (hi.flags & TCP_FLAG_ACK) != (h0.flags & TCP_FLAG_ACK)
             || combined_l4_len + hi_pay_len > max_gso_l4
         {
             break;
@@ -13763,7 +13794,7 @@ where
         expected_seq = expected_seq.wrapping_add(hi_pay_len as u32);
         final_flags |= hi.flags & (crate::tcp::TCP_FLAG_PSH | TCP_FLAG_FIN);
         end += 1;
-        if (hi.flags & TCP_FLAG_FIN) != 0 {
+        if (hi.flags & (crate::tcp::TCP_FLAG_PSH | TCP_FLAG_FIN)) != 0 {
             break;
         }
     }
@@ -13812,7 +13843,8 @@ where
     if seg_count == 0 {
         return outcome;
     }
-    let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
+    let eth0_mtu = ipv4_tcp_path_mtu(net_ns_id, dst_ip)
+        .unwrap_or_else(|| crate::socket::netns_eth0_mtu(net_ns_id) as usize);
     let effective_mss = clamp_tcp_gso_mss_for_mtu(eth0_mtu, TCP_HEADER_MIN_LEN, mss).unwrap_or(0);
     // On the paced FQ drain path (`allow_sw_gso == false`), only coalesce into
     // a GSO super-segment when the target NIC supports atomic hardware TSO4
@@ -14661,14 +14693,30 @@ pub fn transmit_tcp_paced_opts(
     if is_local_or_virtual_route
         || (pacing_rate_bps == 0 && !crate::qdisc::fq_needs_zero_rate_check())
     {
-        return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
+        return transmit_tcp_segment_opts_pinned_csum(
+            src_ip,
+            dst_ip,
+            segment.as_slice(),
+            net_ns_id,
+            ttl,
+            None,
+            segment.tcp_csum_deferred(),
+        );
     }
     let cfg = tx_net_config(net_ns_id)?;
     let effective_src = src_ip.unwrap_or(cfg.our_ip);
     let flow_hash = tcp_v4_flow_hash(net_ns_id, effective_src, dst_ip, segment.as_slice());
     if pacing_rate_bps == 0 && !crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash)
     {
-        return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
+        return transmit_tcp_segment_opts_pinned_csum(
+            src_ip,
+            dst_ip,
+            segment.as_slice(),
+            net_ns_id,
+            ttl,
+            None,
+            segment.tcp_csum_deferred(),
+        );
     }
     let dev_auth = resolve_authorized_tx_device_for_src_mac(
         net_ns_id,
@@ -25641,6 +25689,48 @@ mod tests {
         assert_eq!(segs, 2);
         assert_eq!(emitted[0].as_slice(), batch[0].as_slice());
         assert_eq!(emitted[1].as_slice(), batch[1].as_slice());
+
+        // GSO coalescing must reject URG/ECE/CWR control flags, mismatched ACK,
+        // and terminate a run immediately after a PSH segment.
+        let s_ece = crate::tcp::try_build_tcp_segment_with_options(
+            src_ip,
+            dst_ip,
+            44321,
+            443,
+            10_000,
+            99_000,
+            TCP_FLAG_ACK | crate::tcp::TCP_FLAG_ECE,
+            32_768,
+            &ts_opts_a,
+            &p0,
+        )
+        .expect("s_ece");
+        let ece_batch = [&s_ece, &batch[1]];
+        assert!(
+            coalesce_tcp_v4_gso_run(
+                ece_batch.len(),
+                0,
+                &|i| (ece_batch[i].as_slice(), ece_batch[i].tcp_csum_deferred()),
+                1500,
+                1460,
+                max_gso_l4,
+            )
+            .is_none(),
+            "ECE-flagged segment must not be coalesced"
+        );
+        let psh_first = [&batch[1], &batch[2]];
+        assert!(
+            coalesce_tcp_v4_gso_run(
+                psh_first.len(),
+                0,
+                &|i| (psh_first[i].as_slice(), psh_first[i].tcp_csum_deferred()),
+                1500,
+                1460,
+                max_gso_l4,
+            )
+            .is_none(),
+            "PSH on leading segment must end run instead of coalescing"
+        );
     }
 
     /// Regression test for #459 (`net-tcp-stack-11`): verifies that off-box
