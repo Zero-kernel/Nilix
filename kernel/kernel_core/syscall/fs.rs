@@ -16170,6 +16170,13 @@ mod vfs_abi_tests {
         proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 0;
         struct PseudoRegDirect(Arc<spin::Mutex<MemRwState>>);
         impl crate::poll::DirectRwInline for PseudoRegDirect {
+            fn read_with_commit(
+                &self,
+                _buf: &mut [u8],
+                _copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+            ) -> SyscallResult {
+                Err(SyscallError::ENOSYS)
+            }
             fn is_regular_file(&self) -> bool {
                 true
             }
@@ -16226,6 +16233,16 @@ mod vfs_abi_tests {
         proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 96 * 1024;
         struct ChunkLimitDirect(Arc<spin::Mutex<MemRwState>>);
         impl crate::poll::DirectRwInline for ChunkLimitDirect {
+            fn read_with_commit(
+                &self,
+                _buf: &mut [u8],
+                _copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+            ) -> SyscallResult {
+                Err(SyscallError::ENOSYS)
+            }
+            fn write(&self, _data: &[u8]) -> SyscallResult {
+                Err(SyscallError::ENOSYS)
+            }
             fn is_regular_file(&self) -> bool {
                 true
             }
